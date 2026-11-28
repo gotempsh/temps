@@ -10388,9 +10388,15 @@ export type CreateProjectRequest = {
 /**
  * Request to create a new project secret.
  *
- * Project secrets are mounted into the container as files under
- * `/run/secrets/<KEY>` as a read-only mount, instead of as environment
- * variables, so they do not appear in `docker inspect`.
+ * Project secrets are delivered into the container as files under
+ * `/run/secrets/<KEY>`, instead of as environment variables, so they do not
+ * appear in `docker inspect`. When Temps runs on the host they are a
+ * read-only mount. When Temps itself runs in a container they are copied
+ * into a volume of the workload's own at `/run/secrets`, owned by root and
+ * readable only by the image's group: a non-root workload cannot change
+ * them, a root one can. Either way they are not part of a `docker commit`
+ * or `docker export` of the container: a workload restored from one gets its
+ * secrets from Temps again.
  * Values are always encrypted at rest and never returned in plaintext from
  * the API after create. Distinct from agent secrets (global `/settings/secrets`).
  */
@@ -73748,7 +73754,7 @@ export type SearchGlobalLogsResponses = {
 export type SearchGlobalLogsResponse =
   SearchGlobalLogsResponses[keyof SearchGlobalLogsResponses];
 
-export type IngestLogsData = {
+export type IngestLogsNdjsonData = {
   /**
    * One JSON object per line
    */
@@ -73758,7 +73764,7 @@ export type IngestLogsData = {
   url: "/logs/ingest";
 };
 
-export type IngestLogsErrors = {
+export type IngestLogsNdjsonErrors = {
   /**
    * A line is not a JSON object
    */
@@ -73793,16 +73799,18 @@ export type IngestLogsErrors = {
   503: ProblemDetails;
 };
 
-export type IngestLogsError = IngestLogsErrors[keyof IngestLogsErrors];
+export type IngestLogsNdjsonError =
+  IngestLogsNdjsonErrors[keyof IngestLogsNdjsonErrors];
 
-export type IngestLogsResponses = {
+export type IngestLogsNdjsonResponses = {
   /**
    * Lines stored
    */
   202: LogIngestResponse;
 };
 
-export type IngestLogsResponse = IngestLogsResponses[keyof IngestLogsResponses];
+export type IngestLogsNdjsonResponse =
+  IngestLogsNdjsonResponses[keyof IngestLogsNdjsonResponses];
 
 export type LogIngestBudgetData = {
   body?: never;
@@ -79368,7 +79376,7 @@ export type GetTraceResponses = {
 
 export type GetTraceResponse = GetTraceResponses[keyof GetTraceResponses];
 
-export type IngestLogs2Data = {
+export type IngestLogsData = {
   /**
    * OTLP ExportLogsServiceRequest (protobuf, optionally gzip/zstd compressed)
    */
@@ -79378,7 +79386,7 @@ export type IngestLogs2Data = {
   url: "/otel/v1/logs";
 };
 
-export type IngestLogs2Errors = {
+export type IngestLogsErrors = {
   /**
    * Invalid payload
    */
@@ -79401,9 +79409,9 @@ export type IngestLogs2Errors = {
   500: ProblemDetails;
 };
 
-export type IngestLogs2Error = IngestLogs2Errors[keyof IngestLogs2Errors];
+export type IngestLogsError = IngestLogsErrors[keyof IngestLogsErrors];
 
-export type IngestLogs2Responses = {
+export type IngestLogsResponses = {
   /**
    * Logs accepted (OTLP protobuf response)
    */

@@ -20936,7 +20936,7 @@
         "type": "object"
       },
       "CreateProjectSecretRequest": {
-        "description": "Request to create a new project secret.\n\nProject secrets are mounted into the container as files under\n`/run/secrets/<KEY>` as a read-only mount, instead of as environment\nvariables, so they do not appear in `docker inspect`.\nValues are always encrypted at rest and never returned in plaintext from\nthe API after create. Distinct from agent secrets (global `/settings/secrets`).",
+        "description": "Request to create a new project secret.\n\nProject secrets are delivered into the container as files under\n`/run/secrets/<KEY>`, instead of as environment variables, so they do not\nappear in `docker inspect`. When Temps runs on the host they are a\nread-only mount. When Temps itself runs in a container they are copied\ninto a volume of the workload's own at `/run/secrets`, owned by root and\nreadable only by the image's group: a non-root workload cannot change\nthem, a root one can. Either way they are not part of a `docker commit`\nor `docker export` of the container: a workload restored from one gets its\nsecrets from Temps again.\nValues are always encrypted at rest and never returned in plaintext from\nthe API after create. Distinct from agent secrets (global `/settings/secrets`).",
         "properties": {
           "compose_services": {
             "description": "Docker Compose services allowed to read this secret, by compose\nservice name. Empty (the default) delivers it to every service in the\nstack, which is how secrets behaved before scoping existed.\n\nIgnored by non-Compose presets: those deploy a single container, which\nalways receives every secret in scope for its environment.",
@@ -141366,7 +141366,7 @@
     "/logs/ingest": {
       "post": {
         "description": "One JSON object per line; see the logs documentation for the keys read.\nA batch is parsed and charged to the budget whole before anything is\nstored, so a malformed or over-budget batch stores nothing. Storage is\nat least once: if storing fails part-way (a full disk), the lines before\nthe failure are kept and counted against the key, the request fails, and\na collector that resends the batch stores those lines again.",
-        "operationId": "ingest_logs",
+        "operationId": "ingest_logs_ndjson",
         "requestBody": {
           "content": {
             "application/x-ndjson": {

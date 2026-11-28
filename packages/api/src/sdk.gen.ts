@@ -2652,14 +2652,14 @@ import type {
   ImportTraefikAcmeJsonData,
   ImportTraefikAcmeJsonErrors,
   ImportTraefikAcmeJsonResponses,
-  IngestLogs2Data,
-  IngestLogs2Errors,
-  IngestLogs2Responses,
   IngestLogsByPathData,
   IngestLogsByPathErrors,
   IngestLogsByPathResponses,
   IngestLogsData,
   IngestLogsErrors,
+  IngestLogsNdjsonData,
+  IngestLogsNdjsonErrors,
+  IngestLogsNdjsonResponses,
   IngestLogsResponses,
   IngestMetricsByPathData,
   IngestMetricsByPathErrors,
@@ -18841,12 +18841,16 @@ export const searchGlobalLogs = <ThrowOnError extends boolean = false>(
  * the failure are kept and counted against the key, the request fails, and
  * a collector that resends the batch stores those lines again.
  */
-export const ingestLogs = <ThrowOnError extends boolean = false>(
-  options: Options<IngestLogsData, ThrowOnError>,
-): RequestResult<IngestLogsResponses, IngestLogsErrors, ThrowOnError> =>
+export const ingestLogsNdjson = <ThrowOnError extends boolean = false>(
+  options: Options<IngestLogsNdjsonData, ThrowOnError>,
+): RequestResult<
+  IngestLogsNdjsonResponses,
+  IngestLogsNdjsonErrors,
+  ThrowOnError
+> =>
   (options.client ?? client).post<
-    IngestLogsResponses,
-    IngestLogsErrors,
+    IngestLogsNdjsonResponses,
+    IngestLogsNdjsonErrors,
     ThrowOnError
   >({
     security: [{ scheme: "bearer", type: "http" }],
@@ -21527,12 +21531,12 @@ export const getTrace = <ThrowOnError extends boolean = false>(
  * checks rate limit and storage quota, routes high-severity logs
  * to DB and all logs to S3.
  */
-export const ingestLogs2 = <ThrowOnError extends boolean = false>(
-  options: Options<IngestLogs2Data, ThrowOnError>,
-): RequestResult<IngestLogs2Responses, IngestLogs2Errors, ThrowOnError> =>
+export const ingestLogs = <ThrowOnError extends boolean = false>(
+  options: Options<IngestLogsData, ThrowOnError>,
+): RequestResult<IngestLogsResponses, IngestLogsErrors, ThrowOnError> =>
   (options.client ?? client).post<
-    IngestLogs2Responses,
-    IngestLogs2Errors,
+    IngestLogsResponses,
+    IngestLogsErrors,
     ThrowOnError
   >({
     url: "/otel/v1/logs",
