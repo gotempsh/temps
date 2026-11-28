@@ -17,6 +17,12 @@ pub struct RemoteServiceCreateParams {
     pub volumes: HashMap<String, String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub network: Option<String>,
+    /// `network` names the sender's Temps app network: join this node's own
+    /// Temps app network instead, whose name can differ (each process takes
+    /// it from its own configuration). Unset, the container joins `network`
+    /// exactly as named. Older agents ignore it and use `network` as named.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub node_app_network: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub command: Option<Vec<String>>,
     /// Optional cgroup limits applied to the container (memory, swap, CPU).

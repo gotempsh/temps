@@ -204,6 +204,7 @@ fn data_safety_problem(error: &crate::services::ExternalServiceError) -> Option<
         | E::LocalWorkloadsDisabled { .. }
         | E::ControlPlaneAddressRequired { .. }
         | E::ControlPlaneMemberUnreachable { .. }
+        | E::ContainerAddressUnconfirmed { .. }
         | E::ClusterPortsUnavailable { .. }
         | E::ClusterMemberLimitExceeded { .. }
         | E::InvalidHealthcheck { .. }
@@ -271,6 +272,7 @@ fn service_name_problem(error: &crate::services::ExternalServiceError) -> Option
         | E::LocalWorkloadsDisabled { .. }
         | E::ControlPlaneAddressRequired { .. }
         | E::ControlPlaneMemberUnreachable { .. }
+        | E::ContainerAddressUnconfirmed { .. }
         | E::ClusterPortsUnavailable { .. }
         | E::ClusterMemberLimitExceeded { .. }
         | E::InvalidHealthcheck { .. }
@@ -302,6 +304,7 @@ fn cluster_placement_problem(error: &crate::services::ExternalServiceError) -> O
         E::ControlPlaneAddressRequired { .. } | E::ControlPlaneMemberUnreachable { .. } => {
             "Cluster Placement Not Reachable"
         }
+        E::ContainerAddressUnconfirmed { .. } => "Service Container Unreachable",
         E::ClusterPortsUnavailable { .. } => "Cluster Ports Unavailable",
         E::ClusterMemberProvisioning { .. } => "Cluster Member Still Provisioning",
         E::ClusterNotSettled { .. } => "Cluster Not Ready",
@@ -524,38 +527,65 @@ async fn import_external_service(
         container_id: request.container_id.clone(),
     };
 
-    let service = state
-        .external_service_manager
-        .import_service_for_user(service_request, auth.user_id())
-        .await
-        .map_err(|e| {
-            error!("Failed to import service: {}", e);
-            if let Some(problem) = engine_problem(&e).or_else(|| service_name_problem(&e)) {
-                return problem;
+    // The import and its audit run to completion on their own task: a
+    // caller that drops the request (a closed connection) must neither leave
+    // the import half done nor let it commit without its audit event.
+    let manager = state.external_service_manager.clone();
+    let audit_service = state.audit_service.clone();
+    let user_id = auth.user_id();
+    let ip_address = metadata.ip_address.clone();
+    let user_agent = metadata.user_agent.clone();
+    let imported = run_detached(
+        &format!("import of service '{}'", request.name),
+        async move {
+            let service = manager
+                .import_service_for_user(service_request, user_id)
+                .await?;
+            let audit = ExternalServiceCreatedAudit {
+                context: AuditContext {
+                    user_id,
+                    ip_address: Some(ip_address),
+                    user_agent,
+                },
+                service_id: service.id,
+                name: service.name.clone(),
+                service_type: service.service_type.to_string(),
+                version: service.version.clone(),
+            };
+            if let Err(e) = audit_service.create_audit_log(&audit).await {
+                error!("Failed to create audit log: {}", e);
             }
-            bad_request()
-                .detail(format!("Failed to import service: {}", e))
-                .build()
-        })?;
-
-    // Log audit event
-    let audit = ExternalServiceCreatedAudit {
-        context: AuditContext {
-            user_id: auth.user_id(),
-            ip_address: Some(metadata.ip_address.clone()),
-            user_agent: metadata.user_agent.clone(),
+            Ok::<_, crate::services::ExternalServiceError>(service)
         },
-        service_id: service.id,
-        name: service.name.clone(),
-        service_type: service.service_type.to_string(),
-        version: service.version.clone(),
-    };
-
-    if let Err(e) = state.audit_service.create_audit_log(&audit).await {
-        error!("Failed to create audit log: {}", e);
-    }
+    )
+    .await?;
+    let service = imported.map_err(|e| {
+        error!("Failed to import service: {}", e);
+        if let Some(problem) = engine_problem(&e).or_else(|| service_name_problem(&e)) {
+            return problem;
+        }
+        bad_request()
+            .detail(format!("Failed to import service: {}", e))
+            .build()
+    })?;
 
     Ok((StatusCode::CREATED, Json(service)))
+}
+
+/// Run `work` on its own task and wait for it: dropping the caller (a closed
+/// connection drops its handler) does not cancel it, so every step in it,
+/// a write and its audit event alike, still runs.
+async fn run_detached<F>(operation: &str, work: F) -> Result<F::Output, Problem>
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    tokio::spawn(work).await.map_err(|error| {
+        error!("The {operation} stopped unexpectedly: {error}");
+        temps_core::error_builder::internal_server_error()
+            .detail(format!("The {operation} stopped unexpectedly: {error}"))
+            .build()
+    })
 }
 
 pub fn configure_routes() -> Router<Arc<AppState>> {
@@ -4113,6 +4143,33 @@ pub struct ExternalServiceApiDoc;
 
 #[cfg(test)]
 mod tests {
+    /// A handler dropped while its import is in flight (a closed
+    /// connection) must not cancel the steps after the write: the audit
+    /// event of a committed import is still recorded.
+    #[tokio::test]
+    async fn dropping_the_caller_does_not_cancel_the_audit_after_the_write() {
+        let (committed_tx, committed_rx) = tokio::sync::oneshot::channel::<()>();
+        let (audited_tx, audited_rx) = tokio::sync::oneshot::channel::<&'static str>();
+        let caller = tokio::spawn(super::run_detached("test import", async move {
+            // The write is under way when the caller goes away.
+            let _ = committed_rx.await;
+            let _ = audited_tx.send("audited");
+        }));
+        tokio::task::yield_now().await;
+        caller.abort();
+        let _ = caller.await;
+        committed_tx
+            .send(())
+            .expect("the detached work is still running");
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), audited_rx)
+                .await
+                .expect("finished in time")
+                .expect("the audit step ran"),
+            "audited"
+        );
+    }
+
     /// The bulk environment read returns a name-to-value map; the published
     /// schema used to declare an array of `{name, sensitive, value}`, so
     /// clients generated from it failed to decode the response.

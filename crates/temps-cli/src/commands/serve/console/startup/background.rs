@@ -363,10 +363,18 @@ async fn start_metrics_pipeline(
                 // A containerized control plane scrapes a service on its own
                 // Docker daemon by container name, which only the providers
                 // layer can derive.
+                let docker_handle = service_context
+                    .get_service::<temps_core::DockerHandle>()
+                    .unwrap_or_else(|| {
+                        Arc::new(temps_core::DockerHandle::disabled(
+                            "metrics",
+                            "no Docker handle is registered",
+                        ))
+                    });
                 let mut scraper =
                     MetricsScraper::new(db.clone(), metrics_store.clone(), cfg_svc, enc_svc)
                         .with_container_endpoints(Arc::new(
-                            temps_providers::EngineContainerEndpoints,
+                            temps_providers::EngineContainerEndpoints::new(docker_handle),
                         ));
                 // HA clusters are scraped at their elected primary, which
                 // only the providers layer can resolve.

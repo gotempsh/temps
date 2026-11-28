@@ -41,6 +41,7 @@ uuid = { workspace = true }
 docker-tests = ["temps-providers-core/docker-tests"]
 
 [dev-dependencies]
+temps-docker-capture = { path = "../temps-docker-capture" }
 temps-providers-core = { path = "../temps-providers-core", features = ["test-support"] }
 hex = { workspace = true }
 sha2 = { workspace = true }

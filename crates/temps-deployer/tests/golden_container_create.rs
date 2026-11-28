@@ -106,7 +106,28 @@ fn without_secrets_root(value: serde_json::Value, root: &Path) -> serde_json::Va
     let text = value
         .to_string()
         .replace(&root.display().to_string(), SECRETS_ROOT_PLACEHOLDER);
-    serde_json::from_str(&text).expect("re-parse")
+    serde_json::from_str(&without_attempt_suffixes(&text)).expect("re-parse")
+}
+
+/// Each deploy attempt writes its secrets to a directory with a random hex
+/// suffix (`<name>-creating-<hex>`); the golden shows `<attempt>` instead.
+fn without_attempt_suffixes(text: &str) -> String {
+    const MARKER: &str = "-creating-";
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(MARKER) {
+        let (head, tail) = rest.split_at(at + MARKER.len());
+        out.push_str(head);
+        let hex = tail
+            .find(|c: char| !c.is_ascii_hexdigit())
+            .unwrap_or(tail.len());
+        if hex > 0 {
+            out.push_str("<attempt>");
+        }
+        rest = &tail[hex..];
+    }
+    out.push_str(rest);
+    out
 }
 
 fn data_dir() {
@@ -197,6 +218,56 @@ async fn golden_deployment_with_secrets_and_a_socket_grant() {
         "secret values must never reach the create request: {text}"
     );
     assert_golden(&fixture("deployer-deployment-secrets-socket"), &golden);
+}
+
+/// A secrets write that fails partway leaves nothing on disk: each attempt
+/// writes a directory of its own that nothing else ever names, so a failed
+/// one would otherwise keep its plaintext files for good. A create that then
+/// fails removes the directory too.
+#[tokio::test]
+async fn a_failed_deploy_leaves_no_secrets_on_disk() {
+    data_dir();
+    for (secrets, create_reached) in [
+        (
+            HashMap::from([
+                ("API_TOKEN".to_string(), "seeded-token-value".to_string()),
+                ("../escape".to_string(), "seeded-bad-key".to_string()),
+            ]),
+            false,
+        ),
+        (
+            HashMap::from([("API_TOKEN".to_string(), "seeded-token-value".to_string())]),
+            true,
+        ),
+    ] {
+        let root = secrets_root();
+        let fake = FakeDocker::start()
+            .await
+            .expect("start the fake Engine API");
+        fake.respond(Method::GET, "/networks", 200, json!([{ "Name": NETWORK }]));
+        let runtime = DockerRuntime::new(Arc::new(fake.docker()), false, NETWORK.to_string())
+            .with_secrets_root(root.path());
+        let mut req = request("shop-production-77");
+        req.secrets = secrets;
+
+        runtime
+            .deploy_container(req)
+            .await
+            .expect_err("the deploy fails");
+
+        assert_eq!(
+            !fake.creates().is_empty(),
+            create_reached,
+            "{:?}",
+            fake.calls()
+        );
+        let left: Vec<_> = std::fs::read_dir(root.path())
+            .expect("read the secrets root")
+            .flatten()
+            .map(|entry| entry.file_name())
+            .collect();
+        assert!(left.is_empty(), "secrets left on disk: {left:?}");
+    }
 }
 
 #[tokio::test]

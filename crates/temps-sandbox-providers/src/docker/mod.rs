@@ -124,6 +124,10 @@ pub const SANDBOX_NAME_PREFIX: &str = "temps-sandbox-";
 /// worker sandbox API, ADR-048) also requires this label.
 pub const SANDBOX_CONTAINER_LABEL: &str = "sh.temps.sandbox";
 
+/// Label recording a sandbox's workspace as Temps sees it, for snapshots: the
+/// mount source in an inspect is the daemon's path.
+pub(crate) const WORKSPACE_PATH_LABEL: &str = "sh.temps.sandbox.workspace-path";
+
 /// Single-quote a string for safe embedding in a `sh -c` command line.
 /// Handles embedded single quotes via the `'\''` idiom.
 fn shell_quote(s: &str) -> String {

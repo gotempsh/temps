@@ -290,6 +290,8 @@ struct FakeState {
     /// `stop` and `remove` fail, as an unreachable node's would.
     unreachable: bool,
     output: String,
+    /// `prepare` announces itself on the first and waits for the second.
+    prepare_gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
 }
 
 /// A driver whose instances run until the test says they exit.
@@ -357,6 +359,17 @@ impl FakeDriver {
         self.state.lock().expect("lock")
     }
 
+    /// Hold the next `prepare` calls: each notifies the first returned
+    /// `Notify` once it is under way and waits for the second.
+    pub(crate) fn gate_prepare(&self) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+        let gate = (
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(tokio::sync::Notify::new()),
+        );
+        self.state().prepare_gate = Some(gate.clone());
+        gate
+    }
+
     pub(crate) fn fail_prepare(&self, fail: bool) {
         self.state().fail_prepare = fail;
     }
@@ -396,6 +409,21 @@ impl FakeDriver {
 
     pub(crate) fn created(&self) -> Vec<(InstanceSpec, Attachments)> {
         self.state().created.clone()
+    }
+
+    /// A never-started container under `name` that is not the plane's (an
+    /// operator's, or another installation's): no labels.
+    pub(crate) fn insert_created(&self, name: &str) {
+        self.state().instances.insert(
+            name.to_string(),
+            FakeInstance {
+                state: InstanceState::Created,
+                ports: Vec::new(),
+                exit_code: None,
+                labels: Default::default(),
+                finished_at: None,
+            },
+        );
     }
 
     pub(crate) fn insert_listed(&self, name: &str, labels: &[(&str, &str)]) {
@@ -441,6 +469,11 @@ impl RuntimeDriver for FakeDriver {
                 })
             }
         };
+        let gate = self.state().prepare_gate.clone();
+        if let Some((entered, release)) = gate {
+            entered.notify_one();
+            release.notified().await;
+        }
         if self.state().fail_prepare {
             return Err(DriverError::Artifact {
                 driver: "fake".into(),

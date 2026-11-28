@@ -644,14 +644,27 @@ echo '[restore] complete'"#;
 
     /// Where this process reaches the S3 API: the stored host and published
     /// port for a native control plane, the container and its own port for a
-    /// containerized one (whose loopback is not the Docker host's).
-    fn dial_address(&self, config: &S3Config) -> (String, String) {
-        temps_providers_core::externalsvc::dial::engine_dial_address(
+    /// containerized one (whose loopback is not the Docker host's), at the
+    /// address the daemon reports for it rather than its name: the requests
+    /// are signed with the service's keys (see
+    /// `temps_providers_core::externalsvc::confirmed_dial`). The host is
+    /// ready for an `http://` URL: an IPv6 address is bracketed.
+    async fn dial_address(
+        &self,
+        config: &S3Config,
+    ) -> std::result::Result<
+        (String, String),
+        temps_providers_core::externalsvc::confirmed_dial::ConfirmedAddressError,
+    > {
+        temps_providers_core::externalsvc::confirmed_dial::confirmed_dial_address(
+            &self.docker,
             &config.host,
             &config.port,
             &self.get_live_container_name(config),
             S3_INTERNAL_PORT,
+            temps_core::managed_service_address::HostForm::UrlAuthority,
         )
+        .await
     }
 
     fn get_effective_address_for_environment(
@@ -1145,7 +1158,10 @@ echo '[restore] complete'"#;
 
     async fn initialize_client(&self, config: ServiceConfig) -> Result<Client> {
         let s3_config = self.get_s3_config(config)?;
-        let (host, port) = self.dial_address(&s3_config);
+        let (host, port) = self
+            .dial_address(&s3_config)
+            .await
+            .map_err(|error| EngineError::connection(&self.name, error.to_string()))?;
         info!(
             "Initializing S3 client (host={}, port={}, region={})",
             host, port, s3_config.region
@@ -1502,7 +1518,10 @@ impl ExternalService for S3Service {
             Err(e) => return Ok(HealthProbeResult::down(format!("invalid s3 config: {}", e))),
         };
 
-        let (host, port) = self.dial_address(&cfg);
+        let (host, port) = match self.dial_address(&cfg).await {
+            Ok(address) => address,
+            Err(error) => return Ok(HealthProbeResult::down(error.to_string())),
+        };
         let endpoint = format!("http://{}:{}", host, port);
         let start = Instant::now();
 
@@ -3349,57 +3368,66 @@ impl ExternalService for S3Service {
         // service Temps created; connections map it per environment.
         let endpoint = format!("http://localhost:{}", port);
 
-        // Join the Temps network first: a containerized control plane reaches
-        // the imported container by name on it, so it must be attached before
-        // the credentials can be checked.
-        crate::externalsvc::import_attach::attach_imported_container(
+        // Verify the credentials where this control plane reaches the
+        // container by listing buckets, attaching it to the Temps network; a
+        // failed check leaves the container's networks as they were.
+        // Connects directly with `.await` on the current runtime — spinning
+        // up a nested `tokio::runtime::Runtime` and calling `block_on` here
+        // panics with "Cannot start a runtime from within a runtime", since
+        // this `async fn` is already driven by one.
+        let imported = crate::externalsvc::import_attach::ImportedContainer {
+            service_name: &self.name,
+            engine: "S3/MinIO",
+            container_id: &container_id,
+            container_name: &imported_container_name,
+            ports: published_ports.as_ref(),
+            entered_port: &port,
+            default_internal_port: S3_INTERNAL_PORT,
+        };
+        crate::externalsvc::import_attach::verify_imported_container(
             &self.docker,
-            &self.name,
-            "S3/MinIO",
-            &container_id,
-            &imported_container_name,
+            &imported,
+            async |dial_host, dial_port| {
+                let dial_endpoint = format!("http://{}:{}", dial_host, dial_port);
+                let creds = aws_sdk_s3::config::Credentials::new(
+                    &access_key,
+                    &secret_key,
+                    None,
+                    None,
+                    "imported",
+                );
+                let s3_client_config = aws_sdk_s3::config::Config::builder()
+                    .credentials_provider(creds)
+                    .endpoint_url(&dial_endpoint)
+                    .region(aws_sdk_s3::config::Region::new("us-east-1"))
+                    .force_path_style(true)
+                    .behavior_version_latest()
+                    .build();
+                let client = aws_sdk_s3::Client::from_conf(s3_client_config);
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    client.list_buckets().send(),
+                )
+                .await
+                .map_err(|_| {
+                    EngineError::connection(
+                        &self.name,
+                        "S3/MinIO connection timed out after 5 seconds",
+                    )
+                })?
+                .map_err(|e| {
+                    EngineError::connection(
+                        &self.name,
+                        format!(
+                            "Failed to connect to S3/MinIO container '{}' at {} with provided credentials: {}",
+                            imported_container_name, dial_endpoint, e
+                        ),
+                    )
+                })?;
+                Ok(())
+            },
         )
         .await?;
-        let (dial_host, dial_port) = crate::externalsvc::import_attach::import_dial_address(
-            published_ports.as_ref(),
-            &port,
-            &imported_container_name,
-            S3_INTERNAL_PORT,
-        );
-        let dial_endpoint = format!("http://{}:{}", dial_host, dial_port);
-
-        // Verify connection to the imported service by attempting to list
-        // buckets. Connects directly with `.await` on the current runtime —
-        // spinning up a nested `tokio::runtime::Runtime` and calling
-        // `block_on` here panics with "Cannot start a runtime from within a
-        // runtime", since this `async fn` is already driven by one.
-        let creds =
-            aws_sdk_s3::config::Credentials::new(&access_key, &secret_key, None, None, "imported");
-        let s3_client_config = aws_sdk_s3::config::Config::builder()
-            .credentials_provider(creds)
-            .endpoint_url(&dial_endpoint)
-            .region(aws_sdk_s3::config::Region::new("us-east-1"))
-            .force_path_style(true)
-            .behavior_version_latest()
-            .build();
-        let client = aws_sdk_s3::Client::from_conf(s3_client_config);
-        tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            client.list_buckets().send(),
-        )
-        .await
-        .map_err(|_| {
-            EngineError::connection(&self.name, "S3/MinIO connection timed out after 5 seconds")
-        })?
-        .map_err(|e| {
-            EngineError::connection(
-                &self.name,
-                format!(
-                    "Failed to connect to S3/MinIO container '{}' at {} with provided credentials: {}",
-                    imported_container_name, dial_endpoint, e
-                ),
-            )
-        })?;
         info!("Successfully verified S3/MinIO connection for import");
 
         // Register as `Minio`, NOT `S3`: only the `Minio` service type routes

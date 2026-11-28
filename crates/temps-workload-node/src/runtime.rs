@@ -87,6 +87,11 @@ pub struct NodeRuntime {
     state: tokio::sync::Mutex<NodeState>,
     /// Containers of removed instances still to remove.
     doomed: Mutex<BTreeSet<String>>,
+    /// The containers carrying this runtime's labels, by name: listed at
+    /// most once per [`Self::reconcile`] pass, which clears it, so ownership
+    /// checks cost one Docker list per pass however many attempts they
+    /// cover ([`Self::owned_container`]).
+    owned_listing: Mutex<Option<BTreeMap<String, InstanceHandle>>>,
     /// Whether the state holds a whole view (after a full snapshot, in
     /// this process or the one that saved it).
     synced: std::sync::atomic::AtomicBool,
@@ -180,6 +185,7 @@ impl NodeRuntime {
             scope: scope.into(),
             state: tokio::sync::Mutex::new(state),
             doomed: Mutex::new(BTreeSet::new()),
+            owned_listing: Mutex::new(None),
             synced: std::sync::atomic::AtomicBool::new(synced),
             sent: Mutex::new(BTreeMap::new()),
             reports_changed: Arc::new(tokio::sync::Notify::new()),
@@ -311,6 +317,11 @@ impl NodeRuntime {
     /// One pass over the instances the node holds.
     pub async fn reconcile(&self) -> ReconcileOutcome {
         let mut outcome = ReconcileOutcome::default();
+        // A fresh listing for this pass.
+        *self
+            .owned_listing
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
         let doomed: Vec<String> = {
             let mut doomed = self
                 .doomed
@@ -410,7 +421,28 @@ impl NodeRuntime {
         };
         if !is_active(&instance.phase) {
             if observed.state == InstanceState::Running {
-                match self.driver.stop(&handle).await {
+                let owned = match self.owned_container(&handle.name).await {
+                    Ok(Some(owned)) => owned,
+                    Ok(None) => {
+                        tracing::warn!(
+                            node_id = self.node_id,
+                            instance = %handle.name,
+                            "a running container holds a finished instance's name without this \
+                             runtime's labels; left running"
+                        );
+                        return None;
+                    }
+                    Err(error) => {
+                        outcome.errors += 1;
+                        tracing::warn!(
+                            node_id = self.node_id,
+                            instance = %handle.name,
+                            "checking who owns a finished instance's container failed: {error}"
+                        );
+                        return None;
+                    }
+                };
+                match self.driver.stop(&owned).await {
                     Ok(()) => {
                         outcome.stopped += 1;
                         tracing::info!(
@@ -486,13 +518,39 @@ impl NodeRuntime {
                     ..base
                 })
             }
-            InstanceState::Created => match self.driver.start(&handle).await {
-                Ok(()) => Some(InstanceReport {
-                    phase: "running".to_string(),
-                    started_at: Some(Utc::now()),
-                    ..base
-                }),
-                Err(error) => Some(self.failed_to(&base, "StartFailed", &handle, error, outcome)),
+            // Never started: started only when it carries this runtime's
+            // labels. Anyone can create a container under the name first.
+            InstanceState::Created => match self.owned_container(&handle.name).await {
+                Ok(Some(owned)) => match self.driver.start(&owned).await {
+                    Ok(()) => Some(InstanceReport {
+                        phase: "running".to_string(),
+                        started_at: Some(Utc::now()),
+                        ..base
+                    }),
+                    Err(error) => {
+                        Some(self.failed_to(&base, "StartFailed", &handle, error, outcome))
+                    }
+                },
+                Ok(None) => {
+                    let error = DriverError::Runtime {
+                        driver: self.driver.capabilities().name.clone(),
+                        operation: "claim the name of",
+                        instance: handle.name.clone(),
+                        reason: "a container without this runtime's labels already holds the \
+                                 name; it is left untouched"
+                            .to_string(),
+                    };
+                    Some(self.failed_to(&base, "NameTaken", &handle, error, outcome))
+                }
+                Err(error) => {
+                    outcome.errors += 1;
+                    tracing::warn!(
+                        node_id = self.node_id,
+                        instance = %handle.name,
+                        "checking who owns a never-started container failed: {error}"
+                    );
+                    None
+                }
             },
             InstanceState::Missing if long_running && instance.phase == "running" => {
                 // Removed after it ran (the owner retired it, or an
@@ -658,8 +716,10 @@ impl NodeRuntime {
         }
         let created = match self.driver.create(&spec, &attach).await {
             Ok(created) => created,
+            // The driver already removed what its failed create made, by
+            // id. Nothing is removed by name here: a create refused because
+            // the name is taken leaves the container that holds it.
             Err(error) => {
-                let _ = self.driver.remove(handle, true).await;
                 return Some(self.failed_to(&base, "CreateFailed", handle, error, outcome));
             }
         };
@@ -696,16 +756,93 @@ impl NodeRuntime {
         })
     }
 
-    async fn remove_container(&self, name: &str, outcome: &mut ReconcileOutcome) {
-        let handle = InstanceHandle {
-            driver: self.driver.capabilities().name.clone(),
-            id: name.to_string(),
-            name: name.to_string(),
+    /// The labels every container this runtime creates carries.
+    fn owner_selector(&self) -> BTreeMap<String, String> {
+        BTreeMap::from([
+            ("sh.temps.plane".to_string(), self.scope.clone()),
+            (
+                "sh.temps.managed_by".to_string(),
+                "workload-plane".to_string(),
+            ),
+        ])
+    }
+
+    /// The container named `name` that carries this runtime's labels,
+    /// addressed by its immutable id; `None` when no such container exists
+    /// (it is gone, or the name is held by a container that is not this
+    /// runtime's). A name alone never decides what is stopped, started or
+    /// removed: an operator, or anything else on the host, can create a
+    /// container under it first.
+    async fn owned_container(&self, name: &str) -> Result<Option<InstanceHandle>, DriverError> {
+        self.with_owned_listing(|listing| listing.get(name).cloned())
+            .await
+    }
+
+    /// `read` this pass's listing of the containers carrying this runtime's
+    /// labels, listing them first when the pass has not yet.
+    async fn with_owned_listing<T>(
+        &self,
+        read: impl FnOnce(&BTreeMap<String, InstanceHandle>) -> T,
+    ) -> Result<T, DriverError> {
+        let lock = || {
+            self.owned_listing
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
         };
-        match self.driver.inspect(&handle).await {
-            Ok(status) if status.state == InstanceState::Missing => {}
-            Ok(_) => match self.driver.remove(&handle, true).await {
+        if lock().is_none() {
+            let listed = self.driver.list(&self.owner_selector()).await?;
+            let listing = listed
+                .into_iter()
+                .map(|found| (found.handle.name.clone(), found.handle))
+                .collect();
+            *lock() = Some(listing);
+        }
+        let guard = lock();
+        Ok(read(guard.as_ref().unwrap_or(&BTreeMap::new())))
+    }
+
+    /// `name` no longer names a container of this runtime's (it was removed).
+    fn forget_owned(&self, name: &str) {
+        if let Some(listing) = self
+            .owned_listing
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_mut()
+        {
+            listing.remove(name);
+        }
+    }
+
+    async fn remove_container(&self, name: &str, outcome: &mut ReconcileOutcome) {
+        let handle = match self.owned_container(name).await {
+            Ok(Some(handle)) => Some(handle),
+            Ok(None) => None,
+            Err(error @ DriverError::Unsupported { .. }) => {
+                // Ownership cannot be checked: nothing is removed by name.
+                tracing::warn!(
+                    node_id = self.node_id,
+                    instance = %name,
+                    "left the instance's container in place: {error}"
+                );
+                return;
+            }
+            Err(error) => {
+                outcome.errors += 1;
+                tracing::warn!(node_id = self.node_id, instance = %name, "checking who owns the container before removal failed: {error}");
+                self.doomed
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .insert(name.to_string());
+                return;
+            }
+        };
+        match handle {
+            // Gone, or held by a container that is not this runtime's: that
+            // one is left alone.
+            None => {}
+            Some(handle) => match self.driver.remove(&handle, true).await {
                 Ok(()) => {
+                    self.forget_owned(name);
                     outcome.removed += 1;
                     tracing::info!(node_id = self.node_id, instance = %name, "removed an instance");
                 }
@@ -720,15 +857,6 @@ impl NodeRuntime {
                     return;
                 }
             },
-            Err(error) => {
-                outcome.errors += 1;
-                tracing::warn!(node_id = self.node_id, instance = %name, "inspecting before removal failed: {error}");
-                self.doomed
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .insert(name.to_string());
-                return;
-            }
         }
         if let Err(error) = self.secrets.remove(name) {
             tracing::warn!(node_id = self.node_id, instance = %name, "removing the secret file failed: {error}");
@@ -740,14 +868,10 @@ impl NodeRuntime {
         instances: &BTreeMap<i64, InstanceObject>,
         outcome: &mut ReconcileOutcome,
     ) {
-        let selector = BTreeMap::from([
-            ("sh.temps.plane".to_string(), self.scope.clone()),
-            (
-                "sh.temps.managed_by".to_string(),
-                "workload-plane".to_string(),
-            ),
-        ]);
-        let listed = match self.driver.list(&selector).await {
+        let listed = match self
+            .with_owned_listing(|listing| listing.values().cloned().collect::<Vec<_>>())
+            .await
+        {
             Ok(listed) => listed,
             Err(DriverError::Unsupported { .. }) => return,
             Err(error) => {
@@ -757,22 +881,22 @@ impl NodeRuntime {
         };
         let known: BTreeSet<&str> = instances.values().map(|i| i.handle.name.as_str()).collect();
         for found in listed {
-            if known.contains(found.handle.name.as_str()) {
+            if known.contains(found.name.as_str()) {
                 continue;
             }
-            match self.driver.remove(&found.handle, true).await {
+            match self.driver.remove(&found, true).await {
                 Ok(()) => {
                     outcome.removed += 1;
                     tracing::info!(
                         node_id = self.node_id,
-                        instance = %found.handle.name,
+                        instance = %found.name,
                         "removed an orphaned instance: the stream names no such instance"
                     );
-                    let _ = self.secrets.remove(&found.handle.name);
+                    let _ = self.secrets.remove(&found.name);
                 }
                 Err(error) => tracing::warn!(
                     node_id = self.node_id,
-                    instance = %found.handle.name,
+                    instance = %found.name,
                     "removing an orphaned instance failed: {error}"
                 ),
             }
@@ -853,6 +977,13 @@ mod tests {
         ports: Mutex<HashMap<String, Vec<temps_workload::PortBinding>>>,
         /// The resolvers each container was created with.
         dns: Mutex<HashMap<String, Option<Vec<String>>>>,
+        /// Containers without the plane's labels (an operator's).
+        foreign: Mutex<std::collections::BTreeSet<String>>,
+        /// Names another process takes just as this runtime creates them:
+        /// the create fails, and a foreign container holds the name.
+        stolen: Mutex<std::collections::BTreeSet<String>>,
+        /// How many times `list` was called.
+        lists: std::sync::atomic::AtomicUsize,
     }
 
     fn caps() -> &'static DriverCapabilities {
@@ -886,6 +1017,19 @@ mod tests {
             spec: &InstanceSpec,
             attach: &Attachments,
         ) -> Result<InstanceHandle, DriverError> {
+            if self.stolen.lock().expect("lock").remove(&spec.name) {
+                self.containers.lock().expect("lock").insert(
+                    spec.name.clone(),
+                    (InstanceState::Running, Default::default()),
+                );
+                self.foreign.lock().expect("lock").insert(spec.name.clone());
+                return Err(DriverError::Runtime {
+                    driver: "docker".into(),
+                    operation: "create",
+                    instance: spec.name.clone(),
+                    reason: "Conflict: the name is already in use".into(),
+                });
+            }
             self.dns
                 .lock()
                 .expect("lock")
@@ -959,16 +1103,20 @@ mod tests {
         async fn stats(&self, _: &InstanceHandle) -> Result<InstanceStats, DriverError> {
             Ok(InstanceStats::default())
         }
-        /// Every container carries the plane's labels here.
+        /// Every container but a foreign one carries the plane's labels.
         async fn list(
             &self,
             _: &std::collections::BTreeMap<String, String>,
         ) -> Result<Vec<temps_workload::ListedInstance>, DriverError> {
+            self.lists
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let foreign = self.foreign.lock().expect("lock").clone();
             Ok(self
                 .containers
                 .lock()
                 .expect("lock")
                 .keys()
+                .filter(|name| !foreign.contains(*name))
                 .map(|name| temps_workload::ListedInstance {
                     handle: InstanceHandle {
                         driver: "docker".into(),
@@ -1302,6 +1450,143 @@ mod tests {
         runtime.reconcile().await;
         assert!(docker.containers.lock().expect("lock").is_empty());
         assert_eq!(runtime.secrets.load("temps-job-3-a2").expect("read"), None);
+    }
+
+    /// A container someone else created under an instance's name, without
+    /// this runtime's labels, is never started, stopped or removed: the
+    /// instance fails with `NameTaken`, and finishing or deleting the
+    /// workload leaves that container as it is.
+    #[tokio::test]
+    async fn a_foreign_container_holding_the_name_is_never_started_stopped_or_removed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (runtime, docker, _) = runtime(dir.path(), true);
+        docker.containers.lock().expect("lock").insert(
+            "temps-job-3-a1".into(),
+            (InstanceState::Created, Default::default()),
+        );
+        docker
+            .foreign
+            .lock()
+            .expect("lock")
+            .insert("temps-job-3-a1".into());
+
+        runtime
+            .apply(full("100", vec![instance(11, 1, "pending")]))
+            .await
+            .expect("applied");
+        runtime.reconcile().await;
+        let reports = runtime.pending_reports().await;
+        assert_eq!(reports.len(), 1, "{reports:?}");
+        assert_eq!(reports[0].phase, "failed");
+        assert_eq!(reports[0].conditions[0].reason, "NameTaken");
+        let state = |docker: &FakeDocker| {
+            docker
+                .containers
+                .lock()
+                .expect("lock")
+                .get("temps-job-3-a1")
+                .map(|c| c.0)
+        };
+        assert_eq!(state(&docker), Some(InstanceState::Created), "not started");
+
+        // Its operator starts it; the control plane finishes the instance.
+        docker
+            .containers
+            .lock()
+            .expect("lock")
+            .get_mut("temps-job-3-a1")
+            .expect("present")
+            .0 = InstanceState::Running;
+        runtime
+            .apply(StateResponse {
+                node_id: 5,
+                watermark: "200".into(),
+                full: None,
+                changes: vec![StateChange::Upsert {
+                    object: StateObject::Instance(instance(11, 1, "failed")),
+                }],
+                more: false,
+            })
+            .await
+            .expect("applied");
+        let outcome = runtime.reconcile().await;
+        assert_eq!(outcome.stopped, 0, "{outcome:?}");
+        assert_eq!(state(&docker), Some(InstanceState::Running), "not stopped");
+
+        // The workload is deleted: its instance leaves the stream.
+        runtime
+            .apply(StateResponse {
+                node_id: 5,
+                watermark: "300".into(),
+                full: None,
+                changes: vec![StateChange::Remove {
+                    kind: ObjectKind::Instance,
+                    id: 11,
+                }],
+                more: false,
+            })
+            .await
+            .expect("applied");
+        let outcome = runtime.reconcile().await;
+        assert_eq!(outcome.removed, 0, "{outcome:?}");
+        assert_eq!(state(&docker), Some(InstanceState::Running), "not removed");
+    }
+
+    /// A create that fails because another process took the name meanwhile
+    /// removes nothing by that name: the container that holds it stays.
+    #[tokio::test]
+    async fn a_create_that_loses_the_name_leaves_the_winner() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (runtime, docker, _) = runtime(dir.path(), true);
+        docker
+            .stolen
+            .lock()
+            .expect("lock")
+            .insert("temps-job-3-a1".into());
+
+        runtime
+            .apply(full("100", vec![instance(11, 1, "pending")]))
+            .await
+            .expect("applied");
+        runtime.reconcile().await;
+        let reports = runtime.pending_reports().await;
+        assert_eq!(reports[0].conditions[0].reason, "CreateFailed");
+        assert_eq!(
+            docker
+                .containers
+                .lock()
+                .expect("lock")
+                .get("temps-job-3-a1")
+                .map(|c| c.0),
+            Some(InstanceState::Running),
+            "the winner stays"
+        );
+    }
+
+    /// However many superseded attempts the stream still holds, a pass lists
+    /// the node's containers once.
+    #[tokio::test]
+    async fn a_pass_lists_the_nodes_containers_once() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (runtime, docker, _) = runtime(dir.path(), true);
+        runtime
+            .apply(full(
+                "100",
+                vec![
+                    instance(11, 1, "failed"),
+                    instance(12, 2, "failed"),
+                    instance(13, 3, "failed"),
+                    instance(14, 4, "pending"),
+                ],
+            ))
+            .await
+            .expect("applied");
+        for _ in 0..2 {
+            let before = docker.lists.load(std::sync::atomic::Ordering::Relaxed);
+            runtime.reconcile().await;
+            let listed = docker.lists.load(std::sync::atomic::Ordering::Relaxed) - before;
+            assert_eq!(listed, 1, "one list per pass");
+        }
     }
 
     /// A worker's instances get its cluster resolver, read at each create:

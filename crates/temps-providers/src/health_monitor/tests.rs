@@ -555,3 +555,60 @@ fn binlog_uploads_treat_an_unset_path_style_as_every_other_client_does() {
     let creds = s3_credentials_from_source(&encryption, &source).unwrap();
     assert!(!creds.force_path_style);
 }
+
+fn wal_config(host: &str, port: &str) -> crate::externalsvc::ServiceConfig {
+    crate::externalsvc::ServiceConfig {
+        name: "metrics-svc".to_string(),
+        service_type: crate::externalsvc::ServiceType::Postgres,
+        version: None,
+        parameters: serde_json::json!({
+            "host": host,
+            "port": port,
+            "username": "postgres",
+            "password": "wal-probe-secret",
+            "database": "postgres",
+        }),
+    }
+}
+
+/// When the daemon cannot confirm the container's address, the WAL probe
+/// makes no connection (it would carry the password to whatever the name
+/// resolves to) and reports the check as not run, so an older reading is not
+/// shown as current.
+#[test]
+fn an_unconfirmed_container_address_skips_the_wal_connection_and_says_why() {
+    let mut config = wal_config("localhost", "15432");
+
+    let outcome = wal_probe_connection(
+        &running_service(),
+        &mut config,
+        Err(crate::services::LocalContainerAddressError::InspectFailed {
+            service_id: 7,
+            container: "postgres-metrics-svc".to_string(),
+            reason: "inspect timed out".to_string(),
+        }),
+    );
+
+    match outcome {
+        Err(reason) => {
+            assert!(reason.contains("could not be confirmed"), "{reason}");
+            assert!(reason.contains("inspect timed out"), "{reason}");
+            assert!(!reason.contains("wal-probe-secret"), "{reason}");
+        }
+        other => panic!("expected no connection and an unchecked outcome, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_pinned_container_address_is_what_the_wal_probe_connects_to() {
+    let mut config = wal_config("10.213.0.7", "5432");
+
+    let conn_str = wal_probe_connection(&running_service(), &mut config, Ok(true))
+        .expect("connects")
+        .expect("a connection string");
+
+    assert!(
+        conn_str.starts_with("host=10.213.0.7 port=5432 "),
+        "{conn_str}"
+    );
+}

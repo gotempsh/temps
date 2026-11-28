@@ -48,9 +48,55 @@ pub fn sandbox_workspace_root() -> PathBuf {
     )
 }
 
+/// The directory `dir_name` of a run that lives across phases (an autofix
+/// run's checkout): under `current_root`, unless only an earlier release left
+/// it, under `legacy_root` (the temporary directory, where a containerized
+/// process prepared workspaces before it used its data directory). A new
+/// run, found in neither, goes under `current_root`.
+pub fn run_workspace_for(current_root: &Path, legacy_root: &Path, dir_name: &str) -> PathBuf {
+    let current = current_root.join(dir_name);
+    if current.exists() || current_root == legacy_root {
+        return current;
+    }
+    let legacy = legacy_root.join(dir_name);
+    if legacy.exists() {
+        legacy
+    } else {
+        current
+    }
+}
+
+/// [`run_workspace_for`] for this process.
+pub fn run_workspace(dir_name: &str) -> PathBuf {
+    run_workspace_for(&sandbox_workspace_root(), &std::env::temp_dir(), dir_name)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A run whose checkout an earlier release left under the temporary
+    /// directory keeps using it after an upgrade; new runs, and runs already
+    /// under the current root, use the current root.
+    #[test]
+    fn a_run_from_before_the_data_directory_keeps_its_checkout() {
+        let current = tempfile::tempdir().unwrap();
+        let legacy = tempfile::tempdir().unwrap();
+        std::fs::create_dir(legacy.path().join("autofixer-7")).unwrap();
+        assert_eq!(
+            run_workspace_for(current.path(), legacy.path(), "autofixer-7"),
+            legacy.path().join("autofixer-7")
+        );
+        assert_eq!(
+            run_workspace_for(current.path(), legacy.path(), "autofixer-8"),
+            current.path().join("autofixer-8")
+        );
+        std::fs::create_dir(current.path().join("autofixer-7")).unwrap();
+        assert_eq!(
+            run_workspace_for(current.path(), legacy.path(), "autofixer-7"),
+            current.path().join("autofixer-7")
+        );
+    }
 
     #[test]
     fn a_native_process_keeps_using_its_temporary_directory() {

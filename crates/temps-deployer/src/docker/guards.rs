@@ -314,3 +314,196 @@ mod tests {
             message.contains("permission denied") && message.contains("container-2")));
     }
 }
+
+/// Own what a deployment's create makes until `deploy_container` returns
+/// it: the host directory its file secrets were written to, from before the
+/// create call, and the container once Docker answers with its ID. A deploy
+/// cancelled in between (during the create, secret delivery, a network attach
+/// or the start) leaves no record of either anywhere, so this deletes the
+/// secrets directory at once (no runtime needed), forgets the container's
+/// runtime receipt, and removes the container with its anonymous volumes
+/// (and any secrets already extracted into them).
+pub(super) struct CreatedContainerCleanup {
+    docker: Arc<Docker>,
+    container_id: Option<String>,
+    secrets_dir: Option<std::path::PathBuf>,
+    armed: bool,
+}
+
+impl CreatedContainerCleanup {
+    pub(super) fn new(docker: Arc<Docker>, secrets_dir: Option<std::path::PathBuf>) -> Self {
+        Self {
+            docker,
+            container_id: None,
+            secrets_dir,
+            armed: true,
+        }
+    }
+
+    /// Docker created the container: a cancel from here on removes it too.
+    pub(super) fn created(&mut self, container_id: &str) {
+        self.container_id = Some(container_id.to_string());
+    }
+
+    /// The container was handed to the caller, or removed on an error path.
+    pub(super) fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for CreatedContainerCleanup {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Some(dir) = self.secrets_dir.take() {
+            if dir.exists() {
+                if let Err(error) = std::fs::remove_dir_all(&dir) {
+                    warn!(
+                        dir = %dir.display(),
+                        %error,
+                        "Could not delete the secrets of a cancelled deployment; delete {} by hand",
+                        dir.display()
+                    );
+                }
+            }
+        }
+        let Some(container_id) = self.container_id.take() else {
+            return;
+        };
+        crate::runtime_health::forget_creation(&crate::runtime_health::data_root(), &container_id);
+        let docker = self.docker.clone();
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            warn!(
+                container_id,
+                "A cancelled deployment left container {container_id} and no runtime is left to \
+                 remove it; remove it with `docker rm -f --volumes {container_id}`"
+            );
+            return;
+        };
+        runtime.spawn(async move {
+            let removed = tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                docker.remove_container(
+                    &container_id,
+                    Some(RemoveContainerOptions {
+                        force: true,
+                        v: true,
+                        ..Default::default()
+                    }),
+                ),
+            )
+            .await;
+            match removed {
+                Ok(Ok(()))
+                | Ok(Err(bollard::errors::Error::DockerResponseServerError {
+                    status_code: 404,
+                    ..
+                })) => {}
+                Ok(Err(error)) => warn!(
+                    container_id,
+                    %error,
+                    "Could not remove the container of a cancelled deployment; remove it with \
+                     `docker rm -f --volumes {container_id}`"
+                ),
+                Err(_) => warn!(
+                    container_id,
+                    "Removing the container of a cancelled deployment timed out; remove it with \
+                     `docker rm -f --volumes {container_id}`"
+                ),
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod created_container_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_deploy_dropped_after_create_removes_its_container() {
+        let fake = temps_docker_capture::FakeDocker::start().await.unwrap();
+        fake.respond(
+            temps_docker_capture::Method::DELETE,
+            "/containers/created-1",
+            204,
+            serde_json::Value::Null,
+        );
+
+        let mut guard = CreatedContainerCleanup::new(Arc::new(fake.docker()), None);
+        guard.created("created-1");
+        drop(guard);
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !fake
+            .calls()
+            .iter()
+            .any(|call| call.method == "DELETE" && call.path == "/containers/created-1")
+        {
+            assert!(tokio::time::Instant::now() < deadline, "{:?}", fake.calls());
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_returned_container_is_kept() {
+        let fake = temps_docker_capture::FakeDocker::start().await.unwrap();
+
+        let secrets = tempfile::tempdir().unwrap();
+        let mut guard = CreatedContainerCleanup::new(
+            Arc::new(fake.docker()),
+            Some(secrets.path().to_path_buf()),
+        );
+        guard.created("kept");
+        guard.disarm();
+        drop(guard);
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        assert!(fake.calls().is_empty(), "{:?}", fake.calls());
+        assert!(
+            secrets.path().exists(),
+            "a returned container keeps its secrets"
+        );
+    }
+
+    /// Cancelled while attaching networks, after the create and the secret
+    /// files: the host-side plaintext secrets go with the container.
+    #[tokio::test]
+    async fn a_cancelled_deploy_deletes_its_host_secrets() {
+        let fake = temps_docker_capture::FakeDocker::start().await.unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let secrets = root.path().join("app-1");
+        std::fs::create_dir(&secrets).unwrap();
+        std::fs::write(secrets.join("API_TOKEN"), "v").unwrap();
+
+        let mut guard =
+            CreatedContainerCleanup::new(Arc::new(fake.docker()), Some(secrets.clone()));
+        guard.created("created-2");
+        drop(guard);
+
+        assert!(!secrets.exists(), "the secrets were deleted at once");
+    }
+
+    /// Cancelled before Docker answered the create: no container ID is
+    /// known, and the secrets written for it are still deleted.
+    #[tokio::test]
+    async fn a_deploy_cancelled_during_create_deletes_its_host_secrets() {
+        let fake = temps_docker_capture::FakeDocker::start().await.unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let secrets = root.path().join("app-2");
+        std::fs::create_dir(&secrets).unwrap();
+
+        drop(CreatedContainerCleanup::new(
+            Arc::new(fake.docker()),
+            Some(secrets.clone()),
+        ));
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        assert!(!secrets.exists());
+        assert!(
+            fake.calls().is_empty(),
+            "no container to remove: {:?}",
+            fake.calls()
+        );
+    }
+}

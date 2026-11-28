@@ -70,6 +70,27 @@ pub fn engine_dial_address(
     )
 }
 
+/// Where the control plane dials a service on its own daemon, with the rule
+/// that chose it (`source` is `ContainerNetwork` when it is the container
+/// over the Temps network).
+pub fn control_plane_dial(
+    stored_host: &str,
+    stored_port: u16,
+    container_name: &str,
+    internal_port: u16,
+) -> temps_core::managed_service_address::ManagedServiceDialTarget {
+    control_plane_dial_target(
+        temps_core::runtime::execution_environment_compatibility(),
+        stored_host,
+        stored_port,
+        None,
+        Some(&ContainerEndpoint {
+            name: container_name.to_string(),
+            port: internal_port,
+        }),
+    )
+}
+
 /// [`engine_dial_address`] for callers that hold ports as numbers.
 pub fn control_plane_endpoint(
     stored_host: &str,

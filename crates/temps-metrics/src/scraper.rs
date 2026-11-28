@@ -403,7 +403,17 @@ impl MetricsScraper {
                             &service,
                             container_endpoints.as_deref(),
                             execution_environment,
-                        ),
+                        )
+                        .await
+                        .map_err(|reason| {
+                            warn!(
+                                service_id,
+                                service_type,
+                                "MetricsScraper: the container address could not be confirmed \
+                                 ({reason}); skipping scrape rather than sending credentials to \
+                                 a name the shared network resolves"
+                            );
+                        })?,
                         Err(node_id) => {
                             // Dialling the stored loopback host would reach
                             // the control plane, and possibly an unrelated
@@ -593,17 +603,22 @@ fn use_worker_host(params: &mut ServiceParams, data_address: &str) {
 ///
 /// Its stored loopback `host` and published `port` are an address only for a
 /// process sharing the Docker host's network namespace. A containerized
-/// control plane connects by container name on the engine's own port instead
-/// (see [`temps_core::managed_service_address`]); a native one keeps the
-/// stored address, as does a host the operator set explicitly.
-fn use_container_endpoint(
+/// control plane connects over the network it shares with the container, on
+/// the engine's own port, at the address the daemon confirms for the
+/// container ([`ContainerEndpointResolver::confirmed_address`]): never at
+/// the name, which that network's DNS resolves for any endpoint, since the
+/// scrape carries the service's credentials. A native control plane keeps
+/// the stored address, as does a host the operator set explicitly.
+///
+/// An error, and no scrape, when the address cannot be confirmed.
+async fn use_container_endpoint(
     params: &mut ServiceParams,
     service: &external_services::Model,
     endpoints: Option<&dyn ContainerEndpointResolver>,
     execution_environment: ExecutionEnvironment,
-) {
+) -> Result<(), String> {
     let Some(endpoints) = endpoints else {
-        return;
+        return Ok(());
     };
     let mut parameters = serde_json::Value::Object(
         params
@@ -621,13 +636,21 @@ fn use_container_endpoint(
         HostForm::UrlAuthority,
     );
     if source != DialTargetSource::ContainerNetwork {
-        return;
+        return Ok(());
     }
-    for key in ["host", "port"] {
-        if let Some(value) = parameters.get(key) {
-            params.insert(key.to_string(), value.clone());
-        }
-    }
+    let Some(container) = container else {
+        return Ok(());
+    };
+    let address = endpoints.confirmed_address(&container).await?;
+    params.insert(
+        "host".to_string(),
+        serde_json::Value::String(temps_core::node_address::url_host(&address.to_string())),
+    );
+    params.insert(
+        "port".to_string(),
+        serde_json::Value::String(container.port.to_string()),
+    );
+    Ok(())
 }
 
 /// Scrape an HA (cluster-topology) service at its current primary.
@@ -1948,10 +1971,23 @@ mod tests {
         }
     }
 
-    /// Names containers the way the engines do, without the providers layer.
+    /// Names containers the way the engines do, without the providers layer,
+    /// and confirms `postgres-orders` at 10.213.0.21; any other container is
+    /// unknown to its daemon.
     struct PrefixedContainers;
 
+    #[async_trait::async_trait]
     impl ContainerEndpointResolver for PrefixedContainers {
+        async fn confirmed_address(
+            &self,
+            container: &temps_core::managed_service_address::ContainerEndpoint,
+        ) -> Result<std::net::IpAddr, String> {
+            match container.name.as_str() {
+                "postgres-orders" => Ok("10.213.0.21".parse().unwrap()),
+                other => Err(format!("no container named {other}")),
+            }
+        }
+
         fn container_endpoint(
             &self,
             service_type: &str,
@@ -1979,10 +2015,11 @@ mod tests {
 
     /// Regression: a control plane running in a container dialled the stored
     /// `localhost:<published port>`, which is its own loopback, and never
-    /// reached a service on its own Docker daemon. It must connect by
-    /// container name on the engine's port, over the network they share.
-    #[test]
-    fn containerized_control_plane_scrapes_a_local_service_by_container_name() {
+    /// reached a service on its own Docker daemon. It connects over the
+    /// network they share, on the engine's port, at the address the daemon
+    /// confirms for the container, never at its name.
+    #[tokio::test]
+    async fn containerized_control_plane_scrapes_a_local_service_at_its_confirmed_address() {
         let service = standalone_service(21, "postgres", "orders");
         let mut p = params(&[
             ("host", "localhost"),
@@ -1997,16 +2034,38 @@ mod tests {
             &service,
             Some(&PrefixedContainers),
             ExecutionEnvironment::Docker,
-        );
+        )
+        .await
+        .unwrap();
 
         assert_eq!(
             build_connection_string(&service, &p),
-            Ok("postgresql://postgres:pw@postgres-orders:5432/app".to_string())
+            Ok("postgresql://postgres:pw@10.213.0.21:5432/app".to_string())
         );
     }
 
-    #[test]
-    fn native_control_plane_keeps_scraping_the_stored_loopback_address() {
+    /// No scrape, and so no credentials sent, when the daemon cannot confirm
+    /// the container.
+    #[tokio::test]
+    async fn an_unconfirmed_container_address_skips_the_scrape() {
+        let service = standalone_service(25, "redis", "gone");
+        let mut p = params(&[("host", "localhost"), ("port", "7043")]);
+
+        let error = use_container_endpoint(
+            &mut p,
+            &service,
+            Some(&PrefixedContainers),
+            ExecutionEnvironment::Docker,
+        )
+        .await
+        .unwrap_err();
+
+        assert!(error.contains("redis-gone"), "{error}");
+        assert_eq!(param_str(&p, "host"), "localhost");
+    }
+
+    #[tokio::test]
+    async fn native_control_plane_keeps_scraping_the_stored_loopback_address() {
         let service = standalone_service(22, "redis", "cache");
         let mut p = params(&[("host", "localhost"), ("port", "7043")]);
 
@@ -2015,7 +2074,9 @@ mod tests {
             &service,
             Some(&PrefixedContainers),
             ExecutionEnvironment::Host,
-        );
+        )
+        .await
+        .unwrap();
 
         assert_eq!(
             build_connection_string(&service, &p),
@@ -2023,8 +2084,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn container_endpoint_keeps_an_explicit_host_and_unknown_engines() {
+    #[tokio::test]
+    async fn container_endpoint_keeps_an_explicit_host_and_unknown_engines() {
         let explicit_service = standalone_service(23, "redis", "cache");
         let mut explicit = params(&[("host", "db.internal"), ("port", "7043")]);
         use_container_endpoint(
@@ -2032,7 +2093,9 @@ mod tests {
             &explicit_service,
             Some(&PrefixedContainers),
             ExecutionEnvironment::Docker,
-        );
+        )
+        .await
+        .unwrap();
         assert_eq!(param_str(&explicit, "host"), "db.internal");
         assert_eq!(param_str(&explicit, "port"), "7043");
 
@@ -2048,7 +2111,9 @@ mod tests {
                 &unknown_service,
                 resolver,
                 ExecutionEnvironment::Docker,
-            );
+            )
+            .await
+            .unwrap();
             assert_eq!(param_str(&p, "host"), "localhost");
             assert_eq!(param_str(&p, "port"), "33061");
         }

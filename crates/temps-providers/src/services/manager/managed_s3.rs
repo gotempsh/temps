@@ -338,7 +338,8 @@ impl ExternalServiceManager {
             ManagedS3Error::Admin { .. }
             | ManagedS3Error::NotReady { .. }
             | ManagedS3Error::Docker { .. }
-            | ManagedS3Error::Mirror { .. } => ExternalServiceError::InternalError {
+            | ManagedS3Error::Mirror { .. }
+            | ManagedS3Error::AddressUnconfirmed { .. } => ExternalServiceError::InternalError {
                 reason: format!(
                     "Managed S3 operation failed for service {}: {}",
                     service_id, error

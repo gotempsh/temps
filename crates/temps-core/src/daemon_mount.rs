@@ -41,8 +41,15 @@ const VOLUME_SUBPATH_API_VERSION: (u32, u32) = (1, 45);
 pub enum OwnMountSource {
     /// Bound from this path on the daemon's host.
     HostPath(PathBuf),
-    /// A named volume.
+    /// A named volume, mounted from its root.
     Volume(String),
+    /// A directory of a named volume (`--mount ...,volume-subpath=`): this
+    /// container sees `subpath` of `volume` at the mount's destination.
+    VolumeDirectory { volume: String, subpath: String },
+    /// A mount the daemon cannot give to another container (tmpfs, image,
+    /// pipe). Kept so a path under it is refused, rather than translated
+    /// through a mount further out that it hides.
+    Unsupported { kind: String },
 }
 
 /// One mount of this process's own container, as the daemon reports it.
@@ -51,6 +58,8 @@ pub struct OwnMount {
     /// Where it is mounted inside this container.
     pub destination: PathBuf,
     pub source: OwnMountSource,
+    /// This container has it read-only. A workload must not get it writable.
+    pub read_only: bool,
 }
 
 /// What the daemon can see of this process's filesystem.
@@ -117,6 +126,25 @@ pub enum DaemonMountError {
     RelativePath { path: String },
 
     #[error(
+        "Cannot mount '{path}' into a workload: the path contains '..', so the directory the \
+         daemon would mount can differ from the one Temps prepared. Use a path without '..' \
+         (check TEMPS_DATA_DIR)"
+    )]
+    ParentComponent { path: String },
+
+    #[error(
+        "Cannot mount '{path}' into a workload: it is on the {kind} mount at '{destination}' of \
+         Temps' container '{container}', which the Docker daemon cannot give to another \
+         container. Remove that mount, or make it a named volume or a host directory"
+    )]
+    UnsupportedMount {
+        path: String,
+        destination: String,
+        kind: String,
+        container: String,
+    },
+
+    #[error(
         "Cannot mount '{path}' into a workload: Temps runs in container '{container}' and that \
          path is in the container's own filesystem, which the Docker daemon cannot mount. Mount \
          a named volume or a host directory at a parent of '{path}' in the Temps container \
@@ -145,15 +173,69 @@ pub enum DaemonMountError {
     #[error("Failed to inspect Temps' own container '{container}': {reason}")]
     InspectFailed { container: String, reason: String },
 
+    #[error(
+        "Cannot mount '{path}' into a workload: resolving the links in it inside Temps' \
+         container failed: {reason}"
+    )]
+    Unresolvable { path: String, reason: String },
+
+    #[error(
+        "Cannot mount '{path}' writable into a workload: it is on the mount at '{destination}', \
+         which Temps' container '{container}' has read-only, and a workload must not get more \
+         access to it than Temps has. Mount that directory read-write into the Temps container, \
+         or use a directory that is"
+    )]
+    ReadOnlyMount {
+        path: String,
+        destination: String,
+        container: String,
+    },
+
+    #[error(
+        "Cannot mount '{path}' into a workload: Temps' container '{container}' has a separate \
+         mount at '{nested}' inside it, which one mount of '{path}' cannot carry, so the workload \
+         would see different files there than Temps does. Remove the mount at '{nested}', or use \
+         a directory with no mount inside it"
+    )]
+    NestedMount {
+        path: String,
+        nested: String,
+        container: String,
+    },
+
     #[error("Failed to read the Docker daemon version: {reason}")]
     VersionFailed { reason: String },
 }
 
 impl DaemonFilesystemView {
-    /// What to give the daemon so a workload sees `path`.
+    /// What to give the daemon so a workload sees `path`, read-only.
     pub fn resolve(&self, path: &Path) -> Result<DaemonMountSource, DaemonMountError> {
+        self.resolve_with_access(path, false)
+    }
+
+    /// What to give the daemon so a workload sees `path` and may write to
+    /// it: refused when this container itself has it read-only.
+    pub fn resolve_writable(&self, path: &Path) -> Result<DaemonMountSource, DaemonMountError> {
+        self.resolve_with_access(path, true)
+    }
+
+    fn resolve_with_access(
+        &self,
+        path: &Path,
+        writable: bool,
+    ) -> Result<DaemonMountSource, DaemonMountError> {
         if !path.is_absolute() {
             return Err(DaemonMountError::RelativePath {
+                path: path.display().to_string(),
+            });
+        }
+        // `..` is resolved by the filesystem but not by prefix matching, so
+        // the translated directory could differ from the one on disk.
+        if path
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
+        {
+            return Err(DaemonMountError::ParentComponent {
                 path: path.display().to_string(),
             });
         }
@@ -181,25 +263,64 @@ impl DaemonFilesystemView {
                 container: container.clone(),
             });
         };
-        match &mount.source {
-            OwnMountSource::HostPath(host_path) => {
-                Ok(DaemonMountSource::HostPath(host_path.join(remainder)))
-            }
-            OwnMountSource::Volume(volume) => {
-                let subpath = volume_subpath(remainder);
-                if subpath.is_some() && !volume_subpath_supported {
-                    return Err(DaemonMountError::VolumeSubpathUnsupported {
-                        path: path.display().to_string(),
-                        volume: volume.clone(),
-                        api_version: api_version.clone(),
-                    });
-                }
-                Ok(DaemonMountSource::VolumeSubpath {
-                    volume: volume.clone(),
-                    subpath,
-                })
-            }
+        // A mount of this container beneath the path shadows part of it here;
+        // the daemon would give the workload what is underneath instead,
+        // with the outer mount's access.
+        if let Some(nested) = mounts
+            .iter()
+            .find(|other| other.destination != path && other.destination.starts_with(path))
+        {
+            return Err(DaemonMountError::NestedMount {
+                path: path.display().to_string(),
+                nested: nested.destination.display().to_string(),
+                container: container.clone(),
+            });
         }
+        if writable && mount.read_only {
+            return Err(DaemonMountError::ReadOnlyMount {
+                path: path.display().to_string(),
+                destination: mount.destination.display().to_string(),
+                container: container.clone(),
+            });
+        }
+        let (volume, subpath) = match &mount.source {
+            OwnMountSource::HostPath(host_path) => {
+                return Ok(DaemonMountSource::HostPath(host_path.join(remainder)));
+            }
+            OwnMountSource::Unsupported { kind } => {
+                return Err(DaemonMountError::UnsupportedMount {
+                    path: path.display().to_string(),
+                    destination: mount.destination.display().to_string(),
+                    kind: kind.clone(),
+                    container: container.clone(),
+                });
+            }
+            OwnMountSource::Volume(volume) => (volume, volume_subpath(remainder)),
+            // This container sees only `own` of the volume: the workload's
+            // directory is inside it.
+            OwnMountSource::VolumeDirectory {
+                volume,
+                subpath: own,
+            } => {
+                let within = volume_subpath(remainder);
+                let joined = match within {
+                    Some(within) => format!("{}/{}", own.trim_matches('/'), within),
+                    None => own.trim_matches('/').to_string(),
+                };
+                (volume, (!joined.is_empty()).then_some(joined))
+            }
+        };
+        if subpath.is_some() && !volume_subpath_supported {
+            return Err(DaemonMountError::VolumeSubpathUnsupported {
+                path: path.display().to_string(),
+                volume: volume.clone(),
+                api_version: api_version.clone(),
+            });
+        }
+        Ok(DaemonMountSource::VolumeSubpath {
+            volume: volume.clone(),
+            subpath,
+        })
     }
 }
 
@@ -225,14 +346,41 @@ fn volume_subpath(remainder: &Path) -> Option<String> {
 /// `<docker root>/containers/<id>/`, which makes the ID readable from inside
 /// under both cgroup versions (cgroup v2 hides it from `/proc/self/cgroup`).
 fn container_id_from_mountinfo(mountinfo: &str) -> Option<String> {
-    mountinfo.lines().find_map(|line| {
-        // Field 4 is the root of the mount within its filesystem.
-        let root = line.split_whitespace().nth(3)?;
-        let (_, after) = root.split_once("/containers/")?;
-        let id = after.split('/').next()?;
+    // Only those three files identify the container: any other mount (a bind
+    // of another container's log directory, say) can have a root under some
+    // `/containers/<id>/` too. Each must be mounted at its `/etc` path from
+    // the file of the same name, and all of them must agree.
+    const IDENTITY_FILES: [&str; 3] = ["hostname", "hosts", "resolv.conf"];
+    let mut found: Option<String> = None;
+    for line in mountinfo.lines() {
+        let mut fields = line.split_whitespace();
+        // Field 4 is the root of the mount within its filesystem, field 5
+        // where it is mounted.
+        let (Some(root), Some(mount_point)) = (fields.nth(3), fields.next()) else {
+            continue;
+        };
+        let Some(file) = mount_point.strip_prefix("/etc/") else {
+            continue;
+        };
+        if !IDENTITY_FILES.contains(&file) {
+            continue;
+        }
+        let Some((_, after)) = root.rsplit_once("/containers/") else {
+            continue;
+        };
+        let Some((id, root_file)) = after.split_once('/') else {
+            continue;
+        };
         let is_container_id = id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit());
-        is_container_id.then(|| id.to_string())
-    })
+        if !is_container_id || root_file != file {
+            continue;
+        }
+        match &found {
+            Some(previous) if previous != id => return None,
+            _ => found = Some(id.to_string()),
+        }
+    }
+    found
 }
 
 /// Whether `api_version` (`"1.45"`) accepts a volume subpath. An unreadable
@@ -250,48 +398,137 @@ fn supports_volume_subpath(api_version: &str) -> bool {
     }
 }
 
-/// The mounts of an inspected container that the daemon can mount again.
-fn own_mounts(mounts: Vec<bollard::models::MountPoint>) -> Vec<OwnMount> {
-    mounts
+/// The mounts of an inspected container, as sources the daemon can mount
+/// again or as boundaries it cannot.
+///
+/// `mounts` is the container's `Mounts`; `requested` its `HostConfig.Mounts`,
+/// which alone records a volume mounted from a subdirectory; `tmpfs` its
+/// `HostConfig.Tmpfs` targets, which `Mounts` does not list.
+fn own_mounts(
+    mounts: Vec<bollard::models::MountPoint>,
+    requested: &[bollard::models::Mount],
+    tmpfs: &[String],
+) -> Vec<OwnMount> {
+    let requested_subpath = |destination: &Path| -> Option<String> {
+        requested
+            .iter()
+            .filter(|mount| mount.typ == Some(MountType::VOLUME))
+            .find(|mount| mount.target.as_deref().map(Path::new) == Some(destination))
+            .and_then(|mount| mount.volume_options.as_ref()?.subpath.clone())
+            .map(|subpath| subpath.trim_matches('/').to_string())
+            .filter(|subpath| !subpath.is_empty())
+    };
+    let mut own: Vec<OwnMount> = mounts
         .into_iter()
         .filter_map(|mount| {
             let destination = PathBuf::from(mount.destination?);
             let source = match mount.typ.as_deref() {
                 Some("bind") => OwnMountSource::HostPath(PathBuf::from(mount.source?)),
-                Some("volume") => OwnMountSource::Volume(mount.name?),
-                // tmpfs, image and pipe mounts cannot be given to a workload.
-                _ => return None,
+                Some("volume") => {
+                    let volume = mount.name?;
+                    match requested_subpath(&destination) {
+                        Some(subpath) => OwnMountSource::VolumeDirectory { volume, subpath },
+                        None => OwnMountSource::Volume(volume),
+                    }
+                }
+                // tmpfs, image and pipe mounts cannot be given to a workload,
+                // but they still hide whatever lies under them.
+                other => OwnMountSource::Unsupported {
+                    kind: other.unwrap_or("unknown").to_string(),
+                },
             };
             Some(OwnMount {
                 destination,
                 source,
+                read_only: mount.rw == Some(false),
             })
         })
-        .collect()
+        .collect();
+    for target in tmpfs {
+        let destination = PathBuf::from(target);
+        if !own.iter().any(|mount| mount.destination == destination) {
+            own.push(OwnMount {
+                destination,
+                source: OwnMountSource::Unsupported {
+                    kind: "tmpfs".to_string(),
+                },
+                read_only: false,
+            });
+        }
+    }
+    own
+}
+
+/// `path` with every link resolved in this process's filesystem.
+///
+/// The daemon resolves a bind source in its own filesystem, so a link the
+/// path crosses (an absolute one above all) can lead it somewhere else than
+/// the directory this process prepared. Resolving links here first means the
+/// translated path names the real directory, or is refused when that is on
+/// no mount the daemon can see. A part that does not exist yet holds no link
+/// and is kept as it is; a link whose target does not exist here is refused,
+/// since the daemon could find its target on the host.
+fn canonical_path(path: &Path) -> std::io::Result<PathBuf> {
+    let mut existing = path;
+    let mut missing = Vec::new();
+    loop {
+        match std::fs::canonicalize(existing) {
+            Ok(canonical) => {
+                return Ok(missing
+                    .iter()
+                    .rev()
+                    .fold(canonical, |joined, part| joined.join(part)));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                // `canonicalize` answers NotFound for a link whose target is
+                // missing too; that link is there, and must not be kept as a
+                // name the daemon would follow on its own filesystem.
+                if std::fs::symlink_metadata(existing).is_ok() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        format!(
+                            "'{}' is a link whose target does not exist in this container",
+                            existing.display()
+                        ),
+                    ));
+                }
+                let (Some(parent), Some(name)) = (existing.parent(), existing.file_name()) else {
+                    return Err(error);
+                };
+                missing.push(name.to_owned());
+                existing = parent;
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 async fn discover_container_view(
     docker: &Docker,
 ) -> Result<DaemonFilesystemView, DaemonMountError> {
-    let from_mountinfo = tokio::fs::read_to_string("/proc/self/mountinfo")
+    // Only the mount table identifies this container: Docker bind-mounts its
+    // own `hostname`, `hosts` and `resolv.conf` files from the container's
+    // directory, which is named by its full ID. A hostname is not an
+    // identity: an operator can set it to anything, including another
+    // container's name or short ID, whose mounts would then be used.
+    let mountinfo = tokio::fs::read_to_string("/proc/self/mountinfo")
         .await
-        .ok()
-        .and_then(|mountinfo| container_id_from_mountinfo(&mountinfo));
-    // A container's hostname defaults to its short ID; an operator can set
-    // another, in which case only the mount table identifies the container.
-    // Read from the file Docker writes rather than the environment: this is
-    // the container's identity, not configuration.
-    let from_hostname = match from_mountinfo {
-        Some(_) => None,
-        None => tokio::fs::read_to_string("/etc/hostname")
-            .await
-            .ok()
-            .map(|hostname| hostname.trim().to_string())
-            .filter(|hostname| !hostname.is_empty()),
-    };
-    let Some(container) = from_mountinfo.or(from_hostname) else {
+        .map_err(|error| DaemonMountError::OwnContainerUnknown {
+            reason: format!("/proc/self/mountinfo could not be read: {error}"),
+        })?;
+    container_view_from_mountinfo(docker, &mountinfo).await
+}
+
+/// [`discover_container_view`] for this process's mount table `mountinfo`.
+async fn container_view_from_mountinfo(
+    docker: &Docker,
+    mountinfo: &str,
+) -> Result<DaemonFilesystemView, DaemonMountError> {
+    let Some(container) = container_id_from_mountinfo(mountinfo) else {
         return Err(DaemonMountError::OwnContainerUnknown {
-            reason: "/proc/self/mountinfo names no Docker container and /etc/hostname is empty"
+            reason: "/proc/self/mountinfo shows no file Docker mounts from a container's \
+                     directory (/containers/<id>/hostname, hosts or resolv.conf), so this is \
+                     not a Docker container Temps can identify"
                 .to_string(),
         });
     };
@@ -318,7 +555,15 @@ async fn discover_container_view(
             .map(|name| name.trim_start_matches('/').to_string())
             .filter(|name| !name.is_empty())
             .unwrap_or(container),
-        mounts: own_mounts(inspected.mounts.unwrap_or_default()),
+        mounts: {
+            let host_config = inspected.host_config.unwrap_or_default();
+            let tmpfs: Vec<String> = host_config.tmpfs.unwrap_or_default().into_keys().collect();
+            own_mounts(
+                inspected.mounts.unwrap_or_default(),
+                &host_config.mounts.unwrap_or_default(),
+                &tmpfs,
+            )
+        },
         volume_subpath_supported: supports_volume_subpath(&api_version),
         api_version,
     })
@@ -370,6 +615,19 @@ impl DaemonMounts {
         Self::with_view(DaemonFilesystemView::Shared)
     }
 
+    /// Whether a path the daemon reports (a container's mount source) is
+    /// also this process's path: true only for a native process, whose
+    /// filesystem the daemon shares. A containerized process sees the
+    /// daemon's host only through its own mounts, often at other paths.
+    pub fn daemon_paths_are_local(&self) -> bool {
+        match self.view.get() {
+            Some(view) => matches!(view, DaemonFilesystemView::Shared),
+            None => {
+                self.execution_environment == ExecutionEnvironment::Host || self.docker.is_none()
+            }
+        }
+    }
+
     async fn view(&self) -> Result<&DaemonFilesystemView, DaemonMountError> {
         self.view
             .get_or_try_init(|| async {
@@ -384,8 +642,48 @@ impl DaemonMounts {
     }
 
     /// What to give the daemon so a workload sees `path` of this process.
+    ///
+    /// In a container, links in `path` are resolved here first
+    /// ([`canonical_path`]), since the daemon would follow them in its own
+    /// filesystem.
     pub async fn resolve(&self, path: &Path) -> Result<DaemonMountSource, DaemonMountError> {
-        self.view().await?.resolve(path)
+        self.resolve_with_access(path, false).await
+    }
+
+    /// [`Self::resolve`] for a workload that writes to `path`: refused when
+    /// this container itself has it read-only.
+    pub async fn resolve_writable(
+        &self,
+        path: &Path,
+    ) -> Result<DaemonMountSource, DaemonMountError> {
+        self.resolve_with_access(path, true).await
+    }
+
+    async fn resolve_with_access(
+        &self,
+        path: &Path,
+        writable: bool,
+    ) -> Result<DaemonMountSource, DaemonMountError> {
+        let view = self.view().await?;
+        let checked_lexically = !path.is_absolute()
+            || path
+                .components()
+                .any(|component| matches!(component, Component::ParentDir));
+        if matches!(view, DaemonFilesystemView::Shared) || checked_lexically {
+            return view.resolve_with_access(path, writable);
+        }
+        let owned = path.to_path_buf();
+        let canonical = tokio::task::spawn_blocking(move || canonical_path(&owned))
+            .await
+            .map_err(|error| DaemonMountError::Unresolvable {
+                path: path.display().to_string(),
+                reason: error.to_string(),
+            })?
+            .map_err(|error| DaemonMountError::Unresolvable {
+                path: path.display().to_string(),
+                reason: error.to_string(),
+            })?;
+        view.resolve_with_access(&canonical, writable)
     }
 }
 
@@ -406,6 +704,7 @@ mod tests {
         OwnMount {
             destination: PathBuf::from(destination),
             source: OwnMountSource::Volume(name.to_string()),
+            read_only: false,
         }
     }
 
@@ -413,6 +712,7 @@ mod tests {
         OwnMount {
             destination: PathBuf::from(destination),
             source: OwnMountSource::HostPath(PathBuf::from(host_path)),
+            read_only: false,
         }
     }
 
@@ -570,6 +870,34 @@ mod tests {
     }
 
     #[test]
+    fn test_another_containers_directory_mounted_elsewhere_does_not_identify_this_one() {
+        let other = "1111111111111111111111111111111111111111111111111111111111111111";
+        let own = "2222222222222222222222222222222222222222222222222222222222222222";
+        let mountinfo = format!(
+            "1200 1199 8:1 /var/lib/docker/containers/{other} /logs ro - ext4 /dev/sda1 rw\n\
+             1211 1200 8:1 /var/lib/docker/containers/{own}/resolv.conf /etc/resolv.conf rw - ext4 /dev/sda1 rw\n\
+             1212 1200 8:1 /var/lib/docker/containers/{own}/hostname /etc/hostname rw - ext4 /dev/sda1 rw\n"
+        );
+
+        assert_eq!(
+            container_id_from_mountinfo(&mountinfo).as_deref(),
+            Some(own)
+        );
+    }
+
+    #[test]
+    fn test_identity_files_naming_two_containers_identify_none() {
+        let first = "1111111111111111111111111111111111111111111111111111111111111111";
+        let second = "2222222222222222222222222222222222222222222222222222222222222222";
+        let mountinfo = format!(
+            "1211 1200 8:1 /var/lib/docker/containers/{first}/hostname /etc/hostname rw - ext4 /dev/sda1 rw\n\
+             1212 1200 8:1 /var/lib/docker/containers/{second}/hosts /etc/hosts rw - ext4 /dev/sda1 rw\n"
+        );
+
+        assert_eq!(container_id_from_mountinfo(&mountinfo), None);
+    }
+
+    #[test]
     fn test_mount_table_without_a_container_names_none() {
         let mountinfo = "25 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw\n\
                          26 25 8:1 /var/lib/containers/short/hostname /etc/hostname rw - ext4 /dev/sda1 rw\n";
@@ -577,36 +905,165 @@ mod tests {
         assert_eq!(container_id_from_mountinfo(mountinfo), None);
     }
 
+    fn tmpfs(destination: &str) -> OwnMount {
+        OwnMount {
+            destination: PathBuf::from(destination),
+            source: OwnMountSource::Unsupported {
+                kind: "tmpfs".to_string(),
+            },
+            read_only: false,
+        }
+    }
+
     #[test]
-    fn test_own_mounts_keep_only_binds_and_named_volumes() {
-        let mounts = own_mounts(vec![
-            bollard::models::MountPoint {
-                typ: Some("volume".to_string()),
-                name: Some("temps_data".to_string()),
-                source: Some("/var/lib/docker/volumes/temps_data/_data".to_string()),
-                destination: Some("/app/data".to_string()),
-                ..Default::default()
-            },
-            bollard::models::MountPoint {
-                typ: Some("bind".to_string()),
-                source: Some("/var/run/docker.sock".to_string()),
-                destination: Some("/var/run/docker.sock".to_string()),
-                ..Default::default()
-            },
-            bollard::models::MountPoint {
-                typ: Some("tmpfs".to_string()),
-                destination: Some("/tmp".to_string()),
-                ..Default::default()
-            },
-        ]);
+    fn test_own_mounts_keep_binds_volumes_and_unsupported_boundaries() {
+        let mounts = own_mounts(
+            vec![
+                bollard::models::MountPoint {
+                    typ: Some("volume".to_string()),
+                    name: Some("temps_data".to_string()),
+                    source: Some("/var/lib/docker/volumes/temps_data/_data".to_string()),
+                    destination: Some("/app/data".to_string()),
+                    ..Default::default()
+                },
+                bollard::models::MountPoint {
+                    typ: Some("bind".to_string()),
+                    source: Some("/var/run/docker.sock".to_string()),
+                    destination: Some("/var/run/docker.sock".to_string()),
+                    ..Default::default()
+                },
+                bollard::models::MountPoint {
+                    typ: Some("tmpfs".to_string()),
+                    destination: Some("/app/data/scratch".to_string()),
+                    ..Default::default()
+                },
+            ],
+            &[],
+            &["/run/cache".to_string()],
+        );
 
         assert_eq!(
             mounts,
             vec![
                 volume("/app/data", "temps_data"),
                 bind("/var/run/docker.sock", "/var/run/docker.sock"),
+                tmpfs("/app/data/scratch"),
+                tmpfs("/run/cache"),
             ]
         );
+    }
+
+    #[test]
+    fn test_own_volume_mounted_from_a_subdirectory_keeps_it() {
+        let mounts = own_mounts(
+            vec![bollard::models::MountPoint {
+                typ: Some("volume".to_string()),
+                name: Some("shared".to_string()),
+                destination: Some("/app/data".to_string()),
+                ..Default::default()
+            }],
+            &[Mount {
+                typ: Some(MountType::VOLUME),
+                source: Some("shared".to_string()),
+                target: Some("/app/data".to_string()),
+                volume_options: Some(MountVolumeOptions {
+                    subpath: Some("install-a/".to_string()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }],
+            &[],
+        );
+
+        assert_eq!(
+            mounts,
+            vec![OwnMount {
+                destination: PathBuf::from("/app/data"),
+                source: OwnMountSource::VolumeDirectory {
+                    volume: "shared".to_string(),
+                    subpath: "install-a".to_string(),
+                },
+                read_only: false,
+            }]
+        );
+    }
+
+    #[test]
+    fn test_path_in_a_volume_directory_is_prefixed_with_that_directory() {
+        let view = container_view(
+            vec![OwnMount {
+                destination: PathBuf::from("/app/data"),
+                source: OwnMountSource::VolumeDirectory {
+                    volume: "shared".to_string(),
+                    subpath: "install-a".to_string(),
+                },
+                read_only: false,
+            }],
+            "1.47",
+        );
+
+        assert_eq!(
+            view.resolve(Path::new("/app/data/sandbox-workspaces/run-1"))
+                .unwrap(),
+            DaemonMountSource::VolumeSubpath {
+                volume: "shared".to_string(),
+                subpath: Some("install-a/sandbox-workspaces/run-1".to_string()),
+            }
+        );
+        // The mount point itself is the volume directory, not the root.
+        assert_eq!(
+            view.resolve(Path::new("/app/data")).unwrap(),
+            DaemonMountSource::VolumeSubpath {
+                volume: "shared".to_string(),
+                subpath: Some("install-a".to_string()),
+            }
+        );
+    }
+
+    #[test]
+    fn test_a_nested_tmpfs_hides_the_volume_and_is_refused() {
+        let view = container_view(
+            vec![
+                volume("/app/data", "temps_data"),
+                tmpfs("/app/data/sandbox-workspaces"),
+            ],
+            "1.47",
+        );
+
+        let error = view
+            .resolve(Path::new("/app/data/sandbox-workspaces/run-1"))
+            .unwrap_err();
+
+        assert!(
+            matches!(error, DaemonMountError::UnsupportedMount { .. }),
+            "{error}"
+        );
+        let message = error.to_string();
+        assert!(
+            message.contains("/app/data/sandbox-workspaces"),
+            "{message}"
+        );
+        assert!(message.contains("tmpfs"), "{message}");
+        // Elsewhere on the volume still translates.
+        assert!(view.resolve(Path::new("/app/data/other")).is_ok());
+    }
+
+    #[test]
+    fn test_a_parent_component_is_refused_before_translation() {
+        let view = container_view(vec![volume("/app/data", "temps_data")], "1.47");
+
+        let error = view
+            .resolve(Path::new("/app/data/old/../current/run-1"))
+            .unwrap_err();
+
+        assert!(
+            matches!(error, DaemonMountError::ParentComponent { .. }),
+            "{error}"
+        );
+        assert!(matches!(
+            DaemonFilesystemView::Shared.resolve(Path::new("/a/../b")),
+            Err(DaemonMountError::ParentComponent { .. })
+        ));
     }
 
     #[test]
@@ -635,6 +1092,208 @@ mod tests {
         assert_eq!(mount.source.as_deref(), Some("/srv/temps/secrets/web-1"));
         assert_eq!(mount.read_only, Some(true));
         assert!(mount.volume_options.is_none());
+    }
+
+    /// A Temps data directory bound from `/srv/temps`, in a scratch tree.
+    fn bound_data_dir() -> (tempfile::TempDir, PathBuf, DaemonMounts) {
+        let root = tempfile::tempdir().unwrap();
+        let canonical_root = std::fs::canonicalize(root.path()).unwrap();
+        let data = canonical_root.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let mounts = DaemonMounts::with_view(container_view(
+            vec![bind(data.to_str().unwrap(), "/srv/temps")],
+            "1.47",
+        ));
+        (root, data, mounts)
+    }
+
+    #[tokio::test]
+    async fn test_a_link_out_of_the_mount_is_refused_not_followed_by_the_daemon() {
+        let (root, data, mounts) = bound_data_dir();
+        let outside = std::fs::canonicalize(root.path()).unwrap().join("work");
+        std::fs::create_dir_all(outside.join("run-1")).unwrap();
+        std::os::unix::fs::symlink(&outside, data.join("sandbox-workspaces")).unwrap();
+
+        let error = mounts
+            .resolve(&data.join("sandbox-workspaces/run-1"))
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(error, DaemonMountError::NotOnAMount { .. }),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_a_link_within_the_mount_translates_to_its_target() {
+        let (_root, data, mounts) = bound_data_dir();
+        std::fs::create_dir_all(data.join("real/run-1")).unwrap();
+        std::os::unix::fs::symlink(data.join("real"), data.join("sandbox-workspaces")).unwrap();
+
+        let source = mounts
+            .resolve(&data.join("sandbox-workspaces/run-1"))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            source,
+            DaemonMountSource::HostPath(PathBuf::from("/srv/temps/real/run-1"))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_a_dangling_link_is_refused_not_passed_to_the_daemon() {
+        let (_root, data, mounts) = bound_data_dir();
+        // The target exists nowhere here; the daemon could find it on the host.
+        std::os::unix::fs::symlink(
+            "/nonexistent-workspace-target",
+            data.join("sandbox-workspaces"),
+        )
+        .unwrap();
+
+        for path in [
+            data.join("sandbox-workspaces"),
+            data.join("sandbox-workspaces/run-1"),
+        ] {
+            let error = mounts.resolve(&path).await.unwrap_err();
+            assert!(
+                matches!(error, DaemonMountError::Unresolvable { .. }),
+                "{}: {error}",
+                path.display()
+            );
+            assert!(error.to_string().contains("link"), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_a_path_not_created_yet_keeps_its_missing_part() {
+        let (_root, data, mounts) = bound_data_dir();
+
+        let source = mounts.resolve(&data.join("new/child")).await.unwrap();
+
+        assert_eq!(
+            source,
+            DaemonMountSource::HostPath(PathBuf::from("/srv/temps/new/child"))
+        );
+    }
+
+    /// Nothing listens on port 1: reaching Docker fails with `InspectFailed`.
+    fn unreachable_daemon() -> Docker {
+        Docker::connect_with_http("http://127.0.0.1:1", 1, bollard::API_DEFAULT_VERSION).unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_an_unidentified_mount_table_is_refused_before_asking_docker() {
+        // A hostname file mounted from somewhere that is not a Docker
+        // container directory: whatever the hostname says, it is not used.
+        let mountinfo = "1211 1200 8:1 /var/lib/other-runtime/4f3c2b1a0e9d/hostname \
+                         /etc/hostname rw - ext4 /dev/sda1 rw\n";
+
+        let error = container_view_from_mountinfo(&unreachable_daemon(), mountinfo)
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(error, DaemonMountError::OwnContainerUnknown { .. }),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_an_identified_mount_table_asks_docker_for_that_container() {
+        let id = "4f3c2b1a0e9d8c7b6a5f4e3d2c1b0a9f8e7d6c5b4a3f2e1d0c9b8a7f6e5d4c3b";
+        let mountinfo = format!(
+            "1211 1200 8:1 /var/lib/docker/containers/{id}/hostname /etc/hostname rw - ext4 \
+             /dev/sda1 rw\n"
+        );
+
+        let error = container_view_from_mountinfo(&unreachable_daemon(), &mountinfo)
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(&error, DaemonMountError::InspectFailed { container, .. } if container == id),
+            "{error}"
+        );
+    }
+
+    /// A workspace with a separate mount inside it (a read-only config
+    /// directory) cannot be given to a workload as one mount: refused, for
+    /// reading and writing alike, instead of handing over what is under it.
+    #[test]
+    fn test_a_path_with_a_mount_inside_it_is_refused() {
+        let view = container_view(
+            vec![
+                bind("/app/workspace", "/srv/temps/workspace"),
+                OwnMount {
+                    read_only: true,
+                    ..bind("/app/workspace/config", "/srv/temps/config")
+                },
+            ],
+            "1.47",
+        );
+
+        for error in [
+            view.resolve(Path::new("/app/workspace")).unwrap_err(),
+            view.resolve_writable(Path::new("/app/workspace"))
+                .unwrap_err(),
+        ] {
+            assert!(
+                matches!(&error, DaemonMountError::NestedMount { nested, .. }
+                    if nested == "/app/workspace/config"),
+                "{error}"
+            );
+        }
+        // The nested mount itself, and a sibling directory, still resolve.
+        assert_eq!(
+            view.resolve(Path::new("/app/workspace/config")).unwrap(),
+            DaemonMountSource::HostPath(PathBuf::from("/srv/temps/config"))
+        );
+        assert_eq!(
+            view.resolve_writable(Path::new("/app/workspace/src"))
+                .unwrap(),
+            DaemonMountSource::HostPath(PathBuf::from("/srv/temps/workspace/src"))
+        );
+    }
+
+    #[test]
+    fn test_a_read_only_mount_is_refused_for_writing_but_not_for_reading() {
+        let view = container_view(
+            vec![OwnMount {
+                read_only: true,
+                ..bind("/app/config", "/srv/temps/config")
+            }],
+            "1.47",
+        );
+        let path = Path::new("/app/config/workspace");
+
+        let error = view.resolve_writable(path).unwrap_err();
+        assert!(
+            matches!(error, DaemonMountError::ReadOnlyMount { .. }),
+            "{error}"
+        );
+        assert_eq!(
+            view.resolve(path).unwrap(),
+            DaemonMountSource::HostPath(PathBuf::from("/srv/temps/config/workspace"))
+        );
+    }
+
+    #[test]
+    fn test_a_read_only_mount_is_recorded_from_inspect() {
+        let mounts = own_mounts(
+            vec![bollard::models::MountPoint {
+                typ: Some("bind".to_string()),
+                source: Some("/srv/temps/config".to_string()),
+                destination: Some("/app/config".to_string()),
+                rw: Some(false),
+                ..Default::default()
+            }],
+            &[],
+            &[],
+        );
+
+        assert!(mounts[0].read_only);
     }
 
     #[tokio::test]

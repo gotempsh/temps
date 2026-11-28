@@ -143,6 +143,12 @@ pub struct ServiceWorkloadCreateRequest {
     /// The Docker network the container joins (the app network).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network: Option<String>,
+    /// `network` names the sender's Temps app network: join this node's own
+    /// Temps app network instead, whose name can differ (each process takes
+    /// it from its own configuration). Unset, the container joins `network`
+    /// exactly as named. Older agents ignore it and use `network` as named.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub node_app_network: bool,
     /// Replace the running container through the recreate guard (the
     /// confirmed recreate) instead of creating a new one.
     #[serde(default)]
@@ -156,6 +162,7 @@ impl std::fmt::Debug for ServiceWorkloadCreateRequest {
             .field("plan", &self.plan)
             .field("secrets", &self.secrets.keys().collect::<Vec<_>>())
             .field("network", &self.network)
+            .field("node_app_network", &self.node_app_network)
             .field("replace_existing", &self.replace_existing)
             .finish()
     }
@@ -1496,9 +1503,26 @@ mod tests {
             port_mappings: vec![],
             volumes: HashMap::new(),
             network: None,
+            node_app_network: false,
             command: None,
             resource_limits: None,
         }
+    }
+
+    /// The agent swaps in its own Temps app network only when the request
+    /// says `network` is the app network; the flag must reach it, and a
+    /// request without it must read as "join the network as named".
+    #[test]
+    fn the_app_network_flag_crosses_the_wire_only_when_set() {
+        let mut params = create_params(HashMap::new());
+        params.network = Some("private-bridge".to_string());
+        let explicit = serde_json::to_value(&params).unwrap();
+        assert!(explicit.get("node_app_network").is_none(), "{explicit}");
+
+        params.network = Some("temps-docker-workloads".to_string());
+        params.node_app_network = true;
+        let app = serde_json::to_value(&params).unwrap();
+        assert_eq!(app["node_app_network"], serde_json::json!(true));
     }
 
     fn password_env() -> HashMap<String, String> {
@@ -1623,6 +1647,7 @@ mod tests {
                 plan,
                 secrets: Default::default(),
                 network: None,
+                node_app_network: false,
                 replace_existing: false,
             })
             .await;
@@ -1784,6 +1809,7 @@ mod tests {
                 "/var/lib/postgresql".to_string(),
             )]),
             network: Some("temps".to_string()),
+            node_app_network: false,
             command: None,
             resource_limits: None,
         };

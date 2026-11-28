@@ -64,6 +64,68 @@ struct DockerResourceLimits {
 }
 
 impl DockerSandboxProvider {
+    /// Remove a previous sandbox named `container_name` (a leftover from a
+    /// crash), but only one Temps created: a name can also belong to an
+    /// unrelated container on this daemon, which must never be removed for a
+    /// sandbox.
+    async fn remove_previous_sandbox(
+        &self,
+        run_id: i32,
+        container_name: &str,
+    ) -> Result<(), AgentError> {
+        match self
+            .docker
+            .inspect_container(
+                container_name,
+                None::<bollard::query_parameters::InspectContainerOptions>,
+            )
+            .await
+        {
+            Ok(info) => {
+                let managed = info
+                    .config
+                    .as_ref()
+                    .and_then(|c| c.labels.as_ref())
+                    .and_then(|l| l.get(SANDBOX_CONTAINER_LABEL))
+                    .is_some_and(|v| v == "true");
+                if !managed {
+                    return Err(AgentError::SandboxCreationFailed {
+                        run_id,
+                        provider: "docker".into(),
+                        reason: format!(
+                            "refuse to replace unmanaged container {container_name}: it is \
+                             not a Temps sandbox (no {SANDBOX_CONTAINER_LABEL} label)"
+                        ),
+                    });
+                }
+                let id = info.id.as_deref().unwrap_or(container_name);
+                self.docker
+                    .remove_container(
+                        id,
+                        Some(bollard::query_parameters::RemoveContainerOptions {
+                            force: true,
+                            ..Default::default()
+                        }),
+                    )
+                    .await
+                    .map_err(|error| AgentError::SandboxCreationFailed {
+                        run_id,
+                        provider: "docker".into(),
+                        reason: format!("remove previous sandbox {id}: {error}"),
+                    })?;
+            }
+            Err(e) if docker_error_is_not_found(&e) => {}
+            Err(error) => {
+                return Err(AgentError::SandboxCreationFailed {
+                    run_id,
+                    provider: "docker".into(),
+                    reason: format!("inspect previous sandbox {container_name}: {error}"),
+                })
+            }
+        }
+        Ok(())
+    }
+
     pub(super) async fn create_inner(
         &self,
         config: SandboxCreateConfig,
@@ -75,7 +137,7 @@ impl DockerSandboxProvider {
         // sandbox (if any) still in place.
         let workspace = self
             .daemon_mounts
-            .resolve(&config.host_work_dir)
+            .resolve_writable(&config.host_work_dir)
             .await
             .map_err(|error| AgentError::SandboxCreationFailed {
                 run_id: config.run_id,
@@ -190,17 +252,8 @@ impl DockerSandboxProvider {
                 }
             }
         } else {
-            // Remove existing container with the same name if any (leftover from crash)
-            let _ = self
-                .docker
-                .remove_container(
-                    &container_name,
-                    Some(bollard::query_parameters::RemoveContainerOptions {
-                        force: true,
-                        ..Default::default()
-                    }),
-                )
-                .await;
+            self.remove_previous_sandbox(config.run_id, &container_name)
+                .await?;
         }
 
         // Resolve image: per-run override > provider config
@@ -214,6 +267,17 @@ impl DockerSandboxProvider {
         // Nothing has been created yet, so a failure up to here needs no
         // rollback. From the network on, every failure rolls back.
         self.ensure_sandbox_image(image, config.run_id).await?;
+        // A non-root Temps hands the workspace back at teardown with a helper
+        // run from the configured image, never this per-run one. Start its
+        // pull now, in the background, so a host that only ever pulled the
+        // per-run image still has it then.
+        if image != default_image
+            && super::workspace_owner::needs_hand_back(super::workspace_owner::process_owner())
+                .is_some()
+            && self.docker.inspect_image(&default_image).await.is_err()
+        {
+            let _ = self.start_image_pull(&default_image);
+        }
         let (uses_daemon, supports_service_access) =
             self.image_protocols(image, config.run_id).await?;
 
@@ -414,6 +478,13 @@ impl DockerSandboxProvider {
         labels.insert(
             "sh.temps.sandbox.run_id".to_string(),
             config.run_id.to_string(),
+        );
+        // The workspace as this process sees it. The mount's source in an
+        // inspect is the daemon's path, which a containerized Temps cannot
+        // read; a snapshot archives the workspace from here instead.
+        labels.insert(
+            WORKSPACE_PATH_LABEL.to_string(),
+            config.host_work_dir.display().to_string(),
         );
 
         bollard::models::ContainerCreateBody {
@@ -1166,15 +1237,64 @@ mod tests {
         assert_eq!(host["NanoCpus"], 2_000_000_000);
         assert_eq!(host["Memory"], 4_294_967_296_i64);
         assert_eq!(host["MemorySwap"], host["Memory"]);
-        // The leftover sweep runs first, the labelled home volume right
-        // before the container.
+        // The leftover check runs first (nothing is there to remove), the
+        // labelled home volume right before the container.
         assert_eq!(calls[0].path, "/info");
-        assert_eq!(calls[1].method, "DELETE");
-        assert_eq!(calls[1].path, "/containers/temps-sandbox-7105");
+        assert_eq!(calls[1].method, "GET");
+        assert_eq!(calls[1].path, "/containers/temps-sandbox-7105/json");
         let volume = index_of(&calls, "POST", "/volumes/create");
         let failed_at = index_of(&calls, "POST", "/containers/create");
         assert!(volume < failed_at, "{}", describe(&calls));
         assert_rolled_back_after(&calls, "temps-sandbox-7105", failed_at);
+    }
+
+    #[tokio::test]
+    async fn an_unrelated_container_with_the_sandbox_name_is_never_removed() {
+        let (fake, provider) = fake_provider().await;
+        image_present(&fake, json!({}));
+        fake.respond(
+            Method::GET,
+            "/containers/temps-sandbox-7106/json",
+            200,
+            json!({ "Id": "operator-owned", "Config": { "Labels": { "app": "theirs" } } }),
+        );
+
+        let error = provider
+            .create_inner(config(7106, Some("none")))
+            .await
+            .expect_err("an unmanaged container is not replaced");
+        let (_, reason) = creation_failure(error);
+        assert!(
+            reason.contains("refuse to replace unmanaged container"),
+            "{reason}"
+        );
+        let calls = fake.calls();
+        assert!(
+            !calls.iter().any(|call| call.method == "DELETE"),
+            "{}",
+            describe(&calls)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_leftover_sandbox_with_the_name_is_removed_by_its_id() {
+        let (fake, provider) = fake_provider().await;
+        image_present(&fake, json!({}));
+        fake.respond(
+            Method::GET,
+            "/containers/temps-sandbox-7107/json",
+            200,
+            json!({ "Id": "leftover-7107", "Config": { "Labels": { SANDBOX_CONTAINER_LABEL: "true" } } }),
+        );
+        fake.respond(Method::DELETE, "/containers/leftover-7107", 204, json!({}));
+
+        let _ = provider.create_inner(config(7107, Some("none"))).await;
+
+        assert!(
+            any_call(&fake.calls(), "DELETE", "/containers/leftover-7107"),
+            "{}",
+            describe(&fake.calls())
+        );
     }
 
     #[tokio::test]
@@ -1322,6 +1442,7 @@ mod tests {
                 mounts: vec![OwnMount {
                     destination: PathBuf::from("/app/data"),
                     source: OwnMountSource::Volume("temps_data".to_string()),
+                    read_only: false,
                 }],
                 volume_subpath_supported: true,
                 api_version: "1.47".to_string(),

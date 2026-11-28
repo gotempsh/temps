@@ -41,6 +41,7 @@ use futures::StreamExt;
 pub mod data;
 pub mod secrets;
 pub mod shape;
+pub mod staging;
 pub mod volume;
 
 pub use data::{data_container_create_body, data_host_config, DataExtras, DATA_DEFAULT_PIDS_LIMIT};
@@ -271,6 +272,89 @@ enum PreparedSecrets {
     Upload,
 }
 
+/// Owns what a create has made until [`DockerDriver::create`] returns it:
+/// the host secrets directory from the moment it is written, and the
+/// container once Docker has answered with its ID. Dropped while still armed
+/// (the create was cancelled), it deletes the directory at once (no runtime
+/// needed) and removes the container on a spawned task.
+///
+/// A cancel can still beat both: before Docker's create answer arrives (the
+/// container exists but its ID is unknown here), or a runtime shutting down
+/// before the removal task runs. The plane covers those by recreating, never
+/// starting, a pending instance it finds created but not started.
+struct CreatedInstanceCleanup {
+    docker: Docker,
+    container_id: Option<String>,
+    secrets_dir: Option<PathBuf>,
+    armed: bool,
+}
+
+impl CreatedInstanceCleanup {
+    fn new(docker: Docker, secrets_dir: Option<PathBuf>) -> Self {
+        Self {
+            docker,
+            container_id: None,
+            secrets_dir,
+            armed: true,
+        }
+    }
+
+    /// Docker created the container: a cancel from here on removes it too.
+    fn created(&mut self, container_id: &str) {
+        self.container_id = Some(container_id.to_string());
+    }
+
+    /// The container was returned, or already removed on an error path.
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for CreatedInstanceCleanup {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Some(dir) = self.secrets_dir.take() {
+            secrets::remove_secrets_dir(&dir);
+        }
+        let Some(container_id) = self.container_id.take() else {
+            return;
+        };
+        let docker = self.docker.clone();
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            tracing::warn!(
+                container_id,
+                "A cancelled create left container {container_id} and no runtime is left to \
+                 remove it; remove it with `docker rm -f {container_id}`"
+            );
+            return;
+        };
+        runtime.spawn(async move {
+            let removed = docker
+                .remove_container(
+                    &container_id,
+                    Some(RemoveContainerOptions {
+                        force: true,
+                        v: true,
+                        ..Default::default()
+                    }),
+                )
+                .await;
+            if let Err(error) = removed {
+                if !is_not_found(&error) {
+                    tracing::warn!(
+                        container_id,
+                        %error,
+                        "Could not remove the container of a cancelled create; remove it with \
+                         `docker rm -f {container_id}`"
+                    );
+                }
+            }
+        });
+    }
+}
+
 pub struct DockerDriver {
     docker: Docker,
     capabilities: DriverCapabilities,
@@ -303,9 +387,13 @@ impl DockerDriver {
     }
 
     /// Deliver secret files at `/run/secrets` by uploading them into the
-    /// created container through the daemon (same modes and owner as
-    /// [`Self::with_secrets_root`]). For a process whose filesystem the
-    /// daemon cannot see, where a directory written here cannot be bound.
+    /// created container through the daemon: owned by root and readable by
+    /// the image user's group (see [`secrets::secrets_archive`]). For a
+    /// process whose filesystem the daemon cannot see, where a directory
+    /// written here cannot be bound. Unlike the bind of
+    /// [`Self::with_secrets_root`], the files are in the container's
+    /// writable layer: a root workload can change them, and a commit or
+    /// export of the container includes them.
     pub fn with_uploaded_secrets(mut self) -> Self {
         self.secret_delivery = Some(secrets::SecretDelivery::Upload);
         self
@@ -373,7 +461,9 @@ impl DockerDriver {
         spec: &InstanceSpec,
         handle: &InstanceHandle,
     ) -> Result<(), DriverError> {
-        let owner = secrets::container_owner(&self.docker, &handle.id).await;
+        let owner = secrets::container_owner(&self.docker, &handle.id)
+            .await
+            .map_err(|e| Self::secrets_error(spec, e.to_string()))?;
         secrets::upload_secrets(
             &self.docker,
             &handle.id,
@@ -382,6 +472,42 @@ impl DockerDriver {
         )
         .await
         .map_err(|e| Self::secrets_error(spec, e.to_string()))
+    }
+
+    /// Remove a container whose create failed after it was created, and
+    /// return the error to report: `error`, or, when the removal fails too,
+    /// both, since the container then stays behind under its name (holding
+    /// whatever secrets reached it) and a retry conflicts with it.
+    async fn discard_failed_create(
+        &self,
+        handle: &InstanceHandle,
+        error: DriverError,
+    ) -> DriverError {
+        match self.remove(handle, true).await {
+            Ok(()) => error,
+            Err(removal) => {
+                tracing::warn!(
+                    "Container '{}' ({}) stays after its create failed ({}); removing it \
+                     failed: {}",
+                    handle.name,
+                    handle.id,
+                    error,
+                    removal
+                );
+                DriverError::Runtime {
+                    driver: DRIVER.to_string(),
+                    operation: "create",
+                    instance: handle.name.clone(),
+                    reason: format!(
+                        "{error}; removing the half-created container '{}' ({}) also \
+                         failed, so it may stay and a new create under its name conflicts \
+                         with it. Remove it by its ID, which a replacement created under the \
+                         same name does not share: `docker rm -f {}`: {removal}",
+                        handle.name, handle.id, handle.id
+                    ),
+                }
+            }
+        }
     }
 
     /// The secrets directory of instance `name`, when this driver keeps one.
@@ -403,7 +529,29 @@ impl DockerDriver {
         attach: &Attachments,
         binds: Vec<String>,
     ) -> Result<InstanceHandle, DriverError> {
-        let body = container_create_body(spec, attach, binds);
+        self.create_with_mounts(spec, attach, binds, Vec::new())
+            .await
+    }
+
+    /// [`Self::create_with_binds`], with `mounts` added to the container's
+    /// mounts (the volume uploaded secrets go in:
+    /// [`secrets::uploaded_secrets_mount`]).
+    pub async fn create_with_mounts(
+        &self,
+        spec: &InstanceSpec,
+        attach: &Attachments,
+        binds: Vec<String>,
+        mounts: Vec<bollard::models::Mount>,
+    ) -> Result<InstanceHandle, DriverError> {
+        let mut body = container_create_body(spec, attach, binds);
+        if !mounts.is_empty() {
+            if let Some(host_config) = body.host_config.as_mut() {
+                host_config
+                    .mounts
+                    .get_or_insert_with(Vec::new)
+                    .extend(mounts);
+            }
+        }
         self.create_from_body(spec, body).await
     }
 
@@ -592,31 +740,72 @@ impl RuntimeDriver for DockerDriver {
         attach: &Attachments,
     ) -> Result<InstanceHandle, DriverError> {
         let secrets = self.prepare_secret_files(spec).await?;
-        let binds = match &secrets {
-            PreparedSecrets::Bound { bind, .. } => vec![bind.clone()],
-            PreparedSecrets::None | PreparedSecrets::Upload => Vec::new(),
+        let (binds, secrets_dir) = match &secrets {
+            PreparedSecrets::Bound { bind, dir } => (vec![bind.clone()], Some(dir.clone())),
+            PreparedSecrets::None | PreparedSecrets::Upload => (Vec::new(), None),
         };
-        let handle = match self.create_with_binds(spec, attach, binds).await {
-            Ok(handle) => handle,
-            Err(error) => {
-                if let PreparedSecrets::Bound { dir, .. } = &secrets {
-                    secrets::remove_secrets_dir(dir);
-                }
-                return Err(error);
+        let mounts = if matches!(secrets, PreparedSecrets::Upload) {
+            vec![secrets::uploaded_secrets_mount()]
+        } else {
+            Vec::new()
+        };
+        // Until the handle is returned, the caller does not know what this
+        // create made: a create dropped from here on deletes the secrets
+        // written to the host and, once it exists, the container, rather
+        // than leave plaintext credentials or a container a later pass
+        // would start without its secrets or networks. A failed create
+        // drops it armed too.
+        let mut created = CreatedInstanceCleanup::new(self.docker.clone(), secrets_dir);
+        // With steps after Docker's create, the container is built under a
+        // staging name and only takes the instance's name once they all
+        // succeeded: an interrupted create (one no guard can clean up after,
+        // such as a crash) leaves nothing a later pass would start
+        // half-configured (see [`staging`]).
+        let staged = matches!(secrets, PreparedSecrets::Upload)
+            || !attach.network.optional.is_empty()
+            || !attach.network.required.is_empty();
+        let handle = if staged {
+            let staging_spec = InstanceSpec {
+                name: staging::staging_name(&spec.name),
+                ..spec.clone()
+            };
+            let staged_handle = self
+                .create_with_mounts(&staging_spec, attach, binds, mounts)
+                .await?;
+            // Every later step, its errors and its cleanup name the instance;
+            // Docker is addressed by the ID.
+            InstanceHandle {
+                name: spec.name.clone(),
+                ..staged_handle
             }
+        } else {
+            self.create_with_mounts(spec, attach, binds, mounts).await?
         };
+        created.created(&handle.id);
         if matches!(secrets, PreparedSecrets::Upload) {
             // A container that starts without its secrets is worse than no
             // container: remove it and report why.
             if let Err(error) = self.upload_secret_files(spec, &handle).await {
-                let _ = self.remove(&handle, true).await;
+                let error = self.discard_failed_create(&handle, error).await;
+                created.disarm();
                 return Err(error);
             }
         }
         if let Err(error) = self.attach_networks(&handle, attach).await {
-            let _ = self.remove(&handle, true).await;
+            let error = self.discard_failed_create(&handle, error).await;
+            created.disarm();
             return Err(error);
         }
+        if staged {
+            if let Err(error) = staging::rename_to_final(&self.docker, &handle.id, &spec.name).await
+            {
+                let error = runtime("rename the finished container", &spec.name)(error);
+                let error = self.discard_failed_create(&handle, error).await;
+                created.disarm();
+                return Err(error);
+            }
+        }
+        created.disarm();
         Ok(handle)
     }
 
@@ -1183,10 +1372,21 @@ mod tests {
     /// A containerized control plane cannot bind a directory it wrote: the
     /// daemon resolves the bind source on the host and the workload gets an
     /// empty `/run/secrets`. Its secrets go in through the daemon instead.
+    /// Answer the inspect of the created container, as running as `user`.
+    fn answer_inspect_as_user(fake: &temps_docker_capture::FakeDocker, user: &str) {
+        fake.respond(
+            temps_docker_capture::Method::GET,
+            "/containers/fake-shop-production-31/json",
+            200,
+            serde_json::json!({ "Id": "fake-shop-production-31", "Config": { "User": user } }),
+        );
+    }
+
     #[tokio::test]
     async fn uploaded_secret_files_reach_the_container_without_a_bind() {
         let fake = temps_docker_capture::FakeDocker::start().await.unwrap();
         fake.allow_create("shop-production-31");
+        answer_inspect_as_user(&fake, "1000:1000");
         fake.respond(
             temps_docker_capture::Method::PUT,
             "/containers/fake-shop-production-31/archive",
@@ -1204,7 +1404,8 @@ mod tests {
 
         let create = &fake.creates()[0];
         let body = serde_json::to_string(&create.body).unwrap();
-        assert!(!body.contains("/run/secrets"), "no bind: {body}");
+        let binds = create.body["HostConfig"]["Binds"].to_string();
+        assert!(!binds.contains("/run/secrets"), "no bind: {body}");
         assert!(!body.contains("seeded-token-value"), "{body}");
         let uploads: Vec<_> = fake
             .calls()
@@ -1219,10 +1420,97 @@ mod tests {
         assert!(uploads[0].query.contains("path=%2F"), "{}", uploads[0]);
     }
 
+    /// A create with steps after Docker's create is built under a staging
+    /// name, and takes the instance's name only after its secrets are in:
+    /// a crash in between leaves nothing under the name for recovery to
+    /// start half-configured.
+    #[tokio::test]
+    async fn a_staged_create_takes_its_name_only_once_finished() {
+        let fake = temps_docker_capture::FakeDocker::start().await.unwrap();
+        fake.allow_create("shop-production-31");
+        answer_inspect_as_user(&fake, "1000:1000");
+        fake.respond(
+            temps_docker_capture::Method::PUT,
+            "/containers/fake-shop-production-31/archive",
+            200,
+            serde_json::json!({}),
+        );
+        let driver = DockerDriver::new(fake.docker()).with_uploaded_secrets();
+        let mut s = spec();
+        s.secret_files.push(temps_workload::SecretFile {
+            name: "API_TOKEN".into(),
+            value: "v".into(),
+        });
+
+        let handle = driver.create(&s, &attach()).await.expect("created");
+
+        assert_eq!(handle.name, "shop-production-31");
+        // The secrets go in a volume of the container's own, never its
+        // writable layer.
+        let mounts = fake.creates()[0].body["HostConfig"]["Mounts"].clone();
+        assert_eq!(mounts[0]["Target"], "/run/secrets", "{mounts}");
+        assert_eq!(mounts[0]["Type"], "volume", "{mounts}");
+        assert_eq!(
+            mounts[0]["VolumeOptions"]["Labels"][secrets::SECRETS_VOLUME_LABEL],
+            "true",
+            "{mounts}"
+        );
+        let created_as = fake.creates()[0].name.clone().unwrap();
+        assert_eq!(
+            staging::final_name_of(&created_as),
+            Some("shop-production-31"),
+            "created under a staging name: {created_as}"
+        );
+        let calls = fake.calls();
+        let upload = calls
+            .iter()
+            .position(|call| call.method == "PUT" && call.path.ends_with("/archive"))
+            .expect("uploaded");
+        let rename = calls
+            .iter()
+            .position(|call| call.path == "/containers/fake-shop-production-31/rename")
+            .expect("renamed");
+        assert!(upload < rename, "renamed after the secrets: {calls:?}");
+        assert!(
+            calls[rename].query.contains("name=shop-production-31"),
+            "{}",
+            calls[rename]
+        );
+        // Nothing else is touched: no container is looked up by its name
+        // and removed as a leftover of an earlier create.
+        assert!(
+            !calls
+                .iter()
+                .any(|call| call.path == "/containers/json" || call.method == "DELETE"),
+            "{calls:?}"
+        );
+    }
+
+    /// A create with nothing after Docker's create is complete as soon as
+    /// it exists: built under the instance's name directly.
+    #[tokio::test]
+    async fn a_create_without_later_steps_is_not_staged() {
+        let fake = temps_docker_capture::FakeDocker::start().await.unwrap();
+        fake.allow_create("shop-production-31");
+        let driver = DockerDriver::new(fake.docker());
+
+        driver.create(&spec(), &attach()).await.expect("created");
+
+        assert_eq!(
+            fake.creates()[0].name.as_deref(),
+            Some("shop-production-31")
+        );
+        assert!(!fake
+            .calls()
+            .iter()
+            .any(|call| call.path.ends_with("/rename")));
+    }
+
     #[tokio::test]
     async fn a_failed_secret_upload_removes_the_container() {
         let fake = temps_docker_capture::FakeDocker::start().await.unwrap();
         fake.allow_create("shop-production-31");
+        answer_inspect_as_user(&fake, "1000:1000");
         fake.respond(
             temps_docker_capture::Method::PUT,
             "/containers/fake-shop-production-31/archive",
@@ -1254,6 +1542,270 @@ mod tests {
             "the container without secrets is removed: {:?}",
             fake.calls()
         );
+    }
+
+    #[tokio::test]
+    async fn a_failed_cleanup_after_a_failed_upload_is_reported_with_it() {
+        let fake = temps_docker_capture::FakeDocker::start().await.unwrap();
+        fake.allow_create("shop-production-31");
+        answer_inspect_as_user(&fake, "1000:1000");
+        fake.respond(
+            temps_docker_capture::Method::PUT,
+            "/containers/fake-shop-production-31/archive",
+            500,
+            serde_json::json!({ "message": "no space left on device" }),
+        );
+        fake.respond(
+            temps_docker_capture::Method::DELETE,
+            "/containers/fake-shop-production-31",
+            500,
+            serde_json::json!({ "message": "daemon is shutting down" }),
+        );
+        let driver = DockerDriver::new(fake.docker()).with_uploaded_secrets();
+        let mut s = spec();
+        s.secret_files.push(temps_workload::SecretFile {
+            name: "API_TOKEN".into(),
+            value: "v".into(),
+        });
+
+        let err = driver.create(&s, &attach()).await.unwrap_err();
+
+        let text = err.to_string();
+        assert!(text.contains("no space left on device"), "{text}");
+        assert!(text.contains("daemon is shutting down"), "{text}");
+        assert!(
+            text.contains("docker rm -f fake-shop-production-31`"),
+            "removed by its ID, not its reusable name: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_uninspectable_container_gets_no_secrets_and_is_removed() {
+        let fake = temps_docker_capture::FakeDocker::start().await.unwrap();
+        fake.allow_create("shop-production-31");
+        fake.respond(
+            temps_docker_capture::Method::GET,
+            "/containers/fake-shop-production-31/json",
+            500,
+            serde_json::json!({ "message": "inspect timed out" }),
+        );
+        fake.respond(
+            temps_docker_capture::Method::DELETE,
+            "/containers/fake-shop-production-31",
+            204,
+            serde_json::json!({}),
+        );
+        let driver = DockerDriver::new(fake.docker()).with_uploaded_secrets();
+        let mut s = spec();
+        s.secret_files.push(temps_workload::SecretFile {
+            name: "API_TOKEN".into(),
+            value: "v".into(),
+        });
+
+        let err = driver.create(&s, &attach()).await.unwrap_err();
+
+        assert!(matches!(err, DriverError::Secrets { .. }), "{err}");
+        assert!(err.to_string().contains("inspect timed out"), "{err}");
+        let calls = fake.calls();
+        assert!(
+            !calls.iter().any(|call| call.method == "PUT"),
+            "no secrets uploaded for an unknown user: {calls:?}"
+        );
+        assert!(
+            calls.iter().any(|call| call.method == "DELETE"),
+            "the container is removed: {calls:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_passwd_fails_the_create_instead_of_guessing_a_group() {
+        let fake = temps_docker_capture::FakeDocker::start().await.unwrap();
+        fake.allow_create("shop-production-31");
+        answer_inspect_as_user(&fake, "1000");
+        fake.respond(
+            temps_docker_capture::Method::GET,
+            "/containers/fake-shop-production-31/archive",
+            500,
+            serde_json::json!({ "message": "archive read interrupted" }),
+        );
+        fake.respond(
+            temps_docker_capture::Method::DELETE,
+            "/containers/fake-shop-production-31",
+            204,
+            serde_json::json!({}),
+        );
+        let driver = DockerDriver::new(fake.docker()).with_uploaded_secrets();
+        let mut s = spec();
+        s.secret_files.push(temps_workload::SecretFile {
+            name: "API_TOKEN".into(),
+            value: "v".into(),
+        });
+
+        let err = driver.create(&s, &attach()).await.unwrap_err();
+
+        assert!(matches!(err, DriverError::Secrets { .. }), "{err}");
+        let text = err.to_string();
+        assert!(text.contains("/etc/passwd"), "{text}");
+        assert!(text.contains("archive read interrupted"), "{text}");
+        assert!(
+            !fake.calls().iter().any(|call| call.method == "PUT"),
+            "no secrets uploaded for a guessed group: {:?}",
+            fake.calls()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_numeric_user_without_passwd_reads_its_secrets_through_group_zero() {
+        let fake = temps_docker_capture::FakeDocker::start().await.unwrap();
+        fake.allow_create("shop-production-31");
+        answer_inspect_as_user(&fake, "65532");
+        fake.respond(
+            temps_docker_capture::Method::GET,
+            "/containers/fake-shop-production-31/archive",
+            404,
+            serde_json::json!({ "message": "Could not find the file /etc/passwd" }),
+        );
+
+        assert_eq!(
+            secrets::container_owner(&fake.docker(), "fake-shop-production-31")
+                .await
+                .unwrap(),
+            (65532, 0)
+        );
+    }
+
+    fn with_secret(mut s: InstanceSpec) -> InstanceSpec {
+        s.secret_files.push(temps_workload::SecretFile {
+            name: "API_TOKEN".into(),
+            value: "v".into(),
+        });
+        s
+    }
+
+    /// Drive `create` until the fake has received `stalled_call`, which it
+    /// never answers, then drop the create future there, as an aborted
+    /// reconcile pass does.
+    async fn cancel_create_at(
+        driver: &DockerDriver,
+        s: &InstanceSpec,
+        attach: &Attachments,
+        fake: &temps_docker_capture::FakeDocker,
+        stalled_call: &str,
+    ) {
+        let create = driver.create(s, attach);
+        tokio::pin!(create);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            tokio::select! {
+                result = &mut create => panic!("the create finished: {result:?}"),
+                () = tokio::time::sleep(std::time::Duration::from_millis(20)) => {}
+            }
+            if fake.calls().iter().any(|call| call.path == stalled_call) {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "{:?}", fake.calls());
+        }
+    }
+
+    async fn wait_for_delete(fake: &temps_docker_capture::FakeDocker, path: &str) {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !fake
+            .calls()
+            .iter()
+            .any(|call| call.method == "DELETE" && call.path == path)
+        {
+            assert!(tokio::time::Instant::now() < deadline, "{:?}", fake.calls());
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_create_cancelled_while_uploading_secrets_removes_its_container() {
+        let fake = temps_docker_capture::FakeDocker::start().await.unwrap();
+        fake.allow_create("shop-production-31");
+        fake.stall(
+            temps_docker_capture::Method::GET,
+            "/containers/fake-shop-production-31/json",
+        );
+        let driver = DockerDriver::new(fake.docker()).with_uploaded_secrets();
+
+        cancel_create_at(
+            &driver,
+            &with_secret(spec()),
+            &attach(),
+            &fake,
+            "/containers/fake-shop-production-31/json",
+        )
+        .await;
+
+        wait_for_delete(&fake, "/containers/fake-shop-production-31").await;
+    }
+
+    #[tokio::test]
+    async fn a_create_cancelled_while_attaching_networks_removes_its_container_and_host_secrets() {
+        let fake = temps_docker_capture::FakeDocker::start().await.unwrap();
+        fake.allow_create("shop-production-31");
+        fake.stall(
+            temps_docker_capture::Method::POST,
+            "/networks/temps-extra/connect",
+        );
+        let root = tempfile::tempdir().unwrap();
+        let driver = DockerDriver::new(fake.docker()).with_secrets_root(root.path());
+        let mut attach = attach();
+        attach.network.required.push("temps-extra".into());
+
+        cancel_create_at(
+            &driver,
+            &with_secret(spec()),
+            &attach,
+            &fake,
+            "/networks/temps-extra/connect",
+        )
+        .await;
+
+        assert!(
+            !root.path().join("shop-production-31").exists(),
+            "the plaintext secrets left the host with the cancelled create"
+        );
+        wait_for_delete(&fake, "/containers/fake-shop-production-31").await;
+    }
+
+    #[tokio::test]
+    async fn a_create_cancelled_before_docker_answers_removes_its_host_secrets() {
+        let fake = temps_docker_capture::FakeDocker::start().await.unwrap();
+        fake.stall(temps_docker_capture::Method::POST, "/containers/create");
+        let root = tempfile::tempdir().unwrap();
+        let driver = DockerDriver::new(fake.docker()).with_secrets_root(root.path());
+
+        cancel_create_at(
+            &driver,
+            &with_secret(spec()),
+            &attach(),
+            &fake,
+            "/containers/create",
+        )
+        .await;
+
+        assert!(!root.path().join("shop-production-31").exists());
+    }
+
+    #[tokio::test]
+    async fn a_returned_container_is_not_removed() {
+        let fake = temps_docker_capture::FakeDocker::start().await.unwrap();
+        fake.allow_create("shop-production-31");
+        let root = tempfile::tempdir().unwrap();
+        let driver = DockerDriver::new(fake.docker()).with_secrets_root(root.path());
+        driver
+            .create(&with_secret(spec()), &attach())
+            .await
+            .expect("created");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(
+            !fake.calls().iter().any(|call| call.method == "DELETE"),
+            "{:?}",
+            fake.calls()
+        );
+        assert!(root.path().join("shop-production-31").exists());
     }
 
     #[tokio::test]

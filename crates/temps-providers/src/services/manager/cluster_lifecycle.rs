@@ -162,6 +162,7 @@ impl ExternalServiceManager {
         drop(shutdowns);
 
         let db = self.db.clone();
+        let docker = self.docker.clone();
         let encryption = self.encryption_service.clone();
         // Supervised loop: a panic inside `run` (e.g. unexpected enum
         // value from a future pg_auto_failover release that breaks
@@ -178,6 +179,7 @@ impl ExternalServiceManager {
             let mut crash_times: Vec<std::time::Instant> = Vec::new();
             loop {
                 let task_db = db.clone();
+                let task_docker = docker.clone();
                 let task_encryption = encryption.clone();
                 let task_registry = registry.clone();
                 let task_name = service_name.clone();
@@ -189,6 +191,7 @@ impl ExternalServiceManager {
                 let result = std::panic::AssertUnwindSafe(
                     crate::externalsvc::postgres_role_reconciler::run(
                         task_db,
+                        task_docker,
                         task_encryption,
                         task_registry,
                         service_id,

@@ -478,7 +478,23 @@ impl PgStatStatementsService {
             .get_cluster_primary_address(service_id)
             .await
         {
-            Ok(Some((primary_host, primary_port))) => {
+            Ok(Some(crate::services::ClusterPrimaryAddress::LocalContainer(local))) => {
+                debug!(
+                    service_id,
+                    %local.address,
+                    local.port,
+                    "Using local cluster primary container for pg_stat_statements query"
+                );
+                (
+                    local.address.to_string(),
+                    local.port,
+                    PgStatConnectionPolicy::LocalContainer,
+                )
+            }
+            Ok(Some(crate::services::ClusterPrimaryAddress::Member {
+                host: primary_host,
+                port: primary_port,
+            })) => {
                 debug!(
                     service_id,
                     primary_host,

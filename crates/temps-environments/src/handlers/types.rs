@@ -673,9 +673,13 @@ pub struct CreateEnvironmentRequest {
 
 /// Request to create a new project secret.
 ///
-/// Project secrets are mounted into the container as files under
-/// `/run/secrets/<KEY>` as a read-only mount, instead of as environment
-/// variables, so they do not appear in `docker inspect`.
+/// Project secrets are delivered into the container as files under
+/// `/run/secrets/<KEY>`, instead of as environment variables, so they do not
+/// appear in `docker inspect`. When Temps runs on the host they are a
+/// read-only mount. When Temps itself runs in a container they are copied
+/// into the workload's filesystem, owned by root and readable only by the
+/// image's group: a non-root workload cannot change them, a root one can,
+/// and they are included in a `docker commit` or `docker export`.
 /// Values are always encrypted at rest and never returned in plaintext from
 /// the API after create. Distinct from agent secrets (global `/settings/secrets`).
 #[derive(Serialize, Deserialize, ToSchema)]

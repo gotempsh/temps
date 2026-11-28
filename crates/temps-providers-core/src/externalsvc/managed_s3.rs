@@ -136,6 +136,17 @@ pub enum ManagedS3Error {
         reason: String,
     },
 
+    /// The control plane reaches the service over the Temps network, and the
+    /// daemon did not confirm its container's address, so no signed request
+    /// was sent.
+    #[error("S3 {operation} for service '{service}' was not started: {source}")]
+    AddressUnconfirmed {
+        service: String,
+        operation: String,
+        #[source]
+        source: super::confirmed_dial::ConfirmedAddressError,
+    },
+
     #[error("{operation} is not supported for {backend} service '{service}': {reason}")]
     Unsupported {
         backend: &'static str,
@@ -521,6 +532,13 @@ pub struct ManagedS3Endpoint {
     pub host: String,
     pub host_port: u16,
     pub region: String,
+    /// `host`/`host_port` are the container on the Temps network (a
+    /// containerized control plane reaching its own daemon's service), as
+    /// decided by `control_plane_dial_target`. Requests carrying the admin
+    /// keys then go to the address the daemon confirms for the container,
+    /// never to its name. `false` for a stored address, even one that
+    /// happens to equal the container's name and port.
+    pub host_via_container_network: bool,
 }
 
 impl ManagedS3Endpoint {
@@ -1090,6 +1108,7 @@ mod tests {
             host: "localhost".to_string(),
             host_port: 39000,
             region: "us-east-1".to_string(),
+            host_via_container_network: false,
         }
     }
 

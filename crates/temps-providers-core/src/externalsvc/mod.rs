@@ -36,6 +36,7 @@ pub fn exact_named_container<'a>(
 }
 
 pub mod cluster_role;
+pub mod confirmed_dial;
 pub mod container_download;
 pub mod dial;
 pub mod import_attach;

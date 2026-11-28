@@ -228,7 +228,13 @@ impl ExternalService for PostgresService {
             }
         };
 
-        let (host, port) = self.dial_address(&cfg);
+        let (host, port) = match self
+            .dial_address(&cfg, temps_core::managed_service_address::HostForm::Bare)
+            .await
+        {
+            Ok(address) => address,
+            Err(error) => return Ok(HealthProbeResult::down(error.to_string())),
+        };
         let conn_str = format!(
             "host={} port={} user={} password={} dbname={} connect_timeout=3",
             host, port, cfg.username, cfg.password, cfg.database
@@ -1257,51 +1263,52 @@ impl ExternalService for PostgresService {
             .unwrap_or("5432")
             .to_string();
 
-        // Join the Temps network first: a containerized control plane reaches
-        // the imported container by name on it, so it must be attached before
-        // the credentials can be checked.
-        crate::externalsvc::import_attach::attach_imported_container(
-            &self.docker,
-            &self.name,
-            "PostgreSQL",
-            &container_id,
-            &imported_container_name,
-        )
-        .await?;
-        let (dial_host, dial_port) = crate::externalsvc::import_attach::import_dial_address(
-            published_ports.as_ref(),
-            &port,
-            &imported_container_name,
-            POSTGRES_INTERNAL_PORT,
-        );
-
-        // Verify connection to the imported service. Connects directly with
+        // Verify the credentials where this control plane reaches the
+        // container, attaching it to the Temps network; a failed check leaves
+        // the container's networks as they were. Connects directly with
         // `.await` on the current runtime — spinning up a nested
         // `tokio::runtime::Runtime` and calling `block_on` here panics with
         // "Cannot start a runtime from within a runtime", since this
         // `async fn` is already driven by one.
-        let connection_url = format!(
-            "postgresql://{}:{}@{}:{}/{}",
-            urlencoding::encode(&username),
-            urlencoding::encode(&password),
-            dial_host,
-            dial_port,
-            urlencoding::encode(&database)
-        );
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .max_connections(1)
-            .connect(&connection_url)
-            .await
-            .map_err(|e| {
-                EngineError::connection(
-                    &self.name,
-                    format!(
-                        "Failed to connect to PostgreSQL container '{}' at {}:{} with provided credentials: {}",
-                        imported_container_name, dial_host, dial_port, e
-                    ),
-                )
-            })?;
-        pool.close().await;
+        let imported = crate::externalsvc::import_attach::ImportedContainer {
+            service_name: &self.name,
+            engine: "PostgreSQL",
+            container_id: &container_id,
+            container_name: &imported_container_name,
+            ports: published_ports.as_ref(),
+            entered_port: &port,
+            default_internal_port: POSTGRES_INTERNAL_PORT,
+        };
+        crate::externalsvc::import_attach::verify_imported_container(
+            &self.docker,
+            &imported,
+            async |dial_host, dial_port| {
+                let connection_url = format!(
+                    "postgresql://{}:{}@{}:{}/{}",
+                    urlencoding::encode(&username),
+                    urlencoding::encode(&password),
+                    dial_host,
+                    dial_port,
+                    urlencoding::encode(&database)
+                );
+                let pool = sqlx::postgres::PgPoolOptions::new()
+                    .max_connections(1)
+                    .connect(&connection_url)
+                    .await
+                    .map_err(|e| {
+                        EngineError::connection(
+                            &self.name,
+                            format!(
+                                "Failed to connect to PostgreSQL container '{}' at {}:{} with provided credentials: {}",
+                                imported_container_name, dial_host, dial_port, e
+                            ),
+                        )
+                    })?;
+                pool.close().await;
+                Ok(())
+            },
+        )
+        .await?;
         info!("Successfully verified PostgreSQL connection for import");
 
         // Build the ServiceConfig for registration

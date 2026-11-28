@@ -15,7 +15,7 @@
 
 use crate::continuous_archive;
 use crate::externalsvc::mariadb::{BinlogArchiveInterval, MariaDbConfig, MariaDbService};
-use crate::externalsvc::postgres_wal_health::{self, PostgresWalHealth};
+use crate::externalsvc::postgres_wal_health;
 use crate::externalsvc::{HealthProbeStatus, S3Credentials};
 use crate::services::{
     record_wal_outcome, ContainerStatsBaseline, ExternalServiceManager, PolledContainerStats,
@@ -412,10 +412,7 @@ impl ExternalServiceHealthMonitor {
             && !matches!(status, HealthProbeStatus::Down)
         {
             match service.node_id {
-                None => self
-                    .run_postgres_wal_probe(service)
-                    .await
-                    .map(WalProbeOutcome::Snapshot),
+                None => self.run_postgres_wal_probe(service).await,
                 Some(node_id) => {
                     let outcome = self
                         .manager
@@ -1152,7 +1149,7 @@ impl ExternalServiceHealthMonitor {
     async fn run_postgres_wal_probe(
         &self,
         service: &external_services::Model,
-    ) -> Option<PostgresWalHealth> {
+    ) -> Option<WalProbeOutcome> {
         let mut service_config = match self.manager.get_service_config(service.id).await {
             Ok(cfg) => cfg,
             Err(e) => {
@@ -1164,11 +1161,26 @@ impl ExternalServiceHealthMonitor {
             }
         };
         // The stored loopback address is not reachable from a containerized
-        // control plane; connect where this process can.
-        ExternalServiceManager::retarget_local_standalone_dial(service, &mut service_config);
-
-        let conn_str = postgres_wal_health::build_conn_str(&service_config.parameters)?;
-        postgres_wal_health::probe_wal_health(&conn_str).await
+        // control plane. It connects at the address the daemon reports for the
+        // container, as the main probe does, never by resolving its name on
+        // the shared network: this connection carries the password too.
+        let pinned = self
+            .manager
+            .pin_local_container_address(service, &mut service_config)
+            .await;
+        match wal_probe_connection(service, &mut service_config, pinned) {
+            Ok(Some(conn_str)) => postgres_wal_health::probe_wal_health(&conn_str)
+                .await
+                .map(WalProbeOutcome::Snapshot),
+            Ok(None) => None,
+            Err(reason) => {
+                debug!(
+                    "WAL probe skipped for service {} ({}): {}",
+                    service.id, service.name, reason
+                );
+                Some(WalProbeOutcome::Unchecked(reason))
+            }
+        }
     }
 
     /// Probe the service using its engine-specific health_probe implementation
@@ -1558,6 +1570,36 @@ fn s3_credentials_from_source(
         bucket_path: s3_source.bucket_path.clone(),
         force_path_style: s3_source.effective_path_style(true).force_path_style,
     })
+}
+
+/// The connection string the WAL probe of local standalone `service` uses,
+/// given whether its container address was pinned into `config`
+/// ([`ExternalServiceManager::pin_local_container_address`]).
+///
+/// When that address could not be confirmed, no connection is made: the
+/// probe carries the password, and the only other address is the container
+/// name, which the shared network's DNS resolves. The check is reported as
+/// not run: the error is the reason for `WalProbeOutcome::Unchecked`, so an
+/// older reading is not shown as current. `Ok(None)` when the parameters
+/// name no address to connect to.
+fn wal_probe_connection(
+    service: &external_services::Model,
+    config: &mut crate::externalsvc::ServiceConfig,
+    pinned: Result<bool, crate::services::LocalContainerAddressError>,
+) -> Result<Option<String>, String> {
+    match pinned {
+        Ok(true) => {}
+        Ok(false) => {
+            ExternalServiceManager::retarget_local_standalone_dial(service, config);
+        }
+        Err(error) => {
+            return Err(format!(
+                "the container address could not be confirmed with the Docker daemon, so no \
+                 credentials were sent: {error}"
+            ));
+        }
+    }
+    Ok(postgres_wal_health::build_conn_str(&config.parameters))
 }
 
 #[cfg(test)]

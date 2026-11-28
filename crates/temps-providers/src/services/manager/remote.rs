@@ -543,6 +543,7 @@ impl ExternalServiceManager {
             }],
             volumes: HashMap::from([(volume_name, volume_path)]),
             network: Some(temps_core::NETWORK_NAME.to_string()),
+            node_app_network: true,
             command,
             resource_limits,
         })
@@ -2033,6 +2034,13 @@ mod tests {
                 params.name, expected_name,
                 "wrong name for {service_type} with {parameters:?}"
             );
+            // The worker joins its own Temps network, whatever this control
+            // plane calls its own.
+            assert_eq!(
+                params.network.as_deref(),
+                Some(temps_core::NETWORK_NAME.as_str())
+            );
+            assert!(params.node_app_network, "{service_type}");
         }
     }
 

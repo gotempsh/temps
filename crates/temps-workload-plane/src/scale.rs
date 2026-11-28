@@ -43,8 +43,9 @@ use crate::error::PlaneError;
 use crate::events;
 use crate::plane::{decode_status, view_from, WorkloadPlane, WorkloadView};
 use crate::reconciler::{
-    driver_error, handle_of, instance_name, is_finished, set_limit_condition, set_scheduled,
-    PHASE_FAILED, PHASE_PENDING, PHASE_RUNNING, PHASE_SUCCEEDED,
+    driver_error, handle_of, instance_name, is_finished, is_unclaimed, reserved_handle_json,
+    set_limit_condition, set_scheduled, PHASE_FAILED, PHASE_PENDING, PHASE_RUNNING,
+    PHASE_SUCCEEDED,
 };
 
 /// A pending (waking) instance older than this was left by a wake that
@@ -241,6 +242,14 @@ impl WorkloadPlane {
         phase: &str,
         now: DateTime<Utc>,
     ) -> Result<(), PlaneError> {
+        if is_unclaimed(instance) {
+            // Its create never returned: nothing behind its name is known to
+            // be the plane's, so nothing is stopped or removed by it.
+            if !is_finished(instance) {
+                self.finish_instance(instance.id, phase, None, now).await?;
+            }
+            return Ok(());
+        }
         let handle = handle_of(instance)?;
         let mut exit_code = None;
         match self.driver_of(instance).await {
@@ -359,11 +368,7 @@ impl WorkloadPlane {
             id: name.clone(),
             name,
         };
-        let handle_json = serde_json::to_value(&handle).map_err(|e| PlaneError::Encode {
-            workload: row.name.clone(),
-            field: "instance handle",
-            reason: e.to_string(),
-        })?;
+        let handle_json = reserved_handle_json(&handle, driver.as_ref(), &row.name)?;
         let instance = workload_instances::ActiveModel {
             workload_id: Set(id),
             revision: Set(row.generation),
@@ -431,11 +436,9 @@ impl WorkloadPlane {
                 .create(&instance_spec, &attach)
                 .await
                 .map_err(|error| {
-                    failed(
-                        "CreateFailed",
-                        format!("attempt {attempt}: {error}"),
-                        Some(handle.clone()),
-                    )
+                    // The create did not return: what holds the name, if
+                    // anything, is not known to be this attempt's.
+                    failed("CreateFailed", format!("attempt {attempt}: {error}"), None)
                 })?;
             let created_json = serde_json::to_value(&created).map_err(|e| {
                 failed(
@@ -444,12 +447,16 @@ impl WorkloadPlane {
                     Some(created.clone()),
                 )
             })?;
-            workload_instances::Entity::update_many()
+            // Only onto the row as this wake left it: still pending. One the
+            // stale-wake retirement finished, or one its workload's deletion
+            // took, would otherwise get a container nothing removes.
+            let recorded = workload_instances::Entity::update_many()
                 .col_expr(
                     workload_instances::Column::Handle,
                     Expr::value(created_json),
                 )
                 .filter(workload_instances::Column::Id.eq(instance.id))
+                .filter(workload_instances::Column::Phase.eq(PHASE_PENDING))
                 .exec(self.db.as_ref())
                 .await
                 .map_err(|e| {
@@ -459,6 +466,16 @@ impl WorkloadPlane {
                         Some(created.clone()),
                     )
                 })?;
+            if recorded.rows_affected == 0 {
+                return Err(failed(
+                    "WakeAbandoned",
+                    format!(
+                        "attempt {attempt} was retired, or its workload deleted, while it was \
+                         starting; its container was removed"
+                    ),
+                    Some(created.clone()),
+                ));
+            }
             driver.start(&created).await.map_err(|error| {
                 failed(
                     "StartFailed",
@@ -837,6 +854,46 @@ mod tests {
             .expect("rows");
         assert_eq!(rows.len(), 1, "one row however often it is woken");
         assert_eq!(rows[0].attempt, 2);
+    }
+
+    /// A wake whose pending row was retired (or whose workload was deleted)
+    /// while it prepared never starts a container nothing tracks: it removes
+    /// what it created and fails.
+    #[tokio::test]
+    async fn a_wake_whose_row_was_retired_meanwhile_starts_nothing() {
+        let Some(db) = test_db().await else { return };
+        let docker = FakeDriver::new();
+        let wasm = FakeDriver::wasm();
+        let (plane, _audit) = plane(&db, NodeDriver(Some(docker.clone())), Vec::new());
+        let plane = Arc::new(
+            Arc::try_unwrap(plane)
+                .expect("sole owner")
+                .with_local_driver(wasm.clone()),
+        );
+        let id = plane
+            .apply(function_request("fn-retired"))
+            .await
+            .expect("applied");
+        let (entered, release) = wasm.gate_prepare();
+        let waking = tokio::spawn({
+            let plane = plane.clone();
+            async move { plane.wake_workload(id).await }
+        });
+        entered.notified().await;
+        // The stale-wake retirement finishes the row meanwhile.
+        workload_instances::Entity::update_many()
+            .col_expr(workload_instances::Column::Phase, Expr::value(PHASE_FAILED))
+            .filter(workload_instances::Column::WorkloadId.eq(id))
+            .exec(db.db.as_ref())
+            .await
+            .expect("retired");
+        release.notify_one();
+
+        let woken = waking.await.expect("joined");
+        assert!(woken.is_err(), "{woken:?}");
+        assert!(wasm.running().is_empty(), "nothing started");
+        let name = wasm.created()[0].0.name.clone();
+        assert!(!wasm.exists(&name), "what it created was removed");
     }
 
     #[tokio::test]

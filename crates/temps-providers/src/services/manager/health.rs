@@ -235,6 +235,7 @@ impl ExternalServiceManager {
         // `monitor.port` is the host port the lifecycle hook published.
         let (monitor_host, monitor_port) = match control_plane_member_endpoint(
             self.db.as_ref(),
+            self.docker.get().map(|docker| docker.as_ref()),
             monitor.node_id,
             &monitor.container_name,
             monitor.port,
@@ -425,6 +426,7 @@ impl ExternalServiceManager {
 
         let (monitor_host, monitor_port) = match control_plane_member_endpoint(
             self.db.as_ref(),
+            self.docker.get().map(|docker| docker.as_ref()),
             monitor.node_id,
             &monitor.container_name,
             monitor.port,
@@ -750,6 +752,30 @@ impl ExternalServiceManager {
                         service.id, node_id, error
                     ),
                 });
+        }
+
+        // A containerized control plane reaches the container over the
+        // shared workload network, where any workload can register a DNS
+        // alias. The probe authenticates with the service's credentials, so
+        // it dials the address the daemon reports for this container rather
+        // than letting that network's DNS choose.
+        let mut service_config = service_config;
+        match self
+            .pin_local_container_address(service, &mut service_config)
+            .await
+        {
+            Ok(_) => {}
+            Err(error) => {
+                warn!(
+                    service_id = service.id,
+                    "Health probe not sent: the container address could not be confirmed: {}",
+                    error
+                );
+                return Ok(crate::externalsvc::HealthProbeResult::down(format!(
+                    "the container address could not be confirmed with the Docker daemon, so \
+                     no credentials were sent: {error}"
+                )));
+            }
         }
 
         let service_instance = self.create_service_instance_for_parameter_value(

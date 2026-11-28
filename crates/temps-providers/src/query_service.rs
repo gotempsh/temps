@@ -49,7 +49,28 @@ fn derive_explorer_password(
 }
 
 /// Cache of active connections by (service_id, database_name)
-type ConnectionCache = HashMap<(i32, String), Arc<dyn DataSource>>;
+type ConnectionCache = HashMap<(i32, String), CachedSource>;
+
+/// A cached data source, and the container address it was built for when it
+/// dials a service's container over the Temps network. A source reconnects
+/// on its own (a Redis connection manager, a database pool) to the address
+/// it was built with, sending the service's credentials; once Docker gives
+/// that address to another container the source must be rebuilt, so the
+/// address is confirmed again before every reuse.
+#[derive(Clone)]
+struct CachedSource {
+    source: Arc<dyn DataSource>,
+    pinned: Option<crate::services::LocalContainerAddress>,
+}
+
+/// Whether a source built for `pinned` may still be used when the daemon now
+/// confirms `current` for the service's container.
+fn pinned_address_unchanged(
+    pinned: Option<crate::services::LocalContainerAddress>,
+    current: Option<crate::services::LocalContainerAddress>,
+) -> bool {
+    pinned.is_none() || pinned == current
+}
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 enum PostgresConnectionPolicy {
@@ -453,13 +474,42 @@ impl QueryService {
 
         // Check if we already have a connection (unless force_new)
         if !force_new {
-            let connections = self.connections.read().await;
-            if let Some(conn) = connections.get(&cache_key) {
-                debug!(
-                    "Reusing existing connection for service {} database {}",
-                    service_id, database
+            let cached = self.connections.read().await.get(&cache_key).cloned();
+            if let Some(cached) = cached {
+                let current = match cached.pinned {
+                    None => None,
+                    Some(_) => self.current_container_address(service_id).await?,
+                };
+                if pinned_address_unchanged(cached.pinned, current) {
+                    debug!(
+                        "Reusing existing connection for service {} database {}",
+                        service_id, database
+                    );
+                    return Ok(cached.source);
+                }
+                warn!(
+                    service_id,
+                    database,
+                    "The container of service {} is no longer at the address its cached connection \
+                     was built for; reconnecting",
+                    service_id
                 );
-                return Ok(conn.clone());
+                // Only the source this check was about: a concurrent request
+                // may already have replaced it, and that one is in use. The
+                // lock is released before closing, which waits for the
+                // source's connections to come back.
+                let stale = {
+                    let mut connections = self.connections.write().await;
+                    match connections.get(&cache_key) {
+                        Some(current) if Arc::ptr_eq(&current.source, &cached.source) => {
+                            connections.remove(&cache_key)
+                        }
+                        _ => None,
+                    }
+                };
+                if let Some(stale) = stale {
+                    let _ = stale.source.close().await;
+                }
             }
         }
 
@@ -484,6 +534,7 @@ impl QueryService {
             .await
             .map_err(|e| DataError::ConnectionFailed(format!("Service not found: {}", e)))?;
         let mut host_origin = StandaloneHostOrigin::Service;
+        let mut pinned = None;
         if placement.topology != "cluster" {
             let worker_address = self
                 .external_service_manager
@@ -514,6 +565,7 @@ impl QueryService {
             if let Some(local) = local {
                 if use_container_address(&mut service.parameters, &service.service_type, local) {
                     host_origin = StandaloneHostOrigin::LocalContainer;
+                    pinned = Some(local);
                 }
             }
         }
@@ -588,7 +640,10 @@ impl QueryService {
                     .get_cluster_primary_address(service_id)
                     .await
                 {
-                    Ok(Some((primary_host, primary_port))) => {
+                    Ok(Some(crate::services::ClusterPrimaryAddress::Member {
+                        host: primary_host,
+                        port: primary_port,
+                    })) => {
                         debug!(
                             "Using cluster primary {}:{} for service {} explorer",
                             primary_host, primary_port, service_id
@@ -598,6 +653,19 @@ impl QueryService {
                             config.host.clone(),
                             5432,
                             host_origin,
+                        )
+                    }
+                    // A local primary, at the address the daemon reports for
+                    // its container: trusted like a standalone service's.
+                    Ok(Some(crate::services::ClusterPrimaryAddress::LocalContainer(local))) => {
+                        debug!(
+                            "Using local cluster primary container {}:{} for service {} explorer",
+                            local.address, local.port, service_id
+                        );
+                        (
+                            local.address.to_string(),
+                            local.port,
+                            PostgresConnectionPolicy::LocalContainer,
                         )
                     }
                     Ok(None) => {
@@ -903,9 +971,38 @@ impl QueryService {
         if force_new {
             connections.remove(&cache_key);
         }
-        connections.insert(cache_key, connection.clone());
+        connections.insert(
+            cache_key,
+            CachedSource {
+                source: connection.clone(),
+                pinned,
+            },
+        );
 
         Ok(connection)
+    }
+
+    /// The address the daemon confirms now for the container of standalone
+    /// service `service_id` on this control plane, as a cached source pinned
+    /// to one is checked against before reuse.
+    async fn current_container_address(
+        &self,
+        service_id: i32,
+    ) -> Result<Option<crate::services::LocalContainerAddress>> {
+        let service = self
+            .external_service_manager
+            .get_service_config(service_id)
+            .await
+            .map_err(|e| DataError::ConnectionFailed(format!("Service not found: {}", e)))?;
+        let placement = self
+            .external_service_manager
+            .get_service(service_id)
+            .await
+            .map_err(|e| DataError::ConnectionFailed(format!("Service not found: {}", e)))?;
+        self.external_service_manager
+            .local_container_address(&placement, &service)
+            .await
+            .map_err(|e| DataError::ConnectionFailed(e.to_string()))
     }
 
     /// Get or create a connection to a specific database with automatic retry on connection errors
@@ -1398,7 +1495,7 @@ impl QueryService {
         let cache_key = (service_id, database.to_string());
         let mut connections = self.connections.write().await;
         if let Some(conn) = connections.remove(&cache_key) {
-            conn.close().await?;
+            conn.source.close().await?;
         }
         Ok(())
     }
@@ -1407,7 +1504,7 @@ impl QueryService {
     pub async fn close_all_connections(&self) -> Result<()> {
         let mut connections = self.connections.write().await;
         for (_, conn) in connections.drain() {
-            let _ = conn.close().await;
+            let _ = conn.source.close().await;
         }
         Ok(())
     }
@@ -1456,6 +1553,32 @@ impl QueryService {
 
 #[cfg(test)]
 mod tests {
+    /// A cached source pinned to a container address is reused only while
+    /// the daemon confirms the same address: once the container moved (or
+    /// another one received its old address), it is rebuilt rather than
+    /// left to reconnect there with the service's credentials.
+    #[test]
+    fn a_pinned_source_is_reused_only_at_its_confirmed_address() {
+        use crate::services::LocalContainerAddress;
+        let at = |address: &str| LocalContainerAddress {
+            address: address.parse().unwrap(),
+            port: 6379,
+        };
+        assert!(super::pinned_address_unchanged(None, None));
+        assert!(super::pinned_address_unchanged(
+            Some(at("10.213.0.7")),
+            Some(at("10.213.0.7"))
+        ));
+        assert!(!super::pinned_address_unchanged(
+            Some(at("10.213.0.7")),
+            Some(at("10.213.0.12"))
+        ));
+        assert!(!super::pinned_address_unchanged(
+            Some(at("10.213.0.7")),
+            None
+        ));
+    }
+
     use super::*;
     use crate::externalsvc::ServiceType;
 

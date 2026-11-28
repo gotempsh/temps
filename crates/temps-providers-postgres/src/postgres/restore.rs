@@ -270,7 +270,16 @@ impl PostgresService {
     ) -> std::result::Result<(), PostgresArchiveVerificationError> {
         use sqlx::Connection;
 
-        let (host, port) = self.dial_address(config);
+        let (host, port) = self
+            .dial_address(
+                config,
+                temps_core::managed_service_address::HostForm::UrlAuthority,
+            )
+            .await
+            .map_err(|error| PostgresArchiveVerificationError {
+                service_name: self.name.clone(),
+                reason: error.to_string(),
+            })?;
         let connection = format!(
             "postgres://{}:{}@{}:{}/{}?sslmode={}",
             urlencoding::encode(&config.username),

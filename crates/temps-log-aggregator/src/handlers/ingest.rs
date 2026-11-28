@@ -238,10 +238,14 @@ fn presented_key(headers: &HeaderMap) -> Option<&str> {
 /// at least once: if storing fails part-way (a full disk), the lines before
 /// the failure are kept and counted against the key, the request fails, and
 /// a collector that resends the batch stores those lines again.
+// Its own operation ID: the OTLP collector's `POST /otel/v1/logs` is also
+// `ingest_logs`, and generated clients then rename one of the two, which
+// moves an existing `ingestLogs` call to this endpoint.
 #[utoipa::path(
     tag = "Logs",
     post,
     path = "/logs/ingest",
+    operation_id = "ingest_logs_ndjson",
     request_body(content = String, content_type = "application/x-ndjson", description = "One JSON object per line"),
     responses(
         (status = 202, description = "Lines stored", body = LogIngestResponse),
@@ -501,6 +505,25 @@ pub async fn revoke_log_ingest_key(
 
 #[cfg(test)]
 mod tests {
+    /// Generated clients name operations after their IDs: one shared with the
+    /// OTLP collector's `POST /otel/v1/logs` (`ingest_logs`) gets renamed,
+    /// moving an existing `ingestLogs` call to this endpoint.
+    #[test]
+    fn the_ndjson_ingest_has_an_operation_id_of_its_own() {
+        use utoipa::OpenApi;
+        let doc = crate::handlers::log_handler::LogAggregatorApiDoc::openapi();
+        let operation = doc
+            .paths
+            .paths
+            .get("/logs/ingest")
+            .and_then(|item| item.post.as_ref())
+            .expect("POST /logs/ingest is documented");
+        assert_eq!(
+            operation.operation_id.as_deref(),
+            Some("ingest_logs_ndjson")
+        );
+    }
+
     use super::*;
     use crate::ingest::keys::AuthenticatedKey;
     use crate::ingest::service::{IngestKeyResolver, IngestLineWriter};

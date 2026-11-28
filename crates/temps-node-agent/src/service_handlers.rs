@@ -189,26 +189,24 @@ fn exec_failure_message(
     ))
 }
 
-/// Make sure the Docker network a managed-service container is asked to join
-/// exists before the container is created.
-///
-/// The deployer creates the Temps app network on a worker's first
-/// deployment, so a worker that had never run one had no such network, and
-/// the first managed service (or HA cluster member) placed on it failed with
-/// "network ... not found". Only `app_network` is created here; any other
-/// name is left to Docker, which reports it as before. Returns the app
-/// network's name when the container joins it, so the caller can apply the
-/// cloud-metadata egress block the deployer applies to it.
 /// The Docker network a managed-service container joins on this node.
 ///
-/// A control plane asks for *its* Temps app network by name, but each node has
-/// its own: the name comes from each process's `TEMPS_NETWORK_NAME`, and a
-/// control plane installed from the Compose package names it differently
-/// from a worker's default. Joining the requested name as-is then fails with
-/// "network not found". Any requested network therefore means this node's
-/// Temps app network; no request keeps Docker's default.
-pub(crate) fn node_service_network(requested: Option<&str>, app_network: &str) -> Option<String> {
+/// A control plane asks for *its* Temps app network, but each node has its
+/// own: the name comes from each process's configuration, and a control plane
+/// installed from the Compose package names it differently from a worker's
+/// default. Joining that name as-is fails with "network not found". The
+/// request says when it means the app network (`node_app_network`); then this
+/// node's Temps app network is used. Any other requested network is joined
+/// exactly as named, and no request keeps Docker's default.
+pub(crate) fn node_service_network(
+    requested: Option<&str>,
+    node_app_network: bool,
+    app_network: &str,
+) -> Option<String> {
     let requested = requested?;
+    if !node_app_network {
+        return Some(requested.to_string());
+    }
     if requested != app_network {
         tracing::debug!(
             requested,
@@ -219,6 +217,16 @@ pub(crate) fn node_service_network(requested: Option<&str>, app_network: &str) -
     Some(app_network.to_string())
 }
 
+/// Make sure the Docker network a managed-service container is asked to join
+/// exists before the container is created.
+///
+/// The deployer creates the Temps app network on a worker's first
+/// deployment, so a worker that had never run one had no such network, and
+/// the first managed service (or HA cluster member) placed on it failed with
+/// "network ... not found". Only `app_network` is created here; any other
+/// name is left to Docker, which reports it as before. Returns the app
+/// network's name when the container joins it, so the caller can apply the
+/// cloud-metadata egress block the deployer applies to it.
 async fn ensure_service_network<'a>(
     docker: &bollard::Docker,
     requested: Option<&'a str>,
@@ -449,6 +457,7 @@ async fn run_service_create(
 
     let service_network = node_service_network(
         request.network.as_deref(),
+        request.node_app_network,
         temps_core::NETWORK_NAME.as_str(),
     );
     match ensure_service_network(
@@ -1016,6 +1025,7 @@ pub async fn create_service_workload(
 
     let service_network = node_service_network(
         request.network.as_deref(),
+        request.node_app_network,
         temps_core::NETWORK_NAME.as_str(),
     );
     match ensure_service_network(
@@ -3107,18 +3117,34 @@ mod service_network_tests {
     /// Regression: a control plane installed from the Compose package names
     /// its Temps network `temps-docker-workloads`, a worker keeps the default
     /// `temps-app-network`, and every managed service placed on the worker
-    /// failed with "network temps-docker-workloads not found".
+    /// failed with "network temps-docker-workloads not found". A request that
+    /// marks the network as the app network gets this node's.
     #[test]
-    fn a_requested_network_means_this_nodes_temps_network() {
+    fn the_app_network_means_this_nodes_temps_network() {
         assert_eq!(
-            node_service_network(Some("temps-docker-workloads"), "temps-app-network"),
+            node_service_network(Some("temps-docker-workloads"), true, "temps-app-network"),
             Some("temps-app-network".to_string())
         );
         assert_eq!(
-            node_service_network(Some("temps-app-network"), "temps-app-network"),
+            node_service_network(Some("temps-app-network"), true, "temps-app-network"),
             Some("temps-app-network".to_string())
         );
-        assert_eq!(node_service_network(None, "temps-app-network"), None);
+        assert_eq!(node_service_network(None, true, "temps-app-network"), None);
+    }
+
+    /// Any other requested network is joined as named: an isolated bridge is
+    /// never swapped for the shared app network.
+    #[test]
+    fn an_explicitly_requested_network_is_honoured() {
+        assert_eq!(
+            node_service_network(Some("private-bridge"), false, "temps-app-network"),
+            Some("private-bridge".to_string())
+        );
+        assert_eq!(
+            node_service_network(Some("temps-app-network"), false, "temps-app-network"),
+            Some("temps-app-network".to_string())
+        );
+        assert_eq!(node_service_network(None, false, "temps-app-network"), None);
     }
 
     async fn docker() -> Option<bollard::Docker> {
@@ -3270,6 +3296,7 @@ mod injected_engine_tests {
             plan: serde_json::json!({ "container_name": "temps-db" }),
             secrets: Default::default(),
             network: None,
+            node_app_network: false,
             replace_existing: false,
         }
     }
@@ -3954,6 +3981,7 @@ mod failed_create_cleanup_tests {
             port_mappings: Vec::new(),
             volumes: HashMap::from([(volume.to_string(), "/var/lib/postgresql/data".to_string())]),
             network: None,
+            node_app_network: false,
             command: None,
             resource_limits: None,
         }

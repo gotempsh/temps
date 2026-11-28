@@ -605,6 +605,12 @@ pub struct ServiceCreateRequest {
     /// Docker network to attach to
     #[serde(default)]
     pub network: Option<String>,
+    /// `network` names the sender's Temps app network: join this node's own
+    /// Temps app network instead, whose name can differ (each process takes
+    /// it from its own configuration). Unset, the container joins `network`
+    /// exactly as named. Older agents ignore it and use `network` as named.
+    #[serde(default)]
+    pub node_app_network: bool,
     /// Optional command override
     #[serde(default)]
     pub command: Option<Vec<String>>,
@@ -842,6 +848,7 @@ mod tests {
                 "/var/lib/postgresql".to_string(),
             )]),
             network: Some("temps".to_string()),
+            node_app_network: false,
             command: None,
             resource_limits: None,
         };
@@ -853,6 +860,26 @@ mod tests {
         assert_eq!(parsed.port_mappings.len(), 1);
         assert_eq!(parsed.port_mappings[0].host_port, 30001);
         assert!(parsed.resource_limits.is_none());
+    }
+
+    /// Only a request that marks `network` as the app network gets this
+    /// node's own; one from an older control plane, without the flag, joins
+    /// the network it names.
+    #[test]
+    fn test_service_create_request_app_network_flag_defaults_to_off() {
+        let base = r#"{"name":"pg","service_type":"postgres","image":"postgres:18",
+            "environment":{},"port_mappings":[],"volumes":{},"network":"private-bridge""#;
+        let legacy: ServiceCreateRequest = serde_json::from_str(&format!("{base}}}")).unwrap();
+        assert!(!legacy.node_app_network);
+
+        let marked: ServiceCreateRequest =
+            serde_json::from_str(&format!(r#"{base},"node_app_network":true}}"#)).unwrap();
+        assert!(marked.node_app_network);
+
+        let workload: temps_service_protocol::WorkloadCreateBody =
+            serde_json::from_str(r#"{"service_name":"pg","plan":{},"network":"private-bridge"}"#)
+                .unwrap();
+        assert!(!workload.node_app_network);
     }
 
     #[test]

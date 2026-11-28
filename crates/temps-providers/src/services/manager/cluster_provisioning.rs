@@ -588,6 +588,7 @@ impl ExternalServiceManager {
                         }],
                         volumes: HashMap::from([(volume_name, member_params.volume_path)]),
                         network: Some(temps_core::NETWORK_NAME.to_string()),
+                        node_app_network: true,
                         command: member_params.command,
                         resource_limits: limits_for_remote,
                     };

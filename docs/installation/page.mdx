@@ -472,11 +472,13 @@ and all three `*_INTERNAL_IP` values for the private control plane;
 or `TEMPS_INGRESS_SUBNET`, `TEMPS_ADMIN_INGRESS_IP`, and
 `TEMPS_INGRESS_GATEWAY_IP` for the loopback admin proxy.
 
-Keep `TEMPS_WORKLOAD_SUBNET` in a private range (`10.0.0.0/8`,
-`172.16.0.0/12`, `192.168.0.0/16`, or an IPv6 unique-local prefix). A bridge on
-routable address space hides the real hosts in that range from this machine,
-and Temps treats only private addresses as its own network when it decides
-where a managed database's credentials may be sent.
+Keep `TEMPS_WORKLOAD_SUBNET` in a private IPv4 range (`10.0.0.0/8`,
+`172.16.0.0/12` or `192.168.0.0/16`), with `TEMPS_PUBLIC_INGRESS_IP` inside it:
+the public ingress takes that static IPv4 address on the network, so the subnet
+cannot be an IPv6 prefix. A bridge on routable address space hides the real
+hosts in that range from this machine, and Temps treats only private addresses
+as its own network when it decides where a managed database's credentials may
+be sent.
 
 #### Moving an existing install to a private workload subnet
 
@@ -485,27 +487,99 @@ Releases before this change defaulted `TEMPS_WORKLOAD_SUBNET` to
 across upgrades. Such an install keeps working; moving it is optional. Docker
 cannot change the subnet of a network in place, so the network is recreated and
 every container on it is reattached. Applications and managed services are
-unreachable for the duration, usually under a minute:
+unreachable for the duration, usually under a minute.
+
+First set the new range in `.env`, for example
+`TEMPS_WORKLOAD_SUBNET=10.213.255.0/24` and
+`TEMPS_PUBLIC_INGRESS_IP=10.213.255.10`: Compose recreates the network from it.
+Then save this as `move-workload-subnet.sh` next to `docker-compose.yml`, set
+your network name in it, and run it with `bash move-workload-subnet.sh`. It
+stops Temps first, so no deployment attaches a container while it works, and
+records every container it will take off the network, with the names it has
+there, before it disconnects any of them. If that inventory fails, it starts
+Temps again and changes nothing. Running it again after an interruption is
+safe: the record from the earlier run is kept and only added to, and it is
+removed once every container is back on the network.
 
 ```bash
+set -euo pipefail
 net=temps-docker-workloads   # your TEMPS_NETWORK_NAME
-docker compose stop
-# Containers Temps created (applications, databases), running or stopped:
-# everything on the network that Compose does not manage.
-attached=$(docker ps --all --filter "network=$net" \
-  --format '{{.Names}} {{.Label "com.docker.compose.project"}}' | awk 'NF == 1 { print $1 }')
-for name in $attached; do docker network disconnect --force "$net" "$name"; done
-docker compose down          # removes the Compose containers and the network
-# In .env, set a private range, for example:
-#   TEMPS_WORKLOAD_SUBNET=10.213.255.0/24
-#   TEMPS_PUBLIC_INGRESS_IP=10.213.255.10
-docker compose up --detach
-for name in $attached; do docker network connect "$net" "$name"; done
+# The Compose files Temps was installed with, so every command below sees the
+# stack exactly as installed. Empty: Compose picks them as it did at install
+# (docker-compose.yml plus docker-compose.override.yml, or COMPOSE_FILE). For
+# a pull-based install, list what you passed with -f, overrides included:
+#   compose_files=(-f docker-compose.release.yml)
+compose_files=()
+compose() { docker compose ${compose_files[@]+"${compose_files[@]}"} "$@"; }
+# Kept outside /tmp so it survives a reboot halfway through.
+saved=./workload-network-containers.txt
+
+# Stop Temps first: a deployment running now could attach a container after
+# the inventory below. Until a container is disconnected, any failure starts
+# it again.
+compose stop
+trap 'echo "Stopped before changing the network; starting Temps again." >&2; compose start' ERR
+
+# Everything on the network that this Compose project does not manage,
+# running or stopped: containers Temps created (applications, databases) and
+# imported ones, including containers of other Compose projects. A failed
+# listing stops the script; only an empty match is accepted.
+own=$(compose ps --all --format '{{.Name}}')
+on_network=$(docker ps --all --filter "network=$net" --format '{{.Names}}')
+attached=$(printf '%s\n' "$on_network" | grep -vxF -f <(printf '%s\n' $own) || true)
+
+# Record each one with its names on the network (a Compose service name such
+# as `db` is one). A record left by an interrupted run is kept: it lists the
+# containers that run already disconnected.
+touch "$saved"
+for name in $attached; do
+  if ! awk -v name="$name" '$1 == name { found = 1 } END { exit !found }' "$saved"; then
+    aliases=$(docker inspect --format \
+      "{{range (index .NetworkSettings.Networks \"$net\").Aliases}}{{.}} {{end}}" "$name")
+    printf '%s %s\n' "$name" "$aliases" >> "$saved"
+  fi
+done
+echo "Recorded $(wc -l < "$saved") containers in $saved"
+trap - ERR
+
+for name in $attached; do
+  docker network disconnect --force "$net" "$name"
+done
+compose down          # removes the Compose containers and the network
+compose up --detach   # recreates them on the range set in .env
+
+failed=0
+while read -r name aliases <&3; do
+  args=(); for alias in $aliases; do args+=(--alias "$alias"); done
+  docker network connect ${args[@]+"${args[@]}"} "$net" "$name" \
+    || { echo "Reconnect $name by hand: docker network connect ${args[*]-} $net $name" >&2; failed=1; }
+done 3< "$saved"
+if [ "$failed" = 0 ]; then
+  rm -- "$saved"
+else
+  echo "$saved still lists every container; rerun this script once fixed." >&2
+fi
+exit "$failed"
 ```
 
-`docker compose down` does not remove volumes, so no data is deleted. A
+Set `compose_files` first if you installed with `-f`: run against the
+default files, a pull-based install's migration would rebuild Temps from
+source instead of pulling its image, and a stack started with extra files
+would come back without their overrides. Left empty, Compose selects the
+files as it did at install, including `docker-compose.override.yml` and
+`COMPOSE_FILE`. `compose down` does not remove volumes, so no data is
+deleted. A
 container that was attached only to this network has no network between the
 two loops; it keeps running and is reachable again once it is reconnected.
+Every container outside this Compose project has to leave the network first,
+including one another Compose project runs: Docker refuses to remove a network
+that still has an endpoint, and the new subnet cannot be created under the
+same name. Each is reconnected under the names it had on the network, so
+clients that reach it by a service name or alias keep working; a fixed IP
+address it had on the old subnet does not carry over. If the script stops
+after disconnecting, run it again: `workload-network-containers.txt` still
+lists every container it took off the network and its names, one per line,
+and the next run reconnects them all.
 
 On the first unattended startup, Temps creates `TEMPS_ADMIN_EMAIL` as the
 administrator using the mounted `TEMPS_ADMIN_PASSWORD_FILE`. The password is

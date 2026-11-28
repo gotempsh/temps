@@ -71,6 +71,7 @@ async fn golden_worker_postgres_service() {
             "/var/lib/postgresql/data".to_string(),
         )]),
         network: Some(temps_core::NETWORK_NAME.to_string()),
+        node_app_network: false,
         command: None,
         resource_limits: None,
     };

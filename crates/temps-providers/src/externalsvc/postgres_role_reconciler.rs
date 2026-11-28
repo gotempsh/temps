@@ -188,8 +188,12 @@ pub enum ReconcilerError {
     #[error("Monitor not found for cluster service {service_id}")]
     MonitorMissing { service_id: i32 },
 
-    #[error("Monitor for cluster service {service_id} has no compute_ip yet")]
-    MonitorNotReady { service_id: i32 },
+    #[error("The monitor of cluster service {service_id} has no address to dial yet: {source}")]
+    MonitorNotReady {
+        service_id: i32,
+        #[source]
+        source: crate::services::MemberEndpointError,
+    },
 
     #[error("Failed to connect to monitor at {host}:{port} for service {service_id}: {reason}")]
     MonitorConnect {
@@ -315,6 +319,7 @@ fn lookup_ip(
 /// [`run`].
 pub async fn reconcile_once(
     db: &DatabaseConnection,
+    docker: Option<&bollard::Docker>,
     encryption: &temps_core::EncryptionService,
     registry: &DnsRegistry,
     service_id: i32,
@@ -339,14 +344,15 @@ pub async fn reconcile_once(
     // per-node resolver.
     let (monitor_host, monitor_port) = crate::services::control_plane_member_endpoint(
         db,
+        docker,
         monitor.node_id,
         &monitor.container_name,
         monitor.port,
     )
     .await
-    .map_err(|reason| {
-        warn!(service_id, reason = %reason, "Cluster monitor address is not known yet");
-        ReconcilerError::MonitorNotReady { service_id }
+    .map_err(|source| {
+        warn!(service_id, reason = %source, "Cluster monitor address is not known yet");
+        ReconcilerError::MonitorNotReady { service_id, source }
     })?;
     let monitor_port = i32::from(monitor_port);
 
@@ -612,6 +618,7 @@ async fn query_monitor(
 /// directly in tests without a real monitor connection.
 pub async fn run(
     db: Arc<DatabaseConnection>,
+    docker: Arc<temps_core::DockerHandle>,
     encryption: Arc<temps_core::EncryptionService>,
     registry: Arc<DnsRegistry>,
     service_id: i32,
@@ -619,7 +626,15 @@ pub async fn run(
     shutdown: Arc<ReconcilerShutdown>,
 ) {
     run_loop(&shutdown, service_id, &service_name, || async {
-        if let Err(e) = reconcile_once(&db, &encryption, &registry, service_id, &service_name).await
+        if let Err(e) = reconcile_once(
+            &db,
+            docker.get().map(|docker| docker.as_ref()),
+            &encryption,
+            &registry,
+            service_id,
+            &service_name,
+        )
+        .await
         {
             // All errors are transient retries. Log at WARN, sleep, try
             // again. The only thing that stops the loop is shutdown.

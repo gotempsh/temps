@@ -208,7 +208,13 @@ impl PostgresService {
         pg: &PostgresConfig,
         database: &str,
     ) -> Result<sqlx::PgConnection, DataImportError> {
-        let (host, port) = self.dial_address(pg);
+        let (host, port) = self
+            .dial_address(
+                pg,
+                temps_core::managed_service_address::HostForm::UrlAuthority,
+            )
+            .await
+            .map_err(|error| DataImportError::target(service, "connect", error.to_string()))?;
         let url = format!(
             "postgres://{}:{}@{}:{}/{}?sslmode=disable",
             percent_encode_userinfo(&pg.username),
@@ -467,11 +473,13 @@ impl DataImportEngine for PostgresService {
         target: &TransferTarget<'_>,
     ) -> Result<TransferPlan, DataImportError> {
         let pg = self.import_config(config)?;
+        // The helper reaches the target by its address on the network; an IPv6
+        // one is bracketed in the URI authority.
         let target_url = format!(
             "postgres://{}:{}@{}:{}/{}?sslmode=disable",
             percent_encode_userinfo(&pg.username),
             percent_encode_userinfo(&pg.password),
-            target.host,
+            temps_core::node_address::url_host(target.host),
             target.port,
             target.database
         );
@@ -643,6 +651,37 @@ mod tests {
                 "secret {secret} leaked into the command"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn an_ipv6_target_address_is_bracketed_in_the_target_uri() {
+        let engine = service();
+        let source = engine
+            .parse_source("postgres://reader:s3cret@db.example.com/shop")
+            .expect("source");
+        let plan = engine
+            .transfer_plan(
+                &config(),
+                &source,
+                &TransferTarget {
+                    host: "fd00::9",
+                    port: "5432",
+                    database: "shop_production",
+                },
+            )
+            .await
+            .expect("plan");
+
+        let target = plan
+            .env
+            .iter()
+            .find(|e| e.name == "TEMPS_IMPORT_TARGET")
+            .expect("target env");
+        assert!(
+            target.value.contains("@[fd00::9]:5432/shop_production"),
+            "{}",
+            target.value
+        );
     }
 
     #[test]

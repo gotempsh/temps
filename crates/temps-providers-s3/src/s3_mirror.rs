@@ -534,7 +534,14 @@ pub(crate) async fn restore_buckets<B: ManagedS3Backend + ?Sized>(
                         .collect::<Vec<_>>()
                         .join("/")
                 ),
-                to: sdk_client(&endpoint, &admin_access_key, &admin_secret_key),
+                to: sdk_client(
+                    session.docker(),
+                    &service,
+                    &endpoint,
+                    &admin_access_key,
+                    &admin_secret_key,
+                )
+                .await?,
                 to_bucket: bucket.clone(),
             });
             run_mirror_with_empty_object_fallback(
@@ -556,22 +563,58 @@ pub(crate) async fn restore_buckets<B: ManagedS3Backend + ?Sized>(
     Ok(ManagedS3MirrorReport { buckets })
 }
 
-fn sdk_client(
+/// The control-plane URL of `endpoint`. A containerized control plane
+/// reaches a service on its own daemon over the Temps network
+/// ([`ManagedS3Endpoint::host_via_container_network`]): that goes to the
+/// address the daemon confirms for the container, never to the name, since
+/// the requests carry the admin keys (see
+/// `temps_providers_core::externalsvc::confirmed_dial`). Any other endpoint
+/// is a stored address and is dialled as stored.
+async fn control_plane_url(
+    docker: &Docker,
+    endpoint: &ManagedS3Endpoint,
+) -> Result<String, temps_providers_core::externalsvc::confirmed_dial::ConfirmedAddressError> {
+    if endpoint.host_via_container_network {
+        let address =
+            temps_providers_core::externalsvc::confirmed_dial::confirmed_container_address(
+                docker,
+                &endpoint.internal_host,
+            )
+            .await?;
+        return Ok(format!(
+            "http://{}:{}",
+            temps_core::node_address::url_host(&address.to_string()),
+            endpoint.internal_port
+        ));
+    }
+    Ok(format!("http://{}:{}", endpoint.host, endpoint.host_port))
+}
+
+async fn sdk_client(
+    docker: &Docker,
+    service: &str,
     endpoint: &ManagedS3Endpoint,
     access_key: &str,
     secret_key: &str,
-) -> aws_sdk_s3::Client {
+) -> Result<aws_sdk_s3::Client, ManagedS3Error> {
+    let url = control_plane_url(docker, endpoint)
+        .await
+        .map_err(|source| ManagedS3Error::AddressUnconfirmed {
+            service: service.to_string(),
+            operation: "client for the service".to_string(),
+            source,
+        })?;
     let credentials =
         aws_sdk_s3::config::Credentials::new(access_key, secret_key, None, None, "temps-migrate");
-    aws_sdk_s3::Client::from_conf(
+    Ok(aws_sdk_s3::Client::from_conf(
         aws_sdk_s3::Config::builder()
             .region(aws_sdk_s3::config::Region::new(endpoint.region.clone()))
-            .endpoint_url(format!("http://{}:{}", endpoint.host, endpoint.host_port))
+            .endpoint_url(url)
             .credentials_provider(credentials)
             .force_path_style(true)
             .behavior_version(aws_sdk_s3::config::BehaviorVersion::latest())
             .build(),
-    )
+    ))
 }
 
 /// Most zero-byte objects copied one by one per bucket when a mirror refuses
@@ -919,13 +962,23 @@ pub(crate) async fn migrate_buckets<B: ManagedS3Backend + ?Sized>(
             let fallback = EmptyObjectCopy {
                 source_label: format!("{} service '{}'", source.backend, source.service),
                 from: sdk_client(
+                    session.docker(),
+                    &source.service,
                     &source.endpoint,
                     &source.admin_access_key,
                     &source.admin_secret_key,
-                ),
+                )
+                .await?,
                 from_bucket: bucket.clone(),
                 from_prefix: String::new(),
-                to: sdk_client(&endpoint, &admin_access_key, &admin_secret_key),
+                to: sdk_client(
+                    session.docker(),
+                    &service,
+                    &endpoint,
+                    &admin_access_key,
+                    &admin_secret_key,
+                )
+                .await?,
                 to_bucket: bucket.clone(),
             };
             run_mirror_with_empty_object_fallback(
@@ -1092,6 +1145,106 @@ mod tests {
         assert_eq!(location_endpoint(&custom), "http://minio.internal:9000");
     }
 
+    fn store_endpoint(
+        host: &str,
+        host_port: u16,
+        host_via_container_network: bool,
+    ) -> ManagedS3Endpoint {
+        ManagedS3Endpoint {
+            internal_host: "garage-media".to_string(),
+            internal_port: 3900,
+            host: host.to_string(),
+            host_port,
+            region: "us-east-1".to_string(),
+            host_via_container_network,
+        }
+    }
+
+    /// A containerized control plane's client goes to the address the daemon
+    /// confirms for the container, never to its name; a native one keeps the
+    /// stored loopback address without asking the daemon.
+    #[tokio::test]
+    async fn the_control_plane_client_dials_the_confirmed_container_address() {
+        let fake = temps_docker_capture::FakeDocker::start().await.unwrap();
+        fake.respond(
+            temps_docker_capture::Method::GET,
+            "/containers/garage-media/json",
+            200,
+            serde_json::json!({
+                "Id": "0123456789ab",
+                "NetworkSettings": {
+                    "Networks": {
+                        (temps_core::NETWORK_NAME.as_str()): { "IPAddress": "10.213.0.40" },
+                    },
+                },
+            }),
+        );
+
+        assert_eq!(
+            control_plane_url(&fake.docker(), &store_endpoint("garage-media", 3900, true))
+                .await
+                .unwrap(),
+            "http://10.213.0.40:3900"
+        );
+        let calls = fake.calls().len();
+        assert_eq!(
+            control_plane_url(&fake.docker(), &store_endpoint("localhost", 39000, false))
+                .await
+                .unwrap(),
+            "http://localhost:39000"
+        );
+        assert_eq!(fake.calls().len(), calls, "no daemon call for the host");
+    }
+
+    /// A native control plane whose operator stored the container's name as
+    /// a DNS host, with the API published on its usual port: the pair equals
+    /// the container's, but it is a stored address, dialled as stored, and a
+    /// container off the Temps network does not fail the restore.
+    #[tokio::test]
+    async fn a_stored_host_equal_to_the_container_is_dialled_as_stored() {
+        let fake = temps_docker_capture::FakeDocker::start().await.unwrap();
+        assert_eq!(
+            control_plane_url(&fake.docker(), &store_endpoint("garage-media", 3900, false))
+                .await
+                .unwrap(),
+            "http://garage-media:3900"
+        );
+        assert!(fake.calls().is_empty(), "{:?}", fake.calls());
+    }
+
+    /// The failure keeps its typed cause for callers.
+    #[tokio::test]
+    async fn an_unconfirmed_address_is_a_typed_error() {
+        let fake = temps_docker_capture::FakeDocker::start().await.unwrap();
+        fake.respond(
+            temps_docker_capture::Method::GET,
+            "/containers/garage-media/json",
+            200,
+            serde_json::json!({ "Id": "0123456789ab", "NetworkSettings": { "Networks": {} } }),
+        );
+        let Err(error) = sdk_client(
+            &fake.docker(),
+            "garage-media",
+            &store_endpoint("garage-media", 3900, true),
+            "AK",
+            "SK",
+        )
+        .await
+        else {
+            panic!("refused");
+        };
+        assert!(
+            matches!(
+                error,
+                ManagedS3Error::AddressUnconfirmed {
+                    source: temps_providers_core::externalsvc::confirmed_dial::ConfirmedAddressError::NotOnNetwork { .. },
+                    ..
+                }
+            ),
+            "{error}"
+        );
+    }
+
     #[test]
     fn service_aliases_address_the_container_not_localhost() {
         let endpoint = ManagedS3Endpoint {
@@ -1100,6 +1253,7 @@ mod tests {
             host: "localhost".to_string(),
             host_port: 39000,
             region: "us-east-1".to_string(),
+            host_via_container_network: false,
         };
         let alias = service_alias("svc", &endpoint, "AK", "SK");
         assert_eq!(alias, "RC_HOST_svc=http://AK:SK@garage-media:3900");

@@ -79,6 +79,7 @@ pub enum HostForm {
 /// Deriving it needs the engine a service runs on (its naming scheme and its
 /// in-container port), which lives in the providers layer. Crates below that
 /// layer take this as an injected capability.
+#[async_trait::async_trait]
 pub trait ContainerEndpointResolver: Send + Sync {
     /// The endpoint of the container behind `service_name`, or `None` when
     /// the service type or its parameters name no engine this build knows.
@@ -88,6 +89,15 @@ pub trait ContainerEndpointResolver: Send + Sync {
         service_name: &str,
         parameters: &serde_json::Value,
     ) -> Option<ContainerEndpoint>;
+
+    /// The address the Docker daemon reports for `container` on the Temps
+    /// network, once it is confirmed to be that service. A connection that
+    /// carries a service's credentials dials this, never the name: the
+    /// network's DNS answers for any endpoint registering it as an alias.
+    async fn confirmed_address(
+        &self,
+        container: &ContainerEndpoint,
+    ) -> Result<std::net::IpAddr, String>;
 }
 
 enum Decision<'a> {

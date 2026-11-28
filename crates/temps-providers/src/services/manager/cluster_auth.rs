@@ -49,8 +49,8 @@ impl ExternalServiceManager {
             });
         }
 
-        let (host, port) = match self.get_cluster_primary_address(service_id).await? {
-            Some(hp) => hp,
+        let primary = match self.get_cluster_primary_address(service_id).await? {
+            Some(primary) => primary,
             None => {
                 return Err(ExternalServiceError::InternalError {
                     reason: format!(
@@ -67,17 +67,35 @@ impl ExternalServiceManager {
         // host once, pins the approved addresses, requires TLS on both TLS
         // rungs, and permits an unverified certificate or cleartext only for
         // those exact private addresses.
-        let client = temps_providers_postgres::query::connect_with_private_tls_ladder(
-            &host,
-            port,
-            admin_user,
-            admin_password,
-            // Connect to the bootstrap DB to issue CREATE DATABASE; PostgreSQL
-            // cannot create the database currently in use.
-            "postgres",
-        )
-        .await
-        .map_err(|error| ExternalServiceError::InternalError {
+        // Connect to the bootstrap DB to issue CREATE DATABASE; PostgreSQL
+        // cannot create the database currently in use.
+        let (host, port, connected) = match primary {
+            crate::services::ClusterPrimaryAddress::Member { host, port } => {
+                let connected = temps_providers_postgres::query::connect_with_private_tls_ladder(
+                    &host,
+                    port,
+                    admin_user,
+                    admin_password,
+                    "postgres",
+                )
+                .await;
+                (host, port, connected)
+            }
+            // A local primary, at the address the daemon reports for its
+            // container on the Temps network.
+            crate::services::ClusterPrimaryAddress::LocalContainer(local) => {
+                let connected = temps_providers_postgres::query::connect_to_local_container(
+                    local.address,
+                    local.port,
+                    admin_user,
+                    admin_password,
+                    "postgres",
+                )
+                .await;
+                (local.address.to_string(), local.port, connected)
+            }
+        };
+        let client = connected.map_err(|error| ExternalServiceError::InternalError {
             reason: format!(
                 "Failed to connect to cluster {} primary at {}:{} while provisioning database \
                  '{}': {}",

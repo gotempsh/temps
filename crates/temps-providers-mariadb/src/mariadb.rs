@@ -4791,34 +4791,36 @@ impl ExternalService for MariaDbService {
             .or_else(|| Self::extract_host_port(&container))
             .unwrap_or_else(|| MARIADB_INTERNAL_PORT.to_string());
 
-        // Join the Temps network first: a containerized control plane reaches
-        // the imported container by name on it, so it must be attached before
-        // the credentials can be checked.
-        crate::externalsvc::import_attach::attach_imported_container(
-            &self.docker,
-            &self.name,
-            "MariaDB-compatible",
-            &container_id,
-            &imported_container_name,
-        )
-        .await?;
+        // Verify the credentials where this control plane reaches the
+        // container, attaching it to the Temps network; a failed check leaves
+        // the container's networks as they were.
         let published_ports = container
             .network_settings
             .as_ref()
             .and_then(|settings| settings.ports.as_ref());
-        let (dial_host, dial_port) = crate::externalsvc::import_attach::import_dial_address(
-            published_ports,
-            &port,
-            &imported_container_name,
-            MARIADB_INTERNAL_PORT,
-        );
-        Self::verify_import_connection(
-            &imported_container_name,
-            &dial_host,
-            &dial_port,
-            &username,
-            &password,
-            &database,
+        let imported = crate::externalsvc::import_attach::ImportedContainer {
+            service_name: &self.name,
+            engine: "MariaDB-compatible",
+            container_id: &container_id,
+            container_name: &imported_container_name,
+            ports: published_ports,
+            entered_port: &port,
+            default_internal_port: MARIADB_INTERNAL_PORT,
+        };
+        crate::externalsvc::import_attach::verify_imported_container(
+            &self.docker,
+            &imported,
+            async |dial_host, dial_port| {
+                Self::verify_import_connection(
+                    &imported_container_name,
+                    &dial_host,
+                    &dial_port,
+                    &username,
+                    &password,
+                    &database,
+                )
+                .await
+            },
         )
         .await?;
         info!("Successfully verified MariaDB-compatible connection for import");

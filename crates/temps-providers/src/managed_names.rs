@@ -710,6 +710,7 @@ pub fn enable_failure_problem(kind: ManagedServiceKind, error: &ExternalServiceE
         | ExternalServiceError::LocalWorkloadsDisabled { .. }
         | ExternalServiceError::ControlPlaneAddressRequired { .. }
         | ExternalServiceError::ControlPlaneMemberUnreachable { .. }
+        | ExternalServiceError::ContainerAddressUnconfirmed { .. }
         | ExternalServiceError::ClusterPortsUnavailable { .. }
         | ExternalServiceError::ClusterMemberLimitExceeded { .. }
         | ExternalServiceError::InvalidHealthcheck { .. }

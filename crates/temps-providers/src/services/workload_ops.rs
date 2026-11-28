@@ -398,6 +398,7 @@ impl ExternalServiceManager {
                         plan: plan.clone(),
                         secrets,
                         network: Some(temps_core::NETWORK_NAME.to_string()),
+                        node_app_network: true,
                         replace_existing: true,
                     })
                     .await?;
@@ -501,6 +502,7 @@ impl ExternalServiceManager {
                 plan,
                 secrets: process.secret_values(),
                 network: create_params.network.clone(),
+                node_app_network: create_params.node_app_network,
                 replace_existing: false,
             })
             .await

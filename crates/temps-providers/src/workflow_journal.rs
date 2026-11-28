@@ -71,7 +71,17 @@ impl PostgresWorkflowJournal {
             .await
             .map_err(|_| fail("cannot resolve primary"))?;
         let client = match primary {
-            Some((host, port)) => {
+            Some(crate::services::ClusterPrimaryAddress::LocalContainer(local)) => {
+                temps_providers_postgres::query::connect_to_local_container(
+                    local.address,
+                    local.port,
+                    &config.username,
+                    password,
+                    &config.database,
+                )
+                .await
+            }
+            Some(crate::services::ClusterPrimaryAddress::Member { host, port }) => {
                 temps_providers_postgres::query::connect_with_private_tls_ladder(
                     &host,
                     port,

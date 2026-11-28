@@ -60,9 +60,19 @@ fn host_form(service_type: ServiceType) -> HostForm {
 ///
 /// Handed to crates below the providers layer (the metrics scraper) that
 /// connect to managed services but cannot name their containers themselves.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct EngineContainerEndpoints;
+#[derive(Debug, Clone)]
+pub struct EngineContainerEndpoints {
+    docker: std::sync::Arc<temps_core::DockerHandle>,
+}
 
+impl EngineContainerEndpoints {
+    /// Resolving containers on the daemon behind `docker`.
+    pub fn new(docker: std::sync::Arc<temps_core::DockerHandle>) -> Self {
+        Self { docker }
+    }
+}
+
+#[async_trait::async_trait]
 impl ContainerEndpointResolver for EngineContainerEndpoints {
     fn container_endpoint(
         &self,
@@ -72,6 +82,19 @@ impl ContainerEndpointResolver for EngineContainerEndpoints {
     ) -> Option<ContainerEndpoint> {
         let service_type = ServiceType::from_str(service_type).ok()?;
         standalone_container_endpoint(service_name, service_type, parameters)
+    }
+
+    async fn confirmed_address(
+        &self,
+        container: &ContainerEndpoint,
+    ) -> Result<std::net::IpAddr, String> {
+        let docker = self.docker.require().map_err(|error| error.to_string())?;
+        temps_providers_core::externalsvc::confirmed_dial::confirmed_container_address(
+            &docker,
+            &container.name,
+        )
+        .await
+        .map_err(|error| error.to_string())
     }
 }
 
@@ -140,6 +163,16 @@ pub enum LocalContainerAddressError {
     },
 
     #[error(
+        "Refusing to connect to service {service_id}: the container named '{container}' is \
+         {found}, not the service. Rename or remove that container, then restart the service"
+    )]
+    NotTheService {
+        service_id: i32,
+        container: String,
+        found: String,
+    },
+
+    #[error(
         "Container '{container}' of service {service_id} is not attached to the '{network}' \
          network, which this containerized Temps reaches managed services through. Restart the \
          service so Temps reattaches it"
@@ -191,24 +224,92 @@ pub(crate) fn container_to_look_up(
     (target.source == DialTargetSource::ContainerNetwork).then_some(container)
 }
 
-/// The address an inspected container has on `network`.
-pub(crate) fn address_on_network(
-    info: &bollard::models::ContainerInspectResponse,
-    network: &str,
-) -> Option<std::net::IpAddr> {
-    let endpoint = info
-        .network_settings
-        .as_ref()?
-        .networks
-        .as_ref()?
-        .get(network)?;
-    [&endpoint.ip_address, &endpoint.global_ipv6_address]
-        .into_iter()
-        .flatten()
-        .find_map(|address| address.trim().parse().ok())
+/// Point `parameters` of a standalone service at `confirmed`, the address the
+/// daemon reports for its container, and at the ports its engine listens on
+/// there. An explicit address is dialled as stored, so the engine connects to
+/// that container instead of resolving its name on the shared network, where
+/// any workload can register an alias.
+///
+/// The host takes the form the engine's clients embed it in (an IPv6 literal
+/// is bracketed for URL-based clients), and every other port the engine dials
+/// is moved to its in-container port too (Garage's admin port).
+pub(crate) fn pin_container_address(
+    service_name: &str,
+    service_type: ServiceType,
+    parameters: &mut serde_json::Value,
+    confirmed: &LocalContainerAddress,
+) {
+    let extra = EngineSelection::for_parameters(0, service_name, service_type, parameters)
+        .map(|selection| selection.extra_internal_ports())
+        .unwrap_or(&[]);
+    let host = match host_form(service_type) {
+        HostForm::Bare => confirmed.address.to_string(),
+        HostForm::UrlAuthority => {
+            temps_core::node_address::url_host(&confirmed.address.to_string())
+        }
+    };
+    let Some(parameters) = parameters.as_object_mut() else {
+        return;
+    };
+    parameters.insert("host".to_string(), serde_json::Value::String(host));
+    parameters.insert(
+        "port".to_string(),
+        serde_json::Value::String(confirmed.port.to_string()),
+    );
+    for (field, port) in extra {
+        parameters.insert(
+            (*field).to_string(),
+            serde_json::Value::String(port.to_string()),
+        );
+    }
+}
+
+/// Where the control plane dials the primary of an HA PostgreSQL cluster.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClusterPrimaryAddress {
+    /// The member's stored endpoint: a worker's data address with the
+    /// published port, or a local member's published port on this host.
+    /// Dialled under the private-only policy.
+    Member { host: String, port: u16 },
+    /// A local member of a control plane that runs in a container, at the
+    /// address the daemon reports for its container on the Temps network.
+    /// Trusted like a standalone service's container
+    /// ([`LocalContainerAddress`]), whatever the workload subnet.
+    LocalContainer(LocalContainerAddress),
+}
+
+/// Whether the primary held in `member_node_id` is reached at its
+/// daemon-confirmed container address: a local member, from a control plane
+/// in a container.
+pub(crate) fn primary_needs_daemon_address(
+    execution_environment: temps_core::ExecutionEnvironment,
+    member_node_id: Option<i32>,
+) -> bool {
+    member_node_id.is_none() && execution_environment == temps_core::ExecutionEnvironment::Docker
 }
 
 impl ExternalServiceManager {
+    /// Point `config` at the daemon-confirmed address of `service`'s
+    /// container ([`pin_container_address`]) when this control plane reaches
+    /// it over the Temps network. `Ok(false)` when it dials the stored
+    /// address (see [`Self::local_container_address`]).
+    pub(crate) async fn pin_local_container_address(
+        &self,
+        service: &external_services::Model,
+        config: &mut ServiceConfig,
+    ) -> Result<bool, LocalContainerAddressError> {
+        let Some(confirmed) = self.local_container_address(service, config).await? else {
+            return Ok(false);
+        };
+        pin_container_address(
+            &service.name,
+            config.service_type,
+            &mut config.parameters,
+            &confirmed,
+        );
+        Ok(true)
+    }
+
     /// The daemon-confirmed address of `service`'s container on the Temps
     /// network, when this control plane runs in a container and reaches the
     /// service over that network; `None` when it dials the stored address
@@ -232,25 +333,43 @@ impl ExternalServiceManager {
                 reason: error.to_string(),
             }
         })?;
-        let info = docker
-            .inspect_container(
-                &container.name,
-                None::<bollard::query_parameters::InspectContainerOptions>,
-            )
+        // The shared lookup also refuses a container that took the name
+        // (an application, a sandbox, another managed service).
+        use temps_providers_core::externalsvc::confirmed_dial::{
+            confirmed_container_address, ConfirmedAddressError,
+        };
+        let address = confirmed_container_address(&docker, &container.name)
             .await
-            .map_err(|error| LocalContainerAddressError::InspectFailed {
-                service_id: service.id,
-                container: container.name.clone(),
-                reason: error.to_string(),
+            .map_err(|error| match error {
+                ConfirmedAddressError::InspectFailed { container, reason } => {
+                    LocalContainerAddressError::InspectFailed {
+                        service_id: service.id,
+                        container,
+                        reason,
+                    }
+                }
+                ConfirmedAddressError::NotOnNetwork { container, network } => {
+                    LocalContainerAddressError::NotOnNetwork {
+                        service_id: service.id,
+                        container,
+                        network,
+                    }
+                }
+                ConfirmedAddressError::DockerUnavailable { container, reason } => {
+                    LocalContainerAddressError::DockerUnavailable {
+                        service_id: service.id,
+                        container,
+                        reason,
+                    }
+                }
+                ConfirmedAddressError::NotTheService { container, found } => {
+                    LocalContainerAddressError::NotTheService {
+                        service_id: service.id,
+                        container,
+                        found,
+                    }
+                }
             })?;
-        let network = temps_core::NETWORK_NAME.as_str();
-        let address = address_on_network(&info, network).ok_or_else(|| {
-            LocalContainerAddressError::NotOnNetwork {
-                service_id: service.id,
-                container: container.name.clone(),
-                network: network.to_string(),
-            }
-        })?;
         Ok(Some(LocalContainerAddress {
             address,
             port: container.port,
@@ -262,6 +381,106 @@ impl ExternalServiceManager {
 mod tests {
     use super::*;
     use serde_json::json;
+    use temps_providers_core::externalsvc::confirmed_dial::address_on_network;
+
+    fn confirmed(address: &str, port: u16) -> LocalContainerAddress {
+        LocalContainerAddress {
+            address: address.parse().unwrap(),
+            port,
+        }
+    }
+
+    #[test]
+    fn a_pinned_postgres_address_is_bare_and_dialled_as_is_from_a_container() {
+        let mut parameters = json!({
+            "host": "localhost",
+            "port": "15432",
+            "username": "postgres",
+            "container_name": "postgres-orders",
+        });
+
+        pin_container_address(
+            "orders",
+            ServiceType::Postgres,
+            &mut parameters,
+            &confirmed("10.213.0.7", 5432),
+        );
+
+        assert_eq!(parameters["host"], "10.213.0.7");
+        assert_eq!(parameters["port"], "5432");
+        assert_eq!(parameters["username"], "postgres");
+        let (host, port) =
+            temps_providers_core::externalsvc::dial::engine_dial_address_for_environment(
+                temps_core::ExecutionEnvironment::Docker,
+                parameters["host"].as_str().unwrap(),
+                parameters["port"].as_str().unwrap(),
+                "postgres-orders",
+                "5432",
+            );
+        assert_eq!((host.as_str(), port.as_str()), ("10.213.0.7", "5432"));
+    }
+
+    #[test]
+    fn a_pinned_ipv6_address_is_bracketed_for_url_clients_only() {
+        let mut mongo = json!({ "host": "localhost", "port": "27018" });
+        pin_container_address(
+            "events",
+            ServiceType::Mongodb,
+            &mut mongo,
+            &confirmed("fd00::7", 27017),
+        );
+        assert_eq!(mongo["host"], "[fd00::7]");
+        assert_eq!(mongo["port"], "27017");
+
+        let mut postgres = json!({ "host": "localhost", "port": "15432" });
+        pin_container_address(
+            "orders",
+            ServiceType::Postgres,
+            &mut postgres,
+            &confirmed("fd00::7", 5432),
+        );
+        assert_eq!(postgres["host"], "fd00::7");
+    }
+
+    #[test]
+    fn a_pinned_garage_also_dials_its_admin_port_inside_the_container() {
+        let mut parameters = json!({
+            "backend": "garage",
+            "host": "localhost",
+            "port": "39000",
+            "admin_port": "39003",
+        });
+
+        pin_container_address(
+            "assets",
+            ServiceType::S3,
+            &mut parameters,
+            &confirmed("10.213.0.9", 3900),
+        );
+
+        assert_eq!(parameters["host"], "10.213.0.9");
+        assert_eq!(parameters["port"], "3900");
+        assert_eq!(
+            parameters["admin_port"],
+            crate::externalsvc::garage::GARAGE_ADMIN_PORT.to_string()
+        );
+    }
+
+    #[test]
+    fn only_a_local_primary_of_a_containerized_control_plane_needs_the_daemon() {
+        use temps_core::ExecutionEnvironment::{Docker, Host};
+
+        assert!(primary_needs_daemon_address(Docker, None));
+        assert!(
+            !primary_needs_daemon_address(Docker, Some(4)),
+            "a worker member"
+        );
+        assert!(
+            !primary_needs_daemon_address(Host, None),
+            "published on this host"
+        );
+        assert!(!primary_needs_daemon_address(Host, Some(4)));
+    }
 
     fn service_row(node_id: Option<i32>, topology: &str) -> external_services::Model {
         let now = chrono::Utc::now();
@@ -458,8 +677,10 @@ mod tests {
 
     #[test]
     fn test_resolver_answers_none_for_an_unknown_service_type() {
-        let endpoint =
-            EngineContainerEndpoints.container_endpoint("not-an-engine", "cache", &json!({}));
+        let endpoint = EngineContainerEndpoints::new(std::sync::Arc::new(
+            temps_core::DockerHandle::disabled("test", "no daemon"),
+        ))
+        .container_endpoint("not-an-engine", "cache", &json!({}));
 
         assert_eq!(endpoint, None);
     }
@@ -473,11 +694,10 @@ mod tests {
             ("mongodb", "temps-mongodb-app", 27017),
         ];
         for (service_type, name, port) in cases {
-            let endpoint = EngineContainerEndpoints.container_endpoint(
-                service_type,
-                "app",
-                &json!({"host": "localhost"}),
-            );
+            let endpoint = EngineContainerEndpoints::new(std::sync::Arc::new(
+                temps_core::DockerHandle::disabled("test", "no daemon"),
+            ))
+            .container_endpoint(service_type, "app", &json!({"host": "localhost"}));
             assert_eq!(
                 endpoint,
                 Some(ContainerEndpoint {

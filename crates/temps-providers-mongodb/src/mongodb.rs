@@ -428,14 +428,26 @@ impl MongodbService {
     /// `config.host` and `config.port` are the stored loopback address the
     /// container publishes. A containerized control plane cannot reach that,
     /// so every connection opened here goes through this instead of reading
-    /// those fields (see `crate::externalsvc::dial`).
-    fn dial_address(&self, config: &MongodbRuntimeConfig) -> (String, String) {
-        crate::externalsvc::dial::engine_dial_address(
+    /// those fields. Over the Temps network that is the address the daemon
+    /// reports for the container, never its name, since every connection
+    /// carries the credentials (see `crate::externalsvc::confirmed_dial`). The
+    /// host is ready for the `mongodb://` URL: an IPv6 address is bracketed.
+    async fn dial_address(
+        &self,
+        config: &MongodbRuntimeConfig,
+    ) -> std::result::Result<
+        (String, String),
+        crate::externalsvc::confirmed_dial::ConfirmedAddressError,
+    > {
+        crate::externalsvc::confirmed_dial::confirmed_dial_address(
+            &self.docker,
             &config.host,
             &config.port,
             &self.get_live_container_name(config),
             MONGODB_INTERNAL_PORT,
+            temps_core::managed_service_address::HostForm::UrlAuthority,
         )
+        .await
     }
 
     fn get_effective_address_for_environment(
@@ -1044,7 +1056,10 @@ impl MongodbService {
         // loopback and is unreachable from the host or from sibling
         // containers. Direct connection bypasses discovery and is safe on
         // standalone too. See ReplicaSetNoPrimary failure mode.
-        let (host, port) = self.dial_address(&config);
+        let (host, port) = self
+            .dial_address(&config)
+            .await
+            .map_err(|error| EngineError::connection(&self.name, error.to_string()))?;
         let connection_string = format!(
             "mongodb://{}:{}@{}:{}/?authSource=admin&directConnection=true",
             urlencoding::encode(&config.username),
@@ -2582,7 +2597,10 @@ impl ExternalService for MongodbService {
         // probe checks *this* node instead of chasing the member address
         // advertised by `rs.initiate` (`127.0.0.1:27017`, unreachable from
         // outside the container). Safe on standalone too.
-        let (host, port) = self.dial_address(&cfg);
+        let (host, port) = match self.dial_address(&cfg).await {
+            Ok(address) => address,
+            Err(error) => return Ok(HealthProbeResult::down(error.to_string())),
+        };
         let uri = format!(
             "mongodb://{}:{}@{}:{}/?authSource=admin&directConnection=true&serverSelectionTimeoutMS=3000&connectTimeoutMS=3000",
             urlencoding::encode(&cfg.username),
@@ -3744,75 +3762,78 @@ impl ExternalService for MongodbService {
             .cloned()
             .unwrap_or_else(|| "admin".to_string());
 
-        // Join the Temps network first: a containerized control plane reaches
-        // the imported container by name on it, so it must be attached before
-        // the credentials can be checked.
-        crate::externalsvc::import_attach::attach_imported_container(
-            &self.docker,
-            &self.name,
-            "MongoDB",
-            &container_id,
-            &imported_container_name,
-        )
-        .await?;
-        let (dial_host, dial_port) = crate::externalsvc::import_attach::import_dial_address(
-            published_ports.as_ref(),
-            &port,
-            &imported_container_name,
-            MONGODB_INTERNAL_PORT,
-        );
-
-        // Build connection URL for verification. `directConnection` keeps the
-        // driver on this address: a replica-set member advertises the host it
-        // was initiated with (often its own loopback), which is not reachable
-        // from here.
-        let connection_url = if let (Some(user), Some(pass)) = (&username, &password) {
-            format!(
-                "mongodb://{}:{}@{}:{}/{}?directConnection=true",
-                urlencoding::encode(user),
-                urlencoding::encode(pass),
-                dial_host,
-                dial_port,
-                database
-            )
-        } else {
-            format!(
-                "mongodb://{}:{}/?directConnection=true",
-                dial_host, dial_port
-            )
-        };
-
-        // Verify connection to the imported service. Connects directly with
+        // Verify the credentials where this control plane reaches the
+        // container, attaching it to the Temps network; a failed check leaves
+        // the container's networks as they were. Connects directly with
         // `.await` on the current runtime — spinning up a nested
         // `tokio::runtime::Runtime` and calling `block_on` here panics with
         // "Cannot start a runtime from within a runtime", since this
         // `async fn` is already driven by one.
-        use std::future::IntoFuture;
-        let client = mongodb::Client::with_uri_str(&connection_url)
-            .await
-            .map_err(|e| {
-                EngineError::invalid_input(
-                    &self.name,
-                    format!("Invalid MongoDB connection URL: {}", e),
+        let imported = crate::externalsvc::import_attach::ImportedContainer {
+            service_name: &self.name,
+            engine: "MongoDB",
+            container_id: &container_id,
+            container_name: &imported_container_name,
+            ports: published_ports.as_ref(),
+            entered_port: &port,
+            default_internal_port: MONGODB_INTERNAL_PORT,
+        };
+        crate::externalsvc::import_attach::verify_imported_container(
+            &self.docker,
+            &imported,
+            async |dial_host, dial_port| {
+                // `directConnection` keeps the driver on this address: a
+                // replica-set member advertises the host it was initiated
+                // with (often its own loopback), which is not reachable from
+                // here.
+                let connection_url = if let (Some(user), Some(pass)) = (&username, &password) {
+                    format!(
+                        "mongodb://{}:{}@{}:{}/{}?directConnection=true",
+                        urlencoding::encode(user),
+                        urlencoding::encode(pass),
+                        dial_host,
+                        dial_port,
+                        database
+                    )
+                } else {
+                    format!(
+                        "mongodb://{}:{}/?directConnection=true",
+                        dial_host, dial_port
+                    )
+                };
+                use std::future::IntoFuture;
+                let client = mongodb::Client::with_uri_str(&connection_url)
+                    .await
+                    .map_err(|e| {
+                        EngineError::invalid_input(
+                            &self.name,
+                            format!("Invalid MongoDB connection URL: {}", e),
+                        )
+                    })?;
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    client.list_databases().into_future(),
                 )
-            })?;
-        tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            client.list_databases().into_future(),
+                .await
+                .map_err(|_| {
+                    EngineError::connection(
+                        &self.name,
+                        "MongoDB connection timed out after 5 seconds",
+                    )
+                })?
+                .map_err(|e| {
+                    EngineError::connection(
+                        &self.name,
+                        format!(
+                            "Failed to connect to MongoDB container '{}' at {}:{} with provided credentials: {}",
+                            imported_container_name, dial_host, dial_port, e
+                        ),
+                    )
+                })?;
+                Ok(())
+            },
         )
-        .await
-        .map_err(|_| {
-            EngineError::connection(&self.name, "MongoDB connection timed out after 5 seconds")
-        })?
-        .map_err(|e| {
-            EngineError::connection(
-                &self.name,
-                format!(
-                    "Failed to connect to MongoDB container '{}' at {}:{} with provided credentials: {}",
-                    imported_container_name, dial_host, dial_port, e
-                ),
-            )
-        })?;
+        .await?;
         info!("Successfully verified MongoDB connection for import");
 
         // Build the ServiceConfig for registration
