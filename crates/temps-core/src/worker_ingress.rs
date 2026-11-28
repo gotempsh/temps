@@ -414,6 +414,55 @@ pub struct PrivateCheck {
     pub checked_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
+/// Most asset paths one pre-warm manifest lists (ADR-119 D3).
+pub const PREWARM_MAX_PATHS: usize = 1000;
+/// Most bytes one pre-warm manifest adds up to: what an edge's cache holds.
+/// Listing more would only evict what was just fetched.
+pub const PREWARM_MAX_BYTES: i64 = 64 * 1024 * 1024;
+/// Largest asset a manifest lists: the largest response an edge stores.
+pub const PREWARM_MAX_ASSET_BYTES: i64 = 8 * 1024 * 1024;
+
+/// One immutable asset of a deployment, as the browser requests it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrewarmAsset {
+    /// URL path with a leading `/`.
+    pub path: String,
+    pub size_bytes: i64,
+}
+
+/// The immutable assets of one deployment, for an edge to fetch before
+/// visitors ask for them (ADR-119 D3). Paths and sizes only: the edge
+/// fetches each from the backend it already routes to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrewarmManifest {
+    pub deployment_id: i32,
+    /// Smallest first, so the most assets fit the byte limit.
+    pub assets: Vec<PrewarmAsset>,
+    /// Whether the deployment has more assets than the limits allowed.
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+/// How long an ingress node keeps serving its last snapshot without
+/// reaching the control plane, when the control plane does not say
+/// (ADR-080 D7): a control plane, or a node, that predates fail-static.
+pub const LEGACY_INGRESS_LEASE_SECS: u64 = 300;
+/// The lease the control plane grants (ADR-119 D4): seven days.
+pub const INGRESS_LEASE_SECS: u64 = 7 * 24 * 60 * 60;
+/// The longest lease a node accepts, whatever the control plane says:
+/// thirty days. A certificate renews well inside that.
+pub const MAX_INGRESS_LEASE_SECS: u64 = 30 * 24 * 60 * 60;
+
+/// The lease a node applies for what the control plane sent: the legacy
+/// five minutes when it sent none, never more than
+/// [`MAX_INGRESS_LEASE_SECS`], and never less than the legacy lease (a
+/// shorter one would drop routes between two ordinary syncs).
+pub fn effective_ingress_lease_secs(sent: Option<u64>) -> u64 {
+    sent.map_or(LEGACY_INGRESS_LEASE_SECS, |secs| {
+        secs.clamp(LEGACY_INGRESS_LEASE_SECS, MAX_INGRESS_LEASE_SECS)
+    })
+}
+
 #[cfg(test)]
 mod effective_address_tests {
     use super::*;
@@ -513,5 +562,50 @@ mod private_tests {
         .unwrap();
         assert_eq!(old.interface, None);
         assert_eq!("private".parse::<IngressMode>(), Ok(IngressMode::Private));
+    }
+}
+
+#[cfg(test)]
+mod lease_tests {
+    use super::*;
+
+    #[test]
+    fn a_control_plane_that_sends_no_lease_gets_the_legacy_five_minutes() {
+        assert_eq!(
+            effective_ingress_lease_secs(None),
+            LEGACY_INGRESS_LEASE_SECS
+        );
+    }
+
+    #[test]
+    fn the_granted_lease_is_used_within_bounds() {
+        assert_eq!(
+            effective_ingress_lease_secs(Some(INGRESS_LEASE_SECS)),
+            INGRESS_LEASE_SECS
+        );
+        // Never shorter than two ordinary syncs apart, never past the cap.
+        assert_eq!(
+            effective_ingress_lease_secs(Some(0)),
+            LEGACY_INGRESS_LEASE_SECS
+        );
+        assert_eq!(
+            effective_ingress_lease_secs(Some(1)),
+            LEGACY_INGRESS_LEASE_SECS
+        );
+        assert_eq!(
+            effective_ingress_lease_secs(Some(u64::MAX)),
+            MAX_INGRESS_LEASE_SECS
+        );
+    }
+
+    #[test]
+    fn a_manifest_without_the_truncated_flag_parses() {
+        let manifest: PrewarmManifest = serde_json::from_str(
+            r#"{"deployment_id":7,"assets":[{"path":"/_next/static/a.js","size_bytes":12}]}"#,
+        )
+        .unwrap();
+        assert_eq!(manifest.deployment_id, 7);
+        assert!(!manifest.truncated);
+        assert_eq!(manifest.assets[0].path, "/_next/static/a.js");
     }
 }
