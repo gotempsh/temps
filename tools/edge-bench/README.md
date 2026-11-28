@@ -216,11 +216,17 @@ certificates your three hostnames chain to.
 Then, from a machine in each region that has an edge and from at least one
 region that has none:
 
-1. Deploy the app, so every content-hashed asset has a name nobody has
-   requested.
+1. Deploy a build whose assets changed, so every content-hashed asset has a
+   name nobody has requested. Redeploying the same content keeps the same
+   names, and the CDN still holds them from the last trial: change something
+   every asset's hash depends on.
 2. Write the asset paths of that deployment to a file, one per line (from the
    build output, or from the page's HTML). Twenty or more.
-3. Run, **once**, before anything else requests those assets:
+3. Wait for the edge to finish pre-warming, without requesting any of those
+   assets yourself: the edge's node page shows its pre-warmed assets rise by
+   the number the deployment has. The route goes live before pre-warming
+   ends, so a run started at once measures an edge that is still filling.
+4. Run, **once**, before anything else requests those assets:
 
    ```bash
    EDGE_URL=https://app-edge.example.com \
@@ -235,12 +241,28 @@ region that has none:
    first byte and total, p50 and p95, for: the first request of each asset, a
    repeat of each, a dynamic request back to back, and a dynamic request after
    60 seconds of idle (so both the CDN's and the edge's connections to the
-   origin are as cold as they are for a site with little traffic). The `cache`
-   column shows what each cache reported, so you can see that a "first visit"
-   through the CDN really was a miss and through the edge really was a hit.
-4. Deploy again and repeat from another region. One deploy gives one first
-   visit per asset per target, so more samples need more assets or more
-   deploys, not more runs.
+   origin are as cold as they are for a site with little traffic).
+
+   The targets are asked in turn within each round, and the one that goes
+   first changes every round, so a change in load during the run falls on all
+   of them alike. Every sample is written to a file in the order it was taken,
+   with its round and position.
+
+   Only samples that answered 200 in the cache state their row is about are
+   in the numbers: a "first visit" has to be a hit at the edge (pre-warmed)
+   and a miss at the CDN, a repeat a hit at both, a dynamic request a hit at
+   neither. The table shows how many samples were counted, how many were left
+   out and why, and whether the row can be compared: `ok`, `unverified` (the
+   target sent no cache header; set `CDN_CACHE_HEADER` to the one your CDN
+   uses) or `invalid`. The script exits 2 when a row is invalid. Discard that
+   trial and start again from step 1; do not rerun on the same deployment,
+   whose assets are no longer new to anyone.
+5. Deploy again, with changed assets, and repeat from another region. One
+   deploy gives one first visit per asset per target, so more samples need
+   more assets or more deploys, not more runs.
+
+`python3 tools/edge-bench/real/test_measure.py` checks the script against a
+local server standing in for the three targets.
 
 Compare against the kill criterion in the ADR. Do not run this against an
 instance other people depend on: every deploy and every measurement is real
