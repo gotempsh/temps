@@ -735,6 +735,8 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     "get_team_member",
     "list_team_projects",
     "list_project_access",
+    // One grant of the list above: team, role and timestamps, no secrets.
+    "get_project_access",
     // ── Agent secrets + AI provider status ──
     // Agent secrets always return value masked as "***" in responses.
     "list_secrets",
