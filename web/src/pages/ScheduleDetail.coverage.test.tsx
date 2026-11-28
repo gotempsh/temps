@@ -39,19 +39,27 @@ function schedule(
 
 function render(
   value: BackupScheduleResponse,
-  attached: Array<Pick<ExternalServiceSummary, 'id' | 'name' | 'service_type'>>
+  attached:
+    Array<Pick<ExternalServiceSummary, 'id' | 'name' | 'service_type'>> | Error
 ) {
   const client = new QueryClient({
-    defaultOptions: { queries: { retry: false, staleTime: Infinity } },
+    defaultOptions: {
+      queries: { retry: false, retryOnMount: false, staleTime: Infinity },
+    },
   })
   client.setQueryData(
     getBackupScheduleOptions({ path: { id: 12 } }).queryKey,
     value
   )
-  client.setQueryData(
-    listScheduleServicesOptions({ path: { id: 12 } }).queryKey,
-    attached as ExternalServiceSummary[]
-  )
+  const servicesKey = listScheduleServicesOptions({ path: { id: 12 } }).queryKey
+  if (attached instanceof Error) {
+    client
+      .getQueryCache()
+      .build(client, { queryKey: servicesKey })
+      .setState({ status: 'error', error: attached, fetchStatus: 'idle' })
+  } else {
+    client.setQueryData(servicesKey, attached as ExternalServiceSummary[])
+  }
   client.setQueryData(listScheduleRunsOptions(12, 1, 20).queryKey, {
     runs: [],
     total: 0,
@@ -96,4 +104,17 @@ test('databases plus the control plane are counted', () => {
 
   expect(html).toContain('1 database and the Temps control plane')
   expect(html).toContain('app-db')
+})
+
+test('a database list that failed to load is reported, not read as empty', () => {
+  const html = render(
+    schedule({ include_control_plane: false }),
+    Object.assign(new Error('Service unavailable'), { status: 503 })
+  )
+
+  expect(html).toContain('Attached databases unavailable')
+  expect(html).toContain('Retry')
+  expect(html).not.toContain('Control plane only')
+  expect(html).not.toContain('Nothing to back up')
+  expect(html).not.toContain('Backs up')
 })

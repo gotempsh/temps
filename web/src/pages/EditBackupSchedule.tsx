@@ -422,7 +422,10 @@ export function EditBackupSchedule() {
                   setIncludeControlPlane(include)
                 }}
                 error={coverageMessage}
-                disabled={mutation.isPending}
+                // Until the attached databases arrive the mode is not final
+                // (they tell "Control plane only" from "Specific databases"),
+                // so a choice made earlier would be overwritten.
+                disabled={mutation.isPending || !seededServices}
                 servicesSelector={
                   <ScheduleServicesSelector
                     value={selectedServiceIds}

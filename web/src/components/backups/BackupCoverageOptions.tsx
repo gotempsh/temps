@@ -57,6 +57,7 @@ export interface BackupCoverageOptionsProps {
   onIncludeControlPlaneChange: (include: boolean) => void
   /** Why the coverage cannot be saved. */
   error?: string
+  /** Disables the choice and the switch (while saving or still loading). */
   disabled?: boolean
   /** The database picker, shown for "Specific databases". */
   servicesSelector: ReactNode
@@ -79,6 +80,7 @@ export function BackupCoverageOptions({
       <Label>Backup targets</Label>
       <RadioGroup
         value={mode}
+        disabled={disabled}
         onValueChange={(value) => {
           if (isCoverageMode(value)) onModeChange(value)
         }}

@@ -180,3 +180,38 @@ test('only a schedule that would back up nothing is refused, next to the picker'
   expect(api.calls.some((call) => call.method === 'PATCH')).toBe(false)
   api.restore()
 })
+
+test('coverage cannot be changed before the attached databases have loaded', async () => {
+  let releaseServices: (response: Response) => void = () => {}
+  const api = mockApi({
+    'GET /backups/s3-sources/4': () => jsonResponse({ id: 4, name: 'Archive' }),
+    'GET /backups/schedules/12': () =>
+      jsonResponse(
+        scheduleBody({
+          target_all_services: false,
+          include_control_plane: true,
+        })
+      ),
+    'GET /backups/schedules/12/services': () =>
+      new Promise<Response>((resolve) => {
+        releaseServices = resolve
+      }),
+  })
+  const view = renderAt('/backups/s3-sources/4/schedules/12/edit')
+
+  // The schedule is shown, but a choice made now would be replaced when
+  // the list arrives and tells "Control plane only" from "Specific".
+  const allDatabases = await view.findByLabelText('All databases (recommended)')
+  expect(allDatabases.hasAttribute('disabled')).toBe(true)
+
+  releaseServices(jsonResponse([]))
+  await waitFor(() =>
+    expect(
+      view.getByLabelText('Control plane only').getAttribute('aria-checked')
+    ).toBe('true')
+  )
+  expect(
+    view.getByLabelText('All databases (recommended)').hasAttribute('disabled')
+  ).toBe(false)
+  api.restore()
+})

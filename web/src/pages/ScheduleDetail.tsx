@@ -45,6 +45,7 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
 import { EmptyState } from '@/components/ui/empty-state'
+import { ReadFailure } from '@/components/ui/read-failure'
 import { RefreshButton } from '@/components/ui/refresh-button'
 import { Skeleton } from '@/components/ui/skeleton'
 import {
@@ -357,7 +358,14 @@ export function ScheduleDetail() {
 
   // ── Service attachment ────────────────────────────────────────────────────
 
-  const { data: attachedServices, isLoading: isLoadingServices } = useQuery({
+  const {
+    data: attachedServices,
+    isLoading: isLoadingServices,
+    isError: isServicesError,
+    error: servicesError,
+    isFetching: isFetchingServices,
+    refetch: refetchServices,
+  } = useQuery({
     ...listScheduleServicesOptions({ path: { id: scheduleId! } }),
     enabled: !!scheduleId,
   })
@@ -849,6 +857,16 @@ export function ScheduleDetail() {
                       <Skeleton className="h-10 w-full" />
                       <Skeleton className="h-10 w-full" />
                     </div>
+                  ) : isServicesError && !attachedServices ? (
+                    // Never report "Control plane only" or "Nothing to back
+                    // up" from a list that did not load.
+                    <ReadFailure
+                      resource="Attached databases"
+                      error={servicesError}
+                      onRetry={() => void refetchServices()}
+                      retrying={isFetchingServices}
+                      embedded
+                    />
                   ) : !attachedServices || attachedServices.length === 0 ? (
                     schedule.include_control_plane ? (
                       <EmptyState
