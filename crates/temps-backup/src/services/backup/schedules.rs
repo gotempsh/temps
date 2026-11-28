@@ -725,7 +725,7 @@ impl BackupService {
         request: UpdateBackupScheduleRequest,
         authority: BackupScheduleAuthority,
     ) -> Result<temps_entities::backup_schedules::Model, BackupError> {
-        use sea_orm::{ActiveModelTrait, ConnectionTrait, IntoActiveModel, Set};
+        use sea_orm::{ActiveModelTrait, ConnectionTrait, IntoActiveModel, QuerySelect, Set};
 
         // 1. Load the existing schedule (returns NotFound if absent).
         let existing = self.get_backup_schedule(id).await?;
@@ -820,13 +820,10 @@ impl BackupService {
         // Pre-flight: figure out what state the schedule would be in after
         // the update. If the operator is moving toward "nothing to back up,"
         // reject before we commit so the run history doesn't fill up with
-        // no-op runs.
+        // no-op runs. The decisive check is repeated under the row lock.
         let final_target_all = request
             .target_all_services
             .unwrap_or(existing.target_all_services);
-        let final_include_cp = request
-            .include_control_plane
-            .unwrap_or(existing.include_control_plane);
         if final_target_all
             && requested_service_ids
                 .as_ref()
@@ -846,6 +843,23 @@ impl BackupService {
         };
 
         let txn = self.db.begin().await?;
+        // Lock the schedule and re-read its coverage under the lock, so a
+        // concurrent detach (which takes the same lock) cannot remove the
+        // last database between the count below and this commit.
+        let locked = temps_entities::backup_schedules::Entity::find_by_id(id)
+            .lock_exclusive()
+            .one(&txn)
+            .await?
+            .ok_or_else(|| BackupError::NotFound {
+                resource: "BackupSchedule".to_string(),
+                detail: format!("Backup schedule {id} was deleted while it was being updated"),
+            })?;
+        let final_target_all = request
+            .target_all_services
+            .unwrap_or(locked.target_all_services);
+        let final_include_cp = request
+            .include_control_plane
+            .unwrap_or(locked.include_control_plane);
         let final_service_count = if final_target_all {
             0
         } else if let Some(service_ids) = validated_service_ids.as_ref() {

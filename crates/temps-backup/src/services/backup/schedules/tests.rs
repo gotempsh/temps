@@ -511,6 +511,8 @@ async fn test_update_schedule_recomputes_next_run_when_cron_changes() {
     let db = Arc::new(
         MockDatabase::new(DatabaseBackend::Postgres)
             // get_backup_schedule SELECT
+            .append_query_results(vec![vec![schedule.clone()]])
+            // The schedule row locked inside the transaction
             .append_query_results(vec![vec![schedule]])
             // active.update() SELECT (Sea-ORM mock returns the next query result)
             .append_query_results(vec![vec![updated_row.clone()]])
@@ -571,6 +573,8 @@ async fn test_update_schedule_leaves_fields_untouched_when_absent() {
     let db = Arc::new(
         MockDatabase::new(DatabaseBackend::Postgres)
             // get_backup_schedule SELECT
+            .append_query_results(vec![vec![schedule.clone()]])
+            // The schedule row locked inside the transaction
             .append_query_results(vec![vec![schedule.clone()]])
             // active.update() returns the updated row
             .append_query_results(vec![vec![updated_row]])
@@ -763,6 +767,8 @@ async fn nv1_scoped_caller_keeps_updating_project_scoped_schedules() {
     count_row.insert("num_items".to_string(), sea_orm::Value::BigInt(Some(1)));
     let db = Arc::new(
         MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results(vec![vec![schedule.clone()]])
+            // The schedule row locked inside the transaction.
             .append_query_results(vec![vec![schedule]])
             .append_query_results(vec![vec![count_row]])
             .append_query_results(vec![vec![updated_row]])
@@ -2210,4 +2216,52 @@ async fn integration_control_plane_only_schedule_create_update_and_detach() {
         "{error:?}"
     );
     assert_eq!(memberships(database_only.id).await, 1);
+}
+
+/// The no-target check runs on the schedule as read under its row lock, the
+/// same lock a detach takes: a change committed between the first read and
+/// the lock (here the control plane turned off) is what the check sees.
+#[tokio::test]
+async fn update_rechecks_coverage_under_the_schedule_lock() {
+    let no_memberships =
+        std::collections::BTreeMap::from([("num_items", sea_orm::Value::BigInt(Some(0)))]);
+    let db = Arc::new(
+        MockDatabase::new(DatabaseBackend::Postgres)
+            // get_backup_schedule: still includes the control plane.
+            .append_query_results(vec![vec![specific_schedule(6, true)]])
+            // The locked re-read: a concurrent change turned it off.
+            .append_query_results(vec![vec![specific_schedule(6, false)]])
+            .append_query_results(vec![vec![no_memberships]])
+            .into_connection(),
+    );
+    let svc = make_scope_test_service(db.clone());
+
+    let error = svc
+        .update_backup_schedule(
+            6,
+            nv1_rename_request(),
+            temps_core::BackupScheduleAuthority::InstanceAdmin,
+        )
+        .await
+        .expect_err("the locked schedule backs up nothing");
+    assert!(
+        matches!(error, BackupError::ScheduleHasNoTargets { ref operation, .. } if operation == "update"),
+        "{error:?}"
+    );
+
+    drop(svc);
+    let statements = transaction_statements(db);
+    let lock = statements
+        .iter()
+        .position(|sql| sql.contains("FOR UPDATE"))
+        .expect("the update locks the schedule row");
+    let count = statements
+        .iter()
+        .position(|sql| sql.contains("COUNT"))
+        .expect("the update counts memberships");
+    assert!(lock < count, "{statements:?}");
+    assert!(
+        statements.iter().all(|sql| sql != "COMMIT"),
+        "{statements:?}"
+    );
 }
