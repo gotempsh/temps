@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { test, expect, describe } from 'bun:test'
+import { Command } from 'commander'
 import {
   schemaToPromptParams,
   parseSetPairs,
@@ -16,7 +17,27 @@ import {
   isValidSeverity,
   applyS3Flags,
   serviceEnvironmentEntries,
+  linkEnvAliases,
+  registerServicesCommands,
 } from './index.js'
+
+describe('services link --env-alias', () => {
+  test('each flag maps the name the app reads to the injected one', () => {
+    expect(linkEnvAliases(undefined)).toBeUndefined()
+    expect(linkEnvAliases([])).toBeUndefined()
+    expect(linkEnvAliases(['DATABASE_URL=POSTGRES_URL', ' REDIS = REDIS_URL '])).toEqual({
+      DATABASE_URL: 'POSTGRES_URL',
+      REDIS: 'REDIS_URL',
+    })
+  })
+
+  test('a malformed or repeated alias is refused before any request', () => {
+    for (const bad of ['DATABASE_URL', '=POSTGRES_URL', 'DATABASE_URL=', '']) {
+      expect(() => linkEnvAliases([bad])).toThrow('APP_NAME=INJECTED_NAME')
+    }
+    expect(() => linkEnvAliases(['A=B', 'A=C'])).toThrow('names A twice')
+  })
+})
 
 describe('serviceEnvironmentEntries', () => {
   test('reads the name-to-value map the service environment endpoint returns', () => {
@@ -263,5 +284,22 @@ describe('applyS3Flags', () => {
   test('rejects unknown backends and non-S3 service types with context', () => {
     expect(() => applyS3Flags('s3', {}, { backend: 'minio' })).toThrow(/Unknown --backend "minio"/)
     expect(() => applyS3Flags('redis', {}, { bucket: ['a'] })).toThrow(/not "redis"/)
+  })
+})
+
+describe('services metrics range', () => {
+  // The server computes no histogram percentiles and refuses the parameter
+  // (#2075), so the CLI must not offer a flag that can only fail.
+  test('offers no --percentile flag', () => {
+    const program = new Command()
+    registerServicesCommands(program)
+    const range = program.commands
+      .find((c) => c.name() === 'services')
+      ?.commands.find((c) => c.name() === 'metrics')
+      ?.commands.find((c) => c.name() === 'range')
+    expect(range).toBeDefined()
+    const flags = range!.options.map((o) => o.long)
+    expect(flags).toContain('--metric')
+    expect(flags).not.toContain('--percentile')
   })
 })

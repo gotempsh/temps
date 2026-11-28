@@ -126,6 +126,7 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     "listErrorGroupFingerprints",
     "list_error_group_activity",
     "listErrorInboundFilters",
+    "getErrorInboundFilter",
     "list_error_saved_searches",
     "get_error_saved_search",
     "search_error_group_assignees",
@@ -222,6 +223,7 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     "get_public_compose_services",
     // ── Monitoring the user already configured ──
     "listHttpChecks",
+    "getHttpCheck",
     "getHttpChecksCapabilities",
     "listHttpCheckPresets",
     "listSystemAlarms",
@@ -285,6 +287,9 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     "list_schedule_runs",
     "list_restore_runs_for_service",
     "get_restore_capabilities",
+    // What the latest PostgreSQL restore brought back: database and user
+    // names, and which linked project reads each. Names only, no secrets.
+    "get_restored_databases",
     // ── Audit trail ──
     "list_audit_logs",
     "get_audit_log",
@@ -319,6 +324,7 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     "has_performance_metrics",
     "get_funnel_metrics",
     "list_funnels",
+    "get_funnel",
     "get_unique_events",
     // Conversion goals (ADR 109 D2): definitions the user wrote and
     // aggregate counts per goal or per dimension value.
@@ -373,6 +379,7 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     "get_ai_harness_status",
     "list_public_providers",
     "list_oidc_providers",
+    "get_oidc_provider",
     "list_oidc_provider_users",
     "list_oidc_role_mappings",
     "get_current_user",
@@ -431,6 +438,9 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     "get_repository_preset_by_name",
     "get_repository_by_name",
     "get_public_branches",
+    // One branch of a public repository by exact name; same public
+    // provider read as `get_public_branches`.
+    "get_public_branch",
     "get_public_repository",
     // ── Agents / skills / MCP / sandbox — config + run status ──
     "list_agents",
@@ -596,7 +606,9 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     "lookup_shield_client",
     "list_shield_tokens",
     "list_project_shield_entries",
+    "get_project_shield_entry",
     "list_platform_shield_entries",
+    "get_platform_shield_entry",
     "get_shield_settings",
     // Geolocation lookup for an IP — country/city, no PII beyond what the
     // caller already knows (the IP itself). Gated by AnalyticsRead.
@@ -647,6 +659,17 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     "get_platform_features",
     // Server's externally-reachable public IP as detected at startup.
     "get_public_ip",
+    // The control plane's machine for the welcome flow: processor, memory,
+    // disk, Docker, who holds ports 80/443, its addresses and Tailscale
+    // status. Hardware and network facts only, no secrets.
+    "get_host_facts",
+    // The first-run record: which welcome steps are done or left for later
+    // and the default way projects are reached. No secrets.
+    "get_onboarding",
+    // Whether this machine serves private addresses: the consented listen
+    // address, the admitted ranges and what the control plane last made of
+    // it. Addresses and status only, no secrets.
+    "get_private_ingress",
     // Whether an in-place binary update is possible and what version is available.
     "get_update_capability",
     "get_update_status",
@@ -709,14 +732,18 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     "list_teams",
     "get_team",
     "list_team_members",
+    "get_team_member",
     "list_team_projects",
     "list_project_access",
+    // One grant of the list above: team, role and timestamps, no secrets.
+    "get_project_access",
     // ── Agent secrets + AI provider status ──
     // Agent secrets always return value masked as "***" in responses.
     "list_secrets",
     // Project secrets — metadata only (key names + environment scoping).
     // Values are never returned by this endpoint; see its doc comment.
     "listProjectSecrets",
+    "getProjectSecret",
     // AI provider list — reports installed/authenticated booleans and
     // available models; actual credentials are never included.
     "list_ai_providers",
@@ -786,6 +813,7 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     "get_tags_by_repository_id",
     "list_commits_by_repository_id",
     "get_repository_branches",
+    "get_repository_branch",
     "get_repository_tags",
     "get_repository_preset_live",
     // Git connection metadata (connection IDs, names, provider type).
@@ -887,6 +915,7 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     "log_ingest_budget",
     "list_facets",
     "NodeMetricsGetAlertRules",
+    "NodeMetricsGetAlertRule",
     "get_cloud_backfill_status",
     "get_current_bulk_activation_job",
     "get_bulk_activation_job",
@@ -945,6 +974,8 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     "admin_get_environment_workload_isolation",
     "admin_get_environment_workload_mode",
     "admin_get_node_resources",
+    // A worker's build concurrency, queue wait and timeout: numbers only.
+    "admin_get_node_build_limits",
     "admin_list_environment_volumes",
     "get_effective_policy",
     // Which projects may call a project's internal addresses (ADR 101):
@@ -958,6 +989,17 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     // The internal hostnames and `curl` lines one of the caller's own
     // sandboxes may use (ADR 105), no credential; scoped to that user.
     "list_sandbox_internal_addresses",
+    // Outbound connection recording (ADR-118), for a sandbox the caller
+    // owns and for an environment of a project the caller can read: whether
+    // it is on and which nodes can record, and the recorded connections
+    // (destination host and port, outcome, bytes, duration; method and path
+    // without the query for plain HTTP). Never headers, bodies or query
+    // strings, and the same records `query_logs` already returns for a
+    // project. Turning recording on or off is withheld (see `EXCLUDED`).
+    "get_egress_recording",
+    "list_egress_records",
+    "get_environment_egress_recording",
+    "list_environment_egress_records",
     "get_ingress_settings",
     "get_rule",
     "get_workload_mode",
@@ -1119,6 +1161,11 @@ pub const AI_WRITE_ALLOWLIST: &[&str] = &[
     //    unlinked / left running unused; nothing is deleted).
     "create_service",
     "link_service_to_project",
+    // Points an existing link at another database on the same service
+    // (for example the one a restore brought back). Takes a mode and a
+    // name, no credential; the apps read it from their next deployment,
+    // and it is undone by pointing the link back.
+    "update_link_database",
     // A cluster that failed while coming up is repaired in place; the
     // alternative is a second cluster beside the broken one. It carries no
     // credentials and only re-runs the creation the user asked for.
@@ -1484,9 +1531,11 @@ pub const AI_WRITE_ALLOWLIST: &[&str] = &[
     "delete_agent",
     "create_skill",
     "update_skill",
+    "update_skill_put",
     "delete_skill",
     "create_global_skill",
     "update_global_skill",
+    "update_global_skill_put",
     "delete_global_skill",
     "delete_mcp",
     "delete_global_mcp",

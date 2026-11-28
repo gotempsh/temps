@@ -322,7 +322,7 @@ pub(super) fn encrypted_service_model(
     }
 }
 
-pub(super) fn environment_preview_project(id: i32) -> projects::Model {
+pub(crate) fn environment_preview_project(id: i32) -> projects::Model {
     let now = Utc::now();
     projects::Model {
         id,
@@ -419,6 +419,7 @@ pub(super) fn environment_model(
         force_https: None,
         last_activity_at: None,
         ingress_mode: Default::default(),
+        egress_recording: false,
         workload_mode: Default::default(),
     }
 }

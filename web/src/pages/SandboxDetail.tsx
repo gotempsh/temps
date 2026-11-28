@@ -37,6 +37,7 @@ import {
 import { toast } from 'sonner'
 
 import { usePageTitle } from '@/hooks/usePageTitle'
+import { usePageSubject } from '@/components/agent-handoff/page-subject'
 import { Badge } from '@/components/ui/badge'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
@@ -103,6 +104,9 @@ import { useAuth } from '@/contexts/AuthContext-shared'
 import { SandboxPreviewPasswordCard } from '@/components/sandboxes/SandboxPreviewPasswordCard'
 import { SandboxPreviewAccessCard } from '@/components/sandboxes/SandboxPreviewAccessCard'
 import { SandboxEgressCard } from '@/components/sandboxes/SandboxEgressCard'
+import { sandboxEgress } from '@/components/workloads/egress-recording'
+import { OutboundActivityCard } from '@/components/workloads/OutboundActivityCard'
+import { OutboundRecordingCard } from '@/components/workloads/OutboundRecordingCard'
 import { SandboxFilesCard } from '@/components/sandboxes/SandboxFilesCard'
 import {
   PREVIEW_ACCESS_ANCHOR,
@@ -290,6 +294,11 @@ export default function SandboxDetail() {
       query.state.data?.sandbox.status === 'starting' ? 2_000 : 10_000,
   })
   const sandbox = sandboxResp ? toSandboxView(sandboxResp.sandbox) : undefined
+  usePageSubject(
+    sandbox
+      ? { kind: 'sandbox', sandboxId: sandbox.id, name: sandbox.name }
+      : null
+  )
 
   // The create's steps, while it runs. A 404 with nothing read yet means this
   // server no longer tracks it (restarted, or finished long ago): the page
@@ -1079,6 +1088,15 @@ export default function SandboxDetail() {
                       sandboxId={sandbox.id}
                       policy={sandbox.egress_policy}
                       backend={sandbox.backend}
+                      disabled={destroyed}
+                    />
+                    <OutboundRecordingCard
+                      workload={sandboxEgress(sandbox.id)}
+                      disabled={destroyed}
+                      disabledNote="A destroyed sandbox makes no connections."
+                    />
+                    <OutboundActivityCard
+                      workload={sandboxEgress(sandbox.id)}
                       disabled={destroyed}
                     />
                     <SandboxInternalAddressesCard

@@ -136,12 +136,14 @@ impl BackupService {
                 "service_ids cannot be set when target_all_services=true".to_string(),
             ));
         }
+        // Only the control plane, with no databases, is a valid schedule:
+        // it is what restores an instance (projects, environment variables,
+        // domains, users). Only a schedule with nothing at all is refused.
         if !target_all && !include_control_plane && request.service_ids.is_empty() {
-            return Err(BackupError::Validation(
-                "A schedule must include the control plane, at least one specific database, \
-                 or all databases."
-                    .to_string(),
-            ));
+            return Err(BackupError::ScheduleHasNoTargets {
+                schedule: format!("'{}'", request.name),
+                operation: "create".to_string(),
+            });
         }
 
         // Resolve S3 source: explicit id OR fall back to the default source.
@@ -517,23 +519,65 @@ impl BackupService {
     ///
     /// Returns `true` if a row was removed, `false` if nothing was attached.
     /// Does not raise `NotFound` when the membership row is absent — callers
-    /// can treat detach as idempotent.
+    /// can treat detach as idempotent. Raises `NotFound` when the schedule
+    /// does not exist.
+    ///
+    /// Detaching the last database leaves a control-plane-only schedule when
+    /// the schedule includes the control plane. Without it the schedule
+    /// would back up nothing, so that detach is refused with
+    /// [`BackupError::ScheduleHasNoTargets`] and nothing changes.
     pub async fn detach_service_from_schedule(
         &self,
         schedule_id: i32,
         service_id: i32,
     ) -> Result<bool, BackupError> {
-        use sea_orm::EntityTrait;
+        use sea_orm::{EntityTrait, QuerySelect, TransactionTrait};
+
+        // Lock the schedule so a concurrent update or detach cannot pass the
+        // "still backs something up" check below at the same time as this one.
+        let txn = self.db.begin().await?;
+        let schedule = temps_entities::backup_schedules::Entity::find_by_id(schedule_id)
+            .lock_exclusive()
+            .one(&txn)
+            .await?
+            .ok_or_else(|| BackupError::NotFound {
+                resource: "BackupSchedule".to_string(),
+                detail: format!(
+                    "Backup schedule {schedule_id} not found while detaching service {service_id}"
+                ),
+            })?;
 
         let result = temps_entities::backup_schedule_services::Entity::delete_by_id((
             schedule_id,
             service_id,
         ))
-        .exec(self.db.as_ref())
+        .exec(&txn)
         .await
         .map_err(BackupError::Database)?;
+        let removed = result.rows_affected > 0;
 
-        Ok(result.rows_affected > 0)
+        // Detaching the last database is fine when the schedule still backs
+        // up the control plane (it becomes a control-plane-only schedule);
+        // without it the schedule would back up nothing, so refuse and roll
+        // the delete back.
+        if removed && !schedule.target_all_services && !schedule.include_control_plane {
+            let remaining = temps_entities::backup_schedule_services::Entity::find()
+                .filter(
+                    temps_entities::backup_schedule_services::Column::ScheduleId.eq(schedule_id),
+                )
+                .count(&txn)
+                .await?;
+            if remaining == 0 {
+                txn.rollback().await?;
+                return Err(BackupError::ScheduleHasNoTargets {
+                    schedule: format!("id {schedule_id}"),
+                    operation: format!("detach service {service_id} from"),
+                });
+            }
+        }
+
+        txn.commit().await?;
+        Ok(removed)
     }
 
     /// List the external services attached to a given schedule, ordered by
@@ -585,24 +629,30 @@ impl BackupService {
         Ok(schedules)
     }
 
-    /// List raw backup rows after the bounded history summary has been
-    /// authorized by the handler.
+    /// One page of a schedule's backups, newest first, with the total. The
+    /// handler authorizes the bounded history summary first.
     pub async fn list_backups_for_schedule(
         &self,
         schedule_id: i32,
-    ) -> Result<Vec<Backup>, BackupError> {
-        use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
+        page: temps_core::PageQuery,
+    ) -> Result<(Vec<Backup>, u64), BackupError> {
+        use sea_orm::{ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder};
 
         self.get_backup_schedule(schedule_id).await?;
 
-        let backups = temps_entities::backups::Entity::find()
+        let (_, page_size) = page.normalize();
+        let paginator = temps_entities::backups::Entity::find()
             .filter(temps_entities::backups::Column::ScheduleId.eq(schedule_id))
             .order_by_desc(temps_entities::backups::Column::StartedAt)
-            .all(self.db.as_ref())
+            .order_by_desc(temps_entities::backups::Column::Id)
+            .paginate(self.db.as_ref(), page_size);
+        let total = paginator.num_items().await.map_err(BackupError::Database)?;
+        let backups = paginator
+            .fetch_page(page.page_index())
             .await
             .map_err(BackupError::Database)?;
 
-        Ok(backups)
+        Ok((backups, total))
     }
 
     // Add this new validation function
@@ -675,7 +725,7 @@ impl BackupService {
         request: UpdateBackupScheduleRequest,
         authority: BackupScheduleAuthority,
     ) -> Result<temps_entities::backup_schedules::Model, BackupError> {
-        use sea_orm::{ActiveModelTrait, ConnectionTrait, IntoActiveModel, Set};
+        use sea_orm::{ActiveModelTrait, ConnectionTrait, IntoActiveModel, QuerySelect, Set};
 
         // 1. Load the existing schedule (returns NotFound if absent).
         let existing = self.get_backup_schedule(id).await?;
@@ -770,13 +820,10 @@ impl BackupService {
         // Pre-flight: figure out what state the schedule would be in after
         // the update. If the operator is moving toward "nothing to back up,"
         // reject before we commit so the run history doesn't fill up with
-        // no-op runs.
+        // no-op runs. The decisive check is repeated under the row lock.
         let final_target_all = request
             .target_all_services
             .unwrap_or(existing.target_all_services);
-        let final_include_cp = request
-            .include_control_plane
-            .unwrap_or(existing.include_control_plane);
         if final_target_all
             && requested_service_ids
                 .as_ref()
@@ -796,6 +843,23 @@ impl BackupService {
         };
 
         let txn = self.db.begin().await?;
+        // Lock the schedule and re-read its coverage under the lock, so a
+        // concurrent detach (which takes the same lock) cannot remove the
+        // last database between the count below and this commit.
+        let locked = temps_entities::backup_schedules::Entity::find_by_id(id)
+            .lock_exclusive()
+            .one(&txn)
+            .await?
+            .ok_or_else(|| BackupError::NotFound {
+                resource: "BackupSchedule".to_string(),
+                detail: format!("Backup schedule {id} was deleted while it was being updated"),
+            })?;
+        let final_target_all = request
+            .target_all_services
+            .unwrap_or(locked.target_all_services);
+        let final_include_cp = request
+            .include_control_plane
+            .unwrap_or(locked.include_control_plane);
         let final_service_count = if final_target_all {
             0
         } else if let Some(service_ids) = validated_service_ids.as_ref() {
@@ -807,11 +871,10 @@ impl BackupService {
                 .await?
         };
         if !final_target_all && !final_include_cp && final_service_count == 0 {
-            return Err(BackupError::Validation(
-                "Schedule would have nothing to back up: select at least one specific database, \
-                 enable the control plane, or target all databases."
-                    .to_string(),
-            ));
+            return Err(BackupError::ScheduleHasNoTargets {
+                schedule: format!("id {id}"),
+                operation: "update".to_string(),
+            });
         }
 
         active.updated_at = Set(Utc::now());

@@ -76,6 +76,13 @@ impl From<BackupError> for Problem {
                 .with_title("Invalid S3 Endpoint")
                 .with_detail(error.to_string()),
 
+            BackupError::ScheduleHasNoTargets { .. } => {
+                problemdetails::new(StatusCode::BAD_REQUEST)
+                    .with_type(SCHEDULE_HAS_NO_TARGETS_PROBLEM_TYPE)
+                    .with_title("Backup Schedule Would Back Up Nothing")
+                    .with_detail(error.to_string())
+            }
+
             BackupError::Schedule(ref msg) => problemdetails::new(StatusCode::BAD_REQUEST)
                 .with_title("Schedule Error")
                 .with_detail(msg.clone()),
@@ -210,6 +217,11 @@ impl From<BackupError> for Problem {
 pub const DEFAULT_SOURCE_CONFLICT_PROBLEM_TYPE: &str =
     "https://temps.sh/probs/s3-source-default-conflict";
 
+/// Problem `type` for a schedule create, update or detach that would leave
+/// the schedule with no databases and without the control plane.
+pub const SCHEDULE_HAS_NO_TARGETS_PROBLEM_TYPE: &str =
+    "https://temps.sh/probs/backup-schedule-has-no-targets";
+
 /// Problem `type` for a backup request that failed for a transient reason.
 pub const TEMPORARILY_UNAVAILABLE_PROBLEM_TYPE: &str =
     "https://temps.sh/probs/backup-temporarily-unavailable";
@@ -265,6 +277,7 @@ fn internal_failure_summary(error: &BackupError) -> (&'static str, &'static str)
         BackupError::Internal { .. }
         | BackupError::Validation(_)
         | BackupError::InvalidS3Endpoint { .. }
+        | BackupError::ScheduleHasNoTargets { .. }
         | BackupError::S3Unreachable { .. }
         | BackupError::Schedule(_)
         | BackupError::NotFound { .. }
@@ -360,6 +373,7 @@ impl From<BackupCapabilityError> for Problem {
             S3ConnectionTestResponse,
             BackupScheduleResponse,
             BackupResponse,
+            BackupList,
             ExternalServiceSummary,
             ExternalServiceBackupCapabilityResponse,
             ExternalServiceBackupResponse,
@@ -830,8 +844,8 @@ pub struct S3SourceResponse {
     pub managed_by_cloud: bool,
     /// What a worker node receives from this source (ADR-102).
     pub worker_credentials: WorkerCredentialsPolicy,
-    pub created_at: i64,
-    pub updated_at: i64,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub updated_at: chrono::DateTime<chrono::Utc>,
 }
 
 /// Response body for an S3 connection test.
@@ -854,12 +868,12 @@ pub struct BackupScheduleResponse {
     #[schema(example = "0 0 3 * * *")]
     pub schedule_expression: String,
     pub enabled: bool,
-    pub created_at: i64,
-    pub updated_at: i64,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub updated_at: chrono::DateTime<chrono::Utc>,
     pub description: Option<String>,
     pub tags: Vec<String>,
-    pub next_run: Option<i64>,
-    pub last_run: Option<i64>,
+    pub next_run: Option<chrono::DateTime<chrono::Utc>>,
+    pub last_run: Option<chrono::DateTime<chrono::Utc>>,
     /// Per-schedule wall-clock timeout override for backup jobs (seconds).
     /// `null` means the default of four hours (14400 seconds) is used.
     pub max_runtime_secs: Option<i64>,
@@ -914,8 +928,8 @@ pub struct BackupResponse {
     pub schedule_id: Option<i32>,
     pub backup_type: String,
     pub state: String,
-    pub started_at: i64,
-    pub completed_at: Option<i64>,
+    pub started_at: chrono::DateTime<chrono::Utc>,
+    pub completed_at: Option<chrono::DateTime<chrono::Utc>>,
     /// Final size of the backup once completed. Null while running.
     pub size_bytes: Option<i64>,
     /// Best-effort partial size while a backup is still running, computed
@@ -930,7 +944,7 @@ pub struct BackupResponse {
     pub checksum: Option<String>,
     pub compression_type: String,
     pub created_by: i32,
-    pub expires_at: Option<i64>,
+    pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
     pub tags: Vec<String>,
     /// External service that owns this backup (Redis, Postgres, etc.).
     /// `null` for control-plane backups (the Temps server's own database).
@@ -951,6 +965,12 @@ pub struct BackupResponse {
     /// caller override → schedule override → engine default.
     pub max_runtime_secs: Option<i64>,
 }
+
+temps_core::paginated_response!(
+    /// One page of a schedule's backups, newest first.
+    BackupList,
+    BackupResponse
+);
 
 /// Response type for source backup index
 #[derive(Serialize, ToSchema)]
@@ -1049,8 +1069,8 @@ impl From<temps_entities::s3_sources::Model> for S3SourceResponse {
             is_default: source.is_default,
             managed_by_cloud: source.managed_by_cloud,
             worker_credentials: WorkerCredentialsPolicy::from_column(&source.worker_credentials),
-            created_at: source.created_at.timestamp_millis(),
-            updated_at: source.updated_at.timestamp_millis(),
+            created_at: source.created_at,
+            updated_at: source.updated_at,
         }
     }
 }
@@ -1065,12 +1085,12 @@ impl From<temps_entities::backup_schedules::Model> for BackupScheduleResponse {
             s3_source_id: schedule.s3_source_id,
             schedule_expression: schedule.schedule_expression,
             enabled: schedule.enabled,
-            created_at: schedule.created_at.timestamp_millis(),
-            updated_at: schedule.updated_at.timestamp_millis(),
+            created_at: schedule.created_at,
+            updated_at: schedule.updated_at,
             description: schedule.description,
             tags: serde_json::from_str(&schedule.tags).unwrap_or_default(),
-            next_run: schedule.next_run.map(|dt| dt.timestamp_millis()),
-            last_run: schedule.last_run.map(|dt| dt.timestamp_millis()),
+            next_run: schedule.next_run,
+            last_run: schedule.last_run,
             max_runtime_secs: schedule.max_runtime_secs,
             target_all_services: schedule.target_all_services,
             include_control_plane: schedule.include_control_plane,
@@ -1097,8 +1117,8 @@ impl From<temps_entities::backups::Model> for BackupResponse {
             schedule_id: backup.schedule_id,
             backup_type: backup.backup_type,
             state: backup.state,
-            started_at: backup.started_at.timestamp_millis(),
-            completed_at: backup.finished_at.map(|dt| dt.timestamp_millis()),
+            started_at: backup.started_at,
+            completed_at: backup.finished_at,
             size_bytes: backup.size_bytes,
             live_size_bytes: None,
             file_count: backup.file_count,
@@ -1109,7 +1129,7 @@ impl From<temps_entities::backups::Model> for BackupResponse {
             checksum: backup.checksum,
             compression_type: backup.compression_type,
             created_by: backup.created_by,
-            expires_at: backup.expires_at.map(|dt| dt.timestamp_millis()),
+            expires_at: backup.expires_at,
             tags: serde_json::from_str(&backup.tags).unwrap_or_default(),
             // Populated by the handler when the linked external service is available.
             external_service: None,
@@ -1456,7 +1476,9 @@ async fn attach_schedule_services(
 }
 
 /// Detach a single external service from a backup schedule. Returns `204` when
-/// the service was detached, and `404` when it wasn't attached to the schedule.
+/// the service was detached, `404` when it wasn't attached to the schedule, and
+/// `400` when it is the last database of a schedule that does not include the
+/// control plane (the schedule would back up nothing).
 #[utoipa::path(
     tag = "Backups",
     delete,
@@ -1467,6 +1489,7 @@ async fn attach_schedule_services(
     ),
     responses(
         (status = 204, description = "Service detached"),
+        (status = 400, description = "Detaching would leave the schedule with nothing to back up", body = ProblemDetails),
         (status = 401, description = "Unauthorized", body = ProblemDetails),
         (status = 403, description = "Insufficient permissions", body = ProblemDetails),
         (status = 404, description = "The service is not attached to this schedule", body = ProblemDetails),
@@ -2285,8 +2308,12 @@ async fn delete_backup_schedule(
     tag = "Backups",
     get,
     path = "/backups/schedules/{id}/backups",
+    params(
+        ("id" = i32, Path, description = "Backup schedule ID"),
+        temps_core::PageQuery
+    ),
     responses(
-        (status = 200, description = "List of backups for the schedule", body = Vec<BackupResponse>),
+        (status = 200, description = "One page of the schedule's backups, newest first", body = BackupList),
         (status = 401, description = "Unauthorized", body = ProblemDetails),
         (status = 403, description = "Insufficient permissions", body = ProblemDetails),
         (status = 404, description = "Backup schedule not found"),
@@ -2300,6 +2327,7 @@ async fn list_backups_for_schedule(
     RequireAuth(auth): RequireAuth,
     State(app_state): State<Arc<BackupAppState>>,
     Path(id): Path<i32>,
+    axum::extract::Query(page): axum::extract::Query<temps_core::PageQuery>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, BackupsRead);
     require_schedule_access(
@@ -2322,12 +2350,12 @@ async fn list_backups_for_schedule(
         "list historical backups for this schedule",
     )
     .await?;
-    let backups = app_state
+    let (backups, total) = app_state
         .backup_service
-        .list_backups_for_schedule(id)
+        .list_backups_for_schedule(id, page)
         .await?;
     let responses: Vec<BackupResponse> = backups.into_iter().map(Into::into).collect();
-    Ok(Json(responses))
+    Ok(Json(BackupList::new(responses, total, page)))
 }
 
 /// Query parameters for `GET /api/backups/schedules/{id}/runs`.
@@ -3863,6 +3891,26 @@ mod tests {
         assert!(problem.body["detail"]
             .as_str()
             .is_some_and(|detail| detail.contains("'primary'")));
+    }
+
+    #[test]
+    fn schedule_with_no_targets_is_a_400_with_a_stable_type() {
+        let problem = Problem::from(BackupError::ScheduleHasNoTargets {
+            schedule: "id 12".to_string(),
+            operation: "detach service 7 from".to_string(),
+        });
+        assert_eq!(problem.status_code, StatusCode::BAD_REQUEST);
+        assert_eq!(problem.body["type"], SCHEDULE_HAS_NO_TARGETS_PROBLEM_TYPE);
+        assert_eq!(
+            problem.body["title"],
+            "Backup Schedule Would Back Up Nothing"
+        );
+        let detail = problem.body["detail"].as_str().unwrap_or_default();
+        assert!(
+            detail.contains("detach service 7 from backup schedule id 12"),
+            "{detail}"
+        );
+        assert!(detail.contains("Turn on the control plane"), "{detail}");
     }
 
     /// The secret key an operator (or the assistant, through a secret slot)

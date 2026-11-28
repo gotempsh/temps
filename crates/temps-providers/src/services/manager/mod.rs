@@ -20,12 +20,14 @@ pub(crate) use healthcheck::HEALTHCHECK_REGISTRY_TEST_LOCK;
 pub(crate) use healthcheck::{HEALTHCHECK_CHANNEL, HEALTHCHECK_WRITES};
 mod import;
 mod lifecycle;
+pub mod link_env_aliases;
 mod managed_s3;
 mod networking;
 mod persistence;
 mod project_links;
 mod readiness;
 mod remote;
+mod restored_databases;
 mod runtime_limits;
 mod server_tls;
 mod stats_poll;
@@ -35,6 +37,10 @@ pub use archive_target::{ArchiveTargetTestError, ArchiveTargetTestOutcome};
 pub use healthcheck::{
     service_overrides, HealthcheckApplied, HealthcheckCapability, ServiceHealthcheck,
     ServiceHealthcheckUpdate,
+};
+pub use restored_databases::{
+    InventoryError, InventoryRole, LinkedDatabase, LinkedEnvironment, PostgresInventory,
+    ServiceLinkedDatabases, MAX_INVENTORY_ENTRIES,
 };
 pub(super) use server_tls::ServiceTlsLocks;
 pub use stats_poll::{

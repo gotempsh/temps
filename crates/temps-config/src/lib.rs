@@ -10,7 +10,9 @@ pub mod enrollment_tokens;
 mod installation_secrets;
 pub mod loopback_reservation;
 pub mod node_client;
+pub mod onboarding;
 pub mod otel_export;
+pub mod private_ingress;
 pub mod public_ingress;
 mod retention;
 mod service;
@@ -59,7 +61,7 @@ pub use service::{
     anonymous_telemetry_preference, installation_mode, stateless_instance_id,
     stateless_telemetry_anonymous_id, stored_clickhouse_compression, ClusterCaRotationResult,
     ClusterNetworkState, ConfigService, ConfigServiceError, EffectiveTelemetryPolicies,
-    InstallationMode, RetentionPolicy, ServerConfig, SettingsUpdateResult,
+    InstallationMode, RetentionPolicy, ServerConfig, SettingsRevisionCheck, SettingsUpdateResult,
     TrustedPrivateNetworksIntent, TrustedProxyRangesIntent, AUTH_SECRET_FILE, ENCRYPTION_KEY_FILE,
     PIPELINE_LOGS_DIR_NAME,
 };

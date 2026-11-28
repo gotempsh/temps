@@ -2033,6 +2033,7 @@ impl BackupCommand {
                 source_config: service_config,
                 pool: db,
                 gate: &temps_providers::externalsvc::NoopRestoreGate,
+                restored_login: temps_providers::externalsvc::RestoredLogin::AsConfigured,
             };
             service
                 .restore_in_place(restore_context)
@@ -2404,6 +2405,18 @@ mod tests {
             .expect_err("a failed child must make the recovery set unusable");
 
         assert!(error.to_string().contains("postgres-test"));
+    }
+
+    /// A schedule that backs up only the control plane publishes a recovery
+    /// set with no external-service backups; that set is complete and
+    /// restorable, not an empty or partial one.
+    #[test]
+    fn recovery_set_with_only_the_control_plane_is_restorable() {
+        let mut value = metadata();
+        value.external_service_backups.clear();
+
+        BackupCommand::validate_recovery_set(&value, "recovery-uuid")
+            .expect("a control-plane-only recovery set is complete");
     }
 
     #[test]

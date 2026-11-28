@@ -18,6 +18,7 @@
 //! - **Namecheap**: Support via XML API (requires whitelisted IP)
 //! - **Route53**: (Planned) AWS Route 53 support
 //! - **DigitalOcean**: (Planned) DigitalOcean DNS support
+//! - **PowerDNS**: Self-hosted PowerDNS Authoritative Server via its HTTP API
 //!
 //! # Usage
 //!
@@ -53,7 +54,7 @@ pub mod services;
 // Re-export main types
 pub use cp_dns_report::{control_plane_report, ControlPlaneDnsReporter, CP_REPORT_INTERVAL};
 pub use cp_resolver::{
-    probe_control_plane_resolver, start_control_plane_resolver,
+    control_plane_resolver_unsupported, probe_control_plane_resolver, start_control_plane_resolver,
     start_control_plane_resolver_with_config, ControlPlaneResolver, OverlayDnsSlot,
 };
 pub use errors::DnsError;

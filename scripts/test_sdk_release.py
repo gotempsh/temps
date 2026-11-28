@@ -225,12 +225,34 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(catalog['cli'], {
             'kind': 'npm', 'path': 'apps/temps-cli', 'name': '@temps-sdk/cli',
             'stamped': ['skills/temps-cli/references/COMMANDS.md'],
-            'channel_pinned': ['skills/**/*.md', 'skills/**/*.json']})
+            'channel_pinned': ['skills/**/*.md', 'skills/**/*.json', 'web/src/lib/ai-onboarding.ts'],
+            # 0.1.38 and 0.2.0-beta.1 shipped before SDKs followed the server version.
+            'versioning': 'until-server-passes'})
+        # Every other SDK releases at the server version.
+        self.assertEqual({key for key, entry in catalog.items() if entry.get('versioning', 'server') != 'server'},
+                         {'cli'})
         package = next(p for p in release.catalog_packages() if p['key'] == 'cli')
         self.assertEqual(release.plan(package['tag']), [package])
         # The generated command reference names the current CLI version, so `prepare` can move it.
         reference = (release.ROOT / 'skills/temps-cli/references/COMMANDS.md').read_text()
         self.assertIn(f"`@temps-sdk/cli@{package['version']}`", reference)
+
+    def test_the_console_names_an_installable_cli_and_follows_its_channel(self):
+        # A server release is public before its CLI is approved on npm, so the
+        # console names the channel's dist-tag, never an exact version, and
+        # `prepare` moves that tag when the CLI changes channel.
+        package = next(p for p in release.catalog_packages() if p['key'] == 'cli')
+        pin = 'web/src/lib/ai-onboarding.ts'
+        self.assertIn(pin, package['channel_pinned'])
+        self.assertNotIn(pin, package.get('stamped', []))
+        tag = sdk_prepare.DIST_TAGS[release.channel(package['version'], package['kind'])]
+        text = (release.ROOT / pin).read_text()
+        self.assertEqual(re.findall(r'@temps-sdk/cli@[0-9A-Za-z][0-9A-Za-z.+-]*', text), [f'@temps-sdk/cli@{tag}'])
+        edits = sdk_prepare.Edits(release.ROOT)
+        stable = '1.0.0' if tag == 'beta' else '9.0.0-beta.1'
+        moved = 'latest' if tag == 'beta' else 'beta'
+        sdk_prepare.set_channel_pins(edits, package, stable)
+        self.assertIn(f"const TEMPS_CLI_PACKAGE = '@temps-sdk/cli@{moved}'", edits.files[pin])
 
     def test_npm_archive_checks_manifest_dependencies_and_entrypoints(self):
         package = dict(self.catalog['cli'], key='cli', version='1.2.3')
@@ -581,6 +603,84 @@ class ReleaseTests(unittest.TestCase):
         self.assertNotIn('sdk_channel }}', publish.split('    concurrency:')[0])
 
 
+    def test_libraries_tags_plan_their_own_prepared_selection(self):
+        self.write('cli/package.json', {'name': '@temps-sdk/cli', 'version': '9.0.0-beta.4'})
+        self.write('.github/releases/prepared.json', {'libraries/v9.0.0-beta.4': {'cli': '9.0.0-beta.4'}})
+        selected = release.plan('libraries/v9.0.0-beta.4', self.root)
+        self.assertEqual([(p['key'], p['version'], p['channel']) for p in selected], [('cli', '9.0.0-beta.4', 'beta')])
+        release.validate(self.root)
+        # The server tag of the reserved number never picks up the libraries selection.
+        self.assertEqual(release.plan('v9.0.0-beta.4', self.root), [])
+        self.assertEqual(release.plan('libraries/v9.0.0-beta.5', self.root), [])
+        for tag in ('libraries/v9.0.0', 'libraries/v9.0.0-rc.1', 'libraries/v9.0.0-beta.04', 'libraries/9.0.0-beta.4',
+                    'libraries/v9.0.0-beta.4/x', 'libraries/v9.0.0-nightly.1.abc'):
+            with self.subTest(tag=tag), self.assertRaises(ValueError):
+                release.plan(tag, self.root)
+        # Only betas: a stable version cannot ride on a reserved beta number.
+        self.write('cli/package.json', {'name': '@temps-sdk/cli', 'version': '9.0.0'})
+        self.write('.github/releases/prepared.json', {'libraries/v9.0.0-beta.4': {'cli': '9.0.0'}})
+        with self.assertRaisesRegex(ValueError, 'channels disagree'):
+            release.plan('libraries/v9.0.0-beta.4', self.root)
+
+    def test_server_and_libraries_releases_never_share_or_reverse_a_number(self):
+        tags = ['v0.1.0-beta.62', 'v0.1.0-beta.63', 'v0.1.0-nightly.20261120.abc1234', 'v0.1.0-test',
+                'sdk/cli/v0.2.0-beta.1']
+        problems = release.release_tag_problems
+        self.assertEqual(problems('libraries/v0.1.0-beta.64', tags), [])
+        self.assertEqual(problems('v0.1.0-beta.64', tags), [])
+        reserved = tags + ['libraries/v0.1.0-beta.64']
+        # The server cannot take the reserved number, re-checked at the tag or not...
+        for ordering in (True, False):
+            [message] = problems('v0.1.0-beta.64', reserved + ['v0.1.0-beta.64'], ordering=ordering)
+            self.assertIn('v0.1.0-beta.64 is already taken by libraries/v0.1.0-beta.64', message)
+            self.assertIn('(v0.1.0-beta.65)', message)
+        # ...nor fall behind it, and neither can a later libraries release.
+        self.assertRegex(problems('v0.1.0-beta.60', reserved)[0], r'would go backwards: libraries/v0\.1\.0-beta\.64')
+        self.assertRegex(problems('libraries/v0.1.0-beta.63', reserved)[0], 'already taken by v0.1.0-beta.63')
+        self.assertRegex(problems('libraries/v0.1.0-beta.62', tags)[-1], r'would go backwards: v0\.1\.0-beta\.63')
+        self.assertEqual(problems('v0.1.0-beta.65', reserved), [])
+        self.assertEqual(problems('v0.1.0', reserved), [])
+        # A re-check at an existing tag only refuses a shared number: later releases are fine.
+        self.assertEqual(problems('libraries/v0.1.0-beta.64', reserved + ['v0.1.0-beta.70'], ordering=False), [])
+        # Server tags behind other server tags keep today's rules (hotfix lines), and other tags are ignored.
+        self.assertEqual(problems('v0.0.9', tags), [])
+        self.assertEqual(problems('v0.1.0-nightly.20261121.def5678', reserved), [])
+        self.assertEqual(problems('sdk/cli/v0.2.0-beta.2', reserved), [])
+
+    def test_next_beta_number_counts_server_and_libraries_releases(self):
+        tags = ['v0.1.0-beta.9', 'v0.1.0-beta.63', 'v0.1.0-nightly.20261120.abc1234', 'sdk/cli/v0.2.0-beta.1']
+        self.assertEqual(release.next_beta_tag(tags), 'v0.1.0-beta.64')
+        self.assertEqual(release.next_beta_tag(tags + ['libraries/v0.1.0-beta.64']), 'v0.1.0-beta.65')
+        self.assertEqual(release.next_beta_tag(tags + ['libraries/v0.1.0-beta.64', 'v0.1.0-beta.65']), 'v0.1.0-beta.66')
+        with self.assertRaisesRegex(ValueError, 'v0.1.0 is not a beta'):
+            release.next_beta_tag(tags + ['v0.1.0'])
+        with self.assertRaisesRegex(ValueError, 'No server or libraries release tag'):
+            release.next_beta_tag(['sdk/cli/v0.2.0-beta.1', 'v0.1.0-nightly.20261120.abc1234'])
+
+    def test_release_tag_filters_keep_server_and_libraries_tags_apart(self):
+        """GitHub tag filters: `*` matches anything but `/`."""
+        workflow = (release.ROOT / '.github/workflows/release.yml').read_text()
+        triggers = workflow.split('\non:\n')[1].split('  workflow_dispatch:')[0]
+        patterns = re.findall(r'^      - "([^"]+)"$', triggers, re.M)
+        self.assertEqual(patterns, ['v*.*.*', 'v*.*.*-*', 'libraries/v*.*.*-beta.*'])
+
+        def matches(pattern, tag):
+            return re.fullmatch(''.join('[^/]*' if c == '*' else re.escape(c) for c in pattern), tag) is not None
+
+        server, libraries = patterns[:2], patterns[2]
+        for tag in ('v0.1.0', 'v0.1.0-beta.64', 'v0.1.0-nightly.20261120.abc1234'):
+            self.assertTrue(any(matches(p, tag) for p in server), tag)
+            self.assertFalse(matches(libraries, tag), tag)
+        for tag in ('libraries/v0.1.0-beta.64', 'sdk/cli/v0.2.0-beta.2', 'sdks/go/workflows/v0.1.0-beta.64'):
+            self.assertFalse(any(matches(p, tag) for p in server), tag)
+        self.assertTrue(matches(libraries, 'libraries/v0.1.0-beta.64'))
+        # Every tag the pattern admits is still validated before anything runs.
+        script = (release.ROOT / '.github/scripts/validate-release-ref.sh').read_text()
+        self.assertIn("libraries_tag_pattern='^libraries/v", script)
+        prep = (release.ROOT / '.github/workflows/sdk-release-prep.yml').read_text()
+        self.assertIn('"$EVENT" != "push" && "$tag" =~ $libraries', prep)
+
+
 class FakeHistory:
     """In-memory git history: commits oldest first, each touching paths (with contents when known)."""
 
@@ -655,8 +755,14 @@ class PrepareTests(unittest.TestCase):
     def read(self, path):
         return (self.root / path).read_text()
 
-    def add(self, key, kind, version, *, name=None, path=None, deps=(), published=(), **extra):
-        """Add a catalog package whose manifest an initial commit records at `version`."""
+    def add(self, key, kind, version, *, name=None, path=None, deps=(), published=(), versioning='independent',
+            **extra):
+        """Add a catalog package whose manifest an initial commit records at `version`.
+
+        Fixtures default to `independent` so the commit-derived bumps can be tested
+        against any server tag; server-versioned tests pass `versioning='server'`.
+        """
+        extra['versioning'] = versioning
         name = name or {'crate': key, 'go': 'github.com/gotempsh/temps/sdks/go/' + key}.get(kind, '@temps-sdk/' + key)
         path = path or {'npm': f'sdks/node/packages/{key}', 'crate': f'crates/{key}',
                         'pypi': f'sdks/{key}', 'go': f'sdks/go/{key}'}[kind]
@@ -728,6 +834,237 @@ class PrepareTests(unittest.TestCase):
     def selection(self, tag='v9.0.0'):
         report, _ = self.prepare(tag)
         return {entry['key']: entry['version'] for entry in report}
+
+    def test_sdks_release_at_the_server_version_with_every_server_release(self):
+        self.add('analytics-core', 'npm', '0.0.6', published={'0.0.6'}, versioning='server')
+        self.add('react-analytics', 'npm', '0.0.9', deps=['analytics-core'], published={'0.0.9'}, versioning='server')
+        self.add('temps-plugin-protocol', 'crate', '0.1.0-beta.62', published={'0.1.0-beta.62'}, versioning='server')
+        self.add('temps-plugin-sdk', 'crate', '0.1.0-beta.62', deps=['temps-plugin-protocol'],
+                 published={'0.1.0-beta.62'}, versioning='server')
+        self.add('py', 'pypi', '0.1.0b1', name='temps-sample', published={'0.1.0b1'}, versioning='server')
+        self.add('workflows', 'go', '0.1.0-beta.1', published={'0.1.0-beta.1'}, versioning='server')
+        for key in self.catalog:
+            self.release_tag(key, self.version(key))
+        # Nothing changed since the last release: every SDK still follows the server.
+        report, _ = self.prepare('v0.1.0-beta.64')
+        self.assertEqual({e['key']: e['version'] for e in report}, {
+            'analytics-core': '0.1.0-beta.64', 'react-analytics': '0.1.0-beta.64',
+            'temps-plugin-protocol': '0.1.0-beta.64', 'temps-plugin-sdk': '0.1.0-beta.64',
+            'py': '0.1.0b64', 'workflows': '0.1.0-beta.64'})
+        self.assertEqual({e['reason'] for e in report}, {'server version'})
+        self.assertEqual([e['key'] for e in report][:2], ['analytics-core', 'temps-plugin-protocol'])
+        self.assertIn('temps-plugin-protocol = { path = "../temps-plugin-protocol", version = "=0.1.0-beta.64" }',
+                      self.read('crates/temps-plugin-sdk/Cargo.toml'))
+        self.assertIn('name = "temps-plugin-sdk"\nversion = "0.1.0-beta.64"\n', self.read('Cargo.lock'))
+        self.assertIn('version = "0.1.0b64"', self.read('sdks/py/uv.lock'))
+        self.assertEqual(self.read('sdks/go/workflows/VERSION'), '0.1.0-beta.64\n')
+        self.assertEqual(release.channel(self.version('py'), 'pypi'), 'beta')
+        self.assertEqual([(p['key'], p['version']) for p in release.plan('v0.1.0-beta.64', self.root)],
+                         [(e['key'], e['version']) for e in report])
+        # A stable server release takes every SDK stable at the same version.
+        self.assertEqual(set(self.selection('v0.1.0').values()), {'0.1.0'})
+        self.assertEqual(self.version('py'), '0.1.0')
+
+    def test_commits_are_listed_but_do_not_change_a_server_version(self):
+        self.add('kv', 'npm', '0.0.4', published={'0.0.4'}, versioning='server')
+        self.release_tag('kv', '0.0.4')
+        self.change('kv', 'feat(kv)!: drop the v1 client')
+        report, _ = self.prepare('v0.1.0-beta.64')
+        self.assertEqual((report[0]['version'], report[0]['reason']), ('0.1.0-beta.64', 'server version; 1 commit (major)'))
+        self.assertEqual([c['subject'] for c in report[0]['commits']], ['feat(kv)!: drop the v1 client'])
+
+    def test_a_server_version_already_published_or_passed_fails_closed(self):
+        for published, message in [({'0.1.0-beta.64'}, r'@temps-sdk/kv 0\.1\.0-beta\.64 is already published'),
+                                   ({'0.1.38'}, r'0\.1\.38 is already published or tagged, above the server version; '
+                                                r'set "versioning": "until-server-passes"')]:
+            with self.subTest(published=published):
+                self.setUp()
+                self.add('kv', 'npm', '0.0.4', published=published, versioning='server')
+                with self.assertRaisesRegex(ValueError, message):
+                    self.prepare('v0.1.0-beta.64')
+                self.assertEqual(self.read('.github/releases/prepared.json'), '{}\n')
+                self.assertEqual(self.version('kv'), '0.0.4')
+
+    def test_a_package_ahead_of_the_server_keeps_its_own_line_until_the_server_passes_it(self):
+        self.write('skills/cli/SKILL.md', 'Run `bunx @temps-sdk/cli@beta --help`.\n')
+        self.add('cli', 'npm', '0.2.0-beta.1', published={'0.1.38', '0.2.0-beta.1'},
+                 versioning='until-server-passes', channel_pinned=['skills/**/*.md'])
+        self.add('kv', 'npm', '0.0.4', published={'0.0.4'}, versioning='server')
+        self.release_tag('cli', '0.2.0-beta.1')
+        # The server (0.1.0-beta.64) is behind the CLI's 0.2.0-beta.1: no CLI change, no CLI release.
+        self.assertEqual(self.selection('v0.1.0-beta.64'), {'kv': '0.1.0-beta.64'})
+        self.change('cli', 'fix: retry logins')
+        self.assertEqual(self.selection('v0.1.0-beta.65'), {'cli': '0.2.0-beta.2', 'kv': '0.1.0-beta.65'})
+        self.release_tag('cli', '0.2.0-beta.2')
+        # Equal is not past: 0.2.0-beta.2 is already the CLI's, so it keeps its own line.
+        self.assertEqual(self.selection('v0.2.0-beta.2'), {'kv': '0.2.0-beta.2'})
+        # Once the server is above everything the CLI published, it follows the server, changes or not.
+        report, _ = self.prepare('v0.2.0-beta.3')
+        self.assertEqual({e['key']: (e['version'], e['reason']) for e in report},
+                         {'cli': ('0.2.0-beta.3', 'server version'), 'kv': ('0.2.0-beta.3', 'server version')})
+
+    def test_registry_versions_are_ordered_by_each_registry_s_rules(self):
+        semver = ['0.1.0-beta.64', '1.0.0-alpha', '1.0.0-alpha.1', '1.0.0-alpha.beta', '1.0.0-beta', '1.0.0-beta.2',
+                  '1.0.0-beta.11', '1.0.0-canary.1', '1.0.0-rc.1', '1.0.0', '1.0.1-0', '1.0.1']
+        pep440 = ['0.1.0b64', '1.0.dev1', '1.0a1', '1.0b1.dev1', '1.0b1', '1.0b1.post1', '1.0rc1',
+                  '1.0.post1.dev1', '1.0.post1', '1.1.dev1']
+        for kind, ordered in [('npm', semver), ('crate', semver), ('go', semver), ('pypi', pep440)]:
+            with self.subTest(kind=kind):
+                keys = [sdk_prepare.precedence(text, kind) for text in ordered]
+                self.assertEqual(sorted(keys), keys)
+                self.assertEqual(len(set(keys)), len(keys))
+        self.assertEqual(sdk_prepare.precedence('1.0', 'pypi'), sdk_prepare.precedence('1.0.0', 'pypi'))
+        self.assertEqual(sdk_prepare.precedence('1.0.0+build.5', 'npm'), sdk_prepare.precedence('1.0.0', 'npm'))
+        self.assertLess(sdk_prepare.precedence('1.0rc1', 'pypi'), sdk_prepare.precedence('1.0', 'pypi'))
+        for text, kind in [('1!0.1.0', 'pypi'), ('01.0.0', 'npm'), ('1.0', 'npm'), ('latest', 'crate')]:
+            with self.subTest(text=text):
+                self.assertIsNone(sdk_prepare.precedence(text, kind))
+
+    def test_a_registry_prerelease_prepare_cannot_parse_still_counts_as_published(self):
+        # npm accepts any SemVer prerelease label; 0.3.0-canary.1 is above the server's 0.2.0-beta.1.
+        self.add('cli', 'npm', '0.1.38', published={'0.1.38', '0.3.0-canary.1'}, versioning='until-server-passes')
+        self.release_tag('cli', '0.1.38')
+        self.assertEqual(self.selection('v0.2.0-beta.1'), {})
+        # canary sorts above beta of the same core, so 0.3.0-beta.1 has not passed it either.
+        self.assertEqual(self.selection('v0.3.0-beta.1'), {})
+        self.assertEqual(self.selection('v0.3.0'), {'cli': '0.3.0'})
+        self.setUp()
+        self.add('kv', 'npm', '0.0.4', published={'0.0.4', '0.3.0-canary.1'}, versioning='server')
+        with self.assertRaisesRegex(ValueError, r'@temps-sdk/kv 0\.2\.0-beta\.1: 0\.3\.0-canary\.1 is already '
+                                                r'published or tagged, above the server version'):
+            self.prepare('v0.2.0-beta.1')
+
+    def test_a_pypi_development_release_above_the_server_version_fails_closed(self):
+        self.add('py', 'pypi', '0.1.0b1', name='temps-sample', published={'0.1.0b1', '0.2.0.dev1'},
+                 versioning='server')
+        with self.assertRaisesRegex(ValueError, r'temps-sample 0\.1\.0b64: 0\.2\.0\.dev1 is already published'):
+            self.prepare('v0.1.0-beta.64')
+        self.assertEqual(self.version('py'), '0.1.0b1')
+        # A development release below the server version (0.1.0.dev1 precedes 0.1.0b64) is no obstacle.
+        self.registry['temps-sample'] = {'0.1.0b1', '0.1.0.dev1'}
+        self.assertEqual(self.selection('v0.1.0-beta.64'), {'py': '0.1.0b64'})
+
+    def test_a_registry_version_that_cannot_be_ordered_stops_preparation(self):
+        self.add('py', 'pypi', '0.1.0b1', name='temps-sample', published={'0.1.0b1', '1!0.0.1'}, versioning='server')
+        with self.assertRaisesRegex(ValueError, r"temps-sample: cannot order registry version '1!0\.0\.1' "
+                                                r'against 0\.1\.0b64'):
+            self.prepare('v0.1.0-beta.64')
+        self.assertEqual(self.read('.github/releases/prepared.json'), '{}\n')
+
+    def test_a_package_tag_prepare_cannot_parse_still_keeps_the_own_line(self):
+        # A tag whose upload never happened: 0.3.0-canary.1 is above the server's 0.2.0-beta.1.
+        self.add('cli', 'npm', '0.1.38', published={'0.1.38'}, versioning='until-server-passes')
+        self.release_tag('cli', '0.1.38')
+        self.release_tag('cli', '0.3.0-canary.1')
+        self.assertEqual(self.selection('v0.2.0-beta.1'), {})
+        self.assertEqual(self.selection('v0.3.0'), {'cli': '0.3.0'})
+        self.release_tag('cli', 'next')
+        with self.assertRaisesRegex(ValueError, r"@temps-sdk/cli: cannot order package tag 'next' against 0\.3\.1"):
+            self.prepare('v0.3.1')
+
+    def test_a_registry_version_differing_only_in_build_metadata_is_taken(self):
+        self.add('temps-plugin-protocol', 'crate', '0.1.0-beta.62',
+                 published={'0.1.0-beta.62', '0.1.0-beta.64+build.5'}, versioning='server')
+        with self.assertRaisesRegex(ValueError, r'temps-plugin-protocol 0\.1\.0-beta\.64 is already published'):
+            self.prepare('v0.1.0-beta.64')
+        self.assertEqual(self.selection('v0.1.0-beta.65'), {'temps-plugin-protocol': '0.1.0-beta.65'})
+
+    def test_an_older_tag_is_verified_without_a_later_release_prepare_cannot_parse(self):
+        self.add('kv', 'npm', '0.0.4', published={'0.0.4'}, versioning='server')
+        self.prepare_and_tag('v0.1.0-beta.64')
+        self.registry['@temps-sdk/kv'].add('0.1.0-beta.64')
+        self.release_tag('kv', '0.1.0-beta.64')
+        # A later release, from a commit after this tag, published a canary.
+        self.registry['@temps-sdk/kv'].add('0.3.0-canary.1')
+        self.release_tag('kv', '0.3.0-canary.1')
+        self.history.unreachable.add('sdk/kv/v0.3.0-canary.1')
+        self.history.tag('v0.1.0-beta.64')
+        self.assertEqual(self.verify('v0.1.0-beta.64'), ([], ['kv']))
+        # A canary no release tagged is still above the server version and stops the check.
+        self.registry['@temps-sdk/kv'].add('0.2.0-canary.1')
+        with self.assertRaisesRegex(ValueError, r'0\.2\.0-canary\.1 is already published or tagged, above'):
+            self.verify('v0.1.0-beta.64')
+
+    def test_independent_packages_are_not_released_by_the_server_version(self):
+        self.add('kv', 'npm', '0.0.4', published={'0.0.4'})
+        self.release_tag('kv', '0.0.4')
+        self.assertEqual(self.selection('v0.1.0-beta.64'), {})
+
+    def test_server_tags_sdks_cannot_follow_are_refused(self):
+        self.add('kv', 'npm', '0.0.4', published={'0.0.4'}, versioning='server')
+        with self.assertRaisesRegex(ValueError, r'v9\.0\.0-test: SDKs release at the server version'):
+            self.prepare('v9.0.0-test')
+
+    def test_unknown_versioning_mode_is_rejected(self):
+        self.add('kv', 'npm', '0.0.4', versioning='sometimes')
+        with self.assertRaisesRegex(ValueError, "kv: unknown versioning 'sometimes'; use one of server, independent, "
+                                                'until-server-passes'):
+            release.catalog_packages(self.root)
+
+    def test_server_versioned_selection_is_verified_at_its_tag(self):
+        self.add('analytics-core', 'npm', '0.0.6', published={'0.0.6'}, versioning='server')
+        self.add('kv', 'npm', '0.0.4', published={'0.0.4'}, versioning='server')
+        self.prepare_and_tag('v0.1.0-beta.64')
+        self.assertEqual(self.verify('v0.1.0-beta.64'), ([], []))
+        # A re-run after kv was published still verifies against the registry as it was before.
+        self.registry['@temps-sdk/kv'].add('0.1.0-beta.64')
+        self.release_tag('kv', '0.1.0-beta.64')
+        self.history.tag('v0.1.0-beta.64')
+        self.assertEqual(self.verify('v0.1.0-beta.64'), ([], ['kv']))
+
+    def test_a_libraries_only_release_reserves_the_next_server_beta_number(self):
+        self.write('skills/cli/SKILL.md', 'Run `bunx @temps-sdk/cli@beta --help`.\n')
+        self.add('cli', 'npm', '0.2.0-beta.1', published={'0.1.38', '0.2.0-beta.1'},
+                 versioning='until-server-passes', channel_pinned=['skills/**/*.md'])
+        self.add('kv', 'npm', '0.1.0-beta.63', published={'0.1.0-beta.63'}, versioning='server')
+        self.add('workflows', 'crate', '0.0.3', published={'0.0.3'})
+        for key in self.catalog:
+            self.release_tag(key, self.version(key))
+        self.history.tag('v0.1.0-beta.63')
+        self.change('cli', 'fix(cli): retry logins')
+        # Server-versioned packages take the reserved number; the CLI keeps its own line
+        # and an independent package without changes is left alone.
+        report, _ = self.prepare('libraries/v0.1.0-beta.64')
+        self.assertEqual({e['key']: e['version'] for e in report}, {'cli': '0.2.0-beta.2', 'kv': '0.1.0-beta.64'})
+        self.assertEqual({e['tag'] for e in report}, {'sdk/cli/v0.2.0-beta.2', 'sdk/kv/v0.1.0-beta.64'})
+        self.assertEqual(json.loads(self.read('.github/releases/prepared.json')),
+                         {'libraries/v0.1.0-beta.64': {'cli': '0.2.0-beta.2', 'kv': '0.1.0-beta.64'}})
+        self.assertEqual([(p['key'], p['version']) for p in release.plan('libraries/v0.1.0-beta.64', self.root)],
+                         [('cli', '0.2.0-beta.2'), ('kv', '0.1.0-beta.64')])
+        text = sdk_prepare.summary('libraries/v0.1.0-beta.64', report)
+        self.assertIn('libraries-only release', text)
+        self.assertIn('reserves the server number `v0.1.0-beta.64`, so the next server release is `v0.1.0-beta.65`', text)
+        # Merged and tagged: the tagged selection verifies before publishing...
+        self.history.commit('chore(release): prepare SDKs for libraries/v0.1.0-beta.64',
+                            {path: self.read(path) for path in ('.github/releases/prepared.json',)})
+        self.history.tag('libraries/v0.1.0-beta.64')
+        self.assertEqual(self.verify('libraries/v0.1.0-beta.64'), ([], []))
+        self.registry['@temps-sdk/kv'].add('0.1.0-beta.64')
+        self.registry['@temps-sdk/cli'].add('0.2.0-beta.2')
+        self.release_tag('kv', '0.1.0-beta.64')
+        self.release_tag('cli', '0.2.0-beta.2')
+        # ...and the server can neither reuse the reserved number nor go behind it.
+        for tag, message in [('v0.1.0-beta.64', 'already taken by libraries/v0.1.0-beta.64'),
+                             ('v0.1.0-beta.60', 'would go backwards')]:
+            with self.subTest(tag=tag), self.assertRaisesRegex(ValueError, message):
+                self.prepare(tag)
+        self.assertEqual(self.selection('v0.1.0-beta.65'), {'kv': '0.1.0-beta.65'})
+
+    def test_a_libraries_only_release_cannot_reuse_or_pass_back_over_a_server_number(self):
+        self.add('kv', 'npm', '0.1.0-beta.63', published={'0.1.0-beta.63'}, versioning='server')
+        self.release_tag('kv', '0.1.0-beta.63')
+        self.history.tag('v0.1.0-beta.63')
+        for tag, message in [('libraries/v0.1.0-beta.63', 'already taken by v0.1.0-beta.63'),
+                             ('libraries/v0.1.0-beta.62', 'would go backwards: v0.1.0-beta.63'),
+                             ('libraries/v0.1.0', 'libraries/vX.Y.Z-beta.N'),
+                             ('libraries/v0.1.0-rc.1', 'libraries/vX.Y.Z-beta.N'),
+                             ('libraries/x', 'libraries/vX.Y.Z-beta.N')]:
+            with self.subTest(tag=tag), self.assertRaisesRegex(ValueError, message):
+                self.prepare(tag)
+            self.assertEqual(self.read('.github/releases/prepared.json'), '{}\n')
+        self.history.tag('libraries/v0.1.0-beta.64')
+        with self.assertRaisesRegex(ValueError, 'libraries/v0.1.0-beta.64 is already tagged'):
+            self.prepare('libraries/v0.1.0-beta.64')
 
     def test_conventional_commit_levels(self):
         for subject, body, level in [
@@ -1574,6 +1911,138 @@ class PrepareCommandTests(unittest.TestCase):
         self.assertEqual(self.run_command('--at-tag')[0], 2)  # re-deriving at a tag is check-only
 
 
+class LibrariesReleaseScriptTests(unittest.TestCase):
+    """scripts/release.sh --libraries in a scratch clone; sdk_release.py is stubbed, git is real."""
+
+    TAG = 'libraries/v0.1.0-beta.64'
+    STUB = """#!/bin/bash
+echo "$*" >> "$STUB_LOG"
+case "$2" in
+  next-beta) [ "${STUB_NEXT:-}" = fail ] && exit 1; echo "${STUB_NEXT:-v0.1.0-beta.64}" ;;
+  check-release-tag) [ "${STUB_CHECK:-0}" = 0 ] || { echo "error: taken" >&2; exit 1; } ;;
+  plan) if [ -n "${STUB_PLAN:-}" ]; then echo "$STUB_PLAN"; else echo '[{"key": "cli"}]'; fi ;;
+  prepare) exit "${STUB_PREPARE:-0}" ;;
+  notes) echo "| @temps-sdk/cli | 0.2.0-beta.2 |" ;;
+  *) echo "unexpected stub call: $*" >&2; exit 9 ;;
+esac
+"""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        base = Path(self.temp.name)
+        self.origin, self.repo, self.bin = base / 'origin.git', base / 'repo', base / 'bin'
+        self.log = base / 'stub.log'
+        self.env = {key: value for key, value in os.environ.items() if not key.startswith(('GIT_', 'STUB_'))}
+        self.env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1', GIT_AUTHOR_NAME='Release Test',
+                        GIT_AUTHOR_EMAIL='release-test@example.com', GIT_COMMITTER_NAME='Release Test',
+                        GIT_COMMITTER_EMAIL='release-test@example.com', STUB_LOG=str(self.log),
+                        PATH=f"{base / 'bin'}{os.pathsep}{os.environ['PATH']}")
+        self.bin.mkdir()
+        (self.bin / 'python3').write_text(self.STUB)
+        (self.bin / 'python3').chmod(0o755)
+        self.git('init', '-q', '--bare', str(self.origin), cwd=base)
+        self.git('init', '-q', '-b', 'main', str(self.repo), cwd=base)
+        (self.repo / 'scripts').mkdir()
+        for name in ('release.sh', 'release-libraries.sh'):
+            shutil.copy(release.ROOT / 'scripts' / name, self.repo / 'scripts' / name)
+        self.git('add', '.')
+        self.git('commit', '-q', '-m', 'chore: release scripts')
+        self.git('remote', 'add', 'origin', str(self.origin))
+        self.git('push', '-q', 'origin', 'main')
+
+    def git(self, *args, cwd=None):
+        return subprocess.run(['git', *args], cwd=cwd or self.repo, env=self.env, check=True,
+                              text=True, capture_output=True).stdout
+
+    def run_release(self, *args, answer='n', script='release.sh', **stub):
+        env = dict(self.env, **{f'STUB_{key.upper()}': str(value) for key, value in stub.items()})
+        return subprocess.run(['bash', f'scripts/{script}', *args], cwd=self.repo, env=env, input=answer + '\n',
+                              text=True, capture_output=True, timeout=60)
+
+    def tags(self, where=None):
+        return self.git('tag', '--list', cwd=where).split()
+
+    def calls(self):
+        return self.log.read_text().splitlines() if self.log.exists() else []
+
+    def test_tags_the_next_free_number_after_checking_the_prepared_selection(self):
+        result = self.run_release('--libraries')
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertEqual(self.tags(), [self.TAG])
+        self.assertEqual(self.git('cat-file', '-t', self.TAG).strip(), 'tag')  # annotated
+        self.assertEqual(self.git('rev-parse', self.TAG + '^{commit}'), self.git('rev-parse', 'HEAD'))
+        self.assertEqual(self.tags(self.origin), [])  # declined the push
+        self.assertIn(f'git push origin {self.TAG}', result.stdout)
+        self.assertEqual(self.calls(), [
+            'scripts/sdk_release.py next-beta',
+            f'scripts/sdk_release.py check-release-tag --tag {self.TAG}',
+            f'scripts/sdk_release.py plan --tag {self.TAG}',
+            f'scripts/sdk_release.py prepare --tag {self.TAG} --check',
+            f'scripts/sdk_release.py notes --tag {self.TAG}'])
+        # Nothing is committed: no version bump, no changelog.
+        self.assertEqual(self.git('rev-list', '--count', 'HEAD').strip(), '1')
+
+    def test_an_explicit_version_is_used_as_given_and_pushed_when_confirmed(self):
+        # Through release.sh --libraries and the sibling script itself.
+        for spelling, args, script in [('0.1.0-beta.70', ['--libraries'], 'release.sh'),
+                                       ('v0.1.0-beta.70', [], 'release-libraries.sh'),
+                                       ('libraries/v0.1.0-beta.70', ['--libraries'], 'release.sh')]:
+            with self.subTest(spelling=spelling):
+                for tag in self.tags():
+                    self.git('tag', '-d', tag)
+                    self.git('push', '-q', 'origin', ':refs/tags/' + tag)
+                result = self.run_release(*args, spelling, answer='y', script=script)
+                self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+                self.assertEqual(self.tags(), ['libraries/v0.1.0-beta.70'])
+        self.assertEqual(self.tags(self.origin), ['libraries/v0.1.0-beta.70'])
+        self.assertNotIn('scripts/sdk_release.py next-beta', self.calls())
+
+    def test_refusals_create_no_tag(self):
+        cases = [
+            (dict(check=1), 'error: taken'),
+            (dict(plan='[]'), 'gh workflow run sdk-release-prep.yml -f tag=libraries/v0.1.0-beta.64'),
+            (dict(prepare=1), 'is stale'),
+            (dict(prepare=2), 'could not verify the SDK selection'),
+            (dict(next='fail'), 'could not derive the next free beta number'),
+        ]
+        for stub, message in cases:
+            with self.subTest(stub=stub):
+                result = self.run_release('--libraries', answer='y', **stub)
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn(message, result.stdout + result.stderr)
+                self.assertEqual(self.tags(), [])
+                self.assertEqual(self.tags(self.origin), [])
+
+    def test_the_tagged_commit_must_be_on_main_and_clean(self):
+        (self.repo / 'notes.txt').write_text('tracked\n')
+        self.git('add', 'notes.txt')
+        result = self.run_release('--libraries')
+        self.assertEqual((result.returncode, self.tags()), (1, []))
+        self.assertIn('Uncommitted changes', result.stdout)
+        self.git('commit', '-q', '-am', 'chore: local only')
+        result = self.run_release('--libraries')
+        self.assertEqual((result.returncode, self.tags()), (1, []))
+        self.assertIn('is not on origin/main', result.stdout)
+
+    def test_options_and_help(self):
+        for args in (['--help'], ['--libraries', '--help'], ['-h']):
+            result = self.run_release(*args)
+            self.assertEqual(result.returncode, 0, args)
+            self.assertIn('--libraries', result.stdout)
+        self.assertIn('next server release is v0.1.0-beta.65', ' '.join(self.run_release('--libraries', '--help').stdout.split()))
+        self.assertEqual(self.run_release('--bogus').returncode, 2)
+        self.assertEqual(self.run_release('--libraries', '--bogus').returncode, 2)
+        self.assertEqual(self.run_release('--libraries', '1', '2').returncode, 2)
+        self.assertEqual((self.tags(), self.calls()), ([], []))
+
+    def test_a_server_release_cannot_take_a_reserved_number(self):
+        result = self.run_release('0.1.0-beta.64', check=1)
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertEqual(self.calls(), ['scripts/sdk_release.py check-release-tag --tag v0.1.0-beta.64'])
+        self.assertEqual(self.tags(), [])
+        self.assertEqual(self.git('rev-list', '--count', 'HEAD').strip(), '1')
+
 class SdkReleasePrepWorkflowTests(unittest.TestCase):
     workflow = (release.ROOT / '.github/workflows/sdk-release-prep.yml').read_text()
 
@@ -1612,7 +2081,7 @@ class SdkReleasePrepWorkflowTests(unittest.TestCase):
         self.assertIn('release/v*', self.workflow)
 
     def test_release_branch_pushes_reject_sdk_commits_missing_from_main(self):
-        prepare = self.workflow.index('name: Prepare SDK versions from Conventional Commits')
+        prepare = self.workflow.index('name: Prepare SDK versions for the server tag')
         step = self.workflow[prepare:self.workflow.index('- name:', prepare + 1)]
         self.assertIn('candidate=(--candidate "refs/remotes/origin/${REF_NAME}")', step)
         self.assertIn('"${candidate[@]}"', step)

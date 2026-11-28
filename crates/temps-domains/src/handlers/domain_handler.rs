@@ -2869,17 +2869,21 @@ async fn cleanup_dns_txt_records(
     plan: &DnsCleanupPlan,
 ) -> Result<DnsCleanupOutcome, DnsCleanupError> {
     // Cloudflare and DigitalOcean expose a distinct ID for each TXT value.
-    // Pebble is the explicitly gated, local-test-only exception: its synthetic
-    // ID is the challenge FQDN and delete_record calls challtestsrv's
-    // post-validation clear-txt endpoint. Azure, GCP, Route53, and Namecheap
-    // expose one synthetic ID per RRset/name in real user-controlled zones, so
-    // calling their delete_record implementation could remove a sibling ACME
-    // order's value even after our exact-value filter succeeds.
+    // PowerDNS's API is RRset-based, but its provider issues per-value IDs
+    // (`fqdn::TXT::value`) and its delete_record removes only that value,
+    // keeping the RRset's other values. Pebble is the explicitly gated,
+    // local-test-only exception: its synthetic ID is the challenge FQDN and
+    // delete_record calls challtestsrv's post-validation clear-txt endpoint.
+    // Azure, GCP, Route53, and Namecheap expose one synthetic ID per
+    // RRset/name in real user-controlled zones, so calling their
+    // delete_record implementation could remove a sibling ACME order's value
+    // even after our exact-value filter succeeds.
     let provider_type = provider.provider_type();
     if !matches!(
         provider_type,
         temps_dns::providers::DnsProviderType::Cloudflare
             | temps_dns::providers::DnsProviderType::DigitalOcean
+            | temps_dns::providers::DnsProviderType::PowerDns
             | temps_dns::providers::DnsProviderType::Pebble
     ) {
         return Err(DnsCleanupError::SharedRecordSet {
@@ -3366,11 +3370,7 @@ async fn list_on_demand_certs(
         .into_iter()
         .map(|row| {
             let (status, expiration_time, backoff_until) = match row.domain {
-                Some(d) => (
-                    Some(d.status),
-                    d.expiration_time.map(|dt| dt.timestamp_millis()),
-                    d.on_demand_backoff_until.map(|dt| dt.timestamp_millis()),
-                ),
+                Some(d) => (Some(d.status), d.expiration_time, d.on_demand_backoff_until),
                 None => (None, None, None),
             };
             OnDemandCertRow {
@@ -3445,10 +3445,7 @@ async fn get_on_demand_cert_status(
         })?;
 
     let (domain_status, backoff_until) = match status.domain {
-        Some(d) => (
-            Some(d.status),
-            d.on_demand_backoff_until.map(|dt| dt.timestamp_millis()),
-        ),
+        Some(d) => (Some(d.status), d.on_demand_backoff_until),
         None => (None, None),
     };
 
@@ -4022,19 +4019,25 @@ mod tests {
     }
 
     #[test]
-    fn acme_order_responses_use_epoch_milliseconds() {
+    fn acme_order_responses_use_iso_8601_timestamps() {
         let mut order = test_acme_order(None);
         order.expires_at = Some(order.created_at + chrono::Duration::hours(1));
-        let expected_created_at = order.created_at.timestamp_millis();
-        let expected_updated_at = order.updated_at.timestamp_millis();
-        let expected_expires_at = order.expires_at.map(|value| value.timestamp_millis());
+        let expected_created_at = order.created_at;
+        let expected_updated_at = order.updated_at;
+        let expected_expires_at = order.expires_at;
 
         let response = AcmeOrderResponse::from(order);
 
         assert_eq!(response.created_at, expected_created_at);
         assert_eq!(response.updated_at, expected_updated_at);
         assert_eq!(response.expires_at, expected_expires_at);
-        assert!(response.created_at > 1_000_000_000_000);
+        let json = serde_json::to_value(&response).expect("the response serializes");
+        assert!(
+            json["created_at"]
+                .as_str()
+                .is_some_and(|t| t.ends_with('Z')),
+            "timestamps are ISO 8601 in UTC: {json}"
+        );
     }
 
     #[tokio::test]
@@ -4135,6 +4138,43 @@ mod tests {
         assert!(outcome.errors.is_empty());
         assert!(outcome.remaining_records.is_empty());
         assert!(provider.record_names().is_empty());
+    }
+
+    #[tokio::test]
+    async fn cleanup_deletes_only_this_orders_value_on_powerdns() {
+        // PowerDNS record IDs name one value of the RRset, so the concurrent
+        // order's value under the same name must survive.
+        let provider = MockDnsProvider::seed(vec![
+            txt_record(
+                "_acme-challenge.example.com::TXT::\"completed-order-token\"",
+                "_acme-challenge",
+                "completed-order-token",
+            ),
+            txt_record(
+                "_acme-challenge.example.com::TXT::\"concurrent-order-token\"",
+                "_acme-challenge",
+                "concurrent-order-token",
+            ),
+        ])
+        .with_provider_type(DnsProviderType::PowerDns);
+        let plan = dns_cleanup_plan(
+            42,
+            "example.com",
+            vec![DnsCleanupRecord {
+                name: "_acme-challenge".to_string(),
+                value: "completed-order-token".to_string(),
+                record_id: "_acme-challenge.example.com::TXT::\"completed-order-token\""
+                    .to_string(),
+            }],
+        );
+
+        let outcome = cleanup_dns_txt_records(&provider, &plan)
+            .await
+            .expect("PowerDNS exposes per-value record IDs, so cleanup is automatic");
+
+        assert_eq!(outcome.deleted, 1);
+        assert!(outcome.errors.is_empty());
+        assert_eq!(provider.record_names().len(), 1);
     }
 
     #[tokio::test]

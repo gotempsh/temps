@@ -140,8 +140,8 @@ export function UsersManagement({
             roles: [
               {
                 id: Date.now(),
-                created_at: Date.now(),
-                updated_at: Date.now(),
+                created_at: new Date().toISOString(),
+                updated_at: new Date().toISOString(),
                 name: variables.body.role_type,
               },
             ],
@@ -212,9 +212,9 @@ export function UsersManagement({
         path: {
           user_id: userId,
         },
+        // The target user is the path's user_id.
         body: {
           role_type: roleType,
-          user_id: userId,
         },
       })
     }

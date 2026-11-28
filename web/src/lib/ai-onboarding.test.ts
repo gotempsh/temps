@@ -17,6 +17,7 @@ import {
   reconcileCreatedKey,
   resolveOnboardingStatus,
   shouldShowHarnessPendingBanner,
+  TEMPS_CLI_VERSION,
 } from './ai-onboarding'
 
 const STUB_BUNX = 'bunx() { printf "BUNX %s\\n" "$*"; }'
@@ -97,11 +98,18 @@ describe('AI harness onboarding commands', () => {
     ).toBe('bunx skills add gotempsh/temps --skill temps')
   })
 
+  test('runs the CLI by the dist-tag of its channel, never an unpublished version', () => {
+    // A server release is public before its CLI is approved on npm, so an
+    // exact version could name a package npm does not serve yet. The tag
+    // alone, never the package name with it.
+    expect(['beta', 'latest']).toContain(TEMPS_CLI_VERSION)
+  })
+
   test('connects the pinned CLI without putting the API key in command text', () => {
     const commands = buildAiHarnessCommands('https://temps.example.com/')
 
     expect(commands.connectCli).toContain(
-      'bunx @temps-sdk/cli@0.1.38 login https://temps.example.com'
+      `bunx @temps-sdk/cli@${TEMPS_CLI_VERSION} login https://temps.example.com`
     )
     expect(commands.connectCli).toContain('--api-key "$TEMPS_API_KEY"')
     expect(commands.connectCli).toContain('--context temps-example-com')
@@ -121,7 +129,7 @@ describe('AI harness onboarding commands', () => {
       () => {
         const { stdout } = runConnect(shell.name, 'tk_typed_example')
         expect(stdout).toContain(
-          'BUNX @temps-sdk/cli@0.1.38 login https://temps.example.com --api-key tk_typed_example --context temps-example-com'
+          `BUNX @temps-sdk/cli@${TEMPS_CLI_VERSION} login https://temps.example.com --api-key tk_typed_example --context temps-example-com`
         )
       }
     )
@@ -158,7 +166,7 @@ describe('AI harness onboarding commands', () => {
     const commands = buildAiHarnessCommands('http://localhost:3003')
 
     expect(commands.verifyIdentity).toBe(
-      'bunx @temps-sdk/cli@0.1.38 --target-context localhost whoami'
+      `bunx @temps-sdk/cli@${TEMPS_CLI_VERSION} --target-context localhost whoami`
     )
     expect(commands.verifyProjects).toContain(
       '--target-context localhost projects list --json'
@@ -244,6 +252,16 @@ describe('AI harness status', () => {
   test('names a browser-approved CLI login by its key prefix only', () => {
     const line = describeHarnessConnection(credential)
     expect(line).toContain('browser-approved CLI login')
+    expect(line).toContain('tk_ab12c…')
+  })
+
+  test('names an MCP client key, such as the Claude app extension, by its prefix only', () => {
+    const line = describeHarnessConnection({
+      ...credential,
+      name: 'mcp-claude-app-2026-11-25T10-00-00Z',
+      kind: 'mcp_client',
+    })
+    expect(line).toContain('MCP client key')
     expect(line).toContain('tk_ab12c…')
   })
 

@@ -25,7 +25,8 @@ use utoipa::OpenApi;
 use crate::checker::TeamProjectAccessChecker;
 use crate::service::{
     CreateProjectAccessRequest, CreateTeamMemberRequest, CreateTeamRequest, ProjectAccessResponse,
-    TeamMemberResponse, TeamService, UpdateMemberRoleRequest, UpdateTeamRequest,
+    TeamMemberResponse, TeamService, UpdateMemberRoleRequest, UpdateProjectAccessRequest,
+    UpdateTeamRequest,
 };
 
 /// Handler state shared across all teams routes.
@@ -77,12 +78,15 @@ pub fn router(state: Arc<TeamsAppState>) -> Router {
         teams::update_team,
         teams::delete_team,
         teams::list_team_members,
+        teams::get_team_member,
         teams::add_team_member,
         teams::update_team_member_role,
         teams::remove_team_member,
         teams::list_team_projects,
         project_access::list_project_access,
         project_access::grant_project_access,
+        project_access::get_project_access,
+        project_access::update_project_access,
         project_access::revoke_project_access,
     ),
     components(schemas(
@@ -94,6 +98,7 @@ pub fn router(state: Arc<TeamsAppState>) -> Router {
         UpdateTeamRequest,
         CreateTeamMemberRequest,
         CreateProjectAccessRequest,
+        UpdateProjectAccessRequest,
         UpdateMemberRoleRequest,
         temps_entities::TeamRole,
     )),

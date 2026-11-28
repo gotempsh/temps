@@ -36,9 +36,19 @@ pub enum NetworkPolicyError {
         "Cannot set node {node_id} to '{mode}': no network policy enforcer has reported from it \
          recently, so the mode would be reported without any policy being computed or applied \
          there. Upgrade and restart `temps agent` on the node, wait for it to report, then retry; \
-         'legacy' is always accepted"
+         'off' is always accepted"
     )]
     WorkerEnforcementUnavailable { node_id: i32, mode: String },
+
+    #[error(
+        "Cannot use {kind}/{id} in a network policy rule: {kind} workloads are not available on \
+         this instance (the '{table}' table does not exist, so the feature is not installed)"
+    )]
+    WorkloadKindUnavailable {
+        kind: &'static str,
+        id: i64,
+        table: &'static str,
+    },
 
     #[error("Stored network policy rule {rule_id} is invalid: {reason}")]
     InvalidStoredRule { rule_id: i64, reason: String },

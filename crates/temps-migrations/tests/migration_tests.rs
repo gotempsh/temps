@@ -8819,6 +8819,73 @@ async fn test_restore_runs_restored_login_migration_up_and_down() -> anyhow::Res
     Ok(())
 }
 
+/// A restore run records which databases and login roles it brought back
+/// (`restored_inventory`), so the service page can show a linked project
+/// whose database the backup does not have. Existing runs read NULL; down
+/// drops it.
+#[tokio::test]
+async fn test_restore_runs_restored_inventory_migration_up_and_down() -> anyhow::Result<()> {
+    if external_db_configured() {
+        println!("Skipping restored inventory migration test: external database configured");
+        return Ok(());
+    }
+    let container = match GenericImage::new("timescale/timescaledb-ha", "pg18")
+        .with_wait_for(postgres_ready_wait_for())
+        .with_exposed_port(ContainerPort::Tcp(5432))
+        .with_env_var("POSTGRES_DB", "postgres")
+        .with_env_var("POSTGRES_USER", "postgres")
+        .with_env_var("POSTGRES_PASSWORD", "postgres")
+        .with_env_var("POSTGRES_HOST_AUTH_METHOD", "trust")
+        .with_cmd(vec![
+            "postgres",
+            "-c",
+            "timescaledb.max_background_workers=0",
+        ])
+        .with_startup_timeout(CONTAINER_STARTUP_TIMEOUT)
+        .with_test_labels()
+        .start()
+        .await
+    {
+        Ok(container) => container,
+        Err(error) => {
+            eprintln!("Skipping restored inventory migration test: Docker unavailable: {error}");
+            return Ok(());
+        }
+    };
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+    let name = "m20261126_000001_restore_runs_restored_inventory";
+    let before = Migrator::migrations().len() as u32 - steps_back_to(name);
+    Migrator::up(&db, Some(before)).await?;
+    async fn column_type(db: &DatabaseConnection) -> anyhow::Result<Option<String>> {
+        Ok(db
+            .query_one(sea_orm::Statement::from_string(
+                sea_orm::DatabaseBackend::Postgres,
+                "SELECT data_type FROM information_schema.columns WHERE table_name = \
+                 'restore_runs' AND column_name = 'restored_inventory'"
+                    .to_string(),
+            ))
+            .await?
+            .map(|row| row.try_get::<String>("", "data_type"))
+            .transpose()?)
+    }
+    assert_eq!(column_type(&db).await?, None, "absent before the migration");
+
+    Migrator::up(&db, Some(1)).await?;
+    assert_eq!(
+        column_type(&db).await?.as_deref(),
+        Some("jsonb"),
+        "added by the migration"
+    );
+
+    Migrator::down(&db, Some(steps_back_to(name))).await?;
+    assert_eq!(column_type(&db).await?, None, "dropped by down");
+    Ok(())
+}
+
 /// ADR-105 D7: the alias owner kind is accepted by both constraints after the
 /// migration, refused before it, and `down` removes the aliases' rows and
 /// restores the constraints; an environment's own name is untouched.
@@ -10883,4 +10950,800 @@ async fn visitor_environments(
             ))
         })
         .collect()
+}
+
+async fn sandbox_egress_recording_column(
+    db: &DatabaseConnection,
+) -> anyhow::Result<Option<(String, String, Option<String>)>> {
+    egress_recording_column(db, "sandboxes").await
+}
+
+/// The type, nullability and default of `<table>.egress_recording`, the
+/// opt-in every recordable workload kind keeps on its own row.
+async fn egress_recording_column(
+    db: &DatabaseConnection,
+    table: &str,
+) -> anyhow::Result<Option<(String, String, Option<String>)>> {
+    let row = db
+        .query_one(sea_orm::Statement::from_sql_and_values(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT data_type, is_nullable, column_default FROM information_schema.columns \
+             WHERE table_schema = 'public' AND table_name = $1 \
+               AND column_name = 'egress_recording'",
+            [table.into()],
+        ))
+        .await?;
+    Ok(match row {
+        Some(row) => Some((
+            row.try_get("", "data_type")?,
+            row.try_get("", "is_nullable")?,
+            row.try_get("", "column_default")?,
+        )),
+        None => None,
+    })
+}
+
+/// Recording outbound connections is opt-in: an existing sandbox, and a new
+/// one that does not ask, has it off. `down` removes the column and keeps
+/// the sandboxes.
+#[tokio::test]
+async fn test_sandbox_egress_recording_defaults_off_and_reverses() -> anyhow::Result<()> {
+    const MIGRATION: &str = "m20261125_000003_sandbox_egress_recording";
+    if external_db_configured() {
+        return Ok(());
+    }
+    let container = match GenericImage::new("timescale/timescaledb-ha", "pg18")
+        .with_wait_for(postgres_ready_wait_for())
+        .with_env_var("POSTGRES_DB", "postgres")
+        .with_env_var("POSTGRES_USER", "postgres")
+        .with_env_var("POSTGRES_PASSWORD", "postgres")
+        .with_env_var("POSTGRES_HOST_AUTH_METHOD", "trust")
+        .with_cmd(vec![
+            "postgres",
+            "-c",
+            "timescaledb.max_background_workers=0",
+        ])
+        .with_startup_timeout(CONTAINER_STARTUP_TIMEOUT)
+        .with_test_labels()
+        .start()
+        .await
+    {
+        Ok(container) => container,
+        Err(error) => {
+            if !temps_test_utils::docker_available().await {
+                eprintln!("Skipping sandboxes.egress_recording migration test: Docker unavailable");
+                return Ok(());
+            }
+            return Err(error.into());
+        }
+    };
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+    Migrator::up(&db, None).await?;
+    Migrator::down(&db, Some(steps_back_to(MIGRATION))).await?;
+    assert!(sandbox_egress_recording_column(&db).await?.is_none());
+    db.execute_unprepared(
+        "INSERT INTO users (id, name, email) VALUES (7101, 'Test user', 'user@example.com'); \
+         INSERT INTO sandboxes (id, public_id, name, user_id, status, backend) \
+         VALUES (7101, 'sbx_existing', 'existing', 7101, 'running', 'docker')",
+    )
+    .await?;
+
+    Migrator::up(&db, None).await?;
+    let (data_type, nullable, default) = sandbox_egress_recording_column(&db)
+        .await?
+        .expect("the column exists after up");
+    assert_eq!(data_type, "boolean");
+    assert_eq!(nullable, "NO");
+    assert_eq!(default.as_deref(), Some("false"));
+    let off = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT count(*)::int AS count FROM sandboxes WHERE egress_recording = false"
+                .to_string(),
+        ))
+        .await?
+        .expect("count row");
+    assert_eq!(
+        off.try_get::<i32>("", "count")?,
+        1,
+        "existing sandboxes stay off"
+    );
+
+    Migrator::down(&db, Some(steps_back_to(MIGRATION))).await?;
+    assert!(sandbox_egress_recording_column(&db).await?.is_none());
+    let kept = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT count(*)::int AS count FROM sandboxes".to_string(),
+        ))
+        .await?
+        .expect("count row");
+    assert_eq!(kept.try_get::<i32>("", "count")?, 1);
+    Ok(())
+}
+
+/// Recording an environment's outbound connections is opt-in: an existing
+/// environment has it off. `down` removes the column and keeps the
+/// environment.
+#[tokio::test]
+async fn test_environment_egress_recording_defaults_off_and_reverses() -> anyhow::Result<()> {
+    const MIGRATION: &str = "m20261125_000007_environment_egress_recording";
+    if external_db_configured() {
+        return Ok(());
+    }
+    let container = match GenericImage::new("timescale/timescaledb-ha", "pg18")
+        .with_wait_for(postgres_ready_wait_for())
+        .with_env_var("POSTGRES_DB", "postgres")
+        .with_env_var("POSTGRES_USER", "postgres")
+        .with_env_var("POSTGRES_PASSWORD", "postgres")
+        .with_env_var("POSTGRES_HOST_AUTH_METHOD", "trust")
+        .with_cmd(vec![
+            "postgres",
+            "-c",
+            "timescaledb.max_background_workers=0",
+        ])
+        .with_startup_timeout(CONTAINER_STARTUP_TIMEOUT)
+        .with_test_labels()
+        .start()
+        .await
+    {
+        Ok(container) => container,
+        Err(error) => {
+            if !temps_test_utils::docker_available().await {
+                eprintln!(
+                    "Skipping environments.egress_recording migration test: Docker unavailable"
+                );
+                return Ok(());
+            }
+            return Err(error.into());
+        }
+    };
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+    Migrator::up(&db, None).await?;
+    Migrator::down(&db, Some(steps_back_to(MIGRATION))).await?;
+    assert!(egress_recording_column(&db, "environments")
+        .await?
+        .is_none());
+    db.execute_unprepared(
+        "INSERT INTO projects (name, repo_name, repo_owner, directory, main_branch, preset, \
+         created_at, updated_at, slug) \
+         VALUES ('recorded', 'repo', 'owner', '.', 'main', 'nodejs', now(), now(), 'recorded'); \
+         INSERT INTO environments (name, slug, subdomain, host, upstreams, created_at, \
+         updated_at, project_id) \
+         SELECT 'production', 'production', 'recorded-production', 'recorded.test', '[]', \
+         now(), now(), id FROM projects WHERE slug = 'recorded'",
+    )
+    .await?;
+
+    Migrator::up(&db, None).await?;
+    assert_eq!(
+        egress_recording_column(&db, "environments").await?,
+        Some((
+            "boolean".to_string(),
+            "NO".to_string(),
+            Some("false".to_string())
+        ))
+    );
+    let off = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT count(*)::int AS count FROM environments WHERE egress_recording = false"
+                .to_string(),
+        ))
+        .await?
+        .expect("count row");
+    assert_eq!(
+        off.try_get::<i32>("", "count")?,
+        1,
+        "existing environments stay off"
+    );
+
+    Migrator::down(&db, Some(steps_back_to(MIGRATION))).await?;
+    assert!(egress_recording_column(&db, "environments")
+        .await?
+        .is_none());
+    let kept = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT count(*)::int AS count FROM environments".to_string(),
+        ))
+        .await?
+        .expect("count row");
+    assert_eq!(kept.try_get::<i32>("", "count")?, 1);
+    Ok(())
+}
+
+async fn network_policy_revision_triggers(db: &DatabaseConnection) -> anyhow::Result<Vec<String>> {
+    let rows = db
+        .query_all(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT tgname FROM pg_trigger WHERE NOT tgisinternal \
+               AND tgname IN ('sandboxes_network_policy_revision_update', \
+                 'service_members_network_policy_revision', \
+                 'service_endpoints_network_policy_revision', \
+                 'nodes_network_policy_revision', \
+                 'network_config_network_policy_revision') ORDER BY tgname"
+                .to_string(),
+        ))
+        .await?;
+    rows.iter()
+        .map(|row| row.try_get::<String>("", "tgname").map_err(Into::into))
+        .collect()
+}
+
+async fn network_policy_revision(db: &DatabaseConnection) -> anyhow::Result<i64> {
+    Ok(db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT revision FROM network_policy_state WHERE id = 0".to_string(),
+        ))
+        .await?
+        .expect("state row")
+        .try_get("", "revision")?)
+}
+
+/// Every table a node's policy snapshot reads bumps the revision once the
+/// migration is in, and only on the columns a snapshot reads; `down`
+/// removes the triggers and leaves the revision row alone.
+#[tokio::test]
+async fn test_network_policy_revision_inputs_bump_and_reverse() -> anyhow::Result<()> {
+    const MIGRATION: &str = "m20261125_000004_network_policy_revision_inputs";
+    if external_db_configured() {
+        return Ok(());
+    }
+    let container = match GenericImage::new("timescale/timescaledb-ha", "pg18")
+        .with_wait_for(postgres_ready_wait_for())
+        .with_env_var("POSTGRES_DB", "postgres")
+        .with_env_var("POSTGRES_USER", "postgres")
+        .with_env_var("POSTGRES_PASSWORD", "postgres")
+        .with_env_var("POSTGRES_HOST_AUTH_METHOD", "trust")
+        .with_cmd(vec![
+            "postgres",
+            "-c",
+            "timescaledb.max_background_workers=0",
+        ])
+        .with_startup_timeout(CONTAINER_STARTUP_TIMEOUT)
+        .with_test_labels()
+        .start()
+        .await
+    {
+        Ok(container) => container,
+        Err(error) => {
+            if !temps_test_utils::docker_available().await {
+                eprintln!("Skipping network policy revision migration test: Docker unavailable");
+                return Ok(());
+            }
+            return Err(error.into());
+        }
+    };
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+    Migrator::up(&db, None).await?;
+    assert_eq!(network_policy_revision_triggers(&db).await?.len(), 5);
+    db.execute_unprepared(
+        "INSERT INTO nodes (name, token_hash, address, private_address) \
+         VALUES ('worker-1', 'x', 'https://10.201.0.9:3100', '10.201.0.9')",
+    )
+    .await?;
+    let before = network_policy_revision(&db).await?;
+    db.execute_unprepared("UPDATE nodes SET last_heartbeat = now()")
+        .await?;
+    assert_eq!(network_policy_revision(&db).await?, before, "a heartbeat");
+    db.execute_unprepared("UPDATE nodes SET private_address = '10.201.0.10'")
+        .await?;
+    assert!(network_policy_revision(&db).await? > before, "an address");
+
+    Migrator::down(&db, Some(steps_back_to(MIGRATION))).await?;
+    assert!(network_policy_revision_triggers(&db).await?.is_empty());
+    let after_down = network_policy_revision(&db).await?;
+    db.execute_unprepared("UPDATE nodes SET private_address = '10.201.0.11'")
+        .await?;
+    assert_eq!(network_policy_revision(&db).await?, after_down);
+    Ok(())
+}
+
+/// `off` is accepted next to `legacy` after the migration and rows are not
+/// rewritten; `down` turns `off` back into `legacy` and refuses `off` again.
+#[tokio::test]
+async fn test_network_policy_mode_off_is_accepted_and_reverses() -> anyhow::Result<()> {
+    const MIGRATION: &str = "m20261125_000005_network_policy_mode_off";
+    if external_db_configured() {
+        return Ok(());
+    }
+    let container = match GenericImage::new("timescale/timescaledb-ha", "pg18")
+        .with_wait_for(postgres_ready_wait_for())
+        .with_env_var("POSTGRES_DB", "postgres")
+        .with_env_var("POSTGRES_USER", "postgres")
+        .with_env_var("POSTGRES_PASSWORD", "postgres")
+        .with_env_var("POSTGRES_HOST_AUTH_METHOD", "trust")
+        .with_cmd(vec![
+            "postgres",
+            "-c",
+            "timescaledb.max_background_workers=0",
+        ])
+        .with_startup_timeout(CONTAINER_STARTUP_TIMEOUT)
+        .with_test_labels()
+        .start()
+        .await
+    {
+        Ok(container) => container,
+        Err(error) => {
+            if !temps_test_utils::docker_available().await {
+                eprintln!("Skipping network policy mode migration test: Docker unavailable");
+                return Ok(());
+            }
+            return Err(error.into());
+        }
+    };
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+    Migrator::up(&db, None).await?;
+    Migrator::down(&db, Some(steps_back_to(MIGRATION))).await?;
+    db.execute_unprepared(
+        "INSERT INTO nodes (name, token_hash, address, private_address) \
+         VALUES ('worker-1', 'x', 'https://10.201.0.9:3100', '10.201.0.9')",
+    )
+    .await?;
+    assert!(db
+        .execute_unprepared("UPDATE nodes SET network_policy_mode = 'off'")
+        .await
+        .is_err());
+
+    Migrator::up(&db, None).await?;
+    let stored = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT network_policy_mode FROM nodes".to_string(),
+        ))
+        .await?
+        .expect("row");
+    assert_eq!(
+        stored.try_get::<String>("", "network_policy_mode")?,
+        "legacy"
+    );
+    db.execute_unprepared(
+        "UPDATE nodes SET network_policy_mode = 'off'; \
+         UPDATE control_plane_node_settings SET network_policy_mode = 'off'",
+    )
+    .await?;
+    assert!(db
+        .execute_unprepared("UPDATE nodes SET network_policy_mode = 'paused'")
+        .await
+        .is_err());
+
+    Migrator::down(&db, Some(steps_back_to(MIGRATION))).await?;
+    for table in ["nodes", "control_plane_node_settings"] {
+        let row = db
+            .query_one(sea_orm::Statement::from_string(
+                sea_orm::DatabaseBackend::Postgres,
+                format!("SELECT network_policy_mode FROM {table}"),
+            ))
+            .await?
+            .expect("row");
+        assert_eq!(
+            row.try_get::<String>("", "network_policy_mode")?,
+            "legacy",
+            "{table}"
+        );
+    }
+    assert!(db
+        .execute_unprepared("UPDATE control_plane_node_settings SET network_policy_mode = 'off'")
+        .await
+        .is_err());
+    Ok(())
+}
+
+/// A log record can be owned by a workload (kind and id) with or without a
+/// project: older rows keep working, compressed
+/// chunks are not rewritten and accept records without a project, and
+/// `down` removes the columns and the records that had no project.
+#[tokio::test]
+async fn test_otel_log_events_workload_owner_is_added_and_reverses() -> anyhow::Result<()> {
+    const MIGRATION: &str = "m20261125_000006_otel_log_events_workload_owner";
+    if external_db_configured() {
+        return Ok(());
+    }
+    let container = match GenericImage::new("timescale/timescaledb-ha", "pg18")
+        .with_wait_for(postgres_ready_wait_for())
+        .with_env_var("POSTGRES_DB", "postgres")
+        .with_env_var("POSTGRES_USER", "postgres")
+        .with_env_var("POSTGRES_PASSWORD", "postgres")
+        .with_env_var("POSTGRES_HOST_AUTH_METHOD", "trust")
+        .with_cmd(vec![
+            "postgres",
+            "-c",
+            "timescaledb.max_background_workers=0",
+        ])
+        .with_startup_timeout(CONTAINER_STARTUP_TIMEOUT)
+        .with_test_labels()
+        .start()
+        .await
+    {
+        Ok(container) => container,
+        Err(error) => {
+            if !temps_test_utils::docker_available().await {
+                eprintln!("Skipping otel log workload owner migration test: Docker unavailable");
+                return Ok(());
+            }
+            return Err(error.into());
+        }
+    };
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+    Migrator::up(&db, None).await?;
+    Migrator::down(&db, Some(steps_back_to(MIGRATION))).await?;
+    // A workload log row written before the column exists.
+    db.execute_unprepared(
+        "INSERT INTO otel_log_events (project_id, service_name, timestamp, \
+         observed_timestamp, severity, body) \
+         VALUES (1, 'api', NOW(), NOW(), 'INFO', 'before')",
+    )
+    .await?;
+    // A compressed chunk from before, as every install older than the
+    // compression policy has: adding the column and the index must not
+    // need it decompressed.
+    db.execute_unprepared(
+        "INSERT INTO otel_log_events (project_id, service_name, timestamp, \
+         observed_timestamp, severity, body) \
+         VALUES (1, 'api', NOW() - INTERVAL '10 days', NOW(), 'INFO', 'compressed'); \
+         SELECT compress_chunk(c) FROM show_chunks('otel_log_events', \
+         older_than => NOW() - INTERVAL '5 days') c;",
+    )
+    .await?;
+    let compressed = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT count(*) AS n FROM timescaledb_information.chunks \
+             WHERE hypertable_name = 'otel_log_events' AND is_compressed"
+                .to_string(),
+        ))
+        .await?
+        .expect("a count");
+    assert_eq!(
+        compressed.try_get::<i64>("", "n")?,
+        1,
+        "one compressed chunk"
+    );
+
+    Migrator::up(&db, None).await?;
+    // One record of a sandbox in a project, one of a sandbox without a
+    // project, and one written into the compressed chunk without a project.
+    db.execute_unprepared(
+        "INSERT INTO otel_log_events (project_id, service_name, timestamp, \
+         observed_timestamp, severity, body, workload_kind, workload_id) VALUES \
+         (1, 'temps-egress-proxy', NOW(), NOW(), 'INFO', 'recorded', 'sandbox', 42), \
+         (NULL, 'temps-egress-proxy', NOW(), NOW(), 'INFO', 'unowned', 'sandbox', 43), \
+         (NULL, 'temps-egress-proxy', NOW() - INTERVAL '10 days', NOW(), 'INFO', \
+          'unowned compressed', 'deployment', 7)",
+    )
+    .await?;
+    let rows = db
+        .query_all(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT body, project_id, workload_kind, workload_id FROM otel_log_events \
+             ORDER BY body"
+                .to_string(),
+        ))
+        .await?;
+    type Row = (String, Option<i32>, Option<String>, Option<i64>);
+    let rows: Vec<Row> = rows
+        .iter()
+        .map(|row| {
+            Ok((
+                row.try_get("", "body")?,
+                row.try_get("", "project_id")?,
+                row.try_get("", "workload_kind")?,
+                row.try_get("", "workload_id")?,
+            ))
+        })
+        .collect::<Result<_, sea_orm::DbErr>>()?;
+    let owned = |body: &str, project: Option<i32>, workload: Option<(&str, i64)>| {
+        (
+            body.to_string(),
+            project,
+            workload.map(|(kind, _)| kind.to_string()),
+            workload.map(|(_, id)| id),
+        )
+    };
+    assert_eq!(
+        rows,
+        vec![
+            owned("before", Some(1), None),
+            owned("compressed", Some(1), None),
+            owned("recorded", Some(1), Some(("sandbox", 42))),
+            owned("unowned", None, Some(("sandbox", 43))),
+            owned("unowned compressed", None, Some(("deployment", 7))),
+        ]
+    );
+    // The migration adds no index: building one on the log table would
+    // block ingestion, so `temps_schema` builds it after boot.
+    let index = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT 1 AS present FROM pg_indexes \
+             WHERE indexname = 'idx_otel_logs_workload_timestamp'"
+                .to_string(),
+        ))
+        .await?;
+    assert!(index.is_none(), "the index is built after boot, not here");
+
+    // Down never deletes telemetry on its own: while records without a
+    // project exist it refuses, saying how to proceed, and the schema and
+    // every record stay.
+    let refused = Migrator::down(&db, Some(steps_back_to(MIGRATION)))
+        .await
+        .expect_err("down refuses while records without a project exist");
+    assert!(
+        refused.to_string().contains("without a project"),
+        "{refused}"
+    );
+    async fn count(db: &sea_orm::DatabaseConnection, sql: String) -> Result<i64, sea_orm::DbErr> {
+        let row = db
+            .query_one(sea_orm::Statement::from_string(
+                sea_orm::DatabaseBackend::Postgres,
+                sql,
+            ))
+            .await?
+            .expect("a count");
+        row.try_get::<i64>("", "n")
+    }
+    let remaining = count(
+        &db,
+        format!("SELECT count(*) AS n FROM seaql_migrations WHERE version >= '{MIGRATION}'"),
+    )
+    .await?;
+    assert!(remaining >= 1, "the migration is still applied");
+    let all = || "SELECT count(*) AS n FROM otel_log_events".to_string();
+    assert_eq!(count(&db, all()).await?, 5, "no record is deleted");
+
+    // The operator removes them, as the error says; then down goes through.
+    db.execute_unprepared("DELETE FROM otel_log_events WHERE project_id IS NULL")
+        .await?;
+    Migrator::down(&db, Some(remaining as u32)).await?;
+    let columns = db
+        .query_all(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT column_name, is_nullable FROM information_schema.columns \
+             WHERE table_name = 'otel_log_events' \
+               AND column_name IN ('workload_kind', 'workload_id', 'project_id')"
+                .to_string(),
+        ))
+        .await?;
+    let columns: Vec<(String, String)> = columns
+        .iter()
+        .map(|row| {
+            Ok((
+                row.try_get("", "column_name")?,
+                row.try_get("", "is_nullable")?,
+            ))
+        })
+        .collect::<Result<_, sea_orm::DbErr>>()?;
+    assert_eq!(
+        columns,
+        vec![("project_id".to_string(), "NO".to_string())],
+        "down drops the workload columns and requires a project again"
+    );
+    assert_eq!(
+        count(&db, all()).await?,
+        3,
+        "the records with a project are kept"
+    );
+    Ok(())
+}
+
+/// `status_monitor_interval_changes` records the interval a monitor had
+/// before each change, so uptime coverage of windows that have ended does not
+/// move with a later interval change (#2039). Rows need a monitor, reject a
+/// non-positive interval and go with their monitor; `down` drops the table.
+#[tokio::test]
+async fn test_status_monitor_interval_changes_table_up_and_down() -> anyhow::Result<()> {
+    const MIGRATION: &str = "m20261125_000001_status_monitor_interval_changes";
+    const TABLE: &str = "status_monitor_interval_changes";
+    if external_db_configured() {
+        return Ok(());
+    }
+    let container = match GenericImage::new("timescale/timescaledb-ha", "pg18")
+        .with_wait_for(postgres_ready_wait_for())
+        .with_env_var("POSTGRES_DB", "postgres")
+        .with_env_var("POSTGRES_USER", "postgres")
+        .with_env_var("POSTGRES_PASSWORD", "postgres")
+        .with_env_var("POSTGRES_HOST_AUTH_METHOD", "trust")
+        .with_cmd(vec![
+            "postgres",
+            "-c",
+            "timescaledb.max_background_workers=0",
+        ])
+        .with_startup_timeout(CONTAINER_STARTUP_TIMEOUT)
+        .with_test_labels()
+        .start()
+        .await
+    {
+        Ok(container) => container,
+        Err(error) => {
+            if !temps_test_utils::docker_available().await {
+                eprintln!("Skipping monitor interval history migration test: Docker unavailable");
+                return Ok(());
+            }
+            return Err(error.into());
+        }
+    };
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+    Migrator::up(&db, None).await?;
+    Migrator::down(&db, Some(steps_back_to(MIGRATION))).await?;
+    assert!(
+        !table_exists(&db, TABLE).await?,
+        "{TABLE} before the migration"
+    );
+    db.execute_unprepared(
+        "INSERT INTO projects (id, name, slug, repo_name, repo_owner, directory, main_branch, preset, created_at, updated_at) \
+         VALUES (1, 'Sample site', 'sample-site', 'sample', 'example', '/', 'main', 'static', now(), now()); \
+         INSERT INTO status_monitors (id, project_id, name, monitor_type, check_interval_seconds, is_active, created_at, updated_at) \
+         VALUES (7, 1, 'Sample monitor', 'web', 60, true, now(), now())",
+    )
+    .await?;
+
+    Migrator::up(&db, None).await?;
+    assert!(table_exists(&db, TABLE).await?, "{TABLE} after up");
+    db.execute_unprepared(
+        "INSERT INTO status_monitor_interval_changes (monitor_id, previous_interval_seconds) \
+         VALUES (7, 60)",
+    )
+    .await?;
+    for rejected in [
+        "INSERT INTO status_monitor_interval_changes (monitor_id, previous_interval_seconds) VALUES (7, 0)",
+        "INSERT INTO status_monitor_interval_changes (monitor_id, previous_interval_seconds) VALUES (999, 60)",
+    ] {
+        assert!(
+            db.execute_unprepared(rejected).await.is_err(),
+            "{rejected} must be rejected"
+        );
+    }
+    db.execute_unprepared("DELETE FROM status_monitors WHERE id = 7")
+        .await?;
+    let remaining = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT count(*) AS n FROM status_monitor_interval_changes".to_string(),
+        ))
+        .await?
+        .expect("count row");
+    assert_eq!(
+        remaining.try_get::<i64>("", "n")?,
+        0,
+        "rows go with their monitor"
+    );
+
+    Migrator::down(&db, Some(steps_back_to(MIGRATION))).await?;
+    assert!(!table_exists(&db, TABLE).await?, "{TABLE} after down");
+    Ok(())
+}
+
+/// Whether each catalog capability was stated lives in new `*_stated`
+/// columns, leaving `supports_*` `NOT NULL` so the previous binary still reads
+/// every row: existing rows and rows inserted without the new columns count as
+/// stated, and `down` drops the three columns.
+#[tokio::test]
+async fn test_ai_model_catalog_capabilities_become_unknown_and_reverse() -> anyhow::Result<()> {
+    const MIGRATION: &str = "m20261125_000002_ai_model_catalog_unknown_capabilities";
+    if external_db_configured() {
+        return Ok(());
+    }
+    let container = match GenericImage::new("timescale/timescaledb-ha", "pg18")
+        .with_wait_for(postgres_ready_wait_for())
+        .with_env_var("POSTGRES_DB", "postgres")
+        .with_env_var("POSTGRES_USER", "postgres")
+        .with_env_var("POSTGRES_PASSWORD", "postgres")
+        .with_env_var("POSTGRES_HOST_AUTH_METHOD", "trust")
+        .with_cmd(vec![
+            "postgres",
+            "-c",
+            "timescaledb.max_background_workers=0",
+        ])
+        .with_startup_timeout(CONTAINER_STARTUP_TIMEOUT)
+        .with_test_labels()
+        .start()
+        .await
+    {
+        Ok(container) => container,
+        Err(error) => {
+            if !temps_test_utils::docker_available().await {
+                eprintln!(
+                    "Skipping AI model catalog capability migration test: Docker unavailable"
+                );
+                return Ok(());
+            }
+            return Err(error.into());
+        }
+    };
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+    Migrator::up(&db, None).await?;
+    Migrator::down(&db, Some(steps_back_to(MIGRATION))).await?;
+    db.execute_unprepared(
+        "INSERT INTO ai_model_catalog_entries \
+         (provider, model_id, display_name, supports_tools, source_url, fetched_at) \
+         VALUES ('openai', 'existing-model', 'Existing', TRUE, 'https://catalog.example.com/api.json', now())",
+    )
+    .await?;
+
+    Migrator::up(&db, None).await?;
+    // The previous binary inserts without the new columns.
+    db.execute_unprepared(
+        "INSERT INTO ai_model_catalog_entries \
+         (provider, model_id, display_name, source_url, fetched_at) \
+         VALUES ('openai', 'previous-binary-model', 'Previous', 'https://catalog.example.com/api.json', now())",
+    )
+    .await?;
+    // The new binary records an unknown capability as FALSE, not stated.
+    db.execute_unprepared(
+        "INSERT INTO ai_model_catalog_entries \
+         (provider, model_id, display_name, supports_vision, vision_stated, source_url, fetched_at) \
+         VALUES ('openai', 'silent-model', 'Silent', FALSE, FALSE, 'https://catalog.example.com/api.json', now())",
+    )
+    .await?;
+    let stated = |model: &'static str| {
+        let db = &db;
+        async move {
+            db.query_one(sea_orm::Statement::from_sql_and_values(
+                sea_orm::DatabaseBackend::Postgres,
+                "SELECT tools_stated, vision_stated, reasoning_stated \
+                 FROM ai_model_catalog_entries WHERE model_id = $1",
+                [model.into()],
+            ))
+            .await
+            .map(|row| {
+                let row = row.expect("entry");
+                (
+                    row.try_get::<bool>("", "tools_stated").expect("tools"),
+                    row.try_get::<bool>("", "vision_stated").expect("vision"),
+                    row.try_get::<bool>("", "reasoning_stated")
+                        .expect("reasoning"),
+                )
+            })
+        }
+    };
+    assert_eq!(stated("existing-model").await?, (true, true, true));
+    assert_eq!(stated("previous-binary-model").await?, (true, true, true));
+    assert_eq!(stated("silent-model").await?, (true, false, true));
+    assert!(
+        db.execute_unprepared(
+            "UPDATE ai_model_catalog_entries SET supports_tools = NULL WHERE model_id = 'silent-model'"
+        )
+        .await
+        .is_err(),
+        "supports_tools stays NOT NULL for the previous binary"
+    );
+
+    Migrator::down(&db, Some(steps_back_to(MIGRATION))).await?;
+    for column in ["tools_stated", "vision_stated", "reasoning_stated"] {
+        assert!(
+            !column_exists(&db, "ai_model_catalog_entries", column).await?,
+            "{column} after down"
+        );
+    }
+    Ok(())
 }

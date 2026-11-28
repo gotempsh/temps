@@ -2680,7 +2680,7 @@ async fn remove_cluster_member(
         (status = 400, description = "Validation failed (monitor, already primary, not running, etc.)"),
         (status = 403, description = "Insufficient permissions or deployment-token caller"),
         (status = 404, description = "Service or member not found"),
-        (status = 409, description = "This process has no local Docker daemon to run the promotion on"),
+        (status = 409, description = "This process has no local Docker daemon to run the promotion on, or the member's node stayed busy (another operation owned its container) and ran nothing: retry"),
         (status = 500, description = "pg_autoctl perform promotion failed")
     ),
     params(
@@ -2880,6 +2880,15 @@ async fn link_service_to_project(
             .await?
     };
 
+    crate::services::validate_env_aliases(id, request.project_id, &request.env_aliases).map_err(
+        |error| {
+            bad_request()
+                .title("Invalid Variable Aliases")
+                .detail(error.to_string())
+                .build()
+        },
+    )?;
+
     match app_state
         .external_service_manager
         .link_service_to_project_with_provisioning(
@@ -2890,6 +2899,7 @@ async fn link_service_to_project(
                 mode: request.database_provisioning_mode,
                 custom_database_name: request.custom_database_name,
             },
+            request.env_aliases.clone(),
         )
         .await
     {
@@ -2911,6 +2921,7 @@ async fn link_service_to_project(
                 project_id: request.project_id,
                 database_provisioning_mode: info.database_provisioning_mode,
                 custom_database_name: info.custom_database_name.clone(),
+                env_aliases: request.env_aliases.clone(),
             };
             if let Err(error) = app_state.audit_service.create_audit_log(&audit).await {
                 error!(service_id = id, project_id = request.project_id, error = %error, "failed to audit service link");
@@ -4043,6 +4054,7 @@ async fn update_service_log_ingestion(
         super::metrics_handlers::get_cluster_metrics_latest,
         super::metrics_handlers::get_node_metrics_reporting,
         super::metrics_handlers::list_node_alert_rules,
+        super::metrics_handlers::get_node_alert_rule,
         super::metrics_handlers::create_node_alert_rule,
         super::metrics_handlers::update_node_alert_rule,
         super::metrics_handlers::delete_node_alert_rule,
@@ -4443,6 +4455,7 @@ mod tests {
             id: 1,
             database_provisioning_mode: "project_environment".to_string(),
             custom_database_name: None,
+            env_aliases: serde_json::json!({}),
             project_id: 99,
             service_id: 17,
             created_at: now,
@@ -4504,6 +4517,7 @@ mod tests {
                 project_id: 7,
                 database_provisioning_mode: Default::default(),
                 custom_database_name: None,
+                env_aliases: Default::default(),
             }),
         )
         .await;
@@ -4563,6 +4577,7 @@ mod tests {
             id: 1,
             database_provisioning_mode: "project_environment".to_string(),
             custom_database_name: None,
+            env_aliases: serde_json::json!({}),
             // `NarrowedServiceAccessChecker` grants only read in project 99.
             project_id: 99,
             service_id: 17,
@@ -4825,6 +4840,23 @@ mod tests {
             host: "localhost".to_string(),
             is_secure: false,
         }
+    }
+
+    /// A cluster operation whose node turned the exec away (nothing ran)
+    /// is a 409 "Node Busy" naming the node and why, never a 500.
+    #[test]
+    fn a_busy_member_node_is_a_retryable_conflict_not_a_500() {
+        let error = crate::services::ExternalServiceError::NodeBusy {
+            node: "worker-1".to_string(),
+            route: "/agent/services/exec".to_string(),
+            detail: "Cannot execute command in 'postgres-orders-1': another operation already owns that container".to_string(),
+        };
+        let problem = cluster_operation_problem(&error, "promote cluster member");
+        assert_eq!(problem.status_code, StatusCode::CONFLICT);
+        assert_eq!(problem.body["title"], "Node Busy");
+        let detail = problem.body["detail"].as_str().unwrap_or_default();
+        assert!(detail.contains("worker-1"), "{detail}");
+        assert!(detail.contains("already owns that container"), "{detail}");
     }
 
     #[test]
@@ -5500,6 +5532,7 @@ mod tests {
             id: 1,
             database_provisioning_mode: "project_environment".to_string(),
             custom_database_name: None,
+            env_aliases: serde_json::json!({}),
             project_id: 99,
             service_id: 17,
             created_at: now,

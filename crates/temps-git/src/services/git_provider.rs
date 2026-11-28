@@ -51,6 +51,18 @@ pub enum GitProviderError {
     #[error("A repository named '{name}' already exists on this account")]
     RepositoryAlreadyExists { name: String },
 
+    /// The provider cannot answer "does branch X exist?" exactly, and the
+    /// branch list it can produce was cut short by its safety cap, so the
+    /// branch is neither confirmed nor ruled out. Never report this as a
+    /// missing branch: it is an unverifiable lookup, not a negative answer.
+    #[error("{provider} could not verify branch '{branch}' of repository '{repository}': it is absent from a branch list capped at {listed} branches, and this provider offers no single-branch lookup")]
+    BranchLookupUnavailable {
+        provider: String,
+        repository: String,
+        branch: String,
+        listed: usize,
+    },
+
     /// The provider answered that the file does not exist at the revision.
     /// Distinct from [`Self::ApiError`] so callers can tell a missing file
     /// from an unavailable provider.
@@ -152,6 +164,54 @@ pub(crate) fn file_not_found(
         path: path.to_string(),
         git_ref: git_ref.unwrap_or("HEAD").to_string(),
     })
+}
+
+/// Most bytes a provider's answer to a single file read may have. Files are
+/// read whole into memory (manifests, Compose files, Dockerfiles), so a
+/// repository cannot make the control plane hold an arbitrarily large one.
+/// Base64 in a JSON answer adds about a third: about 6 MiB of file.
+pub(crate) const MAX_FILE_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+
+/// A provider's answer body, refused once it passes `limit` bytes, before
+/// the rest is read.
+pub(crate) async fn read_body_limited(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> Result<Vec<u8>, GitProviderError> {
+    let too_large = || {
+        GitProviderError::ApiError(format!(
+            "The file is larger than the {} MiB Temps reads from a repository",
+            limit / (1024 * 1024)
+        ))
+    };
+    if response
+        .content_length()
+        .is_some_and(|length| length > limit as u64)
+    {
+        return Err(too_large());
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|e| GitProviderError::ApiError(format!("Failed to read file content: {e}")))?
+    {
+        if body.len() + chunk.len() > limit {
+            return Err(too_large());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+/// [`read_body_limited`] as JSON.
+pub(crate) async fn read_json_limited<T: serde::de::DeserializeOwned>(
+    response: reqwest::Response,
+    limit: usize,
+) -> Result<T, GitProviderError> {
+    let body = read_body_limited(response, limit).await?;
+    serde_json::from_slice(&body)
+        .map_err(|e| GitProviderError::ApiError(format!("Failed to parse file content: {e}")))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -457,6 +517,73 @@ pub struct Branch {
     pub protected: bool,
 }
 
+/// Branches as a provider returned them, plus whether its safety cap stopped
+/// the walk before the repository ran out of branches.
+///
+/// A truncated list says nothing about a branch it omits: a repository with
+/// more branches than the cap keeps real branches out of it. No caller may
+/// read "absent from a truncated list" as "does not exist" — look the name up
+/// with [`GitProviderService::get_branch`] instead.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BranchList {
+    pub branches: Vec<Branch>,
+    /// `true` when the cap cut the list short. A repository holding exactly
+    /// the cap's worth of branches may report `true` with nothing missing,
+    /// which costs one exact lookup and never a false "branch not found".
+    pub truncated: bool,
+}
+
+impl BranchList {
+    /// Every branch the repository has.
+    pub fn complete(branches: Vec<Branch>) -> Self {
+        Self {
+            branches,
+            truncated: false,
+        }
+    }
+
+    /// Branches up to a provider's safety cap, with more left unread.
+    pub fn truncated(branches: Vec<Branch>) -> Self {
+        Self {
+            branches,
+            truncated: true,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.branches.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.branches.is_empty()
+    }
+
+    /// The branch named `name`, as far as this list can tell. `Ok(None)` means
+    /// the repository has no such branch; a truncated list that lacks it
+    /// cannot tell, and says so with
+    /// [`GitProviderError::BranchLookupUnavailable`] instead of guessing.
+    pub fn find_branch(
+        self,
+        provider: &str,
+        repository: &str,
+        name: &str,
+    ) -> Result<Option<Branch>, GitProviderError> {
+        let listed = self.branches.len();
+        if let Some(found) = self.branches.into_iter().find(|branch| branch.name == name) {
+            return Ok(Some(found));
+        }
+        if self.truncated {
+            return Err(GitProviderError::BranchLookupUnavailable {
+                provider: provider.to_string(),
+                repository: repository.to_string(),
+                branch: name.to_string(),
+                listed,
+            });
+        }
+        Ok(None)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Commit {
     pub sha: String,
@@ -690,13 +817,39 @@ pub trait GitProviderService: Send + Sync {
         repo: &str,
     ) -> Result<Repository, GitProviderError>;
 
-    /// List branches for a repository
+    /// List branches for a repository, up to the provider's safety cap.
+    ///
+    /// The result says whether that cap cut the list short, because a capped
+    /// list is not evidence that a branch missing from it does not exist.
     async fn list_branches(
         &self,
         access_token: &str,
         owner: &str,
         repo: &str,
-    ) -> Result<Vec<Branch>, GitProviderError>;
+    ) -> Result<BranchList, GitProviderError>;
+
+    /// Look up one branch by name; `Ok(None)` when the repository has no such
+    /// branch.
+    ///
+    /// Providers answer this with a single request, so it is exact for
+    /// repositories with more branches than [`Self::list_branches`] returns.
+    /// The default implementation scans that list and refuses to answer from
+    /// a truncated one — a provider with a single-branch endpoint overrides it.
+    async fn get_branch(
+        &self,
+        access_token: &str,
+        owner: &str,
+        repo: &str,
+        branch: &str,
+    ) -> Result<Option<Branch>, GitProviderError> {
+        self.list_branches(access_token, owner, repo)
+            .await?
+            .find_branch(
+                &self.provider_type().to_string(),
+                &format!("{owner}/{repo}"),
+                branch,
+            )
+    }
 
     /// List tags for a repository
     async fn list_tags(
@@ -1289,6 +1442,156 @@ mod file_not_found_tests {
             GitProviderManagerError::RepositoryNotFound("owner/repo".to_string()),
         ] {
             assert!(!failure.is_file_not_found(), "{failure}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod limited_body_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// A server answering every request with `reply`, raw.
+    async fn serve(reply: Vec<u8>) -> String {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let reply = reply.clone();
+                tokio::spawn(async move {
+                    let mut request = [0u8; 4096];
+                    let _ = stream.read(&mut request).await;
+                    let _ = stream.write_all(&reply).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        format!("http://{address}/file")
+    }
+
+    async fn fetch(url: &str) -> reqwest::Response {
+        reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(url)
+            .send()
+            .await
+            .unwrap()
+    }
+
+    /// A body within the limit is read whole; one past it is refused,
+    /// whether its length is announced or only found while streaming it.
+    #[tokio::test]
+    async fn a_file_past_the_limit_is_refused_before_it_is_read_whole() {
+        let limit = 1024;
+        let within = vec![b'a'; limit];
+        let mut announced =
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {limit}\r\n\r\n").into_bytes();
+        announced.extend_from_slice(&within);
+        let url = serve(announced).await;
+        assert_eq!(
+            read_body_limited(fetch(&url).await, limit).await.unwrap(),
+            within
+        );
+
+        let too_long = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+            limit + 1,
+            "a".repeat(limit + 1)
+        );
+        let url = serve(too_long.into_bytes()).await;
+        let refused = read_body_limited(fetch(&url).await, limit).await;
+        assert!(
+            matches!(&refused, Err(GitProviderError::ApiError(m)) if m.contains("larger than")),
+            "{refused:?}"
+        );
+
+        // Chunked: no length up front, so the cap applies while reading.
+        let mut chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        for _ in 0..4 {
+            chunked.extend_from_slice(format!("{:x}\r\n", limit / 2).as_bytes());
+            chunked.extend_from_slice(&vec![b'a'; limit / 2]);
+            chunked.extend_from_slice(b"\r\n");
+        }
+        chunked.extend_from_slice(b"0\r\n\r\n");
+        let url = serve(chunked).await;
+        let refused = read_body_limited(fetch(&url).await, limit).await;
+        assert!(
+            matches!(&refused, Err(GitProviderError::ApiError(m)) if m.contains("larger than")),
+            "{refused:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn json_is_parsed_from_a_body_within_the_limit() {
+        let body = r#"{"content":"aGk="}"#;
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let url = serve(reply.into_bytes()).await;
+        let parsed: serde_json::Value = read_json_limited(fetch(&url).await, 1024).await.unwrap();
+        assert_eq!(parsed["content"], "aGk=");
+    }
+}
+
+#[cfg(test)]
+mod branch_list_tests {
+    use super::{Branch, BranchList, GitProviderError};
+
+    fn branch(name: &str) -> Branch {
+        Branch {
+            name: name.to_string(),
+            commit_sha: "a".repeat(40),
+            protected: false,
+        }
+    }
+
+    #[test]
+    fn a_complete_list_answers_both_ways() {
+        let found = BranchList::complete(vec![branch("main"), branch("topic")])
+            .find_branch("github", "temps/example", "topic")
+            .expect("a complete list can answer")
+            .expect("the branch is in it");
+        assert_eq!(found.name, "topic");
+
+        let missing = BranchList::complete(vec![branch("main")])
+            .find_branch("github", "temps/example", "gone")
+            .expect("a complete list can answer");
+        assert!(
+            missing.is_none(),
+            "a name absent from a complete list does not exist"
+        );
+    }
+
+    #[test]
+    fn a_truncated_list_refuses_to_call_an_unread_branch_missing() {
+        let found = BranchList::truncated(vec![branch("main")])
+            .find_branch("github", "temps/example", "main")
+            .expect("a name present in the prefix is still an answer")
+            .expect("the branch is in it");
+        assert_eq!(found.name, "main");
+
+        let error = BranchList::truncated(vec![branch("main"), branch("topic")])
+            .find_branch("github", "temps/example", "release/2026-01")
+            .expect_err("a capped list cannot rule a branch out");
+
+        match error {
+            GitProviderError::BranchLookupUnavailable {
+                provider,
+                repository,
+                branch,
+                listed,
+            } => {
+                assert_eq!(provider, "github");
+                assert_eq!(repository, "temps/example");
+                assert_eq!(branch, "release/2026-01");
+                assert_eq!(listed, 2);
+            }
+            other => panic!("expected an unverifiable lookup, got {other}"),
         }
     }
 }

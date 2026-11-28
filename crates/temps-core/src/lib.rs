@@ -38,6 +38,7 @@ pub mod gate_access;
 /// Internal access grants on the route-sync wire (ADR 101).
 pub mod internal_access;
 pub mod jobs;
+pub mod json_body_guard;
 pub mod known_proxies;
 pub mod log_series;
 pub mod log_storage_config;
@@ -51,11 +52,15 @@ pub mod managed_service_pki;
 pub mod node_address;
 pub mod node_pki;
 pub mod notifications;
+pub mod nullable;
 pub mod on_demand;
 pub mod openapi;
+pub mod pagination;
 pub mod payload_blobs;
 pub mod plugin;
 pub mod plugin_builder;
+pub mod private_ingress;
+pub mod private_network;
 pub mod problemdetails;
 pub mod project_access;
 pub mod project_deletion;
@@ -82,6 +87,7 @@ pub mod docker_socket_grant;
 pub mod node_labels;
 pub mod retention;
 pub mod retry;
+pub mod revision;
 pub mod runtime;
 pub mod s3_endpoint;
 pub mod same_origin;
@@ -102,6 +108,7 @@ pub mod time_window;
 pub mod tls;
 pub mod traces;
 pub mod update_status;
+pub mod uptime_monitor_ip_access;
 pub mod ways_in;
 pub mod websocket_origin;
 pub mod worker_ingress;
@@ -116,6 +123,7 @@ pub use docker_handle::{
     WORKER_NODE_REQUIRED_TYPE, WORKER_NODE_SETUP_PATH,
 };
 pub use docker_socket_grant::{DockerSocketGrant, DOCKER_SOCKET_PROJECTS_ENV};
+pub use pagination::PageQuery;
 pub use problemdetails::ProblemDetails;
 pub use self_update::{
     ReleaseCheckResult, SelfUpdateAttempt, SelfUpdateBlocker, SelfUpdateCapability,

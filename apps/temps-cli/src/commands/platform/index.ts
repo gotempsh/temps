@@ -4,6 +4,7 @@
 import type { Command } from 'commander'
 import { requireAuth } from '../../config/store.js'
 import { setupClient, client, getErrorMessage } from '../../lib/api-client.js'
+import { settingsWriteBody, settingsWriteError } from '../../lib/settings-revision.js'
 import {
   getPlatformInfo,
   getPlatformFeatures,
@@ -19,6 +20,7 @@ import {
 } from '../../api/sdk.gen.js'
 import { platformAlertRulesList, platformAlertRulesSet } from './alert-rules.js'
 import { withSpinner } from '../../ui/spinner.js'
+import { registerPlatformExtraCommands } from './extra.js'
 import { promptConfirm } from '../../ui/prompts.js'
 import { newline, header, icons, json, colors, info, keyValue, success, warning, error, formatDate } from '../../ui/output.js'
 
@@ -27,6 +29,7 @@ export function registerPlatformCommands(program: Command): void {
     .command('platform')
     .alias('plat')
     .description('View platform and server information')
+  registerPlatformExtraCommands(platform)
 
   platform
     .command('info')
@@ -664,13 +667,12 @@ async function updateChannelAction(
     }
     const { error: writeErr } = await updateSettings({
       client,
-      body: {
-        ...current,
+      body: settingsWriteBody(current, {
         self_update: buildSelfUpdateSettings(current, requested, isAuto),
-      } as never,
+      }) as never,
     })
     if (writeErr) {
-      throw new Error(getErrorMessage(writeErr))
+      throw new Error(settingsWriteError(writeErr))
     }
   })
 

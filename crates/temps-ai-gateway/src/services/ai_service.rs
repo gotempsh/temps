@@ -170,52 +170,16 @@ impl GatewayAiService {
             .ok()
             .flatten();
         if let Some(key) = key {
-            if let Some(m) = key
-                .default_model
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                let catalog_is_empty = temps_entities::ai_provider_models::Entity::find()
-                    .filter(temps_entities::ai_provider_models::Column::ProviderKeyId.eq(key.id))
-                    .one(self.db.as_ref())
-                    .await
-                    .ok()?
-                    .is_none();
-                if catalog_is_empty {
-                    return Some(m.to_string());
-                }
-                let pinned_is_enabled = temps_entities::ai_provider_models::Entity::find()
-                    .filter(temps_entities::ai_provider_models::Column::ProviderKeyId.eq(key.id))
-                    .filter(temps_entities::ai_provider_models::Column::ModelId.eq(m))
-                    .filter(temps_entities::ai_provider_models::Column::IsEnabled.eq(true))
-                    .filter(temps_entities::ai_provider_models::Column::IsAvailable.eq(true))
-                    .one(self.db.as_ref())
-                    .await
-                    .ok()?
-                    .is_some();
-                if pinned_is_enabled {
-                    return Some(m.to_string());
-                }
-            }
-            let catalog_models = temps_entities::ai_provider_models::Entity::find()
-                .filter(temps_entities::ai_provider_models::Column::ProviderKeyId.eq(key.id))
-                .filter(temps_entities::ai_provider_models::Column::IsEnabled.eq(true))
-                .filter(temps_entities::ai_provider_models::Column::IsAvailable.eq(true))
-                .filter(
-                    temps_entities::ai_provider_models::Column::ModelId
-                        .not_like("text-embedding-%"),
-                )
-                .order_by_asc(temps_entities::ai_provider_models::Column::ModelId)
-                .all(self.db.as_ref())
-                .await
-                .ok()?;
-            let catalog_ids: Vec<String> = catalog_models
-                .into_iter()
-                .map(|model| model.model_id)
-                .collect();
-            if let Some(model) = catalog_default_model(&key.provider, &catalog_ids) {
-                return Some(model);
+            let routed = key_routed_model(
+                self.db.as_ref(),
+                key.id,
+                &key.provider,
+                key.default_model.as_deref(),
+            )
+            .await
+            .ok()?;
+            if routed.is_some() {
+                return routed;
             }
         }
         self.gateway
@@ -317,6 +281,55 @@ fn completion_error(purpose: &str, model: &str, error: AiGatewayError) -> AiErro
 /// administrator picked from the server's own listing.
 fn default_model_for_provider(provider: &str) -> Option<String> {
     crate::providers::low_cost_default_model(provider).map(str::to_string)
+}
+
+/// The model internal calls go to through provider key `key_id` when it is
+/// the key routing picks and `pin` is its default model: the pin, when the
+/// key's catalog is empty (never refreshed) or has the pin enabled and
+/// available; otherwise the catalog's default ([`catalog_default_model`]).
+/// `None` when nothing names a model (a self-hosted key with no pin and an
+/// empty catalog). Key rotation verifies a replacement on this same model.
+pub(crate) async fn key_routed_model(
+    db: &DatabaseConnection,
+    key_id: i32,
+    provider: &str,
+    pin: Option<&str>,
+) -> Result<Option<String>, sea_orm::DbErr> {
+    use temps_entities::ai_provider_models::{Column, Entity};
+
+    if let Some(pin) = pin.map(str::trim).filter(|pin| !pin.is_empty()) {
+        let catalog_is_empty = Entity::find()
+            .filter(Column::ProviderKeyId.eq(key_id))
+            .one(db)
+            .await?
+            .is_none();
+        if catalog_is_empty {
+            return Ok(Some(pin.to_string()));
+        }
+        let pin_is_enabled = Entity::find()
+            .filter(Column::ProviderKeyId.eq(key_id))
+            .filter(Column::ModelId.eq(pin))
+            .filter(Column::IsEnabled.eq(true))
+            .filter(Column::IsAvailable.eq(true))
+            .one(db)
+            .await?
+            .is_some();
+        if pin_is_enabled {
+            return Ok(Some(pin.to_string()));
+        }
+    }
+    let catalog_ids: Vec<String> = Entity::find()
+        .filter(Column::ProviderKeyId.eq(key_id))
+        .filter(Column::IsEnabled.eq(true))
+        .filter(Column::IsAvailable.eq(true))
+        .filter(Column::ModelId.not_like("text-embedding-%"))
+        .order_by_asc(Column::ModelId)
+        .all(db)
+        .await?
+        .into_iter()
+        .map(|model| model.model_id)
+        .collect();
+    Ok(catalog_default_model(provider, &catalog_ids))
 }
 
 /// The internal-call model for a key with no pin, given its enabled and
@@ -955,31 +968,7 @@ impl AiService for GatewayAiService {
                 reason: e.to_string(),
             })?;
 
-        let choice = resp.choices.into_iter().next();
-        let (content, tool_calls) = match choice {
-            Some(c) => {
-                let content = c
-                    .message
-                    .content
-                    .as_ref()
-                    .and_then(|mc| mc.as_text())
-                    .map(str::to_string)
-                    .filter(|s| !s.is_empty());
-                let tool_calls = c
-                    .message
-                    .tool_calls
-                    .unwrap_or_default()
-                    .iter()
-                    .filter_map(parse_tool_call)
-                    .collect();
-                (content, tool_calls)
-            }
-            None => (None, Vec::new()),
-        };
-        Ok(ChatTurnResponse {
-            content,
-            tool_calls,
-        })
+        Ok(turn_response(resp))
     }
 
     async fn chat_stream(&self, request: ChatTurnRequest) -> Result<TokenStream, AiError> {
@@ -1260,6 +1249,46 @@ where
             yield Ok(ChatStreamDelta::ToolCall(tc));
         }
     })
+}
+
+/// One gateway reply as a chat turn: its first choice's text and tool calls,
+/// the tokens it used, and whether the provider cut it off at its
+/// output-token limit (`finish_reason: length`).
+fn turn_response(resp: ChatCompletionResponse) -> ChatTurnResponse {
+    let usage = resp.usage.as_ref().map(|u| temps_ai::ChatTurnUsage {
+        input_tokens: u64::try_from(u.prompt_tokens).unwrap_or(0),
+        output_tokens: u64::try_from(u.completion_tokens).unwrap_or(0),
+    });
+    let choice = resp.choices.into_iter().next();
+    let truncated = choice
+        .as_ref()
+        .is_some_and(|c| c.finish_reason.as_deref() == Some("length"));
+    let (content, tool_calls) = match choice {
+        Some(c) => {
+            let content = c
+                .message
+                .content
+                .as_ref()
+                .and_then(|mc| mc.as_text())
+                .map(str::to_string)
+                .filter(|s| !s.is_empty());
+            let tool_calls = c
+                .message
+                .tool_calls
+                .unwrap_or_default()
+                .iter()
+                .filter_map(parse_tool_call)
+                .collect();
+            (content, tool_calls)
+        }
+        None => (None, Vec::new()),
+    };
+    ChatTurnResponse {
+        content,
+        tool_calls,
+        usage,
+        truncated,
+    }
 }
 
 #[cfg(test)]
@@ -1554,6 +1583,21 @@ mod tests {
             }],
             usage: None,
         }
+    }
+
+    #[test]
+    fn a_reply_stopped_at_the_token_limit_is_marked_truncated() {
+        let finished = turn_response(chat_response(Some(MessageContent::Text(
+            "done".to_string(),
+        ))));
+        assert!(!finished.truncated);
+        assert_eq!(finished.content.as_deref(), Some("done"));
+
+        let mut cut = chat_response(Some(MessageContent::Text("## Find".to_string())));
+        cut.choices[0].finish_reason = Some("length".to_string());
+        let cut = turn_response(cut);
+        assert!(cut.truncated);
+        assert_eq!(cut.content.as_deref(), Some("## Find"));
     }
 
     #[tokio::test]

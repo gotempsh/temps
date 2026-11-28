@@ -76,6 +76,12 @@ pub(crate) fn require_sandbox_read(auth: &temps_auth::context::AuthContext) -> R
     sandbox_permission_guard(auth, Permission::SandboxesRead, Permission::ProjectsRead)
 }
 
+pub(crate) fn require_sandbox_write(
+    auth: &temps_auth::context::AuthContext,
+) -> Result<(), Problem> {
+    sandbox_permission_guard(auth, Permission::SandboxesWrite, Permission::ProjectsWrite)
+}
+
 pub(crate) fn sandbox_permission_guard(
     auth: &temps_auth::context::AuthContext,
     primary: Permission,
@@ -894,6 +900,10 @@ pub struct SandboxInner {
     pub node_name: String,
     /// Which outside destinations the sandbox may reach (temps-native).
     pub egress_policy: temps_sandbox_providers::SandboxEgressPolicy,
+    /// Whether every outbound connection is recorded as an OpenTelemetry
+    /// log record of the sandbox's project. See
+    /// `GET /v1/sandboxes/{id}/egress-recording` for whether it can be.
+    pub egress_recording: bool,
 }
 
 /// `@vercel/sandbox` wraps every single-sandbox response as
@@ -963,6 +973,7 @@ impl SandboxResponse {
                 node_id: s.node_id,
                 node_name: s.node_name,
                 egress_policy: s.egress_policy,
+                egress_recording: s.egress_recording,
             },
             routes,
         }
@@ -3056,8 +3067,8 @@ pub struct PreviewShareLinkResponse {
     /// The full link. Its fragment contains the grant and must be treated as a
     /// credential; URL fragments are not sent to servers or in Referer headers.
     pub url: String,
-    /// Unix seconds after which the link stops working.
-    pub expires_at: u64,
+    /// When the link stops working, ISO 8601 in UTC.
+    pub expires_at: chrono::DateTime<chrono::Utc>,
 }
 
 /// Live project runtime variables issued to a sandbox. Values are deliberately
@@ -3183,7 +3194,25 @@ pub async fn create_preview_link(
         )
         .await?;
 
-    Ok(Json(PreviewShareLinkResponse { url, expires_at }))
+    Ok(Json(PreviewShareLinkResponse {
+        url,
+        expires_at: preview_link_expiry(expires_at)?,
+    }))
+}
+
+/// The expiry of a minted preview link, from the Unix seconds the sandbox
+/// service reports, as a timestamp.
+fn preview_link_expiry(unix_seconds: u64) -> Result<chrono::DateTime<chrono::Utc>, Problem> {
+    i64::try_from(unix_seconds)
+        .ok()
+        .and_then(|secs| chrono::DateTime::from_timestamp(secs, 0))
+        .ok_or_else(|| {
+            temps_core::problemdetails::new(axum::http::StatusCode::INTERNAL_SERVER_ERROR)
+                .with_title("Invalid Preview Link Expiry")
+                .with_detail(format!(
+                    "The preview link expiry {unix_seconds} is not a representable time"
+                ))
+        })
 }
 
 pub fn routes() -> Router<Arc<SandboxAppState>> {
@@ -3619,6 +3648,7 @@ mod tests {
             node_id: None,
             node_name: "control-plane".into(),
             egress_policy: Default::default(),
+            egress_recording: false,
             name: "name".into(),
             status: "running".into(),
             image: None,
@@ -3655,6 +3685,7 @@ mod tests {
             node_id: None,
             node_name: "control-plane".into(),
             egress_policy: Default::default(),
+            egress_recording: false,
             name: "name".into(),
             status: "running".into(),
             image: None,

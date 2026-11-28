@@ -179,13 +179,18 @@ pub struct ProjectList {
 pub struct ProjectEnvVarInput {
     /// Variable name, e.g. `DATABASE_URL`
     pub key: String,
-    /// Variable value
+    /// Variable value. Leave empty when `generate` is set.
+    #[serde(default)]
     pub value: String,
     /// Mark the variable as a secret. Secret values are encrypted at rest,
     /// masked in list responses, and revealable only through an audited,
     /// permission-checked endpoint. Defaults to `false`.
     #[serde(default)]
     pub is_secret: bool,
+    /// Ask the server to generate the value (always stored as a secret)
+    /// instead of sending one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generate: Option<temps_environments::services::generated_value::GenerateValueRequest>,
 }
 
 /// Cloudflare availability and the default used by future project creation.
@@ -263,6 +268,13 @@ pub struct CreateProjectRequest {
     pub performance_metrics_enabled: bool,
     #[serde(default)]
     pub storage_service_ids: Vec<i32>,
+    /// Variable aliases for each linked storage service, keyed by service id
+    /// (as a string, JSON object keys being strings): app name → injected
+    /// name, such as `{"12": {"DATABASE_URL": "POSTGRES_URL"}}`. Set before
+    /// the first deployment is queued.
+    #[serde(default)]
+    pub storage_service_env_aliases:
+        std::collections::BTreeMap<i32, std::collections::BTreeMap<String, String>>,
     pub use_default_wildcard: Option<bool>,
     pub custom_domain: Option<String>,
     pub is_public_repo: Option<bool>,
@@ -373,6 +385,8 @@ pub struct PaginationParams {
     /// Return only services that are members of this project group.
     /// Mutually exclusive with `ungrouped`.
     pub project_group_id: Option<i32>,
+    /// The order: `last_deployed` (the default) or `created`, newest first.
+    pub sort: Option<crate::services::project::ProjectOrder>,
 }
 
 #[derive(Serialize, Deserialize, ToSchema)]
@@ -415,9 +429,9 @@ pub struct ProjectResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(value_type = Option<PresetConfigSchema>)]
     pub preset_config: Option<serde_json::Value>,
-    pub created_at: i64,
-    pub updated_at: i64,
-    pub last_deployment: Option<i64>,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub updated_at: chrono::DateTime<chrono::Utc>,
+    pub last_deployment: Option<chrono::DateTime<chrono::Utc>>,
     pub git_provider_connection_id: Option<i32>,
     /// Git provider behind `git_provider_connection_id`: `github`,
     /// `github_app`, `gitlab`, `gitea`, `bitbucket` or `generic`. `null` when
@@ -574,9 +588,9 @@ impl ProjectResponse {
             service_template_image_url: project.service_template_image_url,
             service_template_version: project.service_template_version,
             preset_config: project.preset_config,
-            created_at: project.created_at.timestamp_millis(),
-            updated_at: project.updated_at.timestamp_millis(),
-            last_deployment: project.last_deployment.map(|d| d.timestamp_millis()),
+            created_at: project.created_at,
+            updated_at: project.updated_at,
+            last_deployment: project.last_deployment,
             git_provider_connection_id: project.git_provider_connection_id,
             git_provider_type: project.git_provider_type,
             is_public_repo: project.is_public_repo,
@@ -735,14 +749,25 @@ impl ProjectResponse {
     }
 }
 
+/// A custom domain to add. Unknown fields are refused, so a misspelt one is
+/// an error instead of being ignored.
 #[derive(Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct CustomDomainRequest {
+    /// Hostname. Stored lower-cased and without a trailing dot
+    /// (`Shop.Example.COM.` is stored as `shop.example.com`).
+    #[schema(example = "shop.example.com")]
     pub domain: String,
+    /// Redirect every request to this URL instead of serving the environment.
+    /// `http://` or `https://`; a bare host gets `https://`.
     pub redirect_to: Option<String>,
+    /// Status of the redirect: 301, 302, 303, 307 or 308. Requires
+    /// `redirect_to`.
     pub status_code: Option<i32>,
     pub branch: Option<String>,
     pub environment_id: i32,
-    /// Docker Compose service name this domain routes to (only for docker-compose projects)
+    /// Docker Compose service this domain routes to. Only for Docker Compose
+    /// projects; refused on others.
     pub service_name: Option<String>,
 }
 
@@ -771,10 +796,10 @@ pub struct CustomDomainResponse {
     pub branch: Option<String>,
     pub status: String,
     pub message: Option<String>,
-    pub created_at: i64,
-    pub updated_at: i64,
-    pub expiration_time: Option<i64>,
-    pub last_renewed: Option<i64>,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub updated_at: chrono::DateTime<chrono::Utc>,
+    pub expiration_time: Option<chrono::DateTime<chrono::Utc>>,
+    pub last_renewed: Option<chrono::DateTime<chrono::Utc>>,
     /// Docker Compose service name this domain routes to
     #[serde(skip_serializing_if = "Option::is_none")]
     pub service_name: Option<String>,
@@ -803,14 +828,10 @@ impl From<CustomDomainWithInfo> for CustomDomainResponse {
             branch: domain.branch,
             status: domain.status,
             message: domain.message,
-            created_at: domain.created_at.timestamp_millis(),
-            updated_at: domain.updated_at.timestamp_millis(),
-            expiration_time: domain_info
-                .as_ref()
-                .and_then(|info| info.expiration_time.map(|dt| dt.timestamp_millis())),
-            last_renewed: domain_info
-                .as_ref()
-                .and_then(|info| info.last_renewed.map(|dt| dt.timestamp_millis())),
+            created_at: domain.created_at,
+            updated_at: domain.updated_at,
+            expiration_time: domain_info.as_ref().and_then(|info| info.expiration_time),
+            last_renewed: domain_info.as_ref().and_then(|info| info.last_renewed),
             service_name: domain.service_name,
         }
     }
@@ -1155,8 +1176,8 @@ pub struct EnvironmentVariableResponse {
     pub id: i32,
     pub key: String,
     pub value: String,
-    pub created_at: i64,
-    pub updated_at: i64,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub updated_at: chrono::DateTime<chrono::Utc>,
     pub environments: Vec<EnvironmentInfo>,
 }
 
@@ -1178,7 +1199,7 @@ pub struct EnvironmentDomainResponse {
     pub id: i32,
     pub environment_id: i32,
     pub domain: String,
-    pub created_at: i64,
+    pub created_at: chrono::DateTime<chrono::Utc>,
 }
 
 #[derive(Serialize, Deserialize, ToSchema)]
@@ -1244,14 +1265,27 @@ pub struct ContainerLogsQuery {
     pub tail: Option<String>,
 }
 
-#[derive(Serialize, Deserialize, ToSchema)]
+/// Changes to a custom domain; omitted fields are kept, and a field is
+/// cleared by sending it empty. Unknown fields are refused, so a misspelt one
+/// is an error instead of a silent no-op.
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct UpdateCustomDomainRequest {
+    /// New hostname, normalised like on create (lower-cased, no trailing dot).
     pub domain: Option<String>,
     pub environment_id: Option<i32>,
+    /// Redirect target; an empty string clears the redirect, and its
+    /// `status_code` with it.
     pub redirect_to: Option<String>,
-    pub status_code: Option<i32>,
+    /// Redirect status (301, 302, 303, 307 or 308); `null` (or `0`) clears
+    /// it. Only valid while the domain has a `redirect_to`.
+    #[serde(default, deserialize_with = "temps_core::nullable::deserialize")]
+    #[schema(value_type = Option<i32>, nullable)]
+    pub status_code: Option<Option<i32>>,
+    /// Branch; an empty string clears it.
     pub branch: Option<String>,
-    /// Docker Compose service name this domain routes to (empty string clears it)
+    /// Docker Compose service this domain routes to (Compose projects only);
+    /// an empty string clears it.
     pub service_name: Option<String>,
 }
 
@@ -1406,6 +1440,12 @@ impl From<ProjectError> for Problem {
                     .with_detail(err.to_string())
             }
 
+            err @ ProjectError::StorageAliasesOnUpdate { .. } => {
+                problemdetails::new(StatusCode::BAD_REQUEST)
+                    .with_title("Storage Aliases Are Set On The Link")
+                    .with_detail(err.to_string())
+            }
+
             ProjectError::InvalidInput(msg) => problemdetails::new(StatusCode::BAD_REQUEST)
                 .with_title("Invalid Input")
                 .with_detail(msg),
@@ -1530,6 +1570,9 @@ impl From<crate::services::custom_domains::CustomDomainError> for Problem {
             CustomDomainError::NotFound(msg) => problemdetails::new(StatusCode::NOT_FOUND)
                 .with_title("Custom Domain Not Found")
                 .with_detail(msg),
+            CustomDomainError::ProjectNotFound { project_id } => {
+                temps_core::api_problems::project_not_found(project_id)
+            }
             CustomDomainError::InvalidDomain(msg) => problemdetails::new(StatusCode::BAD_REQUEST)
                 .with_title("Invalid Domain")
                 .with_detail(msg),
@@ -1549,6 +1592,12 @@ impl From<crate::services::custom_domains::CustomDomainError> for Problem {
             CustomDomainError::DeliveryBindingBlocksChange { .. } => {
                 problemdetails::new(StatusCode::CONFLICT)
                     .with_title("Domain delivery is configured")
+                    .with_detail(error.to_string())
+            }
+            CustomDomainError::StatusCodeWithoutRedirect { .. }
+            | CustomDomainError::ServiceNameRequiresCompose { .. } => {
+                problemdetails::new(StatusCode::BAD_REQUEST)
+                    .with_title("Invalid Custom Domain")
                     .with_detail(error.to_string())
             }
             CustomDomainError::InvalidRedirectStatusCode { .. } => {

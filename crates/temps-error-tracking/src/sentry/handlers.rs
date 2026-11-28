@@ -1302,7 +1302,7 @@ async fn process_parsed_envelope(
                     CronMonitorError::NotFound { .. } | CronMonitorError::ScopeNotFound { .. } => {
                         StatusCode::NOT_FOUND
                     }
-                    CronMonitorError::Conflict => StatusCode::CONFLICT,
+                    CronMonitorError::Conflict { .. } => StatusCode::CONFLICT,
                     CronMonitorError::Limit => StatusCode::TOO_MANY_REQUESTS,
                     CronMonitorError::Database(_) if retryable => StatusCode::SERVICE_UNAVAILABLE,
                     CronMonitorError::Database(_)
@@ -2004,6 +2004,8 @@ mod tests {
 
     fn native_log_query(project_id: i32) -> temps_otel::types::LogQuery {
         temps_otel::types::LogQuery {
+            workload: None,
+            workload_in_any_project: false,
             project_id,
             attribute_filter: None,
             severity: None,
