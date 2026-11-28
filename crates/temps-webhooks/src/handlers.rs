@@ -152,8 +152,8 @@ pub struct CreateWebhookRequestBody {
     #[schema(example = "https://example.com/webhook", max_length = 2048)]
     pub url: String,
     /// Secret for HMAC signature verification (optional). Must not be empty;
-    /// omit it for an unsigned webhook.
-    #[schema(value_type = Option<String>, min_length = 1)]
+    /// omit it for an unsigned webhook. Typed as a secret so the AI
+    /// assistant supplies it through a secret slot.
     pub secret: Option<SecretString>,
     /// Event types to subscribe to. Duplicates are stored once.
     #[schema(example = json!(["deployment.created", "deployment.succeeded"]))]
@@ -172,7 +172,7 @@ pub struct UpdateWebhookRequestBody {
     /// send `null` to remove it (deliveries are then unsigned), or a
     /// non-empty string to replace it.
     #[serde(default, deserialize_with = "temps_core::nullable::deserialize")]
-    #[schema(value_type = Option<String>, nullable, min_length = 1)]
+    #[schema(nullable)]
     pub secret: Option<Option<SecretString>>,
     /// Event types to subscribe to. Duplicates are stored once.
     pub events: Option<Vec<String>>,
