@@ -148,6 +148,11 @@ fn is_forwarded_ja4_header(name: &str) -> bool {
 /// containers on the same overlay; if 30s isn't enough something is
 /// already wrong elsewhere.
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a listener that takes visitors' traffic waits for a backend to
+/// accept a connection, as on the control plane's proxy. A backend behind a
+/// broken link drops packets instead of refusing them, so this is how long a
+/// visitor waits before a stored copy or a 504 answers (ADR-119 D3).
+const PUBLIC_UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const PUBLIC_UPSTREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Maximum upstream retry attempts (across distinct backends) on
@@ -230,6 +235,9 @@ impl InspectionQuota {
 /// Shared HTTP client + route store for the proxy's request handler.
 struct ProxyState {
     client: reqwest::Client,
+    /// How long a backend has to accept a connection: `client` is built
+    /// with it, and the upgrade path dials with it.
+    connect_timeout: Duration,
     store: SharedRouteStore,
     docker: Option<bollard::Docker>,
     inspection_quotas: Arc<RwLock<HashMap<Recheck, Arc<InspectionQuota>>>>,
@@ -374,6 +382,7 @@ pub(crate) async fn spawn(
     let inspection_quotas = Arc::new(RwLock::new(HashMap::new()));
     let state = Arc::new(ProxyState {
         client,
+        connect_timeout: UPSTREAM_TIMEOUT,
         store,
         docker: Some(docker.clone()),
         inspection_quotas: Arc::clone(&inspection_quotas),
@@ -595,9 +604,16 @@ async fn handle_private(state: &ProxyState, mut req: Request) -> Response {
         return error_body(StatusCode::SERVICE_UNAVAILABLE, "no live backends");
     }
     if is_upgrade_request(req.headers()) {
-        return proxy_upgrade(&entry, req, state.forwarded_proto, false).await;
+        return proxy_upgrade(
+            &entry,
+            req,
+            state.forwarded_proto,
+            false,
+            state.connect_timeout,
+        )
+        .await;
     }
-    proxy_with_retries(state, &entry, req).await
+    proxy_with_retries(state, &entry, req, MAX_RETRIES).await
 }
 
 /// A Serve socket (ADR 065 D3). Only tailscaled can connect (the socket is in
@@ -712,9 +728,9 @@ async fn handle_serve(state: &ProxyState, socket: &ServeSocket, mut req: Request
         return error_body(StatusCode::SERVICE_UNAVAILABLE, "no live backends");
     }
     if is_upgrade_request(req.headers()) {
-        return proxy_upgrade(&route, req, "https", true).await;
+        return proxy_upgrade(&route, req, "https", true, state.connect_timeout).await;
     }
-    proxy_with_retries(state, &route, req).await
+    proxy_with_retries(state, &route, req, MAX_RETRIES).await
 }
 
 async fn handle(State(state): State<Arc<ProxyState>>, mut req: Request) -> Response {
@@ -849,9 +865,16 @@ async fn handle(State(state): State<Arc<ProxyState>>, mut req: Request) -> Respo
                 return error_body(StatusCode::SERVICE_UNAVAILABLE, "no live backends");
             }
             None if is_upgrade_request(req.headers()) => {
-                proxy_upgrade(&entry, req, state.forwarded_proto, false).await
+                proxy_upgrade(
+                    &entry,
+                    req,
+                    state.forwarded_proto,
+                    false,
+                    state.connect_timeout,
+                )
+                .await
             }
-            None => proxy_with_retries(&state, &entry, req).await,
+            None => proxy_with_retries(&state, &entry, req, MAX_RETRIES).await,
         };
         if let Some(applied) = shielded {
             applied.record_status(response.status());
@@ -941,10 +964,17 @@ async fn handle(State(state): State<Arc<ProxyState>>, mut req: Request) -> Respo
     // RFC 7230 Upgrade target (HTTP/2 prior knowledge isn't supported
     // here — internal traffic is plain HTTP/1.1).
     if is_upgrade_request(req.headers()) {
-        return proxy_upgrade(&entry, req, state.forwarded_proto, false).await;
+        return proxy_upgrade(
+            &entry,
+            req,
+            state.forwarded_proto,
+            false,
+            state.connect_timeout,
+        )
+        .await;
     }
 
-    proxy_with_retries(&state, &entry, req).await
+    proxy_with_retries(&state, &entry, req, MAX_RETRIES).await
 }
 
 /// Answer a cacheable request of an open public route (ADR-119 D3): from
@@ -1029,7 +1059,11 @@ async fn cached_or_forward(
         }
         headers
     });
-    let response = proxy_with_retries(state, entry, req).await;
+    // A stored copy answers as soon as one backend cannot: the visitor is
+    // not kept waiting on every replica of an app that is unreachable, and
+    // the next request asks a backend again.
+    let max_attempts = if found.is_some() { 1 } else { MAX_RETRIES };
+    let response = proxy_with_retries(state, entry, req, max_attempts).await;
     // RFC 5861 §4: the statuses a stored response may stand in for.
     if matches!(response.status().as_u16(), 500 | 502 | 503 | 504) {
         if let (Some(found), Some(headers)) = (found, conditional) {
@@ -1093,6 +1127,7 @@ pub(crate) fn private_router(
             tunnel_origin: false,
             tailnet,
             cache: None,
+            connect_timeout: PUBLIC_UPSTREAM_CONNECT_TIMEOUT,
         },
     )
 }
@@ -1238,7 +1273,7 @@ pub async fn spawn_serve_socket(
     let listener = tokio::net::UnixListener::bind(path)?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
     let client = reqwest::Client::builder()
-        .connect_timeout(UPSTREAM_TIMEOUT)
+        .connect_timeout(PUBLIC_UPSTREAM_CONNECT_TIMEOUT)
         .read_timeout(PUBLIC_UPSTREAM_IDLE_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
         .build()
@@ -1246,6 +1281,7 @@ pub async fn spawn_serve_socket(
     let address_id = socket.address_id.clone();
     let state = Arc::new(ProxyState {
         client,
+        connect_timeout: PUBLIC_UPSTREAM_CONNECT_TIMEOUT,
         store,
         docker: None,
         inspection_quotas: Arc::new(RwLock::new(HashMap::new())),
@@ -1294,6 +1330,7 @@ fn public_router_with(
             tunnel_origin,
             tailnet: None,
             cache,
+            connect_timeout: PUBLIC_UPSTREAM_CONNECT_TIMEOUT,
         },
     )
 }
@@ -1307,11 +1344,12 @@ struct RouterOptions {
     tunnel_origin: bool,
     tailnet: Option<Arc<crate::tailnet_identity::TailnetIdentity>>,
     cache: Option<Arc<crate::edge_cache::EdgeCache>>,
+    connect_timeout: Duration,
 }
 
 fn router_with(store: SharedRouteStore, options: RouterOptions) -> std::io::Result<axum::Router> {
     let client = reqwest::Client::builder()
-        .connect_timeout(UPSTREAM_TIMEOUT)
+        .connect_timeout(options.connect_timeout)
         // Reqwest applies this between successful reads, rather than to the
         // whole response. Active uploads, SSE responses, and streamed bodies
         // may therefore live indefinitely while stalled upstreams are bounded.
@@ -1321,6 +1359,7 @@ fn router_with(store: SharedRouteStore, options: RouterOptions) -> std::io::Resu
         .map_err(|error| std::io::Error::other(error.to_string()))?;
     let state = Arc::new(ProxyState {
         client,
+        connect_timeout: options.connect_timeout,
         store,
         docker: None,
         inspection_quotas: Arc::new(RwLock::new(HashMap::new())),
@@ -1760,6 +1799,7 @@ async fn proxy_upgrade(
     mut req: Request,
     forwarded_proto: &'static str,
     serve_socket: bool,
+    connect_timeout: Duration,
 ) -> Response {
     // The gate's cookies never reach an app, admitted or not, gated host or
     // not: a cookie left from before an address stopped being signed-in is
@@ -1810,7 +1850,7 @@ async fn proxy_upgrade(
     // before its own upgrade attempt is committed, which is the
     // friendly outcome.
     let mut backend_sock = match tokio::time::timeout(
-        UPSTREAM_TIMEOUT,
+        connect_timeout,
         tokio::net::TcpStream::connect(&backend.address),
     )
     .await
@@ -2167,7 +2207,14 @@ fn parse_response_head(buf: &[u8]) -> Result<(StatusCode, HeaderMap), String> {
     Ok((status, headers))
 }
 
-async fn proxy_with_retries(state: &ProxyState, entry: &RouteEntry, req: Request) -> Response {
+/// Forward to a backend, moving on to another one (`max_attempts` in all)
+/// when one cannot be reached and the request can be sent again.
+async fn proxy_with_retries(
+    state: &ProxyState,
+    entry: &RouteEntry,
+    req: Request,
+    max_attempts: usize,
+) -> Response {
     // Snapshot method/uri/headers up front; we may need to clone
     // body bytes if we want true retries on body-bearing requests.
     // For v1 we only retry idempotent methods (GET/HEAD/OPTIONS) so
@@ -2218,7 +2265,7 @@ async fn proxy_with_retries(state: &ProxyState, entry: &RouteEntry, req: Request
             .headers
             .contains_key(axum::http::header::TRANSFER_ENCODING);
     let attempts = if retryable && !has_body {
-        MAX_RETRIES.min(order.len())
+        max_attempts.min(order.len())
     } else {
         1
     };
@@ -2678,6 +2725,7 @@ mod tests {
         store.apply_snapshot(1, routes);
         let state = Arc::new(ProxyState {
             client: reqwest::Client::new(),
+            connect_timeout: UPSTREAM_TIMEOUT,
             store,
             docker: None,
             inspection_quotas: Arc::new(RwLock::new(HashMap::new())),
@@ -3064,7 +3112,14 @@ mod tests {
                 let entry = entry.clone();
                 async move {
                     Ok::<_, Infallible>(
-                        proxy_upgrade(&entry, request.map(Body::new), "http", false).await,
+                        proxy_upgrade(
+                            &entry,
+                            request.map(Body::new),
+                            "http",
+                            false,
+                            UPSTREAM_TIMEOUT,
+                        )
+                        .await,
                     )
                 }
             });
@@ -3152,5 +3207,251 @@ mod tests {
             result.expect_err("idle tunnel returns timeout").kind(),
             std::io::ErrorKind::TimedOut
         );
+    }
+    // ---- a public listener whose backends cannot be reached (ADR-119 D3) ----
+
+    const EDGE_HOST: &str = "app.example.test";
+
+    /// A router as an edge's public listener builds it, over one open route.
+    fn edge_router(
+        dir: &tempfile::TempDir,
+        backends: &[SocketAddr],
+        cache: &Arc<crate::edge_cache::EdgeCache>,
+        connect_timeout: Duration,
+    ) -> axum::Router {
+        let store = Arc::new(RouteStore::new(dir.path().join("routes.json")));
+        store.apply_public_snapshot(crate::route_store::PublicIngressSnapshot {
+            enabled: true,
+            routes: vec![RouteEntry {
+                host: EDGE_HOST.to_string(),
+                backends: backends
+                    .iter()
+                    .map(|address| RouteBackend {
+                        address: address.to_string(),
+                        container_id: None,
+                        container_name: None,
+                    })
+                    .collect(),
+                deployment_id: Some(1),
+                project_id: Some(1),
+                environment_id: Some(1),
+                gate: None,
+                shield: None,
+                allowed_callers: Vec::new(),
+                allowed_sandboxes: Vec::new(),
+            }],
+            edge_cache: true,
+            ..Default::default()
+        });
+        router_with(
+            store,
+            RouterOptions {
+                forwarded_proto: "https",
+                acme: None,
+                require_sni: false,
+                private_mode: false,
+                tunnel_origin: false,
+                tailnet: None,
+                cache: Some(Arc::clone(cache)),
+                connect_timeout,
+            },
+        )
+        .unwrap()
+    }
+
+    /// A copy of `/data.json` that is past its freshness and may only stand
+    /// in for a backend that cannot answer.
+    async fn store_expired_copy(cache: &crate::edge_cache::EdgeCache) {
+        cache
+            .store(
+                crate::edge_cache::CacheKey::new(
+                    EDGE_HOST,
+                    Some(1),
+                    "/data.json",
+                    crate::edge_cache::EncodingClass::BROWSER,
+                ),
+                HeaderMap::new(),
+                bytes::Bytes::from_static(b"stored"),
+                crate::edge_cache::policy::Lifetime {
+                    fresh: Duration::ZERO,
+                    stale_while_revalidate: Duration::ZERO,
+                    stale_if_error: Duration::from_secs(3600),
+                },
+            )
+            .await;
+    }
+
+    async fn ask_edge(router: axum::Router) -> (StatusCode, Option<String>, bytes::Bytes) {
+        use tower::ServiceExt;
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .uri("/data.json")
+                    .header("host", EDGE_HOST)
+                    .header("accept-encoding", "gzip, br")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let cache = response
+            .headers()
+            .get(crate::edge_cache::CACHE_STATUS_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, cache, body)
+    }
+
+    /// A backend that neither accepts nor refuses a connection, as one
+    /// behind a link that drops packets: its listen queue is kept full. The
+    /// returned sockets keep it that way while they live. Linux drops what
+    /// a full queue cannot take; other systems refuse it, which is the
+    /// case `dropping_backend` covers.
+    #[cfg(target_os = "linux")]
+    async fn unanswering_backend() -> (
+        SocketAddr,
+        tokio::net::TcpListener,
+        Vec<tokio::net::TcpStream>,
+    ) {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = socket.listen(1).unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut held = Vec::new();
+        loop {
+            let connect = tokio::net::TcpStream::connect(address);
+            match tokio::time::timeout(Duration::from_millis(300), connect).await {
+                Ok(Ok(stream)) => held.push(stream),
+                Ok(Err(error)) => panic!("filling the listen queue failed: {error}"),
+                Err(_) => break,
+            }
+            assert!(held.len() < 512, "the listen queue never filled");
+        }
+        (address, listener, held)
+    }
+
+    /// A backend that drops every connection without answering, counting
+    /// the connections it was sent.
+    async fn dropping_backend() -> (SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&connections);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                counted.fetch_add(1, Ordering::SeqCst);
+                drop(stream);
+            }
+        });
+        (address, connections)
+    }
+
+    /// The link to the app drops packets. The visitor gets the stored copy
+    /// once the connect timeout passes, not after the operating system's.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_stored_copy_answers_when_the_backend_does_not_accept_the_connection() {
+        let (address, _listener, _held) = unanswering_backend().await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let (cache, _jobs) = crate::edge_cache::EdgeCache::new(1024 * 1024);
+        store_expired_copy(&cache).await;
+        let router = edge_router(&dir, &[address], &cache, Duration::from_millis(400));
+
+        let asked = Instant::now();
+        let (status, cache_status, body) =
+            tokio::time::timeout(Duration::from_secs(20), ask_edge(router))
+                .await
+                .expect("the edge answers without waiting for the operating system's timeout");
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(cache_status.as_deref(), Some("STALE-ERROR"));
+        assert_eq!(&body[..], b"stored");
+        assert!(
+            asked.elapsed() >= Duration::from_millis(350),
+            "the backend was given its connect timeout first"
+        );
+    }
+
+    /// The same link with nothing stored: a 504 after the connect timeout.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_backend_that_does_not_accept_the_connection_is_a_504_after_the_timeout() {
+        let (address, _listener, _held) = unanswering_backend().await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let (cache, _jobs) = crate::edge_cache::EdgeCache::new(1024 * 1024);
+        let router = edge_router(&dir, &[address], &cache, Duration::from_millis(400));
+
+        let (status, cache_status, _) =
+            tokio::time::timeout(Duration::from_secs(20), ask_edge(router))
+                .await
+                .expect("the edge answers without waiting for the operating system's timeout");
+
+        assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
+        assert_ne!(cache_status.as_deref(), Some("STALE-ERROR"));
+    }
+
+    /// With a copy to answer from, one unreachable replica is enough: the
+    /// visitor does not wait for a timeout per replica.
+    #[tokio::test]
+    async fn a_stored_copy_answers_after_the_first_backend_fails() {
+        let (first, first_connections) = dropping_backend().await;
+        let (second, second_connections) = dropping_backend().await;
+        let (third, third_connections) = dropping_backend().await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let (cache, _jobs) = crate::edge_cache::EdgeCache::new(1024 * 1024);
+        store_expired_copy(&cache).await;
+        let router = edge_router(
+            &dir,
+            &[first, second, third],
+            &cache,
+            Duration::from_secs(5),
+        );
+
+        let (status, cache_status, body) = ask_edge(router).await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(cache_status.as_deref(), Some("STALE-ERROR"));
+        assert_eq!(&body[..], b"stored");
+        let asked = first_connections.load(Ordering::SeqCst)
+            + second_connections.load(Ordering::SeqCst)
+            + third_connections.load(Ordering::SeqCst);
+        assert_eq!(asked, 1, "one backend was asked, not every replica");
+    }
+
+    /// With nothing stored, every replica is still tried before the visitor
+    /// gets an error.
+    #[tokio::test]
+    async fn without_a_stored_copy_every_backend_is_tried() {
+        let (first, first_connections) = dropping_backend().await;
+        let (second, second_connections) = dropping_backend().await;
+        let (third, third_connections) = dropping_backend().await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let (cache, _jobs) = crate::edge_cache::EdgeCache::new(1024 * 1024);
+        let router = edge_router(
+            &dir,
+            &[first, second, third],
+            &cache,
+            Duration::from_secs(5),
+        );
+
+        let (status, cache_status, _) = ask_edge(router).await;
+
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert_ne!(cache_status.as_deref(), Some("STALE-ERROR"));
+        for connections in [first_connections, second_connections, third_connections] {
+            assert_eq!(connections.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    /// The timeout a visitor's request is held to is the control plane
+    /// proxy's, not the thirty seconds calls between containers get.
+    #[test]
+    fn public_listeners_give_a_backend_five_seconds_to_accept() {
+        assert_eq!(PUBLIC_UPSTREAM_CONNECT_TIMEOUT, Duration::from_secs(5));
+        assert!(PUBLIC_UPSTREAM_CONNECT_TIMEOUT < UPSTREAM_TIMEOUT);
     }
 }
