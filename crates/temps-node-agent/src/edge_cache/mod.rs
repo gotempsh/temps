@@ -448,7 +448,7 @@ impl EdgeCache {
     /// Take `bytes` more of the copy budget. `false` when they do not fit.
     fn reserve_copy(&self, bytes: usize) -> bool {
         self.copying
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |in_use| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |in_use| {
                 in_use
                     .checked_add(bytes)
                     .filter(|total| *total <= self.copy_budget)
