@@ -400,7 +400,10 @@ impl EnvironmentService {
         txn: &DatabaseTransaction,
         project_id: i32,
     ) -> Result<projects::Model, EnvironmentError> {
+        // A soft-deleted project is as gone as a missing one: no environment
+        // may be created, restored or changed under it.
         projects::Entity::find_by_id(project_id)
+            .filter(projects::Column::IsDeleted.eq(false))
             .lock_exclusive()
             .one(txn)
             .await
@@ -409,7 +412,7 @@ impl EnvironmentService {
                     "Could not lock project {project_id} for environment mutation: {error}"
                 ),
             })?
-            .ok_or_else(|| EnvironmentError::NotFound(format!("Project {project_id} not found")))
+            .ok_or(EnvironmentError::ProjectNotFound { project_id })
     }
 
     /// Reconcile only the generated hostname row; custom domain rows survive.
@@ -3937,6 +3940,94 @@ mod tests {
             max_concurrent_connections: None,
             password: None,
         }
+    }
+
+    /// #2097: a deleted project takes no new environment, neither a fresh one
+    /// nor the restore of a soft-deleted one with the same name; both are the
+    /// project-not-found 404 that listing its environments answers.
+    #[tokio::test]
+    async fn a_deleted_project_takes_no_new_or_restored_environment() {
+        use temps_entities::{preset::Preset, upstream_config::UpstreamList};
+        use temps_test_utils::{is_container_runtime_unavailable, TestDatabase};
+
+        let test_db = match TestDatabase::with_migrations().await {
+            Ok(database) => database,
+            Err(error) if is_container_runtime_unavailable(&error.to_string()) => {
+                eprintln!("Docker unavailable, skipping deleted project test: {error:#}");
+                return;
+            }
+            Err(error) => panic!("deleted project test database setup failed: {error:#}"),
+        };
+        let db = test_db.connection_arc();
+        let project = projects::ActiveModel {
+            name: Set("Deleted project".to_string()),
+            slug: Set("deleted-project".to_string()),
+            repo_owner: Set("owner".to_string()),
+            repo_name: Set("repo".to_string()),
+            main_branch: Set("main".to_string()),
+            preset: Set(Preset::NextJs),
+            directory: Set("/".to_string()),
+            created_at: Set(chrono::Utc::now()),
+            updated_at: Set(chrono::Utc::now()),
+            is_deleted: Set(true),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("insert project");
+        let staging = environments::ActiveModel {
+            project_id: Set(project.id),
+            name: Set("staging".to_string()),
+            slug: Set("staging".to_string()),
+            host: Set("staging.deleted.example.test".to_string()),
+            subdomain: Set("staging-deleted".to_string()),
+            upstreams: Set(UpstreamList::default()),
+            created_at: Set(chrono::Utc::now()),
+            updated_at: Set(chrono::Utc::now()),
+            deleted_at: Set(Some(chrono::Utc::now())),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("insert soft-deleted environment");
+
+        let server_config = temps_config::ServerConfig::new(
+            "127.0.0.1:3000".to_string(),
+            "postgres://localhost/test".to_string(),
+            None,
+            None,
+        )
+        .unwrap();
+        let config_service = Arc::new(temps_config::ConfigService::new(
+            Arc::new(server_config),
+            db.clone(),
+        ));
+        let service = EnvironmentService::new(db.clone(), config_service);
+
+        for name in ["staging", "preview"] {
+            let result = service
+                .create_new_environment(project.id, name.to_string(), "main".to_string(), None)
+                .await;
+            assert!(
+                matches!(
+                    result,
+                    Err(EnvironmentError::ProjectNotFound { project_id }) if project_id == project.id
+                ),
+                "creating {name} under a deleted project must be ProjectNotFound, got {:?}",
+                result.map(|e| e.id)
+            );
+        }
+        let rows = environments::Entity::find()
+            .filter(environments::Column::ProjectId.eq(project.id))
+            .all(db.as_ref())
+            .await
+            .expect("read environments");
+        assert_eq!(rows.len(), 1, "no environment may be inserted");
+        assert_eq!(rows[0].id, staging.id);
+        assert!(
+            rows[0].deleted_at.is_some(),
+            "the soft-deleted environment must stay deleted"
+        );
     }
 
     /// A settings save racing a node removal: the removal holds the node
