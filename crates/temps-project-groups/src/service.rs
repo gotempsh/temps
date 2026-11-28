@@ -34,7 +34,8 @@ pub struct CreateProjectGroupRequest {
     pub slug: Option<String>,
     pub description: Option<String>,
     /// Projects to place in the group right away, in display order. A
-    /// project that is already in another group is moved.
+    /// project that is already in another group is refused with a 409 naming
+    /// that group, unless the request passes `?move=true`, which moves it.
     #[serde(default)]
     pub project_ids: Vec<i32>,
 }
