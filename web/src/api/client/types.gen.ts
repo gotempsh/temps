@@ -113558,6 +113558,55 @@ export type AddServicePluginResponses = {
 
 export type AddServicePluginResponse = AddServicePluginResponses[keyof AddServicePluginResponses];
 
+export type ReleasePluginServiceData = {
+    body: ReservePluginService;
+    path?: never;
+    query?: never;
+    url: '/x/plugins/services/release';
+};
+
+export type ReleasePluginServiceErrors = {
+    /**
+     * Invalid request body
+     */
+    400: ProblemDetails;
+    /**
+     * Unauthorized
+     */
+    401: ProblemDetails;
+    /**
+     * Insufficient permissions
+     */
+    403: ProblemDetails;
+    /**
+     * The service runs a plugin; remove the plugin instead
+     */
+    409: ProblemDetails;
+    /**
+     * Request body is not JSON
+     */
+    415: ProblemDetails;
+    /**
+     * Request body does not name a service
+     */
+    422: ProblemDetails;
+    /**
+     * The service could not be given back
+     */
+    503: ProblemDetails;
+};
+
+export type ReleasePluginServiceError = ReleasePluginServiceErrors[keyof ReleasePluginServiceErrors];
+
+export type ReleasePluginServiceResponses = {
+    /**
+     * The service is not set aside for a plugin
+     */
+    200: ReservedPluginServiceResponse;
+};
+
+export type ReleasePluginServiceResponse = ReleasePluginServiceResponses[keyof ReleasePluginServiceResponses];
+
 export type ReservePluginServiceData = {
     body: ReservePluginService;
     path?: never;

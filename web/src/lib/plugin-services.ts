@@ -13,11 +13,6 @@ import { pluginPermissionLabels } from './plugin-grants'
 
 /** The most plugins the server answers in one page. */
 const SERVICES_PAGE_SIZE = 100
-/**
- * Where reading the list stops whatever the server says the total is, so a
- * list that keeps changing under the reader cannot keep it reading.
- */
-const SERVICES_PAGE_LIMIT = 50
 
 /**
  * Every plugin that runs as a service, read a page at a time.
@@ -37,12 +32,12 @@ export async function everyPluginService(): Promise<PluginServicesResponse> {
   // By name: a plugin added or removed between two pages moves the ones
   // after it, and none is listed twice for that.
   const plugins = new Map(first.plugins.map((plugin) => [plugin.name, plugin]))
+  // Read until what the first page counted has been served, or a page
+  // comes back empty. Every page serves at least one plugin, so a list that
+  // keeps changing under the reader cannot keep it reading: the total is
+  // not read again.
   let served = first.plugins.length
-  for (
-    let page = 2;
-    served < first.total && page <= SERVICES_PAGE_LIMIT;
-    page++
-  ) {
+  for (let page = 2; served < first.total; page++) {
     const next = await read(page)
     if (next.plugins.length === 0) break
     served += next.plugins.length

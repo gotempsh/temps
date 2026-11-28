@@ -51,6 +51,16 @@ test('every plugin is read, a page of a hundred at a time', async () => {
   expect(all.retired).toHaveLength(1)
 })
 
+test('a list longer than fifty pages is read to its end', async () => {
+  const names = Array.from({ length: 5_001 }, (_, index) => `plugin-${index}`)
+  const queries = temps(names)
+  const all = await everyPluginService()
+  expect(queries).toHaveLength(51)
+  expect(all.plugins).toHaveLength(5_001)
+  expect(all.plugins[5_000]?.name).toBe('plugin-5000')
+  expect(all.total).toBe(5_001)
+})
+
 test('a list that fits one page is one request', async () => {
   const queries = temps(['reports', 'audit'])
   const all = await everyPluginService()

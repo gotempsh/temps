@@ -632,6 +632,13 @@ fn service_problem(error: &ExternalPluginsError) -> Problem {
             StatusCode::SERVICE_UNAVAILABLE,
             "Service Could Not Be Set Aside",
         ),
+        ExternalPluginsError::ReservationNotReleased { .. } => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Service Could Not Be Given Back",
+        ),
+        ExternalPluginsError::ReservedForPlugin { .. } => {
+            (StatusCode::CONFLICT, "Service Runs A Plugin")
+        }
         ExternalPluginsError::PageUnavailable { .. } => {
             (StatusCode::SERVICE_UNAVAILABLE, "Plugin Unavailable")
         }
@@ -717,6 +724,10 @@ fn public_error_detail(error: &ExternalPluginsError) -> String {
         | ExternalPluginsError::NoUpdateWaiting { .. }
         | ExternalPluginsError::UpdateChanged { .. }
         | ExternalPluginsError::PageNotReady { .. } => error.to_string(),
+        ExternalPluginsError::ReservedForPlugin { .. } => error.to_string(),
+        ExternalPluginsError::ReservationNotReleased { project_id, .. } => format!(
+            "Service {project_id} could not be given back in the database, so its deployment tokens are still refused. Try again."
+        ),
         ExternalPluginsError::ReservationNotSaved { project_id, .. } => format!(
             "Service {project_id} could not be set aside for a plugin in the database, so its deployment token still works. Nothing was deployed; try again."
         ),
@@ -895,6 +906,10 @@ pub fn configure_routes() -> Router<ExternalPluginsAppState> {
             post(services::reserve_plugin_service),
         )
         .route(
+            "/x/plugins/services/release",
+            post(services::release_plugin_service),
+        )
+        .route(
             "/x/plugins/{name}/update/approve",
             post(updates::approve_plugin_update),
         )
@@ -920,6 +935,7 @@ pub fn configure_routes() -> Router<ExternalPluginsAppState> {
         services::get_plugin_services,
         services::add_service_plugin,
         services::reserve_plugin_service,
+        services::release_plugin_service,
         updates::approve_plugin_update,
         page::open_plugin_page,
         controls::disable_plugin,

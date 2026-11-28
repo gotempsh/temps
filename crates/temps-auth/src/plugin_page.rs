@@ -147,10 +147,14 @@ mod tests {
         let path = page_path(&crypto, "reports", 41, now).expect("a page path");
         assert!(path.starts_with("/api/x/reports/~"), "{path}");
         assert!(path.ends_with("/ui/"), "{path}");
-        // The ticket is one path segment and says nothing readable.
+        // The ticket is one path segment, and is not written to a log.
         let (plugin, ticket) = ticket_of(&path);
         assert_eq!(plugin, "reports");
-        assert!(!ticket.contains('/') && !ticket.contains("41"), "{ticket}");
+        assert!(!ticket.contains('/'), "{ticket}");
+        assert_eq!(
+            temps_core::plugin_page::path_for_log(&path),
+            "/api/x/reports/~ticket/ui/"
+        );
 
         assert_eq!(session_of_ticket(&crypto, "reports", ticket, now), Some(41));
     }

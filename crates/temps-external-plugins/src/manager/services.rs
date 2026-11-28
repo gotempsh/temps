@@ -207,6 +207,9 @@ impl ExternalPluginManager {
     /// Stop reconnecting: the process is shutting down.
     pub fn stop_supervising_services(&self) {
         self.services.closing.store(true, Ordering::SeqCst);
+        // Whoever follows the changes is woken to see that there will be no
+        // more, instead of waiting for one for as long as the runtime lives.
+        self.services.changed.notify_one();
     }
 
     fn closing(&self) -> bool {
@@ -878,6 +881,10 @@ impl ExternalPluginManager {
                 }),
         );
         statuses.sort_by(|a, b| a.name.cmp(&b.name));
+        // A plugin whose channel closed between the two reads is in both.
+        // It is listed and counted once, as running: the sort is stable and
+        // the running ones came first.
+        statuses.dedup_by(|later, earlier| later.name == earlier.name);
         statuses
     }
 

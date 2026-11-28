@@ -5077,6 +5077,7 @@ Add a plugin from its image, approve its updates and manage its permissions; cre
 - `grants` - Inspect or replace a plugin's host API permissions and AI limits
 - `services` - List the plugins, the service each runs as and whether it is running; also lists plugins that no longer run, with the reason
 - `reserve-service` - Set a service aside for a plugin before its image is first deployed, so the service's deployment token opens nothing from the plugin's first start on; temps plugin add does this itself
+- `release-service` - Give back a service that was set aside for a plugin and did not become one, for example after its image failed to deploy; its deployment tokens work again. A service that runs a plugin is given back with temps plugin remove
 - `add-service` - Make a deployed service a plugin; it starts with no permissions
 - `remove` - Remove a plugin and revoke its permissions; its service and the files it stored are kept
 - `update` - Show the build a plugin is pinned to and the update that waits for approval, with what it asks for
@@ -5158,6 +5159,16 @@ Set a service aside for a plugin before its image is first deployed, so the serv
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `--project <id>` | Id of the service the plugin will run as | - | Yes |
+
+### `plugin release-service`
+
+Give back a service that was set aside for a plugin and did not become one, for example after its image failed to deploy; its deployment tokens work again. A service that runs a plugin is given back with temps plugin remove
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--project <id>` | Id of the service to give back | - | Yes |
 
 ### `plugin add-service`
 

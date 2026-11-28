@@ -195,6 +195,32 @@ export function registerPluginServiceCommands(plugin: Command) {
       }
     });
   plugin
+    .command("release-service")
+    .description(
+      "Give back a service that was set aside for a plugin and did not become one, for example after its image failed to deploy; its deployment tokens work again. A service that runs a plugin is given back with temps plugin remove",
+    )
+    .requiredOption("--project <id>", "Id of the service to give back")
+    .action(async (options: { project?: string }) => {
+      const body = { project_id: serviceId(options.project, "service") };
+      await requireAuth();
+      await setupClient();
+      try {
+        const result = await client.post<
+          { 200: ReservedPluginService },
+          unknown,
+          true
+        >({
+          url: "/x/plugins/services/release",
+          headers: { "Content-Type": "application/json" },
+          body,
+          throwOnError: true,
+        });
+        console.log(result.data.message);
+      } catch (error) {
+        throw new PluginCommandError(getErrorMessage(error));
+      }
+    });
+  plugin
     .command("add-service")
     .description(
       "Make a deployed service a plugin; it starts with no permissions",

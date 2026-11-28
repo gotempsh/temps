@@ -265,7 +265,23 @@ impl PluginGrantService {
             .iter()
             .map(|permission| permission.as_str().to_string())
             .collect::<Vec<_>>();
-        self.db
+        let manifest = serde_json::to_value(manifest).map_err(|error| GrantError::Invalid {
+            plugin_name: plugin_name.into(),
+            reason: format!("its manifest cannot be stored: {error}"),
+        })?;
+        // Both writes or neither: a build whose pin could not be saved must
+        // not have cost the approved build the permissions it was granted.
+        // Dropping the transaction on any early return rolls it back.
+        let transaction = self
+            .db
+            .begin()
+            .await
+            .map_err(|source| GrantError::Database {
+                plugin_name: plugin_name.into(),
+                operation: "begin binding its service",
+                source,
+            })?;
+        transaction
             .execute(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
                 "UPDATE external_plugin_grants g SET permissions=ARRAY(SELECT p FROM unnest(g.permissions) AS p WHERE p = ANY($2::text[])) FROM external_plugin_actors a WHERE g.actor_id=a.id AND a.plugin_name=$1 AND a.active=TRUE",
@@ -277,12 +293,7 @@ impl PluginGrantService {
                 operation: "drop the grants its build no longer asks for",
                 source,
             })?;
-        let manifest = serde_json::to_value(manifest).map_err(|error| GrantError::Invalid {
-            plugin_name: plugin_name.into(),
-            reason: format!("its manifest cannot be stored: {error}"),
-        })?;
-        let result = self
-            .db
+        let result = transaction
             .execute(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
                 "UPDATE external_plugin_actors SET isolation='service',project_id=$2,environment_id=$3,manifest=$4,tier=$5,pinned_build=$6,pinned_deployment_id=$7,pending_build=NULL,pending_deployment_id=NULL,pending_manifest=NULL,pending_review=NULL,pending_since=NULL,updated_at=NOW() WHERE plugin_name=$1 AND active=TRUE",
@@ -307,7 +318,14 @@ impl PluginGrantService {
                 plugin_name: plugin_name.into(),
             });
         }
-        Ok(())
+        transaction
+            .commit()
+            .await
+            .map_err(|source| GrantError::Database {
+                plugin_name: plugin_name.into(),
+                operation: "save the binding of its service",
+                source,
+            })
     }
 
     /// Record that an administrator switched the active plugin `plugin_name`
@@ -555,7 +573,7 @@ impl PluginGrantService {
             .db
             .query_all(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
-                "SELECT id FROM projects WHERE id = ANY($1)",
+                "SELECT id FROM projects WHERE id = ANY($1) AND deleted_at IS NULL",
                 [projects.clone().into()],
             ))
             .await
@@ -608,6 +626,46 @@ impl PluginGrantService {
                 source,
             })?;
         Ok(())
+    }
+
+    /// The plugin that runs as the service `project_id`, when one does.
+    pub async fn plugin_of_service(&self, project_id: i32) -> Result<Option<String>, GrantError> {
+        let database = |source| GrantError::Database {
+            plugin_name: format!("service:{project_id}"),
+            operation: "read the plugin a service runs",
+            source,
+        };
+        self.db
+            .query_one(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT plugin_name FROM external_plugin_actors \
+                 WHERE project_id=$1 AND active=TRUE AND isolation='service' LIMIT 1",
+                [project_id.into()],
+            ))
+            .await
+            .map_err(database)?
+            .map(|row| row.try_get::<String>("", "plugin_name").map_err(database))
+            .transpose()
+    }
+
+    /// Give back a service that was set aside for a plugin and never became
+    /// one: the API takes its deployment tokens again. Returns whether it
+    /// was set aside.
+    pub async fn release_service(&self, project_id: i32) -> Result<bool, GrantError> {
+        let released = self
+            .db
+            .execute(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "DELETE FROM plugin_service_reservations WHERE project_id=$1",
+                [project_id.into()],
+            ))
+            .await
+            .map_err(|source| GrantError::Database {
+                plugin_name: format!("service:{project_id}"),
+                operation: "give back a service that was set aside for a plugin",
+                source,
+            })?;
+        Ok(released.rows_affected() > 0)
     }
 
     /// Take a plugin's actor away. A service that was set aside for the

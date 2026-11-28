@@ -30,6 +30,13 @@ import {
 import { useCallback, useRef, useState } from 'react'
 
 export const PLUGINS_QUERY_KEY = ['external-plugins']
+
+/**
+ * How long the address of a plugin's page is used before a new one is asked
+ * for. The server accepts its ticket for twelve hours; an hour before that
+ * leaves room for a timer that runs late.
+ */
+export const PLUGIN_PAGE_RENEWAL_MS = 11 * 60 * 60 * 1000
 export const PLUGIN_SERVICES_QUERY_KEY = ['external-plugins', 'services']
 
 /**
@@ -143,27 +150,37 @@ export function usePlugins() {
  * The address to frame a plugin's page at, for this browser session.
  *
  * A plugin's page runs with an origin of its own and gets no session cookie,
- * so the address carries a ticket in the cookie's place. Asked once for each
- * time a page is opened and never refreshed behind it: a new address would
- * load the page again and drop whatever the reader was doing. A plugin that
- * cannot serve its page is the query's error.
+ * so the address carries a ticket in the cookie's place. A new address loads
+ * the page again and drops whatever the reader was doing, so it is asked for
+ * when a page is opened and then only before its ticket runs out
+ * (`PLUGIN_PAGE_RENEWAL_MS`): a tab left open keeps working for as long as
+ * the session does. A plugin that cannot serve its page is the query's error.
  *
  * Not below `PLUGINS_QUERY_KEY`, so refreshing the plugin list leaves an
  * open page alone.
  */
-export function usePluginPagePath(name: string | undefined) {
-  return useQuery({
+export function pluginPagePathQueryOptions(name: string | undefined) {
+  return queryOptions({
     queryKey: ['plugin-page', name],
     queryFn: async () =>
       (await openPluginPage({ path: { name: name ?? '' }, throwOnError: true }))
         .data.path,
     enabled: Boolean(name),
     retry: false,
-    staleTime: Infinity,
+    staleTime: PLUGIN_PAGE_RENEWAL_MS,
     gcTime: 0,
-    refetchOnWindowFocus: false,
+    // Renewed on a timer, also in a tab that is not looked at; and on
+    // return to a tab whose timer did not run, for example after the
+    // computer slept, which refetches only an address that is due.
+    refetchInterval: PLUGIN_PAGE_RENEWAL_MS,
+    refetchIntervalInBackground: true,
+    refetchOnWindowFocus: true,
     refetchOnReconnect: false,
   })
+}
+
+export function usePluginPagePath(name: string | undefined) {
+  return useQuery(pluginPagePathQueryOptions(name))
 }
 
 /**

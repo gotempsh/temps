@@ -368,6 +368,8 @@ async function addFromImage(options: PluginImageOptions) {
     );
   await requireAuth();
   await setupClient();
+  // The service this run set aside for a plugin, until the plugin is added.
+  let setAside: Service | undefined;
   try {
     if (
       source.kind === "local" &&
@@ -390,7 +392,10 @@ async function addFromImage(options: PluginImageOptions) {
     const existing = created ? undefined : await bound();
     // A service that is a plugin already has no working token. Any other is
     // set aside before the image first runs in it.
-    if (!existing) await reserve(found);
+    if (!existing) {
+      await reserve(found);
+      setAside = found;
+    }
     const deployment =
       source.kind === "registry"
         ? await pulled(found, environment.id, image, health)
@@ -429,6 +434,7 @@ async function addFromImage(options: PluginImageOptions) {
       console.log(
         `It has no permissions yet. See what it asks for with temps plugin grants get ${added.data.name}.`,
       );
+      setAside = undefined;
       return;
     }
 
@@ -448,8 +454,14 @@ async function addFromImage(options: PluginImageOptions) {
       `Deployment ${deployment.id} is live. Plugin ${existing.name} stays on the build that was approved until you approve this one: temps plugin update ${existing.name}`,
     );
   } catch (error) {
-    if (error instanceof PluginCommandError) throw error;
-    throw new PluginCommandError(getErrorMessage(error));
+    const message = getErrorMessage(error);
+    // A service that was set aside and did not become a plugin keeps
+    // refusing its deployment tokens: say so, and how that is undone.
+    throw new PluginCommandError(
+      setAside
+        ? `${message}\nThe service ${setAside.slug} stays set aside for a plugin, so the API refuses its deployment tokens. Run this again with --project ${setAside.slug}, or give the service back with temps plugin release-service --project ${setAside.id}.`
+        : message,
+    );
   }
 }
 

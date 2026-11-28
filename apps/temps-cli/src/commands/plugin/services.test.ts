@@ -17,6 +17,7 @@ test("listing, adding and removing plugins are discoverable CLI commands", () =>
   expect(command.commands.map((c) => c.name())).toEqual([
     "services",
     "reserve-service",
+    "release-service",
     "add-service",
     "remove",
   ]);
@@ -27,10 +28,13 @@ test("listing, adding and removing plugins are discoverable CLI commands", () =>
   expect(command.commands[1]?.description()).toContain(
     "deployment token opens nothing",
   );
-  expect(command.commands[3]?.description()).toContain(
+  expect(command.commands[2]?.description()).toContain(
+    "its deployment tokens work again",
+  );
+  expect(command.commands[4]?.description()).toContain(
     "the files it stored are kept",
   );
-  const help = command.commands[2]?.helpInformation() ?? "";
+  const help = command.commands[3]?.helpInformation() ?? "";
   expect(help).toContain("--project <id>");
   expect(help).toContain("--environment <id>");
   expect(help).toContain("no permissions");
@@ -62,6 +66,11 @@ test("service plugin commands use the shared authenticated client", async () => 
       return Response.json({
         project_id: 7,
         message: "Service 7 is set aside for a plugin",
+      });
+    if (request.url.endsWith("/x/plugins/services/release"))
+      return Response.json({
+        project_id: 7,
+        message: "Service 7 is no longer set aside for a plugin",
       });
     return request.method === "POST"
       ? Response.json(
@@ -121,6 +130,19 @@ test("service plugin commands use the shared authenticated client", async () => 
     expect(requests[3]?.body).toEqual({ project_id: 7 });
     expect(log.mock.calls.at(-1)?.[0]).toBe(
       "Service 7 is set aside for a plugin",
+    );
+
+    // A service whose plugin was not added in the end is given back.
+    await command.parseAsync(["release-service", "--project", "7"], {
+      from: "user",
+    });
+    expect([requests[4]?.method, requests[4]?.url]).toEqual([
+      "POST",
+      "https://temps.invalid/api/x/plugins/services/release",
+    ]);
+    expect(requests[4]?.body).toEqual({ project_id: 7 });
+    expect(log.mock.calls.at(-1)?.[0]).toBe(
+      "Service 7 is no longer set aside for a plugin",
     );
   } finally {
     log.mockRestore();

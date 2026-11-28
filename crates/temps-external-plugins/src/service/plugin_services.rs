@@ -341,13 +341,17 @@ impl ExternalPluginsService {
     /// Set the service `project_id` aside for a plugin, before it is
     /// deployed: from now on the API refuses its deployment tokens, so the
     /// plugin's image never holds one that opens anything. It stays that way
-    /// until the plugin is removed or the service is deleted.
+    /// until the plugin is removed, the service is given back with
+    /// [`Self::release_plugin_service`] or the service is deleted.
     pub async fn reserve_plugin_service(
         &self,
         project_id: i32,
         by: i32,
     ) -> Result<(), ExternalPluginsError> {
+        // A service that is being deleted is no longer one: it cannot be
+        // added as a plugin either.
         let exists = projects::Entity::find_by_id(project_id)
+            .filter(projects::Column::DeletedAt.is_null())
             .one(self.db.as_ref())
             .await
             .map_err(|source| ExternalPluginsError::ServiceLookup { source })?
@@ -367,6 +371,42 @@ impl ExternalPluginsService {
             "A service was set aside for a plugin; its deployment tokens are refused"
         );
         Ok(())
+    }
+
+    /// Give back a service that was set aside for a plugin and did not
+    /// become one, for example because the plugin's image never became
+    /// live: the API takes its deployment tokens again. Returns whether it
+    /// was set aside.
+    ///
+    /// A service that runs a plugin is refused: its tokens are refused for
+    /// being a plugin, and removing the plugin is what gives it back.
+    pub async fn release_plugin_service(
+        &self,
+        project_id: i32,
+        by: i32,
+    ) -> Result<bool, ExternalPluginsError> {
+        let grants = crate::grants::PluginGrantService::new(self.db.clone());
+        let not_released =
+            |source| ExternalPluginsError::ReservationNotReleased { project_id, source };
+        if let Some(plugin) = grants
+            .plugin_of_service(project_id)
+            .await
+            .map_err(not_released)?
+        {
+            return Err(ExternalPluginsError::ReservedForPlugin { project_id, plugin });
+        }
+        let released = grants
+            .release_service(project_id)
+            .await
+            .map_err(not_released)?;
+        if released {
+            info!(
+                project_id,
+                released_by = by,
+                "A service set aside for a plugin was given back; its deployment tokens work again"
+            );
+        }
+        Ok(released)
     }
 
     /// One page of the plugins that run as a service, with how each is

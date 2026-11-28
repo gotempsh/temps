@@ -18,6 +18,14 @@ pub fn valid_plugin_name(name: &str) -> bool {
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
 }
 
+/// Whether a plugin may be added under `name`: a plugin name that is not
+/// taken by Temps itself. `/x/plugins/...` is the API that manages plugins,
+/// so a plugin called `plugins` would have its routes and its page there,
+/// where they are never read as a plugin's.
+pub fn name_a_plugin_may_take(name: &str) -> bool {
+    valid_plugin_name(name) && name != "plugins"
+}
+
 /// Whether `version` is a version a plugin may declare: at most 64 letters,
 /// digits, dots, hyphens and plus signs, and never a path.
 pub fn valid_version(version: &str) -> bool {
@@ -55,6 +63,18 @@ mod tests {
             assert!(!valid_plugin_name(name), "{name}");
         }
         assert!(valid_plugin_name(&"a".repeat(64)));
+    }
+
+    #[test]
+    fn the_name_of_the_management_api_is_not_a_plugin_s_to_take() {
+        assert!(!name_a_plugin_may_take("plugins"));
+        // It stays a name, so a record that already carries it can be
+        // removed.
+        assert!(valid_plugin_name("plugins"));
+        for name in ["reports", "plugin", "plugins-2"] {
+            assert!(name_a_plugin_may_take(name), "{name}");
+        }
+        assert!(!name_a_plugin_may_take("Reports"));
     }
 
     #[test]

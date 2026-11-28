@@ -1885,6 +1885,31 @@ async fn a_permission_a_build_dropped_is_not_back_when_a_later_build_asks_again(
     second
         .host_permissions
         .retain(|permission| *permission != PluginHostPermission::EventsRead);
+
+    // A build whose pin cannot be saved changes nothing: the approved build
+    // keeps what it was granted.
+    let nowhere = ServiceBinding {
+        project_id: i32::MAX,
+        ..binding
+    };
+    let error = grants
+        .bind_service("reports", nowhere, &second, "build-2", deployment_id)
+        .await
+        .expect_err("a service that does not exist cannot be bound");
+    assert!(
+        matches!(error, crate::grants::GrantError::Database { .. }),
+        "{error}"
+    );
+    assert_eq!(
+        grants
+            .get("reports")
+            .await
+            .expect("grants")
+            .config
+            .permissions,
+        vec![PluginHostPermission::EventsRead],
+        "a binding that was not saved takes no permission away"
+    );
     grants
         .bind_service("reports", binding, &second, "build-2", deployment_id)
         .await
@@ -2007,9 +2032,21 @@ async fn a_disabled_plugin_is_cut_off_at_once_and_stays_off_until_it_is_enabled(
         plugin.events.load(AtomicOrdering::SeqCst) == 1
     })
     .await;
+    // Over HTTP too, which is how an event goes when the channel does not
+    // take it.
+    assert!(PluginEventListener::deliver_over_http(&manager, "reports", &event).await);
+    assert_eq!(plugin.events.load(AtomicOrdering::SeqCst), 2);
+    // An event whose subscribers were listed while the plugin still ran.
+    let listed = PluginEventListener::resolve_targets(&manager, &event).await;
+    assert_eq!(listed, vec!["reports".to_string()]);
 
     assert!(!manager.disable_service("absent").await, "no such plugin");
     assert!(manager.disable_service("reports").await);
+    // The plugin was disabled before that event got to it: nothing is sent,
+    // though its service still runs and would take the request.
+    for plugin in &listed {
+        assert!(!PluginEventListener::deliver_over_http(&manager, plugin, &event).await);
+    }
 
     // It stays listed, with its routes, and says why nothing reaches it.
     assert!(manager.is_disabled("reports").await);
@@ -2047,7 +2084,7 @@ async fn a_disabled_plugin_is_cut_off_at_once_and_stays_off_until_it_is_enabled(
             .map(|status| status.state),
         Some(ServicePluginState::Disabled)
     );
-    assert_eq!(plugin.events.load(AtomicOrdering::SeqCst), 1);
+    assert_eq!(plugin.events.load(AtomicOrdering::SeqCst), 2);
     assert_eq!(platform.waker.wakes.load(AtomicOrdering::SeqCst), 0);
 
     // A restarted Temps keeps it off, and keeps its routes.

@@ -57,6 +57,7 @@ pub mod pagination;
 pub mod payload_blobs;
 pub mod plugin;
 pub mod plugin_builder;
+pub mod plugin_page;
 pub mod plugin_secret;
 pub mod private_ingress;
 pub mod private_network;

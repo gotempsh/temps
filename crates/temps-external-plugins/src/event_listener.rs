@@ -32,13 +32,6 @@ pub struct PluginEventListener {
     task_handle: Arc<RwLock<Option<JoinHandle<()>>>>,
 }
 
-/// A resolved plugin target: the info needed to deliver an event.
-struct PluginTarget {
-    name: String,
-    endpoint: PluginEndpoint,
-    auth_secret: String,
-}
-
 impl PluginEventListener {
     /// Create a new plugin event listener.
     pub fn new(manager: Arc<ExternalPluginManager>, queue: Arc<dyn JobQueue>) -> Self {
@@ -264,44 +257,72 @@ impl PluginEventListener {
             return;
         }
 
-        for target in &targets {
+        for plugin in &targets {
             // Try the WebSocket channel first (faster, already connected)
-            if manager.send_event_via_channel(&target.name, event).await {
+            if manager.send_event_via_channel(plugin, event).await {
                 debug!(
-                    plugin = %target.name,
+                    plugin = %plugin,
                     event_type = %event.event_type,
                     event_id = %event.id,
                     "Event delivered to plugin via channel"
                 );
                 continue;
             }
+            Self::deliver_over_http(manager, plugin, event).await;
+        }
+    }
 
-            // Fall back to HTTP POST /_events
-            if let Err(e) = Self::deliver_event(&target.endpoint, &target.auth_secret, event).await
-            {
-                warn!(
-                    plugin = %target.name,
-                    event_type = %event.event_type,
-                    event_id = %event.id,
-                    "Failed to deliver event to plugin: {}", e
-                );
-            } else {
+    /// Deliver `event` to a plugin with `POST /_events`, when its channel
+    /// did not take it. Returns whether the plugin answered.
+    ///
+    /// Where to send it and the secret that signs it are read now, together,
+    /// not when the event's subscribers were listed: a plugin that was
+    /// disabled or removed while earlier subscribers were served gets
+    /// nothing, and an update approved meanwhile cannot have its secret sent
+    /// to the build it replaced.
+    pub(crate) async fn deliver_over_http(
+        manager: &Arc<ExternalPluginManager>,
+        plugin: &str,
+        event: &PluginEvent,
+    ) -> bool {
+        let Some((endpoint, auth_secret)) = manager.event_address_for(plugin).await else {
+            debug!(
+                plugin = %plugin,
+                event_type = %event.event_type,
+                event_id = %event.id,
+                "Event not delivered: the plugin is no longer attached"
+            );
+            return false;
+        };
+        match Self::deliver_event(&endpoint, &auth_secret, event).await {
+            Ok(()) => {
                 debug!(
-                    plugin = %target.name,
+                    plugin = %plugin,
                     event_type = %event.event_type,
                     event_id = %event.id,
                     "Event delivered to plugin via HTTP fallback"
                 );
+                true
+            }
+            Err(e) => {
+                warn!(
+                    plugin = %plugin,
+                    event_type = %event.event_type,
+                    event_id = %event.id,
+                    "Failed to deliver event to plugin: {}", e
+                );
+                false
             }
         }
     }
 
-    /// Resolve which plugins subscribe to a given event type and gather
-    /// their socket paths.
-    async fn resolve_targets(
+    /// The names of the running plugins that subscribe to an event's type
+    /// and are granted events. Where each one answers is read when the
+    /// event is sent to it, not here.
+    pub(crate) async fn resolve_targets(
         manager: &Arc<ExternalPluginManager>,
         event: &PluginEvent,
-    ) -> Vec<PluginTarget> {
+    ) -> Vec<String> {
         let event_type = event.event_type.as_str();
         let manifests = manager.manifests().await;
         let mut targets = Vec::new();
@@ -342,16 +363,7 @@ impl PluginEventListener {
                     warn!(plugin = %manifest.name, event_type = %event_type, "Plugin event delivery denied by current host grant");
                     continue;
                 }
-                if let (Some(endpoint), Some(auth_secret)) = (
-                    manager.endpoint_for(&manifest.name).await,
-                    manager.auth_secret_for(&manifest.name).await,
-                ) {
-                    targets.push(PluginTarget {
-                        name: manifest.name.clone(),
-                        endpoint,
-                        auth_secret,
-                    });
-                }
+                targets.push(manifest.name.clone());
             }
         }
 

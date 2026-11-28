@@ -279,12 +279,19 @@ impl ExternalPluginManager {
             .map(|p| p.manifest.clone())
             .collect();
         // A plugin whose channel closed between the two reads is in both;
-        // mounting its routes twice would panic.
-        for dormant in self.services.dormant_manifests().await {
-            if !manifests.iter().any(|known| known.name == dormant.name) {
-                manifests.push(dormant);
-            }
-        }
+        // mounting its routes twice would panic. Dormant plugins are keyed
+        // by name, so each one is only looked up among the running ones.
+        let running: std::collections::HashSet<String> = manifests
+            .iter()
+            .map(|manifest| manifest.name.clone())
+            .collect();
+        manifests.extend(
+            self.services
+                .dormant_manifests()
+                .await
+                .into_iter()
+                .filter(|dormant| !running.contains(&dormant.name)),
+        );
         manifests
     }
 
@@ -341,22 +348,22 @@ impl ExternalPluginManager {
         self.service_proxy_for(plugin_name).await
     }
 
-    /// Where a running plugin answers.
-    pub async fn endpoint_for(&self, plugin_name: &str) -> Option<PluginEndpoint> {
+    /// Where a running plugin takes an event over HTTP, and the secret that
+    /// proves the event is from Temps: both of the same deployment, read
+    /// together.
+    ///
+    /// Two reads could pair the address of one deployment with the secret
+    /// of the one that replaced it. `None` when the plugin is not attached:
+    /// it was disabled, removed or lost its service meanwhile.
+    pub(crate) async fn event_address_for(
+        &self,
+        plugin_name: &str,
+    ) -> Option<(PluginEndpoint, String)> {
         self.plugins
             .read()
             .await
             .get(plugin_name)
-            .map(|p| p.endpoint.clone())
-    }
-
-    /// The assertion secret for internal event delivery.
-    pub(crate) async fn auth_secret_for(&self, plugin_name: &str) -> Option<String> {
-        self.plugins
-            .read()
-            .await
-            .get(plugin_name)
-            .map(|process| process.auth_secret.clone())
+            .map(|process| (process.endpoint.clone(), process.auth_secret.clone()))
     }
 
     /// Send an event to a specific plugin over its channel.

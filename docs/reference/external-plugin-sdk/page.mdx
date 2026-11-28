@@ -72,8 +72,10 @@ in the console set the service aside for a plugin before they deploy the image
 to it, and the API refuses the tokens of a service that is set aside. When you
 deploy a service yourself and add it afterwards, set it aside first with
 `temps plugin reserve-service --project <id>`; otherwise its token works until
-the service is added. A service stays set aside until its plugin is removed or
-the service is deleted.
+the service is added. A service stays set aside until its plugin is removed,
+the service is deleted, or you give it back with
+`temps plugin release-service --project <id>`, which is what to do when the
+plugin was not added in the end.
 
 A plugin that an earlier version of Temps installed as an executable no longer
 runs. **Settings → Plugins** lists it with the reason until an administrator
@@ -315,7 +317,7 @@ Temps takes the ticket out before the request reaches the plugin, so the plugin 
 - **Do not serve a route whose first segment starts with `~`.** That segment is the ticket's place.
 - **Opening the page's address in a tab of its own** is isolated the same way (Temps sends `Content-Security-Policy: sandbox` with everything a plugin answers) and gets no ticket, so its calls are not signed in. Open plugin pages from the console.
 
-A ticket lasts twelve hours and ends when the session it was opened from does; opening the page again gives a new one.
+A ticket lasts twelve hours and ends when the session it was opened from does; opening the page again gives a new one. The console also asks for a new one an hour before it runs out, which loads the page again: a page left open is reloaded about every eleven hours, so keep what must survive that in the plugin, not in the page.
 
 ---
 

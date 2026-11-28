@@ -95,6 +95,15 @@ pub enum ExternalPluginsError {
         project_id: i32,
         source: crate::grants::GrantError,
     },
+    /// A service that was set aside could not be given back; nothing changed.
+    #[error("Service {project_id} could not be given back: {source}")]
+    ReservationNotReleased {
+        project_id: i32,
+        source: crate::grants::GrantError,
+    },
+    /// The service runs a plugin: it is given back by removing the plugin.
+    #[error("Service {project_id} runs the plugin '{plugin}'. Its deployment tokens are refused while it does; remove the plugin to make it an ordinary service again")]
+    ReservedForPlugin { project_id: i32, plugin: String },
     /// The plugin cannot serve its page now. `reason` is what the reader of
     /// the page is told.
     #[error("The page of plugin '{name}' cannot be opened: {reason}")]
@@ -641,6 +650,27 @@ mod tests {
             service.uninstall_plugin("reports").await,
             Err(ExternalPluginsError::NotInstalled { name }) if name == "reports"
         ));
+    }
+
+    #[tokio::test]
+    async fn the_task_that_follows_service_plugins_ends_when_the_service_shuts_down() {
+        let (_root, service) = upgraded_server(MockDatabase::new(DatabaseBackend::Postgres));
+        let service = Arc::new(service);
+        let changed = service.manager.service_plugins_changed();
+        let held = Arc::strong_count(&changed);
+        service.follow_service_plugins();
+        assert_eq!(Arc::strong_count(&changed), held + 1, "the task waits");
+
+        // No plugin changes, ever: shutting down is what ends the task.
+        service.shutdown_all().await;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while Arc::strong_count(&changed) != held {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the task that follows service plugins is still waiting after shutdown"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
     }
 
     #[tokio::test]

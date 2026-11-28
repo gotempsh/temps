@@ -9,6 +9,8 @@ Apply [the CLI runtime and safety contract](../cli-runtime.md) before executing 
 - [`plugin add`](#plugin-add)
 - [`plugin grants`](#plugin-grants)
 - [`plugin services`](#plugin-services)
+- [`plugin reserve-service`](#plugin-reserve-service)
+- [`plugin release-service`](#plugin-release-service)
 - [`plugin add-service`](#plugin-add-service)
 - [`plugin remove`](#plugin-remove)
 - [`plugin update`](#plugin-update)
@@ -31,6 +33,8 @@ Add a plugin from its image, approve its updates and manage its permissions; cre
 - `add` - Deploy a plugin's image as a service and add it as a plugin, in one step; for a plugin that is already added, deploy the image as an update that waits for approval. The image comes from a registry (--image), from your Docker (--local-image) or from a Dockerfile built here (--build)
 - `grants` - Inspect or replace a plugin's host API permissions and AI limits
 - `services` - List the plugins, the service each runs as and whether it is running; also lists plugins that no longer run, with the reason
+- `reserve-service` - Set a service aside for a plugin before its image is first deployed, so the service's deployment token opens nothing from the plugin's first start on; temps plugin add does this itself
+- `release-service` - Give back a service that was set aside for a plugin and did not become one, for example after its image failed to deploy; its deployment tokens work again. A service that runs a plugin is given back with temps plugin remove
 - `add-service` - Make a deployed service a plugin; it starts with no permissions
 - `remove` - Remove a plugin and revoke its permissions; its service and the files it stored are kept
 - `update` - Show the build a plugin is pinned to and the update that waits for approval, with what it asks for
@@ -99,6 +103,34 @@ Replace all host grants; --clear revokes all permissions immediately
 ### `plugin services`
 
 List the plugins, the service each runs as and whether it is running; also lists plugins that no longer run, with the reason
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--page <page>` | Page of the list to show (default: 1) | - | No |
+| `--page-size <size>` | Plugins per page, at most 100 (default: 20) | - | No |
+| `--name <name>` | Only the plugin with this name | - | No |
+
+### `plugin reserve-service`
+
+Set a service aside for a plugin before its image is first deployed, so the service's deployment token opens nothing from the plugin's first start on; temps plugin add does this itself
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--project <id>` | Id of the service the plugin will run as | - | Yes |
+
+### `plugin release-service`
+
+Give back a service that was set aside for a plugin and did not become one, for example after its image failed to deploy; its deployment tokens work again. A service that runs a plugin is given back with temps plugin remove
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--project <id>` | Id of the service to give back | - | Yes |
 
 ### `plugin add-service`
 

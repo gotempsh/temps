@@ -330,6 +330,10 @@ test("a service that cannot be set aside for a plugin gets no image", async () =
     );
     expect(api.posts()).toEqual(["/projects", "/x/plugins/services/reserve"]);
     expect(api.watched).toEqual([]);
+    // It was not set aside, so there is nothing to give back.
+    await expect(
+      run(["--image", IMAGE, "--name", "other"]),
+    ).rejects.not.toThrow(/release-service/);
   } finally {
     api.restore();
   }
@@ -352,8 +356,10 @@ test("an existing service that is not a plugin yet is set aside before the image
 test("a deployment that does not become live adds nothing and says how to try again", async () => {
   const api = server({ live: false });
   try {
+    // The service was set aside before the image was deployed and stays so:
+    // the refusal says that, and how the service is given back.
     await expect(run(["--image", IMAGE])).rejects.toThrow(
-      /did not become live: the container exited.*Nothing was added.*--project reports/s,
+      /did not become live: the container exited.*Nothing was added.*--project reports.*stays set aside for a plugin.*temps plugin release-service --project 7/s,
     );
     expect(api.posts()).not.toContain("/x/plugins/services");
   } finally {

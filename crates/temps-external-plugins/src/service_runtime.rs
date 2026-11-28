@@ -90,7 +90,7 @@ pub enum ServiceAttachError {
     InvalidHello { service: String, reason: String },
     #[error("Service '{service}' speaks plugin protocol {found}, but this Temps build requires {required}; rebuild the plugin with the matching plugin SDK", required = EXTERNAL_PLUGIN_PROTOCOL_VERSION)]
     ProtocolMismatch { service: String, found: u32 },
-    #[error("Service '{service}' declares the plugin name '{name}', which is not a valid plugin name: lowercase letters, digits and hyphens, at most 64 characters")]
+    #[error("Service '{service}' declares the plugin name '{name}', which is not a valid plugin name: lowercase letters, digits and hyphens, at most 64 characters, and not 'plugins', which names the API that manages plugins")]
     InvalidName { service: String, name: String },
     #[error("Service '{service}' now declares the plugin '{found}', but it was added as the plugin '{expected}'. Remove the plugin and add the service again to accept the new name")]
     NameChanged {
@@ -463,7 +463,7 @@ fn check_hello(service: &str, hello: &PluginServiceHello) -> Result<(), ServiceA
             found: hello.protocol_version,
         });
     }
-    if !crate::naming::valid_plugin_name(&hello.manifest.name) {
+    if !crate::naming::name_a_plugin_may_take(&hello.manifest.name) {
         return Err(ServiceAttachError::InvalidName {
             service: service.to_string(),
             name: hello.manifest.name.clone(),
@@ -807,6 +807,23 @@ mod tests {
         .await;
         let error = hello("Reports", &endpoint, SECRET).await.unwrap_err();
         assert!(matches!(error, ServiceAttachError::InvalidName { .. }));
+
+        // `/x/plugins/...` is the API that manages plugins: a plugin of that
+        // name would have its routes and its page where no plugin's are read.
+        let endpoint = hello_server(|_| {
+            hello_body(
+                PluginManifest::builder("plugins", "1.0.0").build(),
+                EXTERNAL_PLUGIN_PROTOCOL_VERSION,
+            )
+            .into_response()
+        })
+        .await;
+        let error = hello("Reports", &endpoint, SECRET).await.unwrap_err();
+        assert!(
+            matches!(&error, ServiceAttachError::InvalidName { name, .. } if name == "plugins"),
+            "{error}"
+        );
+        assert!(error.to_string().contains("manages plugins"), "{error}");
 
         let endpoint = hello_server(|_| {
             hello_body(
