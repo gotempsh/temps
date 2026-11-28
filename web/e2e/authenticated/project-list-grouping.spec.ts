@@ -44,6 +44,14 @@ async function mockList(
   await page.route(/\/api\/git-providers(?:\?|$)/, (route) =>
     route.fulfill({ json: [] })
   )
+  // An admin with no projects is sent to the welcome flow until setup is
+  // finished or skipped. Say it was, so the empty list is what stays on
+  // screen whatever the instance's own setup record says.
+  await page.route(/\/api\/settings\/onboarding(?:\?|$)/, (route) =>
+    route.fulfill({
+      json: { completed_at: '2026-01-01T00:00:00Z', done: [], later: [] },
+    })
+  )
   return serviceRequests
 }
 
