@@ -72,6 +72,8 @@ struct Options {
     think_ms: u64,
     slow_start: bool,
     idle_reset: bool,
+    /// Directory every sample is written to, in the order it was taken.
+    raw: Option<std::path::PathBuf>,
 }
 
 impl Options {
@@ -103,6 +105,7 @@ impl Options {
             think_ms: 20,
             slow_start: true,
             idle_reset: true,
+            raw: None,
         };
         let mut args = std::env::args().skip(1);
         let mut overrides: Vec<(String, u64)> = Vec::new();
@@ -121,12 +124,13 @@ impl Options {
                 }
                 "--no-slow-start" => options.slow_start = false,
                 "--no-idle-reset" => options.idle_reset = false,
+                "--raw" => options.raw = Some(value("--raw")?.into()),
                 "--help" | "-h" => {
                     println!(
                         "edge_bench [--profile us-east|us-west|asia|same-distance] \
                          [--iterations N] [--edge-rtt-ms N] [--cdn-rtt-ms N] \
                          [--origin-rtt-ms N] [--direct-rtt-ms N] [--asset-kb N] \
-                         [--think-ms N] [--no-slow-start] [--no-idle-reset]"
+                         [--think-ms N] [--no-slow-start] [--no-idle-reset] [--raw DIRECTORY]"
                     );
                     std::process::exit(0);
                 }
@@ -880,6 +884,51 @@ const COLUMNS: [(&str, &str); 5] = [
 
 type Results = HashMap<(&'static str, &'static str), Summary>;
 
+/// One sample, with where it fell in the run.
+struct Raw {
+    scenario: &'static str,
+    round: usize,
+    /// Its turn within the round, from zero.
+    position: usize,
+    column: &'static str,
+    sample: Sample,
+}
+
+/// The order the targets are sampled in for `round`: each round starts one
+/// target further along, so every target is first, second and last equally
+/// often.
+fn round_order(round: usize, targets: usize) -> impl Iterator<Item = usize> {
+    (0..targets).map(move |position| (round + position) % targets)
+}
+
+/// Write every sample to `<directory>/edge-bench-<profile>.tsv`, in the
+/// order it was taken.
+fn write_raw(
+    directory: &std::path::Path,
+    profile: &str,
+    raw: &[Raw],
+) -> Result<std::path::PathBuf> {
+    use std::fmt::Write as _;
+
+    let mut lines = String::from("scenario\tround\tposition\ttarget\tttfb_ms\ttotal_ms\n");
+    for taken in raw {
+        writeln!(
+            lines,
+            "{}\t{}\t{}\t{}\t{:.2}\t{:.2}",
+            taken.scenario,
+            taken.round,
+            taken.position,
+            taken.column,
+            taken.sample.ttfb.as_secs_f64() * 1000.0,
+            taken.sample.total.as_secs_f64() * 1000.0,
+        )?;
+    }
+    std::fs::create_dir_all(directory)?;
+    let path = directory.join(format!("edge-bench-{profile}.tsv"));
+    std::fs::write(&path, lines)?;
+    Ok(path)
+}
+
 fn idle(options: &Options) {
     if options.idle_reset {
         IDLE_EPOCH.fetch_add(1, Ordering::Relaxed);
@@ -997,65 +1046,81 @@ async fn main() -> Result<()> {
     let prewarm_took = wait_for_prewarm(iterations as u64).await?;
     eprintln!("pre-warmed in {:.1} s", prewarm_took.as_secs_f64());
 
+    // Requests that keep the upstream side as it would be for a site with
+    // visitors: the edge and the reusing CDN have an open origin
+    // connection; the other CDN never keeps one.
+    let mut keep_alive = Vec::with_capacity(targets.len());
+    for (_, target) in &targets {
+        let http = client.http(target)?;
+        fetch(&http, target, "/api/data", None).await?;
+        keep_alive.push(http);
+    }
+
+    // One scenario at a time, so every first visit comes before any
+    // repeat. Within a scenario the targets are sampled in turn, and the
+    // one that goes first changes every round: whatever else the machine
+    // is doing during the run falls on all of them alike, instead of on
+    // whichever target was being measured at the time.
+    let mut raw: Vec<Raw> = Vec::new();
+    for (scenario, _) in SCENARIOS {
+        eprintln!("measuring {scenario}...");
+        // The edge without pre-warming differs from the edge only on a
+        // first visit.
+        let measured: Vec<usize> = (0..targets.len())
+            .filter(|index| targets[*index].0 != "edge-cold" || scenario == "static-first")
+            .collect();
+        for (round, warmed_path) in warmed.iter().enumerate().take(iterations) {
+            for (position, turn) in round_order(round, measured.len()).enumerate() {
+                let index = measured[turn];
+                let (column, target) = &targets[index];
+                idle(&options);
+                let asset = |state: &'static str| match *column {
+                    "edge" => (warmed_path.clone(), "HIT"),
+                    "edge-cold" => (format!("/assets/cold-{round}.js"), state),
+                    _ => (format!("/assets/first-{round}.js"), state),
+                };
+                let sample = match scenario {
+                    "handshake" => client.handshake(target).await?,
+                    "static-first" => {
+                        let (path, expect) = asset("MISS");
+                        fetch(&client.http(target)?, target, &path, Some(expect)).await?
+                    }
+                    "static-repeat" => {
+                        let (path, expect) = asset("HIT");
+                        fetch(&client.http(target)?, target, &path, Some(expect)).await?
+                    }
+                    "dynamic-new" => {
+                        fetch(&client.http(target)?, target, "/api/data", None).await?
+                    }
+                    _ => fetch(&keep_alive[index], target, "/api/data", None).await?,
+                };
+                raw.push(Raw {
+                    scenario,
+                    round,
+                    position,
+                    column,
+                    sample,
+                });
+            }
+        }
+    }
+
     let mut results: Results = HashMap::new();
-    for (column, target) in &targets {
-        eprintln!("measuring {column}...");
-        // Requests that keep the upstream side as it would be for a site
-        // with visitors: the edge and the reusing CDN have an open origin
-        // connection; the other CDN never keeps one.
-        let keep_alive = client.http(target)?;
-        fetch(&keep_alive, target, "/api/data", None).await?;
-
-        if *column != "edge-cold" {
-            let mut samples = Vec::with_capacity(iterations);
-            for _ in 0..iterations {
-                idle(&options);
-                samples.push(client.handshake(target).await?);
+    for (scenario, _) in SCENARIOS {
+        for (column, _) in COLUMNS {
+            let samples: Vec<Sample> = raw
+                .iter()
+                .filter(|taken| taken.scenario == scenario && taken.column == column)
+                .map(|taken| taken.sample)
+                .collect();
+            if !samples.is_empty() {
+                results.insert((scenario, column), summarise(&samples));
             }
-            results.insert(("handshake", column), summarise(&samples));
         }
-
-        let mut samples = Vec::with_capacity(iterations);
-        for (index, warmed) in warmed.iter().enumerate().take(iterations) {
-            idle(&options);
-            let (path, expect) = match *column {
-                "edge" => (warmed.clone(), Some("HIT")),
-                "edge-cold" => (format!("/assets/cold-{index}.js"), Some("MISS")),
-                _ => (format!("/assets/first-{index}.js"), Some("MISS")),
-            };
-            samples.push(fetch(&client.http(target)?, target, &path, expect).await?);
-        }
-        results.insert(("static-first", column), summarise(&samples));
-
-        let mut samples = Vec::with_capacity(iterations);
-        for (index, warmed) in warmed.iter().enumerate().take(iterations) {
-            idle(&options);
-            let (path, expect) = match *column {
-                "edge" => (warmed.clone(), "HIT"),
-                "edge-cold" => (format!("/assets/cold-{index}.js"), "HIT"),
-                _ => (format!("/assets/first-{index}.js"), "HIT"),
-            };
-            samples.push(fetch(&client.http(target)?, target, &path, Some(expect)).await?);
-        }
-        if *column != "edge-cold" {
-            results.insert(("static-repeat", column), summarise(&samples));
-        }
-
-        if *column != "edge-cold" {
-            let mut samples = Vec::with_capacity(iterations);
-            for _ in 0..iterations {
-                idle(&options);
-                samples.push(fetch(&client.http(target)?, target, "/api/data", None).await?);
-            }
-            results.insert(("dynamic-new", column), summarise(&samples));
-
-            let mut samples = Vec::with_capacity(iterations);
-            for _ in 0..iterations {
-                idle(&options);
-                samples.push(fetch(&keep_alive, target, "/api/data", None).await?);
-            }
-            results.insert(("dynamic-warm", column), summarise(&samples));
-        }
+    }
+    if let Some(directory) = &options.raw {
+        let path = write_raw(directory, &options.profile, &raw)?;
+        eprintln!("every sample, in the order taken: {}", path.display());
     }
 
     report(&options, prewarm_took, &results);
@@ -1095,7 +1160,10 @@ fn report(options: &Options, prewarm_took: Duration, results: &Results) {
         prewarm_took.as_secs_f64(),
     );
     println!();
-    println!("Milliseconds, `TTFB p50 / p95 · total p50 / p95` (handshake: `p50 / p95`).");
+    println!(
+        "Milliseconds, `TTFB p50 / p95 · total p50 / p95` (handshake: `p50 / p95`). The targets \
+         were sampled in turn, a different one first each round."
+    );
     println!();
     print!("| Request |");
     for (_, title) in COLUMNS {

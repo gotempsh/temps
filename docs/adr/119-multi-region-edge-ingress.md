@@ -222,60 +222,60 @@ If 3 fails only for visitors far from every edge, the result is "use the edge wh
 
 ### Simulation results
 
-Run with `tools/edge-bench/run.sh --iterations 20` (150 KiB asset, 20 ms of app think time, slow start on, connections idle between samples). Milliseconds, `TTFB p50 / p95 · total p50 / p95`; the handshake row is `p50 / p95`.
+Run with `tools/edge-bench/run.sh --iterations 20` (150 KiB asset, 20 ms of app think time, slow start on, connections idle between samples, the targets sampled in turn with a different one first each round). Milliseconds, `TTFB p50 / p95 · total p50 / p95`; the handshake row is `p50 / p95`.
 
 **`us-east`.** Round trips: client↔edge 20 ms, client↔CDN 10 ms, edge or CDN↔origin 90 ms, client↔origin 100 ms.
 
 | Request | Temps edge (pre-warmed) | Temps edge (no pre-warm) | CDN, new origin connection | CDN, origin connection reused | Direct to origin |
 |---|---|---|---|---|---|
-| TLS handshake, new connection | 42 / 44 | n/a | 23 / 26 | 23 / 27 | 202 / 202 |
-| Static asset, first visit after a deploy | 65 / 68 · 125 / 130 | 157 / 161 · 427 / 431 | 400 / 404 · 580 / 584 | 218 / 221 · 398 / 402 | 403 / 404 · 603 / 604 |
-| Static asset, already at the edge or CDN | 66 / 82 · 126 / 141 | n/a | 36 / 37 · 65 / 67 | 34 / 38 · 63 / 67 | 403 / 405 · 603 / 606 |
-| Dynamic request, new connection | 177 / 189 · 177 / 189 | n/a | 330 / 334 · 330 / 334 | 148 / 153 · 148 / 153 | 324 / 329 · 324 / 329 |
-| Dynamic request, connection already open | 133 / 151 · 133 / 151 | n/a | 307 / 320 · 307 / 320 | 123 / 125 · 123 / 125 | 121 / 126 · 121 / 126 |
+| TLS handshake, new connection | 43 / 44 | n/a | 23 / 24 | 23 / 24 | 203 / 204 |
+| Static asset, first visit after a deploy | 67 / 75 · 126 / 135 | 157 / 166 · 428 / 436 | 401 / 410 · 581 / 591 | 217 / 221 · 398 / 403 | 406 / 414 · 606 / 615 |
+| Static asset, already at the edge or CDN | 65 / 68 · 125 / 127 | n/a | 35 / 42 · 64 / 66 | 34 / 39 · 65 / 69 | 404 / 407 · 604 / 607 |
+| Dynamic request, new connection | 175 / 177 · 175 / 177 | n/a | 326 / 329 · 326 / 329 | 145 / 146 · 145 / 146 | 323 / 325 · 323 / 325 |
+| Dynamic request, connection already open | 134 / 140 · 134 / 140 | n/a | 306 / 313 · 306 / 313 | 124 / 129 · 124 / 129 | 122 / 123 · 122 / 123 |
 
 **`us-west`.** Round trips: client↔edge 25 ms, client↔CDN 10 ms, edge or CDN↔origin 150 ms, client↔origin 160 ms.
 
 | Request | Temps edge (pre-warmed) | Temps edge (no pre-warm) | CDN, new origin connection | CDN, origin connection reused | Direct to origin |
 |---|---|---|---|---|---|
-| TLS handshake, new connection | 52 / 54 | n/a | 23 / 26 | 24 / 24 | 323 / 325 |
-| Static asset, first visit after a deploy | 79 / 82 · 154 / 158 | 231 / 238 · 681 / 685 | 642 / 652 · 942 / 948 | 339 / 343 · 639 / 644 | 644 / 649 · 964 / 966 |
-| Static asset, already at the edge or CDN | 80 / 87 · 155 / 160 | n/a | 35 / 38 · 66 / 68 | 34 / 37 · 64 / 67 | 643 / 646 · 963 / 966 |
-| Dynamic request, new connection | 252 / 257 · 252 / 257 | n/a | 510 / 521 · 510 / 521 | 207 / 211 · 207 / 212 | 503 / 504 · 503 / 504 |
-| Dynamic request, connection already open | 198 / 200 · 198 / 200 | n/a | 487 / 492 · 487 / 492 | 185 / 187 · 185 / 187 | 182 / 183 · 182 / 183 |
+| TLS handshake, new connection | 53 / 56 | n/a | 22 / 27 | 23 / 24 | 323 / 327 |
+| Static asset, first visit after a deploy | 80 / 96 · 155 / 170 | 232 / 243 · 683 / 696 | 645 / 654 · 943 / 956 | 338 / 347 · 639 / 648 | 646 / 654 · 966 / 973 |
+| Static asset, already at the edge or CDN | 82 / 96 · 156 / 170 | n/a | 35 / 38 · 65 / 68 | 36 / 40 · 67 / 74 | 646 / 649 · 966 / 967 |
+| Dynamic request, new connection | 250 / 257 · 250 / 257 | n/a | 510 / 517 · 510 / 517 | 207 / 216 · 207 / 216 | 505 / 509 · 505 / 509 |
+| Dynamic request, connection already open | 198 / 203 · 198 / 203 | n/a | 486 / 493 · 486 / 493 | 183 / 185 · 183 / 185 | 182 / 185 · 182 / 185 |
 
 **`asia`.** Round trips: client↔edge 40 ms, client↔CDN 15 ms, edge or CDN↔origin 220 ms, client↔origin 240 ms.
 
 | Request | Temps edge (pre-warmed) | Temps edge (no pre-warm) | CDN, new origin connection | CDN, origin connection reused | Direct to origin |
 |---|---|---|---|---|---|
-| TLS handshake, new connection | 82 / 83 | n/a | 33 / 34 | 32 / 33 | 482 / 484 |
-| Static asset, first visit after a deploy | 125 / 129 · 245 / 250 | 346 / 352 · 1006 / 1011 | 935 / 937 · 1375 / 1377 | 490 / 496 · 932 / 935 | 965 / 988 · 1445 / 1467 |
-| Static asset, already at the edge or CDN | 125 / 127 · 245 / 247 | n/a | 47 / 52 · 92 / 97 | 47 / 48 · 92 / 93 | 965 / 975 · 1445 / 1455 |
-| Dynamic request, new connection | 367 / 382 · 367 / 382 | n/a | 735 / 739 · 735 / 739 | 289 / 290 · 289 / 290 | 744 / 748 · 745 / 748 |
-| Dynamic request, connection already open | 283 / 286 · 283 / 286 | n/a | 701 / 719 · 701 / 719 | 257 / 259 · 257 / 259 | 262 / 265 · 262 / 265 |
+| TLS handshake, new connection | 83 / 85 | n/a | 32 / 34 | 33 / 35 | 483 / 485 |
+| Static asset, first visit after a deploy | 125 / 132 · 245 / 252 | 348 / 358 · 1008 / 1018 | 936 / 947 · 1375 / 1384 | 492 / 496 · 933 / 935 | 966 / 971 · 1447 / 1452 |
+| Static asset, already at the edge or CDN | 123 / 129 · 243 / 248 | n/a | 47 / 52 · 92 / 96 | 47 / 48 · 92 / 93 | 964 / 966 · 1443 / 1445 |
+| Dynamic request, new connection | 367 / 376 · 367 / 376 | n/a | 735 / 749 · 735 / 749 | 291 / 308 · 291 / 308 | 747 / 755 · 747 / 755 |
+| Dynamic request, connection already open | 284 / 296 · 284 / 296 | n/a | 703 / 714 · 703 / 714 | 258 / 263 · 258 / 263 | 263 / 281 · 263 / 281 |
 
 **`same-distance`.** Round trips: client↔edge 10 ms, client↔CDN 10 ms, edge or CDN↔origin 90 ms, client↔origin 100 ms.
 
 | Request | Temps edge (pre-warmed) | Temps edge (no pre-warm) | CDN, new origin connection | CDN, origin connection reused | Direct to origin |
 |---|---|---|---|---|---|
-| TLS handshake, new connection | 23 / 31 | n/a | 23 / 25 | 22 / 25 | 202 / 202 |
-| Static asset, first visit after a deploy | 33 / 35 · 63 / 65 | 126 / 132 · 397 / 402 | 400 / 401 · 580 / 584 | 217 / 235 · 398 / 416 | 403 / 406 · 603 / 608 |
-| Static asset, already at the edge or CDN | 34 / 36 · 64 / 66 | n/a | 36 / 42 · 66 / 72 | 34 / 35 · 64 / 65 | 403 / 404 · 603 / 605 |
-| Dynamic request, new connection | 149 / 163 · 149 / 163 | n/a | 331 / 338 · 331 / 338 | 144 / 146 · 144 / 146 | 324 / 327 · 324 / 327 |
-| Dynamic request, connection already open | 124 / 128 · 124 / 128 | n/a | 307 / 309 · 307 / 309 | 122 / 124 · 122 / 124 | 122 / 123 · 122 / 123 |
+| TLS handshake, new connection | 23 / 27 | n/a | 23 / 25 | 23 / 27 | 203 / 205 |
+| Static asset, first visit after a deploy | 36 / 38 · 65 / 67 | 128 / 135 · 399 / 405 | 402 / 414 · 583 / 594 | 217 / 221 · 398 / 402 | 405 / 414 · 605 / 614 |
+| Static asset, already at the edge or CDN | 34 / 35 · 63 / 65 | n/a | 33 / 37 · 63 / 65 | 33 / 36 · 63 / 66 | 403 / 405 · 603 / 605 |
+| Dynamic request, new connection | 145 / 155 · 145 / 155 | n/a | 327 / 330 · 327 / 330 | 145 / 146 · 145 / 146 | 323 / 328 · 323 / 328 |
+| Dynamic request, connection already open | 124 / 131 · 124 / 131 | n/a | 307 / 320 · 307 / 320 | 124 / 130 · 124 / 130 | 122 / 124 · 122 / 124 |
 
-Against the criterion, on the simulation:
+Against the criterion, on the simulation (ranges cover p50 and p95):
 
 | Condition | CDN nearer than the edge (`us-east`, `us-west`, `asia`) | Same distance |
 |---|---|---|
-| 1. First visit after a deploy, TTFB at least 30 % lower | **Pass**: 70 to 88 % lower | **Pass**: 85 to 92 % lower |
-| 2. Dynamic request, TTFB at least 15 % lower, the CDN's origin connection cold | **Pass**: 43 to 51 % lower | **Pass**: 52 to 55 % lower |
-| 2, the CDN's origin connection reused | **Fail**: the edge is 20 to 32 % slower | **Fail**: level (0 to 12 % slower) |
-| 3. Repeat static asset and handshake no more than 20 ms slower | **Fail**: the handshake 19 to 49 ms slower, a repeat asset 31 to 78 ms | **Pass**: level |
+| 1. First visit after a deploy, TTFB at least 30 % lower | **Pass**: 66 to 88 % lower | **Pass**: 83 to 91 % lower |
+| 2. Dynamic request, TTFB at least 15 % lower, the CDN's origin connection cold | **Pass**: 46 to 51 % lower | **Pass**: 53 to 56 % lower |
+| 2, the CDN's origin connection reused | **Fail**: the edge is 19 to 26 % slower | **Fail**: level (0 to 6 % slower) |
+| 3. Repeat static asset and handshake no more than 20 ms slower | **Fail**: the handshake 21 to 51 ms slower, a repeat asset 26 to 81 ms | **Pass**: level |
 
 What this says, plainly:
 
-- **The edge beats a CDN on the first visit after a deploy, everywhere, by a wide margin.** Pre-warming is the reason: the CDN has to fetch what the edge already holds. Without pre-warming the edge still wins (157 against 218 to 400 ms in `us-east`), on its kept-alive connection to the app.
+- **The edge beats a CDN on the first visit after a deploy, everywhere, by a wide margin.** Pre-warming is the reason: the CDN has to fetch what the edge already holds. Without pre-warming the edge still wins (157 against 217 to 401 ms in `us-east`), on its kept-alive connection to the app.
 - **The edge beats a CDN on a dynamic request only while the CDN has no open connection to the origin.** Once the CDN reuses one, the two paths cost the same round trips and the nearer one wins.
 - **The edge does not beat a CDN on a repeat asset or a handshake, and cannot.** Those are two and three round trips to whichever is nearer. The edge is level in a city where it is as near as the CDN's point of presence and slower everywhere else, by two to three times the difference in round-trip time. More edges are the only fix.
 - **A request on a connection the visitor already has open gains nothing from an edge** over going straight to the origin (124 against 122 ms at the same distance): the edge is a detour unless it answers from its cache.
