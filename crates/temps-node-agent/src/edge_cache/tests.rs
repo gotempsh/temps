@@ -1,0 +1,1041 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+use std::net::SocketAddr;
+use std::sync::atomic::AtomicUsize;
+
+use axum::extract::State;
+use axum::routing::get;
+
+use super::*;
+
+const HOUR: Duration = Duration::from_secs(3600);
+
+fn lifetime(fresh: Duration, revalidate: Duration, error: Duration) -> Lifetime {
+    Lifetime {
+        fresh,
+        stale_while_revalidate: revalidate,
+        stale_if_error: error,
+    }
+}
+
+fn fresh() -> Lifetime {
+    lifetime(HOUR, Duration::ZERO, Duration::ZERO)
+}
+
+fn headers(pairs: &[(&'static str, &'static str)]) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    for (name, value) in pairs {
+        headers.append(
+            HeaderName::from_static(name),
+            HeaderValue::from_static(value),
+        );
+    }
+    headers
+}
+
+fn key(host: &str, deployment: i32, path: &str) -> CacheKey {
+    CacheKey::new(host, Some(deployment), path, EncodingClass::BROWSER)
+}
+
+async fn body_of(response: Response) -> Bytes {
+    axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("read response body")
+}
+
+fn cacheable(body: &'static str) -> Response {
+    let mut response = Response::new(Body::from(body));
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=600"),
+    );
+    response
+}
+
+#[tokio::test]
+async fn a_stored_response_is_served_with_its_age_and_marked_a_hit() {
+    let (cache, _jobs) = EdgeCache::new(DEFAULT_MEMORY_BYTES);
+    let key = key("app.example.test", 7, "/a.js");
+    cache
+        .store(
+            key.clone(),
+            headers(&[("content-type", "text/javascript"), ("etag", "\"v1\"")]),
+            Bytes::from_static(b"console.log(1)"),
+            fresh(),
+        )
+        .await;
+
+    let found = cache.find(&key).await.expect("stored");
+    assert_eq!(found.freshness, Freshness::Fresh);
+    let response = found.response.respond(&HeaderMap::new(), CacheStatus::Hit);
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[CACHE_STATUS_HEADER], "HIT");
+    assert_eq!(response.headers()[header::AGE], "0");
+    assert_eq!(response.headers()[header::CONTENT_LENGTH], "14");
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "text/javascript");
+    assert_eq!(body_of(response).await, "console.log(1)");
+}
+
+/// A deployment going live is the purge: its host gets a new deployment id,
+/// and nothing stored for the old one answers for the new.
+#[tokio::test]
+async fn nothing_stored_for_one_deployment_answers_for_another() {
+    let (cache, _jobs) = EdgeCache::new(DEFAULT_MEMORY_BYTES);
+    cache
+        .store(
+            key("app.example.test", 7, "/"),
+            HeaderMap::new(),
+            Bytes::from_static(b"old"),
+            fresh(),
+        )
+        .await;
+
+    assert!(cache.find(&key("app.example.test", 7, "/")).await.is_some());
+    assert!(cache.find(&key("app.example.test", 8, "/")).await.is_none());
+    assert!(cache
+        .find(&key("other.example.test", 7, "/"))
+        .await
+        .is_none());
+    assert!(cache
+        .find(&key("app.example.test", 7, "/?page=2"))
+        .await
+        .is_none());
+}
+
+/// A compressed copy is only ever found by a request that accepts it.
+#[tokio::test]
+async fn each_encoding_class_has_its_own_copy() {
+    let (cache, _jobs) = EdgeCache::new(DEFAULT_MEMORY_BYTES);
+    cache
+        .store(
+            CacheKey::new("app.example.test", Some(1), "/a.js", EncodingClass::BROWSER),
+            headers(&[("content-encoding", "br")]),
+            Bytes::from_static(b"compressed"),
+            fresh(),
+        )
+        .await;
+
+    let plain = CacheKey::new(
+        "app.example.test",
+        Some(1),
+        "/a.js",
+        EncodingClass::IDENTITY,
+    );
+    assert!(cache.find(&plain).await.is_none());
+}
+
+#[tokio::test]
+async fn a_matching_if_none_match_gets_304_without_a_body() {
+    let (cache, _jobs) = EdgeCache::new(DEFAULT_MEMORY_BYTES);
+    let key = key("app.example.test", 7, "/a.js");
+    cache
+        .store(
+            key.clone(),
+            headers(&[
+                ("content-type", "text/javascript"),
+                ("etag", "\"v1\""),
+                ("cache-control", "public, max-age=600"),
+            ]),
+            Bytes::from_static(b"console.log(1)"),
+            fresh(),
+        )
+        .await;
+    let found = cache.find(&key).await.expect("stored");
+
+    let response = found
+        .response
+        .respond(&headers(&[("if-none-match", "W/\"v1\"")]), CacheStatus::Hit);
+    assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
+    assert!(!response.headers().contains_key(header::CONTENT_LENGTH));
+    assert!(!response.headers().contains_key(header::CONTENT_TYPE));
+    assert_eq!(response.headers()[header::ETAG], "\"v1\"");
+    assert_eq!(
+        response.headers()[header::CACHE_CONTROL],
+        "public, max-age=600"
+    );
+    assert!(body_of(response).await.is_empty());
+
+    let other = found
+        .response
+        .respond(&headers(&[("if-none-match", "\"v2\"")]), CacheStatus::Hit);
+    assert_eq!(other.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_response_moves_from_fresh_to_stale_to_error_only_to_gone() {
+    let (cache, _jobs) = EdgeCache::new(DEFAULT_MEMORY_BYTES);
+    let store = |path: &'static str, lifetime: Lifetime| {
+        let cache = Arc::clone(&cache);
+        async move {
+            let key = key("app.example.test", 1, path);
+            cache
+                .store(
+                    key.clone(),
+                    HeaderMap::new(),
+                    Bytes::from_static(b"x"),
+                    lifetime,
+                )
+                .await;
+            cache.find(&key).await.map(|found| found.freshness)
+        }
+    };
+
+    assert_eq!(
+        store("/fresh", lifetime(HOUR, HOUR, HOUR)).await,
+        Some(Freshness::Fresh)
+    );
+    assert_eq!(
+        store("/stale", lifetime(Duration::ZERO, HOUR, HOUR)).await,
+        Some(Freshness::StaleWhileRevalidate)
+    );
+    assert_eq!(
+        store("/error", lifetime(Duration::ZERO, Duration::ZERO, HOUR)).await,
+        Some(Freshness::StaleIfError)
+    );
+    assert_eq!(
+        store(
+            "/gone",
+            lifetime(Duration::ZERO, Duration::ZERO, Duration::ZERO)
+        )
+        .await,
+        None
+    );
+}
+
+#[tokio::test]
+async fn a_body_over_the_object_limit_is_not_stored_and_is_counted() {
+    let (cache, _jobs) = EdgeCache::new(DEFAULT_MEMORY_BYTES);
+    let key = key("app.example.test", 1, "/big.bin");
+    cache
+        .store(
+            key.clone(),
+            HeaderMap::new(),
+            Bytes::from(vec![0u8; MAX_OBJECT_BYTES + 1]),
+            fresh(),
+        )
+        .await;
+
+    assert!(cache.find(&key).await.is_none());
+    let stats = cache.stats();
+    assert_eq!(stats.too_large, 1);
+    assert_eq!(stats.stored, 0);
+}
+
+/// The memory bound: what does not fit is evicted, not kept.
+#[tokio::test]
+async fn stored_bytes_never_exceed_the_capacity() {
+    let capacity = 64 * 1024;
+    let (cache, _jobs) = EdgeCache::new(capacity);
+    for index in 0..64 {
+        cache
+            .store(
+                key("app.example.test", 1, &format!("/chunk-{index}.js")),
+                HeaderMap::new(),
+                Bytes::from(vec![b'a'; 8 * 1024]),
+                fresh(),
+            )
+            .await;
+    }
+    cache.settle().await;
+
+    let stats = cache.stats();
+    assert_eq!(stats.stored, 64);
+    assert_eq!(stats.capacity_bytes, capacity);
+    assert!(stats.bytes <= capacity, "{} bytes held", stats.bytes);
+    assert!(stats.entries < 64, "{} entries held", stats.entries);
+}
+
+#[tokio::test]
+async fn a_cacheable_response_is_stored_once_the_client_has_received_it() {
+    let (cache, _jobs) = EdgeCache::new(DEFAULT_MEMORY_BYTES);
+    let key = key("app.example.test", 1, "/a.css");
+
+    let response = cache.observe(key.clone(), EncodingClass::BROWSER, cacheable("body{}"));
+    assert_eq!(response.headers()[CACHE_STATUS_HEADER], "MISS");
+    // Not stored before the body has gone out.
+    assert!(cache.find(&key).await.is_none());
+    assert_eq!(body_of(response).await, "body{}");
+
+    let found = cache.find(&key).await.expect("stored after the body ended");
+    let served = found.response.respond(&HeaderMap::new(), CacheStatus::Hit);
+    assert_eq!(served.headers()[CACHE_STATUS_HEADER], "HIT");
+    assert_eq!(body_of(served).await, "body{}");
+    assert_eq!(cache.stats().stored, 1);
+}
+
+#[tokio::test]
+async fn a_response_the_app_did_not_mark_for_a_shared_cache_passes_through_unstored() {
+    let (cache, _jobs) = EdgeCache::new(DEFAULT_MEMORY_BYTES);
+    for (index, cache_control) in ["private, max-age=600", "no-store", "max-age=600"]
+        .into_iter()
+        .enumerate()
+    {
+        let key = key("app.example.test", 1, &format!("/page-{index}"));
+        let mut response = Response::new(Body::from("personal"));
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static(cache_control),
+        );
+        let response = cache.observe(key.clone(), EncodingClass::BROWSER, response);
+        assert_eq!(body_of(response).await, "personal");
+        assert!(cache.find(&key).await.is_none(), "{cache_control}");
+    }
+    // No `Cache-Control` at all, and one that sets a cookie.
+    let bare = key("app.example.test", 1, "/bare");
+    let response = cache.observe(
+        bare.clone(),
+        EncodingClass::BROWSER,
+        Response::new(Body::from("x")),
+    );
+    body_of(response).await;
+    assert!(cache.find(&bare).await.is_none());
+
+    let cookie = key("app.example.test", 1, "/cookie");
+    let mut response = cacheable("x");
+    response
+        .headers_mut()
+        .insert(header::SET_COOKIE, HeaderValue::from_static("sid=1"));
+    body_of(cache.observe(cookie.clone(), EncodingClass::BROWSER, response)).await;
+    assert!(cache.find(&cookie).await.is_none());
+
+    let stats = cache.stats();
+    assert_eq!(stats.not_stored, 5);
+    assert_eq!(stats.stored, 0);
+}
+
+/// A cacheable response in two chunks that declares `length` bytes.
+fn declaring(length: usize) -> Response {
+    let chunks: Vec<Result<Bytes, std::io::Error>> = vec![
+        Ok(Bytes::from_static(b"half")),
+        Ok(Bytes::from_static(b"rest")),
+    ];
+    let mut response = Response::new(Body::from_stream(futures::stream::iter(chunks)));
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=600"),
+    );
+    response
+        .headers_mut()
+        .insert(header::CONTENT_LENGTH, HeaderValue::from(length));
+    response
+}
+
+/// An HTTP/1.1 server stops reading a body once it has sent the length the
+/// response declared, so the end of the stream is never asked for.
+#[tokio::test]
+async fn a_response_that_declares_its_length_is_stored_with_its_last_byte() {
+    use http_body_util::BodyExt;
+
+    let (cache, _jobs) = EdgeCache::new(DEFAULT_MEMORY_BYTES);
+    let key = key("app.example.test", 1, "/declared.js");
+    let response = cache.observe(key.clone(), EncodingClass::BROWSER, declaring(8));
+    let mut body = response.into_body();
+
+    let first = body.frame().await.expect("first chunk").expect("readable");
+    assert_eq!(first.into_data().expect("data"), "half");
+    assert!(cache.find(&key).await.is_none());
+    let second = body.frame().await.expect("second chunk").expect("readable");
+    assert_eq!(second.into_data().expect("data"), "rest");
+    drop(body);
+
+    let found = cache.find(&key).await.expect("stored with the last byte");
+    let served = found.response.respond(&HeaderMap::new(), CacheStatus::Hit);
+    assert_eq!(body_of(served).await, "halfrest");
+    assert_eq!(cache.stats().stored, 1);
+}
+
+#[tokio::test]
+async fn a_body_shorter_than_it_declared_is_never_stored() {
+    let (cache, _jobs) = EdgeCache::new(DEFAULT_MEMORY_BYTES);
+    let key = key("app.example.test", 1, "/cut.js");
+    let response = cache.observe(key.clone(), EncodingClass::BROWSER, declaring(20));
+
+    assert_eq!(body_of(response).await, "halfrest");
+    assert!(cache.find(&key).await.is_none());
+    assert_eq!(cache.stats().stored, 0);
+}
+
+#[tokio::test]
+async fn a_body_that_breaks_midway_is_passed_on_broken_and_never_stored() {
+    let (cache, _jobs) = EdgeCache::new(DEFAULT_MEMORY_BYTES);
+    let key = key("app.example.test", 1, "/broken.js");
+    let chunks: Vec<Result<Bytes, std::io::Error>> = vec![
+        Ok(Bytes::from_static(b"half")),
+        Err(std::io::Error::other("backend went away")),
+    ];
+    let mut response = Response::new(Body::from_stream(futures::stream::iter(chunks)));
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=600"),
+    );
+
+    let response = cache.observe(key.clone(), EncodingClass::BROWSER, response);
+    assert!(axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .is_err());
+    assert!(cache.find(&key).await.is_none());
+    assert_eq!(cache.stats().stored, 0);
+}
+
+#[tokio::test]
+async fn a_streamed_body_past_the_limit_reaches_the_client_whole_and_is_not_stored() {
+    let (cache, _jobs) = EdgeCache::new(DEFAULT_MEMORY_BYTES);
+    let key = key("app.example.test", 1, "/video.bin");
+    let chunk = Bytes::from(vec![7u8; 1024 * 1024]);
+    let count = MAX_OBJECT_BYTES / chunk.len() + 2;
+    let chunks: Vec<Result<Bytes, std::io::Error>> =
+        (0..count).map(|_| Ok(chunk.clone())).collect();
+    // No Content-Length: the size is only known as it streams.
+    let mut response = Response::new(Body::from_stream(futures::stream::iter(chunks)));
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=600"),
+    );
+
+    let response = cache.observe(key.clone(), EncodingClass::BROWSER, response);
+    assert_eq!(body_of(response).await.len(), count * chunk.len());
+    assert!(cache.find(&key).await.is_none());
+    assert_eq!(cache.stats().too_large, 1);
+}
+
+#[tokio::test]
+async fn a_declared_length_over_the_limit_is_never_copied() {
+    let (cache, _jobs) = EdgeCache::new(DEFAULT_MEMORY_BYTES);
+    let key = key("app.example.test", 1, "/declared.bin");
+    let mut response = cacheable("short, whatever it declares");
+    response.headers_mut().insert(
+        header::CONTENT_LENGTH,
+        HeaderValue::from(MAX_OBJECT_BYTES + 1),
+    );
+    body_of(cache.observe(key.clone(), EncodingClass::BROWSER, response)).await;
+    assert!(cache.find(&key).await.is_none());
+    assert_eq!(cache.stats().too_large, 1);
+}
+
+async fn stale_entry(cache: &EdgeCache, path: &str) -> Arc<StoredResponse> {
+    let key = key("app.example.test", 1, path);
+    cache
+        .store(
+            key.clone(),
+            HeaderMap::new(),
+            Bytes::from_static(b"old"),
+            lifetime(Duration::ZERO, HOUR, HOUR),
+        )
+        .await;
+    cache.find(&key).await.expect("stored").response
+}
+
+fn job(path: &str, backends: Vec<String>) -> FillJob {
+    FillJob::new(
+        "app.example.test",
+        Some(1),
+        path,
+        EncodingClass::BROWSER,
+        backends,
+    )
+}
+
+/// A stale entry under load asks for one refresh, not one per request.
+#[tokio::test]
+async fn a_stale_entry_is_queued_for_refresh_once() {
+    let (cache, mut jobs) = EdgeCache::new(DEFAULT_MEMORY_BYTES);
+    let stale = stale_entry(&cache, "/a.js").await;
+
+    assert!(cache.request_refresh(job("/a.js", Vec::new()), &stale));
+    assert!(!cache.request_refresh(job("/a.js", Vec::new()), &stale));
+    assert!(!cache.request_refresh(job("/a.js", Vec::new()), &stale));
+
+    assert_eq!(jobs.recv().await.expect("one job").path_and_query, "/a.js");
+    assert!(jobs.try_recv().is_err());
+    assert_eq!(cache.stats().refresh_dropped, 0);
+}
+
+/// Saturation: a refresh that does not fit the queue is dropped and
+/// counted, and the entry can ask again later.
+#[tokio::test]
+async fn a_full_refresh_queue_drops_and_counts_the_refresh() {
+    let (cache, mut jobs) = EdgeCache::new(DEFAULT_MEMORY_BYTES);
+    for index in 0..REFRESH_QUEUE {
+        let path = format!("/{index}.js");
+        let stale = stale_entry(&cache, &path).await;
+        assert!(cache.request_refresh(job(&path, Vec::new()), &stale));
+    }
+    let overflow = stale_entry(&cache, "/overflow.js").await;
+
+    assert!(!cache.request_refresh(job("/overflow.js", Vec::new()), &overflow));
+    assert_eq!(cache.stats().refresh_dropped, 1);
+
+    // Once there is room it is queued: the drop did not leave it marked.
+    jobs.recv().await.expect("drain one");
+    assert!(cache.request_refresh(job("/overflow.js", Vec::new()), &overflow));
+    assert_eq!(cache.stats().refresh_dropped, 1);
+}
+
+/// What the test backend saw, and what it answers.
+#[derive(Clone)]
+struct Backend {
+    requests: Arc<AtomicUsize>,
+    seen: Arc<parking_lot::Mutex<Vec<HeaderMap>>>,
+}
+
+async fn start_backend() -> (SocketAddr, Backend) {
+    let backend = Backend {
+        requests: Arc::new(AtomicUsize::new(0)),
+        seen: Arc::new(parking_lot::Mutex::new(Vec::new())),
+    };
+    let record = |State(backend): State<Backend>, headers: HeaderMap| {
+        backend.requests.fetch_add(1, Ordering::SeqCst);
+        backend.seen.lock().push(headers);
+    };
+    let app = axum::Router::new()
+        .route(
+            "/asset.js",
+            get(
+                move |state: State<Backend>, request_headers: HeaderMap| async move {
+                    record(state, request_headers);
+                    (
+                        [
+                            (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
+                            (header::CONTENT_TYPE, "text/javascript"),
+                        ],
+                        "export default 1",
+                    )
+                },
+            ),
+        )
+        .route(
+            "/account",
+            get(
+                move |state: State<Backend>, request_headers: HeaderMap| async move {
+                    record(state, request_headers);
+                    ([(header::CACHE_CONTROL, "private, no-store")], "personal")
+                },
+            ),
+        )
+        .route(
+            "/big.bin",
+            get(
+                move |state: State<Backend>, request_headers: HeaderMap| async move {
+                    record(state, request_headers);
+                    (
+                        [(header::CACHE_CONTROL, "public, max-age=600")],
+                        vec![0u8; MAX_OBJECT_BYTES + 1],
+                    )
+                },
+            ),
+        )
+        .route(
+            "/down",
+            get(
+                move |state: State<Backend>, request_headers: HeaderMap| async move {
+                    record(state, request_headers);
+                    StatusCode::BAD_GATEWAY
+                },
+            ),
+        )
+        .with_state(backend.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind test backend");
+    let address = listener.local_addr().expect("test backend address");
+    tokio::spawn(async move {
+        axum::serve(listener, app)
+            .await
+            .expect("serve test backend");
+    });
+    (address, backend)
+}
+
+/// A port nothing listens on.
+async fn closed_port() -> SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    listener.local_addr().expect("address")
+}
+
+#[tokio::test]
+async fn a_fill_stores_what_the_app_marks_cacheable_and_asks_as_the_host() {
+    let (address, backend) = start_backend().await;
+    let (cache, _jobs) = EdgeCache::new(DEFAULT_MEMORY_BYTES);
+    let client = reqwest::Client::new();
+
+    let outcome = cache
+        .fill(&client, &job("/asset.js", vec![address.to_string()]))
+        .await;
+
+    assert_eq!(outcome, FillOutcome::Stored);
+    let found = cache
+        .find(&key("app.example.test", 1, "/asset.js"))
+        .await
+        .expect("stored");
+    assert_eq!(found.freshness, Freshness::Fresh);
+    let served = found.response.respond(&HeaderMap::new(), CacheStatus::Hit);
+    assert_eq!(body_of(served).await, "export default 1");
+
+    let seen = backend.seen.lock();
+    assert_eq!(seen[0][header::HOST], "app.example.test");
+    assert_eq!(seen[0]["x-forwarded-host"], "app.example.test");
+    assert_eq!(seen[0]["x-forwarded-proto"], "https");
+    assert_eq!(seen[0]["x-temps-deployment-id"], "1");
+    // The same encodings every browser request of the class is sent with.
+    assert_eq!(seen[0][header::ACCEPT_ENCODING], "gzip, br");
+}
+
+#[tokio::test]
+async fn a_fill_does_not_store_what_the_app_keeps_private_or_what_is_too_large() {
+    let (address, _backend) = start_backend().await;
+    let (cache, _jobs) = EdgeCache::new(DEFAULT_MEMORY_BYTES);
+    let client = reqwest::Client::new();
+    let backends = vec![address.to_string()];
+
+    assert_eq!(
+        cache
+            .fill(&client, &job("/account", backends.clone()))
+            .await,
+        FillOutcome::NotStored(NotStored::Forbidden)
+    );
+    assert_eq!(
+        cache
+            .fill(&client, &job("/big.bin", backends.clone()))
+            .await,
+        FillOutcome::TooLarge
+    );
+    assert_eq!(
+        cache.fill(&client, &job("/missing", backends)).await,
+        FillOutcome::NotStored(NotStored::Status)
+    );
+    assert_eq!(cache.stats().stored, 0);
+    assert!(cache
+        .find(&key("app.example.test", 1, "/account"))
+        .await
+        .is_none());
+}
+
+#[tokio::test]
+async fn a_fill_moves_to_the_next_backend_and_reports_when_none_answers() {
+    let (address, backend) = start_backend().await;
+    let dead = closed_port().await;
+    let (cache, _jobs) = EdgeCache::new(DEFAULT_MEMORY_BYTES);
+    let client = reqwest::Client::new();
+
+    let outcome = cache
+        .fill(
+            &client,
+            &job("/asset.js", vec![dead.to_string(), address.to_string()]),
+        )
+        .await;
+    assert_eq!(outcome, FillOutcome::Stored);
+    assert_eq!(backend.requests.load(Ordering::SeqCst), 1);
+
+    assert_eq!(
+        cache
+            .fill(&client, &job("/asset.js", vec![dead.to_string()]))
+            .await,
+        FillOutcome::Unreachable
+    );
+    // A gateway error from the only backend is not an answer either.
+    assert_eq!(
+        cache
+            .fill(&client, &job("/down", vec![address.to_string()]))
+            .await,
+        FillOutcome::Unreachable
+    );
+    assert_eq!(
+        cache.fill(&client, &job("/asset.js", Vec::new())).await,
+        FillOutcome::Unreachable
+    );
+}
+
+#[tokio::test]
+async fn the_refresh_worker_replaces_a_stale_entry_and_stops_when_told() {
+    let (address, _backend) = start_backend().await;
+    let (cache, jobs) = EdgeCache::new(DEFAULT_MEMORY_BYTES);
+    let stop = Arc::new(tokio::sync::Notify::new());
+    let worker = tokio::spawn(run_refresh_worker(
+        Arc::clone(&cache),
+        reqwest::Client::new(),
+        jobs,
+        Arc::clone(&stop),
+    ));
+    let stale = stale_entry(&cache, "/asset.js").await;
+    let key = key("app.example.test", 1, "/asset.js");
+
+    assert!(cache.request_refresh(job("/asset.js", vec![address.to_string()]), &stale));
+    let refreshed = async {
+        loop {
+            if let Some(found) = cache.find(&key).await {
+                if found.freshness == Freshness::Fresh {
+                    return found;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let found = tokio::time::timeout(Duration::from_secs(10), refreshed)
+        .await
+        .expect("refreshed in time");
+    let served = found.response.respond(&HeaderMap::new(), CacheStatus::Hit);
+    assert_eq!(body_of(served).await, "export default 1");
+
+    stop.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), worker)
+        .await
+        .expect("worker stopped")
+        .expect("worker did not panic");
+}
+
+/// A refresh that fails leaves the stale copy in place and lets a later
+/// request ask again.
+#[tokio::test]
+async fn a_failed_refresh_keeps_the_stale_copy_and_can_be_asked_again() {
+    let dead = closed_port().await;
+    let (cache, mut jobs) = EdgeCache::new(DEFAULT_MEMORY_BYTES);
+    let stale = stale_entry(&cache, "/a.js").await;
+
+    assert!(cache.request_refresh(job("/a.js", vec![dead.to_string()]), &stale));
+    let queued = jobs.recv().await.expect("queued");
+    assert_eq!(
+        cache.fill(&reqwest::Client::new(), &queued).await,
+        FillOutcome::Unreachable
+    );
+
+    let found = cache
+        .find(&key("app.example.test", 1, "/a.js"))
+        .await
+        .expect("still stored");
+    assert_eq!(found.freshness, Freshness::StaleWhileRevalidate);
+    assert!(cache.request_refresh(job("/a.js", vec![dead.to_string()]), &stale));
+}
+
+mod prewarm {
+    use super::*;
+    use crate::edge_cache::prewarm::{pass, PassReport, PrewarmConfig, Warmed};
+    use crate::route_store::{PublicIngressSnapshot, RouteBackend, RouteEntry, RouteStore};
+    use temps_core::worker_ingress::{PrewarmAsset, PrewarmManifest};
+
+    fn route(host: &str, deployment_id: i32, backend: SocketAddr) -> RouteEntry {
+        RouteEntry {
+            host: host.to_string(),
+            backends: vec![RouteBackend {
+                address: backend.to_string(),
+                container_id: None,
+                container_name: None,
+            }],
+            deployment_id: Some(deployment_id),
+            project_id: Some(1),
+            environment_id: Some(1),
+            gate: None,
+            shield: None,
+            allowed_callers: Vec::new(),
+            allowed_sandboxes: Vec::new(),
+        }
+    }
+
+    /// A control plane that serves manifests, counting the requests and
+    /// checking the node's token.
+    async fn start_control_plane(
+        manifests: Vec<PrewarmManifest>,
+        failing: bool,
+    ) -> (String, Arc<AtomicUsize>) {
+        let requests = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&requests);
+        let app = axum::Router::new().route(
+            "/api/internal/nodes/{node_id}/ingress/prewarm/{deployment_id}",
+            get(
+                move |axum::extract::Path((node_id, deployment_id)): axum::extract::Path<(
+                    i32,
+                    i32,
+                )>,
+                      headers: HeaderMap| {
+                    let manifests = manifests.clone();
+                    let counter = Arc::clone(&counter);
+                    async move {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        if failing {
+                            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                        }
+                        if node_id != 5 || headers[header::AUTHORIZATION] != "Bearer node-token" {
+                            return StatusCode::UNAUTHORIZED.into_response();
+                        }
+                        match manifests
+                            .iter()
+                            .find(|manifest| manifest.deployment_id == deployment_id)
+                        {
+                            Some(manifest) => axum::Json(manifest.clone()).into_response(),
+                            None => StatusCode::NOT_FOUND.into_response(),
+                        }
+                    }
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test control plane");
+        let address = listener.local_addr().expect("address");
+        tokio::spawn(async move {
+            axum::serve(listener, app)
+                .await
+                .expect("serve test control plane");
+        });
+        (format!("http://{address}"), requests)
+    }
+
+    use axum::response::IntoResponse;
+
+    fn config(control_plane_url: String) -> PrewarmConfig {
+        PrewarmConfig {
+            control_plane_url,
+            client: reqwest::Client::new(),
+            node_id: 5,
+            node_token: "node-token".to_string(),
+        }
+    }
+
+    fn store_with(
+        dir: &tempfile::TempDir,
+        routes: Vec<RouteEntry>,
+        edge_cache: bool,
+    ) -> Arc<RouteStore> {
+        let store = Arc::new(RouteStore::new(dir.path().join("routes.json")));
+        store.apply_public_snapshot(PublicIngressSnapshot {
+            enabled: true,
+            routes,
+            edge_cache,
+            ..PublicIngressSnapshot::default()
+        });
+        store
+    }
+
+    fn manifest(deployment_id: i32, paths: &[&str]) -> PrewarmManifest {
+        PrewarmManifest {
+            deployment_id,
+            assets: paths
+                .iter()
+                .map(|path| PrewarmAsset {
+                    path: (*path).to_string(),
+                    size_bytes: 16,
+                })
+                .collect(),
+            truncated: false,
+        }
+    }
+
+    /// The premise of pre-warming: the first visitor after a deploy finds
+    /// the deployment's assets already stored, and a second pass fetches
+    /// nothing again.
+    #[tokio::test]
+    async fn a_new_deployment_is_warmed_once_before_anyone_asks() {
+        let (backend_address, backend) = start_backend().await;
+        let (control_plane, manifest_requests) = start_control_plane(
+            vec![manifest(41, &["/asset.js", "/account", "/missing.js"])],
+            false,
+        )
+        .await;
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let store = store_with(
+            &dir,
+            vec![
+                route("app.example.test", 41, backend_address),
+                route("www.example.test", 41, backend_address),
+            ],
+            true,
+        );
+        let (cache, _jobs) = EdgeCache::new(DEFAULT_MEMORY_BYTES);
+        let client = reqwest::Client::new();
+        let config = config(control_plane);
+        let mut warmed = Warmed::default();
+
+        let report = pass(&cache, &store, &client, &config, &mut warmed).await;
+
+        assert_eq!(
+            report,
+            PassReport {
+                hosts_warmed: 2,
+                hosts_waiting: 0,
+                // `/asset.js` for each host; `/account` is private and
+                // `/missing.js` is a 404.
+                stored: 2,
+                failed: 4,
+            }
+        );
+        // One manifest for the deployment, however many hosts share it.
+        assert_eq!(manifest_requests.load(Ordering::SeqCst), 1);
+        for host in ["app.example.test", "www.example.test"] {
+            let found = cache
+                .find(&CacheKey::new(
+                    host,
+                    Some(41),
+                    "/asset.js",
+                    EncodingClass::BROWSER,
+                ))
+                .await;
+            assert!(found.is_some(), "{host} was not warmed");
+        }
+        let stats = cache.stats();
+        assert_eq!(stats.prewarmed, 2);
+        assert_eq!(stats.prewarm_failed, 4);
+
+        let requests_after_first = backend.requests.load(Ordering::SeqCst);
+        let again = pass(&cache, &store, &client, &config, &mut warmed).await;
+        assert_eq!(again, PassReport::default());
+        assert_eq!(
+            backend.requests.load(Ordering::SeqCst),
+            requests_after_first
+        );
+        assert_eq!(manifest_requests.load(Ordering::SeqCst), 1);
+
+        // The next deployment of the same host is warmed in turn.
+        store.apply_public_snapshot(PublicIngressSnapshot {
+            enabled: true,
+            routes: vec![route("app.example.test", 42, backend_address)],
+            edge_cache: true,
+            ..PublicIngressSnapshot::default()
+        });
+        let next = pass(&cache, &store, &client, &config, &mut warmed).await;
+        // No manifest recorded for 42: nothing to fetch, and not retried.
+        assert_eq!(next.hosts_warmed, 1);
+        assert_eq!(next.stored, 0);
+        assert_eq!(manifest_requests.load(Ordering::SeqCst), 2);
+        let settled = pass(&cache, &store, &client, &config, &mut warmed).await;
+        assert_eq!(settled, PassReport::default());
+    }
+
+    #[tokio::test]
+    async fn a_manifest_that_cannot_be_fetched_is_tried_again_on_the_next_pass() {
+        let (backend_address, backend) = start_backend().await;
+        let (control_plane, manifest_requests) = start_control_plane(Vec::new(), true).await;
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let store = store_with(
+            &dir,
+            vec![route("app.example.test", 41, backend_address)],
+            true,
+        );
+        let (cache, _jobs) = EdgeCache::new(DEFAULT_MEMORY_BYTES);
+        let client = reqwest::Client::new();
+        let config = config(control_plane);
+        let mut warmed = Warmed::default();
+
+        for attempt in 1..=2 {
+            let report = pass(&cache, &store, &client, &config, &mut warmed).await;
+            assert_eq!(
+                report,
+                PassReport {
+                    hosts_warmed: 0,
+                    hosts_waiting: 1,
+                    stored: 0,
+                    failed: 0,
+                }
+            );
+            assert_eq!(manifest_requests.load(Ordering::SeqCst), attempt);
+        }
+        assert_eq!(backend.requests.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_control_plane_that_does_not_answer_is_asked_once_per_pass() {
+        let (backend_address, backend) = start_backend().await;
+        let (control_plane, manifest_requests) = start_control_plane(Vec::new(), true).await;
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let store = store_with(
+            &dir,
+            vec![
+                route("app.example.test", 41, backend_address),
+                route("other.example.test", 42, backend_address),
+                route("third.example.test", 43, backend_address),
+            ],
+            true,
+        );
+        let (cache, _jobs) = EdgeCache::new(DEFAULT_MEMORY_BYTES);
+        let mut warmed = Warmed::default();
+
+        let report = pass(
+            &cache,
+            &store,
+            &reqwest::Client::new(),
+            &config(control_plane),
+            &mut warmed,
+        )
+        .await;
+
+        assert_eq!(
+            report,
+            PassReport {
+                hosts_warmed: 0,
+                hosts_waiting: 3,
+                stored: 0,
+                failed: 0,
+            }
+        );
+        assert_eq!(manifest_requests.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.requests.load(Ordering::SeqCst), 0);
+    }
+
+    /// Off unless the control plane turns it on: a worker that is not an
+    /// edge asks for nothing and fetches nothing.
+    #[tokio::test]
+    async fn nothing_is_warmed_while_the_cache_is_off() {
+        let (backend_address, backend) = start_backend().await;
+        let (control_plane, manifest_requests) =
+            start_control_plane(vec![manifest(41, &["/asset.js"])], false).await;
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let store = store_with(
+            &dir,
+            vec![route("app.example.test", 41, backend_address)],
+            false,
+        );
+        let (cache, _jobs) = EdgeCache::new(DEFAULT_MEMORY_BYTES);
+        let mut warmed = Warmed::default();
+
+        let report = pass(
+            &cache,
+            &store,
+            &reqwest::Client::new(),
+            &config(control_plane),
+            &mut warmed,
+        )
+        .await;
+
+        assert_eq!(report, PassReport::default());
+        assert_eq!(manifest_requests.load(Ordering::SeqCst), 0);
+        assert_eq!(backend.requests.load(Ordering::SeqCst), 0);
+    }
+
+    /// A manifest answered for another deployment is refused, not warmed
+    /// under the wrong key.
+    #[tokio::test]
+    async fn a_manifest_for_another_deployment_is_refused() {
+        let (backend_address, backend) = start_backend().await;
+        let app =
+            axum::Router::new().fallback(|| async { axum::Json(manifest(999, &["/asset.js"])) });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("address");
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("serve");
+        });
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let store = store_with(
+            &dir,
+            vec![route("app.example.test", 41, backend_address)],
+            true,
+        );
+        let (cache, _jobs) = EdgeCache::new(DEFAULT_MEMORY_BYTES);
+        let mut warmed = Warmed::default();
+
+        let report = pass(
+            &cache,
+            &store,
+            &reqwest::Client::new(),
+            &config(format!("http://{address}")),
+            &mut warmed,
+        )
+        .await;
+
+        assert_eq!(report.hosts_warmed, 0);
+        assert_eq!(report.hosts_waiting, 1);
+        assert_eq!(backend.requests.load(Ordering::SeqCst), 0);
+    }
+}

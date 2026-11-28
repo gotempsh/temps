@@ -257,6 +257,9 @@ struct ProxyState {
     /// private listener, for `tailnet_users` addresses. `None` elsewhere,
     /// and a `tailnet_users` route without it admits nobody.
     tailnet: Option<Arc<crate::tailnet_identity::TailnetIdentity>>,
+    /// The edge cache (ADR-119 D3): on the direct public listeners only,
+    /// and used only while the route snapshot turns it on.
+    cache: Option<Arc<crate::edge_cache::EdgeCache>>,
 }
 
 /// The tailnet login an admitted `tailnet_users` request is from (ADR 065
@@ -385,6 +388,7 @@ pub(crate) async fn spawn(
         acme_relay: Arc::new(AcmeRelayState::new()),
         serve: None,
         tailnet: None,
+        cache: None,
     });
     let app = axum::Router::new().fallback(handle).with_state(state);
 
@@ -832,13 +836,22 @@ async fn handle(State(state): State<Arc<ProxyState>>, mut req: Request) -> Respo
                 }
             }
         }
-        if entry.backends.is_empty() {
-            return error_body(StatusCode::SERVICE_UNAVAILABLE, "no live backends");
-        }
-        let mut response = if is_upgrade_request(req.headers()) {
-            proxy_upgrade(&entry, req, state.forwarded_proto, false).await
-        } else {
-            proxy_with_retries(&state, &entry, req).await
+        // The edge cache (ADR-119 D3): after Shield, and never for a
+        // signed-in address, whose responses are for one visitor.
+        let cache = state.cache.as_ref().filter(|_| {
+            entry.gate.is_none()
+                && crate::edge_cache::policy::request_is_candidate(req.method(), req.headers())
+                && state.store.edge_cache_enabled()
+        });
+        let mut response = match cache {
+            Some(cache) => cached_or_forward(&state, cache, &host, &entry, req).await,
+            None if entry.backends.is_empty() => {
+                return error_body(StatusCode::SERVICE_UNAVAILABLE, "no live backends");
+            }
+            None if is_upgrade_request(req.headers()) => {
+                proxy_upgrade(&entry, req, state.forwarded_proto, false).await
+            }
+            None => proxy_with_retries(&state, &entry, req).await,
         };
         if let Some(applied) = shielded {
             applied.record_status(response.status());
@@ -934,6 +947,99 @@ async fn handle(State(state): State<Arc<ProxyState>>, mut req: Request) -> Respo
     proxy_with_retries(&state, &entry, req).await
 }
 
+/// Answer a cacheable request of an open public route (ADR-119 D3): from
+/// the cache when a usable copy is stored, from a backend otherwise, with
+/// the response stored on its way out when the app marked it for a shared
+/// cache. A stored copy also answers when no backend can.
+async fn cached_or_forward(
+    state: &ProxyState,
+    cache: &Arc<crate::edge_cache::EdgeCache>,
+    host: &str,
+    entry: &RouteEntry,
+    mut req: Request,
+) -> Response {
+    use crate::edge_cache::{CacheKey, CacheStatus, EncodingClass, FillJob, Freshness};
+
+    let class = EncodingClass::from_request(req.headers());
+    let key = {
+        let path_and_query = req
+            .uri()
+            .path_and_query()
+            .map(|pq| pq.as_str())
+            .unwrap_or(req.uri().path());
+        CacheKey::new(host, entry.deployment_id, path_and_query, class)
+    };
+    let found = cache.find(&key).await;
+    if let Some(found) = &found {
+        match found.freshness {
+            Freshness::Fresh => {
+                cache.count(CacheStatus::Hit);
+                return found.response.respond(req.headers(), CacheStatus::Hit);
+            }
+            Freshness::StaleWhileRevalidate => {
+                if !entry.backends.is_empty() {
+                    let path_and_query = req
+                        .uri()
+                        .path_and_query()
+                        .map(|pq| pq.as_str())
+                        .unwrap_or(req.uri().path());
+                    cache.request_refresh(
+                        FillJob::new(
+                            host,
+                            entry.deployment_id,
+                            path_and_query,
+                            class,
+                            entry
+                                .backends
+                                .iter()
+                                .map(|backend| backend.address.clone())
+                                .collect(),
+                        ),
+                        &found.response,
+                    );
+                }
+                cache.count(CacheStatus::Stale);
+                return found.response.respond(req.headers(), CacheStatus::Stale);
+            }
+            // Only when the backend cannot answer, below.
+            Freshness::StaleIfError => {}
+        }
+    }
+    let stale = |found: crate::edge_cache::Found, headers: &HeaderMap| {
+        cache.count(CacheStatus::StaleError);
+        found.response.respond(headers, CacheStatus::StaleError)
+    };
+    if entry.backends.is_empty() {
+        return match found {
+            Some(found) => stale(found, req.headers()),
+            None => error_body(StatusCode::SERVICE_UNAVAILABLE, "no live backends"),
+        };
+    }
+    // Every request of one class asks the backend for the same encodings,
+    // so the stored copy fits all of them.
+    req.headers_mut().insert(
+        axum::http::header::ACCEPT_ENCODING,
+        HeaderValue::from_static(class.upstream_accept_encoding().unwrap_or("identity")),
+    );
+    // Kept only when a stored copy could still answer for a failed backend.
+    let conditional = found.as_ref().map(|_| {
+        let mut headers = HeaderMap::new();
+        if let Some(value) = req.headers().get(axum::http::header::IF_NONE_MATCH) {
+            headers.insert(axum::http::header::IF_NONE_MATCH, value.clone());
+        }
+        headers
+    });
+    let response = proxy_with_retries(state, entry, req).await;
+    // RFC 5861 §4: the statuses a stored response may stand in for.
+    if matches!(response.status().as_u16(), 500 | 502 | 503 | 504) {
+        if let (Some(found), Some(headers)) = (found, conditional) {
+            return stale(found, &headers);
+        }
+    }
+    cache.count(CacheStatus::Miss);
+    cache.observe(key, class, response)
+}
+
 /// Bind the public HTTP listener, accepting port zero for integration tests.
 /// Only exact hosts present in the authenticated public snapshot are served.
 pub async fn spawn_public_http(
@@ -943,7 +1049,7 @@ pub async fn spawn_public_http(
 ) -> std::io::Result<SocketAddr> {
     let listener = TcpListener::bind(address).await?;
     let bound = listener.local_addr()?;
-    let app = public_router(store, "http", None)?;
+    let app = public_router(store, "http", None, None)?;
     tokio::spawn(async move {
         let server = axum::serve(
             listener,
@@ -959,12 +1065,15 @@ pub async fn spawn_public_http(
     Ok(bound)
 }
 
+/// `cache` is the edge cache this listener serves from and fills (ADR-119
+/// D3); `None` for a listener that never caches.
 pub(crate) fn public_router(
     store: SharedRouteStore,
     forwarded_proto: &'static str,
     acme: Option<PublicAcmeConfig>,
+    cache: Option<Arc<crate::edge_cache::EdgeCache>>,
 ) -> std::io::Result<axum::Router> {
-    public_router_with(store, forwarded_proto, acme, true, false)
+    public_router_with(store, forwarded_proto, acme, true, false, cache)
 }
 
 /// The private listener's router (ADR 064 D5): no ACME relay (a private
@@ -974,7 +1083,18 @@ pub(crate) fn private_router(
     forwarded_proto: &'static str,
     tailnet: Option<Arc<crate::tailnet_identity::TailnetIdentity>>,
 ) -> std::io::Result<axum::Router> {
-    router_with(store, forwarded_proto, None, true, true, false, tailnet)
+    router_with(
+        store,
+        RouterOptions {
+            forwarded_proto,
+            acme: None,
+            require_sni: true,
+            private_mode: true,
+            tunnel_origin: false,
+            tailnet,
+            cache: None,
+        },
+    )
 }
 
 /// The headers a tunnel origin trusts from its loopback connector. The
@@ -1046,7 +1166,7 @@ pub async fn spawn_tunnel_origin(
     }
     let listener = TcpListener::bind(address).await?;
     let bound = listener.local_addr()?;
-    let app = public_router_with(store, "https", None, false, true)?.layer(
+    let app = public_router_with(store, "https", None, false, true, None)?.layer(
         axum::middleware::from_fn(move |mut req: Request, next: axum::middleware::Next| {
             let trusted = headers.load_full();
             async move {
@@ -1140,6 +1260,7 @@ pub async fn spawn_serve_socket(
         acme_relay: Arc::new(AcmeRelayState::new()),
         serve: Some(socket),
         tailnet: Some(tailnet),
+        cache: None,
     });
     let app = crate::worker_metrics::recorded(
         axum::Router::new().fallback(handle).with_state(state),
@@ -1161,27 +1282,34 @@ fn public_router_with(
     acme: Option<PublicAcmeConfig>,
     require_sni: bool,
     tunnel_origin: bool,
+    cache: Option<Arc<crate::edge_cache::EdgeCache>>,
 ) -> std::io::Result<axum::Router> {
     router_with(
         store,
-        forwarded_proto,
-        acme,
-        require_sni,
-        false,
-        tunnel_origin,
-        None,
+        RouterOptions {
+            forwarded_proto,
+            acme,
+            require_sni,
+            private_mode: false,
+            tunnel_origin,
+            tailnet: None,
+            cache,
+        },
     )
 }
 
-fn router_with(
-    store: SharedRouteStore,
+/// What tells one public-snapshot listener from another.
+struct RouterOptions {
     forwarded_proto: &'static str,
     acme: Option<PublicAcmeConfig>,
     require_sni: bool,
     private_mode: bool,
     tunnel_origin: bool,
     tailnet: Option<Arc<crate::tailnet_identity::TailnetIdentity>>,
-) -> std::io::Result<axum::Router> {
+    cache: Option<Arc<crate::edge_cache::EdgeCache>>,
+}
+
+fn router_with(store: SharedRouteStore, options: RouterOptions) -> std::io::Result<axum::Router> {
     let client = reqwest::Client::builder()
         .connect_timeout(UPSTREAM_TIMEOUT)
         // Reqwest applies this between successful reads, rather than to the
@@ -1199,14 +1327,15 @@ fn router_with(
         inspection_concurrency: Arc::new(Semaphore::new(1)),
         caller_identities: Arc::new(RwLock::new(CallerIdentitySnapshot::new(HashMap::new()))),
         public_mode: true,
-        private_mode,
-        forwarded_proto,
-        require_sni,
-        tunnel_origin,
-        acme,
+        private_mode: options.private_mode,
+        forwarded_proto: options.forwarded_proto,
+        require_sni: options.require_sni,
+        tunnel_origin: options.tunnel_origin,
+        acme: options.acme,
         acme_relay: Arc::new(AcmeRelayState::new()),
         serve: None,
-        tailnet,
+        tailnet: options.tailnet,
+        cache: options.cache,
     });
     // ADR 061: public edge traffic is counted like the control plane's proxy.
     Ok(crate::worker_metrics::recorded(
@@ -2292,7 +2421,11 @@ async fn forward_once(
 /// name, so a sign-in setting several cookies would reach the browser with
 /// the last one alone (#2043). `keep_hop_by_hop` is for a 101, whose
 /// `Connection` and `Upgrade` the client needs.
-fn relay_response_headers(upstream: &HeaderMap, out: &mut HeaderMap, keep_hop_by_hop: bool) {
+pub(crate) fn relay_response_headers(
+    upstream: &HeaderMap,
+    out: &mut HeaderMap,
+    keep_hop_by_hop: bool,
+) {
     for (name, value) in upstream {
         if (!keep_hop_by_hop && HOP_BY_HOP.contains(&name.as_str())) || !app_may_send(name) {
             continue;
@@ -2561,6 +2694,7 @@ mod tests {
             acme_relay: Arc::new(AcmeRelayState::new()),
             serve: None,
             tailnet: None,
+            cache: None,
         });
         (dir, state)
     }

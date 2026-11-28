@@ -39,6 +39,8 @@ use rustls::sign::CertifiedKey;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 
+use crate::edge_cache::prewarm::PrewarmTarget;
+
 /// One backend reachable for a host. `address` is the dial-as-is form
 /// produced on the CP — overlay IP for same-node containers, underlay
 /// IP + published port for cross-node, etc. The agent does not parse
@@ -140,6 +142,16 @@ pub struct PublicIngressSnapshot {
     /// Shield on workers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shield: Option<temps_core::worker_shield::ShieldRef>,
+    /// How long these routes may be served without hearing from the control
+    /// plane again (ADR-119 D4). `None`, from a control plane that predates
+    /// it, is the old five minutes. Kept in `routes.json`, so a restart
+    /// during an outage honours the same lease.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_secs: Option<u64>,
+    /// Whether this node keeps a shared HTTP cache in front of its public
+    /// routes (ADR-119 D3). The control plane turns it on for edge nodes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub edge_cache: bool,
 }
 
 /// Where a `tailnet_users` Serve socket sends requests, and who it admits.
@@ -332,6 +344,12 @@ pub struct RouteStore {
     public_tls_private_key: RwLock<Option<String>>,
     public_tls_keys: ArcSwap<HashMap<String, Arc<CertifiedKey>>>,
     public_ingress_expires_at: AtomicI64,
+    /// The snapshot turned the edge cache on (ADR-119 D3).
+    edge_cache: AtomicBool,
+    /// What pre-warming would fetch now, and a counter that moves when it
+    /// changes, so the pre-warm task wakes only for a new deployment.
+    prewarm_targets: parking_lot::Mutex<Arc<Vec<PrewarmTarget>>>,
+    prewarm_changed: tokio::sync::watch::Sender<u64>,
     snapshot_path: PathBuf,
     /// Shield on this worker's public ingress (ADR 066, D10, I5): the
     /// loaded snapshot, the challenge gate and each route's settings.
@@ -354,6 +372,9 @@ impl RouteStore {
             public_tls_private_key: RwLock::new(None),
             public_tls_keys: ArcSwap::from_pointee(HashMap::new()),
             public_ingress_expires_at: AtomicI64::new(0),
+            edge_cache: AtomicBool::new(false),
+            prewarm_targets: parking_lot::Mutex::new(Arc::new(Vec::new())),
+            prewarm_changed: tokio::sync::watch::channel(0).0,
             shield: Arc::new(crate::shield::WorkerShield::new(
                 snapshot_path.with_file_name(crate::shield::SNAPSHOT_FILE),
             )),
@@ -418,12 +439,33 @@ impl RouteStore {
         self.rebuild_public_tls_keys(&snapshot);
         self.public_enabled
             .store(snapshot.enabled, Ordering::Release);
+        let lease = lease_secs(&snapshot);
         *self.public_ingress.write() = snapshot;
         self.public_ingress_expires_at.store(
-            chrono::Utc::now().timestamp().saturating_add(300),
+            chrono::Utc::now().timestamp().saturating_add(lease),
             Ordering::Release,
         );
         self.persist_current();
+    }
+
+    /// Whether this node caches responses of its public routes.
+    pub fn edge_cache_enabled(&self) -> bool {
+        self.edge_cache.load(Ordering::Acquire)
+            && self.public_enabled.load(Ordering::Acquire)
+            && self.public_ingress_authorized()
+    }
+
+    /// The hosts pre-warming covers and where each points now: open public
+    /// routes with a deployment and a backend. Signed-in routes are never
+    /// cached, so never warmed.
+    pub fn prewarm_targets(&self) -> Arc<Vec<PrewarmTarget>> {
+        Arc::clone(&self.prewarm_targets.lock())
+    }
+
+    /// A receiver that changes whenever [`Self::prewarm_targets`] does, or
+    /// the cache is switched on or off.
+    pub fn subscribe_prewarm(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.prewarm_changed.subscribe()
     }
 
     pub fn public_ingress_snapshot(&self) -> PublicIngressSnapshot {
@@ -649,8 +691,11 @@ impl RouteStore {
         *self.container_identities.write() = container_identities;
         *self.generation.write() = snap.generation;
         let now = chrono::Utc::now().timestamp();
+        // Never later than a lease granted now would end: a file with a
+        // far-future expiry does not extend what the control plane allowed.
         let valid_expiry = snap.public_ingress_expires_at > now
-            && snap.public_ingress_expires_at <= now.saturating_add(300);
+            && snap.public_ingress_expires_at
+                <= now.saturating_add(lease_secs(&snap.public_ingress));
         let mut public_ingress = PublicIngressSnapshot {
             enabled: snap.public_ingress.enabled && valid_expiry,
             ..snap.public_ingress
@@ -785,7 +830,41 @@ impl RouteStore {
         // Settings before routes: a route that just gained Shield is never
         // found without them.
         self.shield.set_routes(policies, snapshot.shield);
+        let cache_on = snapshot.enabled && snapshot.edge_cache;
+        let mut targets: Vec<PrewarmTarget> = if cache_on {
+            public_routes
+                .iter()
+                .filter(|(_, route)| route.gate.is_none() && !route.backends.is_empty())
+                .filter_map(|(host, route)| {
+                    Some(PrewarmTarget {
+                        host: host.clone(),
+                        deployment_id: route.deployment_id?,
+                        backends: route
+                            .backends
+                            .iter()
+                            .map(|backend| backend.address.clone())
+                            .collect(),
+                    })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        targets.sort_by(|a, b| a.host.cmp(&b.host));
         self.public_routes.store(Arc::new(public_routes));
+        let was_on = self.edge_cache.swap(cache_on, Ordering::AcqRel);
+        let changed = {
+            let mut current = self.prewarm_targets.lock();
+            if **current == targets {
+                false
+            } else {
+                *current = Arc::new(targets);
+                true
+            }
+        };
+        if changed || was_on != cache_on {
+            self.prewarm_changed.send_modify(|revision| *revision += 1);
+        }
         *self.public_certificates.write() = snapshot.certificates.as_ref().map(|certificates| {
             (
                 certificates.ephemeral_public_key.clone(),
@@ -838,6 +917,15 @@ impl RouteStore {
         }
         self.public_tls_keys.store(Arc::new(prepared));
     }
+}
+
+/// The lease of a snapshot, in seconds, within the bounds every agent
+/// applies whatever the control plane sent.
+fn lease_secs(snapshot: &PublicIngressSnapshot) -> i64 {
+    i64::try_from(temps_core::worker_ingress::effective_ingress_lease_secs(
+        snapshot.lease_secs,
+    ))
+    .unwrap_or(i64::MAX)
 }
 
 fn decrypt_certified_key(
@@ -1326,6 +1414,172 @@ mod tests {
         );
     }
 
+    /// The lease `routes.json` records, and the file as JSON to rewrite.
+    fn persisted(path: &std::path::Path) -> serde_json::Value {
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    fn leased_snapshot(lease_secs: Option<u64>) -> PublicIngressSnapshot {
+        PublicIngressSnapshot {
+            enabled: true,
+            routes: vec![entry("app.example.test", "10.0.0.1:80")],
+            lease_secs,
+            ..PublicIngressSnapshot::default()
+        }
+    }
+
+    #[test]
+    fn a_snapshot_without_a_lease_is_served_for_five_minutes() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("routes.json");
+        let store = RouteStore::new(path.clone());
+        let before = chrono::Utc::now().timestamp();
+        store.apply_public_snapshot(leased_snapshot(None));
+
+        let expiry = persisted(&path)["public_ingress_expires_at"]
+            .as_i64()
+            .unwrap();
+        assert!((before + 300..=before + 302).contains(&expiry), "{expiry}");
+    }
+
+    #[test]
+    fn the_control_planes_lease_decides_how_long_routes_are_served() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("routes.json");
+        let store = RouteStore::new(path.clone());
+        let week = temps_core::worker_ingress::INGRESS_LEASE_SECS;
+        let before = chrono::Utc::now().timestamp();
+        store.apply_public_snapshot(leased_snapshot(Some(week)));
+
+        let on_disk = persisted(&path);
+        let expiry = on_disk["public_ingress_expires_at"].as_i64().unwrap();
+        let week = i64::try_from(week).unwrap();
+        assert!((before + week..=before + week + 2).contains(&expiry));
+        // The lease travels with the snapshot, so a restart can check it.
+        assert_eq!(on_disk["public_ingress"]["lease_secs"], week);
+    }
+
+    #[test]
+    fn a_lease_longer_than_the_agent_accepts_is_cut_to_thirty_days() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("routes.json");
+        let store = RouteStore::new(path.clone());
+        let before = chrono::Utc::now().timestamp();
+        store.apply_public_snapshot(leased_snapshot(Some(u64::MAX)));
+
+        let expiry = persisted(&path)["public_ingress_expires_at"]
+            .as_i64()
+            .unwrap();
+        let most = i64::try_from(temps_core::worker_ingress::MAX_INGRESS_LEASE_SECS).unwrap();
+        assert!((before + most..=before + most + 2).contains(&expiry));
+    }
+
+    /// Restart with `routes.json` rewritten so the lease ends `ends_in`
+    /// seconds from now, and report whether the route is still served.
+    fn served_after_restart(lease_secs: Option<u64>, ends_in: i64) -> bool {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("routes.json");
+        RouteStore::new(path.clone()).apply_public_snapshot(leased_snapshot(lease_secs));
+        let mut on_disk = persisted(&path);
+        on_disk["public_ingress_expires_at"] =
+            serde_json::json!(chrono::Utc::now().timestamp() + ends_in);
+        std::fs::write(&path, on_disk.to_string()).unwrap();
+
+        let restarted = RouteStore::new(path);
+        restarted.load_from_disk();
+        restarted.lookup_public("app.example.test").is_some()
+    }
+
+    #[test]
+    fn a_restart_during_an_outage_keeps_serving_within_the_lease() {
+        let week = temps_core::worker_ingress::INGRESS_LEASE_SECS;
+        let day = 24 * 60 * 60;
+        // Three days into a week-long lease, the control plane unreachable.
+        assert!(served_after_restart(Some(week), 4 * day));
+    }
+
+    #[test]
+    fn a_restart_after_the_lease_ended_serves_nothing() {
+        let week = temps_core::worker_ingress::INGRESS_LEASE_SECS;
+        assert!(!served_after_restart(Some(week), -1));
+    }
+
+    #[test]
+    fn a_restart_refuses_an_expiry_later_than_the_lease_allows() {
+        let week = temps_core::worker_ingress::INGRESS_LEASE_SECS;
+        let day = 24 * 60 * 60;
+        // A file edited to outlive its lease is not believed.
+        assert!(!served_after_restart(Some(week), 8 * day));
+        // Without a lease the old five minutes still apply.
+        assert!(!served_after_restart(None, 600));
+        assert!(served_after_restart(None, 200));
+    }
+
+    #[test]
+    fn a_refusal_stops_serving_whatever_the_lease() {
+        let dir = TempDir::new().unwrap();
+        let store = RouteStore::new(dir.path().join("routes.json"));
+        let week = temps_core::worker_ingress::INGRESS_LEASE_SECS;
+        store.apply_public_snapshot(leased_snapshot(Some(week)));
+        assert!(store.lookup_public("app.example.test").is_some());
+
+        // What the sync client applies when the control plane refuses it.
+        store.apply_public_snapshot(PublicIngressSnapshot::default());
+        assert!(store.lookup_public("app.example.test").is_none());
+        assert!(!store.edge_cache_enabled());
+    }
+
+    #[test]
+    fn only_open_routes_with_a_deployment_are_pre_warmed() {
+        let dir = TempDir::new().unwrap();
+        let store = RouteStore::new(dir.path().join("routes.json"));
+        let mut changes = store.subscribe_prewarm();
+        changes.borrow_and_update();
+
+        let mut live = entry("app.example.test", "10.0.0.1:80");
+        live.deployment_id = Some(7);
+        let mut no_deployment = entry("plain.example.test", "10.0.0.2:80");
+        no_deployment.deployment_id = None;
+        let signed_in = RouteEntry {
+            deployment_id: Some(8),
+            gate: Some(temps_core::gate::GatePolicy {
+                address_id: "custom:1".into(),
+                gate: temps_core::gate::GateKind::Temps,
+                temps: None,
+                access: None,
+            }),
+            ..entry("team.example.test", "10.0.0.3:80")
+        };
+        let snapshot = PublicIngressSnapshot {
+            enabled: true,
+            edge_cache: true,
+            routes: vec![live, no_deployment, signed_in],
+            ..PublicIngressSnapshot::default()
+        };
+        store.apply_public_snapshot(snapshot.clone());
+
+        assert!(store.edge_cache_enabled());
+        let targets = store.prewarm_targets();
+        assert_eq!(targets.len(), 1, "{targets:?}");
+        assert_eq!(targets[0].host, "app.example.test");
+        assert_eq!(targets[0].deployment_id, 7);
+        assert!(changes.has_changed().unwrap());
+        changes.borrow_and_update();
+
+        // The same routes again wake nobody.
+        store.apply_public_snapshot(snapshot.clone());
+        assert!(!changes.has_changed().unwrap());
+
+        // A node that is not an edge has nothing to warm.
+        store.apply_public_snapshot(PublicIngressSnapshot {
+            edge_cache: false,
+            ..snapshot
+        });
+        assert!(!store.edge_cache_enabled());
+        assert!(store.prewarm_targets().is_empty());
+        assert!(changes.has_changed().unwrap());
+    }
+
     #[test]
     fn missing_disk_is_silent() {
         let dir = TempDir::new().unwrap();
@@ -1362,6 +1616,8 @@ mod tests {
             identity_serve_routes: Vec::new(),
             shield_routes: Vec::new(),
             shield: None,
+            lease_secs: None,
+            edge_cache: false,
         });
 
         assert!(store.lookup_public("example.com").is_some());

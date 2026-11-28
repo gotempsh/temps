@@ -87,6 +87,13 @@ struct SnapshotPublicIngress {
     /// that predates Shield on workers.
     #[serde(default)]
     shield: Option<temps_core::worker_shield::ShieldRef>,
+    /// ADR-119 D4: how long these routes outlive contact with the control
+    /// plane; absent from one that predates it.
+    #[serde(default)]
+    lease_secs: Option<u64>,
+    /// ADR-119 D3: this node caches its public routes' responses.
+    #[serde(default)]
+    edge_cache: bool,
 }
 
 /// Where a `tailnet_users` Serve socket sends requests (ADR 065 D6).
@@ -463,6 +470,8 @@ impl RouteSyncClient {
                 .map(snapshot_route_into_entry)
                 .collect(),
             shield: body.public_ingress.shield,
+            lease_secs: body.public_ingress.lease_secs,
+            edge_cache: body.public_ingress.edge_cache,
             serve_entries: body
                 .public_ingress
                 .serve_entries
@@ -702,6 +711,8 @@ mod tests {
             identity_serve_routes: Vec::new(),
             shield_routes: Vec::new(),
             shield: None,
+            lease_secs: None,
+            edge_cache: false,
         }
     }
 
@@ -830,6 +841,8 @@ mod tests {
             identity_serve_routes: Vec::new(),
             shield_routes: Vec::new(),
             shield: None,
+            lease_secs: None,
+            edge_cache: false,
         });
 
         crate::public_ingress::update_snapshot_health(&store);

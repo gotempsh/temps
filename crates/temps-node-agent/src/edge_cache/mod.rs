@@ -1,0 +1,657 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! The shared HTTP cache of an edge's public ingress (ADR-119 D3).
+//!
+//! It stores what an app declares cacheable for a shared cache
+//! ([`policy`]), keyed by host, deployment, path and encoding class. The
+//! deployment in the key is the purge: when a deployment goes live its host
+//! gets a new deployment id, and nothing stored for the old one can be
+//! reached again.
+//!
+//! ## Hot path
+//!
+//! A lookup is one read of a concurrent map and an `Arc` clone; counters
+//! are atomics. Storing, refreshing a stale entry and pre-warming a
+//! deployment all happen off the request path: a store runs when the
+//! response body the client is already receiving ends, and refreshes go
+//! through a bounded queue with `try_send`, dropped and counted when it is
+//! full. Memory is bounded by the weight of the stored bodies.
+
+pub mod policy;
+pub mod prewarm;
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use axum::body::Body;
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
+use axum::response::Response;
+use bytes::{Bytes, BytesMut};
+use futures::StreamExt;
+use serde::Serialize;
+use tokio::sync::mpsc;
+use tracing::debug;
+
+pub use policy::{EncodingClass, Lifetime, NotStored};
+
+/// Bodies kept in memory, in bytes, least recently used evicted first.
+/// Sized for an edge on the 1 vCPU / 2 GB target, next to the agent.
+pub const DEFAULT_MEMORY_BYTES: u64 = 64 * 1024 * 1024;
+/// Largest body stored. A larger response is streamed through uncached.
+pub const MAX_OBJECT_BYTES: usize = 8 * 1024 * 1024;
+/// Stale entries waiting for a background refresh. A refresh that does not
+/// fit is dropped and counted; the next request for that entry asks again.
+const REFRESH_QUEUE: usize = 256;
+/// Refreshes and pre-warm fetches in flight at once, per worker.
+pub const FILL_CONCURRENCY: usize = 4;
+/// One fetch of one object from a backend, start to end.
+const FILL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Response header that says what the cache did with a request.
+pub const CACHE_STATUS_HEADER: HeaderName = HeaderName::from_static("x-temps-cache");
+
+/// The key of one stored response.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CacheKey(String);
+
+impl CacheKey {
+    /// `host` must be the lower-cased host the route was matched on, and
+    /// `path_and_query` the request target as received. A route without a
+    /// deployment (`None`) shares key space `0`.
+    pub fn new(
+        host: &str,
+        deployment_id: Option<i32>,
+        path_and_query: &str,
+        class: EncodingClass,
+    ) -> Self {
+        let mut key = String::with_capacity(host.len() + path_and_query.len() + 16);
+        key.push(class.key_char());
+        key.push_str(&deployment_id.unwrap_or(0).to_string());
+        key.push('\n');
+        key.push_str(host);
+        key.push('\n');
+        key.push_str(path_and_query);
+        CacheKey(key)
+    }
+}
+
+/// One stored response: the headers the client gets and the whole body.
+#[derive(Debug)]
+pub struct StoredResponse {
+    headers: HeaderMap,
+    body: Bytes,
+    etag: Option<String>,
+    stored_at: Instant,
+    lifetime: Lifetime,
+    /// Set while a background refresh of this entry is queued or running,
+    /// so a stale entry under load asks for one refresh, not one per hit.
+    refreshing: AtomicBool,
+}
+
+impl StoredResponse {
+    fn weight(&self, key: &str) -> u32 {
+        let headers: usize = self
+            .headers
+            .iter()
+            .map(|(name, value)| name.as_str().len() + value.len() + 32)
+            .sum();
+        u32::try_from(self.body.len() + headers + key.len() + 128).unwrap_or(u32::MAX)
+    }
+
+    fn age(&self) -> Duration {
+        self.stored_at.elapsed()
+    }
+
+    fn freshness(&self) -> Option<Freshness> {
+        let age = self.age();
+        let fresh = self.lifetime.fresh;
+        let revalidate = fresh.saturating_add(self.lifetime.stale_while_revalidate);
+        let error = revalidate.saturating_add(self.lifetime.stale_if_error);
+        if age < fresh {
+            Some(Freshness::Fresh)
+        } else if age < revalidate {
+            Some(Freshness::StaleWhileRevalidate)
+        } else if age < error {
+            Some(Freshness::StaleIfError)
+        } else {
+            None
+        }
+    }
+
+    /// The response a client gets from this entry: `304` with no body when
+    /// its `If-None-Match` names the stored `ETag`, the stored response
+    /// otherwise. `Age` says how long the edge has held it.
+    pub fn respond(&self, request_headers: &HeaderMap, status: CacheStatus) -> Response {
+        let not_modified = policy::if_none_match_satisfied(request_headers, self.etag.as_deref());
+        let mut response = Response::new(if not_modified {
+            Body::empty()
+        } else {
+            Body::from(self.body.clone())
+        });
+        *response.status_mut() = if not_modified {
+            StatusCode::NOT_MODIFIED
+        } else {
+            StatusCode::OK
+        };
+        let headers = response.headers_mut();
+        for (name, value) in &self.headers {
+            // A 304 carries no body, so nothing that describes one.
+            if not_modified
+                && (name == header::CONTENT_LENGTH
+                    || name == header::CONTENT_ENCODING
+                    || name == header::CONTENT_TYPE)
+            {
+                continue;
+            }
+            headers.append(name.clone(), value.clone());
+        }
+        headers.insert(header::AGE, HeaderValue::from(self.age().as_secs()));
+        headers.insert(CACHE_STATUS_HEADER, status.header_value());
+        response
+    }
+}
+
+/// Where a stored response is in its lifetime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Freshness {
+    Fresh,
+    /// Past its lifetime; may be served while one refresh runs.
+    StaleWhileRevalidate,
+    /// Past that too; may be served only when the backend cannot answer.
+    StaleIfError,
+}
+
+/// What the cache did with a request, as the `x-temps-cache` header says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CacheStatus {
+    Hit,
+    /// Served stale while a refresh runs.
+    Stale,
+    /// Served stale because the backend could not answer.
+    StaleError,
+    Miss,
+}
+
+impl CacheStatus {
+    fn header_value(self) -> HeaderValue {
+        HeaderValue::from_static(match self {
+            CacheStatus::Hit => "HIT",
+            CacheStatus::Stale => "STALE",
+            CacheStatus::StaleError => "STALE-ERROR",
+            CacheStatus::Miss => "MISS",
+        })
+    }
+}
+
+/// A stored response found for a request.
+pub struct Found {
+    pub response: Arc<StoredResponse>,
+    pub freshness: Freshness,
+}
+
+/// One object to fetch from a backend and store: a stale entry to refresh,
+/// or a deployment's asset to pre-warm.
+#[derive(Debug, Clone)]
+pub struct FillJob {
+    pub host: String,
+    pub deployment_id: Option<i32>,
+    pub path_and_query: String,
+    pub class: EncodingClass,
+    /// `ip:port` of each backend, tried in order.
+    pub backends: Vec<String>,
+    /// The stale entry this refreshes, so its flag is cleared when the
+    /// refresh fails and a later request can ask again.
+    refreshes: Option<Arc<StoredResponse>>,
+}
+
+impl FillJob {
+    pub fn new(
+        host: &str,
+        deployment_id: Option<i32>,
+        path_and_query: &str,
+        class: EncodingClass,
+        backends: Vec<String>,
+    ) -> Self {
+        Self {
+            host: host.to_string(),
+            deployment_id,
+            path_and_query: path_and_query.to_string(),
+            class,
+            backends,
+            refreshes: None,
+        }
+    }
+
+    fn key(&self) -> CacheKey {
+        CacheKey::new(
+            &self.host,
+            self.deployment_id,
+            &self.path_and_query,
+            self.class,
+        )
+    }
+}
+
+/// How a fill ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FillOutcome {
+    Stored,
+    /// The app's response is not for a shared cache.
+    NotStored(NotStored),
+    /// Larger than [`MAX_OBJECT_BYTES`].
+    TooLarge,
+    /// No backend answered.
+    Unreachable,
+}
+
+#[derive(Default)]
+struct Counters {
+    hits: AtomicU64,
+    stale_hits: AtomicU64,
+    stale_error_hits: AtomicU64,
+    misses: AtomicU64,
+    stored: AtomicU64,
+    not_stored: AtomicU64,
+    too_large: AtomicU64,
+    refresh_dropped: AtomicU64,
+    prewarmed: AtomicU64,
+    prewarm_failed: AtomicU64,
+}
+
+/// Counters since the listener started, for the heartbeat and the console.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct CacheStats {
+    /// Served from the cache, fresh.
+    pub hits: u64,
+    /// Served stale while a refresh ran.
+    pub stale_hits: u64,
+    /// Served stale because the backend could not answer.
+    pub stale_error_hits: u64,
+    /// Cacheable requests that went to the backend.
+    pub misses: u64,
+    pub stored: u64,
+    /// Responses the app did not mark for a shared cache.
+    pub not_stored: u64,
+    /// Responses larger than the object limit.
+    pub too_large: u64,
+    /// Refreshes dropped because the refresh queue was full.
+    pub refresh_dropped: u64,
+    /// Assets stored by deploy-time pre-warming.
+    pub prewarmed: u64,
+    /// Pre-warm fetches that failed or were not cacheable.
+    pub prewarm_failed: u64,
+    pub entries: u64,
+    pub bytes: u64,
+    pub capacity_bytes: u64,
+}
+
+/// The cache. One per public ingress, shared by its listeners.
+pub struct EdgeCache {
+    entries: moka::future::Cache<String, Arc<StoredResponse>>,
+    capacity_bytes: u64,
+    counters: Counters,
+    refresh: mpsc::Sender<FillJob>,
+}
+
+impl EdgeCache {
+    /// A cache holding at most `capacity_bytes` of responses, and the
+    /// receiving end of its refresh queue for [`run_refresh_worker`].
+    pub fn new(capacity_bytes: u64) -> (Arc<Self>, mpsc::Receiver<FillJob>) {
+        let (refresh, jobs) = mpsc::channel(REFRESH_QUEUE);
+        let entries = moka::future::Cache::builder()
+            .max_capacity(capacity_bytes)
+            .weigher(|key: &String, value: &Arc<StoredResponse>| value.weight(key))
+            .build();
+        (
+            Arc::new(Self {
+                entries,
+                capacity_bytes,
+                counters: Counters::default(),
+                refresh,
+            }),
+            jobs,
+        )
+    }
+
+    /// The stored response for `key`, if one is still usable in some way.
+    /// Counts nothing: the caller knows what it did with the answer.
+    pub async fn find(&self, key: &CacheKey) -> Option<Found> {
+        let response = self.entries.get(&key.0).await?;
+        let freshness = response.freshness()?;
+        Some(Found {
+            response,
+            freshness,
+        })
+    }
+
+    /// Record how a cacheable request was answered.
+    pub fn count(&self, status: CacheStatus) {
+        let counter = match status {
+            CacheStatus::Hit => &self.counters.hits,
+            CacheStatus::Stale => &self.counters.stale_hits,
+            CacheStatus::StaleError => &self.counters.stale_error_hits,
+            CacheStatus::Miss => &self.counters.misses,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Store a whole response. `headers` are the ones the client gets.
+    pub async fn store(&self, key: CacheKey, headers: HeaderMap, body: Bytes, lifetime: Lifetime) {
+        if body.len() > MAX_OBJECT_BYTES {
+            self.counters.too_large.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let etag = headers
+            .get(header::ETAG)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string);
+        let mut headers = headers;
+        // Set per response when it is served.
+        headers.remove(header::AGE);
+        headers.remove(CACHE_STATUS_HEADER);
+        // The body is stored whole, whatever framing it arrived in.
+        headers.remove(header::TRANSFER_ENCODING);
+        headers.insert(header::CONTENT_LENGTH, HeaderValue::from(body.len()));
+        let stored = Arc::new(StoredResponse {
+            headers,
+            body,
+            etag,
+            stored_at: Instant::now(),
+            lifetime,
+            refreshing: AtomicBool::new(false),
+        });
+        self.entries.insert(key.0, stored).await;
+        self.counters.stored.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Ask for one background refresh of a stale entry. Returns whether it
+    /// was queued; an entry already being refreshed, or a full queue, is not.
+    pub fn request_refresh(&self, mut job: FillJob, stale: &Arc<StoredResponse>) -> bool {
+        if stale.refreshing.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        job.refreshes = Some(Arc::clone(stale));
+        if self.refresh.try_send(job).is_err() {
+            stale.refreshing.store(false, Ordering::Release);
+            self.counters
+                .refresh_dropped
+                .fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        true
+    }
+
+    /// Pass a backend's response on to the client, storing a copy when the
+    /// app marked it for a shared cache. The client receives the body as it
+    /// arrives; the copy is stored when the body ends cleanly.
+    pub fn observe(
+        self: &Arc<Self>,
+        key: CacheKey,
+        class: EncodingClass,
+        response: Response,
+    ) -> Response {
+        let (mut parts, body) = response.into_parts();
+        parts
+            .headers
+            .insert(CACHE_STATUS_HEADER, CacheStatus::Miss.header_value());
+        let lifetime = match policy::response_lifetime(parts.status, &parts.headers, class) {
+            Ok(lifetime) => lifetime,
+            Err(_) => {
+                self.counters.not_stored.fetch_add(1, Ordering::Relaxed);
+                return Response::from_parts(parts, body);
+            }
+        };
+        let declared = parts
+            .headers
+            .get(header::CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<usize>().ok());
+        if declared.is_some_and(|length| length > MAX_OBJECT_BYTES) {
+            self.counters.too_large.fetch_add(1, Ordering::Relaxed);
+            return Response::from_parts(parts, body);
+        }
+        let copy = Copy {
+            cache: Arc::clone(self),
+            key,
+            headers: parts.headers.clone(),
+            lifetime,
+            declared,
+            collected: BytesMut::with_capacity(declared.unwrap_or(0)),
+            abandoned: false,
+        };
+        let stream = futures::stream::unfold(
+            (body.into_data_stream(), Some(copy)),
+            |(mut body, mut copy)| async move {
+                match body.next().await {
+                    Some(Ok(chunk)) => {
+                        if let Some(copy) = copy.as_mut() {
+                            copy.push(&chunk);
+                        }
+                        // A server that knows the length stops reading the
+                        // body once it has sent that much, so the end of
+                        // the stream may never be asked for.
+                        if copy.as_ref().is_some_and(Copy::is_complete) {
+                            if let Some(copy) = copy.take() {
+                                copy.finish().await;
+                            }
+                        }
+                        Some((Ok(chunk), (body, copy)))
+                    }
+                    Some(Err(error)) => {
+                        // A broken body is passed on as broken, never stored.
+                        Some((Err(error), (body, None)))
+                    }
+                    None => {
+                        if let Some(copy) = copy.take() {
+                            copy.finish().await;
+                        }
+                        None
+                    }
+                }
+            },
+        );
+        Response::from_parts(parts, Body::from_stream(stream))
+    }
+
+    /// Counters and current size.
+    pub fn stats(&self) -> CacheStats {
+        let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+        CacheStats {
+            hits: load(&self.counters.hits),
+            stale_hits: load(&self.counters.stale_hits),
+            stale_error_hits: load(&self.counters.stale_error_hits),
+            misses: load(&self.counters.misses),
+            stored: load(&self.counters.stored),
+            not_stored: load(&self.counters.not_stored),
+            too_large: load(&self.counters.too_large),
+            refresh_dropped: load(&self.counters.refresh_dropped),
+            prewarmed: load(&self.counters.prewarmed),
+            prewarm_failed: load(&self.counters.prewarm_failed),
+            entries: self.entries.entry_count(),
+            bytes: self.entries.weighted_size(),
+            capacity_bytes: self.capacity_bytes,
+        }
+    }
+
+    /// Apply pending evictions and size accounting. For tests and the
+    /// report interval; lookups never wait for it.
+    pub async fn settle(&self) {
+        self.entries.run_pending_tasks().await;
+    }
+
+    /// Fetch one object from a backend and store it when the app allows.
+    /// Used by refreshes and by pre-warming; never on the request path.
+    pub async fn fill(&self, client: &reqwest::Client, job: &FillJob) -> FillOutcome {
+        let outcome = self.fetch_and_store(client, job).await;
+        if let Some(stale) = &job.refreshes {
+            // On success the entry was replaced; on failure this lets a
+            // later request ask for the refresh again.
+            stale.refreshing.store(false, Ordering::Release);
+        }
+        outcome
+    }
+
+    async fn fetch_and_store(&self, client: &reqwest::Client, job: &FillJob) -> FillOutcome {
+        for backend in &job.backends {
+            let url = format!("http://{backend}{}", job.path_and_query);
+            let mut request = client
+                .get(&url)
+                .timeout(FILL_TIMEOUT)
+                .header(header::HOST, &job.host)
+                .header("x-forwarded-host", &job.host)
+                .header("x-forwarded-proto", "https")
+                .header(header::USER_AGENT, "temps-edge-cache");
+            if let Some(accept) = job.class.upstream_accept_encoding() {
+                request = request.header(header::ACCEPT_ENCODING, accept);
+            } else {
+                request = request.header(header::ACCEPT_ENCODING, "identity");
+            }
+            if let Some(deployment_id) = job.deployment_id {
+                request = request.header("x-temps-deployment-id", deployment_id.to_string());
+            }
+            let response = match request.send().await {
+                Ok(response) => response,
+                Err(error) => {
+                    debug!(%url, %error, "edge cache fill could not reach a backend");
+                    continue;
+                }
+            };
+            let status = response.status();
+            if matches!(status.as_u16(), 502..=504) {
+                continue;
+            }
+            let mut headers = HeaderMap::new();
+            crate::internal_proxy::relay_response_headers(response.headers(), &mut headers, false);
+            let lifetime = match policy::response_lifetime(status, &headers, job.class) {
+                Ok(lifetime) => lifetime,
+                Err(reason) => {
+                    self.counters.not_stored.fetch_add(1, Ordering::Relaxed);
+                    return FillOutcome::NotStored(reason);
+                }
+            };
+            if response
+                .content_length()
+                .is_some_and(|length| length > MAX_OBJECT_BYTES as u64)
+            {
+                self.counters.too_large.fetch_add(1, Ordering::Relaxed);
+                return FillOutcome::TooLarge;
+            }
+            let mut body = BytesMut::new();
+            let mut chunks = response.bytes_stream();
+            let mut broken = false;
+            while let Some(chunk) = chunks.next().await {
+                match chunk {
+                    Ok(chunk) if body.len() + chunk.len() <= MAX_OBJECT_BYTES => {
+                        body.extend_from_slice(&chunk);
+                    }
+                    Ok(_) => {
+                        self.counters.too_large.fetch_add(1, Ordering::Relaxed);
+                        return FillOutcome::TooLarge;
+                    }
+                    Err(error) => {
+                        debug!(%url, %error, "edge cache fill body ended early");
+                        broken = true;
+                        break;
+                    }
+                }
+            }
+            if broken {
+                continue;
+            }
+            self.store(job.key(), headers, body.freeze(), lifetime)
+                .await;
+            return FillOutcome::Stored;
+        }
+        FillOutcome::Unreachable
+    }
+}
+
+/// The copy of a response body taken while the client receives it.
+struct Copy {
+    cache: Arc<EdgeCache>,
+    key: CacheKey,
+    headers: HeaderMap,
+    lifetime: Lifetime,
+    /// The `Content-Length` the response declared, if it declared one.
+    declared: Option<usize>,
+    collected: BytesMut,
+    abandoned: bool,
+}
+
+impl Copy {
+    /// Whether every byte the response declared has been collected.
+    fn is_complete(&self) -> bool {
+        !self.abandoned && self.declared == Some(self.collected.len())
+    }
+
+    fn push(&mut self, chunk: &Bytes) {
+        if self.abandoned {
+            return;
+        }
+        if self.collected.len() + chunk.len() > MAX_OBJECT_BYTES {
+            // Larger than it declared, or it declared nothing: stop
+            // copying and free what was collected.
+            self.abandoned = true;
+            self.collected = BytesMut::new();
+            self.cache
+                .counters
+                .too_large
+                .fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        self.collected.extend_from_slice(chunk);
+    }
+
+    async fn finish(self) {
+        // Shorter than it declared: the body was cut, never stored.
+        if self.abandoned
+            || self
+                .declared
+                .is_some_and(|length| length != self.collected.len())
+        {
+            return;
+        }
+        self.cache
+            .store(
+                self.key,
+                self.headers,
+                self.collected.freeze(),
+                self.lifetime,
+            )
+            .await;
+    }
+}
+
+/// Drain the refresh queue until `stop` fires, [`FILL_CONCURRENCY`]
+/// refreshes at a time. Each refresh is bounded by its own timeout.
+pub async fn run_refresh_worker(
+    cache: Arc<EdgeCache>,
+    client: reqwest::Client,
+    mut jobs: mpsc::Receiver<FillJob>,
+    stop: Arc<tokio::sync::Notify>,
+) {
+    let slots = Arc::new(tokio::sync::Semaphore::new(FILL_CONCURRENCY));
+    loop {
+        let job = tokio::select! {
+            _ = stop.notified() => break,
+            job = jobs.recv() => match job {
+                Some(job) => job,
+                None => break,
+            },
+        };
+        let Ok(slot) = Arc::clone(&slots).acquire_owned().await else {
+            break;
+        };
+        let cache = Arc::clone(&cache);
+        let client = client.clone();
+        tokio::spawn(async move {
+            cache.fill(&client, &job).await;
+            drop(slot);
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests;

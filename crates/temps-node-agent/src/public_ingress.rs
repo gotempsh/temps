@@ -8,6 +8,7 @@
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
@@ -15,8 +16,9 @@ use serde::Serialize;
 use temps_shield::ja4;
 use thiserror::Error;
 use tokio::sync::Notify;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
+use crate::edge_cache::{CacheStats, EdgeCache};
 use crate::route_store::SharedRouteStore;
 
 #[derive(Clone)]
@@ -53,6 +55,8 @@ pub struct PublicIngressHandle {
     https_address: SocketAddr,
     running: Arc<AtomicBool>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
+    /// This listener owns the edge cache.
+    cache: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -67,6 +71,48 @@ pub struct PublicIngressHealth {
 
 static HEALTH: std::sync::OnceLock<RwLock<PublicIngressHealth>> = std::sync::OnceLock::new();
 static LISTENER_RUNNING: AtomicBool = AtomicBool::new(false);
+/// The running public listener's edge cache and the store that says whether
+/// it is on, for the heartbeat (ADR-119 D3).
+static EDGE_CACHE: arc_swap::ArcSwapOption<(Arc<EdgeCache>, SharedRouteStore)> =
+    arc_swap::ArcSwapOption::const_empty();
+
+/// Connections one listener holds at once. Past it a new connection is
+/// closed at accept, counted nowhere else: the kernel backlog and the
+/// client's retry are the queue. Kept-alive connections cost memory, not
+/// CPU: about 50 KiB each with TLS, so about 200 MiB at the limit.
+const MAX_CONNECTIONS: usize = 4096;
+/// A connection that has not sent one complete request head by then is
+/// closed.
+const FIRST_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// A connection with no new request for this long is closed: after the
+/// responses in flight on HTTP/2, at once on an idle HTTP/1.1 connection.
+/// A browser's next navigation within it reuses the connection and skips
+/// the TCP and TLS handshakes.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(75);
+/// How often a connection is checked for [`IDLE_TIMEOUT`].
+const IDLE_CHECK: Duration = Duration::from_secs(15);
+/// Requests in flight on one HTTP/2 connection.
+const H2_MAX_STREAMS: u32 = 128;
+/// Response bytes buffered per HTTP/2 stream for a client that reads
+/// slowly; past it the backend is not read further.
+const H2_SEND_BUFFER: usize = 128 * 1024;
+/// A peer that does not answer an HTTP/2 ping within the timeout is gone.
+/// Largest TLS record written. A visitor cannot read a record until all of
+/// it has arrived, and a new connection carries about 14 KB in its first
+/// round trip: a full-size 16 KB record never fits, so the first byte of
+/// any larger response would wait a second round trip. Three of these fit.
+/// The price is 22 bytes of framing per record, about half a percent.
+const TLS_RECORD_BYTES: usize = 4096;
+const H2_PING_INTERVAL: Duration = Duration::from_secs(20);
+const H2_PING_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Counters of the edge cache, while this node runs one and the control
+/// plane has it on.
+pub fn edge_cache_stats() -> Option<CacheStats> {
+    let running = EDGE_CACHE.load();
+    let (cache, store) = &**running.as_ref()?;
+    store.edge_cache_enabled().then(|| cache.stats())
+}
 
 pub fn health() -> Option<PublicIngressHealth> {
     HEALTH
@@ -177,6 +223,9 @@ impl PublicIngressHandle {
         }
         self.running.store(false, Ordering::Release);
         LISTENER_RUNNING.store(false, Ordering::Release);
+        if self.cache {
+            EDGE_CACHE.store(None);
+        }
     }
 }
 
@@ -211,6 +260,54 @@ pub async fn spawn(
             address: config.https_address,
             reason: error.to_string(),
         })?;
+
+    // The edge cache (ADR-119 D3), for the direct public listeners only. It
+    // holds nothing until the route snapshot turns it on.
+    let mut cache_tasks = Vec::new();
+    let cache = if config.private {
+        None
+    } else {
+        let (cache, refreshes) = EdgeCache::new(crate::edge_cache::DEFAULT_MEMORY_BYTES);
+        let fill_client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|error| PublicIngressError::Bind {
+                address: https_address,
+                reason: format!("edge cache client: {error}"),
+            })?;
+        let manifest_client = crate::with_control_plane_trust(
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(15))
+                .redirect(reqwest::redirect::Policy::none()),
+            config.control_plane_ca.clone(),
+        )
+        .build()
+        .map_err(|error| PublicIngressError::Bind {
+            address: https_address,
+            reason: format!("control-plane client: {error}"),
+        })?;
+        cache_tasks.push(tokio::spawn(crate::edge_cache::run_refresh_worker(
+            Arc::clone(&cache),
+            fill_client.clone(),
+            refreshes,
+            Arc::clone(&shutdown),
+        )));
+        cache_tasks.push(tokio::spawn(crate::edge_cache::prewarm::run(
+            Arc::clone(&cache),
+            Arc::clone(&store),
+            fill_client,
+            crate::edge_cache::prewarm::PrewarmConfig {
+                control_plane_url: config.control_plane_url.clone(),
+                client: manifest_client,
+                node_id: config.node_id,
+                node_token: config.node_token.clone(),
+            },
+            Arc::clone(&shutdown),
+        )));
+        EDGE_CACHE.store(Some(Arc::new((Arc::clone(&cache), Arc::clone(&store)))));
+        Some(cache)
+    };
 
     let (http_router, https_router) = if config.private {
         (
@@ -254,23 +351,25 @@ pub async fn spawn(
                 node_id: config.node_id,
                 node_token: config.node_token.clone(),
             }),
+            cache.clone(),
         )
         .map_err(|error| PublicIngressError::Bind {
             address: http_address,
             reason: error.to_string(),
         })?;
-        let https_router = crate::internal_proxy::public_router(Arc::clone(&store), "https", None)
-            .map_err(|error| PublicIngressError::Tls {
-                address: https_address,
-                reason: error.to_string(),
-            })?;
+        let https_router =
+            crate::internal_proxy::public_router(Arc::clone(&store), "https", None, cache.clone())
+                .map_err(|error| PublicIngressError::Tls {
+                    address: https_address,
+                    reason: error.to_string(),
+                })?;
         (http_router, https_router)
     };
     store.configure_public_tls(config.private_key_b64);
     let running = Arc::new(AtomicBool::new(true));
     LISTENER_RUNNING.store(true, Ordering::Release);
     let http_shutdown = Arc::clone(&shutdown);
-    let mut tasks = Vec::with_capacity(3);
+    let mut tasks = cache_tasks;
     tasks.push(tokio::spawn(serve_http(
         http,
         http_router,
@@ -282,14 +381,11 @@ pub async fn spawn(
         Arc::clone(&store),
         config.private,
     ));
-    let tls = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_cert_resolver(resolver);
     let tls_shutdown = Arc::clone(&shutdown);
     tasks.push(tokio::spawn(serve_tls(
         https,
         https_router,
-        Arc::new(tls),
+        Arc::new(tls_config(resolver)),
         tls_shutdown,
         Arc::clone(&running),
     )));
@@ -333,6 +429,7 @@ pub async fn spawn(
         https_address,
         running,
         tasks,
+        cache: cache.is_some(),
     })
 }
 
@@ -377,6 +474,28 @@ impl ResolvesServerCert for SnapshotCertResolver {
     }
 }
 
+/// The listener's TLS settings, whatever certificates it serves.
+fn tls_config(resolver: Arc<dyn rustls::server::ResolvesServerCert>) -> rustls::ServerConfig {
+    let mut tls = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_cert_resolver(resolver);
+    // HTTP/2 first: a browser then sends every request of a page down one
+    // connection instead of opening six.
+    tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    tls.max_fragment_size = Some(TLS_RECORD_BYTES);
+    tls
+}
+
+/// Send what is written at once. Without it the kernel holds a small write
+/// until the previous one is acknowledged, which a kept-alive or HTTP/2
+/// connection does all the time (headers, then body; frame after frame),
+/// and each hold is tens of milliseconds for the visitor.
+fn send_at_once(stream: &tokio::net::TcpStream) {
+    if let Err(error) = stream.set_nodelay(true) {
+        debug!(%error, "could not turn off write coalescing on a public connection");
+    }
+}
+
 async fn serve_tls(
     listener: tokio::net::TcpListener,
     router: axum::Router,
@@ -384,16 +503,15 @@ async fn serve_tls(
     shutdown: Arc<Notify>,
     running: Arc<AtomicBool>,
 ) {
-    use hyper_util::rt::{TokioExecutor, TokioIo};
-    use tower::Service;
     let acceptor = tokio_rustls::TlsAcceptor::from(config);
-    let connections = Arc::new(tokio::sync::Semaphore::new(1024));
+    let connections = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
     loop {
         let accepted = tokio::select! { _ = shutdown.notified() => break, accepted = listener.accept() => accepted };
         let Ok((stream, peer)) = accepted else {
             record_failure("public HTTPS listener failed while accepting a connection");
             break;
         };
+        send_at_once(&stream);
         let acceptor = acceptor.clone();
         let router = router.clone();
         let Ok(connection_permit) = Arc::clone(&connections).try_acquire_owned() else {
@@ -434,42 +552,21 @@ async fn serve_tls(
             else {
                 return;
             };
-            let first_request = Arc::new(Notify::new());
-            let request_signal = Arc::clone(&first_request);
-            let service = hyper::service::service_fn(move |mut request| {
-                request_signal.notify_one();
-                request
-                    .extensions_mut()
-                    .insert(crate::internal_proxy::PublicTlsSni(sni.clone()));
-                request.extensions_mut().insert(fingerprint);
-                request
-                    .extensions_mut()
-                    .insert(crate::internal_proxy::PublicPeer(peer));
-                request
-                    .extensions_mut()
-                    .insert(crate::internal_proxy::PublicConnectionPermit(Arc::clone(
+            serve_connection(
+                stream,
+                router,
+                move |extensions: &mut http::Extensions| {
+                    extensions.insert(crate::internal_proxy::PublicTlsSni(sni.clone()));
+                    extensions.insert(fingerprint);
+                    extensions.insert(crate::internal_proxy::PublicPeer(peer));
+                    extensions.insert(crate::internal_proxy::PublicConnectionPermit(Arc::clone(
                         &connection_permit,
                     )));
-                let mut router = router.clone();
-                async move { router.call(request).await }
-            });
-            let mut builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
-            builder
-                .http1()
-                .timer(hyper_util::rt::TokioTimer::new())
-                .header_read_timeout(std::time::Duration::from_secs(10))
-                .keep_alive(false);
-            let connection = builder.serve_connection_with_upgrades(TokioIo::new(stream), service);
-            tokio::pin!(connection);
-            tokio::select! {
-                result = &mut connection => if let Err(error) = result {
-                    warn!(%error, "public HTTPS connection failed");
                 },
-                _ = first_request.notified() => if let Err(error) = connection.await {
-                    warn!(%error, "public HTTPS connection failed");
-                },
-                _ = tokio::time::sleep(std::time::Duration::from_secs(10)) => {}
-            }
+                Protocols::Negotiated,
+                "public HTTPS connection failed",
+            )
+            .await;
         });
     }
     running.store(false, Ordering::Release);
@@ -482,57 +579,193 @@ async fn serve_http(
     shutdown: Arc<Notify>,
     running: Arc<AtomicBool>,
 ) {
-    use hyper_util::rt::{TokioExecutor, TokioIo};
-    use tower::Service;
-    let connections = Arc::new(tokio::sync::Semaphore::new(1024));
+    let connections = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
     loop {
         let accepted = tokio::select! { _ = shutdown.notified() => break, accepted = listener.accept() => accepted };
         let Ok((stream, peer)) = accepted else {
             record_failure("public HTTP listener failed while accepting a connection");
             break;
         };
+        send_at_once(&stream);
         let Ok(connection_permit) = Arc::clone(&connections).try_acquire_owned() else {
             continue;
         };
         let router = router.clone();
         tokio::spawn(async move {
             let connection_permit = Arc::new(connection_permit);
-            let first_request = Arc::new(Notify::new());
-            let request_signal = Arc::clone(&first_request);
-            let service = hyper::service::service_fn(move |mut request| {
-                request_signal.notify_one();
-                request
-                    .extensions_mut()
-                    .insert(crate::internal_proxy::PublicPeer(peer));
-                request
-                    .extensions_mut()
-                    .insert(crate::internal_proxy::PublicConnectionPermit(Arc::clone(
+            serve_connection(
+                stream,
+                router,
+                move |extensions: &mut http::Extensions| {
+                    extensions.insert(crate::internal_proxy::PublicPeer(peer));
+                    extensions.insert(crate::internal_proxy::PublicConnectionPermit(Arc::clone(
                         &connection_permit,
                     )));
-                let mut router = router.clone();
-                async move { router.call(request).await }
-            });
-            let mut builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
-            builder
-                .http1()
-                .timer(hyper_util::rt::TokioTimer::new())
-                .header_read_timeout(std::time::Duration::from_secs(10))
-                .keep_alive(false);
-            let connection = builder.serve_connection_with_upgrades(TokioIo::new(stream), service);
-            tokio::pin!(connection);
-            tokio::select! {
-                result = &mut connection => if let Err(error) = result {
-                    warn!(%error, "public HTTP connection failed");
                 },
-                _ = first_request.notified() => if let Err(error) = connection.await {
-                    warn!(%error, "public HTTP connection failed");
-                },
-                _ = tokio::time::sleep(std::time::Duration::from_secs(10)) => {}
-            }
+                Protocols::Http1,
+                "public HTTP connection failed",
+            )
+            .await;
         });
     }
     running.store(false, Ordering::Release);
     LISTENER_RUNNING.store(false, Ordering::Release);
+}
+
+/// Which HTTP versions a listener speaks.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Protocols {
+    /// HTTP/1.1 only: the plain listener, which redirects and answers
+    /// ACME and probes.
+    Http1,
+    /// HTTP/2 or HTTP/1.1, as the TLS handshake negotiated.
+    Negotiated,
+}
+
+/// An HTTP/2 request names its host in `:authority` and carries no `Host`
+/// header. Routing, the server-name check and the backend all read `Host`,
+/// so it is set from the authority, replacing any the client also sent.
+fn host_from_authority<B>(request: &mut hyper::Request<B>) {
+    if request.version() != hyper::Version::HTTP_2 {
+        return;
+    }
+    let Some(host) = request
+        .uri()
+        .authority()
+        .and_then(|authority| http::HeaderValue::from_str(authority.as_str()).ok())
+    else {
+        return;
+    };
+    request.headers_mut().insert(http::header::HOST, host);
+}
+
+/// Serve one accepted connection until it ends. Requests are kept alive
+/// and, on TLS, multiplexed; the connection is closed when no complete
+/// request arrives within [`FIRST_REQUEST_TIMEOUT`], or none for
+/// [`IDLE_TIMEOUT`] after that.
+async fn serve_connection<S>(
+    stream: S,
+    router: axum::Router,
+    mark: impl Fn(&mut http::Extensions) + Send + Sync + 'static,
+    protocols: Protocols,
+    failure: &'static str,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+    use tower::Service;
+
+    let started = Instant::now();
+    let first_request = Arc::new(Notify::new());
+    let last_request = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let service = hyper::service::service_fn({
+        let first_request = Arc::clone(&first_request);
+        let last_request = Arc::clone(&last_request);
+        move |mut request: hyper::Request<hyper::body::Incoming>| {
+            first_request.notify_one();
+            last_request.store(
+                u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                Ordering::Relaxed,
+            );
+            host_from_authority(&mut request);
+            mark(request.extensions_mut());
+            let mut router = router.clone();
+            async move { router.call(request).await }
+        }
+    });
+    let watch = ConnectionWatch {
+        started,
+        first_request,
+        last_request,
+        failure,
+    };
+    match protocols {
+        // hyper-util's builder reads the protocol off the wire for a
+        // connection that may upgrade, whatever it was told to speak, so
+        // the HTTP/1.1 listener uses the HTTP/1.1 server itself.
+        Protocols::Http1 => {
+            let mut builder = hyper::server::conn::http1::Builder::new();
+            builder
+                .timer(TokioTimer::new())
+                .header_read_timeout(IDLE_TIMEOUT);
+            let connection = builder
+                .serve_connection(TokioIo::new(stream), service)
+                .with_upgrades();
+            watch
+                .drive(connection, |connection| connection.graceful_shutdown())
+                .await;
+        }
+        Protocols::Negotiated => {
+            let mut builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
+            builder
+                .http1()
+                .timer(TokioTimer::new())
+                .header_read_timeout(IDLE_TIMEOUT);
+            builder
+                .http2()
+                .timer(TokioTimer::new())
+                .keep_alive_interval(H2_PING_INTERVAL)
+                .keep_alive_timeout(H2_PING_TIMEOUT)
+                .max_concurrent_streams(H2_MAX_STREAMS)
+                .max_send_buf_size(H2_SEND_BUFFER);
+            let connection = builder.serve_connection_with_upgrades(TokioIo::new(stream), service);
+            watch
+                .drive(connection, |connection| connection.graceful_shutdown())
+                .await;
+        }
+    }
+}
+
+/// When a connection's requests arrived, to close it on time.
+struct ConnectionWatch {
+    started: Instant,
+    first_request: Arc<Notify>,
+    /// Milliseconds after `started` at which the last request began.
+    last_request: Arc<std::sync::atomic::AtomicU64>,
+    failure: &'static str,
+}
+
+impl ConnectionWatch {
+    /// Run `connection` to its end, closing it when no complete request
+    /// arrives within [`FIRST_REQUEST_TIMEOUT`], or none for
+    /// [`IDLE_TIMEOUT`] after that.
+    async fn drive<C, E>(self, connection: C, shut_down: impl Fn(std::pin::Pin<&mut C>))
+    where
+        C: std::future::Future<Output = Result<(), E>>,
+        E: std::fmt::Display,
+    {
+        let failure = self.failure;
+        tokio::pin!(connection);
+        tokio::select! {
+            result = &mut connection => {
+                if let Err(error) = result {
+                    warn!(%error, "{failure}");
+                }
+                return;
+            }
+            _ = self.first_request.notified() => {}
+            _ = tokio::time::sleep(FIRST_REQUEST_TIMEOUT) => return,
+        }
+        let mut closing = false;
+        loop {
+            tokio::select! {
+                result = &mut connection => {
+                    if let Err(error) = result {
+                        warn!(%error, "{failure}");
+                    }
+                    return;
+                }
+                _ = tokio::time::sleep(IDLE_CHECK), if !closing => {
+                    let last = Duration::from_millis(self.last_request.load(Ordering::Relaxed));
+                    if self.started.elapsed().saturating_sub(last) >= IDLE_TIMEOUT {
+                        // Responses in flight finish; nothing new is accepted.
+                        shut_down(connection.as_mut());
+                        closing = true;
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -575,5 +808,217 @@ mod tests {
             "{message}"
         );
         assert!(!message.contains("public"), "{message}");
+    }
+
+    /// A listener's connection over an in-memory pipe, answering every
+    /// request with the `Host` it routed on.
+    fn connection(protocols: Protocols) -> tokio::io::DuplexStream {
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let router = axum::Router::new().fallback(|headers: http::HeaderMap| async move {
+            headers
+                .get(http::header::HOST)
+                .and_then(|host| host.to_str().ok())
+                .unwrap_or("none")
+                .to_string()
+        });
+        tokio::spawn(serve_connection(
+            server,
+            router,
+            |_| {},
+            protocols,
+            "test connection failed",
+        ));
+        client
+    }
+
+    /// Read one `content-length` response and return its body.
+    async fn read_response(stream: &mut tokio::io::DuplexStream) -> String {
+        use tokio::io::AsyncReadExt;
+        let mut received = Vec::new();
+        loop {
+            let text = String::from_utf8_lossy(&received).into_owned();
+            if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                let length: usize = head
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length: "))
+                    .and_then(|value| value.parse().ok())
+                    .expect("response declares its length");
+                if body.len() >= length {
+                    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+                    return body[..length].to_string();
+                }
+            }
+            let mut chunk = [0u8; 1024];
+            let read = stream.read(&mut chunk).await.expect("read response");
+            assert!(read > 0, "connection closed before the response ended");
+            received.extend_from_slice(&chunk[..read]);
+        }
+    }
+
+    /// How long until the listener closes the connection.
+    async fn time_until_closed(stream: &mut tokio::io::DuplexStream) -> Duration {
+        use tokio::io::AsyncReadExt;
+        let waiting = tokio::time::Instant::now();
+        let mut rest = Vec::new();
+        stream.read_to_end(&mut rest).await.expect("read to close");
+        assert!(rest.is_empty(), "{}", String::from_utf8_lossy(&rest));
+        waiting.elapsed()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_serves_one_request_after_another() {
+        use tokio::io::AsyncWriteExt;
+        let mut stream = connection(Protocols::Http1);
+        for host in ["one.example.test", "two.example.test"] {
+            stream
+                .write_all(format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n").as_bytes())
+                .await
+                .expect("write request");
+            assert_eq!(read_response(&mut stream).await, host);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_that_sends_no_request_is_closed_after_ten_seconds() {
+        use tokio::io::AsyncWriteExt;
+        let mut stream = connection(Protocols::Negotiated);
+        // Half a request head, then nothing: it holds no slot for long.
+        stream
+            .write_all(b"GET / HTTP/1.1\r\nHost: slow.example.test\r\n")
+            .await
+            .expect("write partial request");
+        let waited = time_until_closed(&mut stream).await;
+        assert!(
+            waited >= FIRST_REQUEST_TIMEOUT && waited < FIRST_REQUEST_TIMEOUT + IDLE_CHECK,
+            "{waited:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_idle_kept_alive_connection_is_closed() {
+        use tokio::io::AsyncWriteExt;
+        let mut stream = connection(Protocols::Http1);
+        stream
+            .write_all(b"GET / HTTP/1.1\r\nHost: app.example.test\r\n\r\n")
+            .await
+            .expect("write request");
+        assert_eq!(read_response(&mut stream).await, "app.example.test");
+
+        let waited = time_until_closed(&mut stream).await;
+        assert!(
+            waited >= IDLE_TIMEOUT && waited <= IDLE_TIMEOUT + IDLE_CHECK,
+            "{waited:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn http2_requests_share_a_connection_and_route_on_their_authority() {
+        use http_body_util::BodyExt;
+        use hyper_util::rt::{TokioExecutor, TokioIo};
+
+        let stream = connection(Protocols::Negotiated);
+        let (mut sender, driver) =
+            hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
+                .await
+                .expect("HTTP/2 handshake");
+        tokio::spawn(driver);
+
+        let ask = |sender: &mut hyper::client::conn::http2::SendRequest<String>, host: &str| {
+            let request = hyper::Request::builder()
+                .uri(format!("https://{host}/"))
+                // A `Host` that disagrees with the authority is not believed.
+                .header(http::header::HOST, "other.example.test")
+                .body(String::new())
+                .expect("build request");
+            sender.send_request(request)
+        };
+        let (first, second) = tokio::join!(
+            ask(&mut sender.clone(), "one.example.test"),
+            ask(&mut sender, "two.example.test"),
+        );
+        for (response, host) in [(first, "one.example.test"), (second, "two.example.test")] {
+            let response = response.expect("HTTP/2 response");
+            assert_eq!(response.version(), hyper::Version::HTTP_2);
+            let body = response.into_body().collect().await.expect("read body");
+            assert_eq!(body.to_bytes(), host.as_bytes());
+        }
+    }
+
+    #[tokio::test]
+    async fn the_plain_listener_refuses_http2() {
+        use hyper_util::rt::{TokioExecutor, TokioIo};
+
+        let stream = connection(Protocols::Http1);
+        let outcome = async {
+            let (mut sender, driver) = hyper::client::conn::http2::handshake::<_, _, String>(
+                TokioExecutor::new(),
+                TokioIo::new(stream),
+            )
+            .await?;
+            tokio::spawn(driver);
+            let request = hyper::Request::builder()
+                .uri("http://app.example.test/")
+                .body(String::new())
+                .expect("build request");
+            sender.send_request(request).await
+        }
+        .await;
+        assert!(outcome.is_err(), "the plain listener answered HTTP/2");
+    }
+
+    #[derive(Debug)]
+    struct NoCertificates;
+
+    impl rustls::server::ResolvesServerCert for NoCertificates {
+        fn resolve(
+            &self,
+            _hello: rustls::server::ClientHello<'_>,
+        ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+            None
+        }
+    }
+
+    #[test]
+    fn tls_offers_http2_first_and_writes_records_that_fit_a_new_connection() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let tls = tls_config(Arc::new(NoCertificates));
+        assert_eq!(
+            tls.alpn_protocols,
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+        );
+        // Three records and their framing within ten 1,460-byte segments.
+        let record = tls.max_fragment_size.expect("a record size is set");
+        assert_eq!(record, TLS_RECORD_BYTES);
+        assert!(3 * (record + 22) <= 10 * 1460, "{record}");
+    }
+
+    #[tokio::test]
+    async fn an_accepted_connection_sends_small_writes_at_once() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("address");
+        let (_client, accepted) =
+            tokio::join!(tokio::net::TcpStream::connect(address), listener.accept());
+        let (stream, _) = accepted.expect("accept");
+        assert!(!stream.nodelay().expect("read the option"));
+        send_at_once(&stream);
+        assert!(stream.nodelay().expect("read the option"));
+    }
+
+    #[test]
+    fn only_an_http2_request_takes_its_host_from_the_authority() {
+        let request = |version| {
+            let mut request = hyper::Request::builder()
+                .uri("https://app.example.test:8443/path")
+                .header(http::header::HOST, "other.example.test")
+                .body(())
+                .expect("build request");
+            *request.version_mut() = version;
+            host_from_authority(&mut request);
+            request.headers()[http::header::HOST].clone()
+        };
+        assert_eq!(request(hyper::Version::HTTP_2), "app.example.test:8443");
+        assert_eq!(request(hyper::Version::HTTP_11), "other.example.test");
     }
 }

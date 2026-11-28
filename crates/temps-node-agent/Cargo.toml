@@ -41,6 +41,8 @@ uuid = { workspace = true }
 http-body-util = { workspace = true }
 bollard = { workspace = true }
 bytes = { workspace = true }
+# The edge cache (ADR-119 D3): a weighted, bounded concurrent map.
+moka = { workspace = true }
 temps-core = { path = "../temps-core" }
 temps-connector-pins = { path = "../temps-connector-pins" }
 temps-authz = { path = "../temps-authz" }
