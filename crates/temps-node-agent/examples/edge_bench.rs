@@ -1069,6 +1069,15 @@ async fn main() -> Result<()> {
         let measured: Vec<usize> = (0..targets.len())
             .filter(|index| targets[*index].0 != "edge-cold" || scenario == "static-first")
             .collect();
+        if scenario == "dynamic-warm" {
+            // The connections kept for this scenario were last used before
+            // every other one ran, and a listener closes a connection that
+            // has been idle for long enough: one unmeasured request each,
+            // so the first sample is on an open connection like the rest.
+            for index in &measured {
+                fetch(&keep_alive[*index], &targets[*index].1, "/api/data", None).await?;
+            }
+        }
         for (round, warmed_path) in warmed.iter().enumerate().take(iterations) {
             for (position, turn) in round_order(round, measured.len()).enumerate() {
                 let index = measured[turn];
