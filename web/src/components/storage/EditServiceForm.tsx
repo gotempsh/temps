@@ -16,6 +16,7 @@ import {
   FormMessage,
 } from '@/components/ui/form'
 import { Input } from '@/components/ui/input'
+import { Textarea } from '@/components/ui/textarea'
 import {
   Select,
   SelectContent,
@@ -30,12 +31,21 @@ import { useForm, useWatch } from 'react-hook-form'
 import { toast } from 'sonner'
 import * as z from 'zod'
 import { getSupportedImages } from './UpgradeServiceDialog'
+import {
+  ENV_OVERRIDES_PARAMETER,
+  buildEnvPatch,
+  formatEnvText,
+  envPlaceholder,
+  isObjectSchemaProperty,
+  parseEnvText,
+  readEnvOverrides,
+} from './env-overrides'
 
 const CUSTOM_IMAGE_VALUE = '__custom__'
 
 interface EditServiceFormProps {
   service: ExternalServiceInfo
-  currentParameters?: Record<string, string> | null
+  currentParameters?: Record<string, unknown> | null
   onCancel: () => void
   onSuccess: () => void
 }
@@ -86,7 +96,9 @@ export function EditServiceForm({
         .filter(([, prop]) => {
           // Only include parameters that are editable (x-editable is not explicitly false)
           // If x-editable is not specified, default to true for backward compatibility
-          return prop['x-editable'] !== false
+          // Object-valued parameters (the `env` overrides map) get their own
+          // editor below instead of a single text input.
+          return prop['x-editable'] !== false && !isObjectSchemaProperty(prop)
         })
         .map(([key, prop]) => ({
           name: key,
@@ -113,6 +125,31 @@ export function EditServiceForm({
 
     return undefined
   }, [parametersResponse, currentParameters])
+
+  // Container environment overrides: offered when this service type's
+  // schema has an `env` parameter (every managed engine except legacy MinIO;
+  // the server refuses the variables Temps manages, naming the reason).
+  const envSchema = useMemo(() => {
+    if (
+      !parametersResponse ||
+      typeof parametersResponse !== 'object' ||
+      !('properties' in parametersResponse)
+    ) {
+      return undefined
+    }
+    const prop = (parametersResponse as { properties: Record<string, any> })
+      .properties[ENV_OVERRIDES_PARAMETER]
+    return prop && isObjectSchemaProperty(prop)
+      ? {
+          description: (prop.description as string | undefined) ?? '',
+          placeholder: envPlaceholder(prop),
+        }
+      : undefined
+  }, [parametersResponse])
+  const storedEnv = useMemo(
+    () => readEnvOverrides(currentParameters?.[ENV_OVERRIDES_PARAMETER]),
+    [currentParameters]
+  )
 
   // Dynamically create the form schema based on parameters
   const formSchema = useMemo(() => {
@@ -152,6 +189,12 @@ export function EditServiceForm({
 
     return z.object({
       parameters: z.object(paramSchema),
+      envText: z.string().superRefine((text, ctx) => {
+        const parsed = parseEnvText(text)
+        if (!parsed.ok) {
+          ctx.addIssue({ code: z.ZodIssueCode.custom, message: parsed.error })
+        }
+      }),
     })
   }, [parameters])
 
@@ -163,8 +206,17 @@ export function EditServiceForm({
     reValidateMode: 'onChange',
     defaultValues: {
       parameters: {},
+      envText: '',
     },
   })
+
+  // Load the stored overrides, but never over an edit in progress: a
+  // refetch of the service must not discard what the user typed.
+  useEffect(() => {
+    if (!form.getFieldState('envText').isDirty) {
+      form.resetField('envText', { defaultValue: formatEnvText(storedEnv) })
+    }
+  }, [storedEnv, form])
 
   // Set default values for parameters when they are loaded
   // Uses current parameter values as defaults, falling back to empty strings
@@ -176,8 +228,12 @@ export function EditServiceForm({
             const paramName = param.name as string
             // Priority: current value > empty string
             // For encrypted fields (passwords), keep empty to allow optional updates
-            if (currentParameters?.[paramName]) {
-              acc[paramName] = currentParameters[paramName]
+            const current = currentParameters?.[paramName]
+            if (current !== undefined && current !== null && current !== '') {
+              acc[paramName] =
+                typeof current === 'object'
+                  ? JSON.stringify(current)
+                  : String(current)
             } else {
               acc[paramName] = ''
             }
@@ -237,6 +293,16 @@ export function EditServiceForm({
       }
     } else {
       Object.assign(processedParameters, values.parameters)
+    }
+
+    if (envSchema) {
+      const parsed = parseEnvText(values.envText)
+      if (parsed.ok) {
+        const patch = buildEnvPatch(storedEnv, parsed.overrides)
+        if (patch !== undefined) {
+          processedParameters[ENV_OVERRIDES_PARAMETER] = patch
+        }
+      }
     }
 
     await updateServiceMut.mutateAsync({
@@ -397,6 +463,36 @@ export function EditServiceForm({
               />
             )
           })}
+
+        {envSchema && (
+          <FormField
+            control={form.control}
+            name="envText"
+            render={({ field }) => (
+              <FormItem>
+                <FormLabel>Container environment overrides</FormLabel>
+                <FormControl>
+                  <Textarea
+                    {...field}
+                    rows={4}
+                    spellCheck={false}
+                    className="font-mono text-xs"
+                    placeholder={envSchema.placeholder}
+                  />
+                </FormControl>
+                <p className="text-sm text-muted-foreground">
+                  One KEY=VALUE per line. {envSchema.description} Saving
+                  recreates the container; data is kept.
+                </p>
+                <p className="text-xs text-muted-foreground">
+                  Secret values show as *** — leave them as *** to keep the
+                  stored value, or remove the line to delete it.
+                </p>
+                <FormMessage />
+              </FormItem>
+            )}
+          />
+        )}
 
         <div className="flex justify-end space-x-2">
           <Button

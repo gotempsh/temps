@@ -20,7 +20,7 @@ use schemars::JsonSchema;
 use sea_orm::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{self};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 use temps_core::EncryptionService;
@@ -133,6 +133,17 @@ pub struct RustfsInputConfig {
     #[serde(default)]
     #[schemars(with = "Option<Vec<String>>")]
     pub buckets: Option<serde_json::Value>,
+
+    /// Extra container environment variables, e.g.
+    /// `{"RUSTFS_OBS_USE_STDOUT": "false", "RUSTFS_OBS_ENDPOINT": "http://collector:4318"}`.
+    /// Variables Temps manages are refused: credentials, listen addresses
+    /// and TLS, data and log paths, the metrics pipeline's `RUSTFS_OBS_*`
+    /// settings, loader and proxy settings, `AWS_*` and `TEMPS_*`. Values of
+    /// secret-like names (`*_HEADERS`, tokens, keys) are write-only. Applied
+    /// by recreating the container, data kept, when the service is updated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<BTreeMap<String, String>>", example = example_env())]
+    pub env: Option<serde_json::Value>,
 }
 
 /// Internal runtime configuration for RustFS service
@@ -153,6 +164,10 @@ pub struct RustfsConfig {
     /// Base internal URL containers push OTLP metrics to (no trailing slash).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metrics_ingest_url: Option<String>,
+    /// Operator environment overrides (the `env` parameter), validated
+    /// against [`crate::env_overrides::RUSTFS_ENV_POLICY`] when stored.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env_overrides: BTreeMap<String, String>,
 }
 
 fn rustfs_container_env(config: &RustfsConfig) -> Vec<String> {
@@ -191,6 +206,10 @@ fn rustfs_container_env(config: &RustfsConfig) -> Vec<String> {
         env_vars.push("RUSTFS_OBS_TRACES_EXPORT_ENABLED=false".to_string());
         env_vars.push("RUSTFS_OBS_LOGS_EXPORT_ENABLED=false".to_string());
     }
+    // Operator overrides go last and win over the defaults above; the names
+    // that carry the metrics pipeline's target and bearer token are refused
+    // when stored, so metrics push keeps working.
+    crate::env_overrides::apply_to_container_env(&mut env_vars, &config.env_overrides);
     env_vars
 }
 
@@ -200,17 +219,33 @@ fn rustfs_container_env(config: &RustfsConfig) -> Vec<String> {
 ///
 /// - `HostConfig.Init` missing (orphaned processes pile up as zombies);
 /// - an environment entry Temps sets is absent or has a different value --
-///   e.g. a container from before the stdout metrics exporter was turned off.
+///   e.g. a container from before the stdout metrics exporter was turned off;
+/// - the set of operator environment overrides differs from the one the
+///   container was created with (recorded in a label: a *removed* override
+///   leaves no trace in the desired environment to compare against).
 ///
 /// Only variable *names* appear in the reason: values include credentials.
 fn rustfs_drift_reason(
     host_config: Option<&bollard::models::HostConfig>,
     actual_env: &[String],
     desired_env: &[String],
+    applied_override_names: &[String],
+    desired_overrides: &BTreeMap<String, String>,
 ) -> Option<String> {
     let mut reasons = Vec::new();
     if host_config.is_some_and(crate::utils::host_config_missing_init) {
         reasons.push("no init process".to_string());
+    }
+    let removed: Vec<&str> = applied_override_names
+        .iter()
+        .filter(|name| !desired_overrides.contains_key(name.as_str()))
+        .map(String::as_str)
+        .collect();
+    if !removed.is_empty() {
+        reasons.push(format!(
+            "environment overrides removed: {}",
+            removed.join(", ")
+        ));
     }
     let missing = crate::utils::missing_env_entries(desired_env, actual_env);
     if !missing.is_empty() {
@@ -257,28 +292,49 @@ async fn rustfs_container_drift(
         .as_ref()
         .and_then(|c| c.env.clone())
         .unwrap_or_default();
+    let applied_override_names = crate::env_overrides::parse_applied_names_label(
+        info.config
+            .as_ref()
+            .and_then(|c| c.labels.as_ref())
+            .and_then(|labels| labels.get(&crate::env_overrides::label_key()))
+            .map(String::as_str),
+    );
     rustfs_drift_reason(
         info.host_config.as_ref(),
         &actual_env,
         &rustfs_container_env(config),
+        &applied_override_names,
+        &config.env_overrides,
     )
 }
 
 impl RustfsConfig {
-    /// Create a RustfsConfig from input, using async Docker-aware port finding
-    /// Even if ports are provided, validates they are available and finds new ones if not
-    async fn from_input_async(input: RustfsInputConfig, docker: &Docker) -> Self {
+    /// Create a RustfsConfig from input, using async Docker-aware port finding.
+    ///
+    /// A provided port is kept when it is free **or bound by this service's
+    /// own container** (`own_ports`, see [`own_host_ports_from_inspect`]):
+    /// that container is about to be replaced and gives the port back. Only a
+    /// port held by something else is relocated, with a warning -- a moved
+    /// API port breaks every client configured with the old one.
+    async fn from_input_async(
+        input: RustfsInputConfig,
+        docker: &Docker,
+        own_ports: &HashSet<u16>,
+    ) -> Self {
         // For API port: use provided if available, otherwise find a new one
         let port = match &input.port {
             Some(p) => {
                 let port_num: u16 = p.parse().unwrap_or(DEFAULT_RUSTFS_API_PORT);
                 // Check if the provided port is actually available
-                if is_port_available_async(docker, port_num).await {
+                if own_ports.contains(&port_num) || is_port_available_async(docker, port_num).await
+                {
                     p.clone()
                 } else {
                     // Port is in use, find a new one
                     tracing::warn!(
-                        "Provided port {} is not available, finding a new one",
+                        "Stored RustFS API port {} is held by another process, moving the \
+                         service to a new port; clients configured with port {} must be updated",
+                        port_num,
                         port_num
                     );
                     find_available_port_async(docker, DEFAULT_RUSTFS_API_PORT)
@@ -301,12 +357,14 @@ impl RustfsConfig {
             Some(p) => {
                 let port_num: u16 = p.parse().unwrap_or(DEFAULT_RUSTFS_CONSOLE_PORT);
                 // Check if the provided port is actually available
-                if is_port_available_async(docker, port_num).await {
+                if own_ports.contains(&port_num) || is_port_available_async(docker, port_num).await
+                {
                     p.clone()
                 } else {
                     // Port is in use, find a new one
                     tracing::warn!(
-                        "Provided console port {} is not available, finding a new one",
+                        "Stored RustFS console port {} is held by another process, moving the \
+                         console to a new port",
                         port_num
                     );
                     find_available_port_async(docker, console_start)
@@ -331,6 +389,7 @@ impl RustfsConfig {
             docker_image: input.docker_image,
             metrics_ingest_key: input.metrics_ingest_key,
             metrics_ingest_url: input.metrics_ingest_url,
+            env_overrides: crate::env_overrides::stored_overrides(input.env.as_ref()),
         }
     }
 }
@@ -355,6 +414,7 @@ impl From<RustfsInputConfig> for RustfsConfig {
             docker_image: input.docker_image,
             metrics_ingest_key: input.metrics_ingest_key,
             metrics_ingest_url: input.metrics_ingest_url,
+            env_overrides: crate::env_overrides::stored_overrides(input.env.as_ref()),
         }
     }
 }
@@ -504,6 +564,13 @@ fn example_region() -> &'static str {
     "us-east-1"
 }
 
+fn example_env() -> BTreeMap<&'static str, &'static str> {
+    BTreeMap::from([
+        ("RUSTFS_OBS_USE_STDOUT", "false"),
+        ("RUSTFS_OBS_ENDPOINT", "http://otel-collector:4318"),
+    ])
+}
+
 fn default_image() -> String {
     DEFAULT_RUSTFS_IMAGE.to_string()
 }
@@ -569,6 +636,37 @@ fn adopted_ports_from_inspect(
     };
 
     Some((host_port("9000/tcp")?, host_port("9001/tcp")?))
+}
+
+/// Host ports this service's own container is bound to, whatever its state
+/// or image.
+///
+/// Read from the container's *configured* bindings (`HostConfig.PortBindings`,
+/// kept while it is stopped) as well as the published ones. An image-only
+/// update stops the container and runs `init()` again, which re-probes the
+/// stored ports; the probe can still see them taken by the outgoing container
+/// (its bindings, or a port forwarder that has not let go yet), and used to
+/// move the service to a new API port (9002 -> 9939) even though the
+/// replacement takes the port back. A port in this set belongs to the service
+/// and is never relocated.
+fn own_host_ports_from_inspect(info: &bollard::models::ContainerInspectResponse) -> HashSet<u16> {
+    let configured = info
+        .host_config
+        .as_ref()
+        .and_then(|host_config| host_config.port_bindings.as_ref());
+    let published = info
+        .network_settings
+        .as_ref()
+        .and_then(|settings| settings.ports.as_ref());
+    [configured, published]
+        .into_iter()
+        .flatten()
+        .flat_map(|bindings| bindings.values())
+        .flatten()
+        .flatten()
+        .filter_map(|binding| binding.host_port.as_deref())
+        .filter_map(|port| port.parse::<u16>().ok())
+        .collect()
 }
 
 impl RustfsService {
@@ -652,6 +750,19 @@ impl RustfsService {
             .await
             .ok()?;
         adopted_ports_from_inspect(&info, docker_image)
+    }
+
+    /// See [`own_host_ports_from_inspect`]. Empty when the container does not
+    /// exist (or cannot be inspected): nothing of ours holds a port then.
+    async fn own_container_host_ports(&self) -> HashSet<u16> {
+        match self
+            .docker
+            .inspect_container(&self.get_container_name(), None::<InspectContainerOptions>)
+            .await
+        {
+            Ok(info) => own_host_ports_from_inspect(&info),
+            Err(_) => HashSet::new(),
+        }
     }
 
     /// Pull the RustFS client (`rc`) image used for backup/restore operations
@@ -980,9 +1091,12 @@ impl RustfsService {
         let instance_name = self.instance_name();
         let name_label_key = format!("{}service_name", temps_core::DOCKER_LABEL_PREFIX);
 
+        let (overrides_label_key, overrides_label_value) =
+            crate::env_overrides::container_label(&config.env_overrides);
         let container_labels = HashMap::from([
             (service_label_key.as_str(), "rustfs"),
             (name_label_key.as_str(), instance_name.as_str()),
+            (overrides_label_key.as_str(), overrides_label_value.as_str()),
         ]);
 
         // RustFS uses RUSTFS_ACCESS_KEY/RUSTFS_SECRET_KEY and, on the pinned
@@ -2078,8 +2192,12 @@ impl ExternalService for RustfsService {
         let input_config: RustfsInputConfig = serde_json::from_value(config.parameters.clone())
             .context("Failed to parse RustFS configuration")?;
 
-        // Convert to runtime config using async Docker-aware port finding
-        let mut runtime_config = RustfsConfig::from_input_async(input_config, &self.docker).await;
+        // Convert to runtime config using async Docker-aware port finding.
+        // Ports our own container holds stay ours: it is about to be
+        // replaced (an image update) or adopted below.
+        let own_ports = self.own_container_host_ports().await;
+        let mut runtime_config =
+            RustfsConfig::from_input_async(input_config, &self.docker, &own_ports).await;
 
         // If our container is already up on this image, it owns its ports and
         // `create_container` below will leave it alone — so the freshly probed
@@ -3343,6 +3461,7 @@ mod tests {
             docker_image: DEFAULT_RUSTFS_IMAGE.to_string(),
             metrics_ingest_key: None,
             metrics_ingest_url: None,
+            env_overrides: BTreeMap::new(),
         }
     }
 
@@ -3816,6 +3935,7 @@ mod tests {
             docker_image: default_image(),
             metrics_ingest_key: None,
             metrics_ingest_url: None,
+            env: None,
         };
 
         let config = RustfsConfig::from(input);
@@ -3851,6 +3971,7 @@ mod tests {
             docker_image: "rustfs/rustfs:1.0.0".to_string(),
             metrics_ingest_key: None,
             metrics_ingest_url: None,
+            env: None,
         };
 
         let config = RustfsConfig::from(input);
@@ -3876,6 +3997,7 @@ mod tests {
             docker_image: DEFAULT_RUSTFS_IMAGE.to_string(),
             metrics_ingest_key: Some("si_TEST_ONLY".to_string()),
             metrics_ingest_url: Some("http://temps.internal:8080/".to_string()),
+            env_overrides: BTreeMap::new(),
         };
 
         let env = rustfs_container_env(&config);
@@ -3909,6 +4031,7 @@ mod tests {
             docker_image: DEFAULT_RUSTFS_IMAGE.to_string(),
             metrics_ingest_key: None,
             metrics_ingest_url: None,
+            env_overrides: BTreeMap::new(),
         };
         let env = rustfs_container_env(&config);
         assert!(
@@ -3934,7 +4057,13 @@ mod tests {
             "A=1".to_string(),
         ];
         assert_eq!(
-            rustfs_drift_reason(Some(&init_host_config(Some(true))), &actual, &desired),
+            rustfs_drift_reason(
+                Some(&init_host_config(Some(true))),
+                &actual,
+                &desired,
+                &[],
+                &BTreeMap::new()
+            ),
             None
         );
     }
@@ -3942,8 +4071,14 @@ mod tests {
     #[test]
     fn drift_reason_reports_missing_init() {
         let env = vec!["A=1".to_string()];
-        let reason = rustfs_drift_reason(Some(&init_host_config(None)), &env, &env)
-            .expect("a container without init must be recreated");
+        let reason = rustfs_drift_reason(
+            Some(&init_host_config(None)),
+            &env,
+            &env,
+            &[],
+            &BTreeMap::new(),
+        )
+        .expect("a container without init must be recreated");
         assert!(reason.contains("no init process"), "{reason}");
     }
 
@@ -3955,8 +4090,14 @@ mod tests {
         ];
         // A container from before the stdout fix: no USE_STDOUT entry.
         let actual = vec!["RUSTFS_SECRET_KEY=TEST_SECRET".to_string()];
-        let reason = rustfs_drift_reason(Some(&init_host_config(Some(true))), &actual, &desired)
-            .expect("missing env must be reported");
+        let reason = rustfs_drift_reason(
+            Some(&init_host_config(Some(true))),
+            &actual,
+            &desired,
+            &[],
+            &BTreeMap::new(),
+        )
+        .expect("missing env must be reported");
         assert!(reason.contains("RUSTFS_OBS_USE_STDOUT"), "{reason}");
         assert!(
             !reason.contains("false"),
@@ -3968,8 +4109,14 @@ mod tests {
             "RUSTFS_SECRET_KEY=OLD_SECRET".to_string(),
             "RUSTFS_OBS_USE_STDOUT=false".to_string(),
         ];
-        let reason = rustfs_drift_reason(Some(&init_host_config(Some(true))), &actual, &desired)
-            .expect("changed env must be reported");
+        let reason = rustfs_drift_reason(
+            Some(&init_host_config(Some(true))),
+            &actual,
+            &desired,
+            &[],
+            &BTreeMap::new(),
+        )
+        .expect("changed env must be reported");
         assert!(reason.contains("RUSTFS_SECRET_KEY"), "{reason}");
         assert!(
             !reason.contains("SECRET,") && !reason.contains("TEST_SECRET"),
@@ -3980,7 +4127,10 @@ mod tests {
     #[test]
     fn drift_reason_none_without_host_config() {
         // Uninspectable host config is not evidence of drift.
-        assert_eq!(rustfs_drift_reason(None, &[], &[]), None);
+        assert_eq!(
+            rustfs_drift_reason(None, &[], &[], &[], &BTreeMap::new()),
+            None
+        );
     }
 
     #[test]
@@ -4101,6 +4251,7 @@ mod tests {
             docker_image: DEFAULT_RUSTFS_IMAGE.to_string(),
             metrics_ingest_key: None,
             metrics_ingest_url: None,
+            env_overrides: BTreeMap::new(),
         };
         let endpoint = format!("http://localhost:{}", cfg.port);
         let container = service.get_container_name();
@@ -4408,6 +4559,241 @@ mod tests {
                 "uploads/u.bin".to_string(),
             ],
             "in-place restore must bring back the lost object and remove the stray one"
+        );
+    }
+
+    // ---- #2124: API port stability across image-only updates ----
+
+    /// A stopped container on the outgoing image still names its host ports
+    /// in `HostConfig.PortBindings`; they belong to this service.
+    #[test]
+    fn own_ports_include_configured_bindings_of_a_stopped_container() {
+        let mut info = inspect_response(
+            bollard::models::ContainerStateStatusEnum::EXITED,
+            "rustfs/rustfs:1.0.0-beta.11-preview.1",
+            vec![],
+        );
+        info.host_config = Some(bollard::models::HostConfig {
+            port_bindings: Some(HashMap::from([
+                (
+                    "9000/tcp".to_string(),
+                    Some(vec![bollard::models::PortBinding {
+                        host_ip: Some("127.0.0.1".to_string()),
+                        host_port: Some("9002".to_string()),
+                    }]),
+                ),
+                (
+                    "9001/tcp".to_string(),
+                    Some(vec![bollard::models::PortBinding {
+                        host_ip: Some("127.0.0.1".to_string()),
+                        host_port: Some("9003".to_string()),
+                    }]),
+                ),
+            ])),
+            ..Default::default()
+        });
+
+        assert_eq!(
+            own_host_ports_from_inspect(&info),
+            HashSet::from([9002, 9003])
+        );
+    }
+
+    #[test]
+    fn own_ports_include_published_ports_and_skip_unbound_ones() {
+        let info = running_on(vec![("9000/tcp", Some("9100")), ("9001/tcp", None)]);
+        assert_eq!(own_host_ports_from_inspect(&info), HashSet::from([9100]));
+    }
+
+    fn input_with_ports(port: u16, console_port: u16) -> RustfsInputConfig {
+        RustfsInputConfig {
+            backend: None,
+            buckets: None,
+            port: Some(port.to_string()),
+            console_port: Some(console_port.to_string()),
+            access_key: Some("TEST_ACCESS".to_string()),
+            secret_key: Some("TEST_SECRET".to_string()),
+            host: default_host(),
+            region: default_region(),
+            docker_image: DEFAULT_RUSTFS_IMAGE.to_string(),
+            metrics_ingest_key: None,
+            metrics_ingest_url: None,
+            env: None,
+        }
+    }
+
+    /// The reported regression: `services update --docker-image` re-ran
+    /// `init()`, which saw the stored API port still taken -- by the
+    /// service's own outgoing container -- and moved the service to a new
+    /// one (9002 -> 9939). The listener below stands in for that container.
+    /// No Docker daemon is needed: an unreachable one only skips the
+    /// published-ports half of the probe.
+    #[tokio::test]
+    async fn stored_ports_held_by_the_services_own_container_are_kept() {
+        let api = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind api port");
+        let console = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind console port");
+        let api_port = api.local_addr().unwrap().port();
+        let console_port = console.local_addr().unwrap().port();
+        let docker =
+            Docker::connect_with_http("http://127.0.0.1:1", 1, bollard::API_DEFAULT_VERSION)
+                .expect("docker client");
+
+        let config = RustfsConfig::from_input_async(
+            input_with_ports(api_port, console_port),
+            &docker,
+            &HashSet::from([api_port, console_port]),
+        )
+        .await;
+
+        assert_eq!(config.port, api_port.to_string(), "API port must not move");
+        assert_eq!(config.console_port, console_port.to_string());
+        drop((api, console));
+    }
+
+    /// A port held by something that is *not* this service's container is
+    /// still relocated: starting on it would fail.
+    #[tokio::test]
+    async fn stored_port_held_by_another_process_is_relocated() {
+        let other = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let taken = other.local_addr().unwrap().port();
+        let docker =
+            Docker::connect_with_http("http://127.0.0.1:1", 1, bollard::API_DEFAULT_VERSION)
+                .expect("docker client");
+
+        let config =
+            RustfsConfig::from_input_async(input_with_ports(taken, 0), &docker, &HashSet::new())
+                .await;
+
+        assert_ne!(config.port, taken.to_string());
+        drop(other);
+    }
+
+    // ---- #2124: environment overrides ----
+
+    fn config_with_overrides(overrides: &[(&str, &str)]) -> RustfsConfig {
+        RustfsConfig {
+            env_overrides: overrides
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect(),
+            ..probe_config()
+        }
+    }
+
+    #[test]
+    fn env_parameter_reaches_the_runtime_config() {
+        let mut input = input_with_ports(9000, 9001);
+        input.env = Some(serde_json::json!({
+            "RUSTFS_OBS_USE_STDOUT": "false",
+            "RUSTFS_OBS_ENDPOINT": "http://otel-collector:4318",
+        }));
+        let config = RustfsConfig::from(input);
+        assert_eq!(
+            config.env_overrides,
+            BTreeMap::from([
+                (
+                    "RUSTFS_OBS_ENDPOINT".to_string(),
+                    "http://otel-collector:4318".to_string()
+                ),
+                ("RUSTFS_OBS_USE_STDOUT".to_string(), "false".to_string()),
+            ])
+        );
+    }
+
+    /// Acceptance case: the documented fix for the stdout metric dump is
+    /// what the container is started with.
+    #[test]
+    fn overrides_are_passed_to_the_container() {
+        let config = config_with_overrides(&[
+            ("RUSTFS_OBS_USE_STDOUT", "false"),
+            ("RUSTFS_OBS_ENDPOINT", "http://otel-collector:4318"),
+        ]);
+        let env = rustfs_container_env(&config);
+        assert!(env.contains(&"RUSTFS_OBS_USE_STDOUT=false".to_string()));
+        assert!(env.contains(&"RUSTFS_OBS_ENDPOINT=http://otel-collector:4318".to_string()));
+        assert!(env.contains(&"RUSTFS_ACCESS_KEY=probe-access".to_string()));
+    }
+
+    /// An override replaces the value Temps defaults to rather than adding a
+    /// second entry, while the metrics pipeline's own variables stay.
+    #[test]
+    fn override_wins_over_the_metrics_default_without_duplicates() {
+        let mut config = config_with_overrides(&[("RUSTFS_OBS_USE_STDOUT", "true")]);
+        config.metrics_ingest_key = Some("si_TEST_ONLY".to_string());
+        let env = rustfs_container_env(&config);
+        let stdout: Vec<_> = env
+            .iter()
+            .filter(|e| e.starts_with("RUSTFS_OBS_USE_STDOUT="))
+            .collect();
+        assert_eq!(stdout, vec!["RUSTFS_OBS_USE_STDOUT=true"]);
+        assert!(env
+            .iter()
+            .any(|e| e.starts_with("RUSTFS_OBS_ENDPOINT_METRICS_HEADERS=")));
+    }
+
+    #[test]
+    fn changed_or_added_override_is_drift() {
+        let desired = config_with_overrides(&[("RUSTFS_OBS_USE_STDOUT", "false")]);
+        let actual = rustfs_container_env(&config_with_overrides(&[]));
+        let reason = rustfs_drift_reason(
+            Some(&init_host_config(Some(true))),
+            &actual,
+            &rustfs_container_env(&desired),
+            &[],
+            &desired.env_overrides,
+        )
+        .expect("a new override must recreate the container");
+        assert!(reason.contains("RUSTFS_OBS_USE_STDOUT"), "{reason}");
+    }
+
+    /// A removed override leaves nothing in the desired environment to
+    /// compare against; the label recording applied names catches it.
+    #[test]
+    fn removed_override_is_drift() {
+        let previous = config_with_overrides(&[("RUSTFS_OBS_USE_STDOUT", "false")]);
+        let now = config_with_overrides(&[]);
+        let reason = rustfs_drift_reason(
+            Some(&init_host_config(Some(true))),
+            &rustfs_container_env(&previous),
+            &rustfs_container_env(&now),
+            &["RUSTFS_OBS_USE_STDOUT".to_string()],
+            &now.env_overrides,
+        )
+        .expect("a removed override must recreate the container");
+        assert!(
+            reason.contains("environment overrides removed: RUSTFS_OBS_USE_STDOUT"),
+            "{reason}"
+        );
+    }
+
+    /// Containers created before overrides existed carry no label and need
+    /// no recreate.
+    #[test]
+    fn container_without_overrides_or_label_is_not_drift() {
+        let config = config_with_overrides(&[]);
+        let env = rustfs_container_env(&config);
+        assert_eq!(
+            rustfs_drift_reason(
+                Some(&init_host_config(Some(true))),
+                &env,
+                &env,
+                &crate::env_overrides::parse_applied_names_label(None),
+                &config.env_overrides,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn parameter_schema_documents_the_env_parameter() {
+        let schema = RustfsService::parameter_schema().expect("schema");
+        let env = &schema["properties"]["env"];
+        assert!(env.is_object(), "env must be in the schema: {schema}");
+        assert!(
+            env["description"]
+                .as_str()
+                .is_some_and(|d| d.contains("RUSTFS_OBS_")),
+            "{env}"
         );
     }
 }

@@ -16,7 +16,7 @@ use bollard::Docker;
 use futures::StreamExt;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::RwLock;
@@ -440,6 +440,25 @@ pub struct MariaDbInputConfig {
     #[serde(default, deserialize_with = "deserialize_optional_non_empty")]
     #[schemars(skip)]
     pub container_name: Option<String>,
+
+    /// Extra container environment variables, e.g.
+    /// `{"MALLOC_ARENA_MAX": "2"}`. Variables Temps manages are refused:
+    /// `MARIADB_*` and `MYSQL_*` (credentials, initialization, client
+    /// settings), `TZ` (pinned to UTC for point-in-time recovery), loader and
+    /// proxy settings, backup storage (`AWS_*`, `WALG_*`) and `TEMPS_*`.
+    /// Values of secret-like names (passwords, tokens, keys) are write-only.
+    /// Applied by recreating the container, data kept, when the service is
+    /// updated.
+    #[serde(default)]
+    #[schemars(
+        with = "Option<BTreeMap<String, String>>",
+        example = mariadb_env_example()
+    )]
+    pub env: Option<serde_json::Value>,
+}
+
+fn mariadb_env_example() -> BTreeMap<&'static str, &'static str> {
+    BTreeMap::from([("MALLOC_ARENA_MAX", "2")])
 }
 
 /// Internal runtime configuration for MariaDB service.
@@ -460,6 +479,30 @@ pub struct MariaDbConfig {
     pub size_profile: MariaDbSizeProfile,
     #[serde(default)]
     pub binlog_archive_interval: BinlogArchiveInterval,
+    /// Operator environment overrides (the `env` parameter), validated
+    /// against [`crate::env_overrides::MARIADB_ENV_POLICY`] when stored.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env_overrides: BTreeMap<String, String>,
+}
+
+/// Environment of a MariaDB container: what Temps sets, then the operator's
+/// overrides (which never name a variable Temps sets: the policy refuses
+/// `MARIADB_*`, `MYSQL_*` and `TZ`).
+fn mariadb_container_env(config: &MariaDbConfig) -> Vec<String> {
+    let mut env = vec![
+        format!("MARIADB_ROOT_PASSWORD={}", config.root_password),
+        format!("MARIADB_DATABASE={}", config.database),
+        format!("MARIADB_USER={}", config.username),
+        format!("MARIADB_PASSWORD={}", config.password),
+        "MARIADB_AUTO_UPGRADE=1".to_string(),
+        // Pin the server timezone to UTC so binlog event timestamps — and
+        // therefore PITR `mysqlbinlog --stop-datetime` targets — are
+        // unambiguous. RecoveryTarget::Time is UTC; without this the
+        // recovery target could be misinterpreted in the host's local TZ.
+        "TZ=UTC".to_string(),
+    ];
+    crate::env_overrides::apply_to_container_env(&mut env, &config.env_overrides);
+    env
 }
 
 impl From<MariaDbInputConfig> for MariaDbConfig {
@@ -479,6 +522,7 @@ impl From<MariaDbInputConfig> for MariaDbConfig {
             container_name: input.container_name,
             size_profile: input.size_profile,
             binlog_archive_interval: input.binlog_archive_interval,
+            env_overrides: crate::env_overrides::stored_overrides(input.env.as_ref()),
         }
     }
 }
@@ -940,31 +984,61 @@ impl MariaDbService {
                 .await
                 .or_else(|| existing.image.clone())
                 .unwrap_or_default();
-            if existing_image == config.docker_image {
+            let same_image = existing_image == config.docker_image;
+            if same_image {
+                // Same image: only changed environment overrides call for a
+                // new container. Never for an imported, operator-owned one.
+                let drift = match config.container_name {
+                    Some(_) => None,
+                    None => {
+                        crate::env_overrides::container_drift(
+                            docker,
+                            &container_name,
+                            &config.env_overrides,
+                        )
+                        .await
+                    }
+                };
+                let Some(drift) = drift else {
+                    info!(
+                        "Container {} already exists with same image",
+                        container_name
+                    );
+                    return Ok(());
+                };
                 info!(
-                    "Container {} already exists with same image",
-                    container_name
+                    "Container {} has environment drift ({}), recreating it",
+                    container_name, drift
                 );
-                return Ok(());
+            } else {
+                info!(
+                    "Container {} already exists with different image (current: {}, requested: {}), recreating it",
+                    container_name, existing_image, config.docker_image
+                );
             }
-
-            info!(
-                "Container {} already exists with different image (current: {}, requested: {}), recreating it",
-                container_name, existing_image, config.docker_image
-            );
-            super::recreate_guard::recreate_preserving_data(
+            let result = super::recreate_guard::recreate_preserving_data(
                 super::recreate_guard::RecreateRequest {
                     docker,
                     engine: super::recreate_guard::ManagedEngine::MariaDb,
                     service_name: &self.name,
                     container_name: &container_name,
                     replacement: self.replacement_storage(),
-                    operation: "changing its image",
+                    operation: if same_image {
+                        "applying its environment overrides"
+                    } else {
+                        "changing its image"
+                    },
                 },
                 || self.create_fresh_container(docker, config, resource_limits),
             )
-            .await?;
-            return Ok(());
+            .await
+            .map(|_| ())
+            .map_err(anyhow::Error::from);
+            return if same_image {
+                super::keep_original_when_untouched(result, &self.name, &container_name)
+            } else {
+                result
+            };
         }
 
         self.create_fresh_container(docker, config, resource_limits)
@@ -1000,20 +1074,10 @@ impl MariaDbService {
         let container_labels = HashMap::from([
             (service_label_key, "mariadb".to_string()),
             (name_label_key, self.name.clone()),
+            crate::env_overrides::container_label(&config.env_overrides),
         ]);
 
-        let env_vars = vec![
-            format!("MARIADB_ROOT_PASSWORD={}", config.root_password),
-            format!("MARIADB_DATABASE={}", config.database),
-            format!("MARIADB_USER={}", config.username),
-            format!("MARIADB_PASSWORD={}", config.password),
-            "MARIADB_AUTO_UPGRADE=1".to_string(),
-            // Pin the server timezone to UTC so binlog event timestamps — and
-            // therefore PITR `mysqlbinlog --stop-datetime` targets — are
-            // unambiguous. RecoveryTarget::Time is UTC; without this the
-            // recovery target could be misinterpreted in the host's local TZ.
-            "TZ=UTC".to_string(),
-        ];
+        let env_vars = mariadb_container_env(config);
 
         let volume_name = format!("mariadb_data_{}", self.name);
         docker
@@ -3784,6 +3848,7 @@ impl MariaDbService {
                     // picks up a new cadence live; the derived
                     // binlog_expire_logs_seconds takes effect on next recreate.
                     "binlog_archive_interval" => true,
+                    "env" => true,
                     "size_profile" => false,
                     "host" | "database" | "username" | "password" | "root_password" => false,
                     _ => false,
@@ -4982,6 +5047,7 @@ mod tests {
             container_name: None,
             size_profile: MariaDbSizeProfile::Standard,
             binlog_archive_interval: BinlogArchiveInterval::Min15,
+            env: None,
         });
 
         assert_eq!(config.size_profile, MariaDbSizeProfile::Standard);
@@ -5870,6 +5936,7 @@ mod tests {
             container_name: None,
             size_profile: MariaDbSizeProfile::default(),
             binlog_archive_interval: BinlogArchiveInterval::default(),
+            env: None,
         };
 
         let config: MariaDbConfig = input.into();
@@ -5910,6 +5977,7 @@ mod tests {
             container_name: None,
             size_profile: MariaDbSizeProfile::default(),
             binlog_archive_interval: BinlogArchiveInterval::default(),
+            env: None,
         };
 
         let config: MariaDbConfig = input.into();
@@ -6010,6 +6078,7 @@ mod tests {
             container_name: None,
             size_profile: MariaDbSizeProfile::Small,
             binlog_archive_interval: BinlogArchiveInterval::Min5,
+            env_overrides: BTreeMap::new(),
         };
 
         let error = service

@@ -32,6 +32,35 @@ pub(crate) fn exact_named_container<'a>(
     })
 }
 
+/// Outcome of a recreate that applies changed environment overrides. When
+/// the data-safety guard refused before touching anything (the replacement
+/// would not see the data), keep the existing container and log why: the
+/// overrides are optional, the data is not. Any other failure is returned,
+/// so an override that keeps the replacement from starting reaches the
+/// operator instead of being reported as applied.
+pub(crate) fn keep_original_when_untouched(
+    result: Result<()>,
+    service_name: &str,
+    container_name: &str,
+) -> Result<()> {
+    match result {
+        Ok(()) => Ok(()),
+        Err(e)
+            if e.downcast_ref::<recreate_guard::RecreateGuardError>()
+                .is_some_and(|g| g.is_refusal()) =>
+        {
+            tracing::warn!(
+                service = %service_name,
+                container = %container_name,
+                error = %e,
+                "Not applying environment overrides; keeping the existing container unchanged"
+            );
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
+}
+
 pub mod cluster_role;
 pub mod container_download;
 pub(crate) mod container_upload;

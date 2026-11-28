@@ -22,6 +22,33 @@ pub struct ExternalServiceUpdatedAudit {
     pub name: String,
     pub service_type: String,
     pub updated_parameter_names: Vec<String>,
+    /// Environment override names the update set or removed (#2124). Names
+    /// only: values may be credentials.
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub env_override_names: Vec<String>,
+    /// The update cleared every environment override (`env: null`).
+    #[serde(skip_serializing_if = "std::ops::Not::not", default)]
+    pub env_overrides_cleared: bool,
+}
+
+impl ExternalServiceUpdatedAudit {
+    /// The `env` part of an update request, as `(names, cleared)`.
+    pub fn env_override_changes(
+        parameters: &std::collections::HashMap<String, serde_json::Value>,
+    ) -> (Vec<String>, bool) {
+        match parameters.get(crate::env_overrides::ENV_OVERRIDES_PARAMETER) {
+            None => (Vec::new(), false),
+            Some(serde_json::Value::Null) => (Vec::new(), true),
+            Some(value) => {
+                let mut names: Vec<String> = value
+                    .as_object()
+                    .map(|object| object.keys().cloned().collect())
+                    .unwrap_or_default();
+                names.sort();
+                (names, false)
+            }
+        }
+    }
 }
 
 /// Bucket data copied from one managed S3 service into another. The source is
@@ -747,3 +774,63 @@ macro_rules! impl_node_alert_rule_audit {
 
 impl_node_alert_rule_audit!(NodeAlertRuleCreatedAudit, "NODE_ALERT_RULE_CREATED");
 impl_node_alert_rule_audit!(NodeAlertRuleDeletedAudit, "NODE_ALERT_RULE_DELETED");
+
+#[cfg(test)]
+mod env_override_audit_tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn audit(parameters: &HashMap<String, serde_json::Value>) -> serde_json::Value {
+        let (env_override_names, env_overrides_cleared) =
+            ExternalServiceUpdatedAudit::env_override_changes(parameters);
+        let audit = ExternalServiceUpdatedAudit {
+            context: AuditContext {
+                user_id: 1,
+                ip_address: None,
+                user_agent: "test".to_string(),
+            },
+            service_id: 7,
+            name: "assets".to_string(),
+            service_type: "s3".to_string(),
+            updated_parameter_names: parameters.keys().cloned().collect(),
+            env_override_names,
+            env_overrides_cleared,
+        };
+        serde_json::from_str(&AuditOperation::serialize(&audit).unwrap()).unwrap()
+    }
+
+    /// Overrides are audited by name; their values (possibly bearer tokens)
+    /// never reach the audit log.
+    #[test]
+    fn env_override_update_is_audited_by_name_only() {
+        let record = audit(&HashMap::from([(
+            "env".to_string(),
+            serde_json::json!({
+                "RUSTFS_OBS_USE_STDOUT": "false",
+                "RUSTFS_OBS_ENDPOINT_HEADERS": "Authorization=Bearer%20secret-value",
+            }),
+        )]));
+        assert_eq!(
+            record["env_override_names"],
+            serde_json::json!(["RUSTFS_OBS_ENDPOINT_HEADERS", "RUSTFS_OBS_USE_STDOUT"])
+        );
+        assert!(!record.to_string().contains("secret-value"));
+        assert!(record.get("env_overrides_cleared").is_none());
+    }
+
+    #[test]
+    fn clearing_env_overrides_is_audited_and_other_updates_unchanged() {
+        let cleared = audit(&HashMap::from([(
+            "env".to_string(),
+            serde_json::Value::Null,
+        )]));
+        assert_eq!(cleared["env_overrides_cleared"], serde_json::json!(true));
+
+        let image_only = audit(&HashMap::from([(
+            "docker_image".to_string(),
+            serde_json::json!("rustfs/rustfs:1.0.0"),
+        )]));
+        assert!(image_only.get("env_override_names").is_none());
+        assert!(image_only.get("env_overrides_cleared").is_none());
+    }
+}

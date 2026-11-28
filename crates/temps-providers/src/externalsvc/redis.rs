@@ -14,7 +14,7 @@ use redis::{aio::ConnectionManager, AsyncCommands, Client};
 use schemars::JsonSchema;
 use sea_orm::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::RwLock;
@@ -85,6 +85,19 @@ pub struct RedisInputConfig {
     #[serde(default, deserialize_with = "deserialize_optional_non_empty")]
     #[schemars(skip)]
     pub container_name: Option<String>,
+
+    /// Extra container environment variables, e.g. `{"TZ": "Europe/Madrid"}`.
+    /// Variables Temps manages are refused: `REDIS*` (the password and the
+    /// redis-cli settings backups use), loader and proxy settings, backup
+    /// storage (`AWS_*`, `WALG_*`) and `TEMPS_*`. Values of secret-like names
+    /// (passwords, tokens, keys) are write-only. Applied by recreating the
+    /// container, data kept, when the service is updated.
+    #[serde(default)]
+    #[schemars(
+        with = "Option<BTreeMap<String, String>>",
+        example = crate::env_overrides::schema_example()
+    )]
+    pub env: Option<serde_json::Value>,
 }
 
 /// Internal runtime configuration for Redis service
@@ -99,6 +112,10 @@ pub struct RedisConfig {
     /// `RedisInputConfig::container_name`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub container_name: Option<String>,
+    /// Operator environment overrides (the `env` parameter), validated
+    /// against [`crate::env_overrides::REDIS_ENV_POLICY`] when stored.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env_overrides: BTreeMap<String, String>,
 }
 
 impl From<RedisInputConfig> for RedisConfig {
@@ -128,11 +145,23 @@ impl From<RedisInputConfig> for RedisConfig {
             password,
             docker_image: input.docker_image,
             container_name: input.container_name,
+            env_overrides: crate::env_overrides::stored_overrides(input.env.as_ref()),
         }
     }
 }
 
 const MIN_PASSWORD_LENGTH: usize = 8;
+
+/// Guard operation for a recreate that applies changed overrides.
+const ENV_OVERRIDES_OPERATION: &str = "applying its environment overrides";
+
+/// Environment of a Redis container: the password, then the operator's
+/// overrides (which never name a `REDIS*` variable: the policy refuses them).
+fn redis_container_env(config: &RedisConfig, password: &str) -> Vec<String> {
+    let mut env = vec![format!("REDIS_PASSWORD={}", password)];
+    crate::env_overrides::apply_to_container_env(&mut env, &config.env_overrides);
+    env
+}
 
 fn deserialize_optional_password<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
 where
@@ -471,19 +500,56 @@ impl RedisService {
                 .unwrap_or_default();
 
             if existing_image == config.docker_image {
+                // Same image: only changed environment overrides call for a
+                // new container. Never for an imported, operator-owned one.
+                let drift = match config.container_name {
+                    Some(_) => None,
+                    None => {
+                        crate::env_overrides::container_drift(
+                            docker,
+                            &container_name,
+                            &config.env_overrides,
+                        )
+                        .await
+                    }
+                };
+                let Some(drift) = drift else {
+                    info!(
+                        "Container {} already exists with same image",
+                        container_name
+                    );
+                    return Ok(());
+                };
                 info!(
-                    "Container {} already exists with same image",
-                    container_name
+                    "Container {} has environment drift ({}), recreating it",
+                    container_name, drift
                 );
-                return Ok(());
+                return super::keep_original_when_untouched(
+                    self.recreate_container_guarded(
+                        docker,
+                        config,
+                        password,
+                        resource_limits,
+                        ENV_OVERRIDES_OPERATION,
+                    )
+                    .await,
+                    &self.instance_name(),
+                    &container_name,
+                );
             }
 
             info!(
                 "Container {} already exists with different image (current: {}, requested: {}), recreating it",
                 container_name, existing_image, config.docker_image
             );
-            self.recreate_container_guarded(docker, config, password, resource_limits)
-                .await?;
+            self.recreate_container_guarded(
+                docker,
+                config,
+                password,
+                resource_limits,
+                "changing its image",
+            )
+            .await?;
             return Ok(());
         }
 
@@ -500,6 +566,7 @@ impl RedisService {
         config: &RedisConfig,
         password: &str,
         resource_limits: &ServiceResourceLimits,
+        operation: &str,
     ) -> Result<()> {
         let container_name = self.get_container_name();
         let service_name = self.instance_name();
@@ -510,7 +577,7 @@ impl RedisService {
                 service_name: &service_name,
                 container_name: &container_name,
                 replacement: self.replacement_storage(),
-                operation: "changing its image",
+                operation,
             },
             || self.create_fresh_container(docker, config, password, resource_limits),
         )
@@ -544,12 +611,15 @@ impl RedisService {
         let instance_name = self.instance_name();
         let name_label_key = format!("{}service_name", temps_core::DOCKER_LABEL_PREFIX);
 
+        let (overrides_label_key, overrides_label_value) =
+            crate::env_overrides::container_label(&config.env_overrides);
         let container_labels = HashMap::from([
             (service_label_key.as_str(), "redis"),
             (name_label_key.as_str(), instance_name.as_str()),
+            (overrides_label_key.as_str(), overrides_label_value.as_str()),
         ]);
 
-        let env_vars = [format!("REDIS_PASSWORD={}", password)];
+        let env_vars = redis_container_env(config, password);
 
         // Build Redis server command with password authentication if password is set
         let mut redis_cmd = vec![
@@ -595,7 +665,7 @@ impl RedisService {
         let container_config = bollard::models::ContainerCreateBody {
             image: Some(config.docker_image.clone()),
             exposed_ports: Some(Vec::from(["6379/tcp".to_string()])),
-            env: Some(env_vars.iter().map(|s| s.as_str().to_string()).collect()),
+            env: Some(env_vars),
             labels: Some(
                 container_labels
                     .into_iter()
@@ -1181,6 +1251,7 @@ impl RedisService {
             password: string_parameter("password").unwrap_or_default(),
             docker_image: string_parameter("docker_image").unwrap_or_else(default_docker_image),
             container_name: string_parameter("container_name").filter(|value| !value.is_empty()),
+            env_overrides: crate::env_overrides::from_parameters(&parameters),
         })
     }
 
@@ -2272,6 +2343,7 @@ impl RedisService {
                     "port" => true,         // Updateable
                     "password" => false,    // Read-only
                     "docker_image" => true, // Updateable
+                    "env" => true,          // Environment overrides
                     _ => false,
                 };
 
@@ -3353,6 +3425,7 @@ impl ExternalService for RedisService {
                     &new_redis_config,
                     &password,
                     &limits,
+                    "changing its image",
                 )
                 .await?;
             }
@@ -4095,6 +4168,7 @@ mod tests {
             password: Some("mypassword".to_string()),
             docker_image: "gotempsh/redis-walg:8-bookworm".to_string(),
             container_name: None,
+            env: None,
         };
 
         // Convert to runtime config
@@ -4116,6 +4190,7 @@ mod tests {
             password: Some("mypassword".to_string()),
             docker_image: "gotempsh/redis-walg:8-bookworm".to_string(),
             container_name: None,
+            env: None,
         };
 
         // Convert to runtime config
@@ -4137,6 +4212,7 @@ mod tests {
             password: Some("mypassword".to_string()),
             docker_image: "redis".to_string(), // No tag
             container_name: None,
+            env: None,
         };
 
         // Convert to runtime config

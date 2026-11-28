@@ -16,7 +16,7 @@ use mongodb::Client as MongoClient;
 use schemars::JsonSchema;
 use sea_orm::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::RwLock;
@@ -91,6 +91,19 @@ pub struct MongodbInputConfig {
     #[serde(default, deserialize_with = "deserialize_optional_non_empty")]
     #[schemars(skip)]
     pub container_name: Option<String>,
+
+    /// Extra container environment variables, e.g. `{"TZ": "Europe/Madrid"}`.
+    /// Variables Temps manages are refused: `MONGO_*` (root credentials and
+    /// initialization), loader and proxy settings, backup storage (`AWS_*`,
+    /// `WALG_*`) and `TEMPS_*`. Values of secret-like names (passwords,
+    /// tokens, keys) are write-only. Applied by recreating the container,
+    /// data kept, when the service is updated.
+    #[serde(default)]
+    #[schemars(
+        with = "Option<BTreeMap<String, String>>",
+        example = crate::env_overrides::schema_example()
+    )]
+    pub env: Option<serde_json::Value>,
 }
 
 // Example functions for schemars
@@ -246,6 +259,10 @@ pub struct MongodbRuntimeConfig {
     /// `MongodbInputConfig::container_name`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub container_name: Option<String>,
+    /// Operator environment overrides (the `env` parameter), validated
+    /// against [`crate::env_overrides::MONGODB_ENV_POLICY`] when stored.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env_overrides: BTreeMap<String, String>,
 }
 
 impl From<MongodbInputConfig> for MongodbRuntimeConfig {
@@ -270,6 +287,7 @@ impl From<MongodbInputConfig> for MongodbRuntimeConfig {
             replica_set,
             keyfile_content,
             container_name: input.container_name,
+            env_overrides: crate::env_overrides::stored_overrides(input.env.as_ref()),
         }
     }
 }
@@ -545,6 +563,25 @@ impl MongodbService {
         }
     }
 
+    /// Start an existing container; already running is fine.
+    async fn start_existing_container(&self, container_name: &str) -> Result<()> {
+        self.docker
+            .start_container(
+                container_name,
+                None::<bollard::query_parameters::StartContainerOptions>,
+            )
+            .await
+            .or_else(|e| match e {
+                bollard::errors::Error::DockerResponseServerError {
+                    status_code: 304, ..
+                } => Ok(()),
+                e => Err(e),
+            })
+            .map_err(|e| anyhow::anyhow!("Failed to start MongoDB container: {}", e))?;
+        info!("Started existing MongoDB container: {}", container_name);
+        Ok(())
+    }
+
     async fn create_container_once(
         &self,
         docker: &Docker,
@@ -585,10 +622,16 @@ impl MongodbService {
         {
             env_vars.push(format!("TEMPS_MONGO_KEYFILE_B64={}", keyfile_content));
         }
+        // Operator overrides last; the policy refuses `MONGO_*` and
+        // `TEMPS_*`, so they never replace a variable set above.
+        crate::env_overrides::apply_to_container_env(&mut env_vars, &config.env_overrides);
 
         let mut container_labels = HashMap::new();
         container_labels.insert("temps.service".to_string(), "mongodb".to_string());
         container_labels.insert("temps.name".to_string(), self.name.clone());
+        let (overrides_label_key, overrides_label_value) =
+            crate::env_overrides::container_label(&config.env_overrides);
+        container_labels.insert(overrides_label_key, overrides_label_value);
 
         let image_tag = config.docker_image.clone();
 
@@ -2318,6 +2361,7 @@ impl MongodbService {
                     // One-way: standalone -> replica set is supported in-place.
                     // The merge_updates strategy rejects unsetting or renaming.
                     "replica_set" => true,
+                    "env" => true, // Environment overrides
                     _ => false,
                 };
 
@@ -2703,15 +2747,54 @@ impl ExternalService for MongodbService {
                     Err(e) => return Err(e.into()),
                 }
                 *self.config.write().await = Some(config);
+            } else if let Some(drift) = crate::env_overrides::container_drift(
+                docker,
+                &container_name,
+                &config.env_overrides,
+            )
+            .await
+            {
+                info!(
+                    "MongoDB container {} has environment drift ({}); recreating it (data volume preserved)",
+                    container_name, drift
+                );
+                let recreated = super::recreate_guard::recreate_preserving_data(
+                    super::recreate_guard::RecreateRequest {
+                        docker,
+                        engine: super::recreate_guard::ManagedEngine::MongoDb,
+                        service_name: &self.name,
+                        container_name: &container_name,
+                        replacement: self.replacement_storage(),
+                        operation: "applying its environment overrides",
+                    },
+                    || self.create_container_once(docker, &config, &limits),
+                )
+                .await
+                .map(|_| ())
+                .map_err(anyhow::Error::from);
+                if let Err(e) =
+                    super::keep_original_when_untouched(recreated, &self.name, &container_name)
+                {
+                    // A verified rollback put the original back: run it, but
+                    // report that the overrides did not apply.
+                    let original_in_place = e
+                        .downcast_ref::<super::recreate_guard::RecreateGuardError>()
+                        .is_some_and(|g| g.original_in_place());
+                    if original_in_place {
+                        self.start_existing_container(&container_name).await?;
+                        return Err(anyhow::anyhow!(
+                            "The environment overrides of MongoDB service '{}' were not \
+                             applied; the previous container was restored and is running: {}",
+                            self.name,
+                            e
+                        ));
+                    }
+                    return Err(e);
+                }
+                // A refusal kept the original as it was: start it.
+                self.start_existing_container(&container_name).await?;
             } else {
-                docker
-                    .start_container(
-                        &container_name,
-                        None::<bollard::query_parameters::StartContainerOptions>,
-                    )
-                    .await
-                    .map_err(|e| anyhow::anyhow!("Failed to start MongoDB container: {}", e))?;
-                info!("Started existing MongoDB container: {}", container_name);
+                self.start_existing_container(&container_name).await?;
             }
         }
 
@@ -3852,6 +3935,7 @@ mod tests {
             replica_set: None,
             keyfile_content: None,
             container_name: None,
+            env_overrides: BTreeMap::new(),
         };
 
         let result = tokio::time::timeout(
@@ -4232,6 +4316,7 @@ mod tests {
             replica_set: None,
             keyfile_content: None,
             container_name: None,
+            env_overrides: BTreeMap::new(),
         };
         let result = MongodbService::new_mongodb_service_result("newservice", &config).unwrap();
         // Connection info must mask the password.
@@ -4275,6 +4360,7 @@ mod tests {
             replica_set: None,
             keyfile_content: None,
             container_name: None,
+            env_overrides: BTreeMap::new(),
         };
         let result = MongodbService::new_mongodb_service_result("svc", &config).unwrap();
         assert!(
@@ -4772,6 +4858,7 @@ mod tests {
             replica_set: None,
             keyfile_content: None,
             container_name: None,
+            env_overrides: BTreeMap::new(),
         };
 
         *service.config.write().await = Some(mongodb_config.clone());

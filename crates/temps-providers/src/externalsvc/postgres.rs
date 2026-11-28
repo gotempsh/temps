@@ -9,7 +9,7 @@ use futures::StreamExt;
 use schemars::JsonSchema;
 use sea_orm::{prelude::*, *};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 use temps_entities::external_service_backups;
@@ -331,6 +331,19 @@ pub struct PostgresInputConfig {
     #[serde(default, deserialize_with = "deserialize_optional_non_empty")]
     #[schemars(skip)]
     pub container_name: Option<String>,
+
+    /// Extra container environment variables, e.g. `{"TZ": "Europe/Madrid"}`.
+    /// Variables Temps manages are refused: `POSTGRES_*` and libpq's `PG*`
+    /// (credentials, authentication, data directory), loader and proxy
+    /// settings, backup storage (`AWS_*`, `WALG_*`) and `TEMPS_*`. Values of
+    /// secret-like names (passwords, tokens, keys) are write-only. Applied
+    /// by recreating the container, data kept, when the service is updated.
+    #[serde(default)]
+    #[schemars(
+        with = "Option<BTreeMap<String, String>>",
+        example = crate::env_overrides::schema_example()
+    )]
+    pub env: Option<serde_json::Value>,
 }
 
 /// Internal runtime configuration for PostgreSQL service
@@ -350,6 +363,10 @@ pub struct PostgresConfig {
     /// `PostgresInputConfig::container_name`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub container_name: Option<String>,
+    /// Operator environment overrides (the `env` parameter), validated
+    /// against [`crate::env_overrides::POSTGRES_ENV_POLICY`] when stored.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env_overrides: BTreeMap<String, String>,
 }
 
 impl PostgresConfig {
@@ -379,6 +396,7 @@ impl From<PostgresInputConfig> for PostgresConfig {
                 .docker_image
                 .unwrap_or_else(|| "gotempsh/postgres-walg:18-bookworm".to_string()),
             container_name: input.container_name,
+            env_overrides: crate::env_overrides::stored_overrides(input.env.as_ref()),
         }
     }
 }
@@ -651,6 +669,22 @@ fn example_docker_image() -> &'static str {
 }
 
 use super::port_util::{find_available_port, find_available_port_async, is_port_conflict_error};
+
+/// Environment of a standalone PostgreSQL container: what Temps sets, then
+/// the operator's overrides (which never name a variable Temps sets: the
+/// policy refuses `POSTGRES_*` and `PG*`).
+fn postgres_container_env(config: &PostgresConfig, pgdata_path: &str) -> Vec<String> {
+    let mut env = vec![
+        format!("POSTGRES_USER={}", config.username),
+        format!("POSTGRES_PASSWORD={}", config.password),
+        format!("POSTGRES_DB={}", config.database),
+        format!("PGDATA={}", pgdata_path),
+        // md5 password authentication for better compatibility
+        "POSTGRES_HOST_AUTH_METHOD=md5".to_string(),
+    ];
+    crate::env_overrides::apply_to_container_env(&mut env, &config.env_overrides);
+    env
+}
 
 pub struct PostgresService {
     name: String,
@@ -930,19 +964,14 @@ impl PostgresService {
         let container_labels = HashMap::from([
             (service_label_key, "postgres".to_string()),
             (name_label_key, self.name.to_string()),
+            crate::env_overrides::container_label(&config.env_overrides),
         ]);
 
         // Determine PGDATA path based on docker image
         let pgdata_path = Self::get_pgdata_path(&config.docker_image)
             .map_err(|e| anyhow::anyhow!("Failed to determine PGDATA path: {}", e))?;
 
-        let env_vars = [
-            format!("POSTGRES_USER={}", config.username),
-            format!("POSTGRES_PASSWORD={}", config.password),
-            format!("POSTGRES_DB={}", config.database),
-            format!("PGDATA={}", pgdata_path),
-            "POSTGRES_HOST_AUTH_METHOD=md5".to_string(), // Use md5 password authentication for better compatibility
-        ];
+        let env_vars = postgres_container_env(config, &pgdata_path);
 
         let mut host_config = bollard::models::HostConfig {
             port_bindings: Some(crate::utils::local_port_binding("5432/tcp", &config.port)),
@@ -976,7 +1005,7 @@ impl PostgresService {
         let container_config = bollard::models::ContainerCreateBody {
             image: Some(config.docker_image.clone()),
             exposed_ports: Some(Vec::from(["5432/tcp".to_string()])),
-            env: Some(env_vars.iter().map(|s| s.to_string()).collect()),
+            env: Some(env_vars),
             labels: Some(container_labels),
             // archive_mode is computed from on-disk truth, not stored state:
             // `/var/lib/postgresql/walg.env` exists on the volume iff WAL-G
@@ -3894,6 +3923,7 @@ impl PostgresService {
                     "max_connections" => true, // Max connections can be adjusted
                     "ssl_mode" => true,        // SSL mode can be changed
                     "docker_image" => true,    // Docker image can be upgraded
+                    "env" => true,             // Environment overrides can be changed
                     _ => false,
                 };
 
@@ -4438,16 +4468,30 @@ impl ExternalService for PostgresService {
             // postmaster as PID 1 with the old healthcheck; both are fixed
             // at creation, so only a recreate applies them.
             let init_drift = self.container_missing_init(container).await;
-            let drift = archive_drift || preload_drift || init_drift;
+            // Operator environment overrides changed since the container was
+            // created (an update stores them, then restarts the service).
+            let env_drift = match self.config.read().await.as_ref() {
+                Some(config) => {
+                    crate::env_overrides::container_drift(
+                        &self.docker,
+                        &container_name,
+                        &config.env_overrides,
+                    )
+                    .await
+                }
+                None => None,
+            };
+            let drift = archive_drift || preload_drift || init_drift || env_drift.is_some();
             if drift {
                 info!(
                     "Container {} has config drift (archive_mode drift={}, \
                      shared_preload_libraries drift={}, init process drift={}, \
-                     desired archive_mode={}). Recreating to apply correct config.",
+                     environment drift={}, desired archive_mode={}). Recreating to apply correct config.",
                     container_name,
                     archive_drift,
                     preload_drift,
                     init_drift,
+                    env_drift.as_deref().unwrap_or("none"),
                     desired_enable_archiving
                 );
                 // Without a hydrated config there is nothing to rebuild the
@@ -5873,6 +5917,7 @@ mod tests {
             ssl_mode: Some("disable".to_string()),
             docker_image: "gotempsh/postgres-walg:18-bookworm".to_string(),
             container_name: Some("operator-owned-imported-workload".to_string()),
+            env_overrides: BTreeMap::new(),
         };
         let clone = source.clone().for_managed_clone();
         let service = PostgresService::new(
@@ -6506,6 +6551,7 @@ mod tests {
             ssl_mode: default_ssl_mode(),
             docker_image: None,
             container_name: None,
+            env: None,
         };
 
         let runtime_config: PostgresConfig = config.into();
@@ -6533,6 +6579,7 @@ mod tests {
             ssl_mode: Some("disable".to_string()),
             docker_image: Some("timescale/timescaledb-ha:pg18".to_string()),
             container_name: None,
+            env: None,
         };
 
         let runtime_config: PostgresConfig = config.into();
@@ -7248,6 +7295,7 @@ mod tests {
             ssl_mode: Some("disable".to_string()),
             docker_image: Some("gotempsh/postgres-walg:18-bookworm".to_string()),
             container_name: None,
+            env: None,
         };
 
         let downgrade_config = PostgresInputConfig {
@@ -7260,6 +7308,7 @@ mod tests {
             ssl_mode: Some("disable".to_string()),
             docker_image: Some("gotempsh/postgres-walg:17-bookworm".to_string()),
             container_name: None,
+            env: None,
         };
 
         let old_version =
@@ -7292,6 +7341,7 @@ mod tests {
             ssl_mode: Some("disable".to_string()),
             docker_image: Some("gotempsh/postgres-walg:17-bookworm".to_string()),
             container_name: None,
+            env: None,
         };
 
         let v18_config = PostgresInputConfig {
@@ -7304,6 +7354,7 @@ mod tests {
             ssl_mode: Some("disable".to_string()),
             docker_image: Some("gotempsh/postgres-walg:18-bookworm".to_string()),
             container_name: None,
+            env: None,
         };
 
         // Convert to runtime configs
@@ -9070,6 +9121,7 @@ mod tests {
                 ssl_mode: Some("disable".into()),
                 docker_image: image.into(),
                 container_name: None,
+                env_overrides: BTreeMap::new(),
             }
         }
 
@@ -9468,5 +9520,69 @@ mod tests {
             assert!(!again.restarted);
             scope.cleanup().await;
         }
+    }
+}
+
+#[cfg(test)]
+mod env_override_tests {
+    use super::*;
+
+    fn config_with_overrides(overrides: &[(&str, &str)]) -> PostgresConfig {
+        let input: PostgresInputConfig = serde_json::from_value(serde_json::json!({
+            "database": "app",
+            "username": "app",
+            "password": "pw",
+            "port": "5432",
+            "env": overrides
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), serde_json::json!(v)))
+                .collect::<serde_json::Map<_, _>>(),
+        }))
+        .expect("valid input");
+        PostgresConfig::from(input)
+    }
+
+    #[test]
+    fn env_parameter_reaches_the_container_after_temps_variables() {
+        let config = config_with_overrides(&[("TZ", "Europe/Madrid"), ("MALLOC_ARENA_MAX", "2")]);
+        let env = postgres_container_env(&config, "/var/lib/postgresql/data");
+        assert_eq!(
+            env,
+            vec![
+                "POSTGRES_USER=app",
+                "POSTGRES_PASSWORD=pw",
+                "POSTGRES_DB=app",
+                "PGDATA=/var/lib/postgresql/data",
+                "POSTGRES_HOST_AUTH_METHOD=md5",
+                "MALLOC_ARENA_MAX=2",
+                "TZ=Europe/Madrid",
+            ]
+        );
+    }
+
+    #[test]
+    fn container_without_overrides_keeps_its_environment() {
+        let config = config_with_overrides(&[]);
+        assert_eq!(config.env_overrides, BTreeMap::new());
+        assert_eq!(postgres_container_env(&config, "/d").len(), 5);
+    }
+
+    #[test]
+    fn parameter_schema_exposes_an_editable_env_object() {
+        let schema = PostgresService::parameter_schema().expect("schema");
+        let env = &schema["properties"]["env"];
+        assert!(
+            env["type"]
+                .as_array()
+                .is_some_and(|t| t.contains(&serde_json::json!("object"))),
+            "{env}"
+        );
+        assert_eq!(env["x-editable"], serde_json::json!(true));
+        // The console builds its placeholder from the first example.
+        assert_eq!(env["examples"][0]["TZ"], serde_json::json!("Europe/Madrid"));
+        assert!(env["description"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("PG*"));
     }
 }
