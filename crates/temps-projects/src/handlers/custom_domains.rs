@@ -438,12 +438,10 @@ async fn execute_reassignment(
     Ok(updated_domain)
 }
 
-/// Update a custom domain. Omitted fields are kept, with one exception: a
-/// request that sets only `domain` and/or `environment_id` (none of
-/// `redirect_to`, `status_code` or `branch`) turns the domain into a plain
-/// route, clearing its redirect, status code and branch. The console's domain
-/// form relies on this to remove a redirect. Unknown fields are refused.
-/// Requires `projects:write`.
+/// Update a custom domain. Omitted fields are kept; to clear one, send it
+/// empty (`redirect_to: ""` also clears its status code, `status_code: null`,
+/// `branch: ""`, `service_name: ""`). Unknown fields are refused. Requires
+/// `projects:write`.
 #[utoipa::path(
     put,
     path = "/{project_id}/custom-domains/{domain_id}",
@@ -501,49 +499,7 @@ pub async fn update_custom_domain(
             )));
     }
 
-    // If only domain and/or environment_id are sent (no redirect fields), clear
-    // redirect settings: the documented exception to "omitted fields are kept".
-    let should_clear_redirect = request.redirect_to.is_none()
-        && request.status_code.is_none()
-        && request.branch.is_none()
-        && (request.domain.is_some() || request.environment_id.is_some());
-
-    let updated_domain = state
-        .custom_domain_service
-        .update_custom_domain(
-            domain_id,
-            request.domain,
-            request.environment_id,
-            request.redirect_to,
-            request.status_code,
-            request.branch,
-            None,
-            None,
-            None,
-            request.service_name,
-        )
-        .await?;
-
-    // If we need to clear redirect settings, do a second update
-    let updated_domain = if should_clear_redirect {
-        state
-            .custom_domain_service
-            .update_custom_domain(
-                domain_id,
-                None,
-                None,
-                Some("".to_string()), // Empty string to clear
-                Some(None),           // clear status code
-                Some("".to_string()), // Empty string to clear branch
-                None,
-                None,
-                None,
-                None,
-            )
-            .await?
-    } else {
-        updated_domain
-    };
+    let updated_domain = apply_update(&state.custom_domain_service, domain_id, request).await?;
 
     let domain_with_info = state
         .custom_domain_service
@@ -556,6 +512,29 @@ pub async fn update_custom_domain(
             domain_with_info,
         ))),
     ))
+}
+
+/// Apply an update request as sent: each field it carries is changed and
+/// every field it leaves out is kept.
+async fn apply_update(
+    service: &crate::services::custom_domains::CustomDomainService,
+    domain_id: i32,
+    request: UpdateCustomDomainRequest,
+) -> Result<project_custom_domains::Model, CustomDomainError> {
+    service
+        .update_custom_domain(
+            domain_id,
+            request.domain,
+            request.environment_id,
+            request.redirect_to,
+            request.status_code,
+            request.branch,
+            None,
+            None,
+            None,
+            request.service_name,
+        )
+        .await
 }
 
 /// Delete a custom domain. Requires `projects:delete`.
@@ -838,6 +817,64 @@ mod tests {
             target_project_id,
             target_environment_id,
         }
+    }
+
+    /// An update that names only the domain and environment changes those
+    /// and keeps the redirect, its status code and the branch; clearing them
+    /// takes an explicit empty value.
+    #[tokio::test]
+    async fn an_update_keeps_every_field_it_omits() {
+        let Some(test_db) = test_database().await else {
+            return;
+        };
+        let service = crate::services::custom_domains::CustomDomainService::new(test_db.db.clone());
+        let (project, environment) =
+            insert_project_environment(test_db.db.as_ref(), "Omitted Fields").await;
+        let domain = service
+            .create_custom_domain(
+                project.id,
+                environment.id,
+                "old-name.example.com".to_string(),
+                Some("https://new-name.example.com".to_string()),
+                Some(308),
+                Some("release".to_string()),
+                None,
+            )
+            .await
+            .expect("test domain must be created");
+        let request = |body: serde_json::Value| -> UpdateCustomDomainRequest {
+            serde_json::from_value(body).expect("test request must deserialize")
+        };
+
+        let renamed = apply_update(
+            &service,
+            domain.id,
+            request(serde_json::json!({
+                "domain": "renamed.example.com",
+                "environment_id": environment.id,
+            })),
+        )
+        .await
+        .expect("a rename must succeed");
+        assert_eq!(renamed.domain, "renamed.example.com");
+        assert_eq!(
+            renamed.redirect_to.as_deref(),
+            Some("https://new-name.example.com")
+        );
+        assert_eq!(renamed.status_code, Some(308));
+        assert_eq!(renamed.branch.as_deref(), Some("release"));
+
+        let cleared = apply_update(
+            &service,
+            domain.id,
+            request(serde_json::json!({ "redirect_to": "", "branch": "" })),
+        )
+        .await
+        .expect("clearing must succeed");
+        assert_eq!(cleared.redirect_to, None);
+        assert_eq!(cleared.status_code, None);
+        assert_eq!(cleared.branch, None);
+        assert_eq!(cleared.domain, "renamed.example.com");
     }
 
     #[tokio::test]

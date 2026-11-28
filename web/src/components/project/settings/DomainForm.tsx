@@ -31,6 +31,7 @@ import {
 } from '@/components/ui/select'
 import { useSettings } from '@/hooks/useSettings'
 import { reservedHostnameReason } from '@/lib/reservedHostnames'
+import { buildDomainUpdateBody } from './domainUpdateBody'
 import { zodResolver } from '@hookform/resolvers/zod'
 import { useMutation, useQuery } from '@tanstack/react-query'
 import { X } from 'lucide-react'
@@ -178,7 +179,7 @@ export function DomainForm({
           project_id,
           domain_id: initialData.id,
         },
-        body: payload,
+        body: buildDomainUpdateBody(data),
       })
     } else {
       createDomain.mutate({
