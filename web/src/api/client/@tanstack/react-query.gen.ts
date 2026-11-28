@@ -20495,8 +20495,10 @@ export const getCustomDomainOptions = (options: Options<GetCustomDomainData>) =>
 });
 
 /**
- * Update a custom domain. Omitted fields are kept; unknown fields are refused.
- * Requires `projects:write`.
+ * Update a custom domain. Omitted fields are kept; to clear one, send it
+ * empty (`redirect_to: ""` also clears its status code, `status_code: null`,
+ * `branch: ""`, `service_name: ""`). Unknown fields are refused. Requires
+ * `projects:write`.
  */
 export const updateCustomDomainMutation = (options?: Partial<Options<UpdateCustomDomainData>>): UseMutationOptions<UpdateCustomDomainResponse, DefaultError, Options<UpdateCustomDomainData>> => {
     const mutationOptions: UseMutationOptions<UpdateCustomDomainResponse, DefaultError, Options<UpdateCustomDomainData>> = {

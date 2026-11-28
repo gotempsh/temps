@@ -10415,8 +10415,10 @@ export const getCustomDomain = <ThrowOnError extends boolean = false>(options: O
 });
 
 /**
- * Update a custom domain. Omitted fields are kept; unknown fields are refused.
- * Requires `projects:write`.
+ * Update a custom domain. Omitted fields are kept; to clear one, send it
+ * empty (`redirect_to: ""` also clears its status code, `status_code: null`,
+ * `branch: ""`, `service_name: ""`). Unknown fields are refused. Requires
+ * `projects:write`.
  */
 export const updateCustomDomain = <ThrowOnError extends boolean = false>(options: Options<UpdateCustomDomainData, ThrowOnError>): RequestResult<UpdateCustomDomainResponses, UpdateCustomDomainErrors, ThrowOnError> => (options.client ?? client).put<UpdateCustomDomainResponses, UpdateCustomDomainErrors, ThrowOnError>({
     security: [{ scheme: 'bearer', type: 'http' }],

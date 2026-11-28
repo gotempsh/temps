@@ -10055,7 +10055,8 @@ export type CreateProjectGroupRequest = {
     name: string;
     /**
      * Projects to place in the group right away, in display order. A
-     * project that is already in another group is moved.
+     * project that is already in another group is refused with a 409 naming
+     * that group, unless the request passes `?move=true`, which moves it.
      */
     project_ids?: Array<number>;
     /**
@@ -10674,11 +10675,7 @@ export type CreateWebhookRequestBody = {
      * Event types to subscribe to. Duplicates are stored once.
      */
     events: Array<string>;
-    /**
-     * Secret for HMAC signature verification (optional). Must not be empty;
-     * omit it for an unsigned webhook.
-     */
-    secret?: string | null;
+    secret?: SecretString | null;
     /**
      * Target URL for webhook delivery: http(s), at most 2048 characters, and
      * not a loopback, private, link-local or cloud-metadata address.
@@ -20146,6 +20143,11 @@ export type HttpCheckSpecView = {
     header_names: Array<string>;
     method: HttpCheckMethod;
     numeric_rules: Array<NumericRule>;
+    /**
+     * The URL called. The value of a query parameter whose name suggests a
+     * credential (`api_key`, `token`, `sig`, ...) is shown as `***`, like a
+     * header value: resend the real URL on update.
+     */
     url: string;
 };
 
@@ -41946,8 +41948,9 @@ export type UpdateCronMonitor = {
 };
 
 /**
- * Changes to a custom domain; omitted fields are kept. Unknown fields are
- * refused, so a misspelt one is an error instead of a silent no-op.
+ * Changes to a custom domain; omitted fields are kept, and a field is
+ * cleared by sending it empty. Unknown fields are refused, so a misspelt one
+ * is an error instead of a silent no-op.
  */
 export type UpdateCustomDomainRequest = {
     /**
@@ -43479,12 +43482,7 @@ export type UpdateWebhookRequestBody = {
      * Event types to subscribe to. Duplicates are stored once.
      */
     events?: Array<string> | null;
-    /**
-     * Secret for HMAC signature verification. Omit to keep the current one,
-     * send `null` to remove it (deliveries are then unsigned), or a
-     * non-empty string to replace it.
-     */
-    secret?: string | null;
+    secret?: SecretString | null;
     /**
      * Target URL for webhook delivery (same rules as on create)
      */
@@ -101723,6 +101721,10 @@ export type ListWebhooksErrors = {
      */
     403: unknown;
     /**
+     * Project not found
+     */
+    404: unknown;
+    /**
      * Internal server error
      */
     500: unknown;
@@ -101762,6 +101764,10 @@ export type CreateWebhookErrors = {
      * Forbidden
      */
     403: unknown;
+    /**
+     * Project not found
+     */
+    404: unknown;
     /**
      * Internal server error
      */

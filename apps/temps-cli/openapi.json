@@ -20713,7 +20713,7 @@
             "type": "string"
           },
           "project_ids": {
-            "description": "Projects to place in the group right away, in display order. A\nproject that is already in another group is moved.",
+            "description": "Projects to place in the group right away, in display order. A\nproject that is already in another group is refused with a 409 naming\nthat group, unless the request passes `?move=true`, which moves it.",
             "items": {
               "format": "int32",
               "type": "integer"
@@ -21873,11 +21873,14 @@
             "type": "array"
           },
           "secret": {
-            "description": "Secret for HMAC signature verification (optional). Must not be empty;\nomit it for an unsigned webhook.",
-            "minLength": 1,
-            "type": [
-              "string",
-              "null"
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SecretString",
+                "description": "Secret for HMAC signature verification (optional). Must not be empty;\nomit it for an unsigned webhook. Typed as a secret so the AI\nassistant supplies it through a secret slot."
+              },
+              {
+                "type": "null"
+              }
             ]
           },
           "url": {
@@ -42870,6 +42873,7 @@
             "type": "array"
           },
           "url": {
+            "description": "The URL called. The value of a query parameter whose name suggests a\ncredential (`api_key`, `token`, `sig`, ...) is shown as `***`, like a\nheader value: resend the real URL on update.",
             "type": "string"
           }
         },
@@ -88600,7 +88604,7 @@
       },
       "UpdateCustomDomainRequest": {
         "additionalProperties": false,
-        "description": "Changes to a custom domain; omitted fields are kept. Unknown fields are\nrefused, so a misspelt one is an error instead of a silent no-op.",
+        "description": "Changes to a custom domain; omitted fields are kept, and a field is\ncleared by sending it empty. Unknown fields are refused, so a misspelt one\nis an error instead of a silent no-op.",
         "properties": {
           "branch": {
             "description": "Branch; an empty string clears it.",
@@ -91818,11 +91822,14 @@
             ]
           },
           "secret": {
-            "description": "Secret for HMAC signature verification. Omit to keep the current one,\nsend `null` to remove it (deliveries are then unsigned), or a\nnon-empty string to replace it.",
-            "minLength": 1,
-            "type": [
-              "string",
-              "null"
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SecretString",
+                "description": "Secret for HMAC signature verification. Omit to keep the current one,\nsend `null` to remove it (deliveries are then unsigned), or a\nnon-empty string to replace it."
+              },
+              {
+                "type": "null"
+              }
             ]
           },
           "url": {
@@ -163876,7 +163883,7 @@
             "bearer_auth": []
           }
         ],
-        "summary": "Update a custom domain. Omitted fields are kept; unknown fields are refused.\nRequires `projects:write`.",
+        "summary": "Update a custom domain. Omitted fields are kept; to clear one, send it\nempty (`redirect_to: \"\"` also clears its status code, `status_code: null`,\n`branch: \"\"`, `service_name: \"\"`). Unknown fields are refused. Requires\n`projects:write`.",
         "tags": [
           "Custom Domains"
         ]
@@ -189576,6 +189583,9 @@
           "403": {
             "description": "Forbidden"
           },
+          "404": {
+            "description": "Project not found"
+          },
           "500": {
             "description": "Internal server error"
           }
@@ -189634,6 +189644,9 @@
           },
           "403": {
             "description": "Forbidden"
+          },
+          "404": {
+            "description": "Project not found"
           },
           "500": {
             "description": "Internal server error"
