@@ -315,12 +315,22 @@ impl HttpChecksService {
         })
     }
     /// A row as the API returns it, with its recipe (header values omitted).
+    /// A check as returned. A recipe that cannot be decrypted or read (a
+    /// rotated key, a damaged row) leaves `spec`/`local` out of that one view
+    /// instead of failing every listing that includes the check.
     fn view(&self, row: http_checks::Model) -> Result<HttpCheckView, HttpChecksError> {
-        let recipe = self.stored_spec(&row)?;
+        let recipe = self.stored_spec(&row);
+        let (check_id, project_id) = (row.id, row.project_id);
         let mut view = HttpCheckView::from_row(row)?;
         match recipe {
-            StoredSpec::Http(spec) => view.spec = Some(spec.into()),
-            StoredSpec::Local(local) => view.local = Some(local),
+            Ok(StoredSpec::Http(spec)) => view.spec = Some(spec.into()),
+            Ok(StoredSpec::Local(local)) => view.local = Some(local),
+            Err(error) => tracing::warn!(
+                check_id,
+                project_id,
+                %error,
+                "HTTP check recipe could not be read; returning the check without it"
+            ),
         }
         Ok(view)
     }
@@ -1244,6 +1254,15 @@ mod tests {
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }
+    }
+    #[test]
+    fn an_unreadable_recipe_leaves_the_check_listed_without_it() {
+        let s = service(MockDatabase::new(DatabaseBackend::Postgres));
+        let mut damaged = row();
+        damaged.encrypted_spec = "not-ciphertext".into();
+        let view = s.view(damaged).expect("the check is still returned");
+        assert!(view.spec.is_none());
+        assert!(view.local.is_none());
     }
     #[tokio::test]
     async fn save_requires_one_credential_source_and_a_recipe_matching_its_kind() {
