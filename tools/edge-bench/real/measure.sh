@@ -26,7 +26,10 @@
 #             they do for a site with little traffic.
 # CDN_CACHE_HEADER  the response header in which the CDN says whether it
 #             answered from its cache (default cf-cache-status; x-cache for
-#             several others). A value containing "hit" is a hit.
+#             several others). A value containing "hit" is a hit; one that
+#             says stale, updating, revalidated or refresh is a stored
+#             response that is not a plain hit, and fits no row; anything
+#             else went to the app.
 # RAW_FILE    where every sample is written, one per line, in the order it
 #             was taken (default edge-bench-raw-<time>.tsv here).
 #
@@ -37,10 +40,12 @@
 # sample.
 #
 # Output is a Markdown table in milliseconds: connect (TCP), tls (TCP +
-# TLS), ttfb, total; p50 / p95. Only samples that answered 200 in the cache
-# state the row is about are in those numbers: a "first visit" the CDN
-# answered from its cache is not a first visit, and a fast error is not a
-# fast response. The last column says whether a row can be compared:
+# TLS), ttfb, total; p50 / p95. Only samples that answered 200, with the
+# whole body, in the cache state the row is about are in those numbers: a
+# "first visit" the CDN answered from its cache is not a first visit, a
+# dynamic request answered from a stale copy never reached the app, and a
+# fast error or a body cut short is not a fast response. The last column
+# says whether a row can be compared:
 #   ok          every sample counted
 #   unverified  the target sent no cache header, so its state is assumed
 #   invalid     samples were left out (see the two columns before it)
@@ -73,29 +78,34 @@ if [ -n "$ORIGIN_URL" ]; then
   cache_headers+=(none)
 fi
 
-printf 'phase\tround\tposition\ttarget\tconnect_ms\ttls_ms\tttfb_ms\ttotal_ms\tstatus\tcache\n' >"$RAW_FILE"
+printf 'phase\tround\tposition\ttarget\tconnect_ms\ttls_ms\tttfb_ms\ttotal_ms\tstatus\tcache\tcurl_exit\n' >"$RAW_FILE"
 
 # One request on a new connection: $1 the URL, $2 the cache header to read
 # ("none" for a target without a cache). Prints, tab-separated,
-# "connect tls ttfb total status cache" with times in milliseconds. A
-# request that fails is a sample with status 000, not the end of the run.
+# "connect tls ttfb total status cache curl_exit" with times in
+# milliseconds. A request that fails is a sample, not the end of the run:
+# status 000 when nothing answered, and curl's own exit status when the
+# transfer broke after the status line (a 200 whose body was cut short
+# still says 200).
 # It accepts what every browser accepts, whatever this curl was built with:
 # a cache keeps one copy per set of accepted encodings, and the edge
 # pre-warms the one browsers ask for.
 sample() {
   local write='%{time_connect} %{time_appconnect} %{time_starttransfer} %{time_total} %{http_code} '
+  local out status=0
   if [ "$2" != none ]; then
     write="$write%header{$2}"
   fi
-  { curl --silent --show-error --output /dev/null \
+  out="$(curl --silent --show-error --output /dev/null \
     --header 'Accept-Encoding: gzip, br' \
     --max-time 30 \
-    --write-out "$write\n" \
-    "$1" || true; } |
-    awk '{
+    --write-out "$write" \
+    "$1")" || status=$?
+  printf '%s\n' "$out" |
+    awk -v curl_exit="$status" '{
       cache = $6
       for (i = 7; i <= NF; i++) cache = cache "_" $i
-      printf "%.1f\t%.1f\t%.1f\t%.1f\t%s\t%s\n", $1*1000, $2*1000, $3*1000, $4*1000, $5, (cache == "" ? "-" : cache)
+      printf "%.1f\t%.1f\t%.1f\t%.1f\t%s\t%s\t%s\n", $1*1000, $2*1000, $3*1000, $4*1000, ($5 == "" ? "000" : $5), (cache == "" ? "-" : cache), curl_exit
     }'
 }
 
@@ -112,8 +122,8 @@ round() {
   done
 }
 
-# The cache state a row is about, for a target: hit, miss, nothit (anything
-# but a hit, for a response no cache may keep) or any (no cache in front).
+# The cache state a row is about, for a target: hit, miss, nothit (answered
+# by the app, for a response no cache may keep) or any (no cache in front).
 expected() {
   local phase="$1" target="$2"
   if [ "$target" = origin ]; then
@@ -142,15 +152,24 @@ row() {
         values[j + 1] = held
       }
     }
+    # What a cache header says happened: hit, stored (answered from a copy
+    # that is stale, being refreshed or just revalidated: not a plain hit,
+    # and not the app either), miss (the app answered) or unknown.
+    function state_of(value,    upper) {
+      if (value == "-") return "unknown"
+      upper = toupper(value)
+      if (upper ~ /STALE|UPDATING|REVALIDATED|REFRESH/) return "stored"
+      return (upper ~ /HIT/) ? "hit" : "miss"
+    }
     $1 == phase && $4 == target {
       total++
       seen[$10]++
-      if ($9 != 200) { failed++; next }
-      state = ($10 == "-") ? "unknown" : (toupper($10) ~ /HIT/ ? "hit" : "miss")
+      if ($9 != 200 || $11 != 0) { failed++; next }
+      state = state_of($10)
       if (expected == "hit" || expected == "miss") {
         if (state == "unknown") unknown++
         else if (state != expected) { wrong++; next }
-      } else if (expected == "nothit" && state == "hit") { wrong++; next }
+      } else if (expected == "nothit" && (state == "hit" || state == "stored")) { wrong++; next }
       used++
       connect[used] = $5; tls[used] = $6; ttfb[used] = $7; whole[used] = $8
     }
@@ -207,7 +226,7 @@ done
 
 echo "Measured from $(uname -sm) at $(date -u +%Y-%m-%dT%H:%M:%SZ), $RUNS samples."
 echo
-echo '| Request | Through | samples counted | connect p50 / p95 | tls p50 / p95 | TTFB p50 / p95 | total p50 / p95 | cache | not 200 | wrong cache state | comparable |'
+echo '| Request | Through | samples counted | connect p50 / p95 | tls p50 / p95 | TTFB p50 / p95 | total p50 / p95 | cache | not 200 or cut short | wrong cache state | comparable |'
 echo '|---|---|---|---|---|---|---|---|---|---|---|'
 for target in "${names[@]}"; do
   row "Static, first visit after deploy" first "$target"
@@ -218,6 +237,6 @@ done
 echo
 echo "Every sample, in the order taken: $RAW_FILE"
 if [ "$invalid" -ne 0 ]; then
-  echo "Some rows are invalid: samples were left out because they did not answer 200 or were not in the cache state the row is about. Do not compare those rows." >&2
+  echo "Some rows are invalid: samples were left out because they did not answer 200, were cut short, or were not in the cache state the row is about. Do not compare those rows." >&2
   exit 2
 fi
