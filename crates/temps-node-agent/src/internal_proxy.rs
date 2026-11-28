@@ -1002,8 +1002,12 @@ async fn cached_or_forward(
             .unwrap_or(req.uri().path());
         CacheKey::new(scheme, host, entry.deployment_id, path_and_query, class)
     };
-    let found = cache.find(&key).await;
-    if let Some(found) = &found {
+    let stored = cache.find(&key).await;
+    // A forced reload (`Cache-Control: no-cache`) asks for the app's answer:
+    // no stored copy answers it, fresh or stale, and what the app says
+    // still replaces the copy.
+    let forced = crate::edge_cache::policy::request_wants_validation(req.headers());
+    if let Some(found) = stored.as_ref().filter(|_| !forced) {
         match found.freshness {
             Freshness::Fresh => {
                 cache.count(CacheStatus::Hit);
@@ -1039,6 +1043,8 @@ async fn cached_or_forward(
             Freshness::StaleIfError => {}
         }
     }
+    let superseded = stored.as_ref().map(|found| Arc::clone(&found.response));
+    let found = stored.filter(|_| !forced);
     let stale = |found: crate::edge_cache::Found, headers: &HeaderMap| {
         cache.count(CacheStatus::StaleError);
         found.response.respond(headers, CacheStatus::StaleError)
@@ -1070,7 +1076,12 @@ async fn cached_or_forward(
     let response = proxy_with_retries(state, entry, req, max_attempts).await;
     // RFC 5861 §4: the statuses a stored response may stand in for.
     if matches!(response.status().as_u16(), 500 | 502 | 503 | 504) {
-        if let (Some(found), Some(headers)) = (found, conditional) {
+        // The attempt took time, and the copy's window was measured before
+        // it: the copy answers only if a window still covers it now.
+        let stand_in = found
+            .filter(|found| found.response.still_usable())
+            .zip(conditional);
+        if let Some((found, headers)) = stand_in {
             return stale(found, &headers);
         }
         // Nothing stored to stand in: the failure goes to the visitor.
@@ -1080,9 +1091,8 @@ async fn cached_or_forward(
     cache.count(CacheStatus::Miss);
     // The app answered: what it said replaces a copy stored earlier, also
     // when its answer is one this cache may not keep.
-    let superseded = found.as_ref().map(|found| &found.response);
     cache
-        .observe_replacing(key, class, response, superseded)
+        .observe_replacing(key, class, response, superseded.as_ref())
         .await
 }
 
@@ -3307,16 +3317,24 @@ mod tests {
     }
 
     async fn ask_edge(router: axum::Router) -> (StatusCode, Option<String>, bytes::Bytes) {
+        ask_edge_with(router, &[]).await
+    }
+
+    /// [`ask_edge`] with more request headers.
+    async fn ask_edge_with(
+        router: axum::Router,
+        headers: &[(&str, &str)],
+    ) -> (StatusCode, Option<String>, bytes::Bytes) {
         use tower::ServiceExt;
+        let mut request = Request::builder()
+            .uri("/data.json")
+            .header("host", EDGE_HOST)
+            .header("accept-encoding", "gzip, br");
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
         let response = router
-            .oneshot(
-                Request::builder()
-                    .uri("/data.json")
-                    .header("host", EDGE_HOST)
-                    .header("accept-encoding", "gzip, br")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
+            .oneshot(request.body(Body::empty()).unwrap())
             .await
             .unwrap();
         let status = response.status();
@@ -3522,6 +3540,129 @@ mod tests {
                 "{scheme} got the other's copy"
             );
         }
+    }
+
+    /// A forced reload (`Cache-Control: no-cache`) is the visitor asking for
+    /// the app's answer: no stored copy answers it, and what the app says
+    /// is what the next visitor gets.
+    #[tokio::test]
+    async fn a_forced_reload_is_answered_by_the_app_and_replaces_the_copy() {
+        let answers = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&answers);
+        let app = axum::Router::new().route(
+            "/data.json",
+            axum::routing::get(move || {
+                let counted = Arc::clone(&counted);
+                async move {
+                    let number = counted.fetch_add(1, Ordering::SeqCst) + 1;
+                    (
+                        [(axum::http::header::CACHE_CONTROL, "public, max-age=600")],
+                        format!("answer {number}"),
+                    )
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let dir = tempfile::TempDir::new().unwrap();
+        let (cache, _jobs) = crate::edge_cache::EdgeCache::new(1024 * 1024);
+        let ask = |headers: &'static [(&'static str, &'static str)]| {
+            ask_edge_with(
+                edge_router(&dir, &[backend], &cache, Duration::from_secs(5)),
+                headers,
+            )
+        };
+        const FORCED: &[(&str, &str)] = &[("cache-control", "no-cache")];
+
+        for (headers, expected_cache, expected_body) in [
+            (&[][..], "MISS", "answer 1"),
+            (&[][..], "HIT", "answer 1"),
+            // Any other request directive leaves the copy to answer.
+            (&[("cache-control", "max-age=0")][..], "HIT", "answer 1"),
+            (FORCED, "MISS", "answer 2"),
+            (&[][..], "HIT", "answer 2"),
+        ] {
+            let (status, cache_status, body) = ask(headers).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(cache_status.as_deref(), Some(expected_cache), "{headers:?}");
+            assert_eq!(&body[..], expected_body.as_bytes(), "{headers:?}");
+        }
+        assert_eq!(answers.load(Ordering::SeqCst), 2);
+    }
+
+    /// A forced reload is not answered by a stale copy either: the visitor
+    /// asked for the app, and is told the app could not answer.
+    #[tokio::test]
+    async fn a_forced_reload_is_told_when_the_app_cannot_answer() {
+        let (backend, _connections) = dropping_backend().await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let (cache, _jobs) = crate::edge_cache::EdgeCache::new(1024 * 1024);
+        store_expired_copy(&cache).await;
+        let router = || edge_router(&dir, &[backend], &cache, Duration::from_secs(5));
+
+        let (status, cache_status, _) =
+            ask_edge_with(router(), &[("cache-control", "no-cache")]).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert_ne!(cache_status.as_deref(), Some("STALE-ERROR"));
+
+        // The copy is still there for a visitor who did not ask for that.
+        let (status, cache_status, body) = ask_edge(router()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(cache_status.as_deref(), Some("STALE-ERROR"));
+        assert_eq!(&body[..], b"stored");
+    }
+
+    /// RFC 5861 §4: a copy stands in for a failing backend only inside its
+    /// `stale-if-error` window. The window is checked again once the
+    /// backend has failed: an attempt that outlasts it must not be answered
+    /// with a copy that expired while the visitor waited.
+    #[tokio::test]
+    async fn a_copy_that_expires_while_the_backend_is_asked_does_not_answer() {
+        const WINDOW: Duration = Duration::from_millis(200);
+        let app = axum::Router::new().route(
+            "/data.json",
+            axum::routing::get(|| async {
+                tokio::time::sleep(WINDOW * 2).await;
+                StatusCode::SERVICE_UNAVAILABLE
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let dir = tempfile::TempDir::new().unwrap();
+        let (cache, _jobs) = crate::edge_cache::EdgeCache::new(1024 * 1024);
+        cache
+            .store(
+                crate::edge_cache::CacheKey::new(
+                    crate::edge_cache::Scheme::Https,
+                    EDGE_HOST,
+                    Some(1),
+                    "/data.json",
+                    crate::edge_cache::EncodingClass::BROWSER,
+                ),
+                HeaderMap::new(),
+                bytes::Bytes::from_static(b"stored"),
+                crate::edge_cache::policy::Lifetime {
+                    fresh: Duration::ZERO,
+                    stale_while_revalidate: Duration::ZERO,
+                    stale_if_error: WINDOW,
+                    age: Duration::ZERO,
+                },
+            )
+            .await;
+
+        let (status, cache_status, body) = ask_edge(edge_router(
+            &dir,
+            &[backend],
+            &cache,
+            Duration::from_secs(5),
+        ))
+        .await;
+
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_ne!(cache_status.as_deref(), Some("STALE-ERROR"));
+        assert_ne!(&body[..], b"stored");
     }
 
     /// The timeout a visitor's request is held to is the control plane

@@ -11,7 +11,9 @@
 //!
 //! Runs off the request path, one deployment at a time, a few fetches at
 //! once. A deployment whose manifest cannot be fetched is tried again on
-//! the next pass; one with no recorded assets fills on demand.
+//! the next pass; one with no recorded assets fills on demand. One the
+//! control plane does not call live is asked about again for a few passes
+//! ([`NOT_LIVE_ATTEMPTS`]) before it is left to fill on demand.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
@@ -36,6 +38,14 @@ const RECHECK_INTERVAL: Duration = Duration::from_secs(60);
 /// node that restarts in front of many apps warms them over a few minutes
 /// instead of all at once.
 const MAX_HOSTS_PER_PASS: usize = 64;
+/// Passes on which a host's deployment is asked about while the control
+/// plane answers that it is not live. The route snapshot and that answer
+/// are read at different moments, so right after a deploy or a rollback
+/// they can disagree for a while; counting the first answer as final would
+/// leave a deployment that is live a moment later never warmed. Bounded, so
+/// a route to a deployment that never is "live" (no environment's current
+/// one) costs a few requests and then none.
+pub const NOT_LIVE_ATTEMPTS: u8 = 5;
 const MANIFEST_TIMEOUT: Duration = Duration::from_secs(15);
 /// Largest manifest body read: a thousand paths fit many times over.
 const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
@@ -62,8 +72,8 @@ pub struct PrewarmTarget {
 /// Why a manifest was not obtained.
 #[derive(Debug, thiserror::Error)]
 pub enum ManifestError {
-    /// The control plane has no assets recorded for the deployment, or it
-    /// is no longer the one being served. Nothing to warm.
+    /// The control plane does not serve a manifest for the deployment: it
+    /// is not, or not yet, the live deployment of an environment.
     #[error("the control plane has no pre-warm manifest for deployment {deployment_id}")]
     NotAvailable { deployment_id: i32 },
     #[error(
@@ -214,17 +224,31 @@ pub async fn warm(
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct PassReport {
     pub hosts_warmed: usize,
-    /// Hosts left for the next pass: over the per-pass limit, or their
-    /// manifest could not be fetched.
+    /// Hosts left for the next pass: over the per-pass limit, their
+    /// manifest could not be fetched, or their deployment is not live yet.
     pub hosts_waiting: usize,
     pub stored: u64,
     pub failed: u64,
 }
 
-/// Which deployment each host was last warmed for. Bounded by the number of
-/// routed hosts: a host that leaves the snapshot is forgotten.
+/// Which deployment each host was last warmed for, and for which it is
+/// still being asked about. Bounded by the number of routed hosts: a host
+/// that leaves the snapshot is forgotten.
 #[derive(Default)]
-pub struct Warmed(HashMap<String, i32>);
+pub struct Warmed {
+    done: HashMap<String, i32>,
+    /// Host to the deployment the control plane called not live, and on
+    /// how many passes so far.
+    not_live: HashMap<String, (i32, u8)>,
+}
+
+/// What the control plane said about one deployment, within one pass.
+#[derive(Clone)]
+enum Asked {
+    Manifest(Arc<PrewarmManifest>),
+    NotLive,
+    Failed,
+}
 
 /// Warm every host whose deployment changed since it was last warmed.
 pub async fn pass(
@@ -237,40 +261,39 @@ pub async fn pass(
     let mut report = PassReport::default();
     if !store.edge_cache_enabled() {
         // Turned off: forget, so turning it back on warms again.
-        warmed.0.clear();
+        warmed.done.clear();
+        warmed.not_live.clear();
         return report;
     }
     let targets = store.prewarm_targets();
     let routed: HashSet<&str> = targets.iter().map(|target| target.host.as_str()).collect();
-    warmed.0.retain(|host, _| routed.contains(host.as_str()));
+    warmed.done.retain(|host, _| routed.contains(host.as_str()));
+    warmed
+        .not_live
+        .retain(|host, _| routed.contains(host.as_str()));
 
     // One manifest per deployment per pass, however many hosts share it.
-    let mut manifests: HashMap<i32, Option<Arc<PrewarmManifest>>> = HashMap::new();
+    let mut manifests: HashMap<i32, Asked> = HashMap::new();
     let mut unreachable = false;
+    // Hosts dealt with in this pass, warmed or asked about.
+    let mut handled = 0;
     for target in targets.iter() {
-        if warmed.0.get(&target.host) == Some(&target.deployment_id) {
+        if warmed.done.get(&target.host) == Some(&target.deployment_id) {
             continue;
         }
-        if report.hosts_warmed >= MAX_HOSTS_PER_PASS {
+        if handled >= MAX_HOSTS_PER_PASS {
             report.hosts_waiting += 1;
             continue;
         }
-        let manifest = match manifests.get(&target.deployment_id) {
+        let asked = match manifests.get(&target.deployment_id) {
             Some(known) => known.clone(),
             // One failed call is enough to know the control plane is not
             // answering: the rest of this pass asks it nothing.
-            None if unreachable => None,
+            None if unreachable => Asked::Failed,
             None => {
-                let fetched = match fetch_manifest(config, target.deployment_id).await {
-                    Ok(manifest) => Some(Arc::new(manifest)),
-                    Err(ManifestError::NotAvailable { .. }) => {
-                        // Nothing recorded for it: it fills on demand.
-                        Some(Arc::new(PrewarmManifest {
-                            deployment_id: target.deployment_id,
-                            assets: Vec::new(),
-                            truncated: false,
-                        }))
-                    }
+                let asked = match fetch_manifest(config, target.deployment_id).await {
+                    Ok(manifest) => Asked::Manifest(Arc::new(manifest)),
+                    Err(ManifestError::NotAvailable { .. }) => Asked::NotLive,
                     Err(error) => {
                         warn!(
                             deployment_id = target.deployment_id,
@@ -278,17 +301,51 @@ pub async fn pass(
                             "edge cache pre-warm skipped for now; it will be retried"
                         );
                         unreachable = matches!(error, ManifestError::Fetch { .. });
-                        None
+                        Asked::Failed
                     }
                 };
-                manifests.insert(target.deployment_id, fetched.clone());
-                fetched
+                manifests.insert(target.deployment_id, asked.clone());
+                asked
             }
         };
-        let Some(manifest) = manifest else {
-            report.hosts_waiting += 1;
-            continue;
+        let manifest = match asked {
+            Asked::Manifest(manifest) => manifest,
+            Asked::Failed => {
+                report.hosts_waiting += 1;
+                continue;
+            }
+            Asked::NotLive => {
+                handled += 1;
+                let attempts = match warmed.not_live.get(&target.host) {
+                    Some((deployment_id, attempts)) if *deployment_id == target.deployment_id => {
+                        attempts.saturating_add(1)
+                    }
+                    _ => 1,
+                };
+                if attempts < NOT_LIVE_ATTEMPTS {
+                    // Not recorded as warmed: the next pass asks again.
+                    warmed
+                        .not_live
+                        .insert(target.host.clone(), (target.deployment_id, attempts));
+                    report.hosts_waiting += 1;
+                } else {
+                    // Still not live: it fills on demand from here on.
+                    debug!(
+                        host = %target.host,
+                        deployment_id = target.deployment_id,
+                        attempts,
+                        "edge cache pre-warm given up: the deployment is not live"
+                    );
+                    warmed.not_live.remove(&target.host);
+                    warmed
+                        .done
+                        .insert(target.host.clone(), target.deployment_id);
+                    report.hosts_warmed += 1;
+                }
+                continue;
+            }
         };
+        handled += 1;
         let (stored, failed) = warm(cache, upstream, target, &manifest).await;
         if !manifest.assets.is_empty() {
             info!(
@@ -300,7 +357,10 @@ pub async fn pass(
                 "edge cache pre-warmed a deployment"
             );
         }
-        warmed.0.insert(target.host.clone(), target.deployment_id);
+        warmed.not_live.remove(&target.host);
+        warmed
+            .done
+            .insert(target.host.clone(), target.deployment_id);
         report.hosts_warmed += 1;
         report.stored += stored;
         report.failed += failed;

@@ -17,22 +17,36 @@
 //! deployment all happen off the request path: a store runs when the
 //! response body the client is already receiving ends, and refreshes go
 //! through a bounded queue with `try_send`, dropped and counted when it is
-//! full. Memory is bounded by the weight of the stored bodies, plus
-//! [`COPY_BUDGET_BYTES`] for the copies being taken of responses on their
-//! way to a client; a response that does not fit that budget is passed on
-//! uncopied and counted.
+//! full.
+//!
+//! ## Memory
+//!
+//! Three limits, each enforced in bytes:
+//!
+//! - the stored bodies, by weight: `capacity_bytes`;
+//! - bodies that are no longer stored (evicted, replaced, retired) while a
+//!   response that was answered from them is still being sent, or a refresh
+//!   of them is running: [`SENDING_BUDGET_BYTES`]. A slow client keeps such
+//!   a body alive, so while they hold that much nothing new is stored;
+//! - the copies being taken of responses on their way to a client:
+//!   [`COPY_BUDGET_BYTES`], charged for what is allocated, not for what has
+//!   arrived. A response that does not fit is passed on uncopied.
+//!
+//! Each case is counted. Refreshes and pre-warm fetches add at most
+//! [`MAX_OBJECT_BYTES`] for each of the [`FILL_CONCURRENCY`] in flight per
+//! worker.
 
 pub mod policy;
 pub mod prewarm;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::Response;
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use futures::StreamExt;
 use serde::Serialize;
 use tokio::sync::mpsc;
@@ -52,6 +66,12 @@ pub const MAX_OBJECT_BYTES: usize = 8 * 1024 * 1024;
 /// A response that does not fit is passed on uncopied; a later request for
 /// it fills the cache instead.
 pub const COPY_BUDGET_BYTES: usize = 32 * 1024 * 1024;
+/// Bytes of bodies that are no longer stored but not yet freed: a hit
+/// hands its client the stored body itself, so an entry evicted while a
+/// slow client is still reading stays in memory until that response ends.
+/// Together with the stored bodies they never exceed the capacity plus
+/// this; while they would, a new response is not stored.
+pub const SENDING_BUDGET_BYTES: usize = 32 * 1024 * 1024;
 /// Stale entries waiting for a background refresh. A refresh that does not
 /// fit is dropped and counted; the next request for that entry asks again.
 const REFRESH_QUEUE: usize = 256;
@@ -132,7 +152,9 @@ pub struct StoredResponse {
     headers: HeaderMap,
     body: Bytes,
     etag: Option<String>,
-    stored_at: Instant,
+    /// When the app's answer arrived here: its headers, not the end of its
+    /// body, so the time the body took is part of the age.
+    received_at: Instant,
     lifetime: Lifetime,
     /// Set while a background refresh of this entry is queued or running,
     /// so a stale entry under load asks for one refresh, not one per hit.
@@ -150,15 +172,22 @@ impl StoredResponse {
     }
 
     /// How old the response is (RFC 9111 §4.2.3): the age it arrived with
-    /// plus the time it has been held here. Freshness is decided on it and
-    /// the `Age` header carries it, so a cache further down never takes the
+    /// plus the time since it arrived. Freshness is decided on it and the
+    /// `Age` header carries it, so a cache further down never takes the
     /// response for younger than the app's own caches said it was.
     fn age(&self) -> Duration {
-        self.lifetime.age.saturating_add(self.stored_at.elapsed())
+        self.lifetime.age.saturating_add(self.received_at.elapsed())
     }
 
     fn freshness(&self) -> Option<Freshness> {
         self.lifetime.freshness_at(self.age())
+    }
+
+    /// Whether the response may still answer a request in some way, now.
+    /// [`Found::freshness`] says where it was when it was looked up; after
+    /// waiting on a backend, ask again.
+    pub fn still_usable(&self) -> bool {
+        self.freshness().is_some()
     }
 
     /// The response a client gets from this entry: `304` with no body when
@@ -191,6 +220,25 @@ impl StoredResponse {
         headers.insert(header::AGE, HeaderValue::from(self.age().as_secs()));
         headers.insert(CACHE_STATUS_HEADER, status.header_value());
         response
+    }
+}
+
+/// The bytes of a stored body, counted in the cache's `held` until the last
+/// response that was handed them lets go.
+struct HeldBody {
+    bytes: Bytes,
+    held: Arc<AtomicUsize>,
+}
+
+impl AsRef<[u8]> for HeldBody {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl Drop for HeldBody {
+    fn drop(&mut self) {
+        self.held.fetch_sub(self.bytes.len(), Ordering::AcqRel);
     }
 }
 
@@ -244,9 +292,11 @@ pub struct FillJob {
     pub class: EncodingClass,
     /// `ip:port` of each backend, tried in order.
     pub backends: Vec<String>,
-    /// The stale entry this refreshes, so its flag is cleared when the
-    /// refresh fails and a later request can ask again.
-    refreshes: Option<Arc<StoredResponse>>,
+    /// The stale entry this refreshes: what the result may replace, and
+    /// whose flag is cleared so a later request can ask again. Weak, so a
+    /// queued refresh does not keep the body of an entry that was evicted
+    /// while it waited; such a refresh is skipped.
+    refreshes: Option<Weak<StoredResponse>>,
 }
 
 impl FillJob {
@@ -290,6 +340,21 @@ pub enum FillOutcome {
     TooLarge,
     /// No backend answered.
     Unreachable,
+    /// Bodies still being sent held the memory ([`SENDING_BUDGET_BYTES`]).
+    NoRoom,
+    /// The entry this was to refresh is no longer the one stored: evicted,
+    /// retired or replaced by a newer answer. What was fetched, if anything
+    /// was, is dropped.
+    Superseded,
+}
+
+/// How storing one response ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Commit {
+    Stored,
+    TooLarge,
+    NoRoom,
+    Superseded,
 }
 
 #[derive(Default)]
@@ -302,6 +367,7 @@ struct Counters {
     not_stored: AtomicU64,
     too_large: AtomicU64,
     copies_skipped: AtomicU64,
+    stores_skipped: AtomicU64,
     refresh_dropped: AtomicU64,
     prewarmed: AtomicU64,
     prewarm_failed: AtomicU64,
@@ -326,6 +392,9 @@ pub struct CacheStats {
     /// Cacheable responses passed on without a copy because the copies
     /// already being taken used the whole copy budget.
     pub copies_skipped: u64,
+    /// Cacheable responses not stored because bodies that are no longer
+    /// stored, but still being sent to clients, held the memory.
+    pub stores_skipped: u64,
     /// Refreshes dropped because the refresh queue was full.
     pub refresh_dropped: u64,
     /// Assets stored by deploy-time pre-warming.
@@ -335,6 +404,9 @@ pub struct CacheStats {
     pub entries: u64,
     pub bytes: u64,
     pub capacity_bytes: u64,
+    /// Bytes of every body in memory: the stored ones and those still
+    /// being sent after they stopped being stored.
+    pub held_bytes: u64,
 }
 
 /// The cache. One per public ingress, shared by its listeners.
@@ -346,6 +418,9 @@ pub struct EdgeCache {
     /// Bytes reserved by copies in flight, never above `copy_budget`.
     copying: AtomicUsize,
     copy_budget: usize,
+    /// Bytes of every body alive, stored or not, never above `held_budget`.
+    held: Arc<AtomicUsize>,
+    held_budget: usize,
 }
 
 impl EdgeCache {
@@ -360,6 +435,16 @@ impl EdgeCache {
         capacity_bytes: u64,
         copy_budget: usize,
     ) -> (Arc<Self>, mpsc::Receiver<FillJob>) {
+        Self::with_budgets(capacity_bytes, copy_budget, SENDING_BUDGET_BYTES)
+    }
+
+    /// [`EdgeCache::new`] with other limits on the copies in flight and on
+    /// the bodies still being sent after they stopped being stored.
+    pub fn with_budgets(
+        capacity_bytes: u64,
+        copy_budget: usize,
+        sending_budget: usize,
+    ) -> (Arc<Self>, mpsc::Receiver<FillJob>) {
         let (refresh, jobs) = mpsc::channel(REFRESH_QUEUE);
         let entries = moka::future::Cache::builder()
             .max_capacity(capacity_bytes)
@@ -373,6 +458,10 @@ impl EdgeCache {
                 refresh,
                 copying: AtomicUsize::new(0),
                 copy_budget,
+                held: Arc::new(AtomicUsize::new(0)),
+                held_budget: usize::try_from(capacity_bytes)
+                    .unwrap_or(usize::MAX)
+                    .saturating_add(sending_budget),
             }),
             jobs,
         )
@@ -400,12 +489,54 @@ impl EdgeCache {
         counter.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Store a whole response. `headers` are the ones the client gets.
+    /// Store a whole response, received now. `headers` are the ones the
+    /// client gets.
     pub async fn store(&self, key: CacheKey, headers: HeaderMap, body: Bytes, lifetime: Lifetime) {
+        self.commit(key, headers, body, lifetime, Instant::now(), None)
+            .await;
+    }
+
+    /// Count `bytes` more of body in memory. `false` when the stored bodies
+    /// and those still being sent leave no room for them.
+    fn hold(&self, bytes: usize) -> bool {
+        self.held
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |held| {
+                held.checked_add(bytes)
+                    .filter(|total| *total <= self.held_budget)
+            })
+            .is_ok()
+    }
+
+    /// Store a response that arrived at `received_at`. With `replaces`, only
+    /// in place of that entry: when the key holds something else by now, or
+    /// nothing, the response is dropped.
+    async fn commit(
+        &self,
+        key: CacheKey,
+        headers: HeaderMap,
+        body: Bytes,
+        lifetime: Lifetime,
+        received_at: Instant,
+        replaces: Option<&Arc<StoredResponse>>,
+    ) -> Commit {
+        use moka::ops::compute::{CompResult, Op};
         if body.len() > MAX_OBJECT_BYTES {
             self.counters.too_large.fetch_add(1, Ordering::Relaxed);
-            return;
+            return Commit::TooLarge;
         }
+        if !self.hold(body.len()) {
+            // Entries the cache has evicted are freed when it next tidies
+            // up; only what a client still holds is left after that.
+            self.entries.run_pending_tasks().await;
+            if !self.hold(body.len()) {
+                self.counters.stores_skipped.fetch_add(1, Ordering::Relaxed);
+                return Commit::NoRoom;
+            }
+        }
+        let body = Bytes::from_owner(HeldBody {
+            bytes: body,
+            held: Arc::clone(&self.held),
+        });
         let etag = headers
             .get(header::ETAG)
             .and_then(|value| value.to_str().ok())
@@ -421,12 +552,31 @@ impl EdgeCache {
             headers,
             body,
             etag,
-            stored_at: Instant::now(),
+            received_at,
             lifetime,
             refreshing: AtomicBool::new(false),
         });
-        self.entries.insert(key.0, stored).await;
+        match replaces {
+            None => self.entries.insert(key.0, stored).await,
+            Some(stale) => {
+                let result = self
+                    .entries
+                    .entry(key.0)
+                    .and_compute_with(|current| {
+                        let op = match current {
+                            Some(entry) if Arc::ptr_eq(entry.value(), stale) => Op::Put(stored),
+                            _ => Op::Nop,
+                        };
+                        std::future::ready(op)
+                    })
+                    .await;
+                if !matches!(result, CompResult::ReplacedWith(_)) {
+                    return Commit::Superseded;
+                }
+            }
+        }
         self.counters.stored.fetch_add(1, Ordering::Relaxed);
+        Commit::Stored
     }
 
     /// Remove `stale` from the cache, unless `key` holds something else by
@@ -462,7 +612,7 @@ impl EdgeCache {
         if stale.refreshing.swap(true, Ordering::AcqRel) {
             return false;
         }
-        job.refreshes = Some(Arc::clone(stale));
+        job.refreshes = Some(Arc::downgrade(stale));
         if self.refresh.try_send(job).is_err() {
             stale.refreshing.store(false, Ordering::Release);
             self.counters
@@ -477,7 +627,9 @@ impl EdgeCache {
     /// asked the app anyway. An answer this cache may not keep (`private`
     /// now, another status, too large) means the app no longer offers the
     /// stored copy, so it is retired rather than left to answer for a later
-    /// failure. `304` says the copy is still right and leaves it alone.
+    /// failure. `304` says the copy is still right and leaves it alone. A
+    /// body that turns out too large only while it streams retires the copy
+    /// then; one that breaks midway leaves it.
     pub async fn observe_replacing(
         self: &Arc<Self>,
         key: CacheKey,
@@ -500,7 +652,7 @@ impl EdgeCache {
                 self.retire(&key, stale).await;
             }
         }
-        self.observe(key, class, response)
+        self.copy_out(key, class, response, stale.map(Arc::downgrade))
     }
 
     /// Pass a backend's response on to the client, storing a copy when the
@@ -512,6 +664,18 @@ impl EdgeCache {
         class: EncodingClass,
         response: Response,
     ) -> Response {
+        self.copy_out(key, class, response, None)
+    }
+
+    fn copy_out(
+        self: &Arc<Self>,
+        key: CacheKey,
+        class: EncodingClass,
+        response: Response,
+        replaces: Option<Weak<StoredResponse>>,
+    ) -> Response {
+        // The answer is here: its age counts from now, body included.
+        let received_at = Instant::now();
         let (mut parts, body) = response.into_parts();
         parts
             .headers
@@ -547,8 +711,10 @@ impl EdgeCache {
             key,
             headers: parts.headers.clone(),
             lifetime,
+            received_at,
+            replaces,
             declared,
-            collected: BytesMut::with_capacity(declared.unwrap_or(0)),
+            collected: Vec::with_capacity(declared.unwrap_or(0)),
             reserved,
             abandoned: false,
         };
@@ -558,7 +724,9 @@ impl EdgeCache {
                 match body.next().await {
                     Some(Ok(chunk)) => {
                         if let Some(copy) = copy.as_mut() {
-                            copy.push(&chunk);
+                            if copy.push(&chunk) == Pushed::Overran {
+                                copy.retire_replaced().await;
+                            }
                         }
                         // A server that knows the length stops reading the
                         // body once it has sent that much, so the end of
@@ -598,12 +766,14 @@ impl EdgeCache {
             not_stored: load(&self.counters.not_stored),
             too_large: load(&self.counters.too_large),
             copies_skipped: load(&self.counters.copies_skipped),
+            stores_skipped: load(&self.counters.stores_skipped),
             refresh_dropped: load(&self.counters.refresh_dropped),
             prewarmed: load(&self.counters.prewarmed),
             prewarm_failed: load(&self.counters.prewarm_failed),
             entries: self.entries.entry_count(),
             bytes: self.entries.weighted_size(),
             capacity_bytes: self.capacity_bytes,
+            held_bytes: self.held.load(Ordering::Relaxed) as u64,
         }
     }
 
@@ -616,23 +786,37 @@ impl EdgeCache {
     /// Fetch one object from a backend and store it when the app allows.
     /// Used by refreshes and by pre-warming; never on the request path.
     pub async fn fill(&self, client: &reqwest::Client, job: &FillJob) -> FillOutcome {
-        let outcome = self.fetch_and_store(client, job).await;
-        if let Some(stale) = &job.refreshes {
-            // The app answered with something this cache may not keep: it
-            // no longer offers the stale copy, which must not go on being
-            // served while "refreshing". An app that could not answer
-            // (`Unreachable`) leaves it for its stale windows.
-            if matches!(outcome, FillOutcome::NotStored(_) | FillOutcome::TooLarge) {
-                self.retire(&job.key(), stale).await;
-            }
-            // On success the entry was replaced; on failure this lets a
-            // later request ask for the refresh again.
-            stale.refreshing.store(false, Ordering::Release);
+        let Some(refreshes) = &job.refreshes else {
+            return self.fetch_and_store(client, job, None).await;
+        };
+        // Evicted while the refresh waited, and no longer held by anything:
+        // nothing to refresh, and nothing to fetch for.
+        let Some(stale) = refreshes.upgrade() else {
+            return FillOutcome::Superseded;
+        };
+        let outcome = self.fetch_and_store(client, job, Some(&stale)).await;
+        // The app answered with something this cache may not keep: it no
+        // longer offers the stale copy, which must not go on being served
+        // while "refreshing". An app that could not answer (`Unreachable`)
+        // leaves it for its stale windows.
+        if matches!(outcome, FillOutcome::NotStored(_) | FillOutcome::TooLarge) {
+            self.retire(&job.key(), &stale).await;
         }
+        // On success the entry was replaced; on failure this lets a later
+        // request ask for the refresh again.
+        stale.refreshing.store(false, Ordering::Release);
         outcome
     }
 
-    async fn fetch_and_store(&self, client: &reqwest::Client, job: &FillJob) -> FillOutcome {
+    /// Fetch `job` and store the answer; with `replaces`, only in place of
+    /// that entry, so a refresh never brings back what a request retired
+    /// or overwrites a newer answer.
+    async fn fetch_and_store(
+        &self,
+        client: &reqwest::Client,
+        job: &FillJob,
+        replaces: Option<&Arc<StoredResponse>>,
+    ) -> FillOutcome {
         for backend in &job.backends {
             let url = format!("http://{backend}{}", job.path_and_query);
             let mut request = client
@@ -657,6 +841,7 @@ impl EdgeCache {
                     continue;
                 }
             };
+            let received_at = Instant::now();
             let status = response.status();
             // The statuses a stored response may stand in for (RFC 5861
             // §4), as on the request path: a failing backend, not an
@@ -680,7 +865,7 @@ impl EdgeCache {
                 self.counters.too_large.fetch_add(1, Ordering::Relaxed);
                 return FillOutcome::TooLarge;
             }
-            let mut body = BytesMut::new();
+            let mut body = Vec::new();
             let mut chunks = response.bytes_stream();
             let mut broken = false;
             while let Some(chunk) = chunks.next().await {
@@ -702,9 +887,18 @@ impl EdgeCache {
             if broken {
                 continue;
             }
-            self.store(job.key(), headers, body.freeze(), lifetime)
-                .await;
-            return FillOutcome::Stored;
+            // Exactly as large as the body: the stored bytes are counted
+            // by their length.
+            let body = Bytes::from(body.into_boxed_slice());
+            return match self
+                .commit(job.key(), headers, body, lifetime, received_at, replaces)
+                .await
+            {
+                Commit::Stored => FillOutcome::Stored,
+                Commit::TooLarge => FillOutcome::TooLarge,
+                Commit::NoRoom => FillOutcome::NoRoom,
+                Commit::Superseded => FillOutcome::Superseded,
+            };
         }
         FillOutcome::Unreachable
     }
@@ -746,17 +940,35 @@ impl Drop for Reservation {
     }
 }
 
+/// What became of a chunk handed to a [`Copy`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pushed {
+    /// Collected, or the copy had already been given up.
+    Taken,
+    /// The copy budget had no room: the copy is given up.
+    NoBudget,
+    /// The body is past [`MAX_OBJECT_BYTES`]: the copy is given up.
+    Overran,
+}
+
 /// The copy of a response body taken while the client receives it.
 struct Copy {
     cache: Arc<EdgeCache>,
     key: CacheKey,
     headers: HeaderMap,
     lifetime: Lifetime,
+    /// When the response's headers arrived.
+    received_at: Instant,
+    /// The stored entry this answer was asked for in place of. Weak: a
+    /// copy lives as long as its client takes, and must not keep that
+    /// entry's body in memory meanwhile.
+    replaces: Option<Weak<StoredResponse>>,
     /// The `Content-Length` the response declared, if it declared one.
     declared: Option<usize>,
-    collected: BytesMut,
-    /// The budget held for `collected`: the declared length, or what has
-    /// arrived so far.
+    collected: Vec<u8>,
+    /// The budget held for `collected`: what it was allocated with, which
+    /// is the declared length, or room for what has arrived and as much
+    /// again.
     reserved: Reservation,
     abandoned: bool,
 }
@@ -767,9 +979,9 @@ impl Copy {
         !self.abandoned && self.declared == Some(self.collected.len())
     }
 
-    fn push(&mut self, chunk: &Bytes) {
+    fn push(&mut self, chunk: &Bytes) -> Pushed {
         if self.abandoned {
-            return;
+            return Pushed::Taken;
         }
         let length = self.collected.len() + chunk.len();
         if length > MAX_OBJECT_BYTES {
@@ -780,25 +992,57 @@ impl Copy {
                 .counters
                 .too_large
                 .fetch_add(1, Ordering::Relaxed);
-            return;
+            return Pushed::Overran;
         }
-        // Past what is reserved: an undeclared length, or more than was
+        // Past what is allocated: an undeclared length, or more than was
         // declared.
-        if length > self.reserved.bytes && !self.reserved.grow(length - self.reserved.bytes) {
+        if length > self.collected.capacity() && !self.make_room(length) {
             self.abandon();
             self.cache
                 .counters
                 .copies_skipped
                 .fetch_add(1, Ordering::Relaxed);
-            return;
+            return Pushed::NoBudget;
         }
         self.collected.extend_from_slice(chunk);
+        Pushed::Taken
+    }
+
+    /// Allocate room for `length` bytes, reserving the allocation before
+    /// making it. The buffer doubles, up to the object limit, so a body of
+    /// unknown length is not moved for every chunk; the budget is charged
+    /// for all of it, which is what is in memory. `false`, with nothing
+    /// allocated, when the budget has no room.
+    fn make_room(&mut self, length: usize) -> bool {
+        let capacity = self
+            .collected
+            .capacity()
+            .saturating_mul(2)
+            .min(MAX_OBJECT_BYTES)
+            .max(length);
+        if !self
+            .reserved
+            .grow(capacity.saturating_sub(self.reserved.bytes))
+        {
+            return false;
+        }
+        self.collected
+            .reserve_exact(capacity - self.collected.len());
+        true
     }
 
     fn abandon(&mut self) {
         self.abandoned = true;
-        self.collected = BytesMut::new();
+        self.collected = Vec::new();
         self.reserved.release();
+    }
+
+    /// Retire the entry this answer was asked in place of: the app sent a
+    /// body this cache cannot keep, so it no longer offers the stored one.
+    async fn retire_replaced(&mut self) {
+        if let Some(stale) = self.replaces.take().and_then(|stale| stale.upgrade()) {
+            self.cache.retire(&self.key, &stale).await;
+        }
     }
 
     async fn finish(self) {
@@ -810,12 +1054,18 @@ impl Copy {
         {
             return;
         }
+        // Exactly as large as the body: the stored bytes are counted by
+        // their length. The newest answer on the request path replaces
+        // whatever the key holds.
+        let body = Bytes::from(self.collected.into_boxed_slice());
         self.cache
-            .store(
+            .commit(
                 self.key,
                 self.headers,
-                self.collected.freeze(),
+                body,
                 self.lifetime,
+                self.received_at,
+                None,
             )
             .await;
     }

@@ -116,6 +116,19 @@ pub fn request_is_candidate(method: &Method, headers: &HeaderMap) -> bool {
         && !headers.contains_key(header::UPGRADE)
 }
 
+/// Whether a request asks that no stored response answer it before the app
+/// has been asked: `Cache-Control: no-cache` (RFC 9111 §5.2.1.4), which a
+/// browser sends on a forced reload. Such a request goes to the app, and
+/// what the app answers replaces the stored copy for everyone.
+pub fn request_wants_validation(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(header::CACHE_CONTROL)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(split_list)
+        .any(|directive| directive.trim().eq_ignore_ascii_case("no-cache"))
+}
+
 /// Why a response was not stored. Counted, never logged per request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NotStored {
@@ -168,15 +181,34 @@ impl Lifetime {
     }
 }
 
+/// A directive that carries a number of seconds. Only its first occurrence
+/// counts (RFC 9111 §4.2.1), so a later `max-age=600` never extends a
+/// `max-age=0`; a first occurrence that cannot be read counts as absent,
+/// and what follows it is still ignored.
+#[derive(Debug, Default, Clone, Copy)]
+struct Seconds(Option<Option<u64>>);
+
+impl Seconds {
+    fn see(&mut self, argument: Option<&str>) {
+        if self.0.is_none() {
+            self.0 = Some(seconds(argument));
+        }
+    }
+
+    fn get(self) -> Option<u64> {
+        self.0.flatten()
+    }
+}
+
 #[derive(Debug, Default)]
 struct Directives {
     public: bool,
     forbidden: bool,
     no_stale: bool,
-    max_age: Option<u64>,
-    s_maxage: Option<u64>,
-    stale_while_revalidate: Option<u64>,
-    stale_if_error: Option<u64>,
+    max_age: Seconds,
+    s_maxage: Seconds,
+    stale_while_revalidate: Seconds,
+    stale_if_error: Seconds,
 }
 
 fn seconds(value: Option<&str>) -> Option<u64> {
@@ -225,10 +257,10 @@ fn directives(headers: &HeaderMap) -> Directives {
                 "public" => found.public = true,
                 "private" | "no-store" | "no-cache" => found.forbidden = true,
                 "must-revalidate" | "proxy-revalidate" => found.no_stale = true,
-                "max-age" => found.max_age = seconds(argument),
-                "s-maxage" => found.s_maxage = seconds(argument),
-                "stale-while-revalidate" => found.stale_while_revalidate = seconds(argument),
-                "stale-if-error" => found.stale_if_error = seconds(argument),
+                "max-age" => found.max_age.see(argument),
+                "s-maxage" => found.s_maxage.see(argument),
+                "stale-while-revalidate" => found.stale_while_revalidate.see(argument),
+                "stale-if-error" => found.stale_if_error.see(argument),
                 _ => {}
             }
         }
@@ -252,7 +284,8 @@ pub fn response_lifetime(
     if found.forbidden {
         return Err(NotStored::Forbidden);
     }
-    let lifetime = match (found.s_maxage, found.max_age, found.public) {
+    let s_maxage = found.s_maxage.get();
+    let lifetime = match (s_maxage, found.max_age.get(), found.public) {
         (Some(shared), _, _) => shared,
         (None, Some(max_age), true) => max_age,
         _ => return Err(NotStored::NoSharedLifetime),
@@ -284,14 +317,14 @@ pub fn response_lifetime(
     } else {
         // `s-maxage` means `proxy-revalidate`: no stale answer the app did
         // not ask for by name.
-        let default_if_error = if found.s_maxage.is_some() {
+        let default_if_error = if s_maxage.is_some() {
             0
         } else {
             DEFAULT_STALE_IF_ERROR.as_secs()
         };
         (
-            found.stale_while_revalidate.unwrap_or(0),
-            found.stale_if_error.unwrap_or(default_if_error),
+            found.stale_while_revalidate.get().unwrap_or(0),
+            found.stale_if_error.get().unwrap_or(default_if_error),
         )
     };
     // Nothing a visitor could be served without asking the backend first:
@@ -684,6 +717,66 @@ mod tests {
             &Method::GET,
             &headers(&[("cookie", "session=abc")])
         ));
+    }
+
+    /// A forced reload is the visitor asking for the app's answer.
+    #[test]
+    fn a_request_that_says_no_cache_wants_the_app_asked() {
+        for value in ["no-cache", "max-age=0, No-Cache", " no-cache "] {
+            assert!(
+                request_wants_validation(&headers(&[("cache-control", value)])),
+                "{value}"
+            );
+        }
+        assert!(request_wants_validation(&headers(&[
+            ("cache-control", "max-stale=5"),
+            ("cache-control", "no-cache"),
+        ])));
+        for value in ["max-age=0", "no-cache-please", r#"note="no-cache""#] {
+            assert!(
+                !request_wants_validation(&headers(&[("cache-control", value)])),
+                "{value}"
+            );
+        }
+        assert!(!request_wants_validation(&HeaderMap::new()));
+        // Not a directive of a request's Pragma or of anything else.
+        assert!(!request_wants_validation(&headers(&[(
+            "pragma", "no-cache"
+        )])));
+    }
+
+    /// RFC 9111 §4.2.1: of several values for one directive the first is
+    /// used, so a response cannot be kept longer by saying it twice.
+    #[test]
+    fn only_the_first_of_a_repeated_directive_counts() {
+        assert_eq!(
+            lifetime(&[("cache-control", "public, max-age=0, max-age=600")]),
+            Err(NotStored::Expired)
+        );
+        let stored = lifetime(&[("cache-control", "public, max-age=60, max-age=600")]).unwrap();
+        assert_eq!(stored.fresh, Duration::from_secs(60));
+        // Also across two header lines.
+        let stored = lifetime(&[
+            ("cache-control", "s-maxage=30"),
+            ("cache-control", "s-maxage=600"),
+        ])
+        .unwrap();
+        assert_eq!(stored.fresh, Duration::from_secs(30));
+        // And for the stale windows.
+        let stored = lifetime(&[(
+            "cache-control",
+            "s-maxage=30, stale-while-revalidate=5, stale-if-error=7, \
+             stale-while-revalidate=500, stale-if-error=700",
+        )])
+        .unwrap();
+        assert_eq!(stored.stale_while_revalidate, Duration::from_secs(5));
+        assert_eq!(stored.stale_if_error, Duration::from_secs(7));
+        // A first value that cannot be read is no lifetime at all; the
+        // second does not stand in for it.
+        assert_eq!(
+            lifetime(&[("cache-control", "public, max-age=soon, max-age=600")]),
+            Err(NotStored::NoSharedLifetime)
+        );
     }
 
     #[test]
