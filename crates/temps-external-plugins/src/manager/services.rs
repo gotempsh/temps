@@ -9,6 +9,7 @@
 //! being idle stays listed and is attached to again by the next request.
 
 use std::collections::HashSet;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{OnceLock, Weak};
 use std::time::Instant;
@@ -22,10 +23,23 @@ use utoipa::ToSchema;
 use super::*;
 use crate::grants::PluginGrantService;
 use crate::proxy::{ServiceRoute, ServiceTarget};
-use crate::service_runtime::{
-    self, service_auth_secret, ServiceAttachError, ServiceBinding, ServiceRuntime,
-};
+use crate::service_runtime::{self, ServiceAttachError, ServiceBinding, ServiceRuntime};
 use crate::updates::{AccessDifference, PendingUpdate, PluginBuilds};
+
+/// Most events that may wait at once for a stopped plugin to be started for
+/// them. Each one holds a task and a copy of the event for as long as the
+/// service takes to start, so without a limit a burst during a slow start
+/// grows without bound. An event beyond the limit is dropped with a warning.
+pub(crate) const MAX_EVENTS_WAITING_FOR_START: usize = 256;
+
+/// One of the [`MAX_EVENTS_WAITING_FOR_START`] places, given back when dropped.
+pub(crate) struct EventWaitSlot(Arc<AtomicUsize>);
+
+impl Drop for EventWaitSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 /// How long after a failed attempt a request may make Temps try again, so a
 /// broken plugin costs one attempt per interval and not one per request.
@@ -132,6 +146,8 @@ pub(super) struct ServicePlugins {
     /// Serialises attaching, so one request starts an idle plugin and the
     /// others find it running.
     attach: tokio::sync::Mutex<()>,
+    /// How many events wait for a stopped plugin to be started for them.
+    events_waiting: Arc<AtomicUsize>,
     generation: AtomicU64,
     /// The manager itself, for the tasks that outlive a call: watching a
     /// channel, and resolving a plugin's address per request.
@@ -364,38 +380,11 @@ impl ExternalPluginManager {
                 });
             }
         }
-        let tokens = runtime
-            .tokens
-            .deployment_tokens(binding.project_id, binding.environment_id)
-            .await
-            .map_err(|reason| ServiceAttachError::Token {
-                service: target.service.clone(),
-                reason,
-            })?;
-        // The container holds the token it was deployed with. The first one
-        // is what a deployment made now would be given; when the plugin
-        // refuses it, a token was created since, and the earlier ones are
-        // tried in turn. Each is a token of this same service and
-        // environment, and only a hash of it travels.
-        let mut answered = None;
-        let mut refused = None;
-        for token in &tokens {
-            let auth_secret = service_auth_secret(token);
-            match service_runtime::hello(&target.service, &target.endpoint, &auth_secret).await {
-                Ok(hello) => {
-                    answered = Some((auth_secret, hello));
-                    break;
-                }
-                Err(error @ ServiceAttachError::Refused { .. }) => refused = Some(error),
-                Err(error) => return Err(error),
-            }
-        }
-        let Some((auth_secret, hello)) = answered else {
-            return Err(refused.unwrap_or_else(|| ServiceAttachError::Token {
-                service: target.service.clone(),
-                reason: "no deployment token is stored for this service".to_string(),
-            }));
-        };
+        // The secret this deployment was started with, and no other: a
+        // build that waits for approval holds another one, so it cannot pass
+        // as Temps to the approved build that still runs next to it.
+        let auth_secret = runtime.secrets.plugin_secret(target.deployment_id);
+        let hello = service_runtime::hello(&target.service, &target.endpoint, &auth_secret).await?;
         let manifest = *hello.manifest;
         if let Some(expected) = expected_name.filter(|expected| *expected != manifest.name) {
             return Err(ServiceAttachError::NameChanged {
@@ -546,19 +535,30 @@ impl ExternalPluginManager {
             Some(attached) if attached.binding == binding => {}
             Some(_) => return Err(taken()),
         }
-        let source = PluginGrantService::new(self.db.clone())
-            .active_source(name)
-            .await
-            .map_err(|error| {
-                error!(plugin = %name, %error, "Could not read who owns a plugin name");
-                ServiceAttachError::Record {
-                    plugin: name.to_string(),
-                    reason: "its current installation could not be read; see the server log"
-                        .to_string(),
+        let unreadable = |error| {
+            error!(plugin = %name, %error, "Could not read who owns a plugin name");
+            ServiceAttachError::Record {
+                plugin: name.to_string(),
+                reason: "its current installation could not be read; see the server log"
+                    .to_string(),
+            }
+        };
+        let grants = PluginGrantService::new(self.db.clone());
+        match grants.active_source(name).await.map_err(unreadable)? {
+            Some(source) if source != binding.source_identity() => {
+                // Attaching is one at a time, so a service that holds the
+                // name without having been saved is not being added now: a
+                // Temps that stopped in the middle of adding it left it.
+                if grants
+                    .release_unsaved_service(name)
+                    .await
+                    .map_err(unreadable)?
+                {
+                    warn!(plugin = %name, "Released a plugin name left by a service that was never saved");
+                    return Ok(());
                 }
-            })?;
-        match source {
-            Some(source) if source != binding.source_identity() => Err(taken()),
+                Err(taken())
+            }
             _ => Ok(()),
         }
     }
@@ -1078,6 +1078,18 @@ impl ExternalPluginManager {
     /// receive an event: it runs as a service, the manifest it last answered
     /// with asks for events, and an administrator granted them. A plugin that
     /// may not receive events is never started for one.
+    /// A place for one more event to wait for a stopped plugin to start, or
+    /// `None` when [`MAX_EVENTS_WAITING_FOR_START`] already wait.
+    pub(crate) fn event_wait_slot(&self) -> Option<EventWaitSlot> {
+        let waiting = &self.services.events_waiting;
+        waiting
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |waiting| {
+                (waiting < MAX_EVENTS_WAITING_FOR_START).then_some(waiting + 1)
+            })
+            .ok()?;
+        Some(EventWaitSlot(waiting.clone()))
+    }
+
     pub(crate) async fn stopped_service_takes_events(&self, plugin_name: &str) -> bool {
         use temps_plugin_protocol::channel::PluginHostPermission;
         let asks = self

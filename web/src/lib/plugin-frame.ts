@@ -16,30 +16,19 @@ const FALLBACK: PluginFrameProblem = {
 }
 
 /**
- * The problem a plugin's frame loaded in place of the plugin's page.
+ * Why Temps would not open a plugin's page, from the problem it answered
+ * the request for the page's address with: the plugin is disabled, waits for
+ * an update to be approved or cannot be reached.
  *
- * When a plugin is disabled, waits for an update to be approved or cannot be
- * reached, Temps answers its page with a problem document
- * (`application/problem+json`). A frame shows that as raw text, so the page
- * reads it from the loaded document and says it in the console's own words
- * instead. Any other document, the plugin's own JSON included, is left alone.
+ * The console asks before it frames anything, because it cannot look into
+ * the frame afterwards: a plugin's page has an origin of its own.
  */
-export function pluginFrameProblem(
-  document: Pick<Document, 'contentType' | 'body'> | null | undefined
-): PluginFrameProblem | undefined {
-  if (!document?.contentType.includes('problem+json')) return undefined
-  try {
-    const problem: unknown = JSON.parse(document.body?.textContent ?? '')
-    if (typeof problem !== 'object' || problem === null) return FALLBACK
-    const { title, detail } = problem as Record<string, unknown>
-    return {
-      title: typeof title === 'string' && title ? title : FALLBACK.title,
-      detail: typeof detail === 'string' && detail ? detail : FALLBACK.detail,
-    }
-  } catch {
-    // A browser that renders JSON with a viewer of its own leaves no JSON
-    // text to read; the page is still Temps's answer, not the plugin's.
-    return FALLBACK
+export function pluginPageProblem(error: unknown): PluginFrameProblem {
+  if (typeof error !== 'object' || error === null) return FALLBACK
+  const { title, detail } = error as Record<string, unknown>
+  return {
+    title: typeof title === 'string' && title ? title : FALLBACK.title,
+    detail: typeof detail === 'string' && detail ? detail : FALLBACK.detail,
   }
 }
 

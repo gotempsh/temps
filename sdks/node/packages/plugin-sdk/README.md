@@ -70,11 +70,11 @@ are the service's own.
 `runPlugin` needs no configuration for this. Started without `--socket-path`, it
 reads what every Temps deployment already receives:
 
-| Variable                | Use                                                                   | Default  |
-| ----------------------- | --------------------------------------------------------------------- | -------- |
-| `PORT`                  | the port to listen on                                                 | `8080`   |
-| `TEMPS_API_TOKEN`       | the deployment token; the secret shared with Temps is derived from it | required |
-| `TEMPS_PLUGIN_DATA_DIR` | where `ctx.dataDir` points; mount the service's volume there          | `/data`  |
+| Variable                | Use                                                          | Default  |
+| ----------------------- | ------------------------------------------------------------ | -------- |
+| `PORT`                  | the port to listen on                                        | `8080`   |
+| `TEMPS_PLUGIN_SECRET`   | the secret Temps gave this deployment, and presents to it    | required |
+| `TEMPS_PLUGIN_DATA_DIR` | where `ctx.dataDir` points; mount the service's volume there | `/data`  |
 
 ```dockerfile
 FROM oven/bun:1
@@ -99,8 +99,10 @@ What to expect:
   else.
 - Without a volume at the data directory the plugin still starts, on a
   temporary directory that is lost with the container, and logs that.
-- If the service was deployed by another Temps instance, or its deployment
-  token was rotated, Temps is refused with `401`: redeploy the service.
+- Each deployment has a secret of its own, which only the Temps instance that
+  deployed it can compute. A service deployed by another instance refuses
+  Temps with `401`: redeploy the service.
 
-`serviceAuthSecret(token)` and `serviceEnvironment(process.env)` are exported
-for tests that connect to a plugin the way Temps does.
+`serviceEnvironment(process.env)` is exported for tests that connect to a
+plugin the way Temps does: start the plugin with a `TEMPS_PLUGIN_SECRET` of
+your own and present the same value.

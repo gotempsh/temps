@@ -358,11 +358,30 @@ impl AuthService {
         &self,
         session_token: &str,
     ) -> Result<VerifiedSession, AuthError> {
+        self.verify_session_where(
+            temps_entities::sessions::Column::SessionToken.eq(stored_session_token(session_token)),
+        )
+        .await
+    }
+
+    /// Verify the session with this id, on the terms a session token is
+    /// verified on: it has not expired or been signed out, it is past any
+    /// second factor, and its user still exists. For a credential that names
+    /// a session without carrying its token (a plugin page's ticket).
+    pub async fn verify_session_by_id(
+        &self,
+        session_id: i32,
+    ) -> Result<VerifiedSession, AuthError> {
+        self.verify_session_where(temps_entities::sessions::Column::Id.eq(session_id))
+            .await
+    }
+
+    async fn verify_session_where(
+        &self,
+        which: sea_orm::sea_query::SimpleExpr,
+    ) -> Result<VerifiedSession, AuthError> {
         let session = temps_entities::sessions::Entity::find()
-            .filter(
-                temps_entities::sessions::Column::SessionToken
-                    .eq(stored_session_token(session_token)),
-            )
+            .filter(which)
             .filter(temps_entities::sessions::Column::ExpiresAt.gt(Utc::now()))
             // A first-factor-only MFA challenge row must never authenticate a
             // real request. Only `verify_mfa_challenge` may consume those.

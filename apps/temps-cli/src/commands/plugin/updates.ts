@@ -99,6 +99,9 @@ export async function servicePlugin(name: string): Promise<ServicePlugin> {
     true
   >({
     url: "/x/plugins/services",
+    // The list comes a page at a time; asking by name finds the plugin
+    // wherever it sorts.
+    query: { name },
     throwOnError: true,
   });
   const plugin = result.data.plugins.find((entry) => entry.name === name);

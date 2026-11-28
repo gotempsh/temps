@@ -212,7 +212,8 @@ test("approving sends the review of the deployment that was named, and says what
       { from: "user" },
     );
     expect(api.requests.map(({ method, url }) => [method, url])).toEqual([
-      ["GET", "https://temps.invalid/api/x/plugins/services"],
+      // By name: the list comes a page at a time.
+      ["GET", "https://temps.invalid/api/x/plugins/services?name=reports"],
       ["POST", "https://temps.invalid/api/x/plugins/reports/update/approve"],
     ]);
     expect(api.requests[1]?.body).toEqual({ review: "review-42" });

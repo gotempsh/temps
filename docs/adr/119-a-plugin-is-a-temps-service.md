@@ -26,15 +26,17 @@ So the direction is: **a plugin is an ordinary Temps service, and running as one
 
 A plugin is a service someone deploys like any app. An administrator then adds that service as a plugin. Temps attaches to the service's running container over the network; it starts no executable, mounts nothing and passes nothing on a command line.
 
-Nothing about the deploy pipeline changes, and a plugin needs no configuration to be reachable: the SDK reads what every deployment already receives (`PORT`, `TEMPS_API_TOKEN`, `TEMPS_API_URL`).
+A plugin needs no configuration to be reachable: the SDK reads what every deployment receives (`PORT`, `TEMPS_PLUGIN_SECRET`, `TEMPS_API_URL`). The deploy pipeline changes in one place: it gives every deployment `TEMPS_PLUGIN_SECRET` (D2).
 
 ### D2. How Temps and a plugin recognise each other
 
 Temps reads the manifest with an authenticated `GET /_temps/plugin/hello`, then opens the platform channel (`/_temps/channel`) to the same address. Every request carries a secret in `x-temps-auth-signature`.
 
-The secret is the lowercase hex SHA-256 of the context string `temps-plugin-service-auth-v1`, a NUL byte and the service's deployment token. The deployment token is the one the pipeline already gives the container as `TEMPS_API_TOKEN`; Temps reads the same token back, as it does for a service's cron endpoints. Nothing is exchanged, stored twice or added to the pipeline, and the token itself never travels to the plugin's port.
+The secret belongs to one deployment. Temps derives it from its own encryption key and the deployment's id (HMAC-SHA256, as lowercase hex), gives it to that deployment's containers as `TEMPS_PLUGIN_SECRET`, and derives it again when it attaches to that deployment. Nothing is exchanged or stored, and only Temps can compute it.
 
-A service that does not answer the hello is not a plugin and is refused with that reason. A service started with another instance's token refuses Temps, and the refusal says to redeploy.
+It is not derived from the deployment token (`TEMPS_API_TOKEN`), which every deployment of a service shares. A new build of a plugin's service starts next to the approved one and waits for an administrator (ADR-120 D5); with a shared secret it could have passed as Temps to the approved build before anyone reviewed it. With a secret per deployment it cannot, and creating or rotating a deployment token has no effect on a running plugin.
+
+A service that does not answer the hello is not a plugin and is refused with that reason. A service that was not given its secret by this instance refuses Temps, and the refusal says to redeploy.
 
 ### D3. What a plugin can reach
 
@@ -62,7 +64,7 @@ Removing a plugin revokes its actor and its grants and stops routing to it. The 
 
 ### D7. Surfaces
 
-`GET /x/plugins/services` lists service plugins with their state and is the capability endpoint (`configured`, `reason`, `setup_path`). `POST /x/plugins/services` adds one; it requires `SystemAdmin` and recent sensitive-action verification, and is audit-logged before Temps connects and with its outcome. `POST /x/plugins/{name}/uninstall` removes one. The console has **Add plugin** on Settings > Plugins, which adds a plugin from an image in one step or from a deployed service, and shows each plugin's state and service; the CLI has `temps plugin add` (`--image`, `--local-image`, `--build`), `temps plugin services`, `temps plugin add-service` and `temps plugin remove`.
+`GET /x/plugins/services` lists service plugins with their state, a page at a time (`page`, `page_size` of 20 by default and 100 at most, ordered by name, with the `total`; `name` or `project_id` narrows it to one plugin), and is the capability endpoint (`configured`, `reason`, `setup_path`). `POST /x/plugins/services` adds one; it requires `SystemAdmin` and recent sensitive-action verification, and is audit-logged before Temps connects and with its outcome. `POST /x/plugins/{name}/uninstall` removes one. The console has **Add plugin** on Settings > Plugins, which adds a plugin from an image in one step or from a deployed service, and shows each plugin's state and service; the CLI has `temps plugin add` (`--image`, `--local-image`, `--build`), `temps plugin services`, `temps plugin reserve-service`, `temps plugin add-service` and `temps plugin remove`.
 
 The catalogue on Settings > Plugins is a list of repositories. Each listing links to its source at the listed commit and to the new-service flow with the repository filled in; nothing is installed from it.
 
@@ -94,7 +96,7 @@ These were chosen conservatively and are for the owner to confirm:
 
 1. **"Service" means a Temps deployment** (a `projects` row), per ADR-083.
 2. **Stop and explain on upgrade**: existing executable plugins are not migrated automatically.
-3. **The secret is derived from the deployment token**, following the `CRON_SECRET` precedent, rather than a new per-plugin credential. Rotating the deployment token therefore needs a redeploy of the plugin, as it does for cron.
+3. **The secret is per deployment and derived from the instance's encryption key**, not from the deployment token as `CRON_SECRET` is, so that a build waiting for approval does not hold the approved build's secret. Every deployment receives one whether or not its service is a plugin, since that is not known when it is deployed. A deployment made before this existed has none: its service is redeployed before it can be added as a plugin, and changing the instance's encryption key needs the same.
 4. **One replica**: Temps attaches to the deployment's first reachable container.
 5. **AI-tool consent is per build**: a new deployment is a new build, so consent given to a plugin's AI tools is asked for again after each deployment.
 6. **Events start an idle plugin** only when the plugin is granted events; otherwise they are not delivered.

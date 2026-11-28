@@ -47,6 +47,9 @@ const services = (
 ): PluginServicesResponse => ({
   configured: true,
   plugins: [],
+  total: 0,
+  page: 1,
+  page_size: 100,
   retired: [],
   ...overrides,
 })

@@ -8,11 +8,11 @@ import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { WebSocket } from "ws";
-import { serviceAuthSecret } from "./service.js";
 
 const bunMissing = spawnSync("bun", ["--version"]).status !== 0;
 const sdk = JSON.stringify(new URL("./index.ts", import.meta.url).href);
-const TOKEN = "dt_fixture";
+/** The secret Temps gave the fixture's deployment. */
+const SECRET = "secret-of-this-deployment";
 
 /** A plugin that reports what the platform tells it, started the way a container starts it. */
 function pluginSource(manifest: string, more = ""): string {
@@ -32,7 +32,7 @@ function pluginSource(manifest: string, more = ""): string {
 
 function startPlugin(source: string, env: Record<string, string>) {
   const inherited = { ...process.env };
-  for (const name of ["PORT", "TEMPS_API_TOKEN", "TEMPS_PLUGIN_DATA_DIR"])
+  for (const name of ["PORT", "TEMPS_PLUGIN_SECRET", "TEMPS_PLUGIN_DATA_DIR"])
     delete inherited[name];
   const child = spawn("bun", ["-e", source], {
     stdio: ["ignore", "ignore", "pipe"],
@@ -143,14 +143,15 @@ it.skipIf(bunMissing)(
   async () => {
     const dataDir = await mkdtemp(join(tmpdir(), "temps-plugin-service-"));
     const port = await freePort();
-    const secret = serviceAuthSecret(TOKEN);
+    const secret = SECRET;
     const plugin = startPlugin(
       pluginSource(
         `createManifest("reports","1.2.0").displayName("Reports").requestPermissions("projects_read").build()`,
       ),
       {
         PORT: String(port),
-        TEMPS_API_TOKEN: TOKEN,
+        TEMPS_PLUGIN_SECRET: SECRET,
+        TEMPS_API_TOKEN: "dt_fixture",
         TEMPS_PLUGIN_DATA_DIR: dataDir,
       },
     );
@@ -166,7 +167,8 @@ it.skipIf(bunMissing)(
         plugin: "reports",
       });
 
-      // Nothing else answers without the secret, or with another instance's.
+      // Nothing else answers without the secret, or with the secret of
+      // another deployment.
       for (const path of [
         "/_temps/plugin/hello",
         "/_temps/channel",
@@ -175,15 +177,14 @@ it.skipIf(bunMissing)(
       ]) {
         expect((await http(port, path)).status, path).toBe(401);
         expect(
-          (await http(port, path, serviceAuthSecret("dt_another_instance")))
-            .status,
+          (await http(port, path, "secret-of-another-deployment")).status,
           path,
         ).toBe(401);
       }
-      // The deployment token is not the secret: it never travels to this port.
-      expect((await http(port, "/_temps/plugin/hello", TOKEN)).status).toBe(
-        401,
-      );
+      // The deployment token is not the secret.
+      expect(
+        (await http(port, "/_temps/plugin/hello", "dt_fixture")).status,
+      ).toBe(401);
 
       const hello = await http(port, "/_temps/plugin/hello", secret);
       expect(hello.status).toBe(200);
@@ -266,13 +267,13 @@ it.skipIf(bunMissing)(
     await writeFile(join(dist, "assets", "app.js"), "console.log('ui')");
     await writeFile(join(root, "outside.txt"), "not the plugin's ui");
     const port = await freePort();
-    const secret = serviceAuthSecret(TOKEN);
+    const secret = SECRET;
     const plugin = startPlugin(
       pluginSource(
         `createManifest("reports","1.2.0").build()`,
         `uiDistPath:()=>${JSON.stringify(dist)},`,
       ),
-      { PORT: String(port), TEMPS_API_TOKEN: TOKEN },
+      { PORT: String(port), TEMPS_PLUGIN_SECRET: SECRET },
     );
     const sockets: WebSocket[] = [];
     try {
@@ -323,7 +324,7 @@ it.skipIf(bunMissing)(
     );
     try {
       expect(await plugin.exited).not.toBe(0);
-      expect(plugin.stderr()).toContain("TEMPS_API_TOKEN is not set");
+      expect(plugin.stderr()).toContain("TEMPS_PLUGIN_SECRET is not set");
       expect(plugin.stderr()).toContain("A plugin runs as a Temps service");
     } finally {
       await plugin.stop();
@@ -340,7 +341,7 @@ it.skipIf(bunMissing)(
       pluginSource(
         `createManifest("reports","1.2.0").requiresDb(true).build()`,
       ),
-      { PORT: String(port), TEMPS_API_TOKEN: TOKEN },
+      { PORT: String(port), TEMPS_PLUGIN_SECRET: SECRET },
     );
     try {
       expect(await plugin.exited).not.toBe(0);

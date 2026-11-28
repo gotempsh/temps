@@ -16,14 +16,21 @@ test("listing, adding and removing plugins are discoverable CLI commands", () =>
   registerPluginServiceCommands(command);
   expect(command.commands.map((c) => c.name())).toEqual([
     "services",
+    "reserve-service",
     "add-service",
     "remove",
   ]);
   expect(command.commands[0]?.description()).toContain("no longer run");
-  expect(command.commands[2]?.description()).toContain(
+  const list = command.commands[0]?.helpInformation() ?? "";
+  for (const option of ["--page <page>", "--page-size <size>", "--name <name>"])
+    expect(list).toContain(option);
+  expect(command.commands[1]?.description()).toContain(
+    "deployment token opens nothing",
+  );
+  expect(command.commands[3]?.description()).toContain(
     "the files it stored are kept",
   );
-  const help = command.commands[1]?.helpInformation() ?? "";
+  const help = command.commands[2]?.helpInformation() ?? "";
   expect(help).toContain("--project <id>");
   expect(help).toContain("--environment <id>");
   expect(help).toContain("no permissions");
@@ -51,6 +58,11 @@ test("service plugin commands use the shared authenticated client", async () => 
       headers: request.headers,
       body: request.method === "POST" ? await request.json() : null,
     });
+    if (request.url.endsWith("/x/plugins/services/reserve"))
+      return Response.json({
+        project_id: 7,
+        message: "Service 7 is set aside for a plugin",
+      });
     return request.method === "POST"
       ? Response.json(
           {
@@ -61,7 +73,14 @@ test("service plugin commands use the shared authenticated client", async () => 
           },
           { status: 201 },
         )
-      : Response.json({ configured: true, plugins: [], retired: [] });
+      : Response.json({
+          configured: true,
+          plugins: [],
+          total: 0,
+          page: 1,
+          page_size: 20,
+          retired: [],
+        });
   }) as typeof globalThis.fetch);
   const log = spyOn(console, "log").mockImplementation(() => {});
   try {
@@ -80,6 +99,29 @@ test("service plugin commands use the shared authenticated client", async () => 
     expect(requests[1]?.headers.get("Authorization")).toBe("Bearer test-key");
     expect(requests[1]?.body).toEqual({ project_id: 7, environment_id: 9 });
     expect(log.mock.calls.at(-1)?.[0]).toContain('"name": "reports"');
+
+    // The list comes a page at a time; a page, its size and one plugin can
+    // be asked for.
+    await command.parseAsync(
+      ["services", "--page", "2", "--page-size", "50", "--name", "reports"],
+      { from: "user" },
+    );
+    expect(requests[2]?.url).toBe(
+      "https://temps.invalid/api/x/plugins/services?page=2&page_size=50&name=reports",
+    );
+    expect(log.mock.calls.at(-1)?.[0]).toContain('"total": 0');
+
+    await command.parseAsync(["reserve-service", "--project", "7"], {
+      from: "user",
+    });
+    expect([requests[3]?.method, requests[3]?.url]).toEqual([
+      "POST",
+      "https://temps.invalid/api/x/plugins/services/reserve",
+    ]);
+    expect(requests[3]?.body).toEqual({ project_id: 7 });
+    expect(log.mock.calls.at(-1)?.[0]).toBe(
+      "Service 7 is set aside for a plugin",
+    );
   } finally {
     log.mockRestore();
     fetch.mockRestore();
@@ -113,6 +155,19 @@ test("a refusal reports the server's reason and an invalid id never calls the se
         ["add-service", "--project", "web", "--environment", "9"],
         { from: "user" },
       ),
+    ).rejects.toThrow(/numeric id/);
+    for (const paging of [
+      ["--page", "0"],
+      ["--page-size", "101"],
+      ["--page-size", "many"],
+    ])
+      await expect(
+        command.parseAsync(["services", ...paging], { from: "user" }),
+      ).rejects.toThrow(/whole number between 1 and/);
+    await expect(
+      command.parseAsync(["reserve-service", "--project", "web"], {
+        from: "user",
+      }),
     ).rejects.toThrow(/numeric id/);
     expect(calls).toBe(0);
     await expect(
@@ -168,7 +223,9 @@ test("a plugin that no longer runs is listed with the reason and can be removed"
       ["GET", "https://temps.invalid/api/x/plugins/services"],
       ["POST", "https://temps.invalid/api/x/plugins/reports/uninstall"],
     ]);
-    expect(log.mock.calls.at(-1)?.[0]).toContain("the files it stored were kept");
+    expect(log.mock.calls.at(-1)?.[0]).toContain(
+      "the files it stored were kept",
+    );
   } finally {
     log.mockRestore();
     fetch.mockRestore();

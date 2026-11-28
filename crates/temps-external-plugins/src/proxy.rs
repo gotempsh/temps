@@ -232,8 +232,145 @@ fn normalize_request_path(path: &str) -> Result<String, PathRejection> {
     Ok(normalized)
 }
 
-/// The actual proxy handler — forwards requests to the plugin over Unix socket.
-async fn proxy_handler(State(proxy): State<PluginProxy>, request: Request) -> Response {
+/// What a document a plugin serves may do in a browser, wherever it is
+/// opened: in the console's frame or in a tab of its own.
+///
+/// There is no `allow-same-origin`, and that is the point. A plugin's routes
+/// are served on the console's origin, so without this a script on a
+/// plugin's page would run as the console: it could read the console's
+/// storage and call any API with the session of whoever opened the page,
+/// whatever the plugin itself was allowed. With it the page has an origin of
+/// its own, gets no session cookie, and can only reach the plugin, through
+/// the ticket its address carries (see [`temps_auth::plugin_page`]).
+///
+/// Sent as a header, not only as the frame's attribute, because the address
+/// of a page can be opened outside the frame.
+const PAGE_SANDBOX: &str =
+    "sandbox allow-scripts allow-forms allow-popups allow-top-navigation-by-user-activation";
+
+/// The origin a browser reports for a sandboxed page.
+const PAGE_ORIGIN: &str = "null";
+
+/// Whether the request is a call a plugin's page made to its own plugin:
+/// the page's ticket authenticated it, and it comes from a sandboxed page.
+/// Such a call is cross-origin for the browser, so the page can read the
+/// answer only when the answer says so.
+///
+/// A request the session cookie authenticated is never one: nothing answers
+/// those across origins.
+fn is_page_call(plugin_name: &str, request: &Request) -> bool {
+    request
+        .extensions()
+        .get::<temps_auth::plugin_page::PluginPageTicket>()
+        .is_some_and(|ticket| ticket.plugin == plugin_name)
+        && request
+            .headers()
+            .get(hyper::header::ORIGIN)
+            .is_some_and(|origin| origin.as_bytes() == PAGE_ORIGIN.as_bytes())
+}
+
+/// Lets the browser hand the answer of a page's call to the page.
+fn allow_page_to_read(headers: &mut hyper::HeaderMap) {
+    use hyper::header::{self, HeaderValue};
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_ORIGIN,
+        HeaderValue::from_static(PAGE_ORIGIN),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_CREDENTIALS,
+        HeaderValue::from_static("true"),
+    );
+    headers.append(header::VARY, HeaderValue::from_static("Origin"));
+}
+
+/// The answer to the question a browser asks before a page's call that is
+/// not a plain one (a JSON body, a `DELETE`): may the page make it.
+fn page_preflight(request: &Request) -> Response {
+    use hyper::header::{self, HeaderValue};
+    let mut response = StatusCode::NO_CONTENT.into_response();
+    let headers = response.headers_mut();
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_METHODS,
+        HeaderValue::from_static("GET, HEAD, POST, PUT, PATCH, DELETE"),
+    );
+    if let Some(asked) = request
+        .headers()
+        .get(header::ACCESS_CONTROL_REQUEST_HEADERS)
+    {
+        headers.insert(header::ACCESS_CONTROL_ALLOW_HEADERS, asked.clone());
+    }
+    headers.insert(
+        header::ACCESS_CONTROL_MAX_AGE,
+        HeaderValue::from_static("600"),
+    );
+    response
+}
+
+/// Answers one request to a plugin: takes the page ticket out of its path,
+/// forwards it, and marks whatever comes back as a page that is not the
+/// console's.
+async fn proxy_handler(State(proxy): State<PluginProxy>, mut request: Request) -> Response {
+    use hyper::header::{self, HeaderValue};
+
+    // Before anything is decided, forwarded or logged: the ticket is a
+    // credential, and the plugin is asked for the path below it.
+    let below_ticket = match temps_auth::plugin_page::path_below_ticket(request.uri().path()) {
+        None => false,
+        Some(path) => {
+            let path_and_query = match request.uri().query() {
+                Some(query) => format!("{path}?{query}"),
+                None => path.to_string(),
+            };
+            match path_and_query.parse::<hyper::Uri>() {
+                Ok(uri) => *request.uri_mut() = uri,
+                Err(_) => {
+                    return problemdetails::new(StatusCode::BAD_REQUEST)
+                        .with_title("Invalid Plugin Path")
+                        .with_detail(format!(
+                            "The path below the page ticket of plugin '{}' is not a valid request path",
+                            proxy.plugin_name
+                        ))
+                        .into_response();
+                }
+            }
+            true
+        }
+    };
+
+    let page_call = is_page_call(&proxy.plugin_name, &request);
+    let mut response = if page_call
+        && request.method() == hyper::Method::OPTIONS
+        && request
+            .headers()
+            .contains_key(header::ACCESS_CONTROL_REQUEST_METHOD)
+    {
+        page_preflight(&request)
+    } else {
+        proxy_request(proxy, request).await
+    };
+
+    let headers = response.headers_mut();
+    // Appended: a policy of the plugin's own still applies next to it.
+    headers.append(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(PAGE_SANDBOX),
+    );
+    if below_ticket {
+        // The address of a page carries its ticket: it is not passed on to
+        // what the page links to or loads.
+        headers.insert(
+            header::REFERRER_POLICY,
+            HeaderValue::from_static("no-referrer"),
+        );
+    }
+    if page_call {
+        allow_page_to_read(headers);
+    }
+    response
+}
+
+/// Forwards one request to the plugin, when its caller may reach it.
+async fn proxy_request(proxy: PluginProxy, request: Request) -> Response {
     let method = request.method().clone();
     let uri = request.uri().clone();
     let raw_path = uri.path();
@@ -1139,6 +1276,262 @@ pub(crate) mod tests {
                 .expect("proxy router should respond");
             assert_eq!(response.status(), expected, "{uri}");
         }
+    }
+
+    /// A plugin that answers every request with the path it was asked for.
+    fn path_echoing_plugin() -> (tempfile::TempDir, PathBuf, tokio::task::JoinHandle<()>) {
+        #[cfg(target_os = "macos")]
+        let root = PathBuf::from("/private/tmp");
+        #[cfg(not(target_os = "macos"))]
+        let root = std::env::temp_dir();
+        let directory = tempfile::tempdir_in(root).expect("a directory for the socket");
+        let socket = directory.path().join("p.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).expect("the socket binds");
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    // A socket closed after the answer is not a failure.
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(
+                            hyper_util::rt::TokioIo::new(stream),
+                            hyper::service::service_fn(
+                                |request: hyper::Request<hyper::body::Incoming>| async move {
+                                    let asked = request
+                                        .uri()
+                                        .path_and_query()
+                                        .map(|path| path.to_string())
+                                        .unwrap_or_default();
+                                    Ok::<_, std::convert::Infallible>(Response::new(Body::from(
+                                        asked,
+                                    )))
+                                },
+                            ),
+                        )
+                        .await;
+                });
+            }
+        });
+        (directory, socket, server)
+    }
+
+    fn signed_in() -> AuthContext {
+        AuthContext::new_persisted_session(test_user(42, "reader@example.test"), Role::User, 7)
+    }
+
+    fn page_ticket(plugin: &str) -> temps_auth::plugin_page::PluginPageTicket {
+        temps_auth::plugin_page::PluginPageTicket {
+            plugin: plugin.to_string(),
+        }
+    }
+
+    async fn body_text(response: Response) -> String {
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .expect("the answer is read");
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    fn policies(response: &Response) -> Vec<String> {
+        response
+            .headers()
+            .get_all(hyper::header::CONTENT_SECURITY_POLICY)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .map(str::to_string)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_page_ticket_is_taken_out_of_the_path_the_plugin_is_asked_for() {
+        let (_directory, socket, server) = path_echoing_plugin();
+        let router = Router::new().nest(
+            "/x/reports",
+            create_plugin_proxy_router(PluginProxy::new(
+                socket,
+                "reports".into(),
+                "fixture-signature".into(),
+            )),
+        );
+
+        for (uri, asked, below_ticket) in [
+            (
+                "/x/reports/~sealed-ticket/ui/app.js?v=1",
+                "/ui/app.js?v=1",
+                true,
+            ),
+            ("/x/reports/~sealed-ticket", "/", true),
+            ("/x/reports/ui/app.js?v=1", "/ui/app.js?v=1", false),
+        ] {
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .extension(signed_in())
+                        .body(Body::empty())
+                        .expect("the request builds"),
+                )
+                .await
+                .expect("the proxy answers");
+            assert_eq!(response.status(), StatusCode::OK, "{uri}");
+            // The address of a page carries its ticket, so it is not passed
+            // on as a referrer.
+            assert_eq!(
+                header(response.headers(), "referrer-policy").as_deref(),
+                below_ticket.then_some("no-referrer"),
+                "{uri}"
+            );
+            assert_eq!(body_text(response).await, asked, "{uri}");
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn whatever_a_plugin_answers_is_a_page_with_an_origin_of_its_own() {
+        let (_directory, socket, server) = path_echoing_plugin();
+        let router = create_plugin_proxy_router(PluginProxy::new(
+            socket,
+            "reports".into(),
+            "fixture-signature".into(),
+        ));
+
+        // The plugin's own answer, and an answer Temps gives in its place.
+        for (uri, auth, status) in [
+            ("/ui/", Some(signed_in()), StatusCode::OK),
+            ("/~sealed-ticket/ui/", Some(signed_in()), StatusCode::OK),
+            ("/ui/", None, StatusCode::UNAUTHORIZED),
+        ] {
+            let mut request = Request::builder()
+                .uri(uri)
+                .body(Body::empty())
+                .expect("the request builds");
+            if let Some(auth) = auth {
+                request.extensions_mut().insert(auth);
+            }
+            let response = router
+                .clone()
+                .oneshot(request)
+                .await
+                .expect("the proxy answers");
+            assert_eq!(response.status(), status, "{uri}");
+            let policies = policies(&response);
+            assert!(
+                policies.iter().any(|policy| policy.starts_with("sandbox ")),
+                "{uri}: {policies:?}"
+            );
+            assert!(
+                policies
+                    .iter()
+                    .all(|policy| !policy.contains("allow-same-origin")),
+                "{uri}: {policies:?}"
+            );
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn only_a_call_a_page_ticket_authenticated_is_answered_across_origins() {
+        let (_directory, socket, server) = path_echoing_plugin();
+        let router = create_plugin_proxy_router(PluginProxy::new(
+            socket,
+            "reports".into(),
+            "fixture-signature".into(),
+        ));
+
+        for (ticket, origin, readable) in [
+            (Some(page_ticket("reports")), Some("null"), true),
+            // The session cookie authenticated it: never across origins.
+            (None, Some("null"), false),
+            // A ticket for another plugin's page.
+            (Some(page_ticket("exports")), Some("null"), false),
+            // A page that is not a sandboxed one.
+            (
+                Some(page_ticket("reports")),
+                Some("https://elsewhere.example"),
+                false,
+            ),
+            (Some(page_ticket("reports")), None, false),
+        ] {
+            let case = format!("{ticket:?} from {origin:?}");
+            let mut request = Request::builder()
+                .method("POST")
+                .uri("/~sealed-ticket/api/items")
+                .extension(signed_in());
+            if let Some(origin) = origin {
+                request = request.header("origin", origin);
+            }
+            let mut request = request.body(Body::empty()).expect("the request builds");
+            if let Some(ticket) = ticket {
+                request.extensions_mut().insert(ticket);
+            }
+            let response = router
+                .clone()
+                .oneshot(request)
+                .await
+                .expect("the proxy answers");
+            assert_eq!(response.status(), StatusCode::OK, "{case}");
+            assert_eq!(
+                header(response.headers(), "access-control-allow-origin").as_deref(),
+                readable.then_some("null"),
+                "{case}"
+            );
+            assert_eq!(
+                header(response.headers(), "access-control-allow-credentials").as_deref(),
+                readable.then_some("true"),
+                "{case}"
+            );
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn the_question_before_a_page_call_is_answered_without_asking_the_plugin() {
+        // No plugin listens: an answer other than 502 was given by the proxy.
+        let router = create_plugin_proxy_router(test_proxy());
+        let preflight = || {
+            Request::builder()
+                .method("OPTIONS")
+                .uri("/~sealed-ticket/api/items")
+                .header("origin", "null")
+                .header("access-control-request-method", "DELETE")
+                .header("access-control-request-headers", "content-type")
+        };
+
+        let response = router
+            .clone()
+            .oneshot(
+                preflight()
+                    .extension(signed_in())
+                    .extension(page_ticket("example-plugin"))
+                    .body(Body::empty())
+                    .expect("the request builds"),
+            )
+            .await
+            .expect("the proxy answers");
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        let headers = response.headers();
+        assert_eq!(
+            header(headers, "access-control-allow-origin").as_deref(),
+            Some("null")
+        );
+        assert!(header(headers, "access-control-allow-methods")
+            .is_some_and(|methods| methods.contains("DELETE")));
+        assert_eq!(
+            header(headers, "access-control-allow-headers").as_deref(),
+            Some("content-type")
+        );
+
+        // Without a ticket that authenticated it, the question is a request
+        // like any other: refused, and not answered across origins.
+        let response = router
+            .oneshot(preflight().body(Body::empty()).expect("the request builds"))
+            .await
+            .expect("the proxy answers");
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            header(response.headers(), "access-control-allow-origin"),
+            None
+        );
     }
 
     #[test]

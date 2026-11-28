@@ -14885,7 +14885,6 @@ dependencies = [
  "hyper-util",
  "serde",
  "serde_json",
- "sha2 0.11.1",
  "subtle",
  "temps-plugin-protocol",
  "thiserror 2.0.21",

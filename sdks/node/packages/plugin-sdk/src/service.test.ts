@@ -11,7 +11,6 @@ import {
   DEFAULT_SERVICE_DATA_DIR,
   DEFAULT_SERVICE_PORT,
   PlatformChannel,
-  serviceAuthSecret,
   serviceDataDir,
   serviceEnvironment,
   startedAsChildProcess,
@@ -48,27 +47,17 @@ class Connection implements WsLike {
   }
 }
 
-describe("the secret a plugin service shares with Temps", () => {
-  it("is the value Temps derives from the same deployment token", () => {
-    // The vector the Rust SDK and the plugin host are tested against.
-    expect(serviceAuthSecret("dt_example")).toBe(
-      "2ec7a454828e34191fc092dbafcb99df2d280ae2dac66df185cfe83666092593",
-    );
-  });
-
-  it("differs for another token and never contains the token", () => {
-    const secret = serviceAuthSecret("dt_other");
-    expect(secret).not.toBe(serviceAuthSecret("dt_example"));
-    expect(secret).toMatch(/^[0-9a-f]{64}$/);
-    expect(secret).not.toContain("dt_other");
-  });
-});
-
 describe("the environment a deployment gives a plugin service", () => {
-  it("needs only the deployment token", () => {
-    expect(serviceEnvironment({ TEMPS_API_TOKEN: "dt_example" })).toEqual({
+  it("needs only the secret Temps gave the deployment, and uses it as it is", () => {
+    expect(
+      serviceEnvironment({
+        TEMPS_PLUGIN_SECRET: " secret-of-this-deployment ",
+        // The deployment token is not what Temps authenticates with.
+        TEMPS_API_TOKEN: "dt_example",
+      }),
+    ).toEqual({
       port: DEFAULT_SERVICE_PORT,
-      authSecret: serviceAuthSecret("dt_example"),
+      authSecret: "secret-of-this-deployment",
       dataDir: DEFAULT_SERVICE_DATA_DIR,
     });
   });
@@ -76,7 +65,7 @@ describe("the environment a deployment gives a plugin service", () => {
   it("uses the port and data directory it is given", () => {
     const environment = serviceEnvironment({
       PORT: " 3000 ",
-      TEMPS_API_TOKEN: "dt_example",
+      TEMPS_PLUGIN_SECRET: "secret",
       TEMPS_PLUGIN_DATA_DIR: "/var/lib/reports",
     });
     expect(environment.port).toBe(3000);
@@ -87,17 +76,23 @@ describe("the environment a deployment gives a plugin service", () => {
     "refuses PORT=%s and names it",
     (port) => {
       expect(() =>
-        serviceEnvironment({ PORT: port, TEMPS_API_TOKEN: "dt_example" }),
+        serviceEnvironment({ PORT: port, TEMPS_PLUGIN_SECRET: "secret" }),
       ).toThrow(`PORT is '${port}'`);
     },
   );
 
-  it.each([{}, { TEMPS_API_TOKEN: "" }, { TEMPS_API_TOKEN: "   " }])(
-    "says how a plugin is run when the deployment token is missing (%o)",
+  it.each([
+    {},
+    { TEMPS_PLUGIN_SECRET: "" },
+    { TEMPS_PLUGIN_SECRET: "   " },
+    // A deployment token alone is not the secret.
+    { TEMPS_API_TOKEN: "dt_example" },
+  ])(
+    "says how a plugin is run when the deployment's secret is missing (%o)",
     (env) => {
       const failure = () => serviceEnvironment(env);
       expect(failure).toThrow(ArgsError);
-      expect(failure).toThrow("TEMPS_API_TOKEN is not set");
+      expect(failure).toThrow("TEMPS_PLUGIN_SECRET is not set");
       expect(failure).toThrow("A plugin runs as a Temps service");
     },
   );

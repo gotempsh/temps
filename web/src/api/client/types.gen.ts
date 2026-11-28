@@ -28811,6 +28811,19 @@ export type PluginOutboundNetwork = {
 };
 
 /**
+ * The address of a plugin's page, for the browser session that asked.
+ */
+export type PluginPageResponse = {
+    /**
+     * The path to frame. It carries a ticket that stands in for the
+     * caller's session below this plugin only, because the page runs with
+     * an origin of its own and gets no session cookie. It is valid for
+     * some hours and ends when the session does.
+     */
+    path: string;
+};
+
+/**
  * The limits a plugin's container runs with. They are the limits of its
  * service, changed in the service's settings and applied by a deployment.
  */
@@ -28837,6 +28850,17 @@ export type PluginServicesResponse = {
      * Whether a service can be added as a plugin on this server.
      */
     configured: boolean;
+    /**
+     * The page served, starting at 1.
+     */
+    page: number;
+    /**
+     * The page size served: 20 unless asked for, at most 100.
+     */
+    page_size: number;
+    /**
+     * One page of the plugins, ordered by name.
+     */
     plugins: Array<ServicePluginResponse>;
     /**
      * Why not, when it cannot.
@@ -28851,6 +28875,10 @@ export type PluginServicesResponse = {
      * Where the console explains what is missing.
      */
     setup_path?: string | null;
+    /**
+     * How many plugins match in all, across every page.
+     */
+    total: number;
 };
 
 export type PluginStatusResponse = {
@@ -33004,6 +33032,27 @@ export type RequiredPasswordChangeResponse = {
     mfa_setup?: MfaSetupResponse | null;
     success: boolean;
     user_id: number;
+};
+
+/**
+ * The service to set aside for a plugin.
+ */
+export type ReservePluginService = {
+    /**
+     * The service (project) a plugin's image is about to be deployed to.
+     */
+    project_id: number;
+};
+
+/**
+ * The service that is set aside for a plugin.
+ */
+export type ReservedPluginServiceResponse = {
+    /**
+     * What changed, and how it is undone.
+     */
+    message: string;
+    project_id: number;
 };
 
 export type ResetPasswordRequest = {
@@ -113397,7 +113446,24 @@ export type ReloadPluginsResponse = ReloadPluginsResponses[keyof ReloadPluginsRe
 export type GetPluginServicesData = {
     body?: never;
     path?: never;
-    query?: never;
+    query?: {
+        /**
+         * Page number, starting at 1 (default 1).
+         */
+        page?: number;
+        /**
+         * Plugins per page (default 20, max 100).
+         */
+        page_size?: number;
+        /**
+         * Only the plugin with this name.
+         */
+        name?: string;
+        /**
+         * Only the plugin that runs as this service.
+         */
+        project_id?: number;
+    };
     url: '/x/plugins/services';
 };
 
@@ -113491,6 +113557,59 @@ export type AddServicePluginResponses = {
 };
 
 export type AddServicePluginResponse = AddServicePluginResponses[keyof AddServicePluginResponses];
+
+export type ReservePluginServiceData = {
+    body: ReservePluginService;
+    path?: never;
+    query?: never;
+    url: '/x/plugins/services/reserve';
+};
+
+export type ReservePluginServiceErrors = {
+    /**
+     * Invalid request body
+     */
+    400: ProblemDetails;
+    /**
+     * Unauthorized
+     */
+    401: ProblemDetails;
+    /**
+     * Insufficient permissions
+     */
+    403: ProblemDetails;
+    /**
+     * The service does not exist
+     */
+    404: ProblemDetails;
+    /**
+     * Request body is not JSON
+     */
+    415: ProblemDetails;
+    /**
+     * Request body does not name a service
+     */
+    422: ProblemDetails;
+    /**
+     * The service could not be read
+     */
+    500: ProblemDetails;
+    /**
+     * The reservation could not be saved
+     */
+    503: ProblemDetails;
+};
+
+export type ReservePluginServiceError = ReservePluginServiceErrors[keyof ReservePluginServiceErrors];
+
+export type ReservePluginServiceResponses = {
+    /**
+     * The service is set aside for a plugin
+     */
+    200: ReservedPluginServiceResponse;
+};
+
+export type ReservePluginServiceResponse = ReservePluginServiceResponses[keyof ReservePluginServiceResponses];
 
 export type GetPluginAiToolsData = {
     body?: never;
@@ -113749,6 +113868,52 @@ export type PutPluginGrantsResponses = {
 };
 
 export type PutPluginGrantsResponse = PutPluginGrantsResponses[keyof PutPluginGrantsResponses];
+
+export type OpenPluginPageData = {
+    body?: never;
+    path: {
+        /**
+         * The plugin's name
+         */
+        name: string;
+    };
+    query?: never;
+    url: '/x/plugins/{name}/page';
+};
+
+export type OpenPluginPageErrors = {
+    /**
+     * Invalid plugin name
+     */
+    400: ProblemDetails;
+    /**
+     * Unauthorized
+     */
+    401: ProblemDetails;
+    /**
+     * The caller is not a browser session
+     */
+    403: ProblemDetails;
+    /**
+     * The address could not be prepared
+     */
+    500: ProblemDetails;
+    /**
+     * The plugin cannot serve its page now: it is disabled, waits for an update to be approved, is not added or cannot be reached
+     */
+    503: ProblemDetails;
+};
+
+export type OpenPluginPageError = OpenPluginPageErrors[keyof OpenPluginPageErrors];
+
+export type OpenPluginPageResponses = {
+    /**
+     * Where to frame the plugin's page
+     */
+    200: PluginPageResponse;
+};
+
+export type OpenPluginPageResponse = OpenPluginPageResponses[keyof OpenPluginPageResponses];
 
 export type GetPluginStatusData = {
     body?: never;

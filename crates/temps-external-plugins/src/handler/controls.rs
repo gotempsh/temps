@@ -165,14 +165,14 @@ pub(super) async fn enable_plugin(
 
 #[cfg(test)]
 mod tests {
-    use super::super::services::tests::{add, operations, state_on};
+    use super::super::services::tests::{add, all_plugins, operations, state_on};
     use super::super::services::{add_service_plugin, get_plugin_services};
     use super::super::tests::{
         metadata, test_state_with_audit, user_auth, RecordingAuditLogger,
         RequireSensitiveVerification,
     };
     use super::*;
-    use crate::manager::services::tests::{platform, serve_plugin, through_proxy, TOKEN};
+    use crate::manager::services::tests::{platform, serve_plugin, through_proxy, SECRET};
     use crate::manager::ServicePluginState;
     use axum::response::IntoResponse;
     use temps_auth::permissions::Role;
@@ -327,7 +327,7 @@ mod tests {
         let Some(platform) = platform("switching a plugin off over the API").await else {
             return;
         };
-        let plugin = serve_plugin("reports", TOKEN);
+        let plugin = serve_plugin("reports", SECRET);
         let binding = platform.service("reports-service").await;
         let deployment_id = platform.deploy(binding, plugin.port).await;
         platform.limit(deployment_id, 512, 0).await;
@@ -343,7 +343,7 @@ mod tests {
         assert_eq!(status, StatusCode::CREATED);
 
         // A running plugin is listed with the limits of its container.
-        let Json(listed) = get_plugin_services(admin(), State(state.clone()))
+        let Json(listed) = get_plugin_services(admin(), State(state.clone()), all_plugins())
             .await
             .expect("list");
         let running = &listed.plugins[0];
@@ -374,7 +374,7 @@ mod tests {
         );
         assert_eq!(operations(&audit)[before..], ["EXTERNAL_PLUGIN_DISABLED"]);
 
-        let Json(listed) = get_plugin_services(admin(), State(state.clone()))
+        let Json(listed) = get_plugin_services(admin(), State(state.clone()), all_plugins())
             .await
             .expect("list");
         let disabled = &listed.plugins[0];
@@ -432,7 +432,7 @@ mod tests {
                 "EXTERNAL_PLUGIN_ENABLED"
             ]
         );
-        let Json(listed) = get_plugin_services(admin(), State(state.clone()))
+        let Json(listed) = get_plugin_services(admin(), State(state.clone()), all_plugins())
             .await
             .expect("list");
         let enabled = &listed.plugins[0];

@@ -8,6 +8,7 @@ import {
   getDeployment,
   getEnvironments,
   getProjectBySlug,
+  reservePluginService,
   updateProjectDeploymentConfig,
 } from '@/api/client/sdk.gen'
 import type { AddedServicePluginResponse } from '@/api/client/types.gen'
@@ -89,6 +90,8 @@ export interface PluginImageProgress {
   name?: string
   projectId?: number
   projectSlug?: string
+  /** The service is set aside for a plugin: its deployment token opens nothing. */
+  reserved?: boolean
   /** The port the service was last told to route to. */
   port?: number
   environmentId?: number
@@ -191,6 +194,18 @@ export async function addPluginFromImage(
   const projectId = progress.projectId
   const projectSlug = progress.projectSlug
 
+  // Before the image first runs: from here on the service's deployment
+  // token opens nothing, so the plugin's code never holds one that works,
+  // not even between its first start and being added.
+  if (!progress.reserved) {
+    report('service')
+    await reservePluginService({
+      body: { project_id: projectId },
+      throwOnError: true,
+    })
+    progress.reserved = true
+  }
+
   // A port corrected after a failed try belongs to the service that was
   // made, and only another deployment routes to it.
   if (progress.port !== values.port) {
@@ -271,17 +286,24 @@ export async function addPluginFromImage(
   }
 
   report('add')
-  const added = (
-    await addServicePlugin({
-      // The deployment that was waited for: if another one became current
-      // meanwhile, the server adds nothing instead of pinning that one.
-      body: {
-        project_id: projectId,
-        environment_id: environmentId,
-        deployment_id: deploymentId,
-      },
-      throwOnError: true,
-    })
-  ).data
-  return { added, projectSlug, deploymentId }
+  const result = await addServicePlugin({
+    // The deployment that was waited for: if another one became current
+    // meanwhile, the server adds nothing instead of pinning that one.
+    body: {
+      project_id: projectId,
+      environment_id: environmentId,
+      deployment_id: deploymentId,
+    },
+  })
+  if (result.error !== undefined || result.data === undefined) {
+    // A conflict means the service runs another deployment by now, so the
+    // one that was waited for can never be added: trying again deploys the
+    // image again instead of offering the same deployment forever.
+    if (result.response?.status === 409) {
+      progress.deploymentId = undefined
+      progress.live = undefined
+    }
+    throw result.error
+  }
+  return { added: result.data, projectSlug, deploymentId }
 }

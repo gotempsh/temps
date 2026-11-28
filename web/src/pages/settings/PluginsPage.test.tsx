@@ -35,7 +35,10 @@ const RETIRED_REASON =
 let role = 'reader'
 let servicesEnabledValues: boolean[] = []
 let added: PluginManifest[] = []
+/** The list as the hook hands it over: every page, read as one. */
+const PAGE = { total: 0, page: 1, page_size: 100 }
 let services: PluginServicesResponse = {
+  ...PAGE,
   configured: true,
   plugins: [],
   retired: [],
@@ -150,7 +153,7 @@ function renderPage(path = '/settings/plugins') {
 describe('PluginsPage', () => {
   beforeEach(() => {
     servicesEnabledValues = []
-    services = { configured: true, plugins: [], retired: [] }
+    services = { ...PAGE, configured: true, plugins: [], retired: [] }
     added = []
   })
 
@@ -192,6 +195,7 @@ describe('PluginsPage', () => {
   test('a plugin installed as an executable is explained on every tab until it is removed', () => {
     role = 'admin'
     services = {
+      ...PAGE,
       configured: true,
       plugins: [],
       retired: [{ name: 'reports', version: '1.2.0', reason: RETIRED_REASON }],
@@ -209,6 +213,7 @@ describe('PluginsPage', () => {
   test('a reader is not shown plugins that no longer run', () => {
     role = 'reader'
     services = {
+      ...PAGE,
       configured: true,
       plugins: [],
       retired: [{ name: 'reports', reason: RETIRED_REASON }],
@@ -221,6 +226,7 @@ describe('PluginsPage', () => {
     role = 'admin'
     added = [reports]
     services = {
+      ...PAGE,
       configured: true,
       plugins: [
         servicePlugin({
@@ -245,6 +251,7 @@ describe('PluginsPage', () => {
     role = 'admin'
     added = [reports]
     services = {
+      ...PAGE,
       configured: true,
       plugins: [servicePlugin({ resource_limits: { deployment_id: 41 } })],
       retired: [],

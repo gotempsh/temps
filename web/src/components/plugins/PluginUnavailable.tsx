@@ -33,7 +33,8 @@ export function PluginUnavailable({
   const navigate = useNavigate()
   const { user } = useAuth()
   const canManage = canManageExternalPlugins(user?.role)
-  const services = usePluginServices(canManage)
+  // By name: the list comes a page at a time.
+  const services = usePluginServices(canManage, name)
   const service = services.data?.plugins.find((plugin) => plugin.name === name)
   const { handleSensitiveActionError, verificationDialog } =
     useSensitiveActionVerification()

@@ -807,6 +807,12 @@ impl WorkflowPlanner {
             }
         }
 
+        super::env_resolver::apply_plugin_secret(
+            &mut env_vars_map,
+            &self.encryption_service,
+            deployment.id,
+        );
+
         // 4. Get or create deployment token for API access
         // This provides TEMPS_API_URL and TEMPS_API_TOKEN environment variables
         // allowing deployed applications to access Temps APIs for:
@@ -5374,6 +5380,7 @@ mod tests {
             for name in SECRET_USER_VARS.iter().copied().chain([
                 "TEMPS_API_TOKEN",
                 "CRON_SECRET",
+                "TEMPS_PLUGIN_SECRET",
                 "OTEL_EXPORTER_OTLP_HEADERS",
                 "SENTRY_AUTH_TOKEN",
                 BUILDKIT_CACHE_MOUNT_NAMESPACE_ARG,

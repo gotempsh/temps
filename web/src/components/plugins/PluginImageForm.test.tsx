@@ -139,6 +139,8 @@ function temps({ status = 'completed', refuseAdd = false } = {}) {
       return jsonResponse({ id: 42, slug: 'deploy-42', project_id: 7 }, 202)
     },
     'GET /projects/7/deployments/42': () => jsonResponse({ id: 42, status }),
+    'POST /x/plugins/services/reserve': () =>
+      jsonResponse({ project_id: 7, message: 'Set aside.' }),
     'POST /x/plugins/services': () =>
       refuseAdd
         ? jsonResponse(

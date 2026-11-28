@@ -5,6 +5,7 @@
 
 mod ai_tools;
 mod controls;
+mod page;
 mod services;
 mod updates;
 mod watches;
@@ -627,6 +628,20 @@ fn service_problem(error: &ExternalPluginsError) -> Problem {
             StatusCode::INTERNAL_SERVER_ERROR,
             "Plugin Could Not Be Enabled",
         ),
+        ExternalPluginsError::ReservationNotSaved { .. } => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Service Could Not Be Set Aside",
+        ),
+        ExternalPluginsError::PageUnavailable { .. } => {
+            (StatusCode::SERVICE_UNAVAILABLE, "Plugin Unavailable")
+        }
+        ExternalPluginsError::PageNotReady { .. } => {
+            (StatusCode::SERVICE_UNAVAILABLE, "Temps Is Still Starting")
+        }
+        ExternalPluginsError::PageTicket(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Plugin Page Could Not Be Opened",
+        ),
     };
     temps_core::problemdetails::new(status)
         .with_title(title)
@@ -678,10 +693,6 @@ fn service_attach_status(
             StatusCode::SERVICE_UNAVAILABLE,
             "Plugins Cannot Run As Services Here",
         ),
-        Attach::Token { .. } => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Deployment Token Unavailable",
-        ),
         Attach::Record { .. } => (
             StatusCode::INTERNAL_SERVER_ERROR,
             "Plugin Could Not Be Recorded",
@@ -704,7 +715,18 @@ fn public_error_detail(error: &ExternalPluginsError) -> String {
         | ExternalPluginsError::ShuttingDown
         | ExternalPluginsError::NotInstalled { .. }
         | ExternalPluginsError::NoUpdateWaiting { .. }
-        | ExternalPluginsError::UpdateChanged { .. } => error.to_string(),
+        | ExternalPluginsError::UpdateChanged { .. }
+        | ExternalPluginsError::PageNotReady { .. } => error.to_string(),
+        ExternalPluginsError::ReservationNotSaved { project_id, .. } => format!(
+            "Service {project_id} could not be set aside for a plugin in the database, so its deployment token still works. Nothing was deployed; try again."
+        ),
+        // What the proxy would answer a request to the plugin with: words
+        // written for the caller.
+        ExternalPluginsError::PageUnavailable { reason, .. } => reason.clone(),
+        ExternalPluginsError::PageTicket(_) => {
+            "Temps could not prepare the address of the plugin's page. See the server log."
+                .to_string()
+        }
         ExternalPluginsError::Update(_) => {
             "The plugin's approved build could not be read from or recorded in the database. See the server log."
                 .to_string()
@@ -869,9 +891,14 @@ pub fn configure_routes() -> Router<ExternalPluginsAppState> {
             get(services::get_plugin_services).post(services::add_service_plugin),
         )
         .route(
+            "/x/plugins/services/reserve",
+            post(services::reserve_plugin_service),
+        )
+        .route(
             "/x/plugins/{name}/update/approve",
             post(updates::approve_plugin_update),
         )
+        .route("/x/plugins/{name}/page", post(page::open_plugin_page))
         .route("/x/plugins/{name}/disable", post(controls::disable_plugin))
         .route("/x/plugins/{name}/enable", post(controls::enable_plugin))
 }
@@ -892,7 +919,9 @@ pub fn configure_routes() -> Router<ExternalPluginsAppState> {
         put_plugin_grants,
         services::get_plugin_services,
         services::add_service_plugin,
+        services::reserve_plugin_service,
         updates::approve_plugin_update,
+        page::open_plugin_page,
         controls::disable_plugin,
         controls::enable_plugin,
     ),
@@ -924,10 +953,13 @@ pub fn configure_routes() -> Router<ExternalPluginsAppState> {
             services::RetiredPluginResponse,
             services::AddServicePlugin,
             services::AddedServicePluginResponse,
+            services::ReservePluginService,
+            services::ReservedPluginServiceResponse,
             updates::PendingPluginUpdateResponse,
             updates::ApprovePluginUpdate,
             updates::ApprovedPluginUpdateResponse,
             crate::updates::AccessDifference,
+            page::PluginPageResponse,
             controls::PluginSwitchResponse,
             services::PluginResourceLimitsResponse,
             crate::manager::ServicePluginState,
@@ -1162,7 +1194,7 @@ mod tests {
         })
     }
 
-    fn test_user(id: i32) -> users::Model {
+    pub(super) fn test_user(id: i32) -> users::Model {
         let now = Utc::now();
         users::Model {
             id,

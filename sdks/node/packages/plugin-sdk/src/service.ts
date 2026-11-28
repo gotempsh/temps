@@ -3,13 +3,12 @@
 
 /**
  * A plugin that runs as an ordinary Temps service: what it reads from its
- * container's environment, the secret it shares with Temps, and a platform
- * channel that survives the platform reconnecting.
+ * container's environment, the secret Temps gave its deployment, and a
+ * platform channel that survives the platform reconnecting.
  *
  * Mirrors: crates/temps-plugin-sdk/src/runtime.rs (service mode)
  */
 
-import { createHash } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -19,8 +18,16 @@ import { ArgsError, ChannelClosedError } from "./errors.js";
 /** Authenticated route Temps reads a plugin service's manifest from. */
 export const PLUGIN_HELLO_PATH = "/_temps/plugin/hello";
 
-/** Domain separation for the secret derived from the deployment token. */
-export const SERVICE_AUTH_CONTEXT = "temps-plugin-service-auth-v1";
+/**
+ * The variable that carries the request-assertion secret of a plugin that
+ * runs as a Temps service.
+ *
+ * Temps gives every deployment a secret of its own in it and presents the
+ * same value when it attaches to that deployment. Only Temps can compute it,
+ * so another deployment of the same service, such as an update that waits
+ * for approval, cannot pass as Temps to this one.
+ */
+export const PLUGIN_SECRET_ENV = "TEMPS_PLUGIN_SECRET";
 
 /** Port a plugin service listens on when its environment names none. */
 export const DEFAULT_SERVICE_PORT = 8080;
@@ -30,22 +37,6 @@ export const DEFAULT_SERVICE_PORT = 8080;
  * directory. Mount the service's volume here to keep them across deployments.
  */
 export const DEFAULT_SERVICE_DATA_DIR = "/data";
-
-/**
- * The request-assertion secret of a plugin that runs as a Temps service: the
- * lowercase hex SHA-256 of {@link SERVICE_AUTH_CONTEXT}, a NUL byte and the
- * service's deployment token.
- *
- * Temps computes the same value from the token it issued, so nothing has to
- * be exchanged, and the token itself is never sent to the plugin's port.
- */
-export function serviceAuthSecret(apiToken: string): string {
-  return createHash("sha256")
-    .update(SERVICE_AUTH_CONTEXT, "utf8")
-    .update(Buffer.from([0]))
-    .update(apiToken, "utf8")
-    .digest("hex");
-}
 
 /** What a plugin service reads from the environment Temps gives it. */
 export interface ServiceEnvironment {
@@ -77,14 +68,14 @@ export function serviceEnvironment(
         `PORT is '${rawPort}', which is not a TCP port between 1 and 65535`,
       );
   }
-  const apiToken = value("TEMPS_API_TOKEN");
-  if (apiToken === undefined)
+  const authSecret = value(PLUGIN_SECRET_ENV);
+  if (authSecret === undefined)
     throw new ArgsError(
-      "TEMPS_API_TOKEN is not set. A plugin runs as a Temps service: deploy it to a Temps instance, which sets this variable on every deployment, and add the service under Settings > Plugins. Temps and the plugin both derive the request-assertion secret from it.",
+      "TEMPS_PLUGIN_SECRET is not set. A plugin runs as a Temps service: deploy it to a Temps instance, which sets this variable on every deployment, and add the service under Settings > Plugins. It is the secret Temps presents with every request to the plugin.",
     );
   return {
     port,
-    authSecret: serviceAuthSecret(apiToken),
+    authSecret,
     dataDir: value("TEMPS_PLUGIN_DATA_DIR") ?? DEFAULT_SERVICE_DATA_DIR,
   };
 }

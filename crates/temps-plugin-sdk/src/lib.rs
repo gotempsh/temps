@@ -41,9 +41,8 @@
 //!   └── Serves its routes once the platform has connected
 //! ```
 //!
-//! Every request from Temps carries a secret derived from the deployment
-//! token Temps gives each deployment as `TEMPS_API_TOKEN`
-//! ([`runtime::service_auth_secret`]); nothing has to be configured. A plugin
+//! Every request from Temps carries the secret Temps gave that deployment as
+//! `TEMPS_PLUGIN_SECRET`; nothing has to be configured. A plugin
 //! service keeps its files in `TEMPS_PLUGIN_DATA_DIR` (`/data` when unset:
 //! mount the service's volume there) and is never given the control-plane
 //! database or the instance data directory, so a manifest that asks for

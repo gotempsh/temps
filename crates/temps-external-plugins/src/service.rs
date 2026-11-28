@@ -89,6 +89,22 @@ pub enum ExternalPluginsError {
         name: String,
         source: crate::grants::GrantError,
     },
+    /// A service could not be set aside for a plugin; nothing changed.
+    #[error("Service {project_id} could not be set aside for a plugin: {source}")]
+    ReservationNotSaved {
+        project_id: i32,
+        source: crate::grants::GrantError,
+    },
+    /// The plugin cannot serve its page now. `reason` is what the reader of
+    /// the page is told.
+    #[error("The page of plugin '{name}' cannot be opened: {reason}")]
+    PageUnavailable { name: String, reason: String },
+    /// Temps has not finished starting: the key pages are opened with is
+    /// installed once the console's router exists.
+    #[error("The page of plugin '{name}' cannot be opened yet: Temps is still starting")]
+    PageNotReady { name: String },
+    #[error(transparent)]
+    PageTicket(#[from] temps_auth::plugin_page::PluginPageError),
 }
 
 impl ExternalPluginsService {
@@ -155,6 +171,42 @@ impl ExternalPluginsService {
     /// Supply the key material used to mint per-caller actor tokens.
     pub async fn set_actor_crypto(&self, crypto: Arc<temps_core::CookieCrypto>) {
         self.manager.set_actor_crypto(crypto).await;
+    }
+
+    /// The address the console frames the page of plugin `name` at, for the
+    /// browser session `session_id`.
+    ///
+    /// The page runs with an origin of its own and gets no session cookie,
+    /// so the address carries a ticket that stands in for that session below
+    /// this plugin only (see [`temps_auth::plugin_page`]). A plugin that
+    /// cannot serve its page now is an error that says why, so the console
+    /// can say it instead of framing the refusal; one stopped for being idle
+    /// is started, as a request to it would.
+    pub async fn page_path(
+        &self,
+        name: &str,
+        session_id: i32,
+    ) -> Result<String, ExternalPluginsError> {
+        if !crate::naming::valid_plugin_name(name) {
+            return Err(ExternalPluginsError::InvalidPluginName { name: name.into() });
+        }
+        let crypto = self
+            .manager
+            .page_crypto()
+            .ok_or_else(|| ExternalPluginsError::PageNotReady { name: name.into() })?;
+        self.manager
+            .service_request_target(name)
+            .await
+            .map_err(|reason| ExternalPluginsError::PageUnavailable {
+                name: name.into(),
+                reason,
+            })?;
+        Ok(temps_auth::plugin_page::page_path(
+            &crypto,
+            name,
+            session_id,
+            chrono::Utc::now(),
+        )?)
     }
 
     /// Create a "shell" service with no discovered plugins yet.
@@ -540,7 +592,7 @@ impl ExternalPluginsService {
 
 mod plugin_services;
 pub use plugin_services::{
-    ApprovedUpdate, PendingUpdateView, PluginResourceLimits, ServicePluginView,
+    ApprovedUpdate, PendingUpdateView, PluginResourceLimits, ServicePluginFilter, ServicePluginView,
 };
 
 #[cfg(test)]

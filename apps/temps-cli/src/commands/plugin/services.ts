@@ -80,8 +80,18 @@ export interface PluginServicesResponse {
   configured: boolean;
   reason?: string | null;
   setup_path?: string | null;
+  /** One page of the plugins, ordered by name. */
   plugins: ServicePlugin[];
+  /** How many plugins match in all, across every page. */
+  total: number;
+  page: number;
+  page_size: number;
   retired: RetiredPlugin[];
+}
+
+interface ReservedPluginService {
+  project_id: number;
+  message: string;
 }
 
 interface RemovedPlugin {
@@ -94,6 +104,20 @@ interface AddedServicePlugin {
   display_name?: string | null;
   project_id: number;
   environment_id: number;
+}
+
+/** A page number or page size given on the command line. */
+function pageOption(
+  value: string | undefined,
+  flag: string,
+  max: number,
+): number | undefined {
+  if (value === undefined) return undefined;
+  if (!/^[1-9][0-9]{0,8}$/.test(value) || Number(value) > max)
+    throw new PluginCommandError(
+      `${flag} is a whole number between 1 and ${max}.`,
+    );
+  return Number(value);
 }
 
 /** A positive integer id given on the command line. */
@@ -111,19 +135,61 @@ export function registerPluginServiceCommands(plugin: Command) {
     .description(
       "List the plugins, the service each runs as and whether it is running; also lists plugins that no longer run, with the reason",
     )
-    .action(async () => {
+    .option("--page <page>", "Page of the list to show (default: 1)")
+    .option("--page-size <size>", "Plugins per page, at most 100 (default: 20)")
+    .option("--name <name>", "Only the plugin with this name")
+    .action(
+      async (options: { page?: string; pageSize?: string; name?: string }) => {
+        const query = {
+          page: pageOption(options.page, "--page", 999_999_999),
+          page_size: pageOption(options.pageSize, "--page-size", 100),
+          ...(options.name === undefined
+            ? {}
+            : { name: pluginName(options.name) }),
+        };
+        await requireAuth();
+        await setupClient();
+        try {
+          const result = await client.get<
+            { 200: PluginServicesResponse },
+            unknown,
+            true
+          >({
+            url: "/x/plugins/services",
+            query,
+            throwOnError: true,
+          });
+          console.log(JSON.stringify(result.data, null, 2));
+        } catch (error) {
+          throw new PluginCommandError(getErrorMessage(error));
+        }
+      },
+    );
+  plugin
+    .command("reserve-service")
+    .description(
+      "Set a service aside for a plugin before its image is first deployed, so the service's deployment token opens nothing from the plugin's first start on; temps plugin add does this itself",
+    )
+    .requiredOption(
+      "--project <id>",
+      "Id of the service the plugin will run as",
+    )
+    .action(async (options: { project?: string }) => {
+      const body = { project_id: serviceId(options.project, "service") };
       await requireAuth();
       await setupClient();
       try {
-        const result = await client.get<
-          { 200: PluginServicesResponse },
+        const result = await client.post<
+          { 200: ReservedPluginService },
           unknown,
           true
         >({
-          url: "/x/plugins/services",
+          url: "/x/plugins/services/reserve",
+          headers: { "Content-Type": "application/json" },
+          body,
           throwOnError: true,
         });
-        console.log(JSON.stringify(result.data, null, 2));
+        console.log(result.data.message);
       } catch (error) {
         throw new PluginCommandError(getErrorMessage(error));
       }

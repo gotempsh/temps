@@ -869,7 +869,9 @@ async fn target_project(
     let known =
         |project_id: Option<i32>| project_id.map_or(TargetProject::Unknown, TargetProject::Known);
     Ok(match target {
-        WriteTarget::Record(PluginWriteArea::Projects, id) => TargetProject::Known(id),
+        WriteTarget::Record(PluginWriteArea::Projects, id) | WriteTarget::Within(_, id) => {
+            TargetProject::Known(id)
+        }
         WriteTarget::Record(PluginWriteArea::Environments, id) => known(
             temps_entities::environments::Entity::find_by_id(id)
                 .one(db)
@@ -902,11 +904,7 @@ async fn handle_api_call(
 ) -> Result<DelegatedCall, ChannelError> {
     // Generic delegation is intentionally a narrow compatibility surface.
     // Privileged namespaces use dedicated brokers with their own limits.
-    let segments = call.path.split('/').collect::<Vec<_>>();
-    let allowed = matches!(
-        segments.as_slice(),
-        ["", "projects" | "environments" | "deployments"]
-    ) || matches!(segments.as_slice(), ["", "projects" | "environments" | "deployments", id] if id.parse::<i32>().is_ok());
+    let allowed = crate::scope::WriteTarget::of_path(&call.path).is_some();
     if !allowed
         || call.path.contains("..")
         || call.path.contains('%')
@@ -1673,11 +1671,99 @@ mod tests {
         .expect("an unknown deployment is not inside the limit");
         assert!(denial.contains("does not say which project"), "{denial}");
 
+        // The routes the platform really serves for a new environment and
+        // for deploying an image are below their project: the area decides,
+        // and the limit is checked against the project in the path.
+        let environment_of = |project: i32| format!("/projects/{project}/environments");
+        let deploy_to = |binding: crate::service_runtime::ServiceBinding| {
+            format!(
+                "/projects/{}/environments/{}/deploy/image",
+                binding.project_id, binding.environment_id
+            )
+        };
+        let denial = reason(
+            &deployments,
+            change(HttpMethod::Post, &environment_of(allowed.project_id), None),
+        )
+        .await
+        .expect("environments were not allowed");
+        assert!(denial.contains("may not change environments"), "{denial}");
+        assert_eq!(
+            reason(
+                &deployments,
+                change(HttpMethod::Post, &deploy_to(other), None)
+            )
+            .await,
+            None
+        );
+        for path in [environment_of(allowed.project_id), deploy_to(allowed)] {
+            assert_eq!(
+                reason(&limited, change(HttpMethod::Post, &path, None)).await,
+                None,
+                "{path}"
+            );
+        }
+        for path in [environment_of(other.project_id), deploy_to(other)] {
+            let denial = reason(&limited, change(HttpMethod::Post, &path, None))
+                .await
+                .unwrap_or_else(|| panic!("{path} is outside the limit"));
+            assert!(
+                denial.contains(&format!("not project {}", other.project_id)),
+                "{denial}"
+            );
+        }
+
         // A path a plugin cannot delegate at all is refused elsewhere, as before.
         assert_eq!(
             reason(&nothing, change(HttpMethod::Post, "/settings", None)).await,
             None
         );
+    }
+
+    /// A call to a route below a project reaches the platform; anything else
+    /// below a project is still not delegated.
+    #[tokio::test]
+    async fn the_real_routes_for_environments_and_image_deployments_are_delegated() {
+        let api = Arc::new(AnsweringApi {
+            acting_user_id: 1,
+            status: 201,
+            calls: AtomicUsize::new(0),
+        });
+        let bridge: Arc<dyn HostApiBridge> = api.clone();
+        let host_api: HostApiSlot = tokio::sync::RwLock::new(Some(bridge));
+        let capabilities = [PluginCapability::ApiWrite];
+        for path in [
+            "/projects/7/environments",
+            "/projects/7/environments/3/deploy/image",
+        ] {
+            let delegated = handle_api_call(
+                "reports",
+                &host_api,
+                &capabilities,
+                change(HttpMethod::Post, path, None),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{path}: {}", error.message));
+            assert_eq!(delegated.result.status, 201, "{path}");
+        }
+        assert_eq!(api.calls.load(Ordering::SeqCst), 2);
+        for path in [
+            "/projects/7/domains",
+            "/projects/7/environments/3/settings",
+            "/projects/7/environments/3/deploy/source",
+        ] {
+            let refused = handle_api_call(
+                "reports",
+                &host_api,
+                &capabilities,
+                change(HttpMethod::Post, path, None),
+            )
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("{path} is not delegated"));
+            assert_eq!(refused.code, ChannelErrorCode::PermissionDenied, "{path}");
+        }
+        assert_eq!(api.calls.load(Ordering::SeqCst), 2);
     }
 
     /// Answers every delegated call as one user with one status, and counts

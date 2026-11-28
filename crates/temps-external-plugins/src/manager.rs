@@ -196,6 +196,12 @@ impl ExternalPluginManager {
         self.actor_crypto.set(crypto);
     }
 
+    /// The key a plugin page's ticket is sealed with: the one that seals
+    /// the session cookie. `None` until the console installed it.
+    pub(crate) fn page_crypto(&self) -> Option<Arc<temps_core::CookieCrypto>> {
+        self.actor_crypto.get()
+    }
+
     pub async fn set_ai_service(&self, service: Arc<dyn temps_ai::AiService>) {
         *self.ai_service.write().await = Some(service);
     }

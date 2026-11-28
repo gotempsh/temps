@@ -60,6 +60,26 @@ pub struct ApprovedUpdate {
     pub difference: AccessDifference,
 }
 
+/// Which of the plugins that run as services to list. Empty lists them all.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ServicePluginFilter {
+    /// Only the plugin with this name.
+    pub name: Option<String>,
+    /// Only the plugin that runs as this service.
+    pub project_id: Option<i32>,
+}
+
+impl ServicePluginFilter {
+    fn matches(&self, status: &crate::manager::services::ServicePluginStatus) -> bool {
+        self.name.as_ref().is_none_or(|name| *name == status.name)
+            && self.project_id.is_none_or(|project_id| {
+                status
+                    .binding
+                    .is_some_and(|binding| binding.project_id == project_id)
+            })
+    }
+}
+
 /// One plugin that runs as a service, with the names an administrator knows
 /// the service by.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -318,11 +338,53 @@ impl ExternalPluginsService {
         })
     }
 
-    /// Every plugin that runs as a service, and how it is doing.
-    pub async fn service_plugins(&self) -> Result<Vec<ServicePluginView>, ExternalPluginsError> {
-        let statuses = self.manager.service_plugin_statuses().await;
+    /// Set the service `project_id` aside for a plugin, before it is
+    /// deployed: from now on the API refuses its deployment tokens, so the
+    /// plugin's image never holds one that opens anything. It stays that way
+    /// until the plugin is removed or the service is deleted.
+    pub async fn reserve_plugin_service(
+        &self,
+        project_id: i32,
+        by: i32,
+    ) -> Result<(), ExternalPluginsError> {
+        let exists = projects::Entity::find_by_id(project_id)
+            .one(self.db.as_ref())
+            .await
+            .map_err(|source| ExternalPluginsError::ServiceLookup { source })?
+            .is_some();
+        if !exists {
+            return Err(ExternalPluginsError::Service(
+                crate::service_runtime::ServiceAttachError::ServiceNotFound { project_id },
+            ));
+        }
+        crate::grants::PluginGrantService::new(self.db.clone())
+            .reserve_service(project_id, by)
+            .await
+            .map_err(|source| ExternalPluginsError::ReservationNotSaved { project_id, source })?;
+        info!(
+            project_id,
+            reserved_by = by,
+            "A service was set aside for a plugin; its deployment tokens are refused"
+        );
+        Ok(())
+    }
+
+    /// One page of the plugins that run as a service, with how each is
+    /// doing, and how many there are in all. Ordered by name: the list is
+    /// assembled from the plugins Temps holds in memory, which have no age.
+    ///
+    /// Only the page is read from the database: the services, storage and
+    /// deployments of the plugins on it, never of the whole installation.
+    pub async fn service_plugins(
+        &self,
+        filter: &ServicePluginFilter,
+        page: temps_core::pagination::PageQuery,
+    ) -> Result<(Vec<ServicePluginView>, u64), ExternalPluginsError> {
+        let mut statuses = self.manager.service_plugin_statuses().await;
+        statuses.retain(|status| filter.matches(status));
+        let (statuses, total) = page.slice(statuses);
         if statuses.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), total));
         }
         let project_ids: Vec<i32> = statuses
             .iter()
@@ -379,9 +441,10 @@ impl ExternalPluginsService {
                 names.sort();
             }
         }
+        let names: Vec<String> = statuses.iter().map(|status| status.name.clone()).collect();
         let stored: HashMap<String, crate::grants::StoredServicePlugin> =
             crate::grants::PluginGrantService::new(self.db.clone())
-                .service_plugins()
+                .service_plugins_named(&names)
                 .await?
                 .into_iter()
                 .map(|plugin| (plugin.name.clone(), plugin))
@@ -460,7 +523,7 @@ impl ExternalPluginsService {
                 })
                 .collect()
         };
-        Ok(statuses
+        let plugins = statuses
             .into_iter()
             .map(|status| {
                 let project = status
@@ -516,6 +579,7 @@ impl ExternalPluginsService {
                     detail: status.detail,
                 }
             })
-            .collect())
+            .collect();
+        Ok((plugins, total))
     }
 }

@@ -22,11 +22,12 @@ use tower::ServiceExt;
 
 use super::*;
 use crate::manager::ExternalPluginConfig;
-use crate::service_runtime::testing::{FixedToken, NoToken};
+use crate::service_runtime::testing::FixedSecret;
 use temps_plugin_protocol::channel::PluginHostPermission;
 
 /// The deployment token of every fixture service.
-pub(crate) const TOKEN: &str = "dt_fixture";
+/// The secret every fixture deployment was started with.
+pub(crate) const SECRET: &str = "secret-fixture";
 
 /// A plugin with one route, named by the test. It subscribes to deployment
 /// events and counts the ones it is given, asks to change platform data and
@@ -88,23 +89,40 @@ impl Drop for Served {
     }
 }
 
-pub(crate) fn serve_plugin(name: &'static str, token: &'static str) -> Served {
-    serve_plugin_asking(name, token, Vec::new())
+pub(crate) fn serve_plugin(name: &'static str, secret: &'static str) -> Served {
+    serve_plugin_asking(name, secret, Vec::new())
 }
 
 /// A build of the plugin that asks for `extra` permissions as well.
 pub(crate) fn serve_plugin_asking(
     name: &'static str,
-    token: &'static str,
+    secret: &'static str,
     extra: Vec<PluginHostPermission>,
 ) -> Served {
+    serve_plugin_on(local_listener(), name, secret.to_string(), extra)
+}
+
+/// A free local port, bound before anything is served on it: a deployment
+/// can be recorded for the port first, and its id be known to the plugin.
+fn local_listener() -> std::net::TcpListener {
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("a free local port");
     listener.set_nonblocking(true).expect("non-blocking");
+    listener
+}
+
+/// Serve the plugin on `listener`, started with `secret` as a deployment's
+/// container is.
+fn serve_plugin_on(
+    listener: std::net::TcpListener,
+    name: &'static str,
+    secret: String,
+    extra: Vec<PluginHostPermission>,
+) -> Served {
     let port = listener.local_addr().expect("local address").port();
     let data = tempfile::tempdir().expect("plugin data directory");
     let data_dir = data.path().to_string_lossy().into_owned();
     let environment = ServiceEnvironment::from_lookup(|variable| match variable {
-        "TEMPS_API_TOKEN" => Some(token.to_string()),
+        "TEMPS_PLUGIN_SECRET" => Some(secret.clone()),
         "TEMPS_PLUGIN_DATA_DIR" => Some(data_dir.clone()),
         _ => None,
     })
@@ -247,7 +265,7 @@ impl Platform {
     }
 
     pub(crate) fn runtime(&self) -> ServiceRuntime {
-        ServiceRuntime::new(Arc::new(FixedToken(TOKEN)), RuntimeContext::host())
+        ServiceRuntime::new(Arc::new(FixedSecret(SECRET)), RuntimeContext::host())
             .with_waker(self.waker.clone())
     }
 
@@ -529,7 +547,7 @@ async fn a_deployed_service_becomes_a_plugin_and_answers_through_the_proxy() {
     let Some(platform) = platform("attaching to a plugin service").await else {
         return;
     };
-    let plugin = serve_plugin("reports", TOKEN);
+    let plugin = serve_plugin("reports", SECRET);
     let binding = platform.service("reports-service").await;
     let deployment_id = platform.deploy(binding, plugin.port).await;
     let manager = platform.manager().await;
@@ -596,7 +614,7 @@ async fn a_replica_that_exited_is_passed_over_for_one_that_runs() {
     let Some(platform) = platform("attaching past an exited replica").await else {
         return;
     };
-    let plugin = serve_plugin("reports", TOKEN);
+    let plugin = serve_plugin("reports", SECRET);
     let binding = platform.service("reports-service").await;
     // The deployment's first replica exited: its row and port remain, and
     // nothing listens there any more.
@@ -641,52 +659,60 @@ async fn a_replica_that_exited_is_passed_over_for_one_that_runs() {
     assert_eq!((status, body.as_str()), (StatusCode::OK, "three items"));
 }
 
+/// Temps presents a deployment the secret that deployment was started
+/// with. A container that holds another deployment's secret, as a build
+/// that waits for approval does next to the approved one, is not answered
+/// to, and so cannot pass as Temps either.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_token_created_after_the_deployment_does_not_cut_the_plugin_off() {
-    use crate::service_runtime::testing::Tokens;
+async fn each_deployment_is_presented_the_secret_it_was_started_with() {
+    use crate::service_runtime::testing::PerDeployment;
 
-    let Some(platform) = platform("attaching after a newer token was created").await else {
+    let Some(platform) = platform("attaching with a secret per deployment").await else {
         return;
     };
-    // The container was started with TOKEN. An operator has since created
-    // another token for the environment, which is now the newest.
-    let plugin = serve_plugin("reports", TOKEN);
-    let binding = platform.service("reports-service").await;
-    platform.deploy(binding, plugin.port).await;
     let manager = ExternalPluginManager::new(platform.config(), platform.db()).shared();
     manager
         .set_service_runtime(
-            ServiceRuntime::new(
-                Arc::new(Tokens(vec!["dt_created_later", TOKEN])),
-                RuntimeContext::host(),
-            )
-            .with_waker(platform.waker.clone()),
+            ServiceRuntime::new(Arc::new(PerDeployment), RuntimeContext::host())
+                .with_waker(platform.waker.clone()),
         )
         .await;
 
+    let listener = local_listener();
+    let port = listener.local_addr().expect("local address").port();
+    let binding = platform.service("reports-service").await;
+    let deployment = platform.deploy(binding, port).await;
+    let _plugin = serve_plugin_on(
+        listener,
+        "reports",
+        PerDeployment::secret(deployment),
+        Vec::new(),
+    );
     let manifest = manager
         .attach_service(binding, None)
         .await
-        .expect("the token the container holds is found among the service's tokens");
+        .expect("the deployment is presented its own secret");
     assert_eq!(manifest.name, "reports");
     let (status, body) = through_proxy(&manager, "reports", "/items", true).await;
     assert_eq!((status, body.as_str()), (StatusCode::OK, "three items"));
 
-    // A service none of whose tokens the container holds is still refused.
-    let stranger = ExternalPluginManager::new(platform.config(), platform.db()).shared();
-    stranger
-        .set_service_runtime(ServiceRuntime::new(
-            Arc::new(Tokens(vec!["dt_created_later", "dt_another_instance"])),
-            RuntimeContext::host(),
-        ))
-        .await;
+    // A container started with the first deployment's secret, running as
+    // another deployment.
+    let listener = local_listener();
+    let port = listener.local_addr().expect("local address").port();
     let other = platform.service("other-service").await;
-    let unknown = serve_plugin("audit", TOKEN);
-    platform.deploy(other, unknown.port).await;
-    let refused = stranger
+    let other_deployment = platform.deploy(other, port).await;
+    assert_ne!(deployment, other_deployment);
+    let _stranger = serve_plugin_on(
+        listener,
+        "audit",
+        PerDeployment::secret(deployment),
+        Vec::new(),
+    );
+    let refused = manager
         .attach_service(other, None)
         .await
-        .expect_err("no token matches");
+        .expect_err("another deployment's secret is not this one's");
     assert!(
         matches!(refused, ServiceAttachError::Refused { .. }),
         "{refused:?}"
@@ -698,7 +724,7 @@ async fn a_path_the_attached_manifest_does_not_leave_public_needs_a_session() {
     let Some(platform) = platform("checking public paths against the attachment").await else {
         return;
     };
-    let served = serve_plugin("reports", TOKEN);
+    let served = serve_plugin("reports", SECRET);
     let binding = platform.service("reports-service").await;
     platform.deploy(binding, served.port).await;
     let manager = platform.manager().await;
@@ -779,18 +805,19 @@ async fn a_service_that_cannot_be_a_plugin_is_refused_with_the_reason_and_nothin
     );
     ordinary.abort();
 
-    // A plugin started with another deployment token refuses this instance.
-    let stranger = serve_plugin("reports", "dt_another_instance");
+    // A plugin started with a secret this instance did not give it refuses
+    // this instance.
+    let stranger = serve_plugin("reports", "secret-of-another-instance");
     platform.deploy(binding, stranger.port).await;
     let error = manager.attach_service(binding, None).await.unwrap_err();
     assert!(
         matches!(error, ServiceAttachError::Refused { .. }),
         "{error}"
     );
-    assert!(!error.to_string().contains(TOKEN), "{error}");
+    assert!(!error.to_string().contains(SECRET), "{error}");
 
     // Nothing listening where the deployment says the container is.
-    let gone = serve_plugin("reports", TOKEN);
+    let gone = serve_plugin("reports", SECRET);
     let dead_port = gone.port;
     gone.stop();
     platform.deploy(binding, dead_port).await;
@@ -801,7 +828,7 @@ async fn a_service_that_cannot_be_a_plugin_is_refused_with_the_reason_and_nothin
     );
 
     // A service that declares a different plugin than the one approved.
-    let renamed = serve_plugin("invoices", TOKEN);
+    let renamed = serve_plugin("invoices", SECRET);
     platform.deploy(binding, renamed.port).await;
     let error = manager
         .attach_service(binding, Some("reports"))
@@ -851,7 +878,7 @@ async fn a_service_never_takes_a_plugin_name_installed_from_somewhere_else() {
     .insert(platform.db().as_ref())
     .await
     .expect("an installed plugin");
-    let plugin = serve_plugin("reports", TOKEN);
+    let plugin = serve_plugin("reports", SECRET);
     let binding = platform.service("reports-service").await;
     platform.deploy(binding, plugin.port).await;
     let manager = platform.manager().await;
@@ -909,7 +936,7 @@ async fn a_plugin_that_never_opened_its_channel_does_not_keep_its_name() {
     );
     half.abort();
 
-    let working = serve_plugin("reports", TOKEN);
+    let working = serve_plugin("reports", SECRET);
     let binding = platform.service("reports-service").await;
     platform.deploy(binding, working.port).await;
     manager
@@ -918,6 +945,55 @@ async fn a_plugin_that_never_opened_its_channel_does_not_keep_its_name() {
         .expect("the name is free for a service that works");
     let status = status_of(&manager, "reports").await.expect("listed");
     assert_eq!(status.state, ServicePluginState::Running);
+}
+
+/// Events that wait for a stopped plugin to start are bounded: past the
+/// limit there is no place, and a place is free again once a wait is over.
+#[tokio::test]
+async fn only_so_many_events_wait_for_plugins_to_start() {
+    let root = tempfile::tempdir().expect("plugin host directory");
+    let db =
+        Arc::new(sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection());
+    let manager = ExternalPluginManager::new(ExternalPluginConfig::new(root.path().into()), db);
+
+    let mut waiting = (0..MAX_EVENTS_WAITING_FOR_START)
+        .map(|_| manager.event_wait_slot().expect("a place below the limit"))
+        .collect::<Vec<_>>();
+    assert!(manager.event_wait_slot().is_none(), "the limit is reached");
+
+    waiting.pop();
+    assert!(
+        manager.event_wait_slot().is_some(),
+        "a wait that ended frees its place"
+    );
+}
+
+/// Temps stopped after recording a plugin's actor and before saving its
+/// service: nothing lists that plugin, so the name goes to the next service
+/// that answers with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_name_left_by_an_add_that_was_interrupted_goes_to_the_next_service() {
+    let Some(platform) = platform("an interrupted add").await else {
+        return;
+    };
+    let interrupted = platform.service("interrupted-service").await;
+    PluginGrantService::new(platform.db())
+        .ensure_actor("reports", "", &interrupted.source_identity())
+        .await
+        .expect("the actor an add records before the service is saved");
+    let plugin = serve_plugin("reports", SECRET);
+    let binding = platform.service("reports-service").await;
+    platform.deploy(binding, plugin.port).await;
+    let manager = platform.manager().await;
+
+    manager
+        .attach_service(binding, None)
+        .await
+        .expect("the name was never kept by anything that is listed");
+
+    let status = status_of(&manager, "reports").await.expect("listed");
+    assert_eq!(status.state, ServicePluginState::Running);
+    assert_eq!(status.binding, Some(binding));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -937,7 +1013,7 @@ async fn a_plugin_whose_service_could_not_be_saved_does_not_keep_its_name() {
     )
     .await
     .expect("a trigger that refuses the binding");
-    let unsaved = serve_plugin("reports", TOKEN);
+    let unsaved = serve_plugin("reports", SECRET);
     let first = platform.service("unsaved-service").await;
     platform.deploy(first, unsaved.port).await;
     let manager = platform.manager().await;
@@ -952,7 +1028,7 @@ async fn a_plugin_whose_service_could_not_be_saved_does_not_keep_its_name() {
     db.execute_unprepared("DROP TRIGGER refuse_service_binding ON external_plugin_actors")
         .await
         .expect("the trigger is removed");
-    let working = serve_plugin("reports", TOKEN);
+    let working = serve_plugin("reports", SECRET);
     let binding = platform.service("reports-service").await;
     platform.deploy(binding, working.port).await;
     manager
@@ -968,7 +1044,7 @@ async fn a_plugin_seen_running_and_stopped_at_once_has_one_manifest() {
     let Some(platform) = platform("one manifest per plugin").await else {
         return;
     };
-    let plugin = serve_plugin("reports", TOKEN);
+    let plugin = serve_plugin("reports", SECRET);
     let binding = platform.service("reports-service").await;
     platform.deploy(binding, plugin.port).await;
     let manager = platform.manager().await;
@@ -1001,11 +1077,11 @@ async fn a_plugin_seen_running_and_stopped_at_once_has_one_manifest() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_process_without_deployments_or_tokens_says_why_it_cannot_attach() {
+async fn a_process_without_deployments_says_why_it_cannot_attach() {
     let Some(platform) = platform("attach prerequisites").await else {
         return;
     };
-    let plugin = serve_plugin("reports", TOKEN);
+    let plugin = serve_plugin("reports", SECRET);
     let binding = platform.service("reports-service").await;
     platform.deploy(binding, plugin.port).await;
 
@@ -1014,18 +1090,6 @@ async fn a_process_without_deployments_or_tokens_says_why_it_cannot_attach() {
     let error = bare.attach_service(binding, None).await.unwrap_err();
     assert!(matches!(error, ServiceAttachError::Unavailable), "{error}");
 
-    let tokenless = ExternalPluginManager::new(platform.config(), platform.db()).shared();
-    tokenless
-        .set_service_runtime(ServiceRuntime::new(
-            Arc::new(NoToken),
-            RuntimeContext::host(),
-        ))
-        .await;
-    let error = tokenless.attach_service(binding, None).await.unwrap_err();
-    assert!(
-        matches!(&error, ServiceAttachError::Token { service, .. } if service == "reports-service"),
-        "{error}"
-    );
     assert_eq!(platform.stored("reports").await, None);
 }
 
@@ -1072,7 +1136,7 @@ async fn a_redeployed_plugin_is_held_until_an_administrator_approves_that_build(
     let Some(platform) = platform("holding a redeployed plugin").await else {
         return;
     };
-    let first = serve_plugin("reports", TOKEN);
+    let first = serve_plugin("reports", SECRET);
     let binding = platform.service("reports-service").await;
     let first_deployment = platform.deploy(binding, first.port).await;
     let manager = platform.manager().await;
@@ -1088,7 +1152,7 @@ async fn a_redeployed_plugin_is_held_until_an_administrator_approves_that_build(
 
     // A deployment replaces the container with a build nobody approved. It
     // asks for exactly what the approved one did.
-    let second = serve_plugin("reports", TOKEN);
+    let second = serve_plugin("reports", SECRET);
     let second_deployment = platform.deploy(binding, second.port).await;
     first.stop();
 
@@ -1202,14 +1266,14 @@ async fn an_update_that_asks_for_more_says_what_and_approving_it_allows_nothing(
     let Some(platform) = platform("holding an update that asks for more").await else {
         return;
     };
-    let first = serve_plugin("reports", TOKEN);
+    let first = serve_plugin("reports", SECRET);
     let binding = platform.service("reports-service").await;
     platform.deploy(binding, first.port).await;
     let manager = platform.manager().await;
     manager.attach_service(binding, None).await.expect("attach");
     let changed = manager.service_plugins_changed();
 
-    let second = serve_plugin_asking("reports", TOKEN, vec![PluginHostPermission::AiGenerate]);
+    let second = serve_plugin_asking("reports", SECRET, vec![PluginHostPermission::AiGenerate]);
     platform.deploy(binding, second.port).await;
     first.stop();
     tokio::time::timeout(Duration::from_secs(10), changed.notified())
@@ -1251,14 +1315,14 @@ async fn the_approved_build_running_again_is_attached_without_asking() {
     let Some(platform) = platform("rolling a plugin back to its approved build").await else {
         return;
     };
-    let first = serve_plugin("reports", TOKEN);
+    let first = serve_plugin("reports", SECRET);
     let binding = platform.service("reports-service").await;
     let first_deployment = platform.deploy(binding, first.port).await;
     let manager = platform.manager().await;
     manager.attach_service(binding, None).await.expect("attach");
     let changed = manager.service_plugins_changed();
 
-    let second = serve_plugin("reports", TOKEN);
+    let second = serve_plugin("reports", SECRET);
     platform.deploy(binding, second.port).await;
     first.stop();
     tokio::time::timeout(Duration::from_secs(10), changed.notified())
@@ -1271,7 +1335,7 @@ async fn the_approved_build_running_again_is_attached_without_asking() {
 
     // The service is rolled back: the approved deployment is current again,
     // in a container started for it.
-    let again = serve_plugin("reports", TOKEN);
+    let again = serve_plugin("reports", SECRET);
     platform
         .db()
         .execute_unprepared(&format!(
@@ -1299,7 +1363,7 @@ async fn an_idle_plugin_keeps_its_routes_and_is_started_by_the_next_request() {
     let Some(platform) = platform("stopping and starting an idle plugin").await else {
         return;
     };
-    let first = serve_plugin("reports", TOKEN);
+    let first = serve_plugin("reports", SECRET);
     let binding = platform.service("reports-service").await;
     let deployment_id = platform.deploy(binding, first.port).await;
     let manager = platform.manager().await;
@@ -1366,7 +1430,7 @@ async fn an_idle_plugin_keeps_its_routes_and_is_started_by_the_next_request() {
     manager.end_retry_pause("reports").await;
 
     // The next signed-in request starts the environment and is answered.
-    let second = serve_plugin("reports", TOKEN);
+    let second = serve_plugin("reports", SECRET);
     platform.waker.starts_by(vec![
         format!(
             "UPDATE deployment_containers SET host_port={} WHERE deployment_id={deployment_id}",
@@ -1393,10 +1457,10 @@ async fn a_plugin_is_disabled_at_once_while_another_one_is_still_starting() {
     let Some(platform) = platform("disabling a plugin during another's start").await else {
         return;
     };
-    let idle = serve_plugin("reports", TOKEN);
+    let idle = serve_plugin("reports", SECRET);
     let idle_binding = platform.service("reports-service").await;
     platform.deploy(idle_binding, idle.port).await;
-    let busy = serve_plugin("audit", TOKEN);
+    let busy = serve_plugin("audit", SECRET);
     let busy_binding = platform.service("audit-service").await;
     platform.deploy(busy_binding, busy.port).await;
     let manager = platform.manager().await;
@@ -1455,14 +1519,14 @@ async fn an_idle_plugin_explains_itself_where_nothing_can_start_it() {
     let Some(platform) = platform("an idle plugin without the on-demand manager").await else {
         return;
     };
-    let plugin = serve_plugin("reports", TOKEN);
+    let plugin = serve_plugin("reports", SECRET);
     let binding = platform.service("reports-service").await;
     platform.deploy(binding, plugin.port).await;
     // A process that does not run the proxy has nothing to start services.
     let manager = ExternalPluginManager::new(platform.config(), platform.db()).shared();
     manager
         .set_service_runtime(ServiceRuntime::new(
-            Arc::new(FixedToken(TOKEN)),
+            Arc::new(FixedSecret(SECRET)),
             RuntimeContext::host(),
         ))
         .await;
@@ -1490,7 +1554,7 @@ async fn a_restarted_temps_attaches_again_and_remembers_plugins_it_cannot_reach(
     let Some(platform) = platform("restarting Temps with service plugins").await else {
         return;
     };
-    let plugin = serve_plugin("reports", TOKEN);
+    let plugin = serve_plugin("reports", SECRET);
     let binding = platform.service("reports-service").await;
     platform.deploy(binding, plugin.port).await;
     let before = platform.manager().await;
@@ -1576,12 +1640,98 @@ async fn a_restarted_temps_attaches_again_and_remembers_plugins_it_cannot_reach(
     assert_eq!(status.state, ServicePluginState::Unavailable);
 }
 
+/// A deployment token with every permission and no expiry for `project_id`:
+/// what a deployment is handed in `TEMPS_API_TOKEN`.
+pub(crate) async fn deployment_token(platform: &Platform, project_id: i32, token: &str) {
+    use sea_orm::{ActiveModelTrait, Set};
+    temps_entities::deployment_tokens::ActiveModel {
+        project_id: Set(project_id),
+        name: Set(format!("default-{project_id}")),
+        token_hash: Set(temps_core::crypto::sha256_hex(token)),
+        token_prefix: Set(token.chars().take(8).collect()),
+        permissions: Set(Some(serde_json::json!(["*"]))),
+        is_active: Set(true),
+        created_at: Set(chrono::Utc::now()),
+        updated_at: Set(chrono::Utc::now()),
+        ..Default::default()
+    }
+    .insert(platform.db().as_ref())
+    .await
+    .expect("a deployment token");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_deployment_token_of_a_plugin_s_service_opens_nothing_while_it_is_a_plugin() {
+    use crate::grants::PluginGrantService;
+    use temps_auth::{DeploymentTokenValidationError, DeploymentTokenValidationService};
+
+    let Some(platform) = platform("the deployment token of a plugin's service").await else {
+        return;
+    };
+    let plugin = serve_plugin("reports", SECRET);
+    let binding = platform.service("reports-service").await;
+    platform.deploy(binding, plugin.port).await;
+    let ordinary = platform.service("storefront").await;
+    const OF_THE_PLUGIN: &str = "dt_reportsservicefixture0000000000000000001";
+    const OF_ANOTHER: &str = "dt_storefrontfixture000000000000000000000002";
+    deployment_token(&platform, binding.project_id, OF_THE_PLUGIN).await;
+    deployment_token(&platform, ordinary.project_id, OF_ANOTHER).await;
+    let tokens = DeploymentTokenValidationService::new(platform.db());
+    let project_of = |token: &'static str| {
+        let tokens = &tokens;
+        async move {
+            tokens
+                .validate_token(token)
+                .await
+                .map(|valid| valid.project_id)
+        }
+    };
+
+    // A service like any other: its token is its own project's.
+    assert_eq!(
+        project_of(OF_THE_PLUGIN).await.ok(),
+        Some(binding.project_id)
+    );
+
+    // Once it is a plugin, what it may do is what it was granted through
+    // its channel. The token it was deployed with opens nothing, whether or
+    // not anything was granted yet.
+    let manager = platform.manager().await;
+    manager.attach_service(binding, None).await.expect("attach");
+    assert!(matches!(
+        project_of(OF_THE_PLUGIN).await,
+        Err(DeploymentTokenValidationError::InvalidToken)
+    ));
+    // Switching the plugin off leaves its service running, and its token
+    // still opens nothing.
+    PluginGrantService::new(platform.db())
+        .set_disabled("reports", Some(platform.user(7).await))
+        .await
+        .expect("disabled");
+    assert!(matches!(
+        project_of(OF_THE_PLUGIN).await,
+        Err(DeploymentTokenValidationError::InvalidToken)
+    ));
+    // Every other service keeps its token.
+    assert_eq!(project_of(OF_ANOTHER).await.ok(), Some(ordinary.project_id));
+
+    // Removed, the service is an ordinary one again.
+    PluginGrantService::new(platform.db())
+        .revoke_actor("reports")
+        .await
+        .expect("removed");
+    assert_eq!(
+        project_of(OF_THE_PLUGIN).await.ok(),
+        Some(binding.project_id)
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn detaching_forgets_the_plugin_and_leaves_its_service_running() {
     let Some(platform) = platform("detaching a service plugin").await else {
         return;
     };
-    let plugin = serve_plugin("reports", TOKEN);
+    let plugin = serve_plugin("reports", SECRET);
     let binding = platform.service("reports-service").await;
     platform.deploy(binding, plugin.port).await;
     let manager = platform.manager().await;
@@ -1613,7 +1763,7 @@ async fn an_event_starts_an_idle_plugin_only_when_it_may_receive_events() {
     let Some(platform) = platform("delivering an event to an idle plugin").await else {
         return;
     };
-    let first = serve_plugin("reports", TOKEN);
+    let first = serve_plugin("reports", SECRET);
     let binding = platform.service("reports-service").await;
     let deployment_id = platform.deploy(binding, first.port).await;
     let manager = platform.manager().await;
@@ -1629,7 +1779,7 @@ async fn an_event_starts_an_idle_plugin_only_when_it_may_receive_events() {
         },
     )
     .await;
-    let second = serve_plugin("reports", TOKEN);
+    let second = serve_plugin("reports", SECRET);
     platform.waker.starts_by(vec![
         format!(
             "UPDATE deployment_containers SET host_port={} WHERE deployment_id={deployment_id}",
@@ -1704,11 +1854,75 @@ async fn an_event_starts_an_idle_plugin_only_when_it_may_receive_events() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_permission_a_build_dropped_is_not_back_when_a_later_build_asks_again() {
+    use crate::grants::{PluginGrantConfig, PluginGrantService};
+
+    let Some(platform) = platform("dropping a grant with the build that dropped it").await else {
+        return;
+    };
+    let plugin = serve_plugin("reports", SECRET);
+    let binding = platform.service("reports-service").await;
+    let deployment_id = platform.deploy(binding, plugin.port).await;
+    let manager = platform.manager().await;
+    let first = manager.attach_service(binding, None).await.expect("attach");
+    assert!(first
+        .host_permissions
+        .contains(&PluginHostPermission::EventsRead));
+    let grants = PluginGrantService::new(platform.db());
+    grants
+        .update(
+            "reports",
+            PluginGrantConfig {
+                permissions: vec![PluginHostPermission::EventsRead],
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("grant events");
+
+    // The next approved build no longer asks to receive events.
+    let mut second = first.clone();
+    second
+        .host_permissions
+        .retain(|permission| *permission != PluginHostPermission::EventsRead);
+    grants
+        .bind_service("reports", binding, &second, "build-2", deployment_id)
+        .await
+        .expect("bind the build that dropped the permission");
+    assert!(
+        grants
+            .get("reports")
+            .await
+            .expect("grants")
+            .config
+            .permissions
+            .is_empty(),
+        "the grant goes with the build that stopped asking for it"
+    );
+
+    // A later build asks again: it is approved, and still not allowed.
+    grants
+        .bind_service("reports", binding, &first, "build-3", deployment_id)
+        .await
+        .expect("bind the build that asks again");
+    assert!(
+        grants
+            .get("reports")
+            .await
+            .expect("grants")
+            .config
+            .permissions
+            .is_empty(),
+        "asking again does not bring the old grant back"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_disable_that_was_not_saved_still_holds_after_a_reload() {
     let Some(platform) = platform("reloading after an unsaved disable").await else {
         return;
     };
-    let plugin = serve_plugin("reports", TOKEN);
+    let plugin = serve_plugin("reports", SECRET);
     let binding = platform.service("reports-service").await;
     platform.deploy(binding, plugin.port).await;
     let manager = platform.manager().await;
@@ -1764,7 +1978,7 @@ async fn a_disabled_plugin_is_cut_off_at_once_and_stays_off_until_it_is_enabled(
     let Some(platform) = platform("disabling a plugin").await else {
         return;
     };
-    let plugin = serve_plugin("reports", TOKEN);
+    let plugin = serve_plugin("reports", SECRET);
     let binding = platform.service("reports-service").await;
     let deployment_id = platform.deploy(binding, plugin.port).await;
     let administrator = platform.user(7).await;
@@ -1898,7 +2112,7 @@ async fn a_service_deployed_from_an_image_is_a_plugin_and_a_new_image_waits() {
     let Some(platform) = platform("a plugin deployed from an image").await else {
         return;
     };
-    let first = serve_plugin("reports", TOKEN);
+    let first = serve_plugin("reports", SECRET);
     let binding = platform.service("reports-service").await;
     let first_deployment = platform
         .deploy_image(
@@ -1925,7 +2139,7 @@ async fn a_service_deployed_from_an_image_is_a_plugin_and_a_new_image_waits() {
     assert_eq!((status, body.as_str()), (StatusCode::OK, "three items"));
 
     // Deploying another image is an update like any other: it waits.
-    let second = serve_plugin("reports", TOKEN);
+    let second = serve_plugin("reports", SECRET);
     let second_deployment = platform
         .deploy_image(
             binding,
@@ -1953,7 +2167,7 @@ async fn a_service_deployed_from_an_image_is_a_plugin_and_a_new_image_waits() {
     );
 
     // The same tag deployed again is still another build.
-    let again = serve_plugin("reports", TOKEN);
+    let again = serve_plugin("reports", SECRET);
     let third_deployment = platform
         .deploy_image(
             binding,

@@ -1,13 +1,65 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { getPluginServices } from '@/api/client/sdk.gen'
 import type {
   AccessDifference,
+  PluginServicesResponse,
   PluginTier,
   ServicePluginResponse,
 } from '@/api/client/types.gen'
 import type { StatusTone } from '@temps-sdk/ds'
 import { pluginPermissionLabels } from './plugin-grants'
+
+/** The most plugins the server answers in one page. */
+const SERVICES_PAGE_SIZE = 100
+/**
+ * Where reading the list stops whatever the server says the total is, so a
+ * list that keeps changing under the reader cannot keep it reading.
+ */
+const SERVICES_PAGE_LIMIT = 50
+
+/**
+ * Every plugin that runs as a service, read a page at a time.
+ *
+ * The settings page shows each plugin next to the service it runs as, so it
+ * needs them all; the server answers at most a page per request.
+ */
+export async function everyPluginService(): Promise<PluginServicesResponse> {
+  const read = async (page: number) =>
+    (
+      await getPluginServices({
+        query: { page, page_size: SERVICES_PAGE_SIZE },
+        throwOnError: true,
+      })
+    ).data
+  const first = await read(1)
+  // By name: a plugin added or removed between two pages moves the ones
+  // after it, and none is listed twice for that.
+  const plugins = new Map(first.plugins.map((plugin) => [plugin.name, plugin]))
+  let served = first.plugins.length
+  for (
+    let page = 2;
+    served < first.total && page <= SERVICES_PAGE_LIMIT;
+    page++
+  ) {
+    const next = await read(page)
+    if (next.plugins.length === 0) break
+    served += next.plugins.length
+    for (const plugin of next.plugins) plugins.set(plugin.name, plugin)
+  }
+  return { ...first, plugins: [...plugins.values()], total: plugins.size }
+}
+
+/**
+ * The plugin `name` among the plugins that run as services, asked for by
+ * name so it is found wherever it sorts in the list.
+ */
+export async function pluginServiceNamed(
+  name: string
+): Promise<PluginServicesResponse> {
+  return (await getPluginServices({ query: { name }, throwOnError: true })).data
+}
 
 /** What the console says about a plugin that runs as a Temps service. */
 export function servicePluginSummary(plugin: ServicePluginResponse): {

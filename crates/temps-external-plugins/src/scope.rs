@@ -53,27 +53,41 @@ pub enum WriteTarget {
     Collection(PluginWriteArea),
     /// One existing record of an area.
     Record(PluginWriteArea, i32),
+    /// Something new of an area inside the project the path is below: an
+    /// environment of a project, a deployment started in one.
+    Within(PluginWriteArea, i32),
 }
 
 impl WriteTarget {
     /// The target of a call to `path` (below `/api`), when the path is one a
     /// plugin may delegate at all.
     pub fn of_path(path: &str) -> Option<Self> {
-        let mut segments = path.split('/');
-        if segments.next() != Some("") {
-            return None;
+        let id = |segment: &str| segment.parse::<i32>().ok().filter(|id| *id > 0);
+        let segments = path.split('/').collect::<Vec<_>>();
+        match segments.as_slice() {
+            ["", area] => PluginWriteArea::from_stored(area).map(Self::Collection),
+            ["", area, record] => Some(Self::Record(
+                PluginWriteArea::from_stored(area)?,
+                id(record)?,
+            )),
+            // The platform serves these two below the project they belong
+            // to, and nowhere else: creating an environment, and deploying
+            // an image to one. Without them, allowing a plugin to change
+            // environments or deployments would allow nothing.
+            ["", "projects", project, "environments"] => {
+                Some(Self::Within(PluginWriteArea::Environments, id(project)?))
+            }
+            ["", "projects", project, "environments", environment, "deploy", "image"] => {
+                id(environment)?;
+                Some(Self::Within(PluginWriteArea::Deployments, id(project)?))
+            }
+            _ => None,
         }
-        let area = PluginWriteArea::from_stored(segments.next()?)?;
-        let target = match segments.next() {
-            None => Self::Collection(area),
-            Some(id) => Self::Record(area, id.parse().ok().filter(|id| *id > 0)?),
-        };
-        segments.next().is_none().then_some(target)
     }
 
     pub fn area(self) -> PluginWriteArea {
         match self {
-            Self::Collection(area) | Self::Record(area, _) => area,
+            Self::Collection(area) | Self::Record(area, _) | Self::Within(area, _) => area,
         }
     }
 }
@@ -225,6 +239,34 @@ mod tests {
             "/projects/7/domains",
             "/projects/7/",
             "//projects",
+        ] {
+            assert_eq!(WriteTarget::of_path(path), None, "{path}");
+        }
+    }
+
+    /// The routes the platform serves for a new environment and for
+    /// deploying an image are below their project.
+    #[test]
+    fn a_path_below_a_project_names_the_area_it_changes_and_that_project() {
+        assert_eq!(
+            WriteTarget::of_path("/projects/7/environments"),
+            Some(WriteTarget::Within(PluginWriteArea::Environments, 7))
+        );
+        assert_eq!(
+            WriteTarget::of_path("/projects/7/environments/3/deploy/image"),
+            Some(WriteTarget::Within(PluginWriteArea::Deployments, 7))
+        );
+        for path in [
+            "/projects/0/environments",
+            "/projects/7/environments/",
+            "/projects/7/environments/3",
+            "/projects/7/environments/3/deploy",
+            "/projects/7/environments/0/deploy/image",
+            "/projects/7/environments/3/deploy/image/",
+            "/projects/7/environments/3/deploy/source",
+            "/projects/7/environments/3/settings",
+            "/projects/7/deployments",
+            "/environments/3/deploy/image",
         ] {
             assert_eq!(WriteTarget::of_path(path), None, "{path}");
         }

@@ -63,15 +63,19 @@ impl AccessDifference {
     /// approved manifest to compare with, everything the update asks for is
     /// new.
     pub fn between(approved: Option<&PluginManifest>, update: &PluginManifest) -> Self {
-        fn added<T: PartialEq + Clone>(before: Option<&[T]>, after: &[T]) -> Vec<T> {
-            let mut added: Vec<T> = Vec::new();
-            for item in after {
-                let known = before.is_some_and(|before| before.contains(item));
-                if !known && !added.contains(item) {
-                    added.push(item.clone());
-                }
-            }
-            added
+        // Each item is looked up once: a manifest may list tens of
+        // thousands of paths or events, and this runs while attaching holds
+        // every other plugin back.
+        fn added<T: Eq + std::hash::Hash + Clone>(before: Option<&[T]>, after: &[T]) -> Vec<T> {
+            let mut seen = before
+                .into_iter()
+                .flatten()
+                .collect::<std::collections::HashSet<&T>>();
+            after
+                .iter()
+                .filter(|item| seen.insert(item))
+                .cloned()
+                .collect()
         }
         let added_permissions = added(
             approved.map(|manifest| manifest.host_permissions.as_slice()),

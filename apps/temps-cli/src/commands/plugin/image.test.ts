@@ -97,11 +97,18 @@ interface Fake {
   /** The upload says why it failed and starts nothing. */
   refuseUpload?: boolean;
   failBuild?: boolean;
+  /** The server does not set the service aside for a plugin. */
+  refuseReserve?: boolean;
 }
 
 /** A Temps that knows one service at most, and records every request. */
 function server(fake: Fake) {
-  const requests: Array<{ method: string; path: string; body: unknown }> = [];
+  const requests: Array<{
+    method: string;
+    path: string;
+    query: string;
+    body: unknown;
+  }> = [];
   const apiKey = spyOn(credentials, "getApiKey").mockResolvedValue("test-key");
   const apiUrl = spyOn(config, "get").mockImplementation(
     () => "https://temps.invalid" as never,
@@ -144,9 +151,10 @@ function server(fake: Fake) {
     init,
   ) => {
     const request = new Request(input, init);
-    const path = new URL(request.url).pathname.replace(/^\/api/, "");
+    const url = new URL(request.url);
+    const path = url.pathname.replace(/^\/api/, "");
     const body = request.method === "POST" ? await request.json() : null;
-    requests.push({ method: request.method, path, body });
+    requests.push({ method: request.method, path, query: url.search, body });
     if (request.method === "GET" && path === "/x/plugins/services") {
       const lists = fake.lists ?? [[]];
       const plugins = lists[Math.min(listed++, lists.length - 1)] ?? [];
@@ -179,6 +187,10 @@ function server(fake: Fake) {
             { id: 42, slug: "deploy-42", project_id: 7, environment_id: 9 },
             { status: 202 },
           );
+    if (request.method === "POST" && path === "/x/plugins/services/reserve")
+      return fake.refuseReserve
+        ? problem(503, "The reservation could not be saved")
+        : Response.json({ project_id: 7, message: "Set aside." });
     if (request.method === "POST" && path === "/x/plugins/services")
       return Response.json(
         { name: "reports", version: "1.2.0", project_id: 7, environment_id: 9 },
@@ -221,14 +233,18 @@ test("an image becomes a new service, is deployed like any image and is added as
   const api = server({});
   try {
     await run(["--image", IMAGE]);
+    // Set aside for a plugin before the image first runs in it, so the
+    // service's deployment token never works for the plugin's code.
     expect(api.posts()).toEqual([
       "/projects",
+      "/x/plugins/services/reserve",
       "/projects/7/environments/9/deploy/image",
       "/x/plugins/services",
     ]);
-    const [created, deployed, added] = api.requests.filter(
+    const [created, reserved, deployed, added] = api.requests.filter(
       ({ method }) => method === "POST",
     );
+    expect(reserved?.body).toEqual({ project_id: 7 });
     expect(created?.body).toMatchObject({
       name: "reports",
       source_type: "docker_image",
@@ -284,14 +300,50 @@ test("an image deployed to a service that is a plugin is an update that waits", 
   });
   try {
     await run(["--image", IMAGE, "--project", "reports"]);
-    // Deployed, and nothing else: no service is created and none is added.
+    // Deployed, and nothing else: no service is created, none is added,
+    // and a service that is a plugin is not set aside again.
     expect(api.posts()).toEqual(["/projects/7/environments/9/deploy/image"]);
+    // The list comes a page at a time, so the plugin is asked for by its
+    // service and found wherever it sorts.
+    expect(
+      api.requests
+        .filter(({ method }) => method === "GET")
+        .filter(({ path }) => path === "/x/plugins/services")
+        .map(({ query }) => query),
+    ).toEqual(["?project_id=7", "?project_id=7", "?project_id=7"]);
     const printed = api.printed();
     expect(printed).toContain("Deployment 42");
     expect(printed).toContain("waits for approval");
     expect(printed).toContain(
       "temps plugin approve-update reports --deployment 42 --review review-42",
     );
+  } finally {
+    api.restore();
+  }
+});
+
+test("a service that cannot be set aside for a plugin gets no image", async () => {
+  const api = server({ refuseReserve: true });
+  try {
+    await expect(run(["--image", IMAGE])).rejects.toThrow(
+      /could not be set aside for a plugin, so nothing was deployed: .*reservation could not be saved.*--project reports/s,
+    );
+    expect(api.posts()).toEqual(["/projects", "/x/plugins/services/reserve"]);
+    expect(api.watched).toEqual([]);
+  } finally {
+    api.restore();
+  }
+});
+
+test("an existing service that is not a plugin yet is set aside before the image is deployed to it", async () => {
+  const api = server({ existing: true });
+  try {
+    await run(["--image", IMAGE, "--project", "reports"]);
+    expect(api.posts()).toEqual([
+      "/x/plugins/services/reserve",
+      "/projects/7/environments/9/deploy/image",
+      "/x/plugins/services",
+    ]);
   } finally {
     api.restore();
   }
@@ -346,9 +398,11 @@ test("a refused image, an unknown service or environment and bad options stop be
     await expect(
       run(["--image", IMAGE, "--health-check-path", "health"]),
     ).rejects.toThrow(/must start with/);
-    await expect(run(["--image", IMAGE, "--timeout", "soon"])).rejects.toThrow(
-      /number of seconds/,
-    );
+    for (const timeout of ["soon", "1m", "1.5", "0"]) {
+      await expect(
+        run(["--image", IMAGE, "--timeout", timeout]),
+      ).rejects.toThrow(/number of seconds/);
+    }
     expect(api.requests).toHaveLength(before);
     await expect(run(["--image", IMAGE, "--port", "0"])).rejects.toThrow(
       /between 1 and 65535/,
@@ -399,7 +453,11 @@ test("an image in your Docker is uploaded, deployed and added, with no registry"
   try {
     await run(["--local-image", "reports:dev"]);
     // The upload starts the deployment, so nothing is posted to deploy/image.
-    expect(api.posts()).toEqual(["/projects", "/x/plugins/services"]);
+    expect(api.posts()).toEqual([
+      "/projects",
+      "/x/plugins/services/reserve",
+      "/x/plugins/services",
+    ]);
     expect(api.uploads).toEqual([
       {
         imageName: "reports:dev",
@@ -460,7 +518,11 @@ test("a plugin is built here, uploaded and added in one command", async () => {
       projectId: 7,
       environmentId: 9,
     });
-    expect(api.posts()).toEqual(["/projects", "/x/plugins/services"]);
+    expect(api.posts()).toEqual([
+      "/projects",
+      "/x/plugins/services/reserve",
+      "/x/plugins/services",
+    ]);
   } finally {
     api.restore();
     rmSync(directory, { recursive: true, force: true });
@@ -489,7 +551,10 @@ test("a build or an upload that fails adds nothing and says what was left", asyn
       /was not uploaded to reports.*--project reports/,
     );
     expect(refused.watched).toEqual([]);
-    expect(refused.posts()).toEqual(["/projects"]);
+    expect(refused.posts()).toEqual([
+      "/projects",
+      "/x/plugins/services/reserve",
+    ]);
   } finally {
     refused.restore();
   }

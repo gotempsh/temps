@@ -163,7 +163,7 @@ fn default_health_path() -> String {
 /// permission system and is enforced per request against the acting user;
 /// this exists so an operator installing a binary can see at a glance
 /// whether it intends to *write* at all, without reading its source.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum PluginCapability {
     /// Read platform resources through the API (`GET`).
@@ -372,9 +372,8 @@ pub struct PluginLaunchConfig {
 ///
 /// It carries what the staged process handshake splits into a hello and a
 /// ready message. A service receives no launch configuration: its secret is
-/// derived from the deployment token already in its environment (see
-/// [`SERVICE_AUTH_CONTEXT`]), and it is never given the control-plane database
-/// or the instance data directory.
+/// already in its environment (see [`PLUGIN_SECRET_ENV`]), and it is never
+/// given the control-plane database or the instance data directory.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PluginServiceHello {
     pub protocol_version: u32,
@@ -390,13 +389,14 @@ pub struct PluginServiceHello {
 /// the request; the plugin answers nothing without it.
 pub const PLUGIN_HELLO_PATH: &str = "/_temps/plugin/hello";
 
-/// Domain-separation label for the request-assertion secret of a plugin that
-/// runs as a Temps service.
+/// The environment variable that carries the request-assertion secret of a
+/// plugin that runs as a Temps service.
 ///
-/// The secret is the lowercase hex SHA-256 of this label, a NUL byte and the
-/// service's deployment token (`TEMPS_API_TOKEN`). Both sides can compute it,
-/// and the token itself never travels between Temps and the plugin.
-pub const SERVICE_AUTH_CONTEXT: &str = "temps-plugin-service-auth-v1";
+/// Temps gives every deployment a secret of its own in this variable and
+/// presents the same value when it attaches to that deployment. Only Temps
+/// can compute it, so another deployment of the same service, such as an
+/// update that waits for approval, cannot pass as Temps to this one.
+pub const PLUGIN_SECRET_ENV: &str = "TEMPS_PLUGIN_SECRET";
 
 /// Current process-launch and internal-channel protocol version.
 pub const EXTERNAL_PLUGIN_PROTOCOL_VERSION: u32 = 2;

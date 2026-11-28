@@ -11,8 +11,7 @@ use axum::http::StatusCode;
 use chrono::Utc;
 use rand::RngExt;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder,
-    QuerySelect, Set,
+    ActiveModelTrait, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, Set,
 };
 use std::sync::Arc;
 use temps_core::error_builder::ErrorBuilder;
@@ -829,12 +828,16 @@ impl DeploymentTokenService {
         ))
     }
 
-    /// The permanent tokens a deployment of this project and environment can
-    /// be given, the one a deployment made now receives first.
-    fn permanent_tokens(
+    /// Get the active deployment token for a project/environment/deployment combination
+    /// Used during deployment to inject TEMPS_API_TOKEN
+    /// Returns the token value if one exists, or creates a default one
+    pub async fn get_or_create_deployment_token(
+        &self,
         project_id: i32,
         environment_id: Option<i32>,
-    ) -> sea_orm::Select<DeploymentTokenEntity> {
+        deployment_id: Option<i32>,
+    ) -> Result<String, DeploymentTokenServiceError> {
+        // First, try to find an existing active token for this project/environment
         let mut query = DeploymentTokenEntity::find()
             .filter(temps_entities::deployment_tokens::Column::ProjectId.eq(project_id))
             .filter(temps_entities::deployment_tokens::Column::IsActive.eq(true));
@@ -872,64 +875,11 @@ impl DeploymentTokenService {
         query = query.filter(temps_entities::deployment_tokens::Column::ExpiresAt.is_null());
 
         // Order by: prefer environment-specific tokens, then by creation date
-        query
+        query = query
             .order_by_desc(temps_entities::deployment_tokens::Column::EnvironmentId)
-            .order_by_desc(temps_entities::deployment_tokens::Column::CreatedAt)
-    }
+            .order_by_desc(temps_entities::deployment_tokens::Column::CreatedAt);
 
-    /// Every token a running container of this environment may have been
-    /// started with: the one a deployment made now receives first, then the
-    /// other permanent ones, at most `limit` in all.
-    ///
-    /// A container keeps the token it was started with for its whole life,
-    /// while [`Self::get_or_create_deployment_token`] answers with the newest
-    /// one. A token created after a deployment is therefore not the one that
-    /// deployment holds, and whoever authenticates to its containers needs
-    /// the earlier ones too.
-    pub async fn deployment_token_candidates(
-        &self,
-        project_id: i32,
-        environment_id: i32,
-        limit: u64,
-    ) -> Result<Vec<String>, DeploymentTokenServiceError> {
-        let current = self
-            .get_or_create_deployment_token(project_id, Some(environment_id), None)
-            .await?;
-        let stored = Self::permanent_tokens(project_id, Some(environment_id))
-            .limit(limit)
-            .all(self.db.as_ref())
-            .await?;
-        let mut tokens = vec![current];
-        for token in stored {
-            // A row that cannot be read is no candidate; the first entry is
-            // the one that was just read or made.
-            let Some(value) = token
-                .encrypted_token
-                .as_deref()
-                .and_then(|encrypted| self.encryption_service.decrypt_string(encrypted).ok())
-            else {
-                continue;
-            };
-            if !tokens.contains(&value) {
-                tokens.push(value);
-            }
-        }
-        tokens.truncate(usize::try_from(limit).unwrap_or(usize::MAX).max(1));
-        Ok(tokens)
-    }
-
-    /// Get the active deployment token for a project/environment/deployment combination
-    /// Used during deployment to inject TEMPS_API_TOKEN
-    /// Returns the token value if one exists, or creates a default one
-    pub async fn get_or_create_deployment_token(
-        &self,
-        project_id: i32,
-        environment_id: Option<i32>,
-        deployment_id: Option<i32>,
-    ) -> Result<String, DeploymentTokenServiceError> {
-        let existing_token = Self::permanent_tokens(project_id, environment_id)
-            .one(self.db.as_ref())
-            .await?;
+        let existing_token = query.one(self.db.as_ref()).await?;
 
         if let Some(token_model) = existing_token {
             // Decrypt and return the stored token value

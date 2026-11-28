@@ -23,7 +23,6 @@ pub mod config;
 pub mod console_startup;
 pub mod crypto;
 pub mod deployment;
-pub mod deployment_token;
 pub mod dns_automation;
 pub mod env_vars_provider;
 pub mod environment_address;
@@ -58,6 +57,7 @@ pub mod pagination;
 pub mod payload_blobs;
 pub mod plugin;
 pub mod plugin_builder;
+pub mod plugin_secret;
 pub mod private_ingress;
 pub mod private_network;
 pub mod problemdetails;
@@ -162,7 +162,6 @@ pub use cloud_telemetry_activation::{
 pub use config::*;
 pub use constants::*;
 pub use deployment::*;
-pub use deployment_token::DeploymentTokenSource;
 pub use dns_automation::{
     DnsAutomationDecision, DnsAutomationError, DnsAutomationGate, DnsAutomationGateSlot,
     DnsAutomationMutation, DnsAutomationPurpose, DnsAutomationRequest,
@@ -190,6 +189,7 @@ pub use managed_backup_scoped_credentials::{
 };
 pub use on_demand::*;
 pub use payload_blobs::{PayloadBlobError, PayloadBlobStore};
+pub use plugin_secret::{plugin_service_secret, PLUGIN_SECRET_ENV};
 pub use project_access::{
     ApplicationDataNetworkReconciler, MembershipPermissionResolver, ProjectAccessChecker,
 };

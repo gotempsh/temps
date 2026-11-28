@@ -256,6 +256,27 @@ impl PluginGrantService {
         build: &str,
         deployment_id: i32,
     ) -> Result<(), GrantError> {
+        // What an earlier build was allowed and this build no longer asks
+        // for is taken away with it. Otherwise a later build that asks for
+        // it again would have it at once, without anyone choosing to allow
+        // it, although its review says the permission is new.
+        let requested = manifest
+            .host_permissions
+            .iter()
+            .map(|permission| permission.as_str().to_string())
+            .collect::<Vec<_>>();
+        self.db
+            .execute(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "UPDATE external_plugin_grants g SET permissions=ARRAY(SELECT p FROM unnest(g.permissions) AS p WHERE p = ANY($2::text[])) FROM external_plugin_actors a WHERE g.actor_id=a.id AND a.plugin_name=$1 AND a.active=TRUE",
+                [plugin_name.into(), requested.into()],
+            ))
+            .await
+            .map_err(|source| GrantError::Database {
+                plugin_name: plugin_name.into(),
+                operation: "drop the grants its build no longer asks for",
+                source,
+            })?;
         let manifest = serde_json::to_value(manifest).map_err(|error| GrantError::Invalid {
             plugin_name: plugin_name.into(),
             reason: format!("its manifest cannot be stored: {error}"),
@@ -326,19 +347,44 @@ impl PluginGrantService {
 
     /// Every active plugin that runs as a Temps service, in one query.
     pub async fn service_plugins(&self) -> Result<Vec<StoredServicePlugin>, GrantError> {
+        self.stored_service_plugins(None).await
+    }
+
+    /// The active plugins that run as a Temps service among `names`, in one
+    /// query: what one page of the list needs, and no more.
+    pub async fn service_plugins_named(
+        &self,
+        names: &[String],
+    ) -> Result<Vec<StoredServicePlugin>, GrantError> {
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.stored_service_plugins(Some(names)).await
+    }
+
+    async fn stored_service_plugins(
+        &self,
+        names: Option<&[String]>,
+    ) -> Result<Vec<StoredServicePlugin>, GrantError> {
         let database = |source| GrantError::Database {
             plugin_name: "*".into(),
             operation: "list service plugins",
             source,
         };
+        let named = if names.is_some() {
+            " AND plugin_name = ANY($1)"
+        } else {
+            ""
+        };
         let rows = self
             .db
-            .query_all(Statement::from_string(
+            .query_all(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
                 format!(
-                    "SELECT plugin_name, project_id, environment_id, tier, disabled, disabled_at, disabled_by, {} FROM external_plugin_actors WHERE active=TRUE AND isolation='service' ORDER BY plugin_name",
+                    "SELECT plugin_name, project_id, environment_id, tier, disabled, disabled_at, disabled_by, {} FROM external_plugin_actors WHERE active=TRUE AND isolation='service'{named} ORDER BY plugin_name",
                     crate::updates::BuildPin::COLUMNS
                 ),
+                names.map(|names| vec![names.to_vec().into()]).unwrap_or_default(),
             ))
             .await
             .map_err(database)?;
@@ -529,9 +575,48 @@ impl PluginGrantService {
         }
     }
 
+    /// Give up the name a service reserved and never got to keep: its actor
+    /// was recorded when its first channel was opened, and Temps stopped
+    /// before the service was saved. Nothing lists such a plugin, so nothing
+    /// else could remove it. Returns whether a name was released.
+    ///
+    /// A plugin installed from anywhere else, and a service that was saved,
+    /// are left alone.
+    pub async fn release_unsaved_service(&self, plugin_name: &str) -> Result<bool, GrantError> {
+        let released = self.db.execute(Statement::from_sql_and_values(DatabaseBackend::Postgres,
+            "UPDATE external_plugin_actors SET active=FALSE,updated_at=NOW() WHERE plugin_name=$1 AND active=TRUE AND isolation<>'service' AND source_identity LIKE 'service:%'", [plugin_name.into()])).await
+            .map_err(|source| GrantError::Database { plugin_name: plugin_name.into(), operation: "release the name of a service that was never saved", source })?;
+        Ok(released.rows_affected() > 0)
+    }
+
+    /// Set the service `project_id` aside for a plugin, on behalf of the
+    /// user `by`. From now on the API refuses the service's deployment
+    /// tokens, whether or not it has been deployed yet. Doing it again
+    /// changes nothing.
+    pub async fn reserve_service(&self, project_id: i32, by: i32) -> Result<(), GrantError> {
+        self.db
+            .execute(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "INSERT INTO plugin_service_reservations (project_id, reserved_by) \
+                 VALUES ($1, $2) ON CONFLICT (project_id) DO NOTHING",
+                [project_id.into(), by.into()],
+            ))
+            .await
+            .map_err(|source| GrantError::Database {
+                plugin_name: format!("service:{project_id}"),
+                operation: "set a service aside for a plugin",
+                source,
+            })?;
+        Ok(())
+    }
+
+    /// Take a plugin's actor away. A service that was set aside for the
+    /// plugin is released in the same statement: once the plugin is removed
+    /// its service is an ordinary one again, deployment token included.
     pub async fn revoke_actor(&self, plugin_name: &str) -> Result<(), GrantError> {
         self.db.execute(Statement::from_sql_and_values(DatabaseBackend::Postgres,
-            "UPDATE external_plugin_actors SET active=FALSE,updated_at=NOW() WHERE plugin_name=$1", [plugin_name.into()])).await
+            "WITH revoked AS (UPDATE external_plugin_actors SET active=FALSE,updated_at=NOW() WHERE plugin_name=$1 RETURNING project_id) \
+             DELETE FROM plugin_service_reservations WHERE project_id IN (SELECT project_id FROM revoked WHERE project_id IS NOT NULL)", [plugin_name.into()])).await
             .map_err(|source| GrantError::Database { plugin_name: plugin_name.into(), operation: "revoke actor", source })?;
         Ok(())
     }

@@ -2,55 +2,37 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 import { expect, test } from 'bun:test'
 import type { ServicePluginResponse } from '@/api/client/types.gen'
-import { pluginFrameProblem, pluginUnavailable } from './plugin-frame'
-
-const loaded = (contentType: string, text: string) =>
-  ({ contentType, body: { textContent: text } }) as Pick<
-    Document,
-    'contentType' | 'body'
-  >
+import { pluginPageProblem, pluginUnavailable } from './plugin-frame'
 
 test("reads Temps's answer for a plugin whose update waits", () => {
-  const problem = pluginFrameProblem(
-    loaded(
-      'application/problem+json',
-      JSON.stringify({
-        type: 'about:blank',
-        title: 'Plugin Unavailable',
-        detail: 'The plugin stays disconnected until the update is approved',
-      })
-    )
-  )
-  expect(problem).toEqual({
+  expect(
+    pluginPageProblem({
+      type: 'about:blank',
+      title: 'Plugin Unavailable',
+      detail: 'The plugin stays disconnected until the update is approved',
+      status: 503,
+    })
+  ).toEqual({
     title: 'Plugin Unavailable',
     detail: 'The plugin stays disconnected until the update is approved',
   })
 })
 
-test("leaves the plugin's own pages alone", () => {
-  expect(
-    pluginFrameProblem(loaded('text/html', '<p>reports</p>'))
-  ).toBeUndefined()
-  expect(
-    pluginFrameProblem(loaded('application/json', '{"title":"Reports"}'))
-  ).toBeUndefined()
-  expect(pluginFrameProblem(null)).toBeUndefined()
-})
-
-test('still reports a problem whose text cannot be read', () => {
+test('still reports a problem that says nothing readable', () => {
   const fallback = {
     title: 'Plugin unavailable',
     detail: 'Temps could not reach this plugin.',
   }
-  expect(
-    pluginFrameProblem(loaded('application/problem+json', 'not json'))
-  ).toEqual(fallback)
-  expect(pluginFrameProblem(loaded('application/problem+json', '7'))).toEqual(
-    fallback
-  )
-  expect(
-    pluginFrameProblem(loaded('application/problem+json', '{"status":503}'))
-  ).toEqual(fallback)
+  for (const error of [
+    undefined,
+    null,
+    'not a problem',
+    new TypeError('Failed to fetch'),
+    { status: 503 },
+    { title: '', detail: 7 },
+  ]) {
+    expect(pluginPageProblem(error)).toEqual(fallback)
+  }
 })
 
 const problem = { title: 'Plugin Unavailable', detail: 'It is disconnected.' }

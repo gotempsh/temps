@@ -6,8 +6,8 @@ import {
   approvePluginUpdate,
   disablePlugin,
   enablePlugin,
-  getPluginServices,
   listExternalPlugins,
+  openPluginPage,
   reloadPlugins,
   uninstallPlugin,
 } from '@/api/client/sdk.gen'
@@ -19,6 +19,7 @@ import {
   type PluginImageStep,
   type PluginImageValues,
 } from '@/lib/plugin-image'
+import { everyPluginService, pluginServiceNamed } from '@/lib/plugin-services'
 import type { PluginManifest } from '@/types/plugins'
 import {
   queryOptions,
@@ -35,11 +36,18 @@ export const PLUGIN_SERVICES_QUERY_KEY = ['external-plugins', 'services']
  * The plugins that run as Temps services, how each is doing, and whether a
  * service can be added as a plugin on this server. Administrators only: pass
  * `enabled` from the caller's permission.
+ *
+ * With a `name`, only that plugin is asked for. Without one every plugin is
+ * read, a page at a time: the server answers at most a page per request.
  */
-export function usePluginServices(enabled = true) {
+export function usePluginServices(enabled = true, name?: string) {
   return useQuery({
-    queryKey: PLUGIN_SERVICES_QUERY_KEY,
-    queryFn: async () => (await getPluginServices({ throwOnError: true })).data,
+    queryKey:
+      name === undefined
+        ? PLUGIN_SERVICES_QUERY_KEY
+        : [...PLUGIN_SERVICES_QUERY_KEY, name],
+    queryFn: () =>
+      name === undefined ? everyPluginService() : pluginServiceNamed(name),
     enabled,
     retry: false,
     refetchOnWindowFocus: 'always',
@@ -129,6 +137,33 @@ export function pluginManifestQueryOptions() {
 
 export function usePlugins() {
   return useQuery(pluginManifestQueryOptions())
+}
+
+/**
+ * The address to frame a plugin's page at, for this browser session.
+ *
+ * A plugin's page runs with an origin of its own and gets no session cookie,
+ * so the address carries a ticket in the cookie's place. Asked once for each
+ * time a page is opened and never refreshed behind it: a new address would
+ * load the page again and drop whatever the reader was doing. A plugin that
+ * cannot serve its page is the query's error.
+ *
+ * Not below `PLUGINS_QUERY_KEY`, so refreshing the plugin list leaves an
+ * open page alone.
+ */
+export function usePluginPagePath(name: string | undefined) {
+  return useQuery({
+    queryKey: ['plugin-page', name],
+    queryFn: async () =>
+      (await openPluginPage({ path: { name: name ?? '' }, throwOnError: true }))
+        .data.path,
+    enabled: Boolean(name),
+    retry: false,
+    staleTime: Infinity,
+    gcTime: 0,
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
+  })
 }
 
 /**

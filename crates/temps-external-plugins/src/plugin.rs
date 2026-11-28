@@ -110,17 +110,18 @@ impl TempsPlugin for ExternalPluginsPlugin {
                 .set_audit_service(context.require_service::<dyn temps_core::AuditLogger>())
                 .await;
             // What attaching to a plugin that runs as a Temps service needs:
-            // the token its containers were deployed with (registered by the
-            // deployments plugin, which runs earlier) and where this process
-            // runs, to reach those containers. Absent in an embedding that
-            // deploys nothing; adding a service as a plugin then says so.
+            // this instance's encryption key, from which the secret each
+            // deployment was started with is derived again, and where this
+            // process runs, to reach those containers. Absent in an
+            // embedding that deploys nothing; adding a service as a plugin
+            // then says so.
             match (
-                context.get_service::<dyn temps_core::DeploymentTokenSource>(),
+                context.get_service::<temps_core::EncryptionService>(),
                 context.get_service::<temps_core::RuntimeContext>(),
             ) {
-                (Some(tokens), Some(runtime)) => {
+                (Some(encryption), Some(runtime)) => {
                     let mut services = crate::service_runtime::ServiceRuntime::new(
-                        tokens,
+                        encryption,
                         runtime.as_ref().clone(),
                     );
                     // Starts an environment that stopped for being idle. Only

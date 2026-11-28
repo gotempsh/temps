@@ -308,13 +308,40 @@ async function uploaded(
   return started;
 }
 
-async function servicePlugins(): Promise<ServicePlugin[]> {
+/** The plugin that runs as this service, when one does. */
+async function pluginOf(found: Service): Promise<ServicePlugin | undefined> {
   const result = await client.get<
     { 200: PluginServicesResponse },
     unknown,
     true
-  >({ url: "/x/plugins/services", throwOnError: true });
-  return result.data.plugins;
+  >({
+    url: "/x/plugins/services",
+    query: { project_id: found.id },
+    throwOnError: true,
+  });
+  return result.data.plugins.find((plugin) => plugin.project_id === found.id);
+}
+
+/**
+ * Set the service aside for a plugin before its image is deployed.
+ *
+ * From then on its deployment token opens nothing, so the plugin's code
+ * never holds a token that works, not even between its first start and
+ * being added. Asking again for the same service changes nothing.
+ */
+async function reserve(found: Service) {
+  try {
+    await client.post<{ 200: { project_id: number } }, unknown, true>({
+      url: "/x/plugins/services/reserve",
+      headers: { "Content-Type": "application/json" },
+      body: { project_id: found.id },
+      throwOnError: true,
+    });
+  } catch (error) {
+    throw new PluginCommandError(
+      `The service ${found.slug} could not be set aside for a plugin, so nothing was deployed: ${getErrorMessage(error)}. Run this again with --project ${found.slug} once that is fixed.`,
+    );
+  }
 }
 
 /**
@@ -324,9 +351,14 @@ async function servicePlugins(): Promise<ServicePlugin[]> {
 async function addFromImage(options: PluginImageOptions) {
   const source = imageSource(options);
   const health = healthCheckPath(options.healthCheckPath);
-  const timeoutSecs = Number.parseInt(options.timeout ?? "300", 10);
-  if (!Number.isInteger(timeoutSecs) || timeoutSecs < 1)
-    throw new PluginCommandError("--timeout is a number of seconds.");
+  // Digits only: `1m` or `1.5` would otherwise be read as one second, and
+  // the deployment given up on right after it was started.
+  const rawTimeout = (options.timeout ?? "300").trim();
+  const timeoutSecs = /^[0-9]{1,6}$/.test(rawTimeout) ? Number(rawTimeout) : 0;
+  if (timeoutSecs < 1)
+    throw new PluginCommandError(
+      "--timeout is a whole number of seconds, like 300.",
+    );
   // Refused before anything is created: a service is never left behind for
   // an image that is not there.
   const defaultName = options.project ? "" : defaultServiceName(source);
@@ -351,6 +383,14 @@ async function addFromImage(options: PluginImageOptions) {
       options.environment ?? "production",
     );
     if (created) console.log(`Created the service ${found.slug}.`);
+    const bound = async () => {
+      const plugin = await pluginOf(found);
+      return plugin?.environment_id === environment.id ? plugin : undefined;
+    };
+    const existing = created ? undefined : await bound();
+    // A service that is a plugin already has no working token. Any other is
+    // set aside before the image first runs in it.
+    if (!existing) await reserve(found);
     const deployment =
       source.kind === "registry"
         ? await pulled(found, environment.id, image, health)
@@ -366,10 +406,6 @@ async function addFromImage(options: PluginImageOptions) {
         `Deployment ${deployment.id} of ${found.slug} did not become live${deployed.error ? `: ${deployed.error}` : ""}. Nothing was added as a plugin. See temps deployments logs, fix the image and run this again with --project ${found.slug}.`,
       );
 
-    const bound = (plugin: ServicePlugin) =>
-      plugin.project_id === found.id &&
-      plugin.environment_id === environment.id;
-    const existing = (await servicePlugins()).find(bound);
     if (!existing) {
       const added = await client.post<
         { 201: AddedServicePlugin },
@@ -399,7 +435,7 @@ async function addFromImage(options: PluginImageOptions) {
     // The service already is a plugin: the image is an update, and an
     // update never runs as the plugin until it is approved.
     for (let lookup = 0; lookup < UPDATE_LOOKUPS; lookup++) {
-      const plugin = (await servicePlugins()).find(bound);
+      const plugin = await bound();
       if (plugin?.pending_update?.deployment_id === deployment.id) {
         for (const line of updateLines(plugin)) console.log(line);
         return;

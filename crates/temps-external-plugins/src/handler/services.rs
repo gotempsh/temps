@@ -160,10 +160,49 @@ pub struct PluginServicesResponse {
     /// Where the console explains what is missing.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub setup_path: Option<String>,
+    /// One page of the plugins, ordered by name.
     pub plugins: Vec<ServicePluginResponse>,
+    /// How many plugins match in all, across every page.
+    pub total: u64,
+    /// The page served, starting at 1.
+    pub page: u64,
+    /// The page size served: 20 unless asked for, at most 100.
+    pub page_size: u64,
     /// Plugins installed as executables, which no longer run. Each stays
     /// listed, with the reason, until an administrator removes it.
     pub retired: Vec<RetiredPluginResponse>,
+}
+
+/// Which plugins to list, and which page of them.
+#[derive(Debug, Default, Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct PluginServicesQuery {
+    /// Page number, starting at 1 (default 1).
+    #[param(example = 1, minimum = 1)]
+    pub page: Option<u64>,
+    /// Plugins per page (default 20, max 100).
+    #[param(example = 20, minimum = 1, maximum = 100)]
+    pub page_size: Option<u64>,
+    /// Only the plugin with this name.
+    pub name: Option<String>,
+    /// Only the plugin that runs as this service.
+    pub project_id: Option<i32>,
+}
+
+/// The service to set aside for a plugin.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReservePluginService {
+    /// The service (project) a plugin's image is about to be deployed to.
+    pub project_id: i32,
+}
+
+/// The service that is set aside for a plugin.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ReservedPluginServiceResponse {
+    pub project_id: i32,
+    /// What changed, and how it is undone.
+    pub message: String,
 }
 
 /// The deployed service to add as a plugin.
@@ -226,12 +265,15 @@ impl temps_core::audit::AuditOperation for ServicePluginAudit {
     }
 }
 
-/// The plugins that run as services, and whether one can be added here.
+/// One page of the plugins that run as services, ordered by name, and
+/// whether one can be added here. `name` or `project_id` narrows the list to
+/// one plugin, for a caller that follows a single one.
 #[utoipa::path(
     tag = "External Plugins",
     get,
     path = "/x/plugins/services",
     operation_id = "get_plugin_services",
+    params(PluginServicesQuery),
     responses(
         (status = 200, description = "Plugins that run as Temps services", body = PluginServicesResponse),
         (status = 401, description = "Unauthorized", body = temps_core::ProblemDetails),
@@ -243,23 +285,36 @@ impl temps_core::audit::AuditOperation for ServicePluginAudit {
 pub(super) async fn get_plugin_services(
     RequireAuth(auth): RequireAuth,
     State(state): State<ExternalPluginsAppState>,
+    axum::extract::Query(query): axum::extract::Query<PluginServicesQuery>,
 ) -> Result<Json<PluginServicesResponse>, Problem> {
     permission_guard!(auth, SystemAdmin);
     let configured = state.service.manager().can_run_services().await;
-    let plugins = state
+    let page = temps_core::pagination::PageQuery {
+        page: query.page,
+        page_size: query.page_size,
+    };
+    let filter = crate::service::ServicePluginFilter {
+        name: query.name,
+        project_id: query.project_id,
+    };
+    let (plugins, total) = state
         .service
-        .service_plugins()
+        .service_plugins(&filter, page)
         .await
-        .map_err(|error| service_problem(&error))?
-        .into_iter()
-        .map(ServicePluginResponse::from)
-        .collect();
+        .map_err(|error| service_problem(&error))?;
+    let (page, page_size) = page.normalize();
     Ok(Json(PluginServicesResponse {
         configured,
         reason: (!configured)
             .then(|| crate::service_runtime::ServiceAttachError::Unavailable.public_reason()),
         setup_path: (!configured).then(|| SETUP_PATH.to_string()),
-        plugins,
+        plugins: plugins
+            .into_iter()
+            .map(ServicePluginResponse::from)
+            .collect(),
+        total,
+        page,
+        page_size,
         retired: state
             .service
             .manager()
@@ -269,6 +324,109 @@ pub(super) async fn get_plugin_services(
             .map(RetiredPluginResponse::from)
             .collect(),
     }))
+}
+
+/// Set a service aside for a plugin, before a plugin's image is deployed to
+/// it. From then on the API refuses the service's deployment tokens, as it
+/// does once the service is a plugin, so the image never holds a token that
+/// opens anything, not even between its first start and being added.
+///
+/// It stays that way until the plugin is removed or the service is deleted.
+/// Setting aside a service that already is takes nothing away and gives
+/// nothing: it asks for no further verification.
+#[utoipa::path(
+    tag = "External Plugins",
+    post,
+    path = "/x/plugins/services/reserve",
+    operation_id = "reserve_plugin_service",
+    request_body = ReservePluginService,
+    responses(
+        (status = 200, description = "The service is set aside for a plugin", body = ReservedPluginServiceResponse),
+        (status = 400, description = "Invalid request body", body = temps_core::ProblemDetails),
+        (status = 401, description = "Unauthorized", body = temps_core::ProblemDetails),
+        (status = 403, description = "Insufficient permissions", body = temps_core::ProblemDetails),
+        (status = 404, description = "The service does not exist", body = temps_core::ProblemDetails),
+        (status = 415, description = "Request body is not JSON", body = temps_core::ProblemDetails),
+        (status = 422, description = "Request body does not name a service", body = temps_core::ProblemDetails),
+        (status = 500, description = "The service could not be read", body = temps_core::ProblemDetails),
+        (status = 503, description = "The reservation could not be saved", body = temps_core::ProblemDetails),
+    ),
+    security(("bearer_auth" = []))
+)]
+pub(super) async fn reserve_plugin_service(
+    RequireAuth(auth): RequireAuth,
+    State(state): State<ExternalPluginsAppState>,
+    Extension(metadata): Extension<temps_core::RequestMetadata>,
+    request: Result<Json<ReservePluginService>, JsonRejection>,
+) -> Result<Json<ReservedPluginServiceResponse>, Problem> {
+    permission_guard!(auth, SystemAdmin);
+    let Json(request) = request.map_err(|rejection| {
+        temps_core::problemdetails::new(rejection.status())
+            .with_title("Invalid Plugin Service Reservation")
+            .with_detail(
+                "Setting a service aside for a plugin requires an application/json body with \
+                 the project_id of the service",
+            )
+    })?;
+    let project_id = request.project_id;
+    let audit = |operation: &'static str, failure: Option<String>| ServiceReservationAudit {
+        context: audit_context(&auth, &metadata),
+        operation,
+        project_id,
+        failure,
+    };
+    if let Err(error) = state
+        .service
+        .reserve_plugin_service(project_id, auth.user_id())
+        .await
+    {
+        record_audit(
+            &state,
+            &audit(
+                "EXTERNAL_PLUGIN_SERVICE_RESERVE_FAILED",
+                Some(public_error_detail(&error)),
+            ),
+        )
+        .await;
+        return Err(service_problem(&error));
+    }
+    // The service is already set aside: a failed audit write is logged and
+    // the call still succeeds.
+    record_audit(&state, &audit("EXTERNAL_PLUGIN_SERVICE_RESERVED", None)).await;
+    Ok(Json(ReservedPluginServiceResponse {
+        project_id,
+        message: format!(
+            "Service {project_id} is set aside for a plugin: the API refuses its deployment tokens until the plugin is removed or the service is deleted"
+        ),
+    }))
+}
+
+#[derive(Serialize)]
+struct ServiceReservationAudit {
+    context: temps_core::audit::AuditContext,
+    #[serde(skip)]
+    operation: &'static str,
+    project_id: i32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failure: Option<String>,
+}
+
+impl temps_core::audit::AuditOperation for ServiceReservationAudit {
+    fn operation_type(&self) -> String {
+        self.operation.into()
+    }
+    fn user_id(&self) -> Option<i32> {
+        Some(self.context.user_id)
+    }
+    fn ip_address(&self) -> Option<String> {
+        self.context.ip_address.clone()
+    }
+    fn user_agent(&self) -> &str {
+        &self.context.user_agent
+    }
+    fn serialize(&self) -> temps_core::AuditResult<String> {
+        temps_core::serialize_audit_operation(self)
+    }
 }
 
 /// Make a deployed service a plugin: Temps attaches to its running
@@ -385,10 +543,16 @@ pub(super) mod tests {
         RecordingAuditLogger, RequireSensitiveVerification,
     };
     use super::*;
-    use crate::manager::services::tests::{platform, serve_plugin, Platform, TOKEN};
+    use crate::manager::services::tests::{platform, serve_plugin, Platform, SECRET};
     use axum::response::IntoResponse;
     use temps_auth::permissions::Role;
     use tower::ServiceExt;
+
+    /// The first page of every plugin: what a test that lists a handful
+    /// asks for.
+    pub(in crate::handler) fn all_plugins() -> axum::extract::Query<PluginServicesQuery> {
+        axum::extract::Query(PluginServicesQuery::default())
+    }
 
     pub(in crate::handler) fn add(
         binding: ServiceBinding,
@@ -496,10 +660,11 @@ pub(super) mod tests {
             environment_id: 1,
         };
 
-        let listed = get_plugin_services(user_auth(Role::User), State(state.clone()))
-            .await
-            .expect_err("a member cannot list service plugins")
-            .into_response();
+        let listed =
+            get_plugin_services(user_auth(Role::User), State(state.clone()), all_plugins())
+                .await
+                .expect_err("a member cannot list service plugins")
+                .into_response();
         assert_eq!(listed.status(), StatusCode::FORBIDDEN);
 
         let added = add_service_plugin(
@@ -513,6 +678,259 @@ pub(super) mod tests {
         .into_response();
         assert_eq!(added.status(), StatusCode::FORBIDDEN);
         assert!(operations(&audit).is_empty(), "nothing was attempted");
+    }
+
+    fn reserve(project_id: i32) -> Result<Json<ReservePluginService>, JsonRejection> {
+        Ok(Json(ReservePluginService { project_id }))
+    }
+
+    #[test]
+    fn the_list_s_paging_and_the_reserve_route_are_in_the_openapi_document() {
+        let spec = serde_json::to_value(ExternalPluginsApiDoc::openapi()).expect("spec");
+        let list = &spec["paths"]["/x/plugins/services"]["get"];
+        let parameters: Vec<&str> = list["parameters"]
+            .as_array()
+            .expect("the list takes parameters")
+            .iter()
+            .filter_map(|parameter| parameter["name"].as_str())
+            .collect();
+        for parameter in ["page", "page_size", "name", "project_id"] {
+            assert!(
+                parameters.contains(&parameter),
+                "{parameter}: {parameters:?}"
+            );
+        }
+        let listed = &spec["components"]["schemas"]["PluginServicesResponse"]["properties"];
+        for field in ["plugins", "total", "page", "page_size"] {
+            assert!(listed[field].is_object(), "{field}");
+        }
+        let reserve = &spec["paths"]["/x/plugins/services/reserve"]["post"];
+        for status in [
+            "200", "400", "401", "403", "404", "415", "422", "500", "503",
+        ] {
+            assert!(reserve["responses"][status].is_object(), "{status}");
+        }
+        assert!(
+            reserve["responses"]["428"].is_null(),
+            "setting a service aside takes access away: no further verification"
+        );
+    }
+
+    #[tokio::test]
+    async fn setting_a_service_aside_is_for_system_administrators_only() {
+        let audit = Arc::new(RecordingAuditLogger::default());
+        let state = test_state_with_audit(audit.clone());
+
+        let response = configure_routes()
+            .with_state(state.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/x/plugins/services/reserve")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(r#"{"project_id":1}"#))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        let member =
+            reserve_plugin_service(user_auth(Role::User), State(state), metadata(), reserve(1))
+                .await
+                .expect_err("a member cannot set a service aside")
+                .into_response();
+        assert_eq!(member.status(), StatusCode::FORBIDDEN);
+        assert!(operations(&audit).is_empty(), "nothing was attempted");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_service_set_aside_for_a_plugin_has_no_working_token_from_before_its_first_start() {
+        use crate::manager::services::tests::deployment_token;
+        use temps_auth::{DeploymentTokenValidationError, DeploymentTokenValidationService};
+
+        let Some(platform) = platform("setting a service aside for a plugin").await else {
+            return;
+        };
+        // The administrator the test signs in as.
+        platform.user(1).await;
+        let audit = Arc::new(RecordingAuditLogger::default());
+        let state = state_on(&platform, audit.clone()).await;
+        let admin = || user_auth(Role::PlatformAdmin);
+        // A service made for a plugin, not deployed yet, and the token its
+        // first deployment will be handed.
+        let binding = platform.service("reports-service").await;
+        const TOKEN: &str = "dt_reservedservicefixture00000000000000001";
+        deployment_token(&platform, binding.project_id, TOKEN).await;
+        let tokens = DeploymentTokenValidationService::new(platform.db());
+        let opens = || async { tokens.validate_token(TOKEN).await };
+        assert!(opens().await.is_ok(), "an ordinary service has its token");
+
+        // A service that does not exist is not set aside, and says which.
+        let error =
+            reserve_plugin_service(admin(), State(state.clone()), metadata(), reserve(999_999))
+                .await
+                .expect_err("no such service");
+        let refused = error.into_response();
+        assert_eq!(refused.status(), StatusCode::NOT_FOUND);
+        let body = axum::body::to_bytes(refused.into_body(), 1 << 20)
+            .await
+            .expect("problem body");
+        let problem: serde_json::Value = serde_json::from_slice(&body).expect("problem json");
+        assert!(
+            problem["detail"]
+                .as_str()
+                .is_some_and(|detail| detail.contains("999999")),
+            "{problem}"
+        );
+        assert_eq!(
+            operations(&audit),
+            ["EXTERNAL_PLUGIN_SERVICE_RESERVE_FAILED"]
+        );
+
+        // Set aside before anything runs: the token opens nothing from the
+        // container's first start, not only once the service is a plugin.
+        for _ in 0..2 {
+            let Json(reserved) = reserve_plugin_service(
+                admin(),
+                State(state.clone()),
+                metadata(),
+                reserve(binding.project_id),
+            )
+            .await
+            .expect("the service is set aside, and again without complaint");
+            assert_eq!(reserved.project_id, binding.project_id);
+        }
+        assert_eq!(
+            operations(&audit)[1..],
+            [
+                "EXTERNAL_PLUGIN_SERVICE_RESERVED",
+                "EXTERNAL_PLUGIN_SERVICE_RESERVED"
+            ]
+        );
+        assert!(matches!(
+            opens().await,
+            Err(DeploymentTokenValidationError::InvalidToken)
+        ));
+
+        // It becomes the plugin: still nothing.
+        let plugin = serve_plugin("reports", SECRET);
+        platform.deploy(binding, plugin.port).await;
+        let (status, _) =
+            add_service_plugin(admin(), State(state.clone()), metadata(), add(binding))
+                .await
+                .expect("the service is added as a plugin");
+        assert_eq!(status, StatusCode::CREATED);
+        assert!(matches!(
+            opens().await,
+            Err(DeploymentTokenValidationError::InvalidToken)
+        ));
+
+        // Removing the plugin releases the service: an ordinary one again.
+        state
+            .service
+            .uninstall_plugin("reports")
+            .await
+            .expect("the plugin is removed");
+        assert!(opens().await.is_ok(), "the service has its token back");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_list_is_served_a_page_at_a_time_and_narrowed_to_one_plugin() {
+        let Some(platform) = platform("paging the list of service plugins").await else {
+            return;
+        };
+        platform.user(1).await;
+        let state = state_on(&platform, Arc::new(RecordingAuditLogger::default())).await;
+        let admin = || user_auth(Role::PlatformAdmin);
+        let mut bindings = Vec::new();
+        let mut running = Vec::new();
+        for (name, service) in [
+            ("audit", "audit-service"),
+            ("exports", "exports-service"),
+            ("reports", "reports-service"),
+        ] {
+            let plugin = serve_plugin(name, SECRET);
+            let binding = platform.service(service).await;
+            platform.deploy(binding, plugin.port).await;
+            let (status, _) =
+                add_service_plugin(admin(), State(state.clone()), metadata(), add(binding))
+                    .await
+                    .expect("a deployed plugin service is added");
+            assert_eq!(status, StatusCode::CREATED);
+            bindings.push(binding);
+            running.push(plugin);
+        }
+        let list = |query: PluginServicesQuery| {
+            let state = state.clone();
+            async move {
+                let Json(listed) =
+                    get_plugin_services(admin(), State(state), axum::extract::Query(query))
+                        .await
+                        .expect("list");
+                let names: Vec<String> = listed
+                    .plugins
+                    .iter()
+                    .map(|plugin| plugin.name.clone())
+                    .collect();
+                (names, listed.total, listed.page, listed.page_size)
+            }
+        };
+
+        // Twenty a page unless asked, by name.
+        assert_eq!(
+            list(PluginServicesQuery::default()).await,
+            (
+                vec!["audit".into(), "exports".into(), "reports".into()],
+                3,
+                1,
+                20
+            )
+        );
+        let two = |page| PluginServicesQuery {
+            page: Some(page),
+            page_size: Some(2),
+            ..Default::default()
+        };
+        assert_eq!(
+            list(two(1)).await,
+            (vec!["audit".into(), "exports".into()], 3, 1, 2)
+        );
+        assert_eq!(list(two(2)).await, (vec!["reports".into()], 3, 2, 2));
+        assert_eq!(list(two(3)).await, (Vec::new(), 3, 3, 2));
+        // Never more than a hundred, whatever is asked.
+        let (_, _, _, served) = list(PluginServicesQuery {
+            page_size: Some(100_000),
+            ..Default::default()
+        })
+        .await;
+        assert_eq!(served, 100);
+
+        // One plugin, by its name or by the service it runs as.
+        assert_eq!(
+            list(PluginServicesQuery {
+                name: Some("exports".into()),
+                ..Default::default()
+            })
+            .await,
+            (vec!["exports".into()], 1, 1, 20)
+        );
+        assert_eq!(
+            list(PluginServicesQuery {
+                project_id: Some(bindings[2].project_id),
+                ..Default::default()
+            })
+            .await,
+            (vec!["reports".into()], 1, 1, 20)
+        );
+        assert_eq!(
+            list(PluginServicesQuery {
+                name: Some("nothing-by-this-name".into()),
+                ..Default::default()
+            })
+            .await,
+            (Vec::new(), 0, 1, 20)
+        );
     }
 
     #[tokio::test]
@@ -542,10 +960,13 @@ pub(super) mod tests {
         let audit = Arc::new(RecordingAuditLogger::default());
         let state = test_state_with_audit(audit.clone());
 
-        let Json(listed) =
-            get_plugin_services(user_auth(Role::PlatformAdmin), State(state.clone()))
-                .await
-                .expect("the capability is readable");
+        let Json(listed) = get_plugin_services(
+            user_auth(Role::PlatformAdmin),
+            State(state.clone()),
+            all_plugins(),
+        )
+        .await
+        .expect("the capability is readable");
         assert!(!listed.configured);
         assert!(
             listed
@@ -617,10 +1038,13 @@ pub(super) mod tests {
             list_external_plugins(user_auth(Role::User), State(state.clone())).await;
         assert!(manifests.is_empty());
         // An administrator sees it, with what to do.
-        let Json(listed) =
-            get_plugin_services(user_auth(Role::PlatformAdmin), State(state.clone()))
-                .await
-                .expect("the listing is readable");
+        let Json(listed) = get_plugin_services(
+            user_auth(Role::PlatformAdmin),
+            State(state.clone()),
+            all_plugins(),
+        )
+        .await
+        .expect("the listing is readable");
         assert!(listed.plugins.is_empty());
         assert_eq!(listed.retired.len(), 1);
         assert_eq!(listed.retired[0].name, "reports");
@@ -650,9 +1074,10 @@ pub(super) mod tests {
             ]
         );
         assert!(installation.join("1.4.0-abc/plugin").is_file());
-        let Json(after) = get_plugin_services(user_auth(Role::PlatformAdmin), State(state))
-            .await
-            .expect("the listing is readable");
+        let Json(after) =
+            get_plugin_services(user_auth(Role::PlatformAdmin), State(state), all_plugins())
+                .await
+                .expect("the listing is readable");
         assert!(after.retired.is_empty());
     }
 
@@ -702,7 +1127,7 @@ pub(super) mod tests {
         let Some(platform) = platform("adding a service as a plugin over the API").await else {
             return;
         };
-        let plugin = serve_plugin("reports", TOKEN);
+        let plugin = serve_plugin("reports", SECRET);
         let binding = platform.service("reports-service").await;
         let deployment_id = platform.deploy(binding, plugin.port).await;
         let audit = Arc::new(RecordingAuditLogger::default());
@@ -729,10 +1154,13 @@ pub(super) mod tests {
             ]
         );
 
-        let Json(listed) =
-            get_plugin_services(user_auth(Role::PlatformAdmin), State(state.clone()))
-                .await
-                .expect("list");
+        let Json(listed) = get_plugin_services(
+            user_auth(Role::PlatformAdmin),
+            State(state.clone()),
+            all_plugins(),
+        )
+        .await
+        .expect("list");
         assert!(listed.configured);
         assert_eq!(listed.reason, None);
         assert_eq!(listed.plugins.len(), 1);
@@ -766,10 +1194,13 @@ pub(super) mod tests {
         ))
         .await
         .expect("link a database to the plugin's service");
-        let Json(with_storage) =
-            get_plugin_services(user_auth(Role::PlatformAdmin), State(state.clone()))
-                .await
-                .expect("list");
+        let Json(with_storage) = get_plugin_services(
+            user_auth(Role::PlatformAdmin),
+            State(state.clone()),
+            all_plugins(),
+        )
+        .await
+        .expect("list");
         assert_eq!(with_storage.plugins[0].own_storage, ["reports-db"]);
 
         // Removing the plugin revokes it and leaves the service alone.
@@ -783,9 +1214,13 @@ pub(super) mod tests {
             Some(false),
             "the plugin's actor is revoked"
         );
-        let Json(after) = get_plugin_services(user_auth(Role::PlatformAdmin), State(state.clone()))
-            .await
-            .expect("list");
+        let Json(after) = get_plugin_services(
+            user_auth(Role::PlatformAdmin),
+            State(state.clone()),
+            all_plugins(),
+        )
+        .await
+        .expect("list");
         assert!(after.plugins.is_empty());
         let response = reqwest::get(format!(
             "http://127.0.0.1:{}{}",
@@ -812,7 +1247,7 @@ pub(super) mod tests {
         else {
             return;
         };
-        let plugin = serve_plugin("reports", TOKEN);
+        let plugin = serve_plugin("reports", SECRET);
         let binding = platform.service("reports-service").await;
         platform.deploy(binding, plugin.port).await;
         let audit = Arc::new(RecordingAuditLogger::default());
@@ -963,11 +1398,11 @@ pub(super) mod tests {
         let Some(platform) = platform("adding a service at a named deployment").await else {
             return;
         };
-        let first = serve_plugin("reports", TOKEN);
+        let first = serve_plugin("reports", SECRET);
         let binding = platform.service("reports-service").await;
         let watched = platform.deploy(binding, first.port).await;
         // Another deployment becomes current before the service is added.
-        let second = serve_plugin("reports", TOKEN);
+        let second = serve_plugin("reports", SECRET);
         let current = platform.deploy(binding, second.port).await;
         let audit = Arc::new(RecordingAuditLogger::default());
         let state = state_on(&platform, audit.clone()).await;
@@ -998,10 +1433,13 @@ pub(super) mod tests {
                 .contains(&format!("deployment {current}, not deployment {watched}"))),
             "{problem}"
         );
-        let Json(listed) =
-            get_plugin_services(user_auth(Role::PlatformAdmin), State(state.clone()))
-                .await
-                .expect("list");
+        let Json(listed) = get_plugin_services(
+            user_auth(Role::PlatformAdmin),
+            State(state.clone()),
+            all_plugins(),
+        )
+        .await
+        .expect("list");
         assert!(listed.plugins.is_empty(), "nothing was added");
 
         let (status, Json(added)) = add_service_plugin(

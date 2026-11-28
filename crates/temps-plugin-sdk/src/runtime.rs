@@ -115,9 +115,9 @@ pub fn run_plugin<P: ExternalPlugin + Default>(plugin: P) {
 pub struct ServiceEnvironment {
     /// `PORT`: the port the service must listen on. Defaults to 8080.
     pub port: u16,
-    /// `TEMPS_API_TOKEN`: the deployment token. The request-assertion secret
-    /// is derived from it; see [`service_auth_secret`].
-    api_token: String,
+    /// `TEMPS_PLUGIN_SECRET`: the secret Temps gave this deployment, and
+    /// presents with every request to it.
+    secret: String,
     /// `TEMPS_API_URL` without its `/api` suffix: where the instance answers.
     pub host_api_url: Option<String>,
     /// `TEMPS_PLUGIN_DATA_DIR`, or `/data`: where the plugin keeps its files.
@@ -128,7 +128,7 @@ impl std::fmt::Debug for ServiceEnvironment {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ServiceEnvironment")
             .field("port", &self.port)
-            .field("api_token", &"[REDACTED]")
+            .field("secret", &"[REDACTED]")
             .field("host_api_url", &self.host_api_url)
             .field("data_dir", &self.data_dir)
             .finish()
@@ -173,14 +173,15 @@ impl ServiceEnvironment {
                     ),
                 })?,
         };
-        let api_token =
-            value("TEMPS_API_TOKEN").ok_or_else(|| crate::error::PluginSdkError::Args {
-                message: "TEMPS_API_TOKEN is not set. A plugin runs as a Temps service: deploy it \
-                          to a Temps instance, which sets this variable on every deployment, and \
-                          add the service under Settings > Plugins. Temps and the plugin both \
-                          derive the request-assertion secret from it."
+        let secret = value(temps_plugin_protocol::PLUGIN_SECRET_ENV).ok_or_else(|| {
+            crate::error::PluginSdkError::Args {
+                message: "TEMPS_PLUGIN_SECRET is not set. A plugin runs as a Temps service: \
+                          deploy it to a Temps instance, which sets this variable on every \
+                          deployment, and add the service under Settings > Plugins. It is the \
+                          secret Temps presents with every request to the plugin."
                     .to_string(),
-            })?;
+            }
+        })?;
         let host_api_url = value("TEMPS_API_URL").map(|url| {
             let url = url.trim_end_matches('/');
             url.strip_suffix("/api").unwrap_or(url).to_string()
@@ -190,7 +191,7 @@ impl ServiceEnvironment {
         );
         Ok(Self {
             port,
-            api_token,
+            secret,
             host_api_url,
             data_dir,
         })
@@ -198,30 +199,8 @@ impl ServiceEnvironment {
 
     /// The secret Temps presents with every request to this service.
     pub fn auth_secret(&self) -> String {
-        service_auth_secret(&self.api_token)
+        self.secret.clone()
     }
-}
-
-/// The request-assertion secret of a plugin that runs as a Temps service:
-/// the lowercase hex SHA-256 of [`temps_plugin_protocol::SERVICE_AUTH_CONTEXT`],
-/// a NUL byte and the service's deployment token.
-///
-/// Temps computes the same value from the token it issued, so nothing has to
-/// be exchanged, and the token itself is never sent to the plugin's port.
-pub fn service_auth_secret(api_token: &str) -> String {
-    use sha2::Digest as _;
-    use std::fmt::Write as _;
-
-    let mut hasher = sha2::Sha256::new();
-    hasher.update(temps_plugin_protocol::SERVICE_AUTH_CONTEXT.as_bytes());
-    hasher.update([0u8]);
-    hasher.update(api_token.as_bytes());
-    let digest = hasher.finalize();
-    let mut secret = String::with_capacity(digest.len() * 2);
-    for byte in digest.iter() {
-        let _ = write!(secret, "{byte:02x}");
-    }
-    secret
 }
 
 fn write_handshake_message(message: &HandshakeMessage) -> Result<(), crate::error::PluginSdkError> {
@@ -670,7 +649,11 @@ async fn serve<P: ExternalPlugin>(
     tokio::pin!(shutdown);
 
     let serve_app_for_loop = serve_app.clone();
-    let listener_task = tokio::spawn(async move {
+    // The accept loop owns the listener. It ends with this function however
+    // this function ends, a failed start hook included: a loop left running
+    // would keep the port, so a program that serves the plugin itself could
+    // not bind it again to retry.
+    let _listener_task = AbortOnDrop(tokio::spawn(async move {
         loop {
             match listener.accept().await {
                 Ok(stream) => {
@@ -702,7 +685,7 @@ async fn serve<P: ExternalPlugin>(
                 }
             }
         }
-    });
+    }));
 
     // Wait for the platform channel to connect. A child process was started
     // by the platform, which connects at once or never. A service is started
@@ -712,7 +695,6 @@ async fn serve<P: ExternalPlugin>(
             _ = connected.notified() => {}
             _ = &mut shutdown => {
                 info!(plugin = %plugin_name, "Received shutdown signal before the platform connected");
-                listener_task.abort();
                 return Ok(());
             }
         }
@@ -724,7 +706,6 @@ async fn serve<P: ExternalPlugin>(
             plugin = %plugin_name,
             "Platform did not connect the channel within 30s — running without platform data access"
         );
-        listener_task.abort();
         return Err(crate::error::PluginSdkError::Initialization {
             plugin_name: plugin_name.clone(),
             reason: "Platform channel connection timed out after 30s".to_string(),
@@ -809,11 +790,18 @@ async fn serve<P: ExternalPlugin>(
     info!(plugin = %plugin_name, "Received shutdown signal");
     plugin.on_shutdown();
 
-    // Cleanup
-    listener_task.abort();
     info!(plugin = %plugin_name, "Plugin shut down cleanly");
 
     Ok(())
+}
+
+/// A task that is stopped when this is dropped.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 /// Spawn a task that reads events from the channel and calls on_event.
@@ -1098,6 +1086,8 @@ mod tests {
     fn the_service_environment_is_what_temps_sets_on_a_deployment() {
         let environment = environment(&[
             ("PORT", "3000"),
+            ("TEMPS_PLUGIN_SECRET", "secret-of-this-deployment"),
+            // The deployment token is not what Temps authenticates with.
             ("TEMPS_API_TOKEN", "dt_example"),
             ("TEMPS_API_URL", "https://temps.example.com/api/"),
         ])
@@ -1108,22 +1098,18 @@ mod tests {
             Some("https://temps.example.com")
         );
         assert_eq!(environment.data_dir, PathBuf::from("/data"));
-        // The secret is stable across both sides: the platform derives the
-        // same value from the token it issued.
-        assert_eq!(
-            environment.auth_secret(),
-            "2ec7a454828e34191fc092dbafcb99df2d280ae2dac66df185cfe83666092593"
-        );
+        // The secret is the one Temps gave this deployment, as it is.
+        assert_eq!(environment.auth_secret(), "secret-of-this-deployment");
         assert!(
-            !format!("{environment:?}").contains("dt_example"),
-            "the deployment token is never printed"
+            !format!("{environment:?}").contains("secret-of-this-deployment"),
+            "the secret is never printed"
         );
     }
 
     #[test]
-    fn the_service_environment_has_defaults_for_everything_but_the_token() {
+    fn the_service_environment_has_defaults_for_everything_but_the_secret() {
         let environment =
-            environment(&[("TEMPS_API_TOKEN", "dt_example")]).expect("only the token is required");
+            environment(&[("TEMPS_PLUGIN_SECRET", "secret")]).expect("only the secret is required");
         assert_eq!(environment.port, DEFAULT_SERVICE_PORT);
         assert_eq!(environment.host_api_url, None);
 
@@ -1133,18 +1119,23 @@ mod tests {
 
     fn environment_with_data_dir() -> ServiceEnvironment {
         environment(&[
-            ("TEMPS_API_TOKEN", "dt_example"),
+            ("TEMPS_PLUGIN_SECRET", "secret"),
             ("TEMPS_PLUGIN_DATA_DIR", "/var/lib/plugin"),
         ])
         .expect("a data directory can be named")
     }
 
     #[test]
-    fn a_service_without_a_deployment_token_explains_how_a_plugin_runs() {
-        for pairs in [&[][..], &[("TEMPS_API_TOKEN", "   ")][..]] {
-            let error = environment(pairs).expect_err("the token is required");
+    fn a_service_without_its_secret_explains_how_a_plugin_runs() {
+        for pairs in [
+            &[][..],
+            &[("TEMPS_PLUGIN_SECRET", "   ")][..],
+            // A deployment token alone is not the secret.
+            &[("TEMPS_API_TOKEN", "dt_example")][..],
+        ] {
+            let error = environment(pairs).expect_err("the secret is required");
             assert!(
-                error.0.contains("TEMPS_API_TOKEN is not set"),
+                error.0.contains("TEMPS_PLUGIN_SECRET is not set"),
                 "{}",
                 error.0
             );
@@ -1155,7 +1146,7 @@ mod tests {
     #[test]
     fn a_service_with_an_unusable_port_names_the_value() {
         for port in ["0", "70000", "http"] {
-            let error = environment(&[("PORT", port), ("TEMPS_API_TOKEN", "dt_example")])
+            let error = environment(&[("PORT", port), ("TEMPS_PLUGIN_SECRET", "secret")])
                 .expect_err("the port is invalid");
             assert!(
                 error.0.contains(&format!("PORT is '{port}'")),
@@ -1165,19 +1156,12 @@ mod tests {
         }
     }
 
-    #[test]
-    fn different_tokens_give_unrelated_secrets() {
-        let first = service_auth_secret("dt_first");
-        let second = service_auth_secret("dt_second");
-        assert_ne!(first, second);
-        assert_eq!(first.len(), 64);
-        assert!(!first.contains("dt_first"));
-    }
-
     /// A plugin with one route, which also asks the platform for projects.
     #[derive(Default)]
     struct Probe {
         started: Arc<AtomicBool>,
+        /// Whether the start hook fails.
+        refuses_to_start: bool,
     }
 
     impl ExternalPlugin for Probe {
@@ -1203,6 +1187,12 @@ mod tests {
         }
 
         fn on_start(&self, _ctx: &PluginContext) -> Result<(), crate::error::PluginSdkError> {
+            if self.refuses_to_start {
+                return Err(crate::error::PluginSdkError::Initialization {
+                    plugin_name: "probe".to_string(),
+                    reason: "the start hook failed".to_string(),
+                });
+            }
             self.started.store(true, Ordering::SeqCst);
             Ok(())
         }
@@ -1249,11 +1239,14 @@ mod tests {
     }
 
     async fn serve_probe(service: bool) -> Served {
+        serve_plugin(Probe::default(), service).await
+    }
+
+    async fn serve_plugin(plugin: Probe, service: bool) -> Served {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
             .await
             .unwrap();
         let address = listener.local_addr().unwrap();
-        let plugin = Probe::default();
         let started = plugin.started.clone();
         let manifest = plugin.manifest();
         let data = tempfile_free::Directory::new("probe");
@@ -1408,6 +1401,38 @@ mod tests {
                 .0,
             200
         );
+    }
+
+    /// A program that serves the plugin itself is told the start hook failed
+    /// and gets its port back, so it can serve the plugin again.
+    #[tokio::test]
+    async fn a_service_whose_start_hook_fails_stops_listening() {
+        let mut served = serve_plugin(
+            Probe {
+                refuses_to_start: true,
+                ..Probe::default()
+            },
+            true,
+        )
+        .await;
+        let _channel = open_channel(served.address, Some(SECRET)).await.unwrap();
+
+        let outcome = (&mut served.task).await.expect("serving ended");
+        let error = outcome.expect_err("the start hook failed");
+        assert!(
+            error.to_string().contains("the start hook failed"),
+            "{error}"
+        );
+
+        let mut bound_again = false;
+        for _ in 0..200 {
+            if tokio::net::TcpListener::bind(served.address).await.is_ok() {
+                bound_again = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(bound_again, "the port is still held after serving failed");
     }
 
     /// The platform restarts while the plugin's container keeps running: the

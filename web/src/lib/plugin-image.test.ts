@@ -71,6 +71,8 @@ interface Fake {
   statuses?: string[]
   /** Refusals of the add, one per attempt, before it is accepted. */
   refuseAdd?: Response[]
+  /** Refusals to set the service aside, one per attempt. */
+  refuseReserve?: Response[]
 }
 
 function temps(fake: Fake) {
@@ -78,6 +80,7 @@ function temps(fake: Fake) {
   let looks = 0
   let deployment = 41
   const refusals = [...(fake.refuseAdd ?? [])]
+  const reserveRefusals = [...(fake.refuseReserve ?? [])]
   const api = mockApi({
     'GET /projects/by-slug/reports': () =>
       fake.taken
@@ -107,6 +110,13 @@ function temps(fake: Fake) {
     },
     'GET /projects/7/deployments/42': () => look(42),
     'GET /projects/7/deployments/43': () => look(43),
+    'POST /x/plugins/services/reserve': async (request) => {
+      bodies.reserve = await request.json()
+      return (
+        reserveRefusals.shift() ??
+        jsonResponse({ project_id: 7, message: 'Set aside.' })
+      )
+    },
     'POST /x/plugins/services': async (request) => {
       bodies.add = await request.json()
       return (
@@ -155,11 +165,15 @@ test('an image becomes a service, is deployed, waited for and added, in that ord
   expect(projectSlug).toBe('reports')
   expect(deploymentId).toBe(42)
   expect(steps).toEqual(['service', 'deploy', 'live', 'add'])
+  // Set aside for a plugin before the image first runs in it, so the
+  // service's deployment token never works for the plugin's code.
   expect(server.posts()).toEqual([
     '/projects',
+    '/x/plugins/services/reserve',
     '/projects/7/environments/9/deploy/image',
     '/x/plugins/services',
   ])
+  expect(server.bodies.reserve).toEqual({ project_id: 7 })
   expect(server.bodies.project).toMatchObject({
     name: 'reports',
     source_type: 'docker_image',
@@ -206,6 +220,7 @@ test('a port corrected after a failed deployment is given to the service before 
       .map(({ method, path }) => `${method} ${path}`)
   expect(writes()).toEqual([
     'POST /projects',
+    'POST /x/plugins/services/reserve',
     'POST /projects/7/environments/9/deploy/image',
     'PATCH /projects/7/deployment-config',
     'POST /projects/7/environments/9/deploy/image',
@@ -236,9 +251,62 @@ test('a deployment that fails adds nothing, and trying again deploys to the same
   await run(progress).result.catch(() => {})
   expect(server.posts()).toEqual([
     '/projects',
+    '/x/plugins/services/reserve',
     '/projects/7/environments/9/deploy/image',
     '/projects/7/environments/9/deploy/image',
   ])
+})
+
+test('a service that cannot be set aside for a plugin gets no image, and trying again asks for the same service', async () => {
+  const server = temps({
+    refuseReserve: [
+      jsonResponse({ title: 'Plugin Service Reservation Not Saved' }, 503),
+    ],
+  })
+  const progress: PluginImageProgress = {}
+  const refused = await run(progress).result.catch((error: unknown) => error)
+  expect(refused).toMatchObject({
+    title: 'Plugin Service Reservation Not Saved',
+  })
+  // Nothing ran in the service: its token still works, and that is safe
+  // only while no plugin's code has started there.
+  expect(server.posts()).toEqual(['/projects', '/x/plugins/services/reserve'])
+  expect(progress.reserved).toBeUndefined()
+
+  const { added } = await run(progress).result
+  expect(added.name).toBe('reports')
+  expect(server.posts()).toEqual([
+    '/projects',
+    '/x/plugins/services/reserve',
+    '/x/plugins/services/reserve',
+    '/projects/7/environments/9/deploy/image',
+    '/x/plugins/services',
+  ])
+})
+
+test('an add refused because another deployment took over deploys the image again on retry', async () => {
+  const server = temps({
+    refuseAdd: [
+      jsonResponse({ title: 'Service Runs Another Deployment' }, 409),
+    ],
+  })
+  const progress: PluginImageProgress = {}
+  const refused = await run(progress).result.catch((error: unknown) => error)
+  expect(refused).toMatchObject({ title: 'Service Runs Another Deployment' })
+  // The deployment that was waited for is given up on.
+  expect(progress.deploymentId).toBeUndefined()
+  expect(progress.live).toBeUndefined()
+
+  const again = run(progress)
+  const { added, deploymentId } = await again.result
+  expect(added.name).toBe('reports')
+  expect(deploymentId).toBe(43)
+  expect(again.steps).toEqual(['deploy', 'live', 'add'])
+  expect(server.bodies.add).toEqual({
+    project_id: 7,
+    environment_id: 9,
+    deployment_id: 43,
+  })
 })
 
 test('a refused add is tried again without creating or deploying anything twice', async () => {
@@ -263,6 +331,7 @@ test('a refused add is tried again without creating or deploying anything twice'
   expect(again.steps).toEqual(['add'])
   expect(server.posts()).toEqual([
     '/projects',
+    '/x/plugins/services/reserve',
     '/projects/7/environments/9/deploy/image',
     '/x/plugins/services',
     '/x/plugins/services',
@@ -281,6 +350,7 @@ test('a deployment that is still not live is not given up on: trying again keeps
   expect(progress.deploymentId).toBe(42)
   expect(server.posts()).toEqual([
     '/projects',
+    '/x/plugins/services/reserve',
     '/projects/7/environments/9/deploy/image',
   ])
 })

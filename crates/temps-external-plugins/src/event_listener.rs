@@ -314,11 +314,27 @@ impl PluginEventListener {
                 // other plugins get the event without waiting for it.
                 if !manager.is_running(&manifest.name).await {
                     if manager.stopped_service_takes_events(&manifest.name).await {
-                        tokio::spawn(Self::deliver_after_start(
-                            manager.clone(),
-                            manifest.name.clone(),
-                            event.clone(),
-                        ));
+                        // A bounded number wait; see
+                        // `MAX_EVENTS_WAITING_FOR_START`.
+                        match manager.event_wait_slot() {
+                            Some(slot) => {
+                                let delivery = Self::deliver_after_start(
+                                    manager.clone(),
+                                    manifest.name.clone(),
+                                    event.clone(),
+                                );
+                                tokio::spawn(async move {
+                                    let _slot = slot;
+                                    delivery.await;
+                                });
+                            }
+                            None => warn!(
+                                plugin = %manifest.name,
+                                event_type = %event_type,
+                                event_id = %event.id,
+                                "Event dropped: too many events already wait for plugins to be started"
+                            ),
+                        }
                     }
                     continue;
                 }

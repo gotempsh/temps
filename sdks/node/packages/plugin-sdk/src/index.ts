@@ -38,10 +38,9 @@ export { runPlugin } from "./runtime.js";
 
 // Running as a Temps service
 export {
-  serviceAuthSecret,
   serviceEnvironment,
   PLUGIN_HELLO_PATH,
-  SERVICE_AUTH_CONTEXT,
+  PLUGIN_SECRET_ENV,
   DEFAULT_SERVICE_PORT,
   DEFAULT_SERVICE_DATA_DIR,
 } from "./service.js";

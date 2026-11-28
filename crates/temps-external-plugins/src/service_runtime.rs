@@ -9,9 +9,9 @@
 //! running container of the service a plugin is bound to, proves to it that
 //! the caller is this Temps instance, and reads its manifest.
 //!
-//! Nothing is exchanged to make that work. Every deployment already carries a
-//! deployment token; both sides derive the request-assertion secret from it
-//! (see [`temps_plugin_protocol::SERVICE_AUTH_CONTEXT`]).
+//! Nothing is exchanged to make that work. Every deployment is started with
+//! a secret of its own, which only this Temps instance can compute again
+//! (see [`temps_core::plugin_secret`]).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -24,7 +24,7 @@ use sha2::{Digest as _, Sha256};
 use temps_core::{ExecutionEnvironment, RuntimeContext, ServiceEndpointScheme};
 use temps_entities::{deployment_containers, deployments, environments, nodes, projects};
 use temps_plugin_protocol::{
-    PluginServiceHello, EXTERNAL_PLUGIN_PROTOCOL_VERSION, PLUGIN_HELLO_PATH, SERVICE_AUTH_CONTEXT,
+    PluginServiceHello, EXTERNAL_PLUGIN_PROTOCOL_VERSION, PLUGIN_HELLO_PATH,
 };
 use thiserror::Error;
 
@@ -74,15 +74,13 @@ pub enum ServiceAttachError {
     },
     #[error("Deployment {deployment_id} of service '{service}' has no running container that Temps can reach. Check the deployment's logs")]
     NoReachableContainer { service: String, deployment_id: i32 },
-    #[error("Temps could not read the deployment token of service '{service}', which it authenticates to the plugin with: {reason}")]
-    Token { service: String, reason: String },
     #[error("Service '{service}' did not answer at {endpoint}: {reason}")]
     Unreachable {
         service: String,
         endpoint: String,
         reason: String,
     },
-    #[error("Service '{service}' refused this Temps instance. A plugin derives its secret from the deployment token it was started with; redeploy the service so it picks up the current one")]
+    #[error("Service '{service}' refused this Temps instance. A plugin is given its secret (TEMPS_PLUGIN_SECRET) when its service is deployed; redeploy the service so it receives one from this instance, and build the plugin with a current Temps plugin SDK")]
     Refused { service: String },
     #[error("Service '{service}' is not a plugin: it does not answer {path}. Build it with the Temps plugin SDK, which serves that path when the plugin runs as a service", path = PLUGIN_HELLO_PATH)]
     NotAPlugin { service: String },
@@ -160,17 +158,17 @@ impl ServiceAttachError {
     }
 }
 
-pub use temps_core::DeploymentTokenSource;
+/// Gives the secret Temps shares with one deployment: the value that
+/// deployment's containers were started with as `TEMPS_PLUGIN_SECRET`.
+pub trait DeploymentSecrets: Send + Sync {
+    fn plugin_secret(&self, deployment_id: i32) -> String;
+}
 
-/// The secret Temps presents to a plugin service: the lowercase hex SHA-256
-/// of [`SERVICE_AUTH_CONTEXT`], a NUL byte and the service's deployment
-/// token. The plugin SDK computes the same value.
-pub fn service_auth_secret(api_token: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(SERVICE_AUTH_CONTEXT.as_bytes());
-    hasher.update([0u8]);
-    hasher.update(api_token.as_bytes());
-    hex::encode(hasher.finalize())
+/// Derived from this instance's encryption key, as the deploy pipeline does.
+impl DeploymentSecrets for temps_core::EncryptionService {
+    fn plugin_secret(&self, deployment_id: i32) -> String {
+        temps_core::plugin_service_secret(self, deployment_id)
+    }
 }
 
 /// The running container of a plugin's service, as the database describes it.
@@ -245,17 +243,33 @@ pub(crate) async fn resolve_target(
         .order_by_asc(deployment_containers::Column::Id)
         .all(db)
         .await?;
+    // The nodes of every replica in one query, not one query per replica.
+    let node_ids = containers
+        .iter()
+        .filter_map(|container| container.node_id)
+        .collect::<std::collections::BTreeSet<_>>();
+    let node_addresses = if node_ids.is_empty() {
+        std::collections::HashMap::new()
+    } else {
+        nodes::Entity::find()
+            .filter(nodes::Column::Id.is_in(node_ids))
+            .all(db)
+            .await?
+            .into_iter()
+            .map(|node| (node.id, node.data_address().to_string()))
+            .collect::<std::collections::HashMap<_, _>>()
+    };
     let mut endpoint = None;
     for container in &containers {
         let node_address = match container.node_id {
             None => None,
-            Some(node_id) => match nodes::Entity::find_by_id(node_id).one(db).await? {
-                Some(node) => Some(node.data_address().to_string()),
+            Some(node_id) => match node_addresses.get(&node_id) {
+                Some(address) => Some(address.as_str()),
                 // The node is gone; so is this container.
                 None => continue,
             },
         };
-        if let Some(authority) = container_authority(container, node_address.as_deref(), runtime) {
+        if let Some(authority) = container_authority(container, node_address, runtime) {
             endpoint = Some(PluginEndpoint::Tcp(authority));
             break;
         }
@@ -468,7 +482,7 @@ fn check_hello(service: &str, hello: &PluginServiceHello) -> Result<(), ServiceA
 /// services. Absent on a server that has no deployments.
 #[derive(Clone)]
 pub struct ServiceRuntime {
-    pub(crate) tokens: Arc<dyn DeploymentTokenSource>,
+    pub(crate) secrets: Arc<dyn DeploymentSecrets>,
     pub(crate) runtime: RuntimeContext,
     /// Starts a stopped environment again and keeps a used one awake. `None`
     /// when this process does not run the proxy that owns that lifecycle.
@@ -476,9 +490,9 @@ pub struct ServiceRuntime {
 }
 
 impl ServiceRuntime {
-    pub fn new(tokens: Arc<dyn DeploymentTokenSource>, runtime: RuntimeContext) -> Self {
+    pub fn new(secrets: Arc<dyn DeploymentSecrets>, runtime: RuntimeContext) -> Self {
         Self {
-            tokens,
+            secrets,
             runtime,
             waker: None,
         }
@@ -493,43 +507,29 @@ impl ServiceRuntime {
 #[cfg(test)]
 pub(crate) mod testing {
     use super::*;
-    use async_trait::async_trait;
 
-    /// A token source that always returns the same token.
-    pub(crate) struct FixedToken(pub &'static str);
+    /// Every deployment was started with the same secret.
+    pub(crate) struct FixedSecret(pub &'static str);
 
-    #[async_trait]
-    impl DeploymentTokenSource for FixedToken {
-        async fn deployment_token(&self, _: i32, _: i32) -> Result<String, String> {
-            Ok(self.0.to_string())
+    impl DeploymentSecrets for FixedSecret {
+        fn plugin_secret(&self, _: i32) -> String {
+            self.0.to_string()
         }
     }
 
-    /// A token source for a service that has several tokens: the first is
-    /// the newest, and a running container may hold any of them.
-    pub(crate) struct Tokens(pub Vec<&'static str>);
+    /// Each deployment was started with a secret of its own, as in a real
+    /// instance.
+    pub(crate) struct PerDeployment;
 
-    #[async_trait]
-    impl DeploymentTokenSource for Tokens {
-        async fn deployment_token(&self, _: i32, _: i32) -> Result<String, String> {
-            self.0
-                .first()
-                .map(|token| token.to_string())
-                .ok_or_else(|| "no token".to_string())
-        }
-
-        async fn deployment_tokens(&self, _: i32, _: i32) -> Result<Vec<String>, String> {
-            Ok(self.0.iter().map(|token| token.to_string()).collect())
+    impl PerDeployment {
+        pub(crate) fn secret(deployment_id: i32) -> String {
+            format!("secret-of-deployment-{deployment_id}")
         }
     }
 
-    /// A token source that cannot read any token.
-    pub(crate) struct NoToken;
-
-    #[async_trait]
-    impl DeploymentTokenSource for NoToken {
-        async fn deployment_token(&self, _: i32, _: i32) -> Result<String, String> {
-            Err("the token store is unavailable".to_string())
+    impl DeploymentSecrets for PerDeployment {
+        fn plugin_secret(&self, deployment_id: i32) -> String {
+            Self::secret(deployment_id)
         }
     }
 }
@@ -577,17 +577,23 @@ mod tests {
     }
 
     #[test]
-    fn the_secret_matches_what_the_plugin_sdk_derives() {
-        // The same vector is asserted in temps-plugin-sdk: the two sides must
-        // agree without ever exchanging the value.
+    fn the_deploy_pipeline_and_the_sdk_name_the_same_variable() {
+        // The pipeline writes it and the SDK reads it; neither crate depends
+        // on the other.
         assert_eq!(
-            service_auth_secret("dt_example"),
-            "2ec7a454828e34191fc092dbafcb99df2d280ae2dac66df185cfe83666092593"
+            temps_core::PLUGIN_SECRET_ENV,
+            temps_plugin_protocol::PLUGIN_SECRET_ENV
         );
-        assert_ne!(
-            service_auth_secret("dt_example"),
-            service_auth_secret("dt_other")
+    }
+
+    #[test]
+    fn this_instance_presents_what_the_pipeline_gave_the_deployment() {
+        let encryption = temps_core::EncryptionService::new(&"7a".repeat(32)).expect("a key");
+        assert_eq!(
+            encryption.plugin_secret(41),
+            temps_core::plugin_service_secret(&encryption, 41)
         );
+        assert_ne!(encryption.plugin_secret(41), encryption.plugin_secret(42));
     }
 
     #[test]
@@ -731,7 +737,7 @@ mod tests {
 
         let refused = super::hello("Reports", &endpoint, "another-secret")
             .await
-            .expect_err("a different token gives a different secret");
+            .expect_err("another deployment's secret is not this one's");
         assert!(matches!(refused, ServiceAttachError::Refused { .. }));
         assert!(refused.to_string().contains("redeploy the service"));
     }

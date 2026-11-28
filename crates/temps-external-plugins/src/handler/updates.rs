@@ -200,7 +200,7 @@ pub(super) async fn approve_plugin_update(
 
 #[cfg(test)]
 mod tests {
-    use super::super::services::tests::{add, operations, state_on};
+    use super::super::services::tests::{add, all_plugins, operations, state_on};
     use super::super::services::{add_service_plugin, get_plugin_services};
     use super::super::tests::{
         metadata, test_state_with_audit, user_auth, RecordingAuditLogger,
@@ -208,7 +208,7 @@ mod tests {
     };
     use super::*;
     use crate::manager::services::tests::{
-        eventually, platform, serve_plugin, serve_plugin_asking, Platform, TOKEN,
+        eventually, platform, serve_plugin, serve_plugin_asking, Platform, SECRET,
     };
     use crate::manager::ServicePluginState;
     use axum::response::IntoResponse;
@@ -348,7 +348,7 @@ mod tests {
         let Some(platform) = platform("approving a plugin update over the API").await else {
             return;
         };
-        let first = serve_plugin("reports", TOKEN);
+        let first = serve_plugin("reports", SECRET);
         let binding = platform.service("reports-service").await;
         let first_deployment = platform.deploy(binding, first.port).await;
         let audit = Arc::new(RecordingAuditLogger::default());
@@ -361,7 +361,7 @@ mod tests {
         assert_eq!(status, StatusCode::CREATED);
 
         // Nothing waits for a plugin that runs its approved build.
-        let Json(listed) = get_plugin_services(admin(), State(state.clone()))
+        let Json(listed) = get_plugin_services(admin(), State(state.clone()), all_plugins())
             .await
             .expect("list");
         assert_eq!(
@@ -402,16 +402,16 @@ mod tests {
         );
 
         // The service is redeployed with a build that asks for more.
-        let second = serve_plugin_asking("reports", TOKEN, vec![PluginHostPermission::AiGenerate]);
+        let second = serve_plugin_asking("reports", SECRET, vec![PluginHostPermission::AiGenerate]);
         let second_deployment = platform.deploy(binding, second.port).await;
         first.stop();
         eventually("the update is listed as waiting", || async {
-            get_plugin_services(admin(), State(state.clone()))
+            get_plugin_services(admin(), State(state.clone()), all_plugins())
                 .await
                 .is_ok_and(|Json(listed)| listed.plugins[0].pending_update.is_some())
         })
         .await;
-        let Json(listed) = get_plugin_services(admin(), State(state.clone()))
+        let Json(listed) = get_plugin_services(admin(), State(state.clone()), all_plugins())
             .await
             .expect("list");
         let plugin = &listed.plugins[0];
@@ -475,7 +475,7 @@ mod tests {
         );
         assert!(operations(&audit).contains(&"EXTERNAL_PLUGIN_UPDATE_APPROVE_FAILED".to_string()));
 
-        let Json(listed) = get_plugin_services(admin(), State(state.clone()))
+        let Json(listed) = get_plugin_services(admin(), State(state.clone()), all_plugins())
             .await
             .expect("list");
         let plugin = &listed.plugins[0];
@@ -502,7 +502,7 @@ mod tests {
         let Some(platform) = platform("approving an update that was rolled back").await else {
             return;
         };
-        let first = serve_plugin("reports", TOKEN);
+        let first = serve_plugin("reports", SECRET);
         let binding = platform.service("reports-service").await;
         let first_deployment = platform.deploy(binding, first.port).await;
         let audit = Arc::new(RecordingAuditLogger::default());
@@ -512,16 +512,16 @@ mod tests {
             .await
             .expect("a deployed plugin service is added");
 
-        let second = serve_plugin("reports", TOKEN);
+        let second = serve_plugin("reports", SECRET);
         platform.deploy(binding, second.port).await;
         first.stop();
         eventually("the update is listed as waiting", || async {
-            get_plugin_services(admin(), State(state.clone()))
+            get_plugin_services(admin(), State(state.clone()), all_plugins())
                 .await
                 .is_ok_and(|Json(listed)| listed.plugins[0].pending_update.is_some())
         })
         .await;
-        let Json(listed) = get_plugin_services(admin(), State(state.clone()))
+        let Json(listed) = get_plugin_services(admin(), State(state.clone()), all_plugins())
             .await
             .expect("list");
         let review = listed.plugins[0]
@@ -533,7 +533,7 @@ mod tests {
 
         // The service goes back to the approved deployment before anyone
         // approves the update.
-        let again = serve_plugin("reports", TOKEN);
+        let again = serve_plugin("reports", SECRET);
         platform
             .db()
             .execute_unprepared(&format!(
@@ -558,7 +558,7 @@ mod tests {
         assert_eq!(problem["title"], "No Plugin Update Waits");
         assert!(!operations(&audit).contains(&"EXTERNAL_PLUGIN_UPDATE_APPROVED".to_string()));
 
-        let Json(listed) = get_plugin_services(admin(), State(state.clone()))
+        let Json(listed) = get_plugin_services(admin(), State(state.clone()), all_plugins())
             .await
             .expect("list");
         assert_eq!(
@@ -574,7 +574,7 @@ mod tests {
         let Some(platform) = platform("listing the image of a plugin").await else {
             return;
         };
-        let first = serve_plugin("reports", TOKEN);
+        let first = serve_plugin("reports", SECRET);
         let binding = platform.service("reports-service").await;
         let first_deployment = platform
             .deploy_image(
@@ -592,7 +592,7 @@ mod tests {
                 .expect("a service deployed from an image is added");
         assert_eq!(status, StatusCode::CREATED);
 
-        let Json(listed) = get_plugin_services(admin(), State(state.clone()))
+        let Json(listed) = get_plugin_services(admin(), State(state.clone()), all_plugins())
             .await
             .expect("list");
         assert_eq!(
@@ -605,7 +605,7 @@ mod tests {
             "the content the image resolved to is what was approved"
         );
 
-        let second = serve_plugin("reports", TOKEN);
+        let second = serve_plugin("reports", SECRET);
         let second_deployment = platform
             .deploy_image(
                 binding,
@@ -615,12 +615,12 @@ mod tests {
             .await;
         first.stop();
         eventually("the new image is listed as waiting", || async {
-            get_plugin_services(admin(), State(state.clone()))
+            get_plugin_services(admin(), State(state.clone()), all_plugins())
                 .await
                 .is_ok_and(|Json(listed)| listed.plugins[0].pending_update.is_some())
         })
         .await;
-        let Json(listed) = get_plugin_services(admin(), State(state.clone()))
+        let Json(listed) = get_plugin_services(admin(), State(state.clone()), all_plugins())
             .await
             .expect("list");
         let plugin = &listed.plugins[0];
@@ -652,14 +652,14 @@ mod tests {
         );
 
         // A service built from a repository has no image to name.
-        let built = serve_plugin("audit-export", TOKEN);
+        let built = serve_plugin("audit-export", SECRET);
         let other = platform.service("audit-export-service").await;
         platform.deploy(other, built.port).await;
         let (status, _) = add_service_plugin(admin(), State(state.clone()), metadata(), add(other))
             .await
             .expect("a built service is added");
         assert_eq!(status, StatusCode::CREATED);
-        let Json(listed) = get_plugin_services(admin(), State(state.clone()))
+        let Json(listed) = get_plugin_services(admin(), State(state.clone()), all_plugins())
             .await
             .expect("list");
         let built = listed
@@ -672,14 +672,14 @@ mod tests {
 
         // An image uploaded from a client has no reference anybody named:
         // it is listed by its content alone.
-        let uploaded = serve_plugin("inventory", TOKEN);
+        let uploaded = serve_plugin("inventory", SECRET);
         let third = platform.service("inventory-service").await;
         let upload = platform.deploy_upload(third, uploaded.port).await;
         let (status, _) = add_service_plugin(admin(), State(state.clone()), metadata(), add(third))
             .await
             .expect("a service deployed from an upload is added");
         assert_eq!(status, StatusCode::CREATED);
-        let Json(listed) = get_plugin_services(admin(), State(state.clone()))
+        let Json(listed) = get_plugin_services(admin(), State(state.clone()), all_plugins())
             .await
             .expect("list");
         let uploaded = listed
