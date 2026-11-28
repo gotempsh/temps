@@ -188,6 +188,13 @@ tc qdisc add dev veth-origin root netem delay 45ms 2ms loss 0.1%
 Run an agent with public ingress in the middle namespace and point
 `real/measure.sh` at it from the client namespace.
 
+ADR-119 ("Cluster test on microVMs") has the results of such a run with the
+whole product: a control plane, a worker, two edges, an nginx caching proxy as
+the CDN and a client per region, each in its own virtual machine. It agrees
+with the simulation on first visits and repeat visits, and is harsher on
+dynamic requests: an app that closes idle connections makes the edge dial it
+again, which the simulation's edge never had to.
+
 ## The real run
 
 What decides the kill criterion. You need the same app reachable three ways:
@@ -198,6 +205,13 @@ What decides the kill criterion. You need the same app reachable three ways:
    with the CDN's default caching (it respects the app's `Cache-Control`).
 3. **Directly** (optional): a third hostname pointing at the origin's own
    ingress.
+
+Check the client before trusting small differences. A `curl` built on
+OpenSSL 3.0 reads the system's certificate bundle during every handshake,
+which took 58 ms on the test machines and made a target 10 ms away look no
+nearer than one 20 ms away. If `tls` minus `connect` does not shrink for a
+nearer target, set `CURL_CA_BUNDLE` to a file holding only the root
+certificates your three hostnames chain to.
 
 Then, from a machine in each region that has an edge and from at least one
 region that has none:

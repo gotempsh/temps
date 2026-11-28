@@ -42,7 +42,8 @@ Two things follow.
 
 ### D1. One node type: an edge is a worker with ingress on and workloads off
 
-- A **dedicated edge** is a worker joined with the label `temps.sh/role=edge` and ingress on. The scheduler never places a replica, a compose stack, a build or a plugin build on it. `temps join --labels temps.sh/role=edge` is the whole enrollment; it uses the normal join (CSR, mesh, ingress key), so it works with default settings.
+- A **dedicated edge** is a worker joined with the label `temps.sh/role=edge` and ingress on. The scheduler never places a replica, a compose stack, a build or a plugin build on it. Enrollment is the normal join (CSR, mesh, ingress key) with two additions: `temps join --labels temps.sh/role=edge,region=<name> --ingress fixed` so the node opens its public listeners, and an administrator turning public ingress on for that node (node page, or `PUT /internal/nodes/{id}/public-ingress/settings`). Until the second step the node listens but is sent no routes.
+- An edge serves the hostnames that have **their own certificate**. The key of a wildcard certificate is not sent to a worker today (wildcard hosts stay on the control plane, ADR-080), so an app's address under the platform's wildcard domain is routed on an edge but has no certificate there; the node reports those routes as unavailable over HTTPS. Traffic for an edge therefore uses a custom domain.
 - A node registered by the old `temps edge` command (`nodes.role = "edge"`) is excluded from scheduling the same way.
 - `temps-edge` gets no new features. Its cache is replaced by D3 on the ingress node; the crate and the `temps edge` command are removed once D3 has shipped in a release. Until then the command keeps working as it does today.
 - A node's **region** is the label `region` (free text, for example `us-east`), which the console shows. Temps does not route by it (see D6).
@@ -89,6 +90,8 @@ There is no rule based on the file extension or the path. An app that sends no c
 
 - `stale-while-revalidate=N` (RFC 5861): the stale copy is served and one background fetch refreshes it. A refresh that cannot be queued (bounded queue full) is dropped and counted; the next request tries again.
 - `stale-if-error=N`: served when the route has no live backend, the backend cannot be reached, or it answers 500, 502, 503 or 504 (the statuses of RFC 5861). Without the directive the default is 24 h, unless the response said `must-revalidate` or `proxy-revalidate`.
+
+**An unreachable backend.** A backend behind a broken link drops packets instead of refusing them, so what bounds the visitor's wait is the connect timeout. Listeners that take visitors' traffic give a backend 5 s to accept a connection, as the control plane's proxy does (calls between containers keep 30 s). With a stored copy, the first backend that cannot answer is enough: the copy is served without trying the other replicas, and the next request asks a backend again. Without one, up to three replicas are tried before the 502 or 504. One case is not bounded this way: a request already sent on a connection that was open when the link broke waits for the 60 s read timeout, because nothing tells a silent peer from a slow app. Bounding it means a limit on unacknowledged data on upstream sockets (`TCP_USER_TIMEOUT`), which is not built.
 
 A stored response is served with `Age`, answers `If-None-Match` with `304`, and carries `x-temps-cache: HIT`, `STALE`, `STALE-ERROR` or `MISS`.
 
@@ -278,6 +281,68 @@ So condition 3 fails in the simulation wherever the CDN is nearer, which with a 
 
 The benchmark also found two faults in the listener, both fixed in D2: full-size TLS records cost every large response one round trip to its first byte, and the listener never set `TCP_NODELAY`.
 
+### Cluster test on microVMs
+
+The simulation runs one agent's listener in a process. This test runs the whole product with real packets: the binary of this change on a disposable cluster of Firecracker microVMs on one Linux host. A control plane with its database, one worker, two edges joined with `temps.sh/role=edge` (`region=us-east` and `region=asia`), and for each region a client and a CDN stand-in (an nginx caching proxy in front of the control plane's proxy, with HTTP/2, 4 KiB TLS records and TLS 1.3 to the origin). `tc netem` set the round-trip time of each pair of machines, checked with ping: 20 ms client to edge, 10 ms client to CDN, 90 ms edge or CDN to origin and 100 ms client to origin in the first region; 40, 15, 220 and 240 ms in the second. The app is a Next.js 15 application (App Router) that Temps built from uploaded source with its Next.js preset, three replicas, reached through three custom domains.
+
+**What worked.**
+
+- The join, the label and the scheduler: with one worker and two edges, three replicas with anti-affinity were refused with a message naming both edges; with anti-affinity off all three ran on the worker. No container ever ran on an edge.
+- The snapshot an edge stored carried the seven-day lease and the cache flag. A new deployment was pre-warmed on each edge about 0.3 s after its route arrived: every one of its 16 assets was a `HIT` on its first request, over HTTP/2, byte-identical to the origin's, and a client that loaded the page the moment the deployment went live got all six scripts it references as `HIT`.
+- `If-None-Match` answered 304; three requests shared one connection over HTTP/2 and over HTTP/1.1; the plain listener refused HTTP/2.
+- A `private, no-store` response was never stored, a request with `Authorization` was never answered from the cache, an `s-maxage=3` response went MISS, HIT, MISS, and one with `stale-while-revalidate` went HIT, STALE, then HIT with the refreshed body.
+- With the control plane cut off from one edge for seven minutes, two more than the old lease, that edge served 15 of 15 dynamic requests, including after its agent was restarted two minutes in. The other edge was unaffected, and the first one synchronised again when the link came back.
+- With the app's node cut off from an edge, stored assets stayed a `HIT` and an expired response was served `STALE-ERROR`.
+- The cache counters reach the control plane in each edge's heartbeat, which is what the console shows.
+
+**What it found.**
+
+1. *Fixed here.* An ingress node gave a backend 30 s to accept a connection, for each replica tried. Behind a link that drops packets a stale copy took more than 40 s to arrive. It is now 5 s (D3).
+2. *Not fixed.* A request sent on a connection that was already open when the link broke waited 40 s for its 502 (D3, "An unreachable backend").
+3. *This document was wrong.* Joining with the label is not the whole enrollment: the node needs `--ingress fixed` and an administrator has to turn its public ingress on (D1, corrected).
+4. An edge has no certificate for hostnames under the platform's wildcard domain (D1). The test used custom domains with their own certificates.
+5. Next.js adds `Vary: rsc, next-router-state-tree, next-router-prefetch, next-router-segment-prefetch` to every App Router page and route handler. The cache stores nothing with a `Vary` other than `Accept-Encoding`, so of a Next.js app it stores the `/_next/static` assets and Pages Router responses, not prerendered pages (open question 5).
+6. Node.js closes an idle connection after 5 s. For an app with little traffic the edge therefore dials its backend again for a dynamic request, one more round trip to the origin, which decides the dynamic rows below. A connection kept dialled per backend (rollout phase 9) removes it.
+7. The cache is in memory: a restarted agent starts empty. With the control plane reachable it was pre-warmed again within a second; without it, it filled on demand.
+
+**Timings.** `tools/edge-bench/real/measure.sh`, unmodified, from each client: one sample per asset (15) for the static rows, 8 for the dynamic ones, every sample a new connection. Milliseconds, p50 / p95. "Handshake" is TCP plus TLS.
+
+First region (20 / 10 / 90 / 100 ms):
+
+| Request | Temps edge | CDN, origin connection reused | CDN, new origin connection | Direct to origin |
+|---|---|---|---|---|
+| Handshake | 52 / 53 | 33 / 34 | 33 / 36 | 214 / 214 |
+| Static, first visit after a deploy, TTFB | 74 / 75 | 137 / 232 | 417 / 511 (327 / 421) | 315 / 317 |
+| Static, first visit after a deploy, total | 74 / 115 | 138 / 415 | 417 / 704 | 317 / 619 |
+| Static, repeat, TTFB | 73 / 78 | 44 / 45 | 44 / 45 | 316 / 317 |
+| Dynamic, back to back, TTFB | 171 / 265 | 143 / 145 | 421 / 424 (331 / 334) | 322 / 327 |
+| Dynamic, after 60 s idle, TTFB | 263 / 266 | 145 / 147 | 422 / 423 (332 / 333) | 321 / 323 |
+
+Second region (40 / 15 / 220 / 240 ms):
+
+| Request | Temps edge | CDN, origin connection reused | CDN, new origin connection | Direct to origin |
+|---|---|---|---|---|
+| Handshake | 92 / 95 | 43 / 43 | 43 / 45 | 494 / 495 |
+| Static, first visit after a deploy, TTFB | 134 / 137 | 282 / 946 | 951 / 1172 (731 / 952) | 736 / 738 |
+| Static, first visit after a deploy, total | 134 / 216 | 283 / 1411 | 951 / 1630 | 737 / 1460 |
+| Static, repeat, TTFB | 134 / 135 | 59 / 60 | 60 / 61 | 736 / 737 |
+| Dynamic, back to back, TTFB | 361 / 583 | 288 / 290 | 956 / 959 (736 / 739) | 743 / 744 |
+| Dynamic, after 60 s idle, TTFB | 582 / 584 | 287 / 289 | 957 / 958 (737 / 738) | 744 / 746 |
+
+Two notes on the method. The stand-in's new connections cost four round trips to the origin where a CDN needs three: a packet capture showed nginx holding the request until its handshake was acknowledged (Nagle's algorithm on its origin socket). The figures in parentheses take that round trip off and are the ones to compare with; the dynamic ones agree with the simulation. And `curl` on these machines spent 58 ms loading the system's certificate bundle during every handshake, which hid the difference between a target 10 ms away and one 20 ms away; the runs above gave it a one-certificate bundle (`CURL_CA_BUNDLE`), and the README now says to check for this.
+
+Against the kill criterion, with real packets:
+
+| Condition | First region | Second region |
+|---|---|---|
+| 1. First visit, TTFB at least 30 % lower | **Passes**: 46 % / 68 % lower than a CDN that reuses its origin connection, 77 % / 82 % lower than one that does not | **Passes**: 52 % / 86 % and 82 % / 86 % lower |
+| 2. Dynamic after 60 s idle, at least 15 % lower | **Fails** against a CDN whose origin connection is still open: the edge is 81 % slower. **Passes** against one that opens a new connection: 21 % lower | **Fails**: 103 % slower. **Passes**: 21 % lower |
+| 3. Repeat static and handshake within 20 ms | Handshake **passes** at the limit (+19 ms); repeat static **fails** (+29 / +33 ms) | **Fails**: +49 ms and +75 ms |
+
+The real packets agree with the simulation on the first and third conditions and are harsher on the second. The simulation's edge kept its connection to the app; a real Node.js app closes it after five seconds, so on a quiet site the edge pays a round trip to the origin that a CDN with an open origin connection does not. With a connection kept dialled the edge's dynamic request would cost what the "back to back" row shows at p50 (171 and 361 ms): still 28 and 73 ms behind a CDN with an open origin connection, which is the distance again, and about half of one without.
+
+So the verdict stands, with the second condition now measured rather than assumed: **the edge is faster for a first visit after a deploy, by a wide margin, and it keeps serving through a control-plane or app outage. For dynamic requests it is faster than a CDN only when the CDN has no open connection to the origin, and for repeat visits a nearer CDN wins.** Whether a real CDN's origin connection is open after a minute, and how much nearer its point of presence is, are still for the real run.
+
 ### Where a CDN wins regardless
 
 - Handshake and cached-asset latency for visitors who are not near a Temps edge.
@@ -314,9 +379,9 @@ Expected load: an edge on 1 vCPU serves cached assets at the listener's own requ
 | 4 | Deploy-time pre-warm (D3) | Built |
 | 5 | Fail-static lease (D4) | Built |
 | 6 | Per-project policies hold back only their project (D5) | Built |
-| 7 | Benchmark harness and real-run script (the benchmark section) | Built; the simulation is run, the real run is not |
+| 7 | Benchmark harness and real-run script (the benchmark section) | Built; the simulation and a cluster test on microVMs are run, the real run is not |
 | 8 | Console: edges, regions, cache hit ratio, health | Built |
-| 9 | Disk tier; pre-dialled upstream pool; announce before flip; lease as a setting | Not built |
+| 9 | Disk tier; pre-dialled upstream pool; announce before flip; lease as a setting; a limit on unacknowledged data on upstream sockets | Not built |
 | 10 | Global policies enforced on the ingress (D5 table); static sites and redirects in the snapshot | Not built |
 | 11 | Pingora engine on ingress nodes (D7); control-plane proxy `off` (D8); GeoDNS records through the DNS provider (D6); remove `temps-edge` | Not built |
 
@@ -339,3 +404,5 @@ The "State" column is what this change contains; the report that accompanies it 
 2. GeoDNS through the DNS provider API: which providers first, and what does Temps do for those without geo records?
 3. Rate-limit semantics with several ingress nodes (ADR-080's question 3), which decides whether global rate limiting can ever leave the cluster-wide list.
 4. Should the lease (D4) be per node rather than per cluster, so an edge in a less trusted location gets a shorter one?
+5. Should the cache key include the request headers a response's `Vary` names, up to a small number of them, so that prerendered Next.js pages can be stored? Today any `Vary` other than `Accept-Encoding` means the response is not stored.
+6. Should an edge receive the key of the platform's wildcard certificate, as ADR-080 allows for a tenant's own ingress nodes, so that an app's default address works on it?
