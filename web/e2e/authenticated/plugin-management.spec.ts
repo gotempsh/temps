@@ -25,8 +25,18 @@ test.beforeEach(async ({ page }) => {
       },
     })
   )
-  await page.route('**/api/x/plugins/services', (route) =>
-    route.fulfill({ json: { configured: true, plugins: [], retired: [] } })
+  // The list is asked for a page at a time, so the address carries a query.
+  await page.route(/\/api\/x\/plugins\/services(\?.*)?$/, (route) =>
+    route.fulfill({
+      json: {
+        configured: true,
+        plugins: [],
+        total: 0,
+        page: 1,
+        page_size: 100,
+        retired: [],
+      },
+    })
   )
 })
 
