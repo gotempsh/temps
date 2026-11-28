@@ -215,6 +215,9 @@ fn validate_trigger_config(
     match AlertTriggerType::from_str(trigger_type) {
         Some(AlertTriggerType::Frequency) => {}
         Some(AlertTriggerType::UserCount) => return validate_user_count_config(trigger_config),
+        Some(AlertTriggerType::StatusChange) => {
+            return validate_status_change_config(trigger_config)
+        }
         _ => return Ok(()),
     }
     let config: FrequencyConfig =
@@ -242,6 +245,52 @@ fn validate_trigger_config(
                 config.window_minutes
             ),
         ));
+    }
+    Ok(())
+}
+
+/// Status changes a `status_change` rule can name: the group statuses, plus
+/// `assigned`, which an assignment reports as its change.
+const STATUS_CHANGE_STATUSES: [&str; 4] = ["unresolved", "resolved", "ignored", "assigned"];
+
+/// `{}` fires on any status change. A `statuses` that is not a list of known
+/// status names would fail to decode at evaluation, and an undecodable config
+/// is treated as "any status", so the rule would silently ignore the
+/// restriction it was saved with. An empty list could never fire.
+fn validate_status_change_config(
+    trigger_config: &serde_json::Value,
+) -> Result<(), ErrorTrackingError> {
+    let Some(statuses) = trigger_config.get("statuses") else {
+        return Ok(());
+    };
+    let accepted = STATUS_CHANGE_STATUSES.join(", ");
+    let Some(statuses) = statuses.as_array() else {
+        return Err(invalid_rule(
+            "trigger_config",
+            format!(
+                "'status_change' statuses must be a list of status names ({accepted}), \
+                 got {statuses}; omit it to fire on any status change"
+            ),
+        ));
+    };
+    if statuses.is_empty() {
+        return Err(invalid_rule(
+            "trigger_config",
+            "'status_change' statuses is empty, so the rule could never fire; omit it to \
+             fire on any status change"
+                .to_string(),
+        ));
+    }
+    for status in statuses {
+        if !status
+            .as_str()
+            .is_some_and(|name| STATUS_CHANGE_STATUSES.contains(&name))
+        {
+            return Err(invalid_rule(
+                "trigger_config",
+                format!("'status_change' status {status} is not one of {accepted}"),
+            ));
+        }
     }
     Ok(())
 }
@@ -1377,6 +1426,34 @@ mod tests {
                 }
                 other => panic!("{bad} must be refused, got {other:?}"),
             }
+        }
+    }
+
+    /// A `status_change` config the evaluator could not decode used to be
+    /// saved and then fire on every status change, ignoring its restriction.
+    #[test]
+    fn status_change_statuses_must_be_known_status_names() {
+        let check = |config: serde_json::Value| validate_trigger_config("status_change", &config);
+        assert!(check(serde_json::json!({})).is_ok());
+        assert!(check(serde_json::json!({"statuses": ["resolved", "assigned"]})).is_ok());
+        for bad in [
+            serde_json::json!({"statuses": "resolved"}),
+            serde_json::json!({"statuses": []}),
+            serde_json::json!({"statuses": ["resolved", "closed"]}),
+            serde_json::json!({"statuses": [1]}),
+            serde_json::json!({"statuses": null}),
+        ] {
+            let error = check(bad.clone()).expect_err(&format!("{bad} must be refused"));
+            assert!(
+                matches!(
+                    &error,
+                    ErrorTrackingError::InvalidAlertRule {
+                        field: "trigger_config",
+                        ..
+                    }
+                ),
+                "{bad}: {error}"
+            );
         }
     }
 
