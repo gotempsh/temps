@@ -228,23 +228,26 @@ region that has none:
    names, and the CDN still holds them from the last trial: change something
    every asset's hash depends on.
 2. Write asset paths of that deployment to a file, one per line (from the
-   build output, or from the page's HTML). Twenty or more, and only assets
-   the edge pre-warms: a deployment's manifest lists at most 1,000 paths and
-   64 MiB, smallest first, with no asset over 8 MiB and no source maps, and
-   the edge keeps only those the app marks for a shared cache
-   (`public, max-age` or `s-maxage`). The smallest content-hashed scripts
-   and stylesheets of a build always qualify; a deployment with more assets
-   than the manifest holds never has all of them pre-warmed.
+   build output, or from the page's HTML). Twenty or more, and only paths
+   that are in the deployment's pre-warm manifest and that the app marks
+   for a shared cache (`public, max-age` or `s-maxage`). The manifest is
+   the deployment's recorded immutable assets of every type, smallest
+   first, without source maps and without any asset over 8 MiB, cut at
+   1,000 paths or 64 MiB. A deployment within those limits has all of them
+   in it. One that is over them does not: a thousand small images fill the
+   manifest before any script, so take your paths from the deployment's
+   smallest assets, whatever their type, within its first 1,000 and its
+   first 64 MiB.
 3. Wait for the edge to finish pre-warming, without requesting any of those
    assets yourself. The edge's node page shows two counts, assets pre-warmed
    and assets that could not be: wait until neither has changed for a
    minute (for each hostname of the app their sum rises by the number of
    assets in the manifest, not by the number the deployment has), and check
    that the pre-warmed count rose by at least the number of paths in your
-   file. The route goes live before
-   pre-warming ends, so a run started at once measures an edge that is
-   still filling. The run itself confirms each path: a first visit that is
-   not a hit at the edge is left out and makes its row invalid.
+   file. The route goes live before pre-warming ends, so a run started at
+   once measures an edge that is still filling. The run itself confirms
+   each path: a first visit that is not a hit at the edge is left out and
+   makes its row invalid.
 4. Run, **once**, before anything else requests those assets:
 
    ```bash
