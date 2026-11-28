@@ -1967,12 +1967,17 @@ mod real_server_tests {
         }
     }
 
-    async fn start_powerdns() -> Option<(ContainerAsync<GenericImage>, String)> {
+    /// Start `repository:tag` (an official PowerDNS Authoritative image) and
+    /// return it with its API base URL, or `None` when Docker is unreachable.
+    async fn start_powerdns(
+        repository: &str,
+        tag: &str,
+    ) -> Option<(ContainerAsync<GenericImage>, String)> {
         if !docker_reachable().await {
             eprintln!("⏭️  Docker unavailable, skipping PowerDNS integration test");
             return None;
         }
-        let container = match GenericImage::new("powerdns/pdns-auth-49", "4.9.20")
+        let container = match GenericImage::new(repository, tag)
             .with_exposed_port(8081.tcp())
             .with_wait_for(WaitFor::message_on_either_std(
                 "Done launching threads, ready to distribute questions",
@@ -1983,9 +1988,7 @@ mod real_server_tests {
             .await
         {
             Ok(container) => container,
-            Err(e) => {
-                panic!("PowerDNS container powerdns/pdns-auth-49:4.9.20 failed to start: {e}")
-            }
+            Err(e) => panic!("PowerDNS container {repository}:{tag} failed to start: {e}"),
         };
         let port = match container.get_host_port_ipv4(8081).await {
             Ok(port) => port,
@@ -2035,11 +2038,29 @@ mod real_server_tests {
         }
     }
 
+    /// The supported release lines: 4.9 (still widely deployed) and 5.0 (the
+    /// current one). Both serve the same `/api/v1`, and each runs the full
+    /// lifecycle so a behaviour change in either fails its own test.
     #[tokio::test]
-    async fn wildcard_acme_lifecycle_against_a_real_powerdns() {
-        let Some((_container, base)) = start_powerdns().await else {
+    async fn wildcard_acme_lifecycle_against_powerdns_4_9() {
+        let Some((_container, base)) = start_powerdns("powerdns/pdns-auth-49", "4.9.20").await
+        else {
             return;
         };
+        run_lifecycle(&base).await;
+    }
+
+    #[tokio::test]
+    async fn wildcard_acme_lifecycle_against_powerdns_5_0() {
+        let Some((_container, base)) = start_powerdns("powerdns/pdns-auth-50", "5.0.10").await
+        else {
+            return;
+        };
+        run_lifecycle(&base).await;
+    }
+
+    async fn run_lifecycle(base: &str) {
+        let base = base.to_string();
         let (status, body) = admin(
             &base,
             Method::POST,
