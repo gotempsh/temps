@@ -20,6 +20,7 @@ import {
   PluginPinnedBuild,
   PluginUpdateDifference,
   PluginUpdateNotice,
+  PluginUpdatePanel,
 } from './PluginUpdates'
 
 const difference = (
@@ -226,4 +227,27 @@ test('an update that asks for more lists it and says approving allows none of it
   expect(markup).toContain('project.deleted')
   expect(markup).toContain('Approving does not allow new permissions')
   expect(markup).toContain('No longer asks for: Receive platform events.')
+})
+
+test('the update that waits is reviewed and approved in place, without a dialog', () => {
+  const markup = render(
+    <PluginUpdatePanel
+      plugin={waiting(difference({}))}
+      onSensitiveError={() => false}
+      secondary={<button type="button">Retry</button>}
+    />
+  )
+  expect(markup).toContain('Update waiting')
+  expect(markup).toContain('Deployment #42')
+  expect(markup).toContain('Asks for no new access')
+  expect(markup).toContain('roll the service back to it')
+  expect(markup).toContain('Approve update')
+  expect(markup).toContain('Retry')
+  expect(markup).not.toContain('disabled=""')
+  // Nothing waits any more: there is nothing to approve.
+  const settled = render(
+    <PluginUpdatePanel plugin={plugin({})} onSensitiveError={() => false} />
+  )
+  expect(settled).toContain('No update waits for this plugin')
+  expect(settled).toContain('disabled=""')
 })

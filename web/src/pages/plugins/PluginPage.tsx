@@ -2,11 +2,13 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { PluginAiTools } from '@/components/plugins/PluginAiTools'
+import { PluginUnavailable } from '@/components/plugins/PluginUnavailable'
 import { usePluginsContext } from '@/contexts/PluginsContext'
+import { pluginFrameProblem, type PluginFrameProblem } from '@/lib/plugin-frame'
 import { resolvePluginIcon } from '@/lib/pluginIcons'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
-import { Loader2, Puzzle, RefreshCw } from 'lucide-react'
+import { Loader2, Puzzle } from 'lucide-react'
 import { createElement, useCallback, useEffect, useRef, useState } from 'react'
 import { useLocation, useNavigate, useParams } from 'react-router'
 
@@ -51,6 +53,12 @@ export function PluginPage() {
   const iframeRef = useRef<HTMLIFrameElement>(null)
   const [isLoading, setIsLoading] = useState(true)
   const [hasError, setHasError] = useState(false)
+  /**
+   * What Temps answered in place of the plugin's page, when it did: the
+   * plugin is disabled, waits for an update to be approved or cannot be
+   * reached. Shown instead of the frame, which would print the answer raw.
+   */
+  const [problem, setProblem] = useState<PluginFrameProblem>()
 
   const plugin = pluginName ? getPlugin(pluginName) : undefined
 
@@ -210,7 +218,18 @@ export function PluginPage() {
   // the renders where a plugin happens to be resolved. React counts hooks
   // positionally, so the first render that finds one blows up the whole tree —
   // which shows up as a blank page, not an error boundary.
-  const handleLoad = useCallback(() => setIsLoading(false), [])
+  const handleLoad = useCallback(() => {
+    setIsLoading(false)
+    try {
+      setProblem(pluginFrameProblem(iframeRef.current?.contentDocument))
+    } catch {
+      // Cross-origin document: it is the plugin's, not an answer from Temps.
+    }
+  }, [])
+  const handleRetry = useCallback(() => {
+    setIsLoading(true)
+    setProblem(undefined)
+  }, [])
   const handleError = useCallback(() => {
     setIsLoading(false)
     setHasError(true)
@@ -234,13 +253,11 @@ export function PluginPage() {
             </div>
             <h1 className="text-lg font-semibold">Plugin isn&apos;t loaded</h1>
             <p className="mt-2 max-w-sm text-sm text-muted-foreground">
-              Reload installed plugins, then return here. If it still does not
-              appear, check that its binary is in the configured plugins
-              directory.
+              No plugin with this name is added. Add it, or check the state of
+              its service, in Settings &gt; Plugins.
             </p>
             <div className="mt-6 flex flex-col gap-2 sm:flex-row">
               <Button onClick={() => navigate('/settings/plugins')}>
-                <RefreshCw className="mr-2 size-4" />
                 Manage plugins
               </Button>
               <Button variant="outline" onClick={() => navigate('/projects')}>
@@ -288,7 +305,13 @@ export function PluginPage() {
       </div>
 
       {/* iframe container */}
-      {hasError ? (
+      {problem ? (
+        <PluginUnavailable
+          name={plugin.name}
+          problem={problem}
+          onRetry={handleRetry}
+        />
+      ) : hasError ? (
         <div className="flex flex-col items-center justify-center flex-1 text-muted-foreground gap-2">
           <p className="text-sm">
             Failed to load plugin UI from{' '}

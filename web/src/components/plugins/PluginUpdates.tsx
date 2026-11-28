@@ -8,6 +8,7 @@ import type {
 } from '@/api/client/types.gen'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
+import { Card, CardContent } from '@/components/ui/card'
 import {
   Dialog,
   DialogContent,
@@ -32,6 +33,7 @@ import {
   ShieldCheck,
 } from 'lucide-react'
 import { imageWithContent } from '@/lib/plugin-image'
+import type { ReactNode } from 'react'
 import { Link } from 'react-router'
 import { toast } from 'sonner'
 
@@ -182,28 +184,21 @@ export function PluginUpdateDifference({
   )
 }
 
-/**
- * Review the update of a plugin and approve it. Nothing is approved without
- * this dialog: closing it leaves the plugin on its approved build,
- * disconnected until that build runs again.
- */
-export function PluginUpdateDialog({
-  plugin,
-  open,
-  onOpenChange,
-  onSensitiveError,
-  onApproved,
-}: {
+type UpdateApproval = {
   plugin: ServicePluginResponse | undefined
-  open: boolean
-  onOpenChange: (open: boolean) => void
   onSensitiveError: (error: unknown, retry: () => void) => boolean
   /** The plugin whose update was approved, and whether it asks for more. */
   onApproved?: (name: string, asksForMore: boolean) => void
-}) {
+}
+
+/** Approve the update a plugin waits for, exactly as it was reviewed. */
+function useUpdateApproval({
+  plugin,
+  onSensitiveError,
+  onApproved,
+}: UpdateApproval) {
   const approve = useApprovePluginUpdate()
   const update = plugin?.pending_update
-  const servicePath = plugin ? servicePluginPath(plugin) : undefined
   async function submit() {
     if (!plugin || !update) return
     try {
@@ -214,14 +209,148 @@ export function PluginUpdateDialog({
       toast.success(
         `${approved.name} now runs deployment #${approved.deployment_id}.`
       )
-      onOpenChange(false)
       onApproved?.(approved.name, approved.difference.asks_for_more)
     } catch (error) {
       // Any other failure is shown by the app-wide mutation error handler
-      // with the server's reason, and repeated in the dialog.
+      // with the server's reason, and repeated next to the review.
       onSensitiveError(error, () => void submit())
     }
   }
+  return { approve, update, submit }
+}
+
+/** What the reader approves: both builds and what the new one asks for. */
+function PluginUpdateReview({
+  plugin,
+  approval,
+}: {
+  plugin: ServicePluginResponse | undefined
+  approval: ReturnType<typeof useUpdateApproval>
+}) {
+  const { approve, update } = approval
+  const servicePath = plugin ? servicePluginPath(plugin) : undefined
+  if (!plugin || !update) {
+    return (
+      <p className="text-sm text-muted-foreground">
+        No update waits for this plugin. It runs the build you approved.
+      </p>
+    )
+  }
+  return (
+    <div className="space-y-4">
+      <dl className="grid gap-x-4 gap-y-1 text-sm sm:grid-cols-[auto_1fr]">
+        <dt className="text-muted-foreground">Version</dt>
+        <dd>{pluginUpdateVersions(update.difference)}</dd>
+        <dt className="text-muted-foreground">Approved build</dt>
+        <dd className="[overflow-wrap:anywhere]">
+          {plugin.pinned_deployment_id != null
+            ? `Deployment #${plugin.pinned_deployment_id}`
+            : 'Not recorded'}
+          {buildImage(plugin.image, plugin.image_id, ' · ')}
+        </dd>
+        <dt className="text-muted-foreground">New build</dt>
+        <dd className="[overflow-wrap:anywhere]">
+          Deployment #{update.deployment_id}
+          {buildImage(update.image, update.image_id, ' · ')}
+        </dd>
+      </dl>
+      <PluginUpdateDifference difference={update.difference} />
+      <p className="text-sm text-muted-foreground">
+        To keep the approved build instead, roll the service back to it.
+        {servicePath && (
+          <>
+            {' '}
+            <Link className="underline" to={servicePath}>
+              Open service
+            </Link>
+          </>
+        )}
+      </p>
+      {approve.isError && (
+        <p role="alert" className="text-sm break-words text-destructive">
+          {addServiceFailure(approve.error)}
+        </p>
+      )}
+    </div>
+  )
+}
+
+function ApproveUpdateButton({
+  approval,
+}: {
+  approval: ReturnType<typeof useUpdateApproval>
+}) {
+  const { approve, update, submit } = approval
+  return (
+    <Button
+      type="button"
+      disabled={!update || approve.isPending}
+      onClick={() => void submit()}
+    >
+      {approve.isPending && <Loader2 className="mr-2 size-4 animate-spin" />}
+      {approve.isPending ? 'Connecting…' : 'Approve update'}
+    </Button>
+  )
+}
+
+const UPDATE_WAITS =
+  'A plugin runs only the build you approved. Its service now runs another one, so the plugin is disconnected until you decide.'
+
+/**
+ * The update a plugin waits for, reviewed and approved where it is shown:
+ * the plugin's own page, in place of the plugin it keeps disconnected.
+ */
+export function PluginUpdatePanel({
+  plugin,
+  onSensitiveError,
+  onApproved,
+  secondary,
+}: UpdateApproval & {
+  /** What sits beside the approval, such as loading the page again. */
+  secondary?: ReactNode
+}) {
+  const approval = useUpdateApproval({ plugin, onSensitiveError, onApproved })
+  return (
+    <Card className="w-full max-w-xl">
+      <CardContent className="space-y-4 p-6">
+        <div className="space-y-1">
+          <h2 className="text-lg font-semibold">Update waiting</h2>
+          <p className="text-sm text-muted-foreground">{UPDATE_WAITS}</p>
+        </div>
+        <PluginUpdateReview plugin={plugin} approval={approval} />
+        <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
+          {secondary}
+          <ApproveUpdateButton approval={approval} />
+        </div>
+      </CardContent>
+    </Card>
+  )
+}
+
+/**
+ * Review the update of a plugin and approve it. Nothing is approved without
+ * this review: closing it leaves the plugin on its approved build,
+ * disconnected until that build runs again.
+ */
+export function PluginUpdateDialog({
+  plugin,
+  open,
+  onOpenChange,
+  onSensitiveError,
+  onApproved,
+}: UpdateApproval & {
+  open: boolean
+  onOpenChange: (open: boolean) => void
+}) {
+  const approval = useUpdateApproval({
+    plugin,
+    onSensitiveError,
+    onApproved: (name, asksForMore) => {
+      onOpenChange(false)
+      onApproved?.(name, asksForMore)
+    },
+  })
+  const { approve } = approval
   return (
     <Dialog
       open={open}
@@ -235,52 +364,9 @@ export function PluginUpdateDialog({
       <DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-xl">
         <DialogHeader>
           <DialogTitle>Update for {plugin?.name}</DialogTitle>
-          <DialogDescription>
-            A plugin runs only the build you approved. Its service now runs
-            another one, so the plugin is disconnected until you decide.
-          </DialogDescription>
+          <DialogDescription>{UPDATE_WAITS}</DialogDescription>
         </DialogHeader>
-        {plugin && update ? (
-          <div className="space-y-4">
-            <dl className="grid gap-x-4 gap-y-1 text-sm sm:grid-cols-[auto_1fr]">
-              <dt className="text-muted-foreground">Version</dt>
-              <dd>{pluginUpdateVersions(update.difference)}</dd>
-              <dt className="text-muted-foreground">Approved build</dt>
-              <dd className="[overflow-wrap:anywhere]">
-                {plugin.pinned_deployment_id != null
-                  ? `Deployment #${plugin.pinned_deployment_id}`
-                  : 'Not recorded'}
-                {buildImage(plugin.image, plugin.image_id, ' · ')}
-              </dd>
-              <dt className="text-muted-foreground">New build</dt>
-              <dd className="[overflow-wrap:anywhere]">
-                Deployment #{update.deployment_id}
-                {buildImage(update.image, update.image_id, ' · ')}
-              </dd>
-            </dl>
-            <PluginUpdateDifference difference={update.difference} />
-            <p className="text-sm text-muted-foreground">
-              To keep the approved build instead, roll the service back to it.
-              {servicePath && (
-                <>
-                  {' '}
-                  <Link className="underline" to={servicePath}>
-                    Open service
-                  </Link>
-                </>
-              )}
-            </p>
-            {approve.isError && (
-              <p role="alert" className="text-sm break-words text-destructive">
-                {addServiceFailure(approve.error)}
-              </p>
-            )}
-          </div>
-        ) : (
-          <p className="text-sm text-muted-foreground">
-            No update waits for this plugin. It runs the build you approved.
-          </p>
-        )}
+        <PluginUpdateReview plugin={plugin} approval={approval} />
         <DialogFooter>
           <Button
             type="button"
@@ -290,16 +376,7 @@ export function PluginUpdateDialog({
           >
             Not now
           </Button>
-          <Button
-            type="button"
-            disabled={!update || approve.isPending}
-            onClick={() => void submit()}
-          >
-            {approve.isPending && (
-              <Loader2 className="mr-2 size-4 animate-spin" />
-            )}
-            {approve.isPending ? 'Connecting…' : 'Approve update'}
-          </Button>
+          <ApproveUpdateButton approval={approval} />
         </DialogFooter>
       </DialogContent>
     </Dialog>
