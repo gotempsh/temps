@@ -12,8 +12,9 @@
 //! Runs off the request path, one deployment at a time, a few fetches at
 //! once. A deployment whose manifest cannot be fetched is tried again on
 //! the next pass; one with no recorded assets fills on demand. One the
-//! control plane does not call live is asked about again for a few passes
-//! ([`NOT_LIVE_ATTEMPTS`]) before it is left to fill on demand.
+//! control plane does not call live is asked about again, and assets the
+//! cache had no room for are fetched again, for a few passes
+//! ([`RETRY_PASSES`]) before they are left to fill on demand.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
@@ -38,14 +39,21 @@ const RECHECK_INTERVAL: Duration = Duration::from_secs(60);
 /// node that restarts in front of many apps warms them over a few minutes
 /// instead of all at once.
 const MAX_HOSTS_PER_PASS: usize = 64;
-/// Passes on which a host's deployment is asked about while the control
-/// plane answers that it is not live. The route snapshot and that answer
-/// are read at different moments, so right after a deploy or a rollback
-/// they can disagree for a while; counting the first answer as final would
-/// leave a deployment that is live a moment later never warmed. Bounded, so
-/// a route to a deployment that never is "live" (no environment's current
-/// one) costs a few requests and then none.
-pub const NOT_LIVE_ATTEMPTS: u8 = 5;
+/// Passes on which a host is tried again for a reason that may pass:
+///
+/// - the control plane answers that its deployment is not live. The route
+///   snapshot and that answer are read at different moments, so right
+///   after a deploy or a rollback they can disagree for a while; counting
+///   the first answer as final would leave a deployment that is live a
+///   moment later never warmed;
+/// - the cache had no room for some of its assets
+///   ([`FillOutcome::NoRoom`]): slow clients held the memory, and give it
+///   back when their responses end.
+///
+/// Bounded, so a route to a deployment that never is "live" (no
+/// environment's current one), or a cache that stays full, costs a few
+/// requests and then none.
+pub const RETRY_PASSES: u8 = 5;
 const MANIFEST_TIMEOUT: Duration = Duration::from_secs(15);
 /// Largest manifest body read: a thousand paths fit many times over.
 const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
@@ -176,48 +184,64 @@ fn paths_to_fetch(manifest: &PrewarmManifest) -> Vec<&str> {
     paths
 }
 
-/// Fetch every asset of `manifest` for `target`. Returns how many were
-/// stored and how many were not (unreachable, not cacheable, too large).
-pub async fn warm(
+/// What fetching a set of assets came to.
+struct Fetched {
+    stored: u64,
+    /// Unreachable, not cacheable, too large: not worth another try.
+    failed: u64,
+    /// Paths the cache had no room for just then.
+    no_room: Vec<String>,
+}
+
+/// Fetch `paths` for `target` and count what was stored and what will not
+/// be. Paths the cache had no room for are returned, counted as neither.
+async fn warm(
     cache: &EdgeCache,
     upstream: &reqwest::Client,
     target: &PrewarmTarget,
-    manifest: &PrewarmManifest,
-) -> (u64, u64) {
-    // Owned jobs, so the stream borrows nothing from the manifest.
-    let jobs: Vec<FillJob> = paths_to_fetch(manifest)
-        .into_iter()
-        .map(|path| {
-            FillJob::new(
-                // What visitors use; the plain listener fills on demand.
-                Scheme::Https,
-                &target.host,
-                Some(target.deployment_id),
-                path,
-                EncodingClass::BROWSER,
-                target.backends.clone(),
-            )
-        })
-        .collect();
-    let outcomes: Vec<FillOutcome> = futures::stream::iter(jobs)
-        .map(|job| async move { cache.fill(upstream, &job).await })
+    paths: Vec<String>,
+) -> Fetched {
+    let jobs = paths.into_iter().map(|path| {
+        let job = FillJob::new(
+            // What visitors use; the plain listener fills on demand.
+            Scheme::Https,
+            &target.host,
+            Some(target.deployment_id),
+            &path,
+            EncodingClass::BROWSER,
+            target.backends.clone(),
+        );
+        (path, job)
+    });
+    let outcomes: Vec<(String, FillOutcome)> = futures::stream::iter(jobs)
+        .map(|(path, job)| async move { (path, cache.fill(upstream, &job).await) })
         .buffer_unordered(FILL_CONCURRENCY)
         .collect()
         .await;
-    let stored = outcomes
-        .iter()
-        .filter(|outcome| **outcome == FillOutcome::Stored)
-        .count() as u64;
-    let failed = outcomes.len() as u64 - stored;
+    let mut fetched = Fetched {
+        stored: 0,
+        failed: 0,
+        no_room: Vec::new(),
+    };
+    for (path, outcome) in outcomes {
+        match outcome {
+            FillOutcome::Stored => fetched.stored += 1,
+            FillOutcome::NoRoom => fetched.no_room.push(path),
+            FillOutcome::NotStored(_)
+            | FillOutcome::TooLarge
+            | FillOutcome::Unreachable
+            | FillOutcome::Superseded => fetched.failed += 1,
+        }
+    }
     cache
         .counters
         .prewarmed
-        .fetch_add(stored, Ordering::Relaxed);
+        .fetch_add(fetched.stored, Ordering::Relaxed);
     cache
         .counters
         .prewarm_failed
-        .fetch_add(failed, Ordering::Relaxed);
-    (stored, failed)
+        .fetch_add(fetched.failed, Ordering::Relaxed);
+    fetched
 }
 
 /// What one pass did, for tests and the debug log.
@@ -225,7 +249,8 @@ pub async fn warm(
 pub struct PassReport {
     pub hosts_warmed: usize,
     /// Hosts left for the next pass: over the per-pass limit, their
-    /// manifest could not be fetched, or their deployment is not live yet.
+    /// manifest could not be fetched, their deployment is not live yet, or
+    /// the cache had no room for some of their assets.
     pub hosts_waiting: usize,
     pub stored: u64,
     pub failed: u64,
@@ -237,9 +262,50 @@ pub struct PassReport {
 #[derive(Default)]
 pub struct Warmed {
     done: HashMap<String, i32>,
-    /// Host to the deployment the control plane called not live, and on
-    /// how many passes so far.
-    not_live: HashMap<String, (i32, u8)>,
+    /// Hosts being tried again, at most [`RETRY_PASSES`] times each.
+    retrying: HashMap<String, Retry>,
+}
+
+/// A host that gets another pass, and why.
+struct Retry {
+    deployment_id: i32,
+    /// Passes spent on it so far.
+    passes: u8,
+    /// The paths the cache had no room for, the only ones fetched again.
+    /// Empty while the control plane says the deployment is not live.
+    no_room: Vec<String>,
+}
+
+impl Warmed {
+    /// Give `target` another pass, for `no_room` (or, when empty, because
+    /// its deployment is not live). `false` once it has had
+    /// [`RETRY_PASSES`]: it is forgotten, for the caller to settle.
+    fn try_again(&mut self, target: &PrewarmTarget, no_room: Vec<String>) -> bool {
+        let passes = match self.retrying.get(&target.host) {
+            Some(retry) if retry.deployment_id == target.deployment_id => {
+                retry.passes.saturating_add(1)
+            }
+            _ => 1,
+        };
+        if passes >= RETRY_PASSES {
+            self.retrying.remove(&target.host);
+            return false;
+        }
+        self.retrying.insert(
+            target.host.clone(),
+            Retry {
+                deployment_id: target.deployment_id,
+                passes,
+                no_room,
+            },
+        );
+        true
+    }
+
+    fn settle(&mut self, target: &PrewarmTarget) {
+        self.retrying.remove(&target.host);
+        self.done.insert(target.host.clone(), target.deployment_id);
+    }
 }
 
 /// What the control plane said about one deployment, within one pass.
@@ -262,14 +328,14 @@ pub async fn pass(
     if !store.edge_cache_enabled() {
         // Turned off: forget, so turning it back on warms again.
         warmed.done.clear();
-        warmed.not_live.clear();
+        warmed.retrying.clear();
         return report;
     }
     let targets = store.prewarm_targets();
     let routed: HashSet<&str> = targets.iter().map(|target| target.host.as_str()).collect();
     warmed.done.retain(|host, _| routed.contains(host.as_str()));
     warmed
-        .not_live
+        .retrying
         .retain(|host, _| routed.contains(host.as_str()));
 
     // One manifest per deployment per pass, however many hosts share it.
@@ -285,85 +351,107 @@ pub async fn pass(
             report.hosts_waiting += 1;
             continue;
         }
-        let asked = match manifests.get(&target.deployment_id) {
-            Some(known) => known.clone(),
-            // One failed call is enough to know the control plane is not
-            // answering: the rest of this pass asks it nothing.
-            None if unreachable => Asked::Failed,
+        // Assets the cache had no room for on an earlier pass: those alone
+        // are fetched again, with no manifest to ask for.
+        let left_over = warmed
+            .retrying
+            .get(&target.host)
+            .filter(|retry| retry.deployment_id == target.deployment_id)
+            .map(|retry| retry.no_room.clone())
+            .filter(|paths| !paths.is_empty());
+        let (paths, truncated) = match left_over {
+            Some(paths) => (paths, false),
             None => {
-                let asked = match fetch_manifest(config, target.deployment_id).await {
-                    Ok(manifest) => Asked::Manifest(Arc::new(manifest)),
-                    Err(ManifestError::NotAvailable { .. }) => Asked::NotLive,
-                    Err(error) => {
-                        warn!(
-                            deployment_id = target.deployment_id,
-                            %error,
-                            "edge cache pre-warm skipped for now; it will be retried"
-                        );
-                        unreachable = matches!(error, ManifestError::Fetch { .. });
-                        Asked::Failed
+                let asked = match manifests.get(&target.deployment_id) {
+                    Some(known) => known.clone(),
+                    // One failed call is enough to know the control plane
+                    // is not answering: the rest of this pass asks it
+                    // nothing.
+                    None if unreachable => Asked::Failed,
+                    None => {
+                        let asked = match fetch_manifest(config, target.deployment_id).await {
+                            Ok(manifest) => Asked::Manifest(Arc::new(manifest)),
+                            Err(ManifestError::NotAvailable { .. }) => Asked::NotLive,
+                            Err(error) => {
+                                warn!(
+                                    deployment_id = target.deployment_id,
+                                    %error,
+                                    "edge cache pre-warm skipped for now; it will be retried"
+                                );
+                                unreachable = matches!(error, ManifestError::Fetch { .. });
+                                Asked::Failed
+                            }
+                        };
+                        manifests.insert(target.deployment_id, asked.clone());
+                        asked
                     }
                 };
-                manifests.insert(target.deployment_id, asked.clone());
-                asked
-            }
-        };
-        let manifest = match asked {
-            Asked::Manifest(manifest) => manifest,
-            Asked::Failed => {
-                report.hosts_waiting += 1;
-                continue;
-            }
-            Asked::NotLive => {
-                handled += 1;
-                let attempts = match warmed.not_live.get(&target.host) {
-                    Some((deployment_id, attempts)) if *deployment_id == target.deployment_id => {
-                        attempts.saturating_add(1)
+                match asked {
+                    Asked::Manifest(manifest) => (
+                        paths_to_fetch(&manifest)
+                            .into_iter()
+                            .map(str::to_string)
+                            .collect(),
+                        manifest.truncated,
+                    ),
+                    Asked::Failed => {
+                        report.hosts_waiting += 1;
+                        continue;
                     }
-                    _ => 1,
-                };
-                if attempts < NOT_LIVE_ATTEMPTS {
-                    // Not recorded as warmed: the next pass asks again.
-                    warmed
-                        .not_live
-                        .insert(target.host.clone(), (target.deployment_id, attempts));
-                    report.hosts_waiting += 1;
-                } else {
-                    // Still not live: it fills on demand from here on.
-                    debug!(
-                        host = %target.host,
-                        deployment_id = target.deployment_id,
-                        attempts,
-                        "edge cache pre-warm given up: the deployment is not live"
-                    );
-                    warmed.not_live.remove(&target.host);
-                    warmed
-                        .done
-                        .insert(target.host.clone(), target.deployment_id);
-                    report.hosts_warmed += 1;
+                    Asked::NotLive => {
+                        handled += 1;
+                        if warmed.try_again(target, Vec::new()) {
+                            // Not recorded as warmed: the next pass asks
+                            // again.
+                            report.hosts_waiting += 1;
+                        } else {
+                            // Still not live: it fills on demand from here.
+                            debug!(
+                                host = %target.host,
+                                deployment_id = target.deployment_id,
+                                "edge cache pre-warm given up: the deployment is not live"
+                            );
+                            warmed.settle(target);
+                            report.hosts_warmed += 1;
+                        }
+                        continue;
+                    }
                 }
-                continue;
             }
         };
         handled += 1;
-        let (stored, failed) = warm(cache, upstream, target, &manifest).await;
-        if !manifest.assets.is_empty() {
+        let asked_for = paths.len();
+        let fetched = warm(cache, upstream, target, paths).await;
+        if asked_for > 0 {
             info!(
                 host = %target.host,
                 deployment_id = target.deployment_id,
-                stored,
-                failed,
-                truncated = manifest.truncated,
+                stored = fetched.stored,
+                failed = fetched.failed,
+                no_room = fetched.no_room.len(),
+                truncated,
                 "edge cache pre-warmed a deployment"
             );
         }
-        warmed.not_live.remove(&target.host);
-        warmed
-            .done
-            .insert(target.host.clone(), target.deployment_id);
+        report.stored += fetched.stored;
+        report.failed += fetched.failed;
+        if !fetched.no_room.is_empty() {
+            let left = fetched.no_room.len() as u64;
+            if warmed.try_again(target, fetched.no_room) {
+                // The memory comes back when the responses holding it end:
+                // those assets are fetched again on the next pass.
+                report.hosts_waiting += 1;
+                continue;
+            }
+            // Still no room: they fill on demand, and count as not warmed.
+            cache
+                .counters
+                .prewarm_failed
+                .fetch_add(left, Ordering::Relaxed);
+            report.failed += left;
+        }
+        warmed.settle(target);
         report.hosts_warmed += 1;
-        report.stored += stored;
-        report.failed += failed;
     }
     report
 }

@@ -1071,18 +1071,24 @@ async fn cached_or_forward(
     });
     // A stored copy answers as soon as one backend cannot: the visitor is
     // not kept waiting on every replica of an app that is unreachable, and
-    // the next request asks a backend again.
-    let max_attempts = if found.is_some() { 1 } else { MAX_RETRIES };
-    let response = proxy_with_retries(state, entry, req, max_attempts).await;
+    // the next request asks a backend again. When no copy can answer any
+    // more by then, the other replicas are tried as for any request.
+    let stand_in = conditional.as_ref().map(|headers| StandIn {
+        cache,
+        key: &key,
+        headers,
+    });
+    let forwarded = forward_with_stand_in(state, entry, req, MAX_RETRIES, stand_in.as_ref()).await;
+    let response = match forwarded {
+        Forwarded::StoodIn(response) => return response,
+        Forwarded::Answered(response) => response,
+    };
     // RFC 5861 §4: the statuses a stored response may stand in for.
     if matches!(response.status().as_u16(), 500 | 502 | 503 | 504) {
-        // The attempt took time, and the copy's window was measured before
-        // it: the copy answers only if a window still covers it now.
-        let stand_in = found
-            .filter(|found| found.response.still_usable())
-            .zip(conditional);
-        if let Some((found, headers)) = stand_in {
-            return stale(found, &headers);
+        if let Some(stand_in) = &stand_in {
+            if let Some(response) = stand_in.answer().await {
+                return response;
+            }
         }
         // Nothing stored to stand in: the failure goes to the visitor.
         cache.count(CacheStatus::Miss);
@@ -1094,6 +1100,31 @@ async fn cached_or_forward(
     cache
         .observe_replacing(key, class, response, superseded.as_ref())
         .await
+}
+
+/// The stored copy that may answer a request whose backend cannot.
+struct StandIn<'a> {
+    cache: &'a Arc<crate::edge_cache::EdgeCache>,
+    key: &'a crate::edge_cache::CacheKey,
+    /// The request's conditional headers, for a `304`.
+    headers: &'a HeaderMap,
+}
+
+impl StandIn<'_> {
+    /// The answer from what is stored now, if anything stored may still
+    /// answer. Looked up again each time: the attempt took time, and the
+    /// copy found before it may have run out of its window, or been
+    /// retired or replaced by what the app told another request since.
+    async fn answer(&self) -> Option<Response> {
+        use crate::edge_cache::{CacheStatus, Freshness};
+        let found = self.cache.find(self.key).await?;
+        let status = match found.freshness {
+            Freshness::Fresh => CacheStatus::Hit,
+            Freshness::StaleWhileRevalidate | Freshness::StaleIfError => CacheStatus::StaleError,
+        };
+        self.cache.count(status);
+        Some(found.response.respond(self.headers, status))
+    }
 }
 
 /// Bind the public HTTP listener, accepting port zero for integration tests.
@@ -2237,6 +2268,29 @@ async fn proxy_with_retries(
     req: Request,
     max_attempts: usize,
 ) -> Response {
+    match forward_with_stand_in(state, entry, req, max_attempts, None).await {
+        Forwarded::Answered(response) | Forwarded::StoodIn(response) => response,
+    }
+}
+
+/// Where the answer to a forwarded request came from.
+enum Forwarded {
+    /// A backend, or the error that stands for none of them answering.
+    Answered(Response),
+    /// A stored copy, after a backend could not be reached.
+    StoodIn(Response),
+}
+
+/// [`proxy_with_retries`] for a request a stored copy may answer: after a
+/// backend that cannot be reached, `stand_in` is asked before the next one
+/// is tried.
+async fn forward_with_stand_in(
+    state: &ProxyState,
+    entry: &RouteEntry,
+    req: Request,
+    max_attempts: usize,
+    stand_in: Option<&StandIn<'_>>,
+) -> Forwarded {
     // Snapshot method/uri/headers up front; we may need to clone
     // body bytes if we want true retries on body-bearing requests.
     // For v1 we only retry idempotent methods (GET/HEAD/OPTIONS) so
@@ -2299,7 +2353,7 @@ async fn proxy_with_retries(
 
     if attempts <= 1 || !retryable {
         let backend = &entry.backends[order[0]];
-        return forward_once(state, entry, backend, &metadata, body).await;
+        return Forwarded::Answered(forward_once(state, entry, backend, &metadata, body).await);
     }
 
     // Buffer the body so we can replay across attempts. For
@@ -2308,7 +2362,10 @@ async fn proxy_with_retries(
         Ok(b) => b,
         Err(e) => {
             error!(error = %e, "failed to buffer request body");
-            return error_body(StatusCode::BAD_REQUEST, "request body read failed");
+            return Forwarded::Answered(error_body(
+                StatusCode::BAD_REQUEST,
+                "request body read failed",
+            ));
         }
     };
 
@@ -2320,6 +2377,11 @@ async fn proxy_with_retries(
         // Treat 502/504 as retryable transport errors.
         let status = resp.status();
         if status == StatusCode::BAD_GATEWAY || status == StatusCode::GATEWAY_TIMEOUT {
+            if let Some(stand_in) = stand_in {
+                if let Some(response) = stand_in.answer().await {
+                    return Forwarded::StoodIn(response);
+                }
+            }
             last_err = Some(format!(
                 "backend {} returned {}",
                 backend.address,
@@ -2327,7 +2389,7 @@ async fn proxy_with_retries(
             ));
             continue;
         }
-        return resp;
+        return Forwarded::Answered(resp);
     }
 
     warn!(
@@ -2346,7 +2408,7 @@ async fn proxy_with_retries(
             last_err.unwrap_or_default()
         )
     };
-    error_body(StatusCode::BAD_GATEWAY, &message)
+    Forwarded::Answered(error_body(StatusCode::BAD_GATEWAY, &message))
 }
 
 struct ForwardRequestMetadata {
@@ -2479,6 +2541,12 @@ async fn forward_once(
     let mut out = Response::new(Body::empty());
     *out.status_mut() = upstream.status();
     relay_response_headers(upstream.headers(), out.headers_mut(), false);
+    if state.cache.is_some() {
+        // For the edge cache: the response is as old as this attempt, not
+        // as its headers' arrival.
+        out.extensions_mut()
+            .insert(crate::edge_cache::Requested(dialled));
+    }
     *out.body_mut() = Body::from_stream(upstream.bytes_stream());
     out
 }
@@ -3613,44 +3681,85 @@ mod tests {
         assert_eq!(&body[..], b"stored");
     }
 
+    fn edge_key() -> crate::edge_cache::CacheKey {
+        crate::edge_cache::CacheKey::new(
+            crate::edge_cache::Scheme::Https,
+            EDGE_HOST,
+            Some(1),
+            "/data.json",
+            crate::edge_cache::EncodingClass::BROWSER,
+        )
+    }
+
+    /// A copy of `/data.json` that is stale from the start and may stand in
+    /// for a failing backend for `window`.
+    async fn store_copy_for(cache: &crate::edge_cache::EdgeCache, window: Duration) {
+        cache
+            .store(
+                edge_key(),
+                HeaderMap::new(),
+                bytes::Bytes::from_static(b"stored"),
+                crate::edge_cache::policy::Lifetime {
+                    fresh: Duration::ZERO,
+                    stale_while_revalidate: Duration::ZERO,
+                    stale_if_error: window,
+                    age: Duration::ZERO,
+                },
+            )
+            .await;
+    }
+
+    /// A replica that fails the way these tests need. It notes whether a
+    /// copy could still answer when the request reached it, so a test that
+    /// was too slow to have one fails instead of proving nothing. While
+    /// there is such a copy it holds the request until the copy's window
+    /// has run out and then answers `while_usable`; with none, `afterwards`.
+    async fn replica_that_outlasts_the_copy(
+        cache: &Arc<crate::edge_cache::EdgeCache>,
+        while_usable: StatusCode,
+        afterwards: StatusCode,
+    ) -> (SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
+        let saw_a_usable_copy = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let noted = Arc::clone(&saw_a_usable_copy);
+        let cache = Arc::clone(cache);
+        let app = axum::Router::new().route(
+            "/data.json",
+            axum::routing::get(move || {
+                let cache = Arc::clone(&cache);
+                let noted = Arc::clone(&noted);
+                async move {
+                    if cache.find(&edge_key()).await.is_none() {
+                        return (afterwards, "from the app");
+                    }
+                    noted.fetch_add(1, Ordering::SeqCst);
+                    while cache.find(&edge_key()).await.is_some() {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    (while_usable, "failed")
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (address, saw_a_usable_copy)
+    }
+
     /// RFC 5861 §4: a copy stands in for a failing backend only inside its
     /// `stale-if-error` window. The window is checked again once the
     /// backend has failed: an attempt that outlasts it must not be answered
     /// with a copy that expired while the visitor waited.
     #[tokio::test]
     async fn a_copy_that_expires_while_the_backend_is_asked_does_not_answer() {
-        const WINDOW: Duration = Duration::from_millis(200);
-        let app = axum::Router::new().route(
-            "/data.json",
-            axum::routing::get(|| async {
-                tokio::time::sleep(WINDOW * 2).await;
-                StatusCode::SERVICE_UNAVAILABLE
-            }),
-        );
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let backend = listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let dir = tempfile::TempDir::new().unwrap();
         let (cache, _jobs) = crate::edge_cache::EdgeCache::new(1024 * 1024);
-        cache
-            .store(
-                crate::edge_cache::CacheKey::new(
-                    crate::edge_cache::Scheme::Https,
-                    EDGE_HOST,
-                    Some(1),
-                    "/data.json",
-                    crate::edge_cache::EncodingClass::BROWSER,
-                ),
-                HeaderMap::new(),
-                bytes::Bytes::from_static(b"stored"),
-                crate::edge_cache::policy::Lifetime {
-                    fresh: Duration::ZERO,
-                    stale_while_revalidate: Duration::ZERO,
-                    stale_if_error: WINDOW,
-                    age: Duration::ZERO,
-                },
-            )
-            .await;
+        let (backend, saw_a_usable_copy) = replica_that_outlasts_the_copy(
+            &cache,
+            StatusCode::SERVICE_UNAVAILABLE,
+            StatusCode::SERVICE_UNAVAILABLE,
+        )
+        .await;
+        store_copy_for(&cache, Duration::from_secs(1)).await;
 
         let (status, cache_status, body) = ask_edge(edge_router(
             &dir,
@@ -3660,9 +3769,132 @@ mod tests {
         ))
         .await;
 
+        assert_eq!(
+            saw_a_usable_copy.load(Ordering::SeqCst),
+            1,
+            "the copy had expired before the backend was asked: nothing was tested"
+        );
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert_ne!(cache_status.as_deref(), Some("STALE-ERROR"));
         assert_ne!(&body[..], b"stored");
+    }
+
+    /// With a copy to answer from, the first replica that cannot be reached
+    /// is enough. When the copy runs out during that attempt there is
+    /// nothing to answer from, so the other replicas are tried as for a
+    /// request that never had a copy.
+    #[tokio::test]
+    async fn the_other_replicas_are_tried_when_the_copy_expires_during_the_first() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (cache, _jobs) = crate::edge_cache::EdgeCache::new(1024 * 1024);
+        // Whichever is asked first holds the request until the copy has
+        // expired and fails like an unreachable backend; the other then
+        // answers.
+        let (first, first_saw) =
+            replica_that_outlasts_the_copy(&cache, StatusCode::BAD_GATEWAY, StatusCode::OK).await;
+        let (second, second_saw) =
+            replica_that_outlasts_the_copy(&cache, StatusCode::BAD_GATEWAY, StatusCode::OK).await;
+        store_copy_for(&cache, Duration::from_secs(1)).await;
+
+        let (status, cache_status, body) = ask_edge(edge_router(
+            &dir,
+            &[first, second],
+            &cache,
+            Duration::from_secs(5),
+        ))
+        .await;
+
+        assert_eq!(
+            first_saw.load(Ordering::SeqCst) + second_saw.load(Ordering::SeqCst),
+            1,
+            "the copy had expired before a backend was asked: nothing was tested"
+        );
+        assert_eq!(status, StatusCode::OK, "the healthy replica was not tried");
+        assert_eq!(cache_status.as_deref(), Some("MISS"));
+        assert_eq!(&body[..], b"from the app");
+    }
+
+    /// The copy a request found may be retired while it waits on the
+    /// backend: the app told another request, definitively, that it no
+    /// longer offers it. A failure after that is not answered from it.
+    #[tokio::test]
+    async fn a_copy_retired_while_the_backend_is_asked_does_not_answer() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (cache, _jobs) = crate::edge_cache::EdgeCache::new(1024 * 1024);
+        let retired = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let noted = Arc::clone(&retired);
+        let app_cache = Arc::clone(&cache);
+        let app = axum::Router::new().route(
+            "/data.json",
+            axum::routing::get(move || {
+                let cache = Arc::clone(&app_cache);
+                let noted = Arc::clone(&noted);
+                async move {
+                    // What another request's answer would do meanwhile.
+                    if let Some(found) = cache.find(&edge_key()).await {
+                        cache.retire(&edge_key(), &found.response).await;
+                        noted.fetch_add(1, Ordering::SeqCst);
+                    }
+                    StatusCode::SERVICE_UNAVAILABLE
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        store_expired_copy(&cache).await;
+
+        let (status, cache_status, body) = ask_edge(edge_router(
+            &dir,
+            &[backend],
+            &cache,
+            Duration::from_secs(5),
+        ))
+        .await;
+
+        assert_eq!(retired.load(Ordering::SeqCst), 1);
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_ne!(cache_status.as_deref(), Some("STALE-ERROR"));
+        assert_ne!(&body[..], b"stored");
+    }
+
+    /// The time a backend takes to answer is part of the age of what it
+    /// says (RFC 9111 §4.2.3): the age counts from when it was asked.
+    #[tokio::test]
+    async fn the_time_a_backend_takes_to_answer_counts_towards_the_age() {
+        const TAKES: Duration = Duration::from_millis(200);
+        let app = axum::Router::new().route(
+            "/data.json",
+            axum::routing::get(|| async {
+                tokio::time::sleep(TAKES).await;
+                (
+                    [(axum::http::header::CACHE_CONTROL, "public, max-age=600")],
+                    "slow to come",
+                )
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let dir = tempfile::TempDir::new().unwrap();
+        let (cache, _jobs) = crate::edge_cache::EdgeCache::new(1024 * 1024);
+
+        let (status, cache_status, _) = ask_edge(edge_router(
+            &dir,
+            &[backend],
+            &cache,
+            Duration::from_secs(5),
+        ))
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(cache_status.as_deref(), Some("MISS"));
+
+        let found = cache.find(&edge_key()).await.expect("stored");
+        assert!(
+            found.response.age() >= TAKES,
+            "the age started when the answer arrived: {:?}",
+            found.response.age()
+        );
     }
 
     /// The timeout a visitor's request is held to is the control plane

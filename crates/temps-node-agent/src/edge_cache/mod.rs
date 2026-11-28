@@ -83,6 +83,64 @@ const FILL_TIMEOUT: Duration = Duration::from_secs(30);
 /// Response header that says what the cache did with a request.
 pub const CACHE_STATUS_HEADER: HeaderName = HeaderName::from_static("x-temps-cache");
 
+/// When the backend attempt that produced a response began. The proxy puts
+/// it in the response's extensions; the time the app took to answer is
+/// part of the response's age (RFC 9111 §4.2.3), so a slow answer that
+/// reports `Age: 45` is not taken for 45 seconds old.
+#[derive(Debug, Clone, Copy)]
+pub struct Requested(pub Instant);
+
+/// When a response was asked for and when its headers arrived.
+#[derive(Debug, Clone, Copy)]
+struct Arrival {
+    /// What its age is counted from.
+    requested: Instant,
+    /// What orders it among other answers for the same key.
+    received: Instant,
+}
+
+impl Arrival {
+    fn now() -> Self {
+        let now = Instant::now();
+        Self {
+            requested: now,
+            received: now,
+        }
+    }
+
+    /// Of a response that has just arrived, asked for when its extensions
+    /// say, or now when they say nothing.
+    fn of(response: &Response) -> Self {
+        let received = Instant::now();
+        let requested = response
+            .extensions()
+            .get::<Requested>()
+            .map_or(received, |requested| requested.0.min(received));
+        Self {
+            requested,
+            received,
+        }
+    }
+}
+
+/// The lifetime of a response, or why it is not stored: as
+/// [`policy::response_lifetime`], with the time the app took to answer added
+/// to the age the response reports.
+fn lifetime_on_arrival(
+    status: StatusCode,
+    headers: &HeaderMap,
+    class: EncodingClass,
+    arrival: Arrival,
+) -> Result<Lifetime, NotStored> {
+    let lifetime = policy::response_lifetime(status, headers, class)?;
+    let age = lifetime.age.saturating_add(arrival.requested.elapsed());
+    match lifetime.freshness_at(age) {
+        Some(Freshness::Fresh | Freshness::StaleWhileRevalidate) => Ok(lifetime),
+        // Nothing a visitor could be served without asking the backend.
+        _ => Err(NotStored::Expired),
+    }
+}
+
 /// The scheme a visitor reached the listener with. Part of the key: the
 /// app is told the scheme (`X-Forwarded-Proto`) and may answer differently
 /// for each, with absolute links or a redirect, so what it said to one is
@@ -152,9 +210,10 @@ pub struct StoredResponse {
     headers: HeaderMap,
     body: Bytes,
     etag: Option<String>,
-    /// When the app's answer arrived here: its headers, not the end of its
-    /// body, so the time the body took is part of the age.
-    received_at: Instant,
+    /// When the app was asked and when its answer's headers arrived. The
+    /// age counts from the request, so neither the time the app took to
+    /// answer nor the time the body took is left out of it.
+    arrival: Arrival,
     lifetime: Lifetime,
     /// Set while a background refresh of this entry is queued or running,
     /// so a stale entry under load asks for one refresh, not one per hit.
@@ -172,11 +231,14 @@ impl StoredResponse {
     }
 
     /// How old the response is (RFC 9111 §4.2.3): the age it arrived with
-    /// plus the time since it arrived. Freshness is decided on it and the
-    /// `Age` header carries it, so a cache further down never takes the
-    /// response for younger than the app's own caches said it was.
-    fn age(&self) -> Duration {
-        self.lifetime.age.saturating_add(self.received_at.elapsed())
+    /// plus the time since the app was asked for it. Freshness is decided
+    /// on it and the `Age` header carries it, so a cache further down never
+    /// takes the response for younger than the app's own caches said it
+    /// was.
+    pub fn age(&self) -> Duration {
+        self.lifetime
+            .age
+            .saturating_add(self.arrival.requested.elapsed())
     }
 
     fn freshness(&self) -> Option<Freshness> {
@@ -492,7 +554,7 @@ impl EdgeCache {
     /// Store a whole response, received now. `headers` are the ones the
     /// client gets.
     pub async fn store(&self, key: CacheKey, headers: HeaderMap, body: Bytes, lifetime: Lifetime) {
-        self.commit(key, headers, body, lifetime, Instant::now(), None)
+        self.commit(key, headers, body, lifetime, Arrival::now(), None)
             .await;
     }
 
@@ -507,16 +569,18 @@ impl EdgeCache {
             .is_ok()
     }
 
-    /// Store a response that arrived at `received_at`. With `replaces`, only
-    /// in place of that entry: when the key holds something else by now, or
-    /// nothing, the response is dropped.
+    /// Store a response. With `replaces`, only in place of that entry: when
+    /// the key holds something else by now, or nothing, the response is
+    /// dropped. Without, in place of anything but an answer that arrived
+    /// after this one: two requests may be answered in one order and finish
+    /// their bodies in the other, and the later answer is the one to keep.
     async fn commit(
         &self,
         key: CacheKey,
         headers: HeaderMap,
         body: Bytes,
         lifetime: Lifetime,
-        received_at: Instant,
+        arrival: Arrival,
         replaces: Option<&Arc<StoredResponse>>,
     ) -> Commit {
         use moka::ops::compute::{CompResult, Op};
@@ -552,28 +616,28 @@ impl EdgeCache {
             headers,
             body,
             etag,
-            received_at,
+            arrival,
             lifetime,
             refreshing: AtomicBool::new(false),
         });
-        match replaces {
-            None => self.entries.insert(key.0, stored).await,
-            Some(stale) => {
-                let result = self
-                    .entries
-                    .entry(key.0)
-                    .and_compute_with(|current| {
-                        let op = match current {
-                            Some(entry) if Arc::ptr_eq(entry.value(), stale) => Op::Put(stored),
-                            _ => Op::Nop,
-                        };
-                        std::future::ready(op)
-                    })
-                    .await;
-                if !matches!(result, CompResult::ReplacedWith(_)) {
-                    return Commit::Superseded;
-                }
-            }
+        let result = self
+            .entries
+            .entry(key.0)
+            .and_compute_with(|current| {
+                let put = match (&current, replaces) {
+                    (Some(entry), Some(stale)) => Arc::ptr_eq(entry.value(), stale),
+                    (None, Some(_)) => false,
+                    (Some(entry), None) => entry.value().arrival.received <= arrival.received,
+                    (None, None) => true,
+                };
+                std::future::ready(if put { Op::Put(stored) } else { Op::Nop })
+            })
+            .await;
+        if !matches!(
+            result,
+            CompResult::Inserted(_) | CompResult::ReplacedWith(_)
+        ) {
+            return Commit::Superseded;
         }
         self.counters.stored.fetch_add(1, Ordering::Relaxed);
         Commit::Stored
@@ -637,6 +701,7 @@ impl EdgeCache {
         response: Response,
         stale: Option<&Arc<StoredResponse>>,
     ) -> Response {
+        let arrival = Arrival::of(&response);
         if let Some(stale) = stale {
             let too_large = response
                 .headers()
@@ -646,13 +711,13 @@ impl EdgeCache {
                 .is_some_and(|length| length > MAX_OBJECT_BYTES);
             let kept = response.status() == StatusCode::NOT_MODIFIED
                 || (!too_large
-                    && policy::response_lifetime(response.status(), response.headers(), class)
+                    && lifetime_on_arrival(response.status(), response.headers(), class, arrival)
                         .is_ok());
             if !kept {
                 self.retire(&key, stale).await;
             }
         }
-        self.copy_out(key, class, response, stale.map(Arc::downgrade))
+        self.copy_out(key, class, response, arrival, stale.map(Arc::downgrade))
     }
 
     /// Pass a backend's response on to the client, storing a copy when the
@@ -664,7 +729,8 @@ impl EdgeCache {
         class: EncodingClass,
         response: Response,
     ) -> Response {
-        self.copy_out(key, class, response, None)
+        let arrival = Arrival::of(&response);
+        self.copy_out(key, class, response, arrival, None)
     }
 
     fn copy_out(
@@ -672,15 +738,14 @@ impl EdgeCache {
         key: CacheKey,
         class: EncodingClass,
         response: Response,
+        arrival: Arrival,
         replaces: Option<Weak<StoredResponse>>,
     ) -> Response {
-        // The answer is here: its age counts from now, body included.
-        let received_at = Instant::now();
         let (mut parts, body) = response.into_parts();
         parts
             .headers
             .insert(CACHE_STATUS_HEADER, CacheStatus::Miss.header_value());
-        let lifetime = match policy::response_lifetime(parts.status, &parts.headers, class) {
+        let lifetime = match lifetime_on_arrival(parts.status, &parts.headers, class, arrival) {
             Ok(lifetime) => lifetime,
             Err(_) => {
                 self.counters.not_stored.fetch_add(1, Ordering::Relaxed);
@@ -711,12 +776,14 @@ impl EdgeCache {
             key,
             headers: parts.headers.clone(),
             lifetime,
-            received_at,
+            arrival,
             replaces,
             declared,
             collected: Vec::with_capacity(declared.unwrap_or(0)),
+            seen: 0,
             reserved,
             abandoned: false,
+            overran: false,
         };
         let stream = futures::stream::unfold(
             (body.into_data_stream(), Some(copy)),
@@ -834,6 +901,9 @@ impl EdgeCache {
             if let Some(deployment_id) = job.deployment_id {
                 request = request.header("x-temps-deployment-id", deployment_id.to_string());
             }
+            // Of this attempt alone: a backend that did not answer adds
+            // nothing to the age of what the next one says.
+            let requested = Instant::now();
             let response = match request.send().await {
                 Ok(response) => response,
                 Err(error) => {
@@ -841,7 +911,10 @@ impl EdgeCache {
                     continue;
                 }
             };
-            let received_at = Instant::now();
+            let arrival = Arrival {
+                requested,
+                received: Instant::now(),
+            };
             let status = response.status();
             // The statuses a stored response may stand in for (RFC 5861
             // §4), as on the request path: a failing backend, not an
@@ -851,7 +924,7 @@ impl EdgeCache {
             }
             let mut headers = HeaderMap::new();
             crate::internal_proxy::relay_response_headers(response.headers(), &mut headers, false);
-            let lifetime = match policy::response_lifetime(status, &headers, job.class) {
+            let lifetime = match lifetime_on_arrival(status, &headers, job.class, arrival) {
                 Ok(lifetime) => lifetime,
                 Err(reason) => {
                     self.counters.not_stored.fetch_add(1, Ordering::Relaxed);
@@ -891,7 +964,7 @@ impl EdgeCache {
             // by their length.
             let body = Bytes::from(body.into_boxed_slice());
             return match self
-                .commit(job.key(), headers, body, lifetime, received_at, replaces)
+                .commit(job.key(), headers, body, lifetime, arrival, replaces)
                 .await
             {
                 Commit::Stored => FillOutcome::Stored,
@@ -957,8 +1030,7 @@ struct Copy {
     key: CacheKey,
     headers: HeaderMap,
     lifetime: Lifetime,
-    /// When the response's headers arrived.
-    received_at: Instant,
+    arrival: Arrival,
     /// The stored entry this answer was asked for in place of. Weak: a
     /// copy lives as long as its client takes, and must not keep that
     /// entry's body in memory meanwhile.
@@ -966,11 +1038,16 @@ struct Copy {
     /// The `Content-Length` the response declared, if it declared one.
     declared: Option<usize>,
     collected: Vec<u8>,
+    /// Bytes of body that have gone by, collected or not: a copy that was
+    /// given up still has to notice a body that outgrows the object limit.
+    seen: usize,
     /// The budget held for `collected`: what it was allocated with, which
     /// is the declared length, or room for what has arrived and as much
     /// again.
     reserved: Reservation,
     abandoned: bool,
+    /// The body went past [`MAX_OBJECT_BYTES`]; said once.
+    overran: bool,
 }
 
 impl Copy {
@@ -980,13 +1057,16 @@ impl Copy {
     }
 
     fn push(&mut self, chunk: &Bytes) -> Pushed {
-        if self.abandoned {
-            return Pushed::Taken;
-        }
-        let length = self.collected.len() + chunk.len();
-        if length > MAX_OBJECT_BYTES {
+        self.seen = self.seen.saturating_add(chunk.len());
+        if self.seen > MAX_OBJECT_BYTES {
+            if self.overran {
+                return Pushed::Taken;
+            }
             // Larger than it declared, or it declared nothing: stop
-            // copying and free what was collected.
+            // copying and free what was collected. Also for a copy that
+            // had been given up for want of budget: the app's answer is
+            // too large to keep either way.
+            self.overran = true;
             self.abandon();
             self.cache
                 .counters
@@ -994,6 +1074,10 @@ impl Copy {
                 .fetch_add(1, Ordering::Relaxed);
             return Pushed::Overran;
         }
+        if self.abandoned {
+            return Pushed::Taken;
+        }
+        let length = self.collected.len() + chunk.len();
         // Past what is allocated: an undeclared length, or more than was
         // declared.
         if length > self.collected.capacity() && !self.make_room(length) {
@@ -1064,7 +1148,7 @@ impl Copy {
                 self.headers,
                 body,
                 self.lifetime,
-                self.received_at,
+                self.arrival,
                 None,
             )
             .await;

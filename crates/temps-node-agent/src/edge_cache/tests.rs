@@ -1073,6 +1073,127 @@ async fn the_time_a_body_takes_counts_towards_its_age() {
     );
 }
 
+/// RFC 9111 §4.2.3: the time the app took to answer is added to the age it
+/// reports. An answer that says `Age: 45` and took 20 seconds to come is
+/// 65 seconds old, which decides both whether it is worth storing and the
+/// `Age` a hit carries.
+#[tokio::test]
+async fn the_time_the_app_took_to_answer_counts_towards_the_age() {
+    let (cache, _jobs) = EdgeCache::new(DEFAULT_MEMORY_BYTES);
+    let asked = Instant::now()
+        .checked_sub(Duration::from_secs(20))
+        .expect("the clock has run for 20 s");
+    let answer = |cache_control: &'static str| {
+        let mut response = Response::new(Body::from("slow to come"));
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static(cache_control),
+        );
+        response
+            .headers_mut()
+            .insert(header::AGE, HeaderValue::from_static("45"));
+        response.extensions_mut().insert(Requested(asked));
+        response
+    };
+
+    // 45 + 20 is past a lifetime of 60: nothing left to serve.
+    let expired = key("app.example.test", 1, "/expired.js");
+    body_of(cache.observe(
+        expired.clone(),
+        EncodingClass::BROWSER,
+        answer("public, max-age=60"),
+    ))
+    .await;
+    assert!(
+        cache.find(&expired).await.is_none(),
+        "stored as if it were 45 seconds old"
+    );
+    assert_eq!(cache.stats().not_stored, 1);
+
+    let kept = key("app.example.test", 1, "/kept.js");
+    body_of(cache.observe(
+        kept.clone(),
+        EncodingClass::BROWSER,
+        answer("public, max-age=600"),
+    ))
+    .await;
+    let found = cache.find(&kept).await.expect("stored");
+    assert!(found.response.age() >= Duration::from_secs(65));
+    let served = found.response.respond(&HeaderMap::new(), CacheStatus::Hit);
+    let age: u64 = served.headers()[header::AGE]
+        .to_str()
+        .expect("readable")
+        .parse()
+        .expect("a number");
+    assert!(age >= 65, "Age: {age}");
+}
+
+/// Two requests for one key may be answered in one order and finish their
+/// bodies in the other. The answer that arrived later is the app's latest
+/// word, whichever body ends last.
+#[tokio::test]
+async fn of_two_answers_the_later_one_is_kept_whichever_body_ends_first() {
+    let (cache, _jobs) = EdgeCache::new(DEFAULT_MEMORY_BYTES);
+    let key = key("app.example.test", 1, "/page");
+
+    // Answered first, its client slow to read.
+    let first = cache.observe(key.clone(), EncodingClass::BROWSER, cacheable("v1"));
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let second = cache.observe(key.clone(), EncodingClass::BROWSER, cacheable("v2"));
+    assert_eq!(body_of(second).await, "v2");
+    assert_eq!(body_of(first).await, "v1");
+
+    let found = cache.find(&key).await.expect("stored");
+    let served = found.response.respond(&HeaderMap::new(), CacheStatus::Hit);
+    assert_eq!(
+        body_of(served).await,
+        "v2",
+        "the earlier answer replaced the later one"
+    );
+    assert_eq!(cache.stats().stored, 1);
+
+    // In order, each replaces the one before.
+    let third = cache.observe(key.clone(), EncodingClass::BROWSER, cacheable("v3"));
+    body_of(third).await;
+    let found = cache.find(&key).await.expect("stored");
+    let served = found.response.respond(&HeaderMap::new(), CacheStatus::Hit);
+    assert_eq!(body_of(served).await, "v3");
+}
+
+/// A copy given up for want of budget no longer collects, but the answer
+/// is still the app's: when its body outgrows the object limit, the copy it
+/// was asked in place of goes, as it does for a copy that was collecting.
+#[tokio::test]
+async fn a_copy_given_up_for_want_of_budget_still_notices_a_body_past_the_limit() {
+    // Room for sixteen bytes of copy: the first chunk already does not fit.
+    let (cache, _jobs) = EdgeCache::with_copy_budget(DEFAULT_MEMORY_BYTES, 16);
+    let stale = stale_entry(&cache, "/grown.bin").await;
+    let key = key("app.example.test", 1, "/grown.bin");
+    let chunk = Bytes::from(vec![7u8; 1024 * 1024]);
+    let count = MAX_OBJECT_BYTES / chunk.len() + 1;
+    let chunks: Vec<Result<Bytes, std::io::Error>> =
+        (0..count).map(|_| Ok(chunk.clone())).collect();
+    let mut response = Response::new(Body::from_stream(futures::stream::iter(chunks)));
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=600"),
+    );
+
+    let response = cache
+        .observe_replacing(key.clone(), EncodingClass::BROWSER, response, Some(&stale))
+        .await;
+    assert_eq!(body_of(response).await.len(), count * chunk.len());
+
+    assert!(
+        cache.find(&key).await.is_none(),
+        "the copy the app replaced with something too large is still served"
+    );
+    let stats = cache.stats();
+    assert_eq!(stats.copies_skipped, 1);
+    assert_eq!(stats.too_large, 1);
+    assert_eq!(cache.copying.load(Ordering::SeqCst), 0);
+}
+
 /// A refresh waiting in the queue must not be what keeps an evicted body in
 /// memory: 256 of them could hold far more than the cache may. It holds no
 /// body, and when its entry is gone it fetches nothing.
@@ -1665,7 +1786,7 @@ mod prewarm {
     /// times and then left to fill on demand, not asked about for ever.
     #[tokio::test]
     async fn a_deployment_that_never_is_live_stops_being_asked_about() {
-        use crate::edge_cache::prewarm::NOT_LIVE_ATTEMPTS;
+        use crate::edge_cache::prewarm::RETRY_PASSES;
         let (backend_address, backend) = start_backend().await;
         let (control_plane, manifest_requests) = start_control_plane(Vec::new(), false).await;
         let dir = tempfile::TempDir::new().expect("temp dir");
@@ -1682,7 +1803,7 @@ mod prewarm {
         let config = config(control_plane);
         let mut warmed = Warmed::default();
 
-        for attempt in 1..NOT_LIVE_ATTEMPTS {
+        for attempt in 1..RETRY_PASSES {
             let report = pass(&cache, &store, &client, &config, &mut warmed).await;
             assert_eq!(report.hosts_waiting, 2, "pass {attempt}");
             assert_eq!(report.hosts_warmed, 0, "pass {attempt}");
@@ -1696,9 +1817,140 @@ mod prewarm {
         // One request per pass for the deployment, whichever host asks.
         assert_eq!(
             manifest_requests.load(Ordering::SeqCst),
-            usize::from(NOT_LIVE_ATTEMPTS)
+            usize::from(RETRY_PASSES)
         );
         assert_eq!(backend.requests.load(Ordering::SeqCst), 0);
+    }
+
+    /// A cache with room for 2000 bytes stored and 1000 more still being
+    /// sent, with 2990 of them held by two clients that were answered from
+    /// entries no longer stored and have not read them: nothing fits until
+    /// they do. The responses are returned unread.
+    async fn cache_held_by_slow_clients() -> (Arc<EdgeCache>, Vec<Response>) {
+        let (cache, _jobs) = EdgeCache::with_budgets(2000, COPY_BUDGET_BYTES, 1000);
+        let mut reading = Vec::new();
+        for (path, length) in [("/held-a", 1500), ("/held-b", 1490)] {
+            let key = key("other.example.test", 1, path);
+            cache
+                .store(
+                    key.clone(),
+                    HeaderMap::new(),
+                    Bytes::from(vec![5u8; length]),
+                    fresh(),
+                )
+                .await;
+            let found = cache.find(&key).await.expect("stored");
+            reading.push(found.response.respond(&HeaderMap::new(), CacheStatus::Hit));
+            cache.retire(&key, &found.response).await;
+        }
+        cache.settle().await;
+        assert_eq!(cache.stats().held_bytes, 2990);
+        (cache, reading)
+    }
+
+    /// An asset the cache had no room for is not written off with the
+    /// host: when the clients holding the memory are done, the next pass
+    /// fetches it, and only it. What the app keeps private is not asked
+    /// for again, and neither is the manifest.
+    #[tokio::test]
+    async fn an_asset_the_cache_had_no_room_for_is_fetched_again() {
+        let (backend_address, backend) = start_backend().await;
+        let (control_plane, manifest_requests) =
+            start_control_plane(vec![manifest(41, &["/asset.js", "/account"])], false).await;
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let store = store_with(
+            &dir,
+            vec![route("app.example.test", 41, backend_address)],
+            true,
+        );
+        let (cache, reading) = cache_held_by_slow_clients().await;
+        let client = reqwest::Client::new();
+        let config = config(control_plane);
+        let mut warmed = Warmed::default();
+
+        let report = pass(&cache, &store, &client, &config, &mut warmed).await;
+        assert_eq!(
+            report,
+            PassReport {
+                hosts_warmed: 0,
+                hosts_waiting: 1,
+                stored: 0,
+                // `/account` is private; `/asset.js` is neither yet.
+                failed: 1,
+            }
+        );
+        assert_eq!(backend.requests.load(Ordering::SeqCst), 2);
+        assert_eq!(cache.stats().prewarm_failed, 1);
+
+        // The slow clients finish.
+        drop(reading);
+        let report = pass(&cache, &store, &client, &config, &mut warmed).await;
+        assert_eq!(
+            report,
+            PassReport {
+                hosts_warmed: 1,
+                hosts_waiting: 0,
+                stored: 1,
+                failed: 0,
+            }
+        );
+        assert_eq!(
+            backend.requests.load(Ordering::SeqCst),
+            3,
+            "only the asset that found no room"
+        );
+        assert_eq!(manifest_requests.load(Ordering::SeqCst), 1);
+        assert!(cache
+            .find(&key("app.example.test", 41, "/asset.js"))
+            .await
+            .is_some());
+        let stats = cache.stats();
+        assert_eq!((stats.prewarmed, stats.prewarm_failed), (1, 1));
+
+        let settled = pass(&cache, &store, &client, &config, &mut warmed).await;
+        assert_eq!(settled, PassReport::default());
+    }
+
+    /// A cache that stays full is not asked to take the asset for ever.
+    #[tokio::test]
+    async fn an_asset_that_never_finds_room_is_left_to_fill_on_demand() {
+        use crate::edge_cache::prewarm::RETRY_PASSES;
+        let (backend_address, backend) = start_backend().await;
+        let (control_plane, _manifest_requests) =
+            start_control_plane(vec![manifest(41, &["/asset.js"])], false).await;
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let store = store_with(
+            &dir,
+            vec![route("app.example.test", 41, backend_address)],
+            true,
+        );
+        let (cache, _reading) = cache_held_by_slow_clients().await;
+        let client = reqwest::Client::new();
+        let config = config(control_plane);
+        let mut warmed = Warmed::default();
+
+        for attempt in 1..RETRY_PASSES {
+            let report = pass(&cache, &store, &client, &config, &mut warmed).await;
+            assert_eq!(report.hosts_waiting, 1, "pass {attempt}");
+            assert_eq!(report.failed, 0, "pass {attempt}");
+        }
+        let last = pass(&cache, &store, &client, &config, &mut warmed).await;
+        assert_eq!(
+            last,
+            PassReport {
+                hosts_warmed: 1,
+                hosts_waiting: 0,
+                stored: 0,
+                failed: 1,
+            }
+        );
+        assert_eq!(cache.stats().prewarm_failed, 1);
+        let settled = pass(&cache, &store, &client, &config, &mut warmed).await;
+        assert_eq!(settled, PassReport::default());
+        assert_eq!(
+            backend.requests.load(Ordering::SeqCst),
+            usize::from(RETRY_PASSES)
+        );
     }
 
     /// Off unless the control plane turns it on: a worker that is not an

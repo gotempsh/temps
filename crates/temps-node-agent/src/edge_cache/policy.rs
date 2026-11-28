@@ -211,11 +211,25 @@ struct Directives {
     stale_if_error: Seconds,
 }
 
+/// A number of seconds as HTTP writes one (RFC 9111 §1.2.2): decimal
+/// digits and nothing else, so no sign and no fraction. One too large to
+/// hold counts as the largest.
+fn delta_seconds(value: &str) -> Option<u64> {
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    Some(value.parse::<u64>().unwrap_or(u64::MAX))
+}
+
+/// The argument of a directive that carries seconds, bare or in one pair of
+/// quotes.
 fn seconds(value: Option<&str>) -> Option<u64> {
-    value
-        .map(|value| value.trim().trim_matches('"'))
-        .and_then(|value| value.parse::<u64>().ok())
-        .map(|value| value.min(MAX_LIFETIME_SECS))
+    let value = value?.trim();
+    let value = value
+        .strip_prefix('"')
+        .and_then(|value| value.strip_suffix('"'))
+        .unwrap_or(value);
+    delta_seconds(value).map(|value| value.min(MAX_LIFETIME_SECS))
 }
 
 /// The members of a comma-separated header value. A comma inside a quoted
@@ -310,7 +324,7 @@ pub fn response_lifetime(
     let age = headers
         .get(header::AGE)
         .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.trim().parse::<u64>().ok())
+        .and_then(|value| delta_seconds(value.trim()))
         .unwrap_or(0);
     let (stale_while_revalidate, stale_if_error) = if found.no_stale {
         (0, 0)
@@ -777,6 +791,43 @@ mod tests {
             lifetime(&[("cache-control", "public, max-age=soon, max-age=600")]),
             Err(NotStored::NoSharedLifetime)
         );
+    }
+
+    /// HTTP's seconds are digits. Rust's parser also takes a sign, which
+    /// would make `s-maxage=+60` a lifetime the app never wrote.
+    #[test]
+    fn a_lifetime_is_decimal_digits_and_nothing_else() {
+        for value in [
+            "s-maxage=+60",
+            "s-maxage=-60",
+            "s-maxage=6.5",
+            "s-maxage=60s",
+            "s-maxage=",
+            "s-maxage",
+            r#"s-maxage="+60""#,
+            r#"s-maxage=""60"""#,
+            "public, max-age=+60",
+            "public, max-age=0x10",
+        ] {
+            assert_eq!(
+                lifetime(&[("cache-control", value)]),
+                Err(NotStored::NoSharedLifetime),
+                "{value}"
+            );
+        }
+        // The first occurrence still counts, unreadable as it is.
+        assert_eq!(
+            lifetime(&[("cache-control", "s-maxage=+60, s-maxage=60")]),
+            Err(NotStored::NoSharedLifetime)
+        );
+        // Too many digits to hold is the longest lifetime, not none.
+        let stored = lifetime(&[("cache-control", "s-maxage=99999999999999999999999")]).unwrap();
+        assert_eq!(stored.fresh, Duration::from_secs(MAX_LIFETIME_SECS));
+        // The same for the age a response arrives with.
+        let stored = lifetime(&[("cache-control", "s-maxage=60"), ("age", "+59")]).unwrap();
+        assert_eq!(stored.age, Duration::ZERO);
+        let stored = lifetime(&[("cache-control", "s-maxage=60"), ("age", " 59 ")]).unwrap();
+        assert_eq!(stored.age, Duration::from_secs(59));
     }
 
     #[test]
