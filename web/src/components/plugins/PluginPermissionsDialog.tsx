@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
-import { useEffect } from 'react'
+import { useEffect, useState } from 'react'
+import { useDebounce } from '@/hooks/useDebounce'
 import { useForm, Controller } from 'react-hook-form'
 import { zodResolver } from '@hookform/resolvers/zod'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
@@ -57,13 +58,30 @@ export function PluginPermissionsDialog({
     staleTime: 0,
     refetchOnWindowFocus: false,
   })
-  // The services a permission to change can be limited to.
-  const services = useQuery({
+  // The services a permission to change can be limited to. Only so many
+  // are listed at once; searching by name reaches the rest.
+  const [search, setSearch] = useState('')
+  const term = useDebounce(search.trim(), 250)
+  const firstServices = useQuery({
     ...getProjectsOptions({
       query: { page: 1, per_page: MAX_WRITE_SERVICES },
     }),
     enabled: open && name !== null,
   })
+  const foundServices = useQuery({
+    ...getProjectsOptions({
+      query: { page: 1, per_page: MAX_WRITE_SERVICES, search: term },
+    }),
+    enabled: open && name !== null && term !== '',
+  })
+  const services = term === '' ? firstServices : foundServices
+  // A chosen service keeps its name while a search hides it from the list.
+  const serviceNames = Object.fromEntries(
+    (firstServices.data?.projects ?? []).map((service) => [
+      service.id,
+      service.name,
+    ])
+  )
   const form = useForm<{ grants: PluginGrantsValues }>({
     resolver: zodResolver(schema),
     defaultValues: { grants: emptyPluginGrants() },
@@ -165,6 +183,9 @@ export function PluginPermissionsDialog({
                   servicesLoading={services.isPending}
                   servicesFailed={services.isError}
                   servicesTotal={services.data?.total}
+                  servicesSearch={search}
+                  onServicesSearch={setSearch}
+                  serviceNames={serviceNames}
                 />
               )}
             />

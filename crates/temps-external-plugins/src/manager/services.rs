@@ -8,6 +8,7 @@
 //! detaching never stops anything, and a plugin whose service is stopped for
 //! being idle stays listed and is attached to again by the next request.
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{OnceLock, Weak};
 use std::time::Instant;
@@ -123,6 +124,11 @@ struct DormantService {
 pub(super) struct ServicePlugins {
     runtime: RwLock<Option<ServiceRuntime>>,
     dormant: RwLock<HashMap<String, DormantService>>,
+    /// The plugins an administrator switched off in this process. A reload
+    /// forgets every dormant entry and reads the database again; a switch
+    /// that could not be saved there is promised to hold until Temps
+    /// restarts, so it is kept here, apart from what a reload clears.
+    switched_off: RwLock<HashSet<String>>,
     /// Serialises attaching, so one request starts an idle plugin and the
     /// others find it running.
     attach: tokio::sync::Mutex<()>,
@@ -358,16 +364,38 @@ impl ExternalPluginManager {
                 });
             }
         }
-        let token = runtime
+        let tokens = runtime
             .tokens
-            .deployment_token(binding.project_id, binding.environment_id)
+            .deployment_tokens(binding.project_id, binding.environment_id)
             .await
             .map_err(|reason| ServiceAttachError::Token {
                 service: target.service.clone(),
                 reason,
             })?;
-        let auth_secret = service_auth_secret(&token);
-        let hello = service_runtime::hello(&target.service, &target.endpoint, &auth_secret).await?;
+        // The container holds the token it was deployed with. The first one
+        // is what a deployment made now would be given; when the plugin
+        // refuses it, a token was created since, and the earlier ones are
+        // tried in turn. Each is a token of this same service and
+        // environment, and only a hash of it travels.
+        let mut answered = None;
+        let mut refused = None;
+        for token in &tokens {
+            let auth_secret = service_auth_secret(token);
+            match service_runtime::hello(&target.service, &target.endpoint, &auth_secret).await {
+                Ok(hello) => {
+                    answered = Some((auth_secret, hello));
+                    break;
+                }
+                Err(error @ ServiceAttachError::Refused { .. }) => refused = Some(error),
+                Err(error) => return Err(error),
+            }
+        }
+        let Some((auth_secret, hello)) = answered else {
+            return Err(refused.unwrap_or_else(|| ServiceAttachError::Token {
+                service: target.service.clone(),
+                reason: "no deployment token is stored for this service".to_string(),
+            }));
+        };
         let manifest = *hello.manifest;
         if let Some(expected) = expected_name.filter(|expected| *expected != manifest.name) {
             return Err(ServiceAttachError::NameChanged {
@@ -727,7 +755,13 @@ impl ExternalPluginManager {
                 });
                 continue;
             };
-            if plugin.disabled {
+            let switched_off = self
+                .services
+                .switched_off
+                .read()
+                .await
+                .contains(&plugin.name);
+            if plugin.disabled || switched_off {
                 // Listed, with its routes, and never attached to.
                 self.services.dormant.write().await.insert(
                     plugin.name.clone(),
@@ -880,6 +914,7 @@ impl ExternalPluginManager {
             .is_some();
         let attached = self.plugins.write().await.remove(plugin_name).is_some();
         self.start_failures.write().await.remove(plugin_name);
+        self.services.switched_off.write().await.remove(plugin_name);
         attached || was_dormant
     }
 
@@ -927,6 +962,11 @@ impl ExternalPluginManager {
             },
         );
         drop(dormant);
+        self.services
+            .switched_off
+            .write()
+            .await
+            .insert(plugin_name.to_string());
         self.start_failures.write().await.remove(plugin_name);
         true
     }
@@ -937,6 +977,7 @@ impl ExternalPluginManager {
     /// plugin exists.
     pub(crate) async fn enable_service(&self, plugin_name: &str) -> bool {
         let _attaching = self.services.attach.lock().await;
+        self.services.switched_off.write().await.remove(plugin_name);
         let binding = {
             let mut dormant = self.services.dormant.write().await;
             let Some(entry) = dormant.get_mut(plugin_name) else {
@@ -1075,9 +1116,38 @@ impl ExternalPluginManager {
     /// Attach to a plugin Temps is not attached to, starting its environment
     /// when it is stopped for being idle.
     pub(crate) async fn revive_service(&self, plugin_name: &str) -> Result<(), String> {
+        let Some(binding) = self.attach_stopped(plugin_name, true).await? else {
+            return Ok(());
+        };
+        // Starting a service takes as long as its containers do. The attach
+        // lock is not held meanwhile: disabling, adding or approving any
+        // other plugin would wait for this one. The waker lets one caller
+        // start an environment and makes the others wait for it.
+        if let Err(reason) = self.wake(plugin_name, binding).await {
+            // A start that just failed is not tried again for every
+            // request and event that arrives meanwhile.
+            if let Some(entry) = self.services.dormant.write().await.get_mut(plugin_name) {
+                entry.retry_after = Some((Instant::now() + RETRY_COOLDOWN, reason.clone()));
+            }
+            return Err(reason);
+        }
+        // Whatever happened to the plugin while its service started is
+        // looked at again: it may be attached, disabled or removed by now.
+        self.attach_stopped(plugin_name, false).await.map(|_| ())
+    }
+
+    /// Attach to a plugin that is not attached, holding the attach lock.
+    /// `Ok(Some(binding))` asks the caller to start the service first: it is
+    /// stopped for being idle, `may_wake` allows starting it, and nothing was
+    /// recorded about this attempt.
+    async fn attach_stopped(
+        &self,
+        plugin_name: &str,
+        may_wake: bool,
+    ) -> Result<Option<ServiceBinding>, String> {
         let _attaching = self.services.attach.lock().await;
         if self.plugins.read().await.contains_key(plugin_name) {
-            return Ok(());
+            return Ok(None);
         }
         let (binding, waiting) = {
             let dormant = self.services.dormant.read().await;
@@ -1101,27 +1171,15 @@ impl ExternalPluginManager {
             return Err(reason);
         }
 
-        let mut outcome = self
+        match self
             .attach_service_locked(binding, Some(plugin_name), BuildApproval::Pinned)
-            .await;
-        if outcome.as_ref().is_err_and(ServiceAttachError::is_asleep) {
-            if let Err(reason) = self.wake(plugin_name, binding).await {
-                // A start that just failed is not tried again for every
-                // request and event that arrives meanwhile.
-                if let Some(entry) = self.services.dormant.write().await.get_mut(plugin_name) {
-                    entry.retry_after = Some((Instant::now() + RETRY_COOLDOWN, reason.clone()));
-                }
-                return Err(reason);
-            }
-            outcome = self
-                .attach_service_locked(binding, Some(plugin_name), BuildApproval::Pinned)
-                .await;
-        }
-        match outcome {
+            .await
+        {
             Ok(_) => {
                 self.services.changed.notify_one();
-                Ok(())
+                Ok(None)
             }
+            Err(error) if may_wake && error.is_asleep() => Ok(Some(binding)),
             Err(error) => {
                 let retry_after = (!error.is_asleep()).then(|| Instant::now() + RETRY_COOLDOWN);
                 self.mark_dormant(plugin_name, binding, &error, retry_after)

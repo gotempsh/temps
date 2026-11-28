@@ -156,9 +156,19 @@ pub(crate) struct FakeWaker {
     pub(crate) wakes: AtomicUsize,
     pub(crate) activity: AtomicUsize,
     fail: std::sync::atomic::AtomicBool,
+    /// While set, a start waits here for a permit: a service that is slow
+    /// to start.
+    gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
 }
 
 impl FakeWaker {
+    /// Make every start wait until the returned gate is given a permit.
+    fn holds_starts(&self) -> Arc<tokio::sync::Semaphore> {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        *self.gate.lock().expect("waker lock") = Some(gate.clone());
+        gate
+    }
+
     fn starts_by(&self, statements: Vec<String>) {
         *self.on_wake.lock().expect("waker lock") = statements;
     }
@@ -172,6 +182,10 @@ impl ::temps_core::OnDemandWaker for FakeWaker {
         _wake_timeout_seconds: i32,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         self.wakes.fetch_add(1, AtomicOrdering::SeqCst);
+        let gate = self.gate.lock().expect("waker lock").clone();
+        if let Some(gate) = gate {
+            gate.acquire().await.expect("an open gate").forget();
+        }
         if self.fail.load(AtomicOrdering::SeqCst) {
             return Err("the container did not become healthy".into());
         }
@@ -577,6 +591,108 @@ async fn a_deployed_service_becomes_a_plugin_and_answers_through_the_proxy() {
 
 /// A router built from an earlier manifest may still call a path public. The
 /// manifest of the attachment that receives the request decides.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replica_that_exited_is_passed_over_for_one_that_runs() {
+    let Some(platform) = platform("attaching past an exited replica").await else {
+        return;
+    };
+    let plugin = serve_plugin("reports", TOKEN);
+    let binding = platform.service("reports-service").await;
+    // The deployment's first replica exited: its row and port remain, and
+    // nothing listens there any more.
+    let gone = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("a free local port");
+    let dead_port = gone.local_addr().expect("local address").port();
+    drop(gone);
+    let deployment_id = platform.deploy(binding, dead_port).await;
+    let db = platform.db();
+    db.execute(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "UPDATE deployment_containers SET status='exited', health_state='unhealthy' \
+         WHERE deployment_id=$1",
+        [deployment_id.into()],
+    ))
+    .await
+    .expect("exited replica");
+    let now = chrono::Utc::now();
+    temps_entities::deployment_containers::ActiveModel {
+        deployment_id: Set(deployment_id),
+        container_id: Set(format!("{:032x}", uuid::Uuid::new_v4().as_u128())),
+        container_name: Set(format!("plugin-{deployment_id}-2")),
+        container_port: Set(Some(8080)),
+        host_port: Set(Some(i32::from(plugin.port))),
+        health_state: Set("healthy".to_string()),
+        status: Set(Some("running".to_string())),
+        created_at: Set(now),
+        deployed_at: Set(now),
+        ..Default::default()
+    }
+    .insert(db.as_ref())
+    .await
+    .expect("running replica");
+    let manager = platform.manager().await;
+
+    let manifest = manager
+        .attach_service(binding, None)
+        .await
+        .expect("the running replica is attached");
+
+    assert_eq!(manifest.name, "reports");
+    let (status, body) = through_proxy(&manager, "reports", "/items", true).await;
+    assert_eq!((status, body.as_str()), (StatusCode::OK, "three items"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_token_created_after_the_deployment_does_not_cut_the_plugin_off() {
+    use crate::service_runtime::testing::Tokens;
+
+    let Some(platform) = platform("attaching after a newer token was created").await else {
+        return;
+    };
+    // The container was started with TOKEN. An operator has since created
+    // another token for the environment, which is now the newest.
+    let plugin = serve_plugin("reports", TOKEN);
+    let binding = platform.service("reports-service").await;
+    platform.deploy(binding, plugin.port).await;
+    let manager = ExternalPluginManager::new(platform.config(), platform.db()).shared();
+    manager
+        .set_service_runtime(
+            ServiceRuntime::new(
+                Arc::new(Tokens(vec!["dt_created_later", TOKEN])),
+                RuntimeContext::host(),
+            )
+            .with_waker(platform.waker.clone()),
+        )
+        .await;
+
+    let manifest = manager
+        .attach_service(binding, None)
+        .await
+        .expect("the token the container holds is found among the service's tokens");
+    assert_eq!(manifest.name, "reports");
+    let (status, body) = through_proxy(&manager, "reports", "/items", true).await;
+    assert_eq!((status, body.as_str()), (StatusCode::OK, "three items"));
+
+    // A service none of whose tokens the container holds is still refused.
+    let stranger = ExternalPluginManager::new(platform.config(), platform.db()).shared();
+    stranger
+        .set_service_runtime(ServiceRuntime::new(
+            Arc::new(Tokens(vec!["dt_created_later", "dt_another_instance"])),
+            RuntimeContext::host(),
+        ))
+        .await;
+    let other = platform.service("other-service").await;
+    let unknown = serve_plugin("audit", TOKEN);
+    platform.deploy(other, unknown.port).await;
+    let refused = stranger
+        .attach_service(other, None)
+        .await
+        .expect_err("no token matches");
+    assert!(
+        matches!(refused, ServiceAttachError::Refused { .. }),
+        "{refused:?}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_path_the_attached_manifest_does_not_leave_public_needs_a_session() {
     let Some(platform) = platform("checking public paths against the attachment").await else {
@@ -1273,6 +1389,68 @@ async fn an_idle_plugin_keeps_its_routes_and_is_started_by_the_next_request() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_plugin_is_disabled_at_once_while_another_one_is_still_starting() {
+    let Some(platform) = platform("disabling a plugin during another's start").await else {
+        return;
+    };
+    let idle = serve_plugin("reports", TOKEN);
+    let idle_binding = platform.service("reports-service").await;
+    platform.deploy(idle_binding, idle.port).await;
+    let busy = serve_plugin("audit", TOKEN);
+    let busy_binding = platform.service("audit-service").await;
+    platform.deploy(busy_binding, busy.port).await;
+    let manager = platform.manager().await;
+    manager
+        .attach_service(idle_binding, None)
+        .await
+        .expect("attach the plugin that goes idle");
+    manager
+        .attach_service(busy_binding, None)
+        .await
+        .expect("attach the plugin that stays in use");
+
+    platform.set_sleeping(idle_binding, true).await;
+    idle.stop();
+    eventually("the plugin is stopped for being idle", || async {
+        status_of(&manager, "reports")
+            .await
+            .is_some_and(|status| status.state == ServicePluginState::Asleep)
+    })
+    .await;
+
+    // A request starts the idle plugin's service, which takes its time.
+    let gate = platform.waker.holds_starts();
+    let starting = tokio::spawn({
+        let manager = manager.clone();
+        async move { manager.revive_service("reports").await }
+    });
+    eventually("the idle plugin's service is being started", || async {
+        platform.waker.wakes.load(AtomicOrdering::SeqCst) == 1
+    })
+    .await;
+
+    // The other plugin is cut off now, not when that start ends.
+    let disabled = tokio::time::timeout(Duration::from_secs(5), manager.disable_service("audit"))
+        .await
+        .expect("disabling a plugin does not wait for another plugin's start");
+    assert!(disabled);
+    assert!(manager.is_disabled("audit").await);
+    assert!(!starting.is_finished(), "the start is still in progress");
+
+    // The start ends without its service having come up: the request is
+    // told so and the plugin stays stopped.
+    gate.add_permits(1);
+    let outcome = starting.await.expect("the start does not panic");
+    assert!(outcome.is_err(), "{outcome:?}");
+    assert_eq!(
+        status_of(&manager, "reports")
+            .await
+            .map(|status| status.state),
+        Some(ServicePluginState::Asleep)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_idle_plugin_explains_itself_where_nothing_can_start_it() {
     let Some(platform) = platform("an idle plugin without the on-demand manager").await else {
         return;
@@ -1522,6 +1700,59 @@ async fn an_event_starts_an_idle_plugin_only_when_it_may_receive_events() {
         platform.waker.wakes.load(AtomicOrdering::SeqCst),
         2,
         "the second event did not try to start the service again"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_disable_that_was_not_saved_still_holds_after_a_reload() {
+    let Some(platform) = platform("reloading after an unsaved disable").await else {
+        return;
+    };
+    let plugin = serve_plugin("reports", TOKEN);
+    let binding = platform.service("reports-service").await;
+    platform.deploy(binding, plugin.port).await;
+    let manager = platform.manager().await;
+    manager.attach_service(binding, None).await.expect("attach");
+
+    // The switch is made, and its write to the database is lost: the row
+    // still says the plugin is enabled.
+    assert!(manager.disable_service("reports").await);
+    let enabled: bool = platform
+        .db()
+        .query_one(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT NOT disabled AS enabled FROM external_plugin_actors \
+             WHERE plugin_name=$1 AND active",
+            ["reports".into()],
+        ))
+        .await
+        .expect("plugin row")
+        .expect("an active row")
+        .try_get("", "enabled")
+        .expect("enabled");
+    assert!(enabled, "the row still says the plugin is enabled");
+
+    manager.reload_all().await;
+
+    assert!(manager.is_disabled("reports").await);
+    assert_eq!(
+        status_of(&manager, "reports")
+            .await
+            .map(|status| status.state),
+        Some(ServicePluginState::Disabled),
+        "a reload does not reconnect what was switched off"
+    );
+    let (status, _) = through_proxy(&manager, "reports", "/items", true).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+
+    // Enabling it is what connects it again, and a reload keeps it so.
+    assert!(manager.enable_service("reports").await);
+    manager.reload_all().await;
+    assert_eq!(
+        status_of(&manager, "reports")
+            .await
+            .map(|status| status.state),
+        Some(ServicePluginState::Running)
     );
 }
 

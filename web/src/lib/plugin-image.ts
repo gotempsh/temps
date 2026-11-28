@@ -8,6 +8,7 @@ import {
   getDeployment,
   getEnvironments,
   getProjectBySlug,
+  updateProjectDeploymentConfig,
 } from '@/api/client/sdk.gen'
 import type { AddedServicePluginResponse } from '@/api/client/types.gen'
 import { firstDeployPhase } from './first-deploy'
@@ -88,6 +89,8 @@ export interface PluginImageProgress {
   name?: string
   projectId?: number
   projectSlug?: string
+  /** The port the service was last told to route to. */
+  port?: number
   environmentId?: number
   image?: string
   deploymentId?: number
@@ -183,9 +186,24 @@ export async function addPluginFromImage(
     ).data
     progress.projectId = created.id
     progress.projectSlug = created.slug
+    progress.port = values.port
   }
   const projectId = progress.projectId
   const projectSlug = progress.projectSlug
+
+  // A port corrected after a failed try belongs to the service that was
+  // made, and only another deployment routes to it.
+  if (progress.port !== values.port) {
+    report('service')
+    await updateProjectDeploymentConfig({
+      path: { project_id: projectId },
+      body: { exposedPort: values.port },
+      throwOnError: true,
+    })
+    progress.port = values.port
+    progress.deploymentId = undefined
+    progress.live = undefined
+  }
 
   if (progress.environmentId === undefined) {
     report('service')

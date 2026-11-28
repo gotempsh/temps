@@ -21,4 +21,18 @@ pub trait DeploymentTokenSource: Send + Sync {
         project_id: i32,
         environment_id: i32,
     ) -> Result<String, String>;
+
+    /// Every token a running container of that environment may have been
+    /// started with, the most likely one first. A container keeps its token
+    /// for its whole life, so a token created after it was deployed is not
+    /// the one it holds. The default knows of one token only.
+    async fn deployment_tokens(
+        &self,
+        project_id: i32,
+        environment_id: i32,
+    ) -> Result<Vec<String>, String> {
+        self.deployment_token(project_id, environment_id)
+            .await
+            .map(|token| vec![token])
+    }
 }

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 import { expect, it } from "vitest";
 import { spawn, spawnSync } from "node:child_process";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { request } from "node:http";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -15,11 +15,11 @@ const sdk = JSON.stringify(new URL("./index.ts", import.meta.url).href);
 const TOKEN = "dt_fixture";
 
 /** A plugin that reports what the platform tells it, started the way a container starts it. */
-function pluginSource(manifest: string): string {
+function pluginSource(manifest: string, more = ""): string {
   return `import {runPlugin,createManifest} from ${sdk};
     process.argv=["bun","fixture"];
     await runPlugin({
-      manifest:()=>${manifest},
+      manifest:()=>${manifest},${more}
       handler:ctx=>async(req,res)=>{
         try {
           const projects=await ctx.temps.listProjects();
@@ -251,6 +251,64 @@ it.skipIf(bunMissing)(
       for (const socket of sockets) socket.terminate();
       await plugin.stop();
       await rm(dataDir, { recursive: true, force: true });
+    }
+  },
+  20_000,
+);
+
+it.skipIf(bunMissing)(
+  "serves the directory uiDistPath names under /ui, to Temps only",
+  async () => {
+    const root = await mkdtemp(join(tmpdir(), "temps-plugin-ui-"));
+    const dist = join(root, "dist");
+    await mkdir(join(dist, "assets"), { recursive: true });
+    await writeFile(join(dist, "index.html"), "<p>reports ui</p>");
+    await writeFile(join(dist, "assets", "app.js"), "console.log('ui')");
+    await writeFile(join(root, "outside.txt"), "not the plugin's ui");
+    const port = await freePort();
+    const secret = serviceAuthSecret(TOKEN);
+    const plugin = startPlugin(
+      pluginSource(
+        `createManifest("reports","1.2.0").build()`,
+        `uiDistPath:()=>${JSON.stringify(dist)},`,
+      ),
+      { PORT: String(port), TEMPS_API_TOKEN: TOKEN },
+    );
+    const sockets: WebSocket[] = [];
+    try {
+      const hello = await eventually(async () => {
+        const response = await http(port, "/_temps/plugin/hello", secret);
+        return response.status === 200 ? response : undefined;
+      }, `the plugin to listen: ${plugin.stderr()}`);
+      expect(JSON.parse(hello.body).has_ui).toBe(true);
+      expect((await http(port, "/ui/")).status).toBe(401);
+
+      sockets.push((await connectPlatform(port, secret, [])).socket);
+      const index = await eventually(async () => {
+        const response = await http(port, "/ui/", secret);
+        return response.status === 200 ? response : undefined;
+      }, "the plugin to serve its UI");
+      expect(index.body).toBe("<p>reports ui</p>");
+      const script = await http(port, "/ui/assets/app.js", secret);
+      expect(script.status).toBe(200);
+      expect(script.body).toBe("console.log('ui')");
+      // A route of the UI's own router gets the page; a missing file does not.
+      expect((await http(port, "/ui/reports/7", secret)).body).toBe(
+        "<p>reports ui</p>",
+      );
+      expect((await http(port, "/ui/missing.js", secret)).status).toBe(404);
+      // Nothing outside the directory is served.
+      for (const path of ["/ui/%2e%2e/outside.txt", "/ui/..%2foutside.txt"]) {
+        expect((await http(port, path, secret)).body, path).not.toContain(
+          "not the plugin's ui",
+        );
+      }
+      // The plugin's own routes are still its handler's.
+      expect((await http(port, "/", secret)).status).toBe(200);
+    } finally {
+      for (const socket of sockets) socket.terminate();
+      await plugin.stop();
+      await rm(root, { recursive: true, force: true });
     }
   },
   20_000,

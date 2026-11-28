@@ -38,7 +38,11 @@ import {
   PLUGIN_CHANNEL_PATH,
   extractAuthContext,
 } from "./protocol.js";
-import { createEmbeddedUiHandler, type EmbeddedAssets } from "./ui.js";
+import {
+  createEmbeddedUiHandler,
+  uiDirectoryResponse,
+  type EmbeddedAssets,
+} from "./ui.js";
 import { ArgsError, InitializationError } from "./errors.js";
 import {
   readLaunchConfig,
@@ -111,8 +115,9 @@ export async function runPlugin(plugin: TempsPlugin): Promise<void> {
 
   // Embedded UI
   const embeddedAssets = plugin.embeddedUiAssets?.();
-  const hasUi =
-    embeddedAssets !== undefined || plugin.uiDistPath?.() !== undefined;
+  // Embedded files take priority over a directory of them.
+  const uiDistPath = embeddedAssets ? undefined : plugin.uiDistPath?.();
+  const hasUi = embeddedAssets !== undefined || uiDistPath !== undefined;
 
   // Build embedded UI handler if available
   const embeddedUiHandler = embeddedAssets
@@ -171,6 +176,9 @@ export async function runPlugin(plugin: TempsPlugin): Promise<void> {
       // Try embedded UI
       if (embeddedUiHandler) {
         const uiResponse = handleEmbeddedUi(url, embeddedAssets!);
+        if (uiResponse) return uiResponse;
+      } else if (uiDistPath !== undefined) {
+        const uiResponse = uiDirectoryResponse(uiDistPath, url.pathname);
         if (uiResponse) return uiResponse;
       }
 
@@ -331,10 +339,12 @@ async function runAsService(plugin: TempsPlugin): Promise<void> {
   const dataDir = serviceDataDir(manifest.name, environment.dataDir);
 
   const embeddedAssets = plugin.embeddedUiAssets?.();
+  // Embedded files take priority over a directory of them.
+  const uiDistPath = embeddedAssets ? undefined : plugin.uiDistPath?.();
   const hello = {
     protocol_version: 2,
     manifest,
-    has_ui: embeddedAssets !== undefined || plugin.uiDistPath?.() !== undefined,
+    has_ui: embeddedAssets !== undefined || uiDistPath !== undefined,
     openapi: plugin.openapi?.(),
   };
 
@@ -403,6 +413,9 @@ async function runAsService(plugin: TempsPlugin): Promise<void> {
 
       if (embeddedAssets) {
         const uiResponse = handleEmbeddedUi(url, embeddedAssets);
+        if (uiResponse) return uiResponse;
+      } else if (uiDistPath !== undefined) {
+        const uiResponse = uiDirectoryResponse(uiDistPath, url.pathname);
         if (uiResponse) return uiResponse;
       }
 

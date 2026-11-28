@@ -271,6 +271,10 @@ fn docker_volume_provider(
     )))
 }
 
+/// How many tokens are tried against a running container: the current one
+/// and the few an operator may have created since it was deployed.
+const DEPLOYED_TOKEN_CANDIDATES: u64 = 8;
+
 /// Reads back the token a service's containers were deployed with, for
 /// components that authenticate to those containers.
 struct DeployedServiceToken(Arc<crate::services::deployment_token_service::DeploymentTokenService>);
@@ -284,6 +288,17 @@ impl temps_core::DeploymentTokenSource for DeployedServiceToken {
     ) -> Result<String, String> {
         self.0
             .get_or_create_deployment_token(project_id, Some(environment_id), None)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    async fn deployment_tokens(
+        &self,
+        project_id: i32,
+        environment_id: i32,
+    ) -> Result<Vec<String>, String> {
+        self.0
+            .deployment_token_candidates(project_id, environment_id, DEPLOYED_TOKEN_CANDIDATES)
             .await
             .map_err(|error| error.to_string())
     }

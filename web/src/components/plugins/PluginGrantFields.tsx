@@ -36,6 +36,9 @@ export function PluginGrantFields({
   servicesLoading,
   servicesFailed,
   servicesTotal,
+  servicesSearch,
+  onServicesSearch,
+  serviceNames,
 }: {
   value: PluginGrantsValues
   onChange: (value: PluginGrantsValues) => void
@@ -48,6 +51,9 @@ export function PluginGrantFields({
   servicesLoading?: boolean
   servicesFailed?: boolean
   servicesTotal?: number
+  servicesSearch?: string
+  onServicesSearch?: (search: string) => void
+  serviceNames?: Record<number, string>
 }) {
   const id = useId()
   const icons = {
@@ -155,6 +161,9 @@ export function PluginGrantFields({
           servicesLoading={servicesLoading}
           servicesFailed={servicesFailed}
           servicesTotal={servicesTotal}
+          servicesSearch={servicesSearch}
+          onServicesSearch={onServicesSearch}
+          serviceNames={serviceNames}
         />
       )}
       {value.permissions.includes('ai_generate') && (

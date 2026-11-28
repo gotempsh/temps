@@ -197,9 +197,16 @@ impl TempsClient {
         };
         // Replacing the stored sender drops the previous one, which ends the
         // previous connection's writer and closes its socket.
-        match self.inner.connection.write() {
-            Ok(mut guard) => *guard = Some(connection),
-            Err(poisoned) => *poisoned.into_inner() = Some(connection),
+        let replaced = match self.inner.connection.write() {
+            Ok(mut guard) => guard.replace(connection),
+            Err(poisoned) => poisoned.into_inner().replace(connection),
+        };
+        // The requests still waiting on the previous connection are failed
+        // now. Its socket may stay open and silent, in which case neither
+        // its reader nor its writer would ever notice that it is over.
+        if let Some(replaced) = replaced {
+            let inner = self.inner.clone();
+            tokio::spawn(async move { inner.connection_ended(replaced.id).await });
         }
 
         // Writer task: forwards queued messages to the WebSocket
@@ -307,6 +314,9 @@ impl TempsClient {
             self.inner.pending.write().await.remove(&id);
             return Err(PluginSdkError::ChannelClosed);
         }
+        // A waiting call must not keep its connection's writer alive: the
+        // writer ends, and closes the socket, when the last sender is gone.
+        drop(connection);
 
         let resp = rx.await.map_err(|_| PluginSdkError::ChannelClosed)?;
 
@@ -544,5 +554,68 @@ mod tests {
             .matches("events behind; dropping an event")
             .count();
         assert_eq!(warnings, DROPPED, "one warning per dropped event");
+    }
+
+    /// The platform connects again while its previous connection is still
+    /// open and no longer answers. A call waiting on the previous one is
+    /// told the channel closed instead of waiting for a reply that cannot
+    /// come, and the next call goes out on the new connection.
+    #[tokio::test]
+    async fn a_call_waiting_on_a_replaced_connection_is_told_the_channel_closed() {
+        use tokio_tungstenite::tungstenite::protocol::Role;
+        use tokio_tungstenite::WebSocketStream;
+
+        let (plugin_io, platform_io) = tokio::io::duplex(64 * 1024);
+        let plugin_ws = WebSocketStream::from_raw_socket(plugin_io, Role::Client, None).await;
+        let mut silent_platform =
+            WebSocketStream::from_raw_socket(platform_io, Role::Server, None).await;
+        let (client, _events) = TempsClient::from_ws(plugin_ws);
+
+        let waiting = tokio::spawn({
+            let client = client.clone();
+            async move { client.list_projects().await }
+        });
+        // The request reached the platform, which never answers it.
+        let Some(Ok(Message::Text(_))) = silent_platform.next().await else {
+            panic!("the plugin's request never arrived");
+        };
+
+        let (plugin_io, platform_io) = tokio::io::duplex(64 * 1024);
+        let plugin_ws = WebSocketStream::from_raw_socket(plugin_io, Role::Client, None).await;
+        let mut platform_ws =
+            WebSocketStream::from_raw_socket(platform_io, Role::Server, None).await;
+        client.attach(plugin_ws);
+
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), waiting)
+            .await
+            .expect("the waiting call ends when its connection is replaced")
+            .expect("the call does not panic");
+        let error = outcome.expect_err("no reply can arrive on the replaced connection");
+        assert!(error.to_string().contains("Channel closed"), "{error}");
+
+        // The new connection carries the next call.
+        let platform = tokio::spawn(async move {
+            let Some(Ok(Message::Text(text))) = platform_ws.next().await else {
+                panic!("the next request never arrived on the new connection");
+            };
+            let Ok(ChannelMessage::Request(request)) = serde_json::from_str(&text) else {
+                panic!("not a request: {text}");
+            };
+            let response = ChannelMessage::Response(ChannelResponse::ok(
+                request.id,
+                PlatformCallResponse::ListProjects(Vec::new()),
+            ));
+            let frame = serde_json::to_string(&response).unwrap();
+            platform_ws.send(Message::Text(frame.into())).await.unwrap();
+            platform_ws
+        });
+        let projects =
+            tokio::time::timeout(std::time::Duration::from_secs(5), client.list_projects())
+                .await
+                .expect("the new connection answers")
+                .expect("the platform's response is delivered");
+        assert!(projects.is_empty());
+        let _platform_ws = platform.await.unwrap();
+        drop(silent_platform);
     }
 }

@@ -87,6 +87,10 @@ function temps(fake: Fake) {
       bodies.project = await request.json()
       return jsonResponse({ id: 7, name: 'reports', slug: 'reports' }, 201)
     },
+    'PATCH /projects/7/deployment-config': async (request) => {
+      bodies.config = await request.json()
+      return jsonResponse({ id: 7, name: 'reports', slug: 'reports' })
+    },
     'GET /projects/7/environments': () =>
       jsonResponse([
         { id: 10, name: 'staging' },
@@ -186,6 +190,30 @@ test('an image is never deployed over a service that only shares its name', asyn
   )
   expect((failure as PluginImageError).detail).toContain('From a service')
   expect(server.posts()).toEqual([])
+})
+
+test('a port corrected after a failed deployment is given to the service before it is deployed again', async () => {
+  const server = temps({ statuses: ['failed'] })
+  const progress: PluginImageProgress = {}
+  await run(progress).result.catch(() => {})
+  expect(server.bodies.config).toBeUndefined()
+
+  await run(progress, { ...VALUES, port: 9090 }).result.catch(() => {})
+  expect(server.bodies.config).toEqual({ exposedPort: 9090 })
+  const writes = () =>
+    server.api.calls
+      .filter(({ method }) => method !== 'GET')
+      .map(({ method, path }) => `${method} ${path}`)
+  expect(writes()).toEqual([
+    'POST /projects',
+    'POST /projects/7/environments/9/deploy/image',
+    'PATCH /projects/7/deployment-config',
+    'POST /projects/7/environments/9/deploy/image',
+  ])
+
+  // The same port again changes nothing on the service.
+  await run(progress, { ...VALUES, port: 9090 }).result.catch(() => {})
+  expect(writes().filter((write) => write.startsWith('PATCH'))).toHaveLength(1)
 })
 
 test('a deployment that fails adds nothing, and trying again deploys to the same service', async () => {

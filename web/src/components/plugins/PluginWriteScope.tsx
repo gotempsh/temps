@@ -1,10 +1,11 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
-import { useId } from 'react'
+import { useId, useState } from 'react'
 import { Link } from 'react-router'
 import { Globe, Radio, Unlock } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
 import { Checkbox } from '@/components/ui/checkbox'
+import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group'
 import { Skeleton } from '@/components/ui/skeleton'
@@ -31,6 +32,9 @@ export function PluginWriteScopeFields({
   servicesLoading,
   servicesFailed,
   servicesTotal,
+  servicesSearch = '',
+  onServicesSearch,
+  serviceNames = {},
 }: {
   value: PluginGrantsValues
   onChange: (value: PluginGrantsValues) => void
@@ -39,17 +43,29 @@ export function PluginWriteScopeFields({
   servicesLoading?: boolean
   servicesFailed?: boolean
   servicesTotal?: number
+  /** What the list of services is narrowed to, by name. */
+  servicesSearch?: string
+  /** Narrow the list, so a service past the first ones can be chosen. */
+  onServicesSearch?: (search: string) => void
+  /** Names of services seen before, for a chosen one the list now hides. */
+  serviceNames?: Record<number, string>
 }) {
   const id = useId()
   const limited = value.write_project_ids !== null
   const chosen = value.write_project_ids ?? []
-  // A chosen service that is not on the first page is still listed, so it
+  // The names of the services chosen here, kept for when a search no longer
+  // lists them.
+  const [picked, setPicked] = useState<Record<number, string>>({})
+  // A chosen service that is not among those listed is still shown, so it
   // can be seen and removed.
   const listed = [
     ...services,
     ...chosen
       .filter((service) => !services.some((entry) => entry.id === service))
-      .map((service) => ({ id: service, name: `Service #${service}` })),
+      .map((service) => ({
+        id: service,
+        name: picked[service] ?? serviceNames[service] ?? `Service #${service}`,
+      })),
   ]
   return (
     <div className="space-y-4 rounded-lg border p-3">
@@ -124,6 +140,16 @@ export function PluginWriteScopeFields({
             <p className="text-sm text-muted-foreground">
               A plugin limited to some services cannot create new services.
             </p>
+            {onServicesSearch && (
+              <Input
+                type="search"
+                aria-label="Search services"
+                placeholder="Search services"
+                className="w-full sm:w-64"
+                value={servicesSearch}
+                onChange={(event) => onServicesSearch(event.target.value)}
+              />
+            )}
             {servicesLoading ? (
               <div
                 role="status"
@@ -141,7 +167,9 @@ export function PluginWriteScopeFields({
               </p>
             ) : listed.length === 0 ? (
               <p className="text-sm text-muted-foreground">
-                There are no services yet.
+                {servicesSearch.trim() === ''
+                  ? 'There are no services yet.'
+                  : 'No service has that name.'}
               </p>
             ) : (
               <div className="max-h-48 space-y-2 overflow-y-auto">
@@ -151,7 +179,12 @@ export function PluginWriteScopeFields({
                       id={`${id}-service-${service.id}`}
                       checked={chosen.includes(service.id)}
                       disabled={disabled}
-                      onCheckedChange={(next) =>
+                      onCheckedChange={(next) => {
+                        if (next === true)
+                          setPicked((names) => ({
+                            ...names,
+                            [service.id]: service.name,
+                          }))
                         onChange({
                           ...value,
                           write_project_ids:
@@ -164,7 +197,7 @@ export function PluginWriteScopeFields({
                                 ]
                               : chosen.filter((entry) => entry !== service.id),
                         })
-                      }
+                      }}
                     />
                     <Label
                       htmlFor={`${id}-service-${service.id}`}
@@ -179,7 +212,8 @@ export function PluginWriteScopeFields({
             {(servicesTotal ?? 0) > services.length && (
               <p className="text-xs text-muted-foreground">
                 Showing the first {services.length} of {servicesTotal} services.
-                At most {MAX_WRITE_SERVICES} can be chosen.
+                {onServicesSearch && ' Search to find the others.'} At most{' '}
+                {MAX_WRITE_SERVICES} can be chosen.
               </p>
             )}
           </div>

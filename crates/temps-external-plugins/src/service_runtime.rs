@@ -17,7 +17,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use http_body_util::BodyExt as _;
-use sea_orm::{ColumnTrait, DatabaseConnection, DbErr, EntityTrait, QueryFilter, QueryOrder};
+use sea_orm::{
+    ColumnTrait, Condition, DatabaseConnection, DbErr, EntityTrait, QueryFilter, QueryOrder,
+};
 use sha2::{Digest as _, Sha256};
 use temps_core::{ExecutionEnvironment, RuntimeContext, ServiceEndpointScheme};
 use temps_entities::{deployment_containers, deployments, environments, nodes, projects};
@@ -228,10 +230,18 @@ pub(crate) async fn resolve_target(
         });
     };
     // A plugin has one channel, so Temps attaches to one container: the
-    // deployment's first. Run a plugin service with a single replica.
+    // deployment's first that runs. Run a plugin service with a single
+    // replica. A replica that exited keeps its row and its ports, so it is
+    // left out the way the route table leaves it out; attaching to it would
+    // fail for as long as the row exists while another replica is healthy.
     let containers = deployment_containers::Entity::find()
         .filter(deployment_containers::Column::DeploymentId.eq(deployment_id))
         .filter(deployment_containers::Column::DeletedAt.is_null())
+        .filter(
+            Condition::any()
+                .add(deployment_containers::Column::Status.is_null())
+                .add(deployment_containers::Column::Status.eq("running")),
+        )
         .order_by_asc(deployment_containers::Column::Id)
         .all(db)
         .await?;
@@ -492,6 +502,24 @@ pub(crate) mod testing {
     impl DeploymentTokenSource for FixedToken {
         async fn deployment_token(&self, _: i32, _: i32) -> Result<String, String> {
             Ok(self.0.to_string())
+        }
+    }
+
+    /// A token source for a service that has several tokens: the first is
+    /// the newest, and a running container may hold any of them.
+    pub(crate) struct Tokens(pub Vec<&'static str>);
+
+    #[async_trait]
+    impl DeploymentTokenSource for Tokens {
+        async fn deployment_token(&self, _: i32, _: i32) -> Result<String, String> {
+            self.0
+                .first()
+                .map(|token| token.to_string())
+                .ok_or_else(|| "no token".to_string())
+        }
+
+        async fn deployment_tokens(&self, _: i32, _: i32) -> Result<Vec<String>, String> {
+            Ok(self.0.iter().map(|token| token.to_string()).collect())
         }
     }
 

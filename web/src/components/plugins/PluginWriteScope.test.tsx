@@ -85,6 +85,36 @@ test('loading, failing and a long list each explain themselves', () => {
   )
 })
 
+test('a long list can be searched, and a chosen service the search hides keeps its name', () => {
+  const limited = writing({ write_project_ids: [7] })
+  // Without a way to search, none is offered.
+  expect(scope(limited, { servicesTotal: 250 })).not.toContain(
+    'Search services'
+  )
+  const searching = scope(limited, {
+    services: [{ id: 301, name: 'warehouse' }],
+    servicesTotal: 1,
+    servicesSearch: 'ware',
+    onServicesSearch: () => {},
+    serviceNames: { 7: 'storefront' },
+  })
+  expect(searching).toContain('aria-label="Search services"')
+  expect(searching).toContain('value="ware"')
+  expect(searching).toContain('warehouse')
+  expect(searching).toContain('storefront')
+  expect(searching).not.toContain('Service #7')
+  expect(
+    scope(limited, { servicesTotal: 250, onServicesSearch: () => {} })
+  ).toContain('Search to find the others.')
+  expect(
+    scope(writing({ write_project_ids: [] }), {
+      services: [],
+      servicesSearch: 'nothing',
+      onServicesSearch: () => {},
+    })
+  ).toContain('No service has that name.')
+})
+
 const reach = (overrides: Partial<PluginReachInfo>): PluginReachInfo => ({
   public_paths: [],
   events: [],
