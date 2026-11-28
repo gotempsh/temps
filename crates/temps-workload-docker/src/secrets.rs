@@ -175,6 +175,9 @@ pub fn uploaded_secrets_mount() -> bollard::models::Mount {
         typ: Some(bollard::models::MountType::VOLUME),
         read_only: Some(false),
         volume_options: Some(bollard::models::MountVolumeOptions {
+            // An empty volume would otherwise be seeded with whatever the
+            // image ships at `/run/secrets`, left beside the configured keys.
+            no_copy: Some(true),
             labels: Some(HashMap::from([(
                 SECRETS_VOLUME_LABEL.to_string(),
                 "true".to_string(),

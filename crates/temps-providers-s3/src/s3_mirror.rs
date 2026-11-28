@@ -1172,6 +1172,7 @@ mod tests {
             200,
             serde_json::json!({
                 "Id": "0123456789ab",
+                "Name": "/garage-media",
                 "NetworkSettings": {
                     "Networks": {
                         (temps_core::NETWORK_NAME.as_str()): { "IPAddress": "10.213.0.40" },
@@ -1220,7 +1221,11 @@ mod tests {
             temps_docker_capture::Method::GET,
             "/containers/garage-media/json",
             200,
-            serde_json::json!({ "Id": "0123456789ab", "NetworkSettings": { "Networks": {} } }),
+            serde_json::json!({
+                "Id": "0123456789ab",
+                "Name": "/garage-media",
+                "NetworkSettings": { "Networks": {} },
+            }),
         );
         let Err(error) = sdk_client(
             &fake.docker(),

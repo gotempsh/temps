@@ -483,9 +483,27 @@ be sent.
 #### Moving an existing install to a private workload subnet
 
 Releases before this change defaulted `TEMPS_WORKLOAD_SUBNET` to
-`198.20.255.0/24`, which is routable address space, and `.env` keeps that value
-across upgrades. Such an install keeps working; moving it is optional. Docker
-cannot change the subnet of a network in place, so the network is recreated and
+`198.20.255.0/24`, which is routable address space. An `.env` made from that
+release's `.env.example` sets it, and keeps it across upgrades: such an install
+keeps working, and moving it is optional.
+
+<Note>
+If your `.env` does **not** set `TEMPS_WORKLOAD_SUBNET` (the install relied on
+the old defaults), add these two lines to it **before** you pull the new
+`docker-compose.yml`:
+
+```bash
+TEMPS_WORKLOAD_SUBNET=198.20.255.0/24
+TEMPS_PUBLIC_INGRESS_IP=198.20.255.10
+```
+
+Otherwise Compose tries to recreate the workload network on the new default
+range, fails with `has active endpoints` while your applications are attached
+to it, and leaves the proxy stopped. With the lines in place the upgrade keeps
+the existing network; move it later with the steps below.
+</Note>
+
+Docker cannot change the subnet of a network in place, so the network is recreated and
 every container on it is reattached. Applications and managed services are
 unreachable for the duration, usually under a minute.
 

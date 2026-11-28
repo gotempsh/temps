@@ -431,26 +431,32 @@ impl DockerRuntime {
             "{container_name}{}",
             temps_workload_docker::staging::STAGING_MARKER
         );
-        let Ok(entries) = std::fs::read_dir(&self.secrets_root) else {
-            return;
-        };
-        let stale = |path: &std::path::Path| {
-            std::fs::metadata(path)
-                .and_then(|meta| meta.modified())
-                .ok()
-                .and_then(|modified| modified.elapsed().ok())
-                .is_some_and(|age| age >= STRANDED_SECRETS_AFTER)
-        };
-        let candidates: Vec<PathBuf> = entries
-            .flatten()
-            .filter_map(|entry| {
-                let name = entry.file_name().into_string().ok()?;
-                let suffix = name.strip_prefix(&prefix)?;
-                (!suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_hexdigit()))
-                    .then(|| entry.path())
-            })
-            .filter(|path| path.is_dir() && stale(path))
-            .collect();
+        // Filesystem work, off the async runtime.
+        let root = self.secrets_root.clone();
+        let candidates = tokio::task::spawn_blocking(move || {
+            let Ok(entries) = std::fs::read_dir(&root) else {
+                return Vec::new();
+            };
+            let stale = |path: &std::path::Path| {
+                std::fs::metadata(path)
+                    .and_then(|meta| meta.modified())
+                    .ok()
+                    .and_then(|modified| modified.elapsed().ok())
+                    .is_some_and(|age| age >= STRANDED_SECRETS_AFTER)
+            };
+            entries
+                .flatten()
+                .filter_map(|entry| {
+                    let name = entry.file_name().into_string().ok()?;
+                    let suffix = name.strip_prefix(&prefix)?;
+                    (!suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_hexdigit()))
+                        .then(|| entry.path())
+                })
+                .filter(|path| path.is_dir() && stale(path))
+                .collect::<Vec<PathBuf>>()
+        })
+        .await
+        .unwrap_or_default();
         if candidates.is_empty() {
             return;
         }
@@ -1125,7 +1131,9 @@ impl ContainerDeployer for DockerRuntime {
                 .await);
         }
 
-        if !self.upload_secrets {
+        // Only a deployment that binds host secrets can have left a stranded
+        // directory of its own.
+        if !self.upload_secrets && !request.secrets.is_empty() {
             self.remove_stranded_secret_dirs(&docker, &request.container_name)
                 .await;
         }
@@ -1320,7 +1328,7 @@ impl ContainerDeployer for DockerRuntime {
                 &crate::runtime_health::data_root(),
                 &immutable_id,
             );
-            if let Some(name) = &container_name {
+            if let (Some(name), Some(_)) = (&container_name, &mounted_secrets) {
                 self.remove_stranded_secret_dirs(&docker, name).await;
             }
             if let Some(dir) = mounted_secrets {

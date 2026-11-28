@@ -109,6 +109,24 @@ pub fn other_identity_of(
     }
 }
 
+/// What the container in `info` is when Docker resolved `reference` to a
+/// container other than the one named (or with the full ID) `reference`: by a
+/// prefix of its ID. `None` when it is that container.
+fn other_container(info: &ContainerInspectResponse, reference: &str) -> Option<String> {
+    let name = info
+        .name
+        .as_deref()
+        .map(|name| name.trim_start_matches('/'))
+        .unwrap_or("");
+    let id = info.id.as_deref().unwrap_or("");
+    if name == reference || (!id.is_empty() && id == reference) {
+        return None;
+    }
+    Some(format!(
+        "container '{name}', which Docker matched by a prefix of its ID ({id})"
+    ))
+}
+
 /// The address the daemon reports for managed container `container_name` on
 /// the Temps network, once it is confirmed to be that service.
 pub async fn confirmed_container_address(
@@ -125,6 +143,16 @@ pub async fn confirmed_container_address(
             container: container_name.to_string(),
             reason: error.to_string(),
         })?;
+    // Docker answers an inspect by name with a container whose ID merely
+    // starts with that name when no container has the name itself (the
+    // service's container was removed): only the container with exactly
+    // this name, or this full ID, is the service.
+    if let Some(found) = other_container(&info, container_name) {
+        return Err(ConfirmedAddressError::NotTheService {
+            container: container_name.to_string(),
+            found,
+        });
+    }
     if let Some(found) = other_identity(&info, container_name) {
         return Err(ConfirmedAddressError::NotTheService {
             container: container_name.to_string(),
@@ -256,7 +284,14 @@ mod tests {
     use super::*;
     use temps_docker_capture::{FakeDocker, Method};
 
-    async fn daemon_with(container: &str, body: serde_json::Value) -> FakeDocker {
+    /// A daemon answering an inspect of `container` with `body`, which names
+    /// that container unless it says otherwise.
+    async fn daemon_with(container: &str, mut body: serde_json::Value) -> FakeDocker {
+        if let Some(object) = body.as_object_mut() {
+            object
+                .entry("Name")
+                .or_insert_with(|| serde_json::json!(format!("/{container}")));
+        }
         let fake = FakeDocker::start().await.unwrap();
         fake.respond(
             Method::GET,
@@ -366,6 +401,36 @@ mod tests {
             );
             assert!(error.to_string().contains(found), "{error}");
         }
+    }
+
+    /// With the service's container gone, Docker answers an inspect of its
+    /// name with a container whose ID starts with that name: that one is
+    /// refused, and no credential is sent to it.
+    #[tokio::test]
+    async fn a_container_matched_by_an_id_prefix_is_refused() {
+        let mut body = on_temps_network("10.213.0.9", serde_json::json!({}));
+        body["Name"] = serde_json::json!("/unrelated-cache");
+        body["Id"] = serde_json::json!("abc0123456789");
+        let fake = daemon_with("abc", body).await;
+
+        let error = confirmed_container_address(&fake.docker(), "abc")
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(error, ConfirmedAddressError::NotTheService { .. }),
+            "{error}"
+        );
+        assert!(error.to_string().contains("unrelated-cache"), "{error}");
+
+        // Its full ID names it exactly.
+        let mut body = on_temps_network("10.213.0.9", serde_json::json!({}));
+        body["Name"] = serde_json::json!("/unrelated-cache");
+        body["Id"] = serde_json::json!("abc0123456789");
+        let fake = daemon_with("abc0123456789", body).await;
+        assert!(confirmed_container_address(&fake.docker(), "abc0123456789")
+            .await
+            .is_ok());
     }
 
     #[tokio::test]

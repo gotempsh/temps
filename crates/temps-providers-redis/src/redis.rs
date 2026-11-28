@@ -5053,6 +5053,7 @@ mod tests {
             200,
             serde_json::json!({
                 "Id": "0123456789ab",
+                "Name": "/redis-cache",
                 "NetworkSettings": {
                     "Networks": {
                         (temps_core::NETWORK_NAME.as_str()): { "IPAddress": "10.213.0.5" },

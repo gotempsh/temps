@@ -62,7 +62,9 @@ services:
     # Command-line parameters take highest priority in PostgreSQL and cannot be
     # overridden by ALTER SYSTEM. With archive_mode=on and no archive_command
     # PostgreSQL keeps every WAL segment, so on startup Temps sets it with
-    # ALTER SYSTEM to a command that discards WAL. Control-plane backups are
+    # ALTER SYSTEM to a command that discards WAL. It does so only for a
+    # database started with temps.wal_guard=on, as this one is: a database
+    # without it (one you manage) is never changed. Control-plane backups are
     # logical dumps and need no WAL archive; to archive WAL yourself, run
     # ALTER SYSTEM SET archive_command = '...', then SELECT pg_reload_conf()
     # (ALTER SYSTEM alone does not apply it) and check it with
@@ -72,6 +74,7 @@ services:
       -c wal_level=replica
       -c archive_mode=on
       -c archive_timeout=60
+      -c temps.wal_guard=on
     networks:
       temps-network:
         ipv4_address: ${TEMPS_POSTGRES_INTERNAL_IP:-198.18.255.11}

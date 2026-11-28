@@ -391,9 +391,10 @@ impl DockerDriver {
     /// the image user's group (see [`secrets::secrets_archive`]). For a
     /// process whose filesystem the daemon cannot see, where a directory
     /// written here cannot be bound. Unlike the bind of
-    /// [`Self::with_secrets_root`], the files are in the container's
-    /// writable layer: a root workload can change them, and a commit or
-    /// export of the container includes them.
+    /// [`Self::with_secrets_root`], a root workload can change them. They
+    /// live in a volume of the container's own
+    /// ([`secrets::uploaded_secrets_mount`]), so a commit or export of the
+    /// container does not include them.
     pub fn with_uploaded_secrets(mut self) -> Self {
         self.secret_delivery = Some(secrets::SecretDelivery::Upload);
         self
@@ -483,7 +484,48 @@ impl DockerDriver {
         handle: &InstanceHandle,
         error: DriverError,
     ) -> DriverError {
-        match self.remove(handle, true).await {
+        self.discard(handle, error, true).await
+    }
+
+    /// [`Self::discard_failed_create`] for a create whose final rename lost
+    /// to another create of the same instance: only this container goes. The
+    /// host secrets directory under the instance's name is the one the
+    /// winner mounts.
+    async fn discard_lost_rename(
+        &self,
+        handle: &InstanceHandle,
+        error: DriverError,
+    ) -> DriverError {
+        self.discard(handle, error, false).await
+    }
+
+    async fn discard(
+        &self,
+        handle: &InstanceHandle,
+        error: DriverError,
+        remove_secrets: bool,
+    ) -> DriverError {
+        let removed = if remove_secrets {
+            self.remove(handle, true).await
+        } else {
+            match self
+                .docker
+                .remove_container(
+                    &handle.id,
+                    Some(RemoveContainerOptions {
+                        force: true,
+                        v: true,
+                        ..Default::default()
+                    }),
+                )
+                .await
+            {
+                Ok(()) => Ok(()),
+                Err(e) if is_not_found(&e) => Ok(()),
+                Err(e) => Err(runtime("remove", &handle.name)(e)),
+            }
+        };
+        match removed {
             Ok(()) => error,
             Err(removal) => {
                 tracing::warn!(
@@ -800,7 +842,7 @@ impl RuntimeDriver for DockerDriver {
             if let Err(error) = staging::rename_to_final(&self.docker, &handle.id, &spec.name).await
             {
                 let error = runtime("rename the finished container", &spec.name)(error);
-                let error = self.discard_failed_create(&handle, error).await;
+                let error = self.discard_lost_rename(&handle, error).await;
                 created.disarm();
                 return Err(error);
             }
@@ -1339,6 +1381,51 @@ mod tests {
         );
     }
 
+    /// A staged create whose final rename loses to another create of the
+    /// same instance removes only its own container: the host secrets
+    /// directory under the instance's name is the one the winner mounts.
+    #[tokio::test]
+    async fn a_lost_rename_keeps_the_winners_secrets() {
+        let fake = temps_docker_capture::FakeDocker::start().await.unwrap();
+        fake.allow_create("shop-production-31");
+        fake.respond(
+            temps_docker_capture::Method::POST,
+            "/networks/",
+            200,
+            serde_json::json!({}),
+        );
+        fake.respond(
+            temps_docker_capture::Method::POST,
+            "/containers/fake-shop-production-31/rename",
+            409,
+            serde_json::json!({ "message": "Conflict. The container name is already in use" }),
+        );
+        let root = tempfile::tempdir().unwrap();
+        let driver = DockerDriver::new(fake.docker()).with_secrets_root(root.path());
+        let s = with_secret(spec());
+        let mut attach = attach();
+        attach.network.required = vec!["temps-overlay".into()];
+
+        driver
+            .create(&s, &attach)
+            .await
+            .expect_err("the rename lost");
+
+        assert!(
+            root.path()
+                .join("shop-production-31")
+                .join("API_TOKEN")
+                .exists(),
+            "the winner's secrets stay"
+        );
+        assert!(
+            fake.calls().iter().any(|call| call.method == "DELETE"
+                && call.path == "/containers/fake-shop-production-31"),
+            "its own container went: {:?}",
+            fake.calls()
+        );
+    }
+
     #[tokio::test]
     async fn secret_files_are_written_privately_and_bound_read_only() {
         let fake = temps_docker_capture::FakeDocker::start().await.unwrap();
@@ -1455,6 +1542,8 @@ mod tests {
             "true",
             "{mounts}"
         );
+        // Not seeded with files the image ships at `/run/secrets`.
+        assert_eq!(mounts[0]["VolumeOptions"]["NoCopy"], true, "{mounts}");
         let created_as = fake.creates()[0].name.clone().unwrap();
         assert_eq!(
             staging::final_name_of(&created_as),

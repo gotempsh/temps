@@ -677,9 +677,11 @@ pub struct CreateEnvironmentRequest {
 /// `/run/secrets/<KEY>`, instead of as environment variables, so they do not
 /// appear in `docker inspect`. When Temps runs on the host they are a
 /// read-only mount. When Temps itself runs in a container they are copied
-/// into the workload's filesystem, owned by root and readable only by the
-/// image's group: a non-root workload cannot change them, a root one can,
-/// and they are included in a `docker commit` or `docker export`.
+/// into a volume of the workload's own at `/run/secrets`, owned by root and
+/// readable only by the image's group: a non-root workload cannot change
+/// them, a root one can. Either way they are not part of a `docker commit`
+/// or `docker export` of the container: a workload restored from one gets its
+/// secrets from Temps again.
 /// Values are always encrypted at rest and never returned in plaintext from
 /// the API after create. Distinct from agent secrets (global `/settings/secrets`).
 #[derive(Serialize, Deserialize, ToSchema)]

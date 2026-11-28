@@ -110,13 +110,19 @@ async fn removal_clears_secret_dirs_interrupted_attempts_left() {
     let mounted = dir("app-1-creating-bb02", true);
     let fresh = dir("app-1-creating-cc03", false);
     let other = dir("app-1-creating-worker-creating-dd04", true);
+    // The removed deployment's own secrets, which its container mounts.
+    let own = dir("app-1-creating-ee05", false);
 
     let fake = temps_docker_capture::FakeDocker::start().await.unwrap();
     fake.respond(
         temps_docker_capture::Method::GET,
         "/containers/app-1/json",
         200,
-        serde_json::json!({ "Id": "app-1-id", "Name": "/app-1", "Mounts": [] }),
+        serde_json::json!({
+            "Id": "app-1-id",
+            "Name": "/app-1",
+            "Mounts": [{ "Type": "bind", "Source": own.display().to_string(), "Destination": "/run/secrets" }],
+        }),
     );
     fake.respond(
         temps_docker_capture::Method::GET,
@@ -148,6 +154,7 @@ async fn removal_clears_secret_dirs_interrupted_attempts_left() {
     assert!(mounted.exists(), "a mounted directory stays");
     assert!(fresh.exists(), "a directory written moments ago stays");
     assert!(other.exists(), "another deployment's directory stays");
+    assert!(!own.exists(), "the removed deployment's own secrets go");
 }
 
 /// Only Docker's 404 reports a container as gone. Callers record

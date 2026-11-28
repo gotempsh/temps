@@ -17,12 +17,27 @@
 //! successful archive. Configuring backups replaces it with the WAL-G command,
 //! as before. A server whose `archive_command` is already set, or which does
 //! not archive at all, is left alone.
+//!
+//! Only a database the package started opts in: it runs with
+//! `-c temps.wal_guard=on` ([`OWNERSHIP_SETTING`]). Any other database, such as
+//! an operator-managed cluster whose archiving is paused on purpose (an empty
+//! `archive_command` queues WAL until the archive is back), is never changed:
+//! marking those queued segments archived would break point-in-time recovery
+//! across the gap. A server archiving through `archive_library` (loaded or
+//! staged), or whose empty `archive_command` comes from a source `ALTER
+//! SYSTEM` cannot override (the command line), is left alone too, and a
+//! change is reported only once the server applies it.
 
 use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
 use tracing::{info, warn};
 
 /// `archive_command` that marks a segment archived without keeping it.
 pub const DISCARD_ARCHIVE_COMMAND: &str = "/bin/true";
+
+/// The setting the Compose package starts Temps' database with (`on`) to say
+/// that database is the package's own, and Temps may discard its unarchived
+/// WAL.
+pub const OWNERSHIP_SETTING: &str = "temps.wal_guard";
 
 /// What [`stop_unarchived_wal_retention`] found and did.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,6 +49,12 @@ pub enum WalRetentionOutcome {
     /// WAL was being retained with nothing to archive it; it is now
     /// discarded until backups are configured.
     NowDiscarding,
+    /// The database does not carry [`OWNERSHIP_SETTING`]: it is not the
+    /// package's own, and its archive settings are its operator's.
+    NotOwned,
+    /// WAL goes to an `archive_library`, loaded or staged in a configuration
+    /// file; an `archive_command` beside it is not allowed.
+    ArchiveLibrarySet,
 }
 
 /// Why the archive settings of Temps' database could not be read or changed.
@@ -60,6 +81,28 @@ pub enum WalRetentionError {
         #[source]
         source: sea_orm::DbErr,
     },
+
+    #[error(
+        "Temps' own database keeps every WAL segment (archive_mode {archive_mode}, no \
+         archive_command), and its empty archive_command is set by the {setting_source}, which \
+         ALTER SYSTEM cannot override. Remove the archive_command setting from the \
+         {setting_source}, or set it to '{DISCARD_ARCHIVE_COMMAND}' there"
+    )]
+    Overridden {
+        archive_mode: String,
+        setting_source: String,
+    },
+
+    #[error(
+        "Asked Temps' own database to discard unarchived WAL (archive_command = \
+         '{DISCARD_ARCHIVE_COMMAND}'), but after reloading its configuration it still reports \
+         archive_command = '{effective}' (from the {setting_source}); it keeps every WAL segment. Check \
+         the server's configuration and logs"
+    )]
+    NotApplied {
+        effective: String,
+        setting_source: String,
+    },
 }
 
 /// Whether a server with these settings retains WAL with nothing to archive
@@ -73,12 +116,122 @@ pub fn retains_unarchived_wal(archive_mode: &str, archive_command: &str) -> bool
 pub async fn stop_unarchived_wal_retention<C: ConnectionTrait>(
     db: &C,
 ) -> Result<WalRetentionOutcome, WalRetentionError> {
+    let settings = read_settings(db).await?;
+    if settings.owned.as_deref().map(str::trim) != Some("on") {
+        return Ok(WalRetentionOutcome::NotOwned);
+    }
+    if !matches!(settings.archive_mode.trim(), "on" | "always") {
+        return Ok(WalRetentionOutcome::NotArchiving);
+    }
+    if settings.archive_library_set {
+        return Ok(WalRetentionOutcome::ArchiveLibrarySet);
+    }
+    if !retains_unarchived_wal(&settings.archive_mode, &settings.archive_command) {
+        return Ok(WalRetentionOutcome::ArchiveCommandSet);
+    }
+    if settings.superuser != Some(true) {
+        return Err(WalRetentionError::NotSuperuser {
+            archive_mode: settings.archive_mode,
+        });
+    }
+    if !alter_system_applies(&settings.command_source) {
+        return Err(WalRetentionError::Overridden {
+            archive_mode: settings.archive_mode,
+            setting_source: settings.command_source,
+        });
+    }
+
+    // `ALTER SYSTEM` cannot run inside a transaction block: two statements.
+    db.execute_unprepared("ALTER SYSTEM SET archive_command = '/bin/true'")
+        .await
+        .map_err(|source| WalRetentionError::Change {
+            archive_mode: settings.archive_mode.clone(),
+            statement: "ALTER SYSTEM SET archive_command = '/bin/true'",
+            source,
+        })?;
+    let reloaded = db
+        .query_one(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "SELECT pg_reload_conf() AS reloaded",
+        ))
+        .await
+        .map_err(|source| WalRetentionError::Change {
+            archive_mode: settings.archive_mode.clone(),
+            statement: "SELECT pg_reload_conf()",
+            source,
+        })?
+        .and_then(|row| row.try_get::<bool>("", "reloaded").ok())
+        .unwrap_or(false);
+    if !reloaded {
+        return Err(WalRetentionError::NotApplied {
+            effective: settings.archive_command,
+            setting_source: "server, which did not reload its configuration".to_string(),
+        });
+    }
+
+    // The reload reaches each backend at its next command: look again until
+    // the setting this session reads is the one written, within a bound.
+    let mut last = settings;
+    for attempt in 0..RELOAD_CHECKS {
+        if attempt > 0 {
+            tokio::time::sleep(RELOAD_CHECK_INTERVAL).await;
+        }
+        last = read_settings(db).await?;
+        if last.archive_command.trim() == DISCARD_ARCHIVE_COMMAND {
+            return Ok(WalRetentionOutcome::NowDiscarding);
+        }
+    }
+    Err(WalRetentionError::NotApplied {
+        effective: last.archive_command,
+        setting_source: last.command_source,
+    })
+}
+
+/// How many times, and how often, the effective `archive_command` is read
+/// after a reload before the change counts as not applied.
+const RELOAD_CHECKS: usize = 10;
+const RELOAD_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// Whether `ALTER SYSTEM` (`postgresql.auto.conf`) takes effect over a
+/// setting whose `pg_settings.source` is `source`: only over the default and
+/// configuration files.
+fn alter_system_applies(source: &str) -> bool {
+    matches!(source.trim(), "default" | "configuration file")
+}
+
+/// The archive settings [`stop_unarchived_wal_retention`] decides on.
+#[derive(Debug, Clone)]
+struct ArchiveSettings {
+    owned: Option<String>,
+    archive_mode: String,
+    archive_command: String,
+    command_source: String,
+    /// An `archive_library` is in effect, or set in a configuration file and
+    /// waiting for a reload.
+    archive_library_set: bool,
+    superuser: Option<bool>,
+}
+
+async fn read_settings<C: ConnectionTrait>(db: &C) -> Result<ArchiveSettings, WalRetentionError> {
+    // `archive_library` exists from PostgreSQL 15 on: `current_setting(.., true)`
+    // is NULL before. `pg_file_settings` (superusers only) shows a staged one.
     let row = db
         .query_one(Statement::from_string(
             DatabaseBackend::Postgres,
-            "SELECT current_setting('archive_mode') AS archive_mode, \
+            format!(
+                "SELECT current_setting('{OWNERSHIP_SETTING}', true) AS owned, \
+                    current_setting('archive_mode') AS archive_mode, \
                     current_setting('archive_command') AS archive_command, \
-                    (SELECT rolsuper FROM pg_roles WHERE rolname = current_user) AS superuser",
+                    (SELECT source FROM pg_settings WHERE name = 'archive_command') \
+                        AS command_source, \
+                    (COALESCE(current_setting('archive_library', true), '') <> '' \
+                     OR (pg_has_role(current_user, 'pg_read_all_settings', 'USAGE') \
+                         AND EXISTS (SELECT 1 FROM pg_file_settings \
+                                     WHERE name = 'archive_library' \
+                                       AND COALESCE(setting, '') <> ''))) \
+                        AS archive_library_set, \
+                    (SELECT rolsuper FROM pg_roles WHERE rolname = current_user) AS superuser"
+            ),
         ))
         .await
         .map_err(WalRetentionError::Read)?
@@ -87,40 +240,26 @@ pub async fn stop_unarchived_wal_retention<C: ConnectionTrait>(
                 "archive settings query returned no row".to_string(),
             ))
         })?;
-    let archive_mode: String = row
-        .try_get("", "archive_mode")
-        .map_err(WalRetentionError::Read)?;
-    let archive_command: String = row
-        .try_get("", "archive_command")
-        .map_err(WalRetentionError::Read)?;
-    let superuser: Option<bool> = row
-        .try_get("", "superuser")
-        .map_err(WalRetentionError::Read)?;
-
-    if !matches!(archive_mode.trim(), "on" | "always") {
-        return Ok(WalRetentionOutcome::NotArchiving);
-    }
-    if !retains_unarchived_wal(&archive_mode, &archive_command) {
-        return Ok(WalRetentionOutcome::ArchiveCommandSet);
-    }
-    if superuser != Some(true) {
-        return Err(WalRetentionError::NotSuperuser { archive_mode });
-    }
-
-    // `ALTER SYSTEM` cannot run inside a transaction block: two statements.
-    for statement in [
-        "ALTER SYSTEM SET archive_command = '/bin/true'",
-        "SELECT pg_reload_conf()",
-    ] {
-        db.execute_unprepared(statement)
-            .await
-            .map_err(|source| WalRetentionError::Change {
-                archive_mode: archive_mode.clone(),
-                statement,
-                source,
-            })?;
-    }
-    Ok(WalRetentionOutcome::NowDiscarding)
+    Ok(ArchiveSettings {
+        owned: row.try_get("", "owned").map_err(WalRetentionError::Read)?,
+        archive_mode: row
+            .try_get("", "archive_mode")
+            .map_err(WalRetentionError::Read)?,
+        archive_command: row
+            .try_get("", "archive_command")
+            .map_err(WalRetentionError::Read)?,
+        command_source: row
+            .try_get::<Option<String>>("", "command_source")
+            .map_err(WalRetentionError::Read)?
+            .unwrap_or_else(|| "default".to_string()),
+        archive_library_set: row
+            .try_get::<Option<bool>>("", "archive_library_set")
+            .map_err(WalRetentionError::Read)?
+            .unwrap_or(false),
+        superuser: row
+            .try_get("", "superuser")
+            .map_err(WalRetentionError::Read)?,
+    })
 }
 
 /// [`stop_unarchived_wal_retention`], logging what it found. Never fails the
@@ -145,12 +284,37 @@ mod tests {
     use sea_orm::{DatabaseBackend, MockDatabase, MockExecResult, Value};
     use std::collections::BTreeMap;
 
+    /// One read of the archive settings, for a database the package owns,
+    /// with `command` set by the default and no archive library.
     fn settings(mode: &str, command: &str, superuser: bool) -> BTreeMap<&'static str, Value> {
         BTreeMap::from([
+            ("owned", Value::from(Some("on".to_string()))),
             ("archive_mode", Value::from(mode.to_string())),
             ("archive_command", Value::from(command.to_string())),
+            ("command_source", Value::from(Some("default".to_string()))),
+            ("archive_library_set", Value::from(Some(false))),
             ("superuser", Value::from(Some(superuser))),
         ])
+    }
+
+    fn with(
+        mut row: BTreeMap<&'static str, Value>,
+        key: &'static str,
+        value: Value,
+    ) -> BTreeMap<&'static str, Value> {
+        row.insert(key, value);
+        row
+    }
+
+    fn reloaded(ok: bool) -> BTreeMap<&'static str, Value> {
+        BTreeMap::from([("reloaded", Value::from(Some(ok)))])
+    }
+
+    fn executed() -> MockExecResult {
+        MockExecResult {
+            last_insert_id: 0,
+            rows_affected: 0,
+        }
     }
 
     #[test]
@@ -165,27 +329,25 @@ mod tests {
         assert!(!retains_unarchived_wal("on", DISCARD_ARCHIVE_COMMAND));
     }
 
+    /// The package's own database is switched to discard, and the change is
+    /// reported once the server reads it back.
     #[tokio::test]
     async fn archiving_without_a_command_is_switched_to_discard() {
         let db = MockDatabase::new(DatabaseBackend::Postgres)
             .append_query_results([vec![settings("on", "", true)]])
-            .append_exec_results([
-                MockExecResult {
-                    last_insert_id: 0,
-                    rows_affected: 0,
-                },
-                MockExecResult {
-                    last_insert_id: 0,
-                    rows_affected: 0,
-                },
-            ])
+            .append_exec_results([executed()])
+            .append_query_results([vec![reloaded(true)]])
+            .append_query_results([vec![settings("on", DISCARD_ARCHIVE_COMMAND, true)]])
             .into_connection();
 
         let outcome = stop_unarchived_wal_retention(&db).await.unwrap();
 
         assert_eq!(outcome, WalRetentionOutcome::NowDiscarding);
-        let log = db.into_transaction_log();
-        let statements: Vec<String> = log.iter().map(|t| format!("{t:?}")).collect();
+        let statements: Vec<String> = db
+            .into_transaction_log()
+            .iter()
+            .map(|t| format!("{t:?}"))
+            .collect();
         assert!(
             statements
                 .iter()
@@ -193,31 +355,105 @@ mod tests {
             "{statements:?}"
         );
         assert!(
-            statements.iter().any(|s| s.contains("pg_reload_conf()")),
+            statements.iter().any(|s| s.contains(OWNERSHIP_SETTING)),
             "{statements:?}"
         );
     }
 
+    /// Nothing is changed on a database the package does not own (an
+    /// operator's, with archiving paused on purpose), one archiving through a
+    /// library, one with a command set, or one not archiving.
     #[tokio::test]
-    async fn a_configured_command_or_no_archiving_is_left_alone() {
-        for (mode, command, expected) in [
+    async fn anything_but_the_packages_idle_database_is_left_alone() {
+        for (row, expected) in [
             (
-                "on",
-                ". /var/lib/postgresql/walg.env && wal-g wal-push %p",
+                with(
+                    settings("on", "", true),
+                    "owned",
+                    Value::from(None::<String>),
+                ),
+                WalRetentionOutcome::NotOwned,
+            ),
+            (
+                with(
+                    settings("on", "", true),
+                    "archive_library_set",
+                    Value::from(Some(true)),
+                ),
+                WalRetentionOutcome::ArchiveLibrarySet,
+            ),
+            (
+                settings(
+                    "on",
+                    ". /var/lib/postgresql/walg.env && wal-g wal-push %p",
+                    true,
+                ),
                 WalRetentionOutcome::ArchiveCommandSet,
             ),
-            ("off", "", WalRetentionOutcome::NotArchiving),
+            (settings("off", "", true), WalRetentionOutcome::NotArchiving),
         ] {
             let db = MockDatabase::new(DatabaseBackend::Postgres)
-                .append_query_results([vec![settings(mode, command, true)]])
+                .append_query_results([vec![row]])
                 .into_connection();
 
             let outcome = stop_unarchived_wal_retention(&db).await.unwrap();
 
-            assert_eq!(outcome, expected, "{mode} / {command}");
-            // Only the settings query ran: nothing was changed.
-            assert_eq!(db.into_transaction_log().len(), 1);
+            assert_eq!(outcome, expected);
+            assert_eq!(db.into_transaction_log().len(), 1, "only the read ran");
         }
+    }
+
+    /// An empty command from the command line cannot be overridden: refused
+    /// before anything is written.
+    #[tokio::test]
+    async fn a_command_line_setting_is_refused_with_the_reason() {
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![with(
+                settings("on", "", true),
+                "command_source",
+                Value::from(Some("command line".to_string())),
+            )]])
+            .into_connection();
+
+        let error = stop_unarchived_wal_retention(&db).await.unwrap_err();
+
+        assert!(
+            matches!(error, WalRetentionError::Overridden { .. }),
+            "{error}"
+        );
+        assert!(error.to_string().contains("command line"), "{error}");
+        assert_eq!(db.into_transaction_log().len(), 1, "nothing was written");
+    }
+
+    /// A reload that fails, or a setting that never takes effect, is an
+    /// error: the WAL is still kept.
+    #[tokio::test]
+    async fn a_change_the_server_does_not_apply_is_not_reported_as_done() {
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![settings("on", "", true)]])
+            .append_exec_results([executed()])
+            .append_query_results([vec![reloaded(false)]])
+            .into_connection();
+        let error = stop_unarchived_wal_retention(&db).await.unwrap_err();
+        assert!(
+            matches!(error, WalRetentionError::NotApplied { .. }),
+            "{error}"
+        );
+
+        let mut db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![settings("on", "", true)]])
+            .append_exec_results([executed()])
+            .append_query_results([vec![reloaded(true)]]);
+        for _ in 0..RELOAD_CHECKS {
+            db = db.append_query_results([vec![settings("on", "", true)]]);
+        }
+        let error = stop_unarchived_wal_retention(&db.into_connection())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, WalRetentionError::NotApplied { .. }),
+            "{error}"
+        );
     }
 
     #[tokio::test]

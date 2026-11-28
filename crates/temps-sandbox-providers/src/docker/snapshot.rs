@@ -213,6 +213,30 @@ pub(super) fn archive_workspace(
     hash_file(destination)
 }
 
+/// Removes `path` when dropped, unless [`Self::keep`] was called.
+struct RemoveOnDrop {
+    path: PathBuf,
+    keep: bool,
+}
+
+impl RemoveOnDrop {
+    fn new(path: PathBuf) -> Self {
+        Self { path, keep: false }
+    }
+
+    fn keep(&mut self) {
+        self.keep = true;
+    }
+}
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        if !self.keep {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
 /// What Docker's archive of the workspace adds beyond its contents: the
 /// directory's own entry and the end-of-archive padding.
 const DAEMON_ARCHIVE_OVERHEAD: u64 = 64 * 1024;
@@ -232,10 +256,28 @@ pub(super) fn rewrite_daemon_workspace_archive(
     };
     let mut output = tar::Builder::new(file);
     let mut input = tar::Archive::new(std::fs::File::open(source)?);
+    // Docker's archive starts with the workspace directory's own entry, even
+    // for an empty workspace. One without it (a daemon-side error can end the
+    // archive cleanly before anything is in it) holds no workspace: never
+    // published as one.
+    let mut saw_root = false;
     for entry in input.entries()? {
         let mut entry = entry?;
         let original = entry.path()?.into_owned();
         let relative = strip_first_component(&original)?;
+        if !saw_root {
+            if relative != Path::new(".") || !entry.header().entry_type().is_dir() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "the daemon's workspace archive starts with '{}', not the workspace \
+                         directory",
+                        original.display()
+                    ),
+                ));
+            }
+            saw_root = true;
+        }
         let mut header = entry.header().clone();
         if let Some(link) = entry.link_name()? {
             let link = link.into_owned();
@@ -250,6 +292,12 @@ pub(super) fn rewrite_daemon_workspace_archive(
         } else {
             output.append_data(&mut header, &relative, &mut entry)?;
         }
+    }
+    if !saw_root {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "the daemon's workspace archive is empty: it holds no workspace directory",
+        ));
     }
     let file = output.into_inner()?.inner;
     file.sync_all()?;
@@ -682,6 +730,11 @@ impl StagedSnapshot {
         use tokio::io::AsyncWriteExt;
 
         let spooled = self.workspace_tmp_path.with_extension("daemon.tar");
+        // A snapshot cancelled mid-download (its request dropped) never
+        // reaches the error cleanup: these remove the spool always, and the
+        // archive unless it was written whole.
+        let _spool = RemoveOnDrop::new(spooled.clone());
+        let mut archive = RemoveOnDrop::new(self.workspace_tmp_path.clone());
         let result = async {
             let options = bollard::query_parameters::DownloadFromContainerOptionsBuilder::default()
                 .path(CONTAINER_WORK_DIR)
@@ -719,7 +772,9 @@ impl StagedSnapshot {
             .map_err(|error| std::io::Error::other(format!("rewrite task failed: {error}")))?
         }
         .await;
-        let _ = tokio::fs::remove_file(&spooled).await;
+        if result.is_ok() {
+            archive.keep();
+        }
         result
     }
 
@@ -1517,6 +1572,33 @@ mod tests {
             rewrite_daemon_workspace_archive(&daemon, &dir.path().join("small.tar"), 512).is_err(),
             "the size limit holds"
         );
+
+        // An archive with no workspace directory (only its end blocks) is no
+        // snapshot of it.
+        let empty = dir.path().join("empty.tar");
+        tar::Builder::new(std::fs::File::create(&empty).unwrap())
+            .finish()
+            .unwrap();
+        let error = rewrite_daemon_workspace_archive(&empty, &dir.path().join("e.tar"), 1 << 20)
+            .expect_err("no workspace");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData, "{error}");
+    }
+
+    /// Dropped (as a cancelled snapshot drops it), the guard removes its
+    /// file; kept, it leaves it.
+    #[test]
+    fn an_unfinished_archive_is_removed_when_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let dropped = dir.path().join("dropped.tar");
+        let kept = dir.path().join("kept.tar");
+        std::fs::write(&dropped, "partial").unwrap();
+        std::fs::write(&kept, "whole").unwrap();
+        drop(RemoveOnDrop::new(dropped.clone()));
+        let mut guard = RemoveOnDrop::new(kept.clone());
+        guard.keep();
+        drop(guard);
+        assert!(!dropped.exists());
+        assert!(kept.exists());
     }
 
     /// A sandbox whose workspace is `subpath` of volume `temps_data`, with
