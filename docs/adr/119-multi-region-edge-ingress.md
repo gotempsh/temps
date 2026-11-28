@@ -1,0 +1,341 @@
+<!--
+SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+SPDX-License-Identifier: MIT OR Apache-2.0
+-->
+
+# ADR-119: Multi-region edge ingress, and the test it has to pass against a CDN
+
+**Status:** Proposed
+**Date:** 2026-11-28
+**Builds on:** [ADR-080](./080-control-plane-enrollment-hubs-and-ingress.md) (ingress is a node capability, D5–D8; numbered 048 until 2026-10-31), [ADR-058](./058-ingress-modes-and-a-shared-app-domain.md) D1 and D7 (an edge is a worker with ingress on and workloads off), [ADR-117](./117-ingress-provider-trait.md), [ADR-020](./020-multi-node-deployment-hardening.md) (every node accepts ingress for any domain), [ADR-017](./017-split-proxy-console-processes.md), [ADR-051](./051-public-ingress-surface.md)
+
+## Context
+
+The goal is caching ingress nodes in several countries (say US East, US West and Asia) in front of a control plane and workers in one region.
+
+**The premise this ADR has to prove.** The only reason to build it is that it is measurably faster for visitors than putting a CDN's proxied DNS (free or pro tier, no private backbone add-on) in front of Temps. A design that cannot beat that should not be built, and this ADR says where it cannot.
+
+### What the code does today
+
+Each gap named in ADR-080 was checked against the code. Paths in ADR-080 that say `temps-agent` are now `temps-node-agent`.
+
+| Gap | Today | Verified in |
+|---|---|---|
+| `temps-edge` sends everything it does not cache to one origin, the control plane | True. `upstream_peer` always returns the configured origin. | `crates/temps-edge/src/proxy.rs` |
+| `temps-edge` registration fails with default settings | True. It registers its API listen address (`0.0.0.0:3200`), which the address check refuses, and sends no CSR, which a cluster requiring mTLS refuses. | `crates/temps-edge/src/server.rs`, `crates/temps-nodes/src/handlers/nodes.rs` |
+| `role = "edge"` nodes are not excluded from scheduling | True. The scheduler filters on the `temps.sh/role` label (`builder`, `dedicated`) and never reads `nodes.role`. | `crates/temps-nodes/src/services/node_scheduler.rs` |
+| `temps-edge` caches by file extension | Not in ADR-080, found here. Any path ending in `.json`, `.js`, `.map` and so on is stored and answered with `Cache-Control: public, max-age=31536000, immutable`, whatever the app said. An API route named `/api/config.json` is frozen for a year. | `crates/temps-edge/src/proxy.rs` `is_cacheable_static_asset` |
+| Worker ingress serves only plain upstream routes | True. Redirects, sleeping environments, path routes, project security settings and non-upstream backends (static sites) stay on the control plane. | `crates/temps-routes/src/route_table/mod.rs` `worker_servable` |
+| A cluster-wide policy withholds every route from every worker | True, and the list has grown: global rate limiting, global security headers, any IP access rule, any project IP access rule, any project rate limit, any enabled project edge rule, or a custom request-policy provider. One project's rate limit takes every other project off every worker. | `crates/temps-routes/src/route_sync.rs` `worker_route_policy` |
+| Routes lapse 300 s after the last sync | True. | `crates/temps-node-agent/src/route_store.rs` |
+| Worker ingress dials the owning worker directly | **Already done.** The snapshot carries each route's backends as `<worker data address>:<published port>`, reached over the mesh. | `crates/temps-routes/src/route_sync.rs` `RouteEntryDto` |
+| No caching on worker ingress | True. | `crates/temps-node-agent/src/internal_proxy.rs` |
+| Worker ingress closes every connection after one response, and speaks HTTP/1.1 only | Not in ADR-080, found here. The listener sets `keep_alive(false)` and offers no ALPN protocol. A page with 30 assets costs 30 TCP and TLS handshakes. No cache can make that competitive. | `crates/temps-node-agent/src/public_ingress.rs` |
+| Control-plane proxy has no `off` mode | True. | `crates/temps-proxy` |
+
+Two things follow.
+
+1. **The ingress node already exists.** ADR-080's alternatives table rejects "extend `temps-edge` as the ingress" (single origin, no backends, no policy enforcement, broken registration), and ADR-058 D1 says an edge is not a node kind. The worker agent's public ingress already has the hard parts: authenticated snapshots, per-host backends on the owning worker, certificates encrypted to the node, the HTTP-01 relay, the sign-in gate, Shield, tunnels, console-managed listeners and a reachability check.
+2. **What it lacks is what makes an edge fast**: a cache, connection reuse towards the visitor, staying up without the control plane, and routes that are not withheld by somebody else's policy.
+
+## Decision
+
+### D1. One node type: an edge is a worker with ingress on and workloads off
+
+- A **dedicated edge** is a worker joined with the label `temps.sh/role=edge` and ingress on. The scheduler never places a replica, a compose stack, a build or a plugin build on it. `temps join --labels temps.sh/role=edge` is the whole enrollment; it uses the normal join (CSR, mesh, ingress key), so it works with default settings.
+- A node registered by the old `temps edge` command (`nodes.role = "edge"`) is excluded from scheduling the same way.
+- `temps-edge` gets no new features. Its cache is replaced by D3 on the ingress node; the crate and the `temps edge` command are removed once D3 has shipped in a release. Until then the command keeps working as it does today.
+- A node's **region** is the label `region` (free text, for example `us-east`), which the console shows. Temps does not route by it (see D6).
+
+### D2. Connections
+
+**Towards the visitor.** The ingress listener keeps connections alive and offers HTTP/2 over TLS (ALPN `h2`, `http/1.1`).
+
+- A connection that has not sent one complete request head within 10 s is closed, as before. After that, a connection with no new request for 75 s is closed: at once when idle on HTTP/1.1, and after the responses in flight on HTTP/2 (a graceful shutdown, so a long download or stream is never cut).
+- An HTTP/2 connection is pinged every 20 s and closed when a ping goes unanswered for 10 s. At most 128 concurrent streams per connection, and 128 KiB of response buffered per stream for a slow reader.
+- The plain HTTP listener (redirects, ACME, the reachability probe) stays HTTP/1.1.
+- TLS records are at most 4 KiB. A visitor cannot read a record until all of it has arrived, and a new connection carries about 14 KB in its first round trip, so a full-size 16 KB record never fits and the first byte of any larger response waited a second round trip. The benchmark measured exactly that round trip before this was set. It costs 22 bytes of framing per record, about half a percent.
+- Accepted connections send small writes at once (`TCP_NODELAY`). The listener never set it; with one response per connection it rarely mattered, with kept-alive and HTTP/2 connections every held write is tens of milliseconds.
+- The per-listener connection cap stays (a bound, not a queue: a connection over the cap is dropped). It is raised from 1,024 to 4,096 because a kept-alive connection holds its slot while idle. Worst case about 50 KiB each with TLS, 200 MiB, on a 2 GB edge that runs no workloads.
+- An HTTP/2 request names its host in `:authority`; the listener sets `Host` from it before routing. A request whose host differs from the connection's TLS server name still gets `421`, which is the correct answer to HTTP/2 connection reuse across hosts.
+
+**Towards the worker.** Backends are dialled directly at `<worker data address>:<published port>` over the mesh, never through the control plane (already true). The upstream is plain HTTP inside WireGuard, so a cold connection costs one round trip, not the three of TCP plus TLS 1.2 or the two of TCP plus TLS 1.3 that a CDN pays to a public origin.
+
+- The ingress keeps upstream connections in a pool, idle for up to 90 s.
+- **Not built: pre-dialled connections.** A pool is only warm if a request used it recently, and many app servers close an idle connection after 5 s. Keeping one spare connection per backend dialled in advance would make the first request after a quiet period as fast as the hundredth. It needs the forwarder moved off the current HTTP client onto one that accepts pre-dialled sockets. The benchmark measures both a kept-alive and a new upstream connection so the value of this is known before it is built.
+- **Not set by Temps: `net.ipv4.tcp_slow_start_after_idle`.** Linux shrinks an idle connection's congestion window, so a kept-alive connection to a worker saves its handshake but still ramps up on a large response. An edge whose operator sets it to `0` keeps the window; the benchmark's `--no-idle-reset` shows what that is worth. It is host configuration, so the operator's to set.
+- **Not built: one multiplexed connection per worker.** An HTTP/2 link from each edge to each worker's agent, with the agent forwarding locally, would be warm regardless of the app. It adds a listener on every worker and a second hop in the agent. Deferred until the benchmark shows the pre-dialled pool is not enough.
+
+### D3. The cache
+
+A shared cache inside the ingress node, engine-neutral (`crates/temps-node-agent/src/edge_cache/`) so it moves with the listener when the engine changes (D7).
+
+**What is stored.** Only what the app declares cacheable for a shared cache, by RFC 9111:
+
+- `GET`, status `200`, no `Set-Cookie`, no `Vary` other than `Accept-Encoding`;
+- `Cache-Control` with `s-maxage`, or `max-age` together with `public`; never `private`, `no-store` or `no-cache`;
+- a request with `Authorization`, `Range` or `Upgrade`, or a sign-in gate in front of the host, is never served from or stored in the cache;
+- bodies up to 8 MiB. Larger responses are streamed through uncached.
+
+There is no rule based on the file extension or the path. An app that sends no cache headers is not cached. This is deliberately stricter than `temps-edge`.
+
+**Key.** `(host, deployment id, path and query, encoding class)`. The encoding class is which of `gzip` and `br` the request accepts (four classes). Every request of a class is sent to the app with the same `Accept-Encoding`, so the stored copy fits every request that finds it, and a compressed copy is never served to a client that did not ask for that encoding.
+
+**When it is on.** The control plane turns the cache on in the snapshot (`edge_cache`) for a node that has the edge role and takes direct traffic. A worker that also takes ingress, a tunnel origin (its provider caches already) and the private listener do not cache. An agent that predates the field ignores it.
+
+**Purge is the deployment id in the key.** When a deployment goes live the snapshot gives the host a new deployment id, and every lookup from then on uses the new key. Nothing is scanned or deleted: what the old deployment stored can no longer be reached and ages out. It is exact (only that host), instant (the snapshot swap), and a rollback finds the old entries still warm. HTML with `s-maxage` is covered the same way, which is what makes caching HTML safe across deployments.
+
+**Freshness.** `s-maxage`, else `max-age`, less the response's `Age`. Past that:
+
+- `stale-while-revalidate=N` (RFC 5861): the stale copy is served and one background fetch refreshes it. A refresh that cannot be queued (bounded queue full) is dropped and counted; the next request tries again.
+- `stale-if-error=N`: served when the route has no live backend, the backend cannot be reached, or it answers 500, 502, 503 or 504 (the statuses of RFC 5861). Without the directive the default is 24 h, unless the response said `must-revalidate` or `proxy-revalidate`.
+
+A stored response is served with `Age`, answers `If-None-Match` with `304`, and carries `x-temps-cache: HIT`, `STALE`, `STALE-ERROR` or `MISS`.
+
+**Bounds.**
+
+| Tier | Default | Notes |
+|---|---|---|
+| Memory | 64 MiB of bodies, weighed by size, least recently used evicted | Fits the 1 vCPU / 2 GB target next to the agent |
+| Disk | **Not built.** Planned: 2 GiB under the agent's data directory, an in-memory index, writes through a bounded queue | Without it a restarted edge starts cold, and pre-warms again (below) |
+| Refresh queue | 256 entries, `try_send`, drops counted | Four refreshes in flight |
+| Pre-warm | 64 hosts per pass, the rest on the next pass; four fetches in flight | A pass runs on a snapshot that changes a host's deployment, and every 60 s to retry |
+| Object | 8 MiB | Larger responses are streamed through and counted |
+
+Lookups are lock-free reads of a concurrent map. Counters (hits, misses, stale served, stored, not cacheable, dropped refreshes, pre-warmed) are atomics. They reach the console in the node's heartbeat (`capacity.edge_cache`), like every other agent-derived figure, so there is no new table and no new endpoint.
+
+**Deploy-time pre-warm.** This is the lever a CDN cannot match: it fills each point of presence on demand and evicts what is rarely requested, and a deployment changes every content-hashed file name at once, so after each deploy every point of presence is cold for every asset.
+
+- Temps already records each deployment's immutable assets (`static_asset_cache`: URL path, content hash, size), extracted from the image by the persist-static-assets job.
+- When a snapshot gives a host a deployment id the node has not warmed, the node asks the control plane for that deployment's paths (`GET /internal/nodes/{id}/ingress/prewarm/{deployment_id}`, node token) and fetches each from the backend it already routes to, four at a time, as a browser would ask (`gzip, br`). The app's own headers still decide whether each is stored.
+- The manifest is bounded: at most 1,000 paths and 64 MiB (the size of the memory tier), no asset over 8 MiB, smallest first, source maps left out. It says when it was truncated. The node applies the same limits to whatever it receives.
+- The control plane answers only an edge node that takes direct traffic, and only for a deployment that is an environment's current one.
+- **The gap this leaves.** The node learns of a deployment when the route flips, so a visitor in the first seconds can still miss. Announcing the deployment to edges before the flip, and flipping when they report warm (with a deadline), closes it and is the next step.
+- Deployments with no recorded assets (frameworks the persist job does not know) are not pre-warmed and fill on demand.
+
+**What is not cached at the edge yet.** Static-site deployments are served by the control plane from its file store and never reach a worker ingress (`worker_servable`). They are the best case for an edge and need the route snapshot to carry a static backend (D7).
+
+### D4. Staying up without the control plane (fail-static)
+
+ADR-080 D7, implemented as a lease the control plane sets:
+
+- The snapshot carries `lease_secs`. The node keeps serving its last snapshot, routes and certificates, for that long after its last successful sync. The control plane sends 7 days.
+- An explicit refusal (401, 403, 404: the node was removed or its ingress turned off) still clears everything at once, as today.
+- A node that predates the field keeps 300 s; a new node talking to an old control plane gets no field and keeps 300 s. Neither side can lengthen the other's exposure by being upgraded first.
+- The lease is on disk with the snapshot, so a restart during an outage keeps serving.
+- Cached responses are served stale during an outage of the backend by D3's `stale-if-error`.
+- Certificates work until they expire; renewal needs the control plane.
+
+Seven days is a constant today. It belongs in the cluster's network settings (a column, audited) and is listed under "Not built".
+
+### D5. Policies travel with the route
+
+Today one policy anywhere holds every route on the control plane. The rule becomes: **a route is held back only by a policy that applies to it and that the ingress cannot enforce.**
+
+Built here:
+
+- Project IP access rules, project rate limits and project edge rules hold back **that project's routes only**, on public routes, private addresses and tailnet Serve entries alike. The snapshot reports each reason once. A route that names no project is held back while any project has such a policy, since it cannot be told apart.
+
+Still cluster-wide (each needs an enforcement on the ingress before it can be lifted; until then the reason is shown in the console as today):
+
+| Policy | What the ingress needs |
+|---|---|
+| Global security headers | The header set in the snapshot, added to responses |
+| Global IP access rules | The rule list in the snapshot, matched on the visitor address the listener resolved |
+| Global rate limiting | A per-node limiter; the semantics with several ingress nodes are ADR-080's open question 3 |
+| Custom request-policy provider | A provider-side decision; stays on the control plane |
+
+### D6. DNS and geo-routing
+
+Temps does not run authoritative DNS and has no anycast address, so it cannot steer a visitor to the nearest edge by itself.
+
+| Setup | Who steers | What Temps does |
+|---|---|---|
+| One A/AAAA record per edge (round robin) | Nobody: a visitor in Asia gets the US edge one time in three | Lists every edge's public address in the console; with a DNS provider configured, keeps the record set to healthy edges (ADR-058 D4, not built) |
+| GeoDNS or latency-based records at a DNS provider that has them | The provider | Shows each edge's `region` and address so the operator can create the records; health checks are the provider's |
+| A global load balancer or an anycast address the operator buys | The provider | Nothing; edges sit behind it in `direct` or `behind_proxy` mode |
+
+**GeoDNS is required for the premise.** Without it, most visitors do not reach their nearest edge and every number in the benchmark is void. Writing geo records through the DNS provider API is the natural follow-up; it is provider-specific, and only some of the providers Temps supports have geo records.
+
+Certificates: an edge gets the exact-host certificates of the routes it serves, encrypted to its own key (as today). Wildcard keys are not distributed (ADR-080 D8).
+
+### D7. The engine, and feature parity (ADR-080 D6)
+
+ADR-080 D6 replaces the agent's listener with the control-plane proxy's Pingora engine, fed by the snapshot, for full parity (redirects, static sites, wake on request, path routes, project security settings, attack mode, rate limits).
+
+**Not done in this change, and not required for the premise.** The proxy engine (`crates/temps-proxy`, about 90,000 lines) takes some thirty dependencies, most of them backed by Postgres (settings, IP access, proxy logs, static asset lookup, sessions). Running it on a node with no database means giving each of them a snapshot-fed implementation. That is its own project, to be planned as its own ADR.
+
+Speed does not depend on it. With D2 and D3 the existing listener has what the benchmark measures. What D6 buys is which routes an edge can serve at all, and that list is short enough to work through one policy at a time in the snapshot (D5) while the engine question is settled.
+
+The cache (D3) is written against neither engine so it survives the move.
+
+### D8. Control-plane proxy `off` (ADR-080 D5)
+
+**Not built.** It only makes sense once D5 and D7 let ingress nodes serve every route; before that, turning the control-plane proxy off drops the routes it still holds. The guardrail ADR-080 asks for (refuse to enable a feature the ingress cannot serve) needs the same per-policy work.
+
+## The benchmark, and the kill criterion
+
+`tools/edge-bench/` holds the harness and its instructions.
+
+### Method
+
+Three paths to the same origin, each through delay links that add a fixed one-way latency per direction:
+
+- **(a) Temps edge**: client → edge (near) → origin (far). The edge is the real ingress listener and cache from this change, pre-warmed, with its upstream pool.
+- **(b) CDN-like proxy**: client → proxy (near) → origin (far). Fills on demand, starts cold, keeps what it fetched. Measured twice: opening a new TCP and TLS 1.3 connection to the origin for each miss, and reusing origin connections.
+- **(c) Direct**: client → origin (far).
+
+Four request types, TTFB and total time, p50 and p95:
+
+1. first-visit static asset (a content-hashed file nobody has requested since the deploy),
+2. repeat static asset,
+3. dynamic request (uncacheable, with a fixed server think time),
+4. TLS handshake on a new connection.
+
+The delay links are in-process and need no privileges, so the harness runs anywhere; the README gives the equivalent `tc netem` setup for Linux, which also models loss and jitter. They model round-trip time, the TCP handshake and slow start (ten segments, doubling each round trip, reset when a connection has been idle), because a first visit is decided by round trips and by how much fits in the first of them. Every measurement checks the cache header of the response it timed, so a "pre-warmed" request that was a miss fails the run.
+
+### What the simulation cannot show
+
+- **Distance to the visitor.** A CDN has hundreds of points of presence; three Temps edges do not. The harness takes the client-to-edge and client-to-CDN latencies as separate inputs so this can be modelled, and the default gives the CDN the shorter one. The honest comparison is the real run below.
+- **A busy site.** A CDN with a cold cache and a cold origin connection is a CDN at its worst. For a site with steady traffic in a region its cache is warm and its origin connections are reused. Both are measured, as separate columns; which one a given site gets is for the real run.
+- **Loss, congestion, the CDN's own backbone, HTTP/3, 0-RTT.**
+
+### The real run
+
+From machines in at least three countries (the regions the edges are in, plus one far from all of them), against the same app reached three ways: through a Temps edge (GeoDNS name), through the CDN's proxied record, and directly. `tools/edge-bench/real/measure.sh` records `curl` timings for the same four request types, including a first visit after a fresh deploy. The README has the procedure.
+
+### Kill criterion
+
+The edge is worth shipping only if **all** of these hold in the real run, at p50 and p95, from every region that has an edge:
+
+1. **First visit after a deploy:** TTFB at least 30 % lower than through the CDN.
+2. **Dynamic request to an app with little traffic** (first request after 60 s idle): TTFB at least 15 % lower than through the CDN.
+3. **Repeat static asset and TLS handshake:** no more than 20 ms slower than through the CDN.
+
+If 3 fails only for visitors far from every edge, the result is "use the edge where you have one and the CDN elsewhere", which is the CDN in front of Temps. If 1 or 2 fails, stop: the CDN is the answer and this work is not shipped beyond the fixes that stand on their own (connection reuse, fail-static, per-project policies, the scheduler exclusion).
+
+### Simulation results
+
+Run with `tools/edge-bench/run.sh --iterations 20` (150 KiB asset, 20 ms of app think time, slow start on, connections idle between samples). Milliseconds, `TTFB p50 / p95 · total p50 / p95`; the handshake row is `p50 / p95`.
+
+**`us-east`.** Round trips: client↔edge 20 ms, client↔CDN 10 ms, edge or CDN↔origin 90 ms, client↔origin 100 ms.
+
+| Request | Temps edge (pre-warmed) | Temps edge (no pre-warm) | CDN, new origin connection | CDN, origin connection reused | Direct to origin |
+|---|---|---|---|---|---|
+| TLS handshake, new connection | 42 / 44 | n/a | 23 / 26 | 23 / 27 | 202 / 202 |
+| Static asset, first visit after a deploy | 65 / 68 · 125 / 130 | 157 / 161 · 427 / 431 | 400 / 404 · 580 / 584 | 218 / 221 · 398 / 402 | 403 / 404 · 603 / 604 |
+| Static asset, already at the edge or CDN | 66 / 82 · 126 / 141 | n/a | 36 / 37 · 65 / 67 | 34 / 38 · 63 / 67 | 403 / 405 · 603 / 606 |
+| Dynamic request, new connection | 177 / 189 · 177 / 189 | n/a | 330 / 334 · 330 / 334 | 148 / 153 · 148 / 153 | 324 / 329 · 324 / 329 |
+| Dynamic request, connection already open | 133 / 151 · 133 / 151 | n/a | 307 / 320 · 307 / 320 | 123 / 125 · 123 / 125 | 121 / 126 · 121 / 126 |
+
+**`us-west`.** Round trips: client↔edge 25 ms, client↔CDN 10 ms, edge or CDN↔origin 150 ms, client↔origin 160 ms.
+
+| Request | Temps edge (pre-warmed) | Temps edge (no pre-warm) | CDN, new origin connection | CDN, origin connection reused | Direct to origin |
+|---|---|---|---|---|---|
+| TLS handshake, new connection | 52 / 54 | n/a | 23 / 26 | 24 / 24 | 323 / 325 |
+| Static asset, first visit after a deploy | 79 / 82 · 154 / 158 | 231 / 238 · 681 / 685 | 642 / 652 · 942 / 948 | 339 / 343 · 639 / 644 | 644 / 649 · 964 / 966 |
+| Static asset, already at the edge or CDN | 80 / 87 · 155 / 160 | n/a | 35 / 38 · 66 / 68 | 34 / 37 · 64 / 67 | 643 / 646 · 963 / 966 |
+| Dynamic request, new connection | 252 / 257 · 252 / 257 | n/a | 510 / 521 · 510 / 521 | 207 / 211 · 207 / 212 | 503 / 504 · 503 / 504 |
+| Dynamic request, connection already open | 198 / 200 · 198 / 200 | n/a | 487 / 492 · 487 / 492 | 185 / 187 · 185 / 187 | 182 / 183 · 182 / 183 |
+
+**`asia`.** Round trips: client↔edge 40 ms, client↔CDN 15 ms, edge or CDN↔origin 220 ms, client↔origin 240 ms.
+
+| Request | Temps edge (pre-warmed) | Temps edge (no pre-warm) | CDN, new origin connection | CDN, origin connection reused | Direct to origin |
+|---|---|---|---|---|---|
+| TLS handshake, new connection | 82 / 83 | n/a | 33 / 34 | 32 / 33 | 482 / 484 |
+| Static asset, first visit after a deploy | 125 / 129 · 245 / 250 | 346 / 352 · 1006 / 1011 | 935 / 937 · 1375 / 1377 | 490 / 496 · 932 / 935 | 965 / 988 · 1445 / 1467 |
+| Static asset, already at the edge or CDN | 125 / 127 · 245 / 247 | n/a | 47 / 52 · 92 / 97 | 47 / 48 · 92 / 93 | 965 / 975 · 1445 / 1455 |
+| Dynamic request, new connection | 367 / 382 · 367 / 382 | n/a | 735 / 739 · 735 / 739 | 289 / 290 · 289 / 290 | 744 / 748 · 745 / 748 |
+| Dynamic request, connection already open | 283 / 286 · 283 / 286 | n/a | 701 / 719 · 701 / 719 | 257 / 259 · 257 / 259 | 262 / 265 · 262 / 265 |
+
+**`same-distance`.** Round trips: client↔edge 10 ms, client↔CDN 10 ms, edge or CDN↔origin 90 ms, client↔origin 100 ms.
+
+| Request | Temps edge (pre-warmed) | Temps edge (no pre-warm) | CDN, new origin connection | CDN, origin connection reused | Direct to origin |
+|---|---|---|---|---|---|
+| TLS handshake, new connection | 23 / 31 | n/a | 23 / 25 | 22 / 25 | 202 / 202 |
+| Static asset, first visit after a deploy | 33 / 35 · 63 / 65 | 126 / 132 · 397 / 402 | 400 / 401 · 580 / 584 | 217 / 235 · 398 / 416 | 403 / 406 · 603 / 608 |
+| Static asset, already at the edge or CDN | 34 / 36 · 64 / 66 | n/a | 36 / 42 · 66 / 72 | 34 / 35 · 64 / 65 | 403 / 404 · 603 / 605 |
+| Dynamic request, new connection | 149 / 163 · 149 / 163 | n/a | 331 / 338 · 331 / 338 | 144 / 146 · 144 / 146 | 324 / 327 · 324 / 327 |
+| Dynamic request, connection already open | 124 / 128 · 124 / 128 | n/a | 307 / 309 · 307 / 309 | 122 / 124 · 122 / 124 | 122 / 123 · 122 / 123 |
+
+Against the criterion, on the simulation:
+
+| Condition | CDN nearer than the edge (`us-east`, `us-west`, `asia`) | Same distance |
+|---|---|---|
+| 1. First visit after a deploy, TTFB at least 30 % lower | **Pass**: 70 to 88 % lower | **Pass**: 85 to 92 % lower |
+| 2. Dynamic request, TTFB at least 15 % lower, the CDN's origin connection cold | **Pass**: 43 to 51 % lower | **Pass**: 52 to 55 % lower |
+| 2, the CDN's origin connection reused | **Fail**: the edge is 20 to 32 % slower | **Fail**: level (0 to 12 % slower) |
+| 3. Repeat static asset and handshake no more than 20 ms slower | **Fail**: the handshake 19 to 49 ms slower, a repeat asset 31 to 78 ms | **Pass**: level |
+
+What this says, plainly:
+
+- **The edge beats a CDN on the first visit after a deploy, everywhere, by a wide margin.** Pre-warming is the reason: the CDN has to fetch what the edge already holds. Without pre-warming the edge still wins (157 against 218 to 400 ms in `us-east`), on its kept-alive connection to the app.
+- **The edge beats a CDN on a dynamic request only while the CDN has no open connection to the origin.** Once the CDN reuses one, the two paths cost the same round trips and the nearer one wins.
+- **The edge does not beat a CDN on a repeat asset or a handshake, and cannot.** Those are two and three round trips to whichever is nearer. The edge is level in a city where it is as near as the CDN's point of presence and slower everywhere else, by two to three times the difference in round-trip time. More edges are the only fix.
+- **A request on a connection the visitor already has open gains nothing from an edge** over going straight to the origin (124 against 122 ms at the same distance): the edge is a detour unless it answers from its cache.
+
+So condition 3 fails in the simulation wherever the CDN is nearer, which with a handful of edges is most visitors. By the rule below that is "the edge where you have one, the CDN elsewhere". The real run has to settle two inputs the simulation only assumes: how much nearer the CDN's point of presence really is from each region, and whether its origin connection is still open after a minute.
+
+The benchmark also found two faults in the listener, both fixed in D2: full-size TLS records cost every large response one round trip to its first byte, and the listener never set `TCP_NODELAY`.
+
+### Where a CDN wins regardless
+
+- Handshake and cached-asset latency for visitors who are not near a Temps edge.
+- Absorbing volumetric attacks, and failover with no DNS change (anycast).
+- Zero machines to run.
+
+## Security
+
+- **An edge holds no database credentials** and no encryption key. It holds its node token, its mesh key, its ingress key, and the exact-host certificates of the routes it serves, in memory; the certificate bundles on disk are encrypted to its key.
+- **An edge sees its visitors' traffic in plaintext**, like any ingress node (ADR-080). An edge in another country is another machine, in another jurisdiction, holding those private keys.
+- **The cache is a shared cache.** It never stores a response with `Set-Cookie`, `private`, or to a request with `Authorization`; it never serves a host that has a sign-in gate; lookups come after Shield and the gate, so a blocked visitor is not answered from the cache. The key includes the host, so one tenant's response is never served for another's.
+- **Cache poisoning.** Only headers the key includes vary the response (`Accept-Encoding`); a response with any other `Vary` is not stored. The request path and query are part of the key as received.
+- **Pre-warm** is answered only for an edge node that takes direct traffic and only for a deployment that is live now. It returns paths and sizes (no content) of assets that are public by definition, and the node fetches them from the backend it already routes to. The node refuses a path that is not a plain absolute path.
+- **Fail-static** keeps a removed node serving until its removal reaches it or its lease ends (D4): up to seven days for a node that is cut off from the control plane at the moment it is removed, where it was five minutes. That is the price of ADR-080 D7. The lease is the control plane's to set, which is the lever to shorten it, and the agent never accepts more than 30 days or less than five minutes whatever it is sent.
+- **The scheduler exclusion is not a security boundary.** It keeps workloads off edges; an edge still has a container runtime if one is installed.
+
+## Scalability
+
+Hot path, per request on the ingress listener:
+
+- cache lookup: one lock-free map read and an `Arc` clone of the body; no I/O, no allocation of the body;
+- counters: atomics;
+- store, refresh and pre-warm: off the request path, through bounded queues with `try_send` and a counted drop.
+
+Expected load: an edge on 1 vCPU serves cached assets at the listener's own request rate (the lookup is far cheaper than proxying). Memory bound: 64 MiB of bodies, plus the connection cap of D2. At saturation: new connections over the cap are dropped; stores and refreshes that cannot be queued are dropped and counted; requests are never queued.
+
+## Rollout
+
+| Phase | Scope | State |
+|---|---|---|
+| 1 | `temps.sh/role=edge`: label accepted, scheduler exclusion (replicas, builds, compose, plugin builds), legacy `role = "edge"` rows excluded | Built |
+| 2 | Listener keep-alive, HTTP/2, 4 KiB TLS records, `TCP_NODELAY` (D2) | Built |
+| 3 | Cache with deployment-keyed purge, `stale-while-revalidate`, `stale-if-error` (D3) | Built |
+| 4 | Deploy-time pre-warm (D3) | Built |
+| 5 | Fail-static lease (D4) | Built |
+| 6 | Per-project policies hold back only their project (D5) | Built |
+| 7 | Benchmark harness and real-run script (the benchmark section) | Built; the simulation is run, the real run is not |
+| 8 | Console: edges, regions, cache hit ratio, health | Built |
+| 9 | Disk tier; pre-dialled upstream pool; announce before flip; lease as a setting | Not built |
+| 10 | Global policies enforced on the ingress (D5 table); static sites and redirects in the snapshot | Not built |
+| 11 | Pingora engine on ingress nodes (D7); control-plane proxy `off` (D8); GeoDNS records through the DNS provider (D6); remove `temps-edge` | Not built |
+
+The "State" column is what this change contains; the report that accompanies it has the test and benchmark results.
+
+## Alternatives considered
+
+| Option | Why not |
+|---|---|
+| Extend `temps-edge` (give it backends, policies, a fixed registration) | Rejected in ADR-080 and again here: it would rebuild what the worker ingress already has, and keep two products. |
+| Put the cache in the control-plane proxy only | Caches in one region; does nothing for visitors elsewhere. |
+| Cache by file extension and path pattern, as `temps-edge` does | Freezes responses the app never said were cacheable. |
+| Purge by scanning for a deployment's entries | The deployment id in the key gives the same result with no scan and no race. |
+| Run the Pingora engine on edges first, then add the cache | Months before anything can be measured against the premise. |
+| Recommend the CDN in front and build nothing | The outcome if the kill criterion fails. The fixes in phases 1, 2, 5 and 6 stand on their own either way. |
+
+## Open questions
+
+1. Should the flip of a deployment wait for edges to report warm, and for how long?
+2. GeoDNS through the DNS provider API: which providers first, and what does Temps do for those without geo records?
+3. Rate-limit semantics with several ingress nodes (ADR-080's question 3), which decides whether global rate limiting can ever leave the cluster-wide list.
+4. Should the lease (D4) be per node rather than per cluster, so an edge in a less trusted location gets a shorter one?
