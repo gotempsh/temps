@@ -4,7 +4,8 @@
 //! The shared HTTP cache of an edge's public ingress (ADR-119 D3).
 //!
 //! It stores what an app declares cacheable for a shared cache
-//! ([`policy`]), keyed by host, deployment, path and encoding class. The
+//! ([`policy`]), keyed by scheme, host, deployment, path and encoding
+//! class. The
 //! deployment in the key is the purge: when a deployment goes live its host
 //! gets a new deployment id, and nothing stored for the old one can be
 //! reached again.
@@ -16,12 +17,15 @@
 //! deployment all happen off the request path: a store runs when the
 //! response body the client is already receiving ends, and refreshes go
 //! through a bounded queue with `try_send`, dropped and counted when it is
-//! full. Memory is bounded by the weight of the stored bodies.
+//! full. Memory is bounded by the weight of the stored bodies, plus
+//! [`COPY_BUDGET_BYTES`] for the copies being taken of responses on their
+//! way to a client; a response that does not fit that budget is passed on
+//! uncopied and counted.
 
 pub mod policy;
 pub mod prewarm;
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -41,6 +45,13 @@ pub use policy::{EncodingClass, Lifetime, NotStored};
 pub const DEFAULT_MEMORY_BYTES: u64 = 64 * 1024 * 1024;
 /// Largest body stored. A larger response is streamed through uncached.
 pub const MAX_OBJECT_BYTES: usize = 8 * 1024 * 1024;
+/// Bytes held by copies of responses that are still on their way to a
+/// client, across every connection. A copy lives outside the stored bodies
+/// until its response ends, and a slow client keeps it there, so without a
+/// limit many concurrent first requests could each hold [`MAX_OBJECT_BYTES`].
+/// A response that does not fit is passed on uncopied; a later request for
+/// it fills the cache instead.
+pub const COPY_BUDGET_BYTES: usize = 32 * 1024 * 1024;
 /// Stale entries waiting for a background refresh. A refresh that does not
 /// fit is dropped and counted; the next request for that entry asks again.
 const REFRESH_QUEUE: usize = 256;
@@ -52,6 +63,42 @@ const FILL_TIMEOUT: Duration = Duration::from_secs(30);
 /// Response header that says what the cache did with a request.
 pub const CACHE_STATUS_HEADER: HeaderName = HeaderName::from_static("x-temps-cache");
 
+/// The scheme a visitor reached the listener with. Part of the key: the
+/// app is told the scheme (`X-Forwarded-Proto`) and may answer differently
+/// for each, with absolute links or a redirect, so what it said to one is
+/// never served to the other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Scheme {
+    Http,
+    Https,
+}
+
+impl Scheme {
+    /// The scheme of a listener, from the `X-Forwarded-Proto` it sends.
+    pub fn of_listener(forwarded_proto: &str) -> Self {
+        if forwarded_proto.eq_ignore_ascii_case("https") {
+            Scheme::Https
+        } else {
+            Scheme::Http
+        }
+    }
+
+    /// The value of `X-Forwarded-Proto` for this scheme.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Scheme::Http => "http",
+            Scheme::Https => "https",
+        }
+    }
+
+    fn key_char(self) -> char {
+        match self {
+            Scheme::Http => 'p',
+            Scheme::Https => 's',
+        }
+    }
+}
+
 /// The key of one stored response.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey(String);
@@ -61,12 +108,14 @@ impl CacheKey {
     /// `path_and_query` the request target as received. A route without a
     /// deployment (`None`) shares key space `0`.
     pub fn new(
+        scheme: Scheme,
         host: &str,
         deployment_id: Option<i32>,
         path_and_query: &str,
         class: EncodingClass,
     ) -> Self {
         let mut key = String::with_capacity(host.len() + path_and_query.len() + 16);
+        key.push(scheme.key_char());
         key.push(class.key_char());
         key.push_str(&deployment_id.unwrap_or(0).to_string());
         key.push('\n');
@@ -100,29 +149,21 @@ impl StoredResponse {
         u32::try_from(self.body.len() + headers + key.len() + 128).unwrap_or(u32::MAX)
     }
 
+    /// How old the response is (RFC 9111 §4.2.3): the age it arrived with
+    /// plus the time it has been held here. Freshness is decided on it and
+    /// the `Age` header carries it, so a cache further down never takes the
+    /// response for younger than the app's own caches said it was.
     fn age(&self) -> Duration {
-        self.stored_at.elapsed()
+        self.lifetime.age.saturating_add(self.stored_at.elapsed())
     }
 
     fn freshness(&self) -> Option<Freshness> {
-        let age = self.age();
-        let fresh = self.lifetime.fresh;
-        let revalidate = fresh.saturating_add(self.lifetime.stale_while_revalidate);
-        let error = revalidate.saturating_add(self.lifetime.stale_if_error);
-        if age < fresh {
-            Some(Freshness::Fresh)
-        } else if age < revalidate {
-            Some(Freshness::StaleWhileRevalidate)
-        } else if age < error {
-            Some(Freshness::StaleIfError)
-        } else {
-            None
-        }
+        self.lifetime.freshness_at(self.age())
     }
 
     /// The response a client gets from this entry: `304` with no body when
     /// its `If-None-Match` names the stored `ETag`, the stored response
-    /// otherwise. `Age` says how long the edge has held it.
+    /// otherwise. `Age` says how old the response is.
     pub fn respond(&self, request_headers: &HeaderMap, status: CacheStatus) -> Response {
         let not_modified = policy::if_none_match_satisfied(request_headers, self.etag.as_deref());
         let mut response = Response::new(if not_modified {
@@ -195,6 +236,8 @@ pub struct Found {
 /// or a deployment's asset to pre-warm.
 #[derive(Debug, Clone)]
 pub struct FillJob {
+    /// The scheme the app is told, and the key the result is stored under.
+    pub scheme: Scheme,
     pub host: String,
     pub deployment_id: Option<i32>,
     pub path_and_query: String,
@@ -208,6 +251,7 @@ pub struct FillJob {
 
 impl FillJob {
     pub fn new(
+        scheme: Scheme,
         host: &str,
         deployment_id: Option<i32>,
         path_and_query: &str,
@@ -215,6 +259,7 @@ impl FillJob {
         backends: Vec<String>,
     ) -> Self {
         Self {
+            scheme,
             host: host.to_string(),
             deployment_id,
             path_and_query: path_and_query.to_string(),
@@ -226,6 +271,7 @@ impl FillJob {
 
     fn key(&self) -> CacheKey {
         CacheKey::new(
+            self.scheme,
             &self.host,
             self.deployment_id,
             &self.path_and_query,
@@ -255,6 +301,7 @@ struct Counters {
     stored: AtomicU64,
     not_stored: AtomicU64,
     too_large: AtomicU64,
+    copies_skipped: AtomicU64,
     refresh_dropped: AtomicU64,
     prewarmed: AtomicU64,
     prewarm_failed: AtomicU64,
@@ -276,6 +323,9 @@ pub struct CacheStats {
     pub not_stored: u64,
     /// Responses larger than the object limit.
     pub too_large: u64,
+    /// Cacheable responses passed on without a copy because the copies
+    /// already being taken used the whole copy budget.
+    pub copies_skipped: u64,
     /// Refreshes dropped because the refresh queue was full.
     pub refresh_dropped: u64,
     /// Assets stored by deploy-time pre-warming.
@@ -293,12 +343,23 @@ pub struct EdgeCache {
     capacity_bytes: u64,
     counters: Counters,
     refresh: mpsc::Sender<FillJob>,
+    /// Bytes reserved by copies in flight, never above `copy_budget`.
+    copying: AtomicUsize,
+    copy_budget: usize,
 }
 
 impl EdgeCache {
     /// A cache holding at most `capacity_bytes` of responses, and the
     /// receiving end of its refresh queue for [`run_refresh_worker`].
     pub fn new(capacity_bytes: u64) -> (Arc<Self>, mpsc::Receiver<FillJob>) {
+        Self::with_copy_budget(capacity_bytes, COPY_BUDGET_BYTES)
+    }
+
+    /// [`EdgeCache::new`] with another limit on the copies in flight.
+    pub fn with_copy_budget(
+        capacity_bytes: u64,
+        copy_budget: usize,
+    ) -> (Arc<Self>, mpsc::Receiver<FillJob>) {
         let (refresh, jobs) = mpsc::channel(REFRESH_QUEUE);
         let entries = moka::future::Cache::builder()
             .max_capacity(capacity_bytes)
@@ -310,6 +371,8 @@ impl EdgeCache {
                 capacity_bytes,
                 counters: Counters::default(),
                 refresh,
+                copying: AtomicUsize::new(0),
+                copy_budget,
             }),
             jobs,
         )
@@ -366,6 +429,33 @@ impl EdgeCache {
         self.counters.stored.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Remove `stale` from the cache, unless `key` holds something else by
+    /// now: a copy another request stored in the meantime stays.
+    pub async fn retire(&self, key: &CacheKey, stale: &Arc<StoredResponse>) {
+        use moka::ops::compute::Op;
+        self.entries
+            .entry_by_ref(key.0.as_str())
+            .and_compute_with(|current| {
+                let op = match current {
+                    Some(entry) if Arc::ptr_eq(entry.value(), stale) => Op::Remove,
+                    _ => Op::Nop,
+                };
+                std::future::ready(op)
+            })
+            .await;
+    }
+
+    /// Take `bytes` more of the copy budget. `false` when they do not fit.
+    fn reserve_copy(&self, bytes: usize) -> bool {
+        self.copying
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |in_use| {
+                in_use
+                    .checked_add(bytes)
+                    .filter(|total| *total <= self.copy_budget)
+            })
+            .is_ok()
+    }
+
     /// Ask for one background refresh of a stale entry. Returns whether it
     /// was queued; an entry already being refreshed, or a full queue, is not.
     pub fn request_refresh(&self, mut job: FillJob, stale: &Arc<StoredResponse>) -> bool {
@@ -381,6 +471,36 @@ impl EdgeCache {
             return false;
         }
         true
+    }
+
+    /// [`EdgeCache::observe`] for a request that found `stale` stored and
+    /// asked the app anyway. An answer this cache may not keep (`private`
+    /// now, another status, too large) means the app no longer offers the
+    /// stored copy, so it is retired rather than left to answer for a later
+    /// failure. `304` says the copy is still right and leaves it alone.
+    pub async fn observe_replacing(
+        self: &Arc<Self>,
+        key: CacheKey,
+        class: EncodingClass,
+        response: Response,
+        stale: Option<&Arc<StoredResponse>>,
+    ) -> Response {
+        if let Some(stale) = stale {
+            let too_large = response
+                .headers()
+                .get(header::CONTENT_LENGTH)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.parse::<usize>().ok())
+                .is_some_and(|length| length > MAX_OBJECT_BYTES);
+            let kept = response.status() == StatusCode::NOT_MODIFIED
+                || (!too_large
+                    && policy::response_lifetime(response.status(), response.headers(), class)
+                        .is_ok());
+            if !kept {
+                self.retire(&key, stale).await;
+            }
+        }
+        self.observe(key, class, response)
     }
 
     /// Pass a backend's response on to the client, storing a copy when the
@@ -412,6 +532,16 @@ impl EdgeCache {
             self.counters.too_large.fetch_add(1, Ordering::Relaxed);
             return Response::from_parts(parts, body);
         }
+        // A declared length is reserved whole before anything is
+        // allocated; an undeclared one as the body arrives.
+        let mut reserved = Reservation {
+            cache: Arc::clone(self),
+            bytes: 0,
+        };
+        if !reserved.grow(declared.unwrap_or(0)) {
+            self.counters.copies_skipped.fetch_add(1, Ordering::Relaxed);
+            return Response::from_parts(parts, body);
+        }
         let copy = Copy {
             cache: Arc::clone(self),
             key,
@@ -419,6 +549,7 @@ impl EdgeCache {
             lifetime,
             declared,
             collected: BytesMut::with_capacity(declared.unwrap_or(0)),
+            reserved,
             abandoned: false,
         };
         let stream = futures::stream::unfold(
@@ -466,6 +597,7 @@ impl EdgeCache {
             stored: load(&self.counters.stored),
             not_stored: load(&self.counters.not_stored),
             too_large: load(&self.counters.too_large),
+            copies_skipped: load(&self.counters.copies_skipped),
             refresh_dropped: load(&self.counters.refresh_dropped),
             prewarmed: load(&self.counters.prewarmed),
             prewarm_failed: load(&self.counters.prewarm_failed),
@@ -486,6 +618,13 @@ impl EdgeCache {
     pub async fn fill(&self, client: &reqwest::Client, job: &FillJob) -> FillOutcome {
         let outcome = self.fetch_and_store(client, job).await;
         if let Some(stale) = &job.refreshes {
+            // The app answered with something this cache may not keep: it
+            // no longer offers the stale copy, which must not go on being
+            // served while "refreshing". An app that could not answer
+            // (`Unreachable`) leaves it for its stale windows.
+            if matches!(outcome, FillOutcome::NotStored(_) | FillOutcome::TooLarge) {
+                self.retire(&job.key(), stale).await;
+            }
             // On success the entry was replaced; on failure this lets a
             // later request ask for the refresh again.
             stale.refreshing.store(false, Ordering::Release);
@@ -501,7 +640,7 @@ impl EdgeCache {
                 .timeout(FILL_TIMEOUT)
                 .header(header::HOST, &job.host)
                 .header("x-forwarded-host", &job.host)
-                .header("x-forwarded-proto", "https")
+                .header("x-forwarded-proto", job.scheme.as_str())
                 .header(header::USER_AGENT, "temps-edge-cache");
             if let Some(accept) = job.class.upstream_accept_encoding() {
                 request = request.header(header::ACCEPT_ENCODING, accept);
@@ -519,7 +658,10 @@ impl EdgeCache {
                 }
             };
             let status = response.status();
-            if matches!(status.as_u16(), 502..=504) {
+            // The statuses a stored response may stand in for (RFC 5861
+            // §4), as on the request path: a failing backend, not an
+            // answer.
+            if matches!(status.as_u16(), 500 | 502 | 503 | 504) {
                 continue;
             }
             let mut headers = HeaderMap::new();
@@ -568,6 +710,42 @@ impl EdgeCache {
     }
 }
 
+/// A share of the copy budget, given back when dropped: when the copy is
+/// stored (the stored bodies' own limit takes over), abandoned, or its
+/// response is dropped unfinished.
+struct Reservation {
+    cache: Arc<EdgeCache>,
+    bytes: usize,
+}
+
+impl Reservation {
+    /// Reserve `more` bytes on top of what is held. `false`, holding what
+    /// it held, when the budget has no room for them.
+    fn grow(&mut self, more: usize) -> bool {
+        if more == 0 {
+            return true;
+        }
+        if !self.cache.reserve_copy(more) {
+            return false;
+        }
+        self.bytes += more;
+        true
+    }
+
+    fn release(&mut self) {
+        if self.bytes > 0 {
+            self.cache.copying.fetch_sub(self.bytes, Ordering::AcqRel);
+            self.bytes = 0;
+        }
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
 /// The copy of a response body taken while the client receives it.
 struct Copy {
     cache: Arc<EdgeCache>,
@@ -577,6 +755,9 @@ struct Copy {
     /// The `Content-Length` the response declared, if it declared one.
     declared: Option<usize>,
     collected: BytesMut,
+    /// The budget held for `collected`: the declared length, or what has
+    /// arrived so far.
+    reserved: Reservation,
     abandoned: bool,
 }
 
@@ -590,18 +771,34 @@ impl Copy {
         if self.abandoned {
             return;
         }
-        if self.collected.len() + chunk.len() > MAX_OBJECT_BYTES {
+        let length = self.collected.len() + chunk.len();
+        if length > MAX_OBJECT_BYTES {
             // Larger than it declared, or it declared nothing: stop
             // copying and free what was collected.
-            self.abandoned = true;
-            self.collected = BytesMut::new();
+            self.abandon();
             self.cache
                 .counters
                 .too_large
                 .fetch_add(1, Ordering::Relaxed);
             return;
         }
+        // Past what is reserved: an undeclared length, or more than was
+        // declared.
+        if length > self.reserved.bytes && !self.reserved.grow(length - self.reserved.bytes) {
+            self.abandon();
+            self.cache
+                .counters
+                .copies_skipped
+                .fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         self.collected.extend_from_slice(chunk);
+    }
+
+    fn abandon(&mut self) {
+        self.abandoned = true;
+        self.collected = BytesMut::new();
+        self.reserved.release();
     }
 
     async fn finish(self) {

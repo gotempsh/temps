@@ -25,7 +25,7 @@ use temps_core::worker_ingress::{
 use tokio::sync::Notify;
 use tracing::{debug, info, warn};
 
-use super::{EdgeCache, EncodingClass, FillJob, FillOutcome, FILL_CONCURRENCY};
+use super::{EdgeCache, EncodingClass, FillJob, FillOutcome, Scheme, FILL_CONCURRENCY};
 use crate::route_store::SharedRouteStore;
 
 /// How often the routes are compared with what was warmed when no snapshot
@@ -179,6 +179,8 @@ pub async fn warm(
         .into_iter()
         .map(|path| {
             FillJob::new(
+                // What visitors use; the plain listener fills on demand.
+                Scheme::Https,
                 &target.host,
                 Some(target.deployment_id),
                 path,

@@ -12,8 +12,11 @@ use std::time::Duration;
 use axum::http::{header, HeaderMap, Method, StatusCode};
 
 /// `stale-if-error` when the app gives none and does not forbid stale
-/// responses: how long a stored copy may answer for a backend that cannot
-/// be reached.
+/// responses: how long past its lifetime a stored copy may answer for a
+/// backend that cannot be reached. Never applied to a response whose
+/// lifetime comes from `s-maxage`: that directive carries the meaning of
+/// `proxy-revalidate` (RFC 9111 §5.2.2.10), so such a response is served
+/// stale only as far as the app says so itself.
 pub const DEFAULT_STALE_IF_ERROR: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Longest freshness, `stale-while-revalidate` or `stale-if-error` taken
@@ -128,19 +131,41 @@ pub enum NotStored {
     Varies,
     /// A `Content-Encoding` the request's class does not admit.
     Encoding,
-    /// Already as old as its lifetime, with no stale window.
+    /// Already past its lifetime and any `stale-while-revalidate` window.
     Expired,
 }
 
-/// How long a stored response may be used.
+/// How long a stored response may be used. Every duration is measured on
+/// the response's age (RFC 9111 §4.2.3): the time since the app produced
+/// it, not since this cache received it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Lifetime {
-    /// Served as fresh for this long from now.
+    /// Fresh until it is this old.
     pub fresh: Duration,
-    /// After that, served stale while one background fetch refreshes it.
+    /// For this long past `fresh`, served stale while one background fetch
+    /// refreshes it.
     pub stale_while_revalidate: Duration,
-    /// After that, served only when the backend cannot answer.
+    /// For this long past `fresh` (RFC 5861 §4: both windows start when
+    /// the response goes stale), served when the backend cannot answer.
     pub stale_if_error: Duration,
+    /// How old the response already was when it arrived: its `Age`.
+    pub age: Duration,
+}
+
+impl Lifetime {
+    /// Where a response of this lifetime is at `age`, `None` once no
+    /// window covers it.
+    pub fn freshness_at(&self, age: Duration) -> Option<super::Freshness> {
+        if age < self.fresh {
+            Some(super::Freshness::Fresh)
+        } else if age < self.fresh.saturating_add(self.stale_while_revalidate) {
+            Some(super::Freshness::StaleWhileRevalidate)
+        } else if age < self.fresh.saturating_add(self.stale_if_error) {
+            Some(super::Freshness::StaleIfError)
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -161,6 +186,28 @@ fn seconds(value: Option<&str>) -> Option<u64> {
         .map(|value| value.min(MAX_LIFETIME_SECS))
 }
 
+/// The members of a comma-separated header value. A comma inside a quoted
+/// string (RFC 9110 §5.6.4, with `\` escapes) belongs to its member, so
+/// the text of a quoted argument is never read as a directive of its own.
+fn split_list(value: &str) -> impl Iterator<Item = &str> {
+    let mut members = Vec::new();
+    let (mut start, mut quoted, mut escaped) = (0, false, false);
+    for (index, byte) in value.bytes().enumerate() {
+        if escaped {
+            escaped = false;
+        } else if quoted && byte == b'\\' {
+            escaped = true;
+        } else if byte == b'"' {
+            quoted = !quoted;
+        } else if byte == b',' && !quoted {
+            members.push(&value[start..index]);
+            start = index + 1;
+        }
+    }
+    members.push(&value[start..]);
+    members.into_iter()
+}
+
 fn directives(headers: &HeaderMap) -> Directives {
     let mut found = Directives::default();
     for value in headers.get_all(header::CACHE_CONTROL) {
@@ -169,7 +216,7 @@ fn directives(headers: &HeaderMap) -> Directives {
             found.forbidden = true;
             continue;
         };
-        for directive in value.split(',') {
+        for directive in split_list(value) {
             let (name, argument) = match directive.split_once('=') {
                 Some((name, argument)) => (name, Some(argument)),
                 None => (directive, None),
@@ -232,24 +279,31 @@ pub fn response_lifetime(
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.trim().parse::<u64>().ok())
         .unwrap_or(0);
-    let fresh = lifetime.saturating_sub(age);
     let (stale_while_revalidate, stale_if_error) = if found.no_stale {
         (0, 0)
     } else {
+        // `s-maxage` means `proxy-revalidate`: no stale answer the app did
+        // not ask for by name.
+        let default_if_error = if found.s_maxage.is_some() {
+            0
+        } else {
+            DEFAULT_STALE_IF_ERROR.as_secs()
+        };
         (
             found.stale_while_revalidate.unwrap_or(0),
-            found
-                .stale_if_error
-                .unwrap_or(DEFAULT_STALE_IF_ERROR.as_secs()),
+            found.stale_if_error.unwrap_or(default_if_error),
         )
     };
-    if fresh == 0 && stale_while_revalidate == 0 {
+    // Nothing a visitor could be served without asking the backend first:
+    // not worth the memory.
+    if age >= lifetime.saturating_add(stale_while_revalidate) {
         return Err(NotStored::Expired);
     }
     Ok(Lifetime {
-        fresh: Duration::from_secs(fresh),
+        fresh: Duration::from_secs(lifetime),
         stale_while_revalidate: Duration::from_secs(stale_while_revalidate),
         stale_if_error: Duration::from_secs(stale_if_error),
+        age: Duration::from_secs(age),
     })
 }
 
@@ -394,21 +448,129 @@ mod tests {
     }
 
     #[test]
-    fn age_is_taken_off_the_lifetime() {
+    fn the_age_on_arrival_counts_against_the_lifetime() {
+        use crate::edge_cache::Freshness;
         let stored = lifetime(&[("cache-control", "s-maxage=60"), ("age", "45")]).unwrap();
-        assert_eq!(stored.fresh, Duration::from_secs(15));
+        assert_eq!(stored.fresh, Duration::from_secs(60));
+        assert_eq!(stored.age, Duration::from_secs(45));
+        // Fresh for the fifteen seconds it has left, not for sixty more.
+        assert_eq!(
+            stored.freshness_at(Duration::from_secs(59)),
+            Some(Freshness::Fresh)
+        );
+        assert_eq!(stored.freshness_at(Duration::from_secs(60)), None);
         assert_eq!(
             lifetime(&[("cache-control", "s-maxage=60"), ("age", "60")]),
             Err(NotStored::Expired)
         );
-        // Already stale, but the app allows serving it while refreshing.
+        // Already stale, but the app allows serving it while refreshing,
+        // for what is left of that window.
         let stale = lifetime(&[
             ("cache-control", "s-maxage=60, stale-while-revalidate=300"),
             ("age", "90"),
         ])
         .unwrap();
-        assert_eq!(stale.fresh, Duration::ZERO);
-        assert_eq!(stale.stale_while_revalidate, Duration::from_secs(300));
+        assert_eq!(
+            stale.freshness_at(stale.age),
+            Some(Freshness::StaleWhileRevalidate)
+        );
+        assert_eq!(stale.freshness_at(Duration::from_secs(360)), None);
+        // Past that window too: nothing to serve without asking first.
+        assert_eq!(
+            lifetime(&[
+                ("cache-control", "s-maxage=60, stale-while-revalidate=300"),
+                ("age", "360"),
+            ]),
+            Err(NotStored::Expired)
+        );
+    }
+
+    /// RFC 5861: both stale windows start when the response goes stale.
+    /// `stale-if-error=60` never means "sixty seconds after the
+    /// revalidation window".
+    #[test]
+    fn both_stale_windows_start_when_the_response_goes_stale() {
+        use crate::edge_cache::Freshness;
+        let stored = lifetime(&[(
+            "cache-control",
+            "public, max-age=10, stale-while-revalidate=30, stale-if-error=60",
+        )])
+        .unwrap();
+        let at = |seconds| stored.freshness_at(Duration::from_secs(seconds));
+        assert_eq!(at(9), Some(Freshness::Fresh));
+        assert_eq!(at(10), Some(Freshness::StaleWhileRevalidate));
+        assert_eq!(at(39), Some(Freshness::StaleWhileRevalidate));
+        assert_eq!(at(40), Some(Freshness::StaleIfError));
+        assert_eq!(at(69), Some(Freshness::StaleIfError));
+        assert_eq!(at(70), None, "sixty seconds stale is the limit, not ninety");
+        assert_eq!(at(85), None);
+    }
+
+    /// `s-maxage` carries the meaning of `proxy-revalidate`: without a
+    /// stale directive of its own, such a response is never served stale.
+    #[test]
+    fn s_maxage_gets_no_stale_window_it_did_not_ask_for() {
+        use crate::edge_cache::Freshness;
+        let bare = lifetime(&[("cache-control", "s-maxage=60")]).unwrap();
+        assert_eq!(bare.stale_if_error, Duration::ZERO);
+        assert_eq!(
+            bare.freshness_at(Duration::from_secs(59)),
+            Some(Freshness::Fresh)
+        );
+        assert_eq!(bare.freshness_at(Duration::from_secs(60)), None);
+        // Also with `public, max-age` next to it: `s-maxage` is the one
+        // that applies here.
+        let both = lifetime(&[("cache-control", "public, max-age=600, s-maxage=60")]).unwrap();
+        assert_eq!(both.stale_if_error, Duration::ZERO);
+        // What the app asks for by name is honoured.
+        let asked = lifetime(&[("cache-control", "s-maxage=60, stale-if-error=300")]).unwrap();
+        assert_eq!(asked.stale_if_error, Duration::from_secs(300));
+        // And `public, max-age` keeps the default.
+        let public = lifetime(&[("cache-control", "public, max-age=60")]).unwrap();
+        assert_eq!(public.stale_if_error, DEFAULT_STALE_IF_ERROR);
+    }
+
+    /// A comma inside a quoted argument does not end the directive, so the
+    /// text of an extension is never read as permission to store.
+    #[test]
+    fn quoted_text_is_not_read_as_a_directive() {
+        for value in [
+            r#"note="a, public, max-age=600""#,
+            r#"note="a, s-maxage=600""#,
+            r#"note="an \" escaped quote, s-maxage=600""#,
+            r#"max-age=5, note="x, public""#,
+        ] {
+            assert_eq!(
+                lifetime(&[("cache-control", value)]),
+                Err(NotStored::NoSharedLifetime),
+                "{value}"
+            );
+        }
+        // Directives around a quoted argument still count.
+        let stored = lifetime(&[(
+            "cache-control",
+            r#"public, note="a, no-store, private", max-age=600"#,
+        )])
+        .unwrap();
+        assert_eq!(stored.fresh, Duration::from_secs(600));
+        assert_eq!(
+            lifetime(&[(
+                "cache-control",
+                r#"public, max-age=600, note="a, b", no-store"#
+            )]),
+            Err(NotStored::Forbidden)
+        );
+        // A quoted number is still a number.
+        assert_eq!(
+            lifetime(&[("cache-control", r#"s-maxage="60""#)])
+                .unwrap()
+                .fresh,
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            split_list(r#"a, b="c, d", e"#).collect::<Vec<_>>(),
+            ["a", r#" b="c, d""#, " e"]
+        );
     }
 
     #[test]

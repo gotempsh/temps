@@ -16,6 +16,7 @@ fn lifetime(fresh: Duration, revalidate: Duration, error: Duration) -> Lifetime 
         fresh,
         stale_while_revalidate: revalidate,
         stale_if_error: error,
+        age: Duration::ZERO,
     }
 }
 
@@ -35,7 +36,13 @@ fn headers(pairs: &[(&'static str, &'static str)]) -> HeaderMap {
 }
 
 fn key(host: &str, deployment: i32, path: &str) -> CacheKey {
-    CacheKey::new(host, Some(deployment), path, EncodingClass::BROWSER)
+    CacheKey::new(
+        Scheme::Https,
+        host,
+        Some(deployment),
+        path,
+        EncodingClass::BROWSER,
+    )
 }
 
 async fn body_of(response: Response) -> Bytes {
@@ -109,7 +116,7 @@ async fn each_encoding_class_has_its_own_copy() {
     let (cache, _jobs) = EdgeCache::new(DEFAULT_MEMORY_BYTES);
     cache
         .store(
-            CacheKey::new("app.example.test", Some(1), "/a.js", EncodingClass::BROWSER),
+            key("app.example.test", 1, "/a.js"),
             headers(&[("content-encoding", "br")]),
             Bytes::from_static(b"compressed"),
             fresh(),
@@ -117,6 +124,7 @@ async fn each_encoding_class_has_its_own_copy() {
         .await;
 
     let plain = CacheKey::new(
+        Scheme::Https,
         "app.example.test",
         Some(1),
         "/a.js",
@@ -428,6 +436,7 @@ async fn stale_entry(cache: &EdgeCache, path: &str) -> Arc<StoredResponse> {
 
 fn job(path: &str, backends: Vec<String>) -> FillJob {
     FillJob::new(
+        Scheme::Https,
         "app.example.test",
         Some(1),
         path,
@@ -531,6 +540,15 @@ async fn start_backend() -> (SocketAddr, Backend) {
                 move |state: State<Backend>, request_headers: HeaderMap| async move {
                     record(state, request_headers);
                     StatusCode::BAD_GATEWAY
+                },
+            ),
+        )
+        .route(
+            "/failing",
+            get(
+                move |state: State<Backend>, request_headers: HeaderMap| async move {
+                    record(state, request_headers);
+                    StatusCode::INTERNAL_SERVER_ERROR
                 },
             ),
         )
@@ -709,6 +727,320 @@ async fn a_failed_refresh_keeps_the_stale_copy_and_can_be_asked_again() {
     assert!(cache.request_refresh(job("/a.js", vec![dead.to_string()]), &stale));
 }
 
+/// The app answered the refresh, with something for one visitor only: the
+/// copy it once offered every visitor is gone, not served for the rest of
+/// its stale window.
+#[tokio::test]
+async fn a_refresh_the_app_answers_with_something_uncacheable_retires_the_stale_copy() {
+    let (address, _backend) = start_backend().await;
+    let client = reqwest::Client::new();
+    // `private` now, gone (404), and grown past the object limit.
+    for path in ["/account", "/missing", "/big.bin"] {
+        let (cache, mut jobs) = EdgeCache::new(DEFAULT_MEMORY_BYTES);
+        let stale = stale_entry(&cache, path).await;
+        assert!(cache.request_refresh(job(path, vec![address.to_string()]), &stale));
+        let queued = jobs.recv().await.expect("queued");
+
+        let outcome = cache.fill(&client, &queued).await;
+
+        assert!(
+            matches!(outcome, FillOutcome::NotStored(_) | FillOutcome::TooLarge),
+            "{path}: {outcome:?}"
+        );
+        assert!(
+            cache
+                .find(&key("app.example.test", 1, path))
+                .await
+                .is_none(),
+            "{path}: the stale copy is still served"
+        );
+    }
+}
+
+/// An app that fails is not an app that answered: the stale copy stays for
+/// its stale windows, on `500` as on a gateway error.
+#[tokio::test]
+async fn a_refresh_the_app_fails_keeps_the_stale_copy() {
+    let (address, backend) = start_backend().await;
+    let (cache, mut jobs) = EdgeCache::new(DEFAULT_MEMORY_BYTES);
+    for path in ["/failing", "/down"] {
+        let stale = stale_entry(&cache, path).await;
+        assert!(cache.request_refresh(job(path, vec![address.to_string()]), &stale));
+        let queued = jobs.recv().await.expect("queued");
+
+        assert_eq!(
+            cache.fill(&reqwest::Client::new(), &queued).await,
+            FillOutcome::Unreachable,
+            "{path}"
+        );
+        let found = cache
+            .find(&key("app.example.test", 1, path))
+            .await
+            .expect("still stored");
+        assert_eq!(found.freshness, Freshness::StaleWhileRevalidate, "{path}");
+    }
+    assert_eq!(backend.requests.load(Ordering::SeqCst), 2);
+}
+
+/// A refresh that retires its entry leaves alone what another request
+/// stored under the same key in the meantime.
+#[tokio::test]
+async fn retiring_a_stale_copy_leaves_a_newer_one() {
+    let (address, _backend) = start_backend().await;
+    let (cache, mut jobs) = EdgeCache::new(DEFAULT_MEMORY_BYTES);
+    let stale = stale_entry(&cache, "/account").await;
+    assert!(cache.request_refresh(job("/account", vec![address.to_string()]), &stale));
+    let queued = jobs.recv().await.expect("queued");
+    let key = key("app.example.test", 1, "/account");
+    cache
+        .store(
+            key.clone(),
+            HeaderMap::new(),
+            Bytes::from_static(b"newer"),
+            fresh(),
+        )
+        .await;
+
+    assert_eq!(
+        cache.fill(&reqwest::Client::new(), &queued).await,
+        FillOutcome::NotStored(NotStored::Forbidden)
+    );
+
+    let found = cache.find(&key).await.expect("the newer copy stays");
+    let served = found.response.respond(&HeaderMap::new(), CacheStatus::Hit);
+    assert_eq!(body_of(served).await, "newer");
+}
+
+/// The same on the request path: a request that found a copy only good for
+/// a failing backend asked the app, and the app's answer decides.
+#[tokio::test]
+async fn an_answer_on_the_request_path_retires_the_copy_it_does_not_replace() {
+    let (cache, _jobs) = EdgeCache::new(DEFAULT_MEMORY_BYTES);
+    let answer = |status: StatusCode, cache_control: &'static str| {
+        let mut response = Response::new(Body::from("now"));
+        *response.status_mut() = status;
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static(cache_control),
+        );
+        response
+    };
+    let cases = [
+        // (path, the app's answer, whether the old copy is still there)
+        ("/private", answer(StatusCode::OK, "private"), false),
+        (
+            "/gone",
+            answer(StatusCode::NOT_FOUND, "public, max-age=600"),
+            false,
+        ),
+        // "Unchanged" keeps it.
+        (
+            "/same",
+            answer(StatusCode::NOT_MODIFIED, "public, max-age=600"),
+            true,
+        ),
+    ];
+    for (path, response, kept) in cases {
+        let stale = stale_entry(&cache, path).await;
+        let key = key("app.example.test", 1, path);
+        let response = cache
+            .observe_replacing(key.clone(), EncodingClass::BROWSER, response, Some(&stale))
+            .await;
+        body_of(response).await;
+        assert_eq!(cache.find(&key).await.is_some(), kept, "{path}");
+    }
+
+    // A cacheable answer replaces the copy once its body has gone out.
+    let stale = stale_entry(&cache, "/public").await;
+    let key = key("app.example.test", 1, "/public");
+    let response = cache
+        .observe_replacing(
+            key.clone(),
+            EncodingClass::BROWSER,
+            cacheable("now"),
+            Some(&stale),
+        )
+        .await;
+    assert!(cache.find(&key).await.is_some(), "kept until replaced");
+    body_of(response).await;
+    let found = cache.find(&key).await.expect("replaced");
+    assert_eq!(found.freshness, Freshness::Fresh);
+    let served = found.response.respond(&HeaderMap::new(), CacheStatus::Hit);
+    assert_eq!(body_of(served).await, "now");
+}
+
+/// A response that already spent time in a cache of the app's keeps that
+/// age here: it is fresh only for what is left, and a hit says how old it
+/// really is, so nothing further down keeps it longer than the app allowed.
+#[tokio::test]
+async fn the_age_a_response_arrived_with_is_kept() {
+    let (cache, _jobs) = EdgeCache::new(DEFAULT_MEMORY_BYTES);
+    let aged_key = key("app.example.test", 1, "/aged.js");
+    let mut response = Response::new(Body::from("aged"));
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=60"),
+    );
+    response
+        .headers_mut()
+        .insert(header::AGE, HeaderValue::from_static("45"));
+    body_of(cache.observe(aged_key.clone(), EncodingClass::BROWSER, response)).await;
+
+    let found = cache.find(&aged_key).await.expect("stored");
+    assert_eq!(found.freshness, Freshness::Fresh);
+    let served = found.response.respond(&HeaderMap::new(), CacheStatus::Hit);
+    let age: u64 = served.headers()[header::AGE]
+        .to_str()
+        .expect("readable")
+        .parse()
+        .expect("a number");
+    assert!((45..50).contains(&age), "Age: {age}");
+
+    // The same response, one second from the end of its lifetime, and one
+    // second past it with nothing but the stale-if-error window left.
+    let aged = |seconds: u64| Lifetime {
+        fresh: Duration::from_secs(60),
+        stale_while_revalidate: Duration::ZERO,
+        stale_if_error: HOUR,
+        age: Duration::from_secs(seconds),
+    };
+    for (path, arrived_at, expected) in [
+        ("/young", 0, Freshness::Fresh),
+        ("/old", 61, Freshness::StaleIfError),
+    ] {
+        let key = key("app.example.test", 1, path);
+        cache
+            .store(
+                key.clone(),
+                HeaderMap::new(),
+                Bytes::from_static(b"x"),
+                aged(arrived_at),
+            )
+            .await;
+        assert_eq!(
+            cache.find(&key).await.map(|found| found.freshness),
+            Some(expected),
+            "{path}"
+        );
+    }
+}
+
+/// The app is told the scheme and may answer differently for each, so each
+/// listener has its own copies and a fill asks with its job's scheme.
+#[tokio::test]
+async fn each_scheme_has_its_own_copy() {
+    let (address, backend) = start_backend().await;
+    let (cache, _jobs) = EdgeCache::new(DEFAULT_MEMORY_BYTES);
+    let key_for = |scheme: Scheme| {
+        CacheKey::new(
+            scheme,
+            "app.example.test",
+            Some(1),
+            "/asset.js",
+            EncodingClass::BROWSER,
+        )
+    };
+    let job = FillJob::new(
+        Scheme::Http,
+        "app.example.test",
+        Some(1),
+        "/asset.js",
+        EncodingClass::BROWSER,
+        vec![address.to_string()],
+    );
+
+    assert_eq!(
+        cache.fill(&reqwest::Client::new(), &job).await,
+        FillOutcome::Stored
+    );
+
+    assert_eq!(backend.seen.lock()[0]["x-forwarded-proto"], "http");
+    assert!(cache.find(&key_for(Scheme::Http)).await.is_some());
+    assert!(
+        cache.find(&key_for(Scheme::Https)).await.is_none(),
+        "what the app said over http answered an https request"
+    );
+    assert_eq!(Scheme::of_listener("https"), Scheme::Https);
+    assert_eq!(Scheme::of_listener("http"), Scheme::Http);
+}
+
+/// A cacheable response of `length` bytes that declares its length and has
+/// not been read yet.
+fn unread(length: usize) -> Response {
+    let mut response = Response::new(Body::from(vec![1u8; length]));
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=600"),
+    );
+    response
+        .headers_mut()
+        .insert(header::CONTENT_LENGTH, HeaderValue::from(length));
+    response
+}
+
+/// Saturation: copies in flight share one budget. A response that does not
+/// fit reaches its client whole, uncopied and counted, and the budget comes
+/// back when a copy is stored or its response is dropped unread.
+#[tokio::test]
+async fn copies_in_flight_share_a_budget() {
+    let (cache, _jobs) = EdgeCache::with_copy_budget(DEFAULT_MEMORY_BYTES, 1000);
+    let path = |name: &str| key("app.example.test", 1, name);
+
+    // Two unread responses hold 600 + 300 of the 1000 bytes.
+    let first = cache.observe(path("/first"), EncodingClass::BROWSER, unread(600));
+    let second = cache.observe(path("/second"), EncodingClass::BROWSER, unread(300));
+    assert_eq!(cache.copying.load(Ordering::SeqCst), 900);
+
+    // A third of 200 does not fit: passed on whole, not copied, counted.
+    let third = cache.observe(path("/third"), EncodingClass::BROWSER, unread(200));
+    assert_eq!(third.headers()[CACHE_STATUS_HEADER], "MISS");
+    assert_eq!(body_of(third).await.len(), 200);
+    assert!(cache.find(&path("/third")).await.is_none());
+    assert_eq!(cache.stats().copies_skipped, 1);
+    assert_eq!(cache.copying.load(Ordering::SeqCst), 900);
+
+    // Stored: its bytes now count against the stored bodies, not the budget.
+    assert_eq!(body_of(first).await.len(), 600);
+    assert!(cache.find(&path("/first")).await.is_some());
+    assert_eq!(cache.copying.load(Ordering::SeqCst), 300);
+
+    // A client that goes away gives its share back too.
+    drop(second);
+    assert_eq!(cache.copying.load(Ordering::SeqCst), 0);
+    assert!(cache.find(&path("/second")).await.is_none());
+
+    // With room again, the response that was skipped is copied.
+    let again = cache.observe(path("/third"), EncodingClass::BROWSER, unread(200));
+    body_of(again).await;
+    assert!(cache.find(&path("/third")).await.is_some());
+    assert_eq!(cache.stats().copies_skipped, 1);
+    assert_eq!(cache.copying.load(Ordering::SeqCst), 0);
+}
+
+/// A body that does not declare its length reserves as it arrives, and
+/// stops being copied, not being delivered, when the budget runs out.
+#[tokio::test]
+async fn a_streamed_body_stops_being_copied_when_the_budget_runs_out() {
+    let (cache, _jobs) = EdgeCache::with_copy_budget(DEFAULT_MEMORY_BYTES, 1000);
+    let key = key("app.example.test", 1, "/stream.js");
+    let chunks: Vec<Result<Bytes, std::io::Error>> =
+        (0..5).map(|_| Ok(Bytes::from(vec![2u8; 300]))).collect();
+    let mut response = Response::new(Body::from_stream(futures::stream::iter(chunks)));
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=600"),
+    );
+
+    let response = cache.observe(key.clone(), EncodingClass::BROWSER, response);
+    assert_eq!(body_of(response).await.len(), 1500);
+
+    assert!(cache.find(&key).await.is_none());
+    let stats = cache.stats();
+    assert_eq!(stats.copies_skipped, 1);
+    assert_eq!(stats.too_large, 0);
+    assert_eq!(cache.copying.load(Ordering::SeqCst), 0);
+}
+
 mod prewarm {
     use super::*;
     use crate::edge_cache::prewarm::{pass, PassReport, PrewarmConfig, Warmed};
@@ -865,6 +1197,7 @@ mod prewarm {
         for host in ["app.example.test", "www.example.test"] {
             let found = cache
                 .find(&CacheKey::new(
+                    Scheme::Https,
                     host,
                     Some(41),
                     "/asset.js",

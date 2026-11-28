@@ -2228,14 +2228,32 @@ impl EdgeApp {
                     }
                 }),
             )
+            // Short-lived, and the app says a stale copy may stand in for
+            // it while it fails.
             .route(
                 "/short",
+                get({
+                    let app = Arc::clone(&app);
+                    move || async move {
+                        app.requests.fetch_add(1, Ordering::SeqCst);
+                        if app.down.load(Ordering::SeqCst) {
+                            return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+                        }
+                        ([(CACHE_CONTROL, "s-maxage=1, stale-if-error=600")], "short")
+                            .into_response()
+                    }
+                }),
+            )
+            // Short-lived and nothing more: `s-maxage` alone means it is
+            // revalidated once stale.
+            .route(
+                "/revalidated",
                 get(move || async move {
                     app.requests.fetch_add(1, Ordering::SeqCst);
                     if app.down.load(Ordering::SeqCst) {
                         return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
                     }
-                    ([(CACHE_CONTROL, "public, s-maxage=1")], "short").into_response()
+                    ([(CACHE_CONTROL, "s-maxage=1")], "revalidated").into_response()
                 }),
             )
     }
@@ -2463,6 +2481,7 @@ async fn test_edge_never_stores_a_private_response_or_answers_a_signed_request_f
 async fn test_edge_answers_from_a_stale_copy_while_the_app_is_failing() {
     let edge = EdgeHarness::start(true).await;
     assert_eq!(edge.fetch_until_stored("/short").await, "short");
+    assert_eq!(edge.fetch_until_stored("/revalidated").await, "revalidated");
 
     // Past its one second of freshness, with the app answering 503.
     tokio::time::sleep(Duration::from_millis(1200)).await;
@@ -2475,6 +2494,18 @@ async fn test_edge_answers_from_a_stale_copy_while_the_app_is_failing() {
         edge.reached_the_app(),
         reached + 1,
         "the app was asked first"
+    );
+
+    // `s-maxage` with no `stale-if-error` is never served stale: the app
+    // did not ask for it, and the visitor sees the failure.
+    let revalidated = edge.get("/revalidated").await;
+    assert_eq!(revalidated.status(), 503);
+    assert_ne!(
+        revalidated
+            .headers()
+            .get("x-temps-cache")
+            .and_then(|value| value.to_str().ok()),
+        Some("STALE-ERROR")
     );
 
     // Something never stored has nothing to fall back on.

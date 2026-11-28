@@ -988,8 +988,11 @@ async fn cached_or_forward(
     entry: &RouteEntry,
     mut req: Request,
 ) -> Response {
-    use crate::edge_cache::{CacheKey, CacheStatus, EncodingClass, FillJob, Freshness};
+    use crate::edge_cache::{CacheKey, CacheStatus, EncodingClass, FillJob, Freshness, Scheme};
 
+    // Each listener's own copies: the app is told the scheme and may answer
+    // differently for each.
+    let scheme = Scheme::of_listener(state.forwarded_proto);
     let class = EncodingClass::from_request(req.headers());
     let key = {
         let path_and_query = req
@@ -997,7 +1000,7 @@ async fn cached_or_forward(
             .path_and_query()
             .map(|pq| pq.as_str())
             .unwrap_or(req.uri().path());
-        CacheKey::new(host, entry.deployment_id, path_and_query, class)
+        CacheKey::new(scheme, host, entry.deployment_id, path_and_query, class)
     };
     let found = cache.find(&key).await;
     if let Some(found) = &found {
@@ -1015,6 +1018,7 @@ async fn cached_or_forward(
                         .unwrap_or(req.uri().path());
                     cache.request_refresh(
                         FillJob::new(
+                            scheme,
                             host,
                             entry.deployment_id,
                             path_and_query,
@@ -1069,9 +1073,17 @@ async fn cached_or_forward(
         if let (Some(found), Some(headers)) = (found, conditional) {
             return stale(found, &headers);
         }
+        // Nothing stored to stand in: the failure goes to the visitor.
+        cache.count(CacheStatus::Miss);
+        return cache.observe(key, class, response);
     }
     cache.count(CacheStatus::Miss);
-    cache.observe(key, class, response)
+    // The app answered: what it said replaces a copy stored earlier, also
+    // when its answer is one this cache may not keep.
+    let superseded = found.as_ref().map(|found| &found.response);
+    cache
+        .observe_replacing(key, class, response, superseded)
+        .await
 }
 
 /// Bind the public HTTP listener, accepting port zero for integration tests.
@@ -3212,8 +3224,19 @@ mod tests {
 
     const EDGE_HOST: &str = "app.example.test";
 
-    /// A router as an edge's public listener builds it, over one open route.
+    /// A router as an edge's HTTPS listener builds it, over one open route.
     fn edge_router(
+        dir: &tempfile::TempDir,
+        backends: &[SocketAddr],
+        cache: &Arc<crate::edge_cache::EdgeCache>,
+        connect_timeout: Duration,
+    ) -> axum::Router {
+        edge_listener("https", dir, backends, cache, connect_timeout)
+    }
+
+    /// The same for either of an edge's public listeners.
+    fn edge_listener(
+        forwarded_proto: &'static str,
         dir: &tempfile::TempDir,
         backends: &[SocketAddr],
         cache: &Arc<crate::edge_cache::EdgeCache>,
@@ -3246,7 +3269,7 @@ mod tests {
         router_with(
             store,
             RouterOptions {
-                forwarded_proto: "https",
+                forwarded_proto,
                 acme: None,
                 require_sni: false,
                 private_mode: false,
@@ -3265,6 +3288,7 @@ mod tests {
         cache
             .store(
                 crate::edge_cache::CacheKey::new(
+                    crate::edge_cache::Scheme::Https,
                     EDGE_HOST,
                     Some(1),
                     "/data.json",
@@ -3276,6 +3300,7 @@ mod tests {
                     fresh: Duration::ZERO,
                     stale_while_revalidate: Duration::ZERO,
                     stale_if_error: Duration::from_secs(3600),
+                    age: Duration::ZERO,
                 },
             )
             .await;
@@ -3444,6 +3469,58 @@ mod tests {
         assert_ne!(cache_status.as_deref(), Some("STALE-ERROR"));
         for connections in [first_connections, second_connections, third_connections] {
             assert_eq!(connections.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    /// An app that answers with the scheme it was told (an absolute link, a
+    /// redirect to HTTPS) must never have what it said to the plain
+    /// listener served by the TLS one, or the reverse: the two share one
+    /// cache and keep their own copies in it.
+    #[tokio::test]
+    async fn the_two_public_listeners_keep_their_own_copies() {
+        let app = axum::Router::new().route(
+            "/data.json",
+            axum::routing::get(|headers: HeaderMap| async move {
+                let scheme = headers
+                    .get("x-forwarded-proto")
+                    .and_then(|value| value.to_str().ok())
+                    .unwrap_or("none")
+                    .to_string();
+                (
+                    [(axum::http::header::CACHE_CONTROL, "public, max-age=600")],
+                    scheme,
+                )
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let dir = tempfile::TempDir::new().unwrap();
+        let (cache, _jobs) = crate::edge_cache::EdgeCache::new(1024 * 1024);
+        let ask = |scheme: &'static str| {
+            ask_edge(edge_listener(
+                scheme,
+                &dir,
+                &[backend],
+                &cache,
+                Duration::from_secs(5),
+            ))
+        };
+
+        for (scheme, expected) in [
+            ("http", "MISS"),
+            ("https", "MISS"),
+            ("https", "HIT"),
+            ("http", "HIT"),
+        ] {
+            let (status, cache_status, body) = ask(scheme).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(cache_status.as_deref(), Some(expected), "{scheme}");
+            assert_eq!(
+                &body[..],
+                scheme.as_bytes(),
+                "{scheme} got the other's copy"
+            );
         }
     }
 

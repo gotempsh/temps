@@ -80,16 +80,18 @@ A shared cache inside the ingress node, engine-neutral (`crates/temps-node-agent
 
 There is no rule based on the file extension or the path. An app that sends no cache headers is not cached. This is deliberately stricter than `temps-edge`.
 
-**Key.** `(host, deployment id, path and query, encoding class)`. The encoding class is which of `gzip` and `br` the request accepts (four classes). Every request of a class is sent to the app with the same `Accept-Encoding`, so the stored copy fits every request that finds it, and a compressed copy is never served to a client that did not ask for that encoding.
+**Key.** `(scheme, host, deployment id, path and query, encoding class)`. The scheme is the listener's: the app is told it (`X-Forwarded-Proto`) and may answer differently for each, with an absolute link or a redirect, so what it said to the plain listener is never served by the TLS one. Pre-warming fills the `https` copies; the plain listener fills on demand. The encoding class is which of `gzip` and `br` the request accepts (four classes). Every request of a class is sent to the app with the same `Accept-Encoding`, so the stored copy fits every request that finds it, and a compressed copy is never served to a client that did not ask for that encoding.
 
 **When it is on.** The control plane turns the cache on in the snapshot (`edge_cache`) for a node that has the edge role and takes direct traffic. A worker that also takes ingress, a tunnel origin (its provider caches already) and the private listener do not cache. An agent that predates the field ignores it.
 
 **Purge is the deployment id in the key.** When a deployment goes live the snapshot gives the host a new deployment id, and every lookup from then on uses the new key. Nothing is scanned or deleted: what the old deployment stored can no longer be reached and ages out. It is exact (only that host), instant (the snapshot swap), and a rollback finds the old entries still warm. HTML with `s-maxage` is covered the same way, which is what makes caching HTML safe across deployments.
 
-**Freshness.** `s-maxage`, else `max-age`, less the response's `Age`. Past that:
+**Freshness.** `s-maxage`, else `max-age`, measured on the response's age: the `Age` it arrived with plus the time held here, which is also the `Age` a hit carries, so a cache further down never takes it for younger than it is. Both stale windows start when the response goes stale (RFC 5861), not one after the other:
 
 - `stale-while-revalidate=N` (RFC 5861): the stale copy is served and one background fetch refreshes it. A refresh that cannot be queued (bounded queue full) is dropped and counted; the next request tries again.
-- `stale-if-error=N`: served when the route has no live backend, the backend cannot be reached, or it answers 500, 502, 503 or 504 (the statuses of RFC 5861). Without the directive the default is 24 h, unless the response said `must-revalidate` or `proxy-revalidate`.
+- `stale-if-error=N`: served when the route has no live backend, the backend cannot be reached, or it answers 500, 502, 503 or 504 (the statuses of RFC 5861). Without the directive the default is 24 h for a response whose lifetime comes from `public, max-age`, unless it said `must-revalidate` or `proxy-revalidate`. A response whose lifetime comes from `s-maxage` gets no default: `s-maxage` carries the meaning of `proxy-revalidate` (RFC 9111 §5.2.2.10), so it is served stale only as far as the app asks for by name. An app that wants its `s-maxage` responses to survive its own outage says `stale-if-error`.
+
+**A copy the app withdrew.** When the app answers a refresh, or a request that found only a copy good for a failing backend, with something this cache may not keep (`private` now, another status, too large), the stored copy is removed: it is not served for the rest of its stale window, and not brought back by a later failure. A `304` leaves it, and so does a backend that fails (500, 502, 503, 504, or no answer).
 
 **An unreachable backend.** A backend behind a broken link drops packets instead of refusing them, so what bounds the visitor's wait is the connect timeout. Listeners that take visitors' traffic give a backend 5 s to accept a connection, as the control plane's proxy does (calls between containers keep 30 s). With a stored copy, the first backend that cannot answer is enough: the copy is served without trying the other replicas, and the next request asks a backend again. Without one, up to three replicas are tried before the 502 or 504. One case is not bounded this way: a request already sent on a connection that was open when the link broke waits for the 60 s read timeout, because nothing tells a silent peer from a slow app. Bounding it means a limit on unacknowledged data on upstream sockets (`TCP_USER_TIMEOUT`), which is not built.
 
@@ -104,8 +106,9 @@ A stored response is served with `Age`, answers `If-None-Match` with `304`, and 
 | Refresh queue | 256 entries, `try_send`, drops counted | Four refreshes in flight |
 | Pre-warm | 64 hosts per pass, the rest on the next pass; four fetches in flight | A pass runs on a snapshot that changes a host's deployment, and every 60 s to retry |
 | Object | 8 MiB | Larger responses are streamed through and counted |
+| Copies in flight | 32 MiB across all connections | A response is copied while its client receives it, outside the memory tier until it ends. One that does not fit the budget is passed on uncopied and counted; a later request fills the cache |
 
-Lookups are lock-free reads of a concurrent map. Counters (hits, misses, stale served, stored, not cacheable, dropped refreshes, pre-warmed) are atomics. They reach the console in the node's heartbeat (`capacity.edge_cache`), like every other agent-derived figure, so there is no new table and no new endpoint.
+Lookups are lock-free reads of a concurrent map. Counters (hits, misses, stale served, stored, not cacheable, copies skipped, dropped refreshes, pre-warmed) are atomics. They reach the console in the node's heartbeat (`capacity.edge_cache`), like every other agent-derived figure, so there is no new table and no new endpoint.
 
 **Deploy-time pre-warm.** This is the lever a CDN cannot match: it fills each point of presence on demand and evicts what is rarely requested, and a deployment changes every content-hashed file name at once, so after each deploy every point of presence is cold for every asset.
 
@@ -126,7 +129,7 @@ ADR-080 D7, implemented as a lease the control plane sets:
 - An explicit refusal (401, 403, 404: the node was removed or its ingress turned off) still clears everything at once, as today.
 - A node that predates the field keeps 300 s; a new node talking to an old control plane gets no field and keeps 300 s. Neither side can lengthen the other's exposure by being upgraded first.
 - The lease is on disk with the snapshot, so a restart during an outage keeps serving.
-- Cached responses are served stale during an outage of the backend by D3's `stale-if-error`.
+- Cached responses are served stale during an outage of the backend as far as D3's `stale-if-error` rules allow.
 - Certificates work until they expire; renewal needs the control plane.
 
 Seven days is a constant today. It belongs in the cluster's network settings (a column, audited) and is listed under "Not built".
@@ -292,7 +295,7 @@ The simulation runs one agent's listener in a process. This test runs the whole 
 - `If-None-Match` answered 304; three requests shared one connection over HTTP/2 and over HTTP/1.1; the plain listener refused HTTP/2.
 - A `private, no-store` response was never stored, a request with `Authorization` was never answered from the cache, an `s-maxage=3` response went MISS, HIT, MISS, and one with `stale-while-revalidate` went HIT, STALE, then HIT with the refreshed body.
 - With the control plane cut off from one edge for seven minutes, two more than the old lease, that edge served 15 of 15 dynamic requests, including after its agent was restarted two minutes in. The other edge was unaffected, and the first one synchronised again when the link came back.
-- With the app's node cut off from an edge, stored assets stayed a `HIT` and an expired response was served `STALE-ERROR`.
+- With the app's node cut off from an edge, stored assets stayed a `HIT` and an expired response was served `STALE-ERROR`. That response was a bare `s-maxage=3`, served under the 24 h default this test ran with. Review of the change has since taken that default away from `s-maxage` responses (D3): the same response now needs `stale-if-error` from the app to be served stale, and without it the visitor gets the gateway error. That rule was not rerun on the cluster; unit tests cover it.
 - The cache counters reach the control plane in each edge's heartbeat, which is what the console shows.
 
 **What it found.**
@@ -367,7 +370,7 @@ Hot path, per request on the ingress listener:
 - counters: atomics;
 - store, refresh and pre-warm: off the request path, through bounded queues with `try_send` and a counted drop.
 
-Expected load: an edge on 1 vCPU serves cached assets at the listener's own request rate (the lookup is far cheaper than proxying). Memory bound: 64 MiB of bodies, plus the connection cap of D2. At saturation: new connections over the cap are dropped; stores and refreshes that cannot be queued are dropped and counted; requests are never queued.
+Expected load: an edge on 1 vCPU serves cached assets at the listener's own request rate (the lookup is far cheaper than proxying). Memory bound: 64 MiB of bodies, 32 MiB of copies being taken of responses on their way to clients, at most 8 MiB for each of the eight refresh and pre-warm fetches in flight, plus the connection cap of D2. At saturation: new connections over the cap are dropped; a response that does not fit the copy budget is passed on uncopied and counted; refreshes that cannot be queued are dropped and counted; requests are never queued.
 
 ## Rollout
 
