@@ -36,6 +36,21 @@ pub const BUILDER_NODE_ROLE: &str = temps_core::node_labels::BUILDER_NODE_ROLE;
 /// checked by `temps_core::node_labels` (ADR-091).
 pub const DEDICATED_NODE_ROLE: &str = temps_core::node_labels::DEDICATED_NODE_ROLE;
 
+/// Value of [`NODE_ROLE_LABEL`] that marks a dedicated edge (ADR-119 D1).
+///
+/// A node joined with `--labels temps.sh/role=edge` takes public traffic for
+/// every app and forwards it to the worker that runs the container. It never
+/// hosts a replica, a compose stack, a build or a plugin build, pinned or
+/// not: an edge is placed for where its visitors are, often far from the
+/// rest of the cluster and on a small machine.
+pub const EDGE_NODE_ROLE: &str = temps_core::node_labels::EDGE_NODE_ROLE;
+
+/// Whether `node` is a dedicated edge: labelled `temps.sh/role=edge`, or
+/// registered by the old `temps edge` command (`nodes.role = "edge"`).
+pub fn is_edge_node(node: &nodes::Model) -> bool {
+    temps_core::node_labels::is_edge_node(&node.role, &node.labels)
+}
+
 /// The node's `temps.sh/role` label value, if it has one.
 fn node_role(node: &nodes::Model) -> Option<&str> {
     node.labels
@@ -142,6 +157,9 @@ pub enum ExclusionReason {
     /// The node is labelled `temps.sh/role=builder`: it builds images and
     /// never hosts application replicas.
     BuildOnlyNode,
+    /// The node is a dedicated edge (`temps.sh/role=edge`): it takes public
+    /// traffic and never hosts workloads, even when a placement names it.
+    EdgeNode,
     /// The node is labelled `temps.sh/role=dedicated` and this placement does
     /// not name it in `target_nodes`.
     DedicatedNode,
@@ -183,6 +201,11 @@ impl std::fmt::Display for ExclusionReason {
                 f,
                 "is a build-only node ({NODE_ROLE_LABEL}={BUILDER_NODE_ROLE}) and never hosts \
                  application replicas"
+            ),
+            ExclusionReason::EdgeNode => write!(
+                f,
+                "is an edge node ({NODE_ROLE_LABEL}={EDGE_NODE_ROLE}): it takes public traffic \
+                 and never hosts application replicas"
             ),
             ExclusionReason::DedicatedNode => write!(
                 f,
@@ -507,6 +530,7 @@ impl NodeScheduler {
                 node.id != CONTROL_PLANE_NODE_ID
                     && node.role != "control-plane"
                     && !is_build_only_node(node)
+                    && !is_edge_node(node)
             })
             .count() as u32;
 
@@ -757,9 +781,9 @@ impl NodeScheduler {
             {
                 continue;
             }
-            // Build-only nodes never run the image, so their architecture is
-            // not a platform any replica needs.
-            if is_build_only_node(&node) {
+            // Build-only nodes and edges never run the image, so their
+            // architecture is not a platform any replica needs.
+            if is_build_only_node(&node) || is_edge_node(&node) {
                 continue;
             }
             // An unpinned dedicated node never takes a replica of this
@@ -1073,6 +1097,21 @@ impl NodeScheduler {
                 node_id: node.id,
                 node_name: node.name.clone(),
                 reason: ExclusionReason::BuildOnlyNode,
+                excluded: true,
+            });
+            false
+        });
+
+        // Edges (ADR-119 D1) are never placement targets either: they are
+        // placed for their visitors, not for capacity.
+        eligible_nodes.retain(|node| {
+            if !is_edge_node(node) {
+                return true;
+            }
+            exclusions.push(NodeExclusion {
+                node_id: node.id,
+                node_name: node.name.clone(),
+                reason: ExclusionReason::EdgeNode,
                 excluded: true,
             });
             false
@@ -1646,12 +1685,14 @@ fn exclusion_cause(exclusions: &[&NodeExclusion]) -> &'static str {
     let mut architecture = false;
     let mut docker_socket = false;
     let mut build_only = false;
+    let mut edge = false;
     let mut missing_target = false;
     for exclusion in exclusions {
         match exclusion.reason {
             ExclusionReason::IncompatibleArchitecture { .. } => architecture = true,
             ExclusionReason::DockerSocketNotGranted { .. } => docker_socket = true,
             ExclusionReason::BuildOnlyNode => build_only = true,
+            ExclusionReason::EdgeNode => edge = true,
             // Filtered out before the shortfall check ever sees the list; a
             // dedicated node is not part of an unpinned deployment's pool.
             ExclusionReason::DedicatedNode => {}
@@ -1663,14 +1704,23 @@ fn exclusion_cause(exclusions: &[&NodeExclusion]) -> &'static str {
         }
     }
     if missing_target {
-        return if architecture || docker_socket || build_only {
+        return if architecture || docker_socket || build_only || edge {
             "some are listed in target_nodes but no longer exist, and others cannot run it"
         } else {
             "they are listed in target_nodes but no longer exist"
         };
     }
-    if build_only && !architecture && !docker_socket {
-        return "they are build-only nodes (temps.sh/role=builder), which never host replicas";
+    if edge && !build_only && !architecture && !docker_socket {
+        return "they are edge nodes (temps.sh/role=edge), which take public traffic and never \
+                host replicas";
+    }
+    if (build_only || edge) && !architecture && !docker_socket {
+        return if edge {
+            "they are build-only (temps.sh/role=builder) or edge (temps.sh/role=edge) nodes, \
+             which never host replicas"
+        } else {
+            "they are build-only nodes (temps.sh/role=builder), which never host replicas"
+        };
     }
     match (architecture, docker_socket) {
         (true, true) => {
@@ -1882,7 +1932,9 @@ fn pick_builder_node(nodes: Vec<nodes::Model>, platform: &str) -> Option<nodes::
 fn plugin_build_candidates(nodes: Vec<nodes::Model>) -> Vec<nodes::Model> {
     let mut candidates: Vec<nodes::Model> = nodes
         .into_iter()
-        .filter(|node| node.id != CONTROL_PLANE_NODE_ID && !is_dedicated_node(node))
+        .filter(|node| {
+            node.id != CONTROL_PLANE_NODE_ID && !is_dedicated_node(node) && !is_edge_node(node)
+        })
         .collect();
     candidates.sort_by_key(|node| (!is_build_only_node(node), node.id));
     candidates
@@ -1899,6 +1951,7 @@ fn builder_nodes_for(nodes: Vec<nodes::Model>, platform: Option<&str>) -> Vec<no
         .into_iter()
         .filter(|node| {
             is_build_only_node(node)
+                && !is_edge_node(node)
                 && node.id != CONTROL_PLANE_NODE_ID
                 && node.architecture.as_deref().is_some_and(|node_platform| {
                     temps_deployer::platform::is_buildable_platform(node_platform)
@@ -4870,6 +4923,149 @@ mod tests {
             .await;
 
         assert!(result.is_err(), "a build-only node must not host replicas");
+    }
+
+    // ── Edge nodes (temps.sh/role=edge, ADR-119 D1) ──────────────────────
+
+    fn edge_node(id: i32, name: &str) -> nodes::Model {
+        let mut node = make_node_with_arch(id, name, "linux/amd64");
+        node.labels = serde_json::json!({ NODE_ROLE_LABEL: EDGE_NODE_ROLE, "region": "us-east" });
+        node
+    }
+
+    /// A node the old `temps edge` command registered: the role is in the
+    /// `nodes.role` column and its labels carry a plain `role`.
+    fn legacy_edge_node(id: i32, name: &str) -> nodes::Model {
+        let mut node = make_node_with_arch(id, name, "linux/amd64");
+        node.role = "edge".to_string();
+        node.labels = serde_json::json!({ "role": "edge" });
+        node
+    }
+
+    #[test]
+    fn edge_node_is_recognised_by_its_label_or_legacy_role() {
+        assert!(is_edge_node(&edge_node(1, "e")));
+        assert!(is_edge_node(&legacy_edge_node(2, "old")));
+        assert!(!is_edge_node(&make_node(3, "w")));
+        assert!(!is_edge_node(&builder_node(4, "b", "linux/amd64")));
+        let mut lookalike = make_node(5, "x");
+        lookalike.labels = serde_json::json!({ "role": "edge" });
+        assert!(!is_edge_node(&lookalike));
+    }
+
+    #[tokio::test]
+    async fn edge_nodes_never_receive_replicas() {
+        for edge in [edge_node(1, "edge"), legacy_edge_node(1, "edge")] {
+            let scheduler = control_plane_scheduler(vec![
+                edge,
+                make_node_with_arch(2, "worker", "linux/amd64"),
+            ]);
+
+            let outcome = scheduler
+                .schedule_replicas_excluding(
+                    3,
+                    None,
+                    None,
+                    false,
+                    &[],
+                    &["linux/amd64".to_string()],
+                )
+                .await
+                .expect("the worker can take every replica");
+
+            assert_eq!(outcome.assignments.len(), 3);
+            assert!(
+                outcome
+                    .assignments
+                    .iter()
+                    .all(|assignment| assignment.node_id() == Some(2)),
+                "{:?}",
+                outcome.assignments
+            );
+            assert!(outcome
+                .exclusions
+                .iter()
+                .any(|exclusion| exclusion.node_id == 1
+                    && exclusion.reason == ExclusionReason::EdgeNode));
+        }
+    }
+
+    /// Unlike a dedicated node, naming an edge in `target_nodes` does not
+    /// make it a placement target, and the error says why.
+    #[tokio::test]
+    async fn explicitly_targeting_only_an_edge_node_fails_placement() {
+        let scheduler = control_plane_scheduler(vec![edge_node(1, "edge-far")]);
+
+        let error = scheduler
+            .schedule_replicas_excluding(1, None, Some(&[1]), true, &[], &[])
+            .await
+            .expect_err("an edge node must not host replicas");
+        let message = error.to_string();
+        assert!(message.contains("edge-far"), "{message}");
+        assert!(message.contains("temps.sh/role=edge"), "{message}");
+    }
+
+    /// A cluster whose only worker is an edge cannot run anything, and the
+    /// capability the console reads must say so rather than count the edge.
+    #[tokio::test]
+    async fn an_edge_does_not_count_as_a_worker_that_can_run_workloads() {
+        let only_edge = control_plane_scheduler(vec![edge_node(1, "edge")])
+            .scheduling_capability()
+            .await
+            .unwrap();
+        let with_worker = control_plane_scheduler(vec![
+            edge_node(1, "edge"),
+            make_node_with_arch(2, "worker", "linux/amd64"),
+        ])
+        .scheduling_capability()
+        .await
+        .unwrap();
+        assert_ne!(
+            only_edge, with_worker,
+            "an edge alone must not make the cluster schedulable"
+        );
+        assert_eq!(
+            only_edge,
+            control_plane_scheduler(vec![])
+                .scheduling_capability()
+                .await
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn edges_are_never_build_or_plugin_build_nodes() {
+        // An edge that also carries a stray builder architecture is still
+        // not a builder: its role label says edge.
+        assert!(pick_builder_node(vec![edge_node(1, "edge")], "linux/amd64").is_none());
+        assert!(pick_builder_node_for(vec![legacy_edge_node(1, "edge")], None).is_none());
+        let ordered: Vec<i32> = plugin_build_candidates(vec![
+            edge_node(1, "edge"),
+            legacy_edge_node(2, "edge-old"),
+            make_node(3, "worker"),
+        ])
+        .into_iter()
+        .map(|node| node.id)
+        .collect();
+        assert_eq!(ordered, vec![3]);
+    }
+
+    #[tokio::test]
+    async fn an_edge_architecture_is_not_a_platform_to_build_for() {
+        let mut arm_edge = edge_node(1, "edge-arm");
+        arm_edge.architecture = Some("linux/arm64".to_string());
+        let scheduler = scheduler_with_nodes(
+            vec![arm_edge, make_node_with_arch(2, "worker", "linux/amd64")],
+            "linux/amd64",
+        );
+        let platforms = scheduler
+            .required_build_platforms(None, None)
+            .await
+            .unwrap();
+        assert!(
+            !platforms.iter().any(|platform| platform.contains("arm64")),
+            "{platforms:?}"
+        );
     }
 
     #[test]

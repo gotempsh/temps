@@ -271,7 +271,13 @@ pub fn node_facts_from_row(
         name: node.name.clone(),
         status: node.status.clone(),
         heartbeat_fresh: node.last_heartbeat.is_some_and(|at| at >= cutoff),
-        role: NodeRole::from_label(labels.get(ROLE_LABEL).map(String::as_str)),
+        // A node the old `temps edge` command registered carries the role in
+        // the `nodes.role` column, not in a label (ADR-119 D1).
+        role: if node.role == temps_core::node_labels::EDGE_NODE_ROLE {
+            NodeRole::Edge
+        } else {
+            NodeRole::from_label(labels.get(ROLE_LABEL).map(String::as_str))
+        },
         labels,
         architecture: node.architecture.clone(),
         // Every node runs Docker today: process isolation.
@@ -1624,6 +1630,30 @@ mod tests {
             created_at: now,
             updated_at: now,
         }
+    }
+
+    /// ADR-119 D1: an edge is named by its label, or by the `nodes.role`
+    /// column the old `temps edge` command set. Both are kept off the pool.
+    #[test]
+    fn an_edge_row_maps_to_the_edge_role_by_label_or_legacy_column() {
+        let mut labelled = node_row(5, "edge-far", "worker");
+        labelled.labels = serde_json::json!({ ROLE_LABEL: "edge", "region": "us-east" });
+        let facts = node_facts_from_row(&labelled, None, None, false, Utc::now(), 90);
+        assert_eq!(facts.role, NodeRole::Edge);
+
+        let mut legacy = node_row(6, "edge-legacy", "edge");
+        legacy.labels = serde_json::json!({ "role": "edge" });
+        let facts = node_facts_from_row(&legacy, None, None, false, Utc::now(), 90);
+        assert_eq!(facts.role, NodeRole::Edge);
+
+        let mut ordinary = node_row(7, "worker-b", "worker");
+        ordinary.labels = serde_json::json!({ "role": "edge" });
+        let facts = node_facts_from_row(&ordinary, None, None, false, Utc::now(), 90);
+        assert_eq!(
+            facts.role,
+            NodeRole::Ordinary,
+            "a plain `role` label is not the scheduling role"
+        );
     }
 
     #[test]

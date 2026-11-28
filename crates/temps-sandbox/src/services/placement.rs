@@ -174,6 +174,9 @@ pub fn worker_backends() -> Vec<NodeBackend> {
 pub enum Blocked {
     /// A build-only node (`temps.sh/role=builder`).
     BuildOnly,
+    /// A dedicated edge (`temps.sh/role=edge`, ADR-119 D1): it takes public
+    /// traffic and runs nothing else.
+    Edge,
     /// No heartbeat within [`HEARTBEAT_THRESHOLD_SECS`].
     NoHeartbeat,
     /// The node's agent address is plain `http://`. A sandbox call carries
@@ -189,6 +192,7 @@ impl Blocked {
     pub fn status_phrase(&self) -> &'static str {
         match self {
             Blocked::BuildOnly => "a build-only node",
+            Blocked::Edge => "an edge node, which takes public traffic and runs no sandboxes",
             Blocked::NoHeartbeat => "not sending heartbeats",
             Blocked::PlainHttp => {
                 "reachable only over a plain http:// address (sandboxes need an https (mTLS) \
@@ -205,7 +209,7 @@ impl Blocked {
                 "node address uses http://; sandboxes need an https (mTLS) node address".to_string()
             }
             Blocked::Evicting => "sandboxes on this node are being evicted".to_string(),
-            Blocked::BuildOnly | Blocked::NoHeartbeat => {
+            Blocked::BuildOnly | Blocked::Edge | Blocked::NoHeartbeat => {
                 format!("node is {}", self.status_phrase())
             }
         }
@@ -652,7 +656,9 @@ pub fn classify(n: nodes::Model, now: chrono::DateTime<chrono::Utc>) -> Option<W
     let stale = n
         .last_heartbeat
         .is_none_or(|at| (now - at).num_seconds() > HEARTBEAT_THRESHOLD_SECS);
-    let blocked = if build_only {
+    let blocked = if temps_core::node_labels::is_edge_node(&n.role, &n.labels) {
+        Some(Blocked::Edge)
+    } else if build_only {
         Some(Blocked::BuildOnly)
     } else if !is_https_address(&n.address) {
         Some(Blocked::PlainHttp)
@@ -821,6 +827,22 @@ pub(crate) mod tests {
         row.labels = serde_json::json!({ "temps.sh/role": "builder" });
         let w = classify(row, now).unwrap();
         assert_eq!(w.blocked, Some(Blocked::BuildOnly));
+    }
+
+    /// ADR-119 D1: an edge takes no sandbox, by its label or by the role
+    /// column the old `temps edge` command set.
+    #[test]
+    fn classify_blocks_edge_nodes_whatever_their_health() {
+        let now = chrono::Utc::now();
+        let mut labelled = node_row("worker", "active", Some(10));
+        labelled.labels = serde_json::json!({ "temps.sh/role": "edge" });
+        let w = classify(labelled, now).unwrap();
+        assert_eq!(w.blocked, Some(Blocked::Edge));
+        assert!(w.placeable().is_err());
+
+        let w = classify(node_row("edge", "active", Some(10)), now).unwrap();
+        assert_eq!(w.blocked, Some(Blocked::Edge));
+        assert!(Blocked::Edge.reason().contains("edge node"));
     }
 
     /// Sandbox calls carry the node token, env vars and file contents, so a

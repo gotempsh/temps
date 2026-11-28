@@ -41,7 +41,8 @@ pub enum AgentLabelsCommand {
 #[derive(Args, Debug, Clone)]
 pub struct SetArgs {
     /// Labels as key=value. `temps.sh/role` takes `builder` (build-only
-    /// node) or `dedicated` (runs only environments that pin it)
+    /// node), `dedicated` (runs only environments that pin it) or `edge`
+    /// (takes public traffic, runs nothing)
     #[arg(required = true, value_name = "KEY=VALUE")]
     pub labels: Vec<String>,
     #[command(flatten)]
@@ -248,6 +249,10 @@ fn role_line(labels: &Labels) -> &'static str {
         }
         Some(node_labels::BUILDER_NODE_ROLE) => {
             "Role: builder. It builds images and never hosts application replicas."
+        }
+        Some(node_labels::EDGE_NODE_ROLE) => {
+            "Role: edge. It takes public traffic for every app and never hosts replicas, \
+             builds or sandboxes."
         }
         _ => "Role: ordinary worker (no temps.sh/role label).",
     }

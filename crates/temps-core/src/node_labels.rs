@@ -16,8 +16,19 @@ pub const NODE_ROLE_LABEL: &str = "temps.sh/role";
 pub const BUILDER_NODE_ROLE: &str = "builder";
 /// [`NODE_ROLE_LABEL`] value for a dedicated node.
 pub const DEDICATED_NODE_ROLE: &str = "dedicated";
+/// [`NODE_ROLE_LABEL`] value for a dedicated edge (ADR-119 D1): a node that
+/// takes public traffic and never hosts a workload or a build.
+pub const EDGE_NODE_ROLE: &str = "edge";
 /// Every value [`NODE_ROLE_LABEL`] may take.
-pub const NODE_ROLES: [&str; 2] = [BUILDER_NODE_ROLE, DEDICATED_NODE_ROLE];
+pub const NODE_ROLES: [&str; 3] = [BUILDER_NODE_ROLE, DEDICATED_NODE_ROLE, EDGE_NODE_ROLE];
+
+/// Whether a node is a dedicated edge: labelled `temps.sh/role=edge`, or
+/// registered by the old `temps edge` command, which set the `nodes.role`
+/// column instead of a label. Either way nothing is scheduled on it.
+pub fn is_edge_node(node_role: &str, labels: &serde_json::Value) -> bool {
+    node_role == EDGE_NODE_ROLE
+        || labels.get(NODE_ROLE_LABEL).and_then(|value| value.as_str()) == Some(EDGE_NODE_ROLE)
+}
 
 /// Key prefix reserved for labels Temps itself interprets.
 pub const RESERVED_PREFIX: &str = "temps.sh/";
@@ -47,10 +58,10 @@ pub enum LabelError {
     },
     #[error(
         "label '{key}' is reserved: the only label under temps.sh/ is temps.sh/role \
-         (builder or dedicated)"
+         (builder, dedicated or edge)"
     )]
     ReservedKey { key: String },
-    #[error("temps.sh/role must be builder or dedicated, not '{value}'")]
+    #[error("temps.sh/role must be builder, dedicated or edge, not '{value}'")]
     InvalidRole { value: String },
     #[error("label '{key}' is given twice, as '{first}' and '{second}'")]
     Duplicate {
@@ -248,6 +259,7 @@ mod tests {
             "zone=a",
             "temps.sh/role=dedicated",
             "temps.sh/role=builder",
+            "temps.sh/role=edge",
             "example.com/team=data",
             "tier=",
             "api_address=10.0.0.5:8080",
@@ -274,7 +286,31 @@ mod tests {
         let error = parse_label("temps.sh/role=Dedicated")
             .unwrap_err()
             .to_string();
-        assert!(error.contains("builder or dedicated"), "{error}");
+        assert!(error.contains("builder, dedicated or edge"), "{error}");
+    }
+
+    #[test]
+    fn an_edge_is_named_by_its_label_or_by_the_legacy_role_column() {
+        let labelled = serde_json::json!({ NODE_ROLE_LABEL: EDGE_NODE_ROLE });
+        assert!(is_edge_node("worker", &labelled));
+        // `temps edge` registered with `nodes.role = "edge"` and no label.
+        assert!(is_edge_node("edge", &serde_json::json!({})));
+        assert!(is_edge_node("edge", &serde_json::Value::Null));
+    }
+
+    #[test]
+    fn other_roles_and_lookalike_labels_are_not_edges() {
+        for labels in [
+            serde_json::json!({}),
+            serde_json::json!({ NODE_ROLE_LABEL: BUILDER_NODE_ROLE }),
+            serde_json::json!({ NODE_ROLE_LABEL: DEDICATED_NODE_ROLE }),
+            // The label `temps edge` itself set: not the scheduling role.
+            serde_json::json!({ "role": "edge" }),
+            serde_json::json!({ NODE_ROLE_LABEL: 7 }),
+        ] {
+            assert!(!is_edge_node("worker", &labels), "{labels}");
+        }
+        assert!(!is_edge_node("control-plane", &serde_json::json!({})));
     }
 
     #[test]
