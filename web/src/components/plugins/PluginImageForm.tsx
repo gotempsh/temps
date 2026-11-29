@@ -10,6 +10,7 @@ import type { useAddPluginFromImage } from '@/hooks/usePlugins'
 import {
   PLUGIN_DEFAULT_PORT,
   PLUGIN_IMAGE_STEPS,
+  PLUGIN_SERVICE_NAME_MAX,
   imagePinnedByDigest,
   pluginImageCommand,
   pluginServiceName,
@@ -35,7 +36,10 @@ const schema = z.object({
     .string()
     .trim()
     .min(1, 'Name the service the plugin runs as.')
-    .max(63, 'A service name has at most 63 characters.')
+    .max(
+      PLUGIN_SERVICE_NAME_MAX,
+      `A service name has at most ${PLUGIN_SERVICE_NAME_MAX} characters.`
+    )
     .regex(
       /^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/,
       'Use lowercase letters, digits and hyphens.'

@@ -14,6 +14,9 @@ import {
 import type { AddedServicePluginResponse } from '@/api/client/types.gen'
 import { firstDeployPhase } from './first-deploy'
 
+/** The most characters a service's name can have. */
+export const PLUGIN_SERVICE_NAME_MAX = 63
+
 /** The port a plugin listens on unless another one is given. */
 export const PLUGIN_DEFAULT_PORT = 8080
 
@@ -31,6 +34,7 @@ export function pluginImageCommand(
   const command = [`temps plugin add --image ${named ? named : '<image>'}`]
   const name = choices.name?.trim() ?? ''
   if (
+    name.length <= PLUGIN_SERVICE_NAME_MAX &&
     /^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/.test(name) &&
     name !== pluginServiceName(named ?? '')
   )
@@ -258,12 +262,14 @@ export async function addPluginFromImage(
     // service's deployment token opens nothing, so the plugin's code never
     // holds one that works, not even between its start and being added.
     // An earlier try is not taken at its word: the service may have been
-    // given back since, and setting it aside again changes nothing.
-    report('deploy')
+    // given back since, and setting it aside again changes nothing. It is
+    // part of setting the service up: a refusal is not a failed deployment.
+    report('service')
     await reservePluginService({
       body: { project_id: projectId },
       throwOnError: true,
     })
+    report('deploy')
     const started = (
       await deployFromImage({
         path: { project_id: projectId, environment_id: environmentId },

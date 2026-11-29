@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 import { expect, test } from 'bun:test'
-import { cleanup, fireEvent, render } from '@testing-library/react'
+import { act, cleanup, fireEvent, render } from '@testing-library/react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { installBrowserWindow } from '@/test/dom'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
@@ -146,6 +146,37 @@ test('adding from a listing hands over its image and the plugin name', () => {
   )
   expect(added.queryByRole('button', { name: 'Add plugin' })).toBeNull()
   cleanup()
+})
+
+test('the command copied from a listing names the service after the plugin, as adding it does', async () => {
+  const clipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard')
+  const copied: string[] = []
+  Object.defineProperty(navigator, 'clipboard', {
+    configurable: true,
+    value: {
+      writeText: async (text: string) => {
+        copied.push(text)
+      },
+    },
+  })
+  try {
+    // The image is called "example"; the listing names the plugin "audit".
+    const view = render(
+      <CatalogImageActions
+        title="Audit plugin"
+        choice={{ image: IMAGE, name: 'audit' }}
+        added={false}
+      />
+    )
+    await act(async () => {
+      fireEvent.click(view.getByRole('button', { name: /Copy the command/ }))
+    })
+    expect(copied).toEqual([`temps plugin add --image ${IMAGE} --name audit`])
+  } finally {
+    cleanup()
+    if (clipboard) Object.defineProperty(navigator, 'clipboard', clipboard)
+    else Reflect.deleteProperty(navigator, 'clipboard')
+  }
 })
 
 test('a listing is found by the image it offers', () => {

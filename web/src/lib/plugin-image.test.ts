@@ -61,6 +61,14 @@ test('the terminal command carries a name or port it would not choose itself', (
   expect(pluginImageCommand(IMAGE, { name: '', port: 70000 })).toBe(
     `temps plugin add --image ${IMAGE}`
   )
+  // A name as long as a service's can be is passed on; one character more
+  // is a name the form refuses, so the command does not carry it either.
+  expect(pluginImageCommand(IMAGE, { name: 'a'.repeat(63) })).toBe(
+    `temps plugin add --image ${IMAGE} --name ${'a'.repeat(63)}`
+  )
+  expect(pluginImageCommand(IMAGE, { name: 'a'.repeat(64) })).toBe(
+    `temps plugin add --image ${IMAGE}`
+  )
 })
 
 test('an image is shown with the content it resolved to', () => {
@@ -288,10 +296,14 @@ test('a service that cannot be set aside for a plugin gets no image, and trying 
     ],
   })
   const progress: PluginImageProgress = {}
-  const refused = await run(progress).result.catch((error: unknown) => error)
+  const first = run(progress)
+  const refused = await first.result.catch((error: unknown) => error)
   expect(refused).toMatchObject({
     title: 'Plugin Service Reservation Not Saved',
   })
+  // It failed while the service was being set up: no image was deployed,
+  // so the deployment is not the step shown as failed.
+  expect(first.steps).toEqual(['service'])
   // Nothing ran in the service: its token still works, and that is safe
   // only while no plugin's code has started there.
   expect(server.posts()).toEqual(['/projects', '/x/plugins/services/reserve'])
@@ -325,7 +337,7 @@ test('an add refused because another deployment took over deploys the image agai
   const { added, deploymentId } = await again.result
   expect(added.name).toBe('reports')
   expect(deploymentId).toBe(43)
-  expect(again.steps).toEqual(['deploy', 'live', 'add'])
+  expect(again.steps).toEqual(['service', 'deploy', 'live', 'add'])
   expect(server.bodies.add).toEqual({
     project_id: 7,
     environment_id: 9,

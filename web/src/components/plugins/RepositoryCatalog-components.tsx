@@ -287,7 +287,7 @@ export function CatalogImageActions({
   return (
     <>
       <CopyButton
-        value={pluginImageCommand(choice.image)}
+        value={pluginImageCommand(choice.image, { name: choice.name })}
         label={`Copy the command that adds ${title} from its image`}
         className="h-8 rounded-md border bg-background px-3"
       >
