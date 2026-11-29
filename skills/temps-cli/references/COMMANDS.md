@@ -16077,13 +16077,13 @@ List, acknowledge, and resolve alarms (container crashes, uptime, metrics, datab
 **Subcommands:**
 
 - `list` (`ls`) - List alarms, newest first
-- `summary` - Show active alarm counts by status, severity, and type
+- `summary` - Show active alarm counts by status, severity, type, and age
 - `ack` (`acknowledge`) - Acknowledge alarms by ID, or every alarm matching the filters with --all
 - `resolve` - Resolve alarms by ID, or every alarm matching the filters with --all
 - `acknowledge-alarm` - Acknowledge a firing alarm (marks it as seen but not resolved)
 - `resolve-alarm` - Resolve an alarm
 - `unsilence` - Lift an alarm's silence before it expires, so the next breach of the same alert notifies again
-- `silence` - Silence an alarm (and future re-fires of the same type/scope) for a chosen duration, without permanently..
+- `silence` - Mute this alarm's scope: new alarms of the same type, deployment, container, service and rule are not raised or notified for the duration. To clear alarms without muting future ones, use `alarms resolve`
 - `system` - System commands
 
 ### `alarms list` (alias: `ls`)
@@ -16102,6 +16102,8 @@ List alarms, newest first
 | `--type <type>` | Filter by alarm type (e.g. container_crash) | - | No |
 | `--environment-id <id>` | Filter by environment ID | - | No |
 | `--deployment-id <id>` | Filter by deployment ID | - | No |
+| `--since <duration>` | Only alarms that fired within this long (e.g. 30m, 24h, 7d, 2w) | - | No |
+| `--older-than <duration>` | Only alarms that fired more than this long ago (e.g. 7d) | - | No |
 | `--service-id <id>` | Only alarms of this external service | - | No |
 | `--page <n>` | Page number (default: 1) | - | No |
 | `--page-size <n>` | Items per page (default: 20, max: 100) | - | No |
@@ -16109,7 +16111,7 @@ List alarms, newest first
 
 ### `alarms summary`
 
-Show active alarm counts by status, severity, and type
+Show active alarm counts by status, severity, type, and age
 
 **Options:**
 
@@ -16118,6 +16120,7 @@ Show active alarm counts by status, severity, and type
 | `-p, --project <slug>` | Project slug (auto-detected from .temps/config.json or TEMPS_PROJECT) | - | No |
 | `--project-id <id>` | Project ID (instead of --project) | - | No |
 | `--system` | Target host-wide system alarms (disk space, worker nodes) instead of a project | - | No |
+| `--since <duration>` | Only count alarms that fired within this long (e.g. 24h, 7d) | - | No |
 | `--json` | Output in JSON format | - | No |
 
 ### `alarms ack` (alias: `acknowledge`)
@@ -16138,6 +16141,8 @@ Acknowledge alarms by ID, or every alarm matching the filters with --all
 | `--type <type>` | Filter by alarm type (e.g. container_crash) | - | No |
 | `--environment-id <id>` | Filter by environment ID | - | No |
 | `--deployment-id <id>` | Filter by deployment ID | - | No |
+| `--since <duration>` | Only alarms that fired within this long (e.g. 30m, 24h, 7d, 2w) | - | No |
+| `--older-than <duration>` | Only alarms that fired more than this long ago (e.g. 7d) | - | No |
 | `--all` | Target every alarm matching the filters instead of explicit IDs | - | No |
 | `--json` | Output in JSON format | - | No |
 
@@ -16159,6 +16164,8 @@ Resolve alarms by ID, or every alarm matching the filters with --all
 | `--type <type>` | Filter by alarm type (e.g. container_crash) | - | No |
 | `--environment-id <id>` | Filter by environment ID | - | No |
 | `--deployment-id <id>` | Filter by deployment ID | - | No |
+| `--since <duration>` | Only alarms that fired within this long (e.g. 30m, 24h, 7d, 2w) | - | No |
+| `--older-than <duration>` | Only alarms that fired more than this long ago (e.g. 7d) | - | No |
 | `--all` | Target every alarm matching the filters instead of explicit IDs | - | No |
 | `--json` | Output in JSON format | - | No |
 
@@ -16204,7 +16211,7 @@ Lift an alarm's silence before it expires, so the next breach of the same alert 
 
 ### `alarms silence`
 
-Silence an alarm (and future re-fires of the same type/scope) for a chosen duration, without permanently..
+Mute this alarm's scope: new alarms of the same type, deployment, container, service and rule are not raised or notified for the duration. To clear alarms without muting future ones, use `alarms resolve`
 
 **Usage:** `alarms silence <alarm-id> [options]`
 
@@ -16213,7 +16220,7 @@ Silence an alarm (and future re-fires of the same type/scope) for a chosen durat
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
-| `--duration-hours <n>` | How long to mute this alarm (and future re-fires of the same type/scope) for, in hours [required] | - | No |
+| `--duration-hours <n>` | Hours (1-168) to suppress new alarms of this scope (same type, deployment, container, service and rule), not only this alarm [required] | - | No |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -16227,7 +16234,7 @@ System commands
 - `acknowledge` - Acknowledge a firing system alarm
 - `resolve` - Resolve a system alarm
 - `unsilence` - Lift a system alarm's silence before it expires
-- `silence` - Silence a system alarm (and future re-fires of the same type/scope) for a chosen duration, without..
+- `silence` - Mute a system alarm's scope: new alarms of the same type and scope are not raised or notified for the duration. To clear alarms without muting future ones, use `alarms resolve --system`
 
 #### `alarms system acknowledge`
 
@@ -16268,7 +16275,7 @@ Lift a system alarm's silence before it expires
 
 #### `alarms system silence`
 
-Silence a system alarm (and future re-fires of the same type/scope) for a chosen duration, without..
+Mute a system alarm's scope: new alarms of the same type and scope are not raised or notified for the duration. To clear alarms without muting future ones, use `alarms resolve --system`
 
 **Usage:** `alarms system silence <alarm-id> [options]`
 
@@ -16276,7 +16283,7 @@ Silence a system alarm (and future re-fires of the same type/scope) for a chosen
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--duration-hours <n>` | How long to mute this alarm (and future re-fires of the same type/scope) for, in hours [required] | - | No |
+| `--duration-hours <n>` | Hours (1-168) to suppress new alarms of this scope (same type, deployment, container, service and rule), not only this alarm [required] | - | No |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |

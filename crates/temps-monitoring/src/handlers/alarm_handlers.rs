@@ -10,7 +10,8 @@
 //!
 //! ```text
 //! GET  /projects/{project_id}/alarms              — list, paginated, filterable
-//! GET  /projects/{project_id}/alarms/summary      — counts by status/severity/type
+//!                                                   (`since` / `older_than` age window)
+//! GET  /projects/{project_id}/alarms/summary      — counts by status/severity/type/age
 //! POST /projects/{project_id}/alarms/{alarm_id}/acknowledge
 //! POST /projects/{project_id}/alarms/{alarm_id}/resolve
 //! POST /projects/{project_id}/alarms/bulk            — ack/resolve many at once
@@ -35,8 +36,8 @@ use tracing::error;
 use utoipa::{IntoParams, OpenApi, ToSchema};
 
 use crate::alarm_service::{
-    AlarmFilters, AlarmService, AlarmSummary, AlarmType, BulkAlarmAction, BulkAlarmOutcome,
-    BulkAlarmSelector, MAX_BULK_ALARM_UPDATE,
+    AlarmAgeBuckets, AlarmFilters, AlarmService, AlarmSummary, AlarmType, BulkAlarmAction,
+    BulkAlarmOutcome, BulkAlarmSelector, MAX_BULK_ALARM_UPDATE,
 };
 
 // ---------------------------------------------------------------------------
@@ -79,11 +80,12 @@ pub struct AlarmResponse {
     pub acknowledged_by: Option<i32>,
     /// ISO-8601 UTC timestamp when the alarm was resolved, if any.
     pub resolved_at: Option<String>,
-    /// ISO-8601 UTC timestamp this alarm (and future re-fires of the same
-    /// type/scope) are muted until, if currently silenced. Not cleared when
-    /// the silence expires — check against the current time, or compare to
-    /// `fired_at` on a *new* alarm of the same scope to know a silence has
-    /// lapsed.
+    /// ISO-8601 UTC timestamp until which new alarms of this alarm's scope
+    /// (same type, project, deployment, container, service and alert rule)
+    /// are suppressed, if it was silenced. The silence mutes re-fires; it
+    /// does not change this alarm's own status. Not cleared when the silence
+    /// expires — check against the current time, or compare to `fired_at` on
+    /// a *new* alarm of the same scope to know a silence has lapsed.
     pub silenced_until: Option<String>,
     /// ISO-8601 UTC timestamp when the row was created.
     pub created_at: String,
@@ -126,7 +128,29 @@ pub struct AlarmListResponse {
     pub page_size: u64,
 }
 
-/// Re-export AlarmSummary for the OpenAPI schema.
+/// Open (firing or acknowledged) alarms by how long ago they fired. The
+/// buckets are disjoint and add up to `total_active`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct AlarmAgeBucketsResponse {
+    /// Fired less than 24 hours ago.
+    pub last_24h: u32,
+    /// Fired between 24 hours and 7 days ago.
+    pub from_1d_to_7d: u32,
+    /// Fired 7 days ago or earlier.
+    pub older_than_7d: u32,
+}
+
+impl From<AlarmAgeBuckets> for AlarmAgeBucketsResponse {
+    fn from(buckets: AlarmAgeBuckets) -> Self {
+        Self {
+            last_24h: buckets.last_24h,
+            from_1d_to_7d: buckets.from_1d_to_7d,
+            older_than_7d: buckets.older_than_7d,
+        }
+    }
+}
+
+/// Counts of open (firing or acknowledged) alarms.
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct AlarmSummaryResponse {
     pub total_active: u32,
@@ -135,6 +159,12 @@ pub struct AlarmSummaryResponse {
     pub critical: u32,
     pub warning: u32,
     pub by_type: std::collections::HashMap<String, u32>,
+    /// Open alarms split by age, so a stale backlog is distinguishable from
+    /// new problems.
+    pub by_age: AlarmAgeBucketsResponse,
+    /// ISO-8601 UTC cut-off the counts are restricted to, when `since` was
+    /// given.
+    pub since: Option<String>,
 }
 
 impl From<AlarmSummary> for AlarmSummaryResponse {
@@ -146,6 +176,10 @@ impl From<AlarmSummary> for AlarmSummaryResponse {
             critical: s.critical,
             warning: s.warning,
             by_type: s.by_type,
+            by_age: s.by_age.into(),
+            since: s
+                .since
+                .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
         }
     }
 }
@@ -169,17 +203,35 @@ pub struct ListAlarmsQuery {
     pub deployment_id: Option<i32>,
     /// Filter by external service ID.
     pub service_id: Option<i32>,
+    /// Only alarms that fired within this long before now, as a number and a
+    /// unit: `m`, `h`, `d` or `w` (e.g. `30m`, `24h`, `7d`).
+    pub since: Option<String>,
+    /// Only alarms that fired more than this long ago (same format as
+    /// `since`), e.g. `7d` for a stale backlog.
+    pub older_than: Option<String>,
     /// Page number (1-based, default 1).
     pub page: Option<u64>,
     /// Items per page (default 20, max 100).
     pub page_size: Option<u64>,
 }
 
+/// Query parameters for the alarm summary endpoints.
+#[derive(Debug, Default, Deserialize, IntoParams)]
+pub struct AlarmSummaryQuery {
+    /// Only count alarms that fired within this long before now, as a number
+    /// and a unit: `m`, `h`, `d` or `w` (e.g. `24h`, `7d`).
+    pub since: Option<String>,
+}
+
 /// Request body for `POST .../alarms/{alarm_id}/silence`.
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct SilenceAlarmRequest {
-    /// How long to mute this alarm (and future re-fires of the same
-    /// type/scope) for, in hours. Must be between 1 and 168 (7 days).
+    /// How long, in hours (1 to 168), to suppress new alarms of this alarm's
+    /// scope: the same type, project, deployment, container, service and
+    /// alert rule. The silence covers future re-fires of that scope, not
+    /// only this alarm, and ends early if this alarm is resolved. To clear
+    /// alarms from the open backlog without muting future ones, resolve them
+    /// (acknowledged alarms stay open).
     pub duration_hours: i64,
 }
 
@@ -216,6 +268,12 @@ pub struct BulkAlarmFilter {
     pub environment_id: Option<i32>,
     /// Filter by deployment ID.
     pub deployment_id: Option<i32>,
+    /// Only alarms that fired within this long before now (`30m`, `24h`,
+    /// `7d`, `2w`).
+    pub since: Option<String>,
+    /// Only alarms that fired more than this long ago (`7d` clears a stale
+    /// backlog without touching new alarms or silencing anything).
+    pub older_than: Option<String>,
 }
 
 /// Request body for `POST .../alarms/bulk`. Provide exactly one of
@@ -255,6 +313,118 @@ impl BulkAlarmResponse {
             remaining: outcome.remaining,
         }
     }
+}
+
+/// Longest age window accepted by `since` / `older_than` (10 years).
+const MAX_ALARM_AGE_DAYS: i64 = 3650;
+
+/// Parse an age such as `30m`, `24h`, `7d` or `2w` into a duration.
+fn parse_alarm_age(value: &str, field: &str) -> Result<chrono::Duration, Problem> {
+    let invalid = |reason: String| {
+        problemdetails::new(StatusCode::BAD_REQUEST)
+            .with_title(format!("Invalid {field}"))
+            .with_detail(format!(
+                "Invalid {field} '{value}': {reason}. Use a positive number followed by m, h, d or w (e.g. 30m, 24h, 7d, 2w)"
+            ))
+    };
+    let trimmed = value.trim();
+    let Some(unit) = trimmed.chars().last() else {
+        return Err(invalid("it is empty".to_string()));
+    };
+    let amount: i64 = trimmed[..trimmed.len() - unit.len_utf8()]
+        .parse()
+        .map_err(|_| invalid("the amount is not a whole number".to_string()))?;
+    if amount <= 0 {
+        return Err(invalid("the amount must be greater than zero".to_string()));
+    }
+    let minutes_per_unit = match unit {
+        'm' => 1,
+        'h' => 60,
+        'd' => 24 * 60,
+        'w' => 7 * 24 * 60,
+        other => return Err(invalid(format!("unknown unit '{other}'"))),
+    };
+    let minutes = amount
+        .checked_mul(minutes_per_unit)
+        .filter(|minutes| *minutes <= MAX_ALARM_AGE_DAYS * 24 * 60)
+        .ok_or_else(|| invalid(format!("it exceeds {MAX_ALARM_AGE_DAYS} days")))?;
+    Ok(chrono::Duration::minutes(minutes))
+}
+
+/// `fired_at` bounds of an age window: (fired at or after, fired before).
+type FiredAtBounds = (
+    Option<chrono::DateTime<chrono::Utc>>,
+    Option<chrono::DateTime<chrono::Utc>>,
+);
+
+/// Turn `since` / `older_than` ages into the `fired_at` bounds of
+/// [`AlarmFilters`], relative to `now`.
+fn parse_age_window(
+    since: Option<&str>,
+    older_than: Option<&str>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<FiredAtBounds, Problem> {
+    let fired_after = since
+        .map(|value| parse_alarm_age(value, "since").map(|age| now - age))
+        .transpose()?;
+    let fired_before = older_than
+        .map(|value| parse_alarm_age(value, "older_than").map(|age| now - age))
+        .transpose()?;
+    if let (Some(after), Some(before)) = (fired_after, fired_before) {
+        if after >= before {
+            return Err(problemdetails::new(StatusCode::BAD_REQUEST)
+                .with_title("Invalid age window")
+                .with_detail(format!(
+                    "since ({}) must be longer than older_than ({}), otherwise no alarm can match",
+                    since.unwrap_or_default(),
+                    older_than.unwrap_or_default()
+                )));
+        }
+    }
+    Ok((fired_after, fired_before))
+}
+
+/// Build list/bulk [`AlarmFilters`] from their shared query fields.
+#[allow(clippy::too_many_arguments, reason = "one argument per filter field")]
+fn alarm_filters(
+    alarm_type: Option<&str>,
+    status: Option<&str>,
+    severity: Option<&str>,
+    environment_id: Option<i32>,
+    deployment_id: Option<i32>,
+    since: Option<&str>,
+    older_than: Option<&str>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<AlarmFilters, Problem> {
+    let (fired_after, fired_before) = parse_age_window(since, older_than, now)?;
+    Ok(AlarmFilters {
+        environment_id,
+        deployment_id,
+        alarm_type: parse_alarm_type_filter(alarm_type)?,
+        status: parse_status_filter(status)?,
+        severity: parse_severity_filter(severity)?,
+        fired_after,
+        fired_before,
+    })
+}
+
+fn list_filters(params: &ListAlarmsQuery) -> Result<AlarmFilters, Problem> {
+    alarm_filters(
+        params.alarm_type.as_deref(),
+        params.status.as_deref(),
+        params.severity.as_deref(),
+        params.environment_id,
+        params.deployment_id,
+        params.since.as_deref(),
+        params.older_than.as_deref(),
+        chrono::Utc::now(),
+    )
+}
+
+fn summary_since(
+    query: &AlarmSummaryQuery,
+) -> Result<Option<chrono::DateTime<chrono::Utc>>, Problem> {
+    Ok(parse_age_window(query.since.as_deref(), None, chrono::Utc::now())?.0)
 }
 
 fn parse_alarm_type_filter(value: Option<&str>) -> Result<Option<AlarmType>, Problem> {
@@ -306,13 +476,16 @@ fn parse_severity_filter(
 fn bulk_selector(request: &BulkAlarmRequest) -> Result<BulkAlarmSelector, Problem> {
     match (&request.alarm_ids, &request.filter) {
         (Some(ids), None) => Ok(BulkAlarmSelector::Ids(ids.clone())),
-        (None, Some(filter)) => Ok(BulkAlarmSelector::Matching(AlarmFilters {
-            environment_id: filter.environment_id,
-            deployment_id: filter.deployment_id,
-            alarm_type: parse_alarm_type_filter(filter.alarm_type.as_deref())?,
-            status: parse_status_filter(filter.status.as_deref())?,
-            severity: parse_severity_filter(filter.severity.as_deref())?,
-        })),
+        (None, Some(filter)) => Ok(BulkAlarmSelector::Matching(alarm_filters(
+            filter.alarm_type.as_deref(),
+            filter.status.as_deref(),
+            filter.severity.as_deref(),
+            filter.environment_id,
+            filter.deployment_id,
+            filter.since.as_deref(),
+            filter.older_than.as_deref(),
+            chrono::Utc::now(),
+        )?)),
         (Some(_), Some(_)) | (None, None) => Err(problemdetails::new(StatusCode::BAD_REQUEST)
             .with_title("Invalid Bulk Alarm Request")
             .with_detail(format!(
@@ -495,6 +668,7 @@ impl AuditOperation for AlarmUnsilencedAudit {
     ),
     responses(
         (status = 200, description = "Paginated list of alarms", body = AlarmListResponse),
+        (status = 400, description = "Invalid filter (alarm_type, status, severity, since or older_than)"),
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Insufficient permissions"),
         (status = 500, description = "Internal server error"),
@@ -514,17 +688,7 @@ pub async fn list_project_alarms(
     let page = params.page.unwrap_or(1);
     let page_size = params.page_size.unwrap_or(20);
 
-    let alarm_type_filter = parse_alarm_type_filter(params.alarm_type.as_deref())?;
-    let status_filter = parse_status_filter(params.status.as_deref())?;
-    let severity_filter = parse_severity_filter(params.severity.as_deref())?;
-
-    let filters = AlarmFilters {
-        environment_id: params.environment_id,
-        deployment_id: params.deployment_id,
-        alarm_type: alarm_type_filter,
-        status: status_filter,
-        severity: severity_filter,
-    };
+    let filters = list_filters(&params)?;
 
     let (items, total) = state
         .alarm_service
@@ -542,7 +706,8 @@ pub async fn list_project_alarms(
     }))
 }
 
-/// Get alarm counts by status/severity/type for a project (dashboard summary widget).
+/// Get open alarm counts by status/severity/type/age for a project
+/// (dashboard summary widget), optionally only for alarms fired `since` ago.
 #[utoipa::path(
     get,
     path = "/projects/{project_id}/alarms/summary",
@@ -550,9 +715,11 @@ pub async fn list_project_alarms(
     operation_id = "getProjectAlarmsSummary",
     params(
         ("project_id" = i32, Path, description = "Project ID"),
+        AlarmSummaryQuery,
     ),
     responses(
         (status = 200, description = "Alarm summary counts", body = AlarmSummaryResponse),
+        (status = 400, description = "Invalid since"),
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Insufficient permissions"),
         (status = 500, description = "Internal server error"),
@@ -563,14 +730,16 @@ pub async fn get_project_alarms_summary(
     RequireAuth(auth): RequireAuth,
     State(state): State<Arc<AlarmAppState>>,
     Path(project_id): Path<i32>,
+    Query(query): Query<AlarmSummaryQuery>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, DeploymentsRead);
     project_scope_guard!(auth, project_id);
     project_access_guard!(auth, project_id, state.project_access_checker);
 
+    let since = summary_since(&query)?;
     let summary = state
         .alarm_service
-        .get_alarm_summary(Some(project_id))
+        .get_alarm_summary(Some(project_id), since)
         .await
         .map_err(Problem::from)?;
 
@@ -687,8 +856,12 @@ pub async fn resolve_alarm(
     Ok(StatusCode::OK)
 }
 
-/// Silence an alarm (and future re-fires of the same type/scope) for a
-/// chosen duration, without permanently resolving it.
+/// Silence an alarm's scope: for the chosen duration, new alarms of the same
+/// type, project, deployment, container, service and alert rule are not
+/// raised or notified. This mutes future re-fires, not just this alarm, and
+/// does not resolve it. To clear alarms from the open backlog without muting
+/// new ones, resolve them (`POST .../alarms/bulk` accepts `older_than`);
+/// acknowledged alarms stay open.
 #[utoipa::path(
     post,
     path = "/projects/{project_id}/alarms/{alarm_id}/silence",
@@ -855,7 +1028,10 @@ async fn run_bulk_alarm_update(
 }
 
 /// Acknowledge or resolve many alarms of a project at once — either the
-/// explicit `alarm_ids` or every alarm matching `filter`.
+/// explicit `alarm_ids` or every alarm matching `filter`. A filter with
+/// `older_than` (and optionally `alarm_type`) clears a stale backlog without
+/// silencing anything: alarms that fire later are raised and notified as
+/// usual.
 #[utoipa::path(
     post,
     path = "/projects/{project_id}/alarms/bulk",
@@ -905,6 +1081,7 @@ pub async fn bulk_update_project_alarms(
     params(ListAlarmsQuery),
     responses(
         (status = 200, description = "Paginated list of system alarms", body = AlarmListResponse),
+        (status = 400, description = "Invalid filter (alarm_type, status, severity, since or older_than)"),
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Insufficient permissions"),
         (status = 500, description = "Internal server error"),
@@ -921,17 +1098,7 @@ pub async fn list_system_alarms(
     let page = params.page.unwrap_or(1);
     let page_size = params.page_size.unwrap_or(20);
 
-    let alarm_type_filter = parse_alarm_type_filter(params.alarm_type.as_deref())?;
-    let status_filter = parse_status_filter(params.status.as_deref())?;
-    let severity_filter = parse_severity_filter(params.severity.as_deref())?;
-
-    let filters = AlarmFilters {
-        environment_id: params.environment_id,
-        deployment_id: params.deployment_id,
-        alarm_type: alarm_type_filter,
-        status: status_filter,
-        severity: severity_filter,
-    };
+    let filters = list_filters(&params)?;
 
     let (items, total) = state
         .alarm_service
@@ -949,14 +1116,17 @@ pub async fn list_system_alarms(
     }))
 }
 
-/// Get alarm counts by status/severity/type for system alarms (dashboard summary widget).
+/// Get open alarm counts by status/severity/type/age for system alarms
+/// (dashboard summary widget), optionally only for alarms fired `since` ago.
 #[utoipa::path(
     get,
     path = "/system/alarms/summary",
     tag = "Alarms",
     operation_id = "getSystemAlarmsSummary",
+    params(AlarmSummaryQuery),
     responses(
         (status = 200, description = "System alarm summary counts", body = AlarmSummaryResponse),
+        (status = 400, description = "Invalid since"),
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Insufficient permissions"),
         (status = 500, description = "Internal server error"),
@@ -966,12 +1136,14 @@ pub async fn list_system_alarms(
 pub async fn get_system_alarms_summary(
     RequireAuth(auth): RequireAuth,
     State(state): State<Arc<AlarmAppState>>,
+    Query(query): Query<AlarmSummaryQuery>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, SystemAdmin);
 
+    let since = summary_since(&query)?;
     let summary = state
         .alarm_service
-        .get_alarm_summary(None)
+        .get_alarm_summary(None, since)
         .await
         .map_err(Problem::from)?;
 
@@ -1076,8 +1248,12 @@ pub async fn resolve_system_alarm(
     Ok(StatusCode::OK)
 }
 
-/// Silence a system alarm (and future re-fires of the same type/scope) for a
-/// chosen duration, without permanently resolving it.
+/// Silence a system alarm's scope: for the chosen duration, new alarms of the
+/// same type and scope are not raised or notified. This mutes future
+/// re-fires, not just this alarm, and does not resolve it. To clear alarms
+/// from the open backlog without muting new ones, resolve them
+/// (`POST /system/alarms/bulk` accepts `older_than`); acknowledged alarms
+/// stay open.
 #[utoipa::path(
     post,
     path = "/system/alarms/{alarm_id}/silence",
@@ -1285,6 +1461,7 @@ pub fn configure_routes() -> Router<Arc<AlarmAppState>> {
         AlarmResponse,
         AlarmListResponse,
         AlarmSummaryResponse,
+        AlarmAgeBucketsResponse,
         SilenceAlarmRequest,
         BulkAlarmRequest,
         BulkAlarmActionRequest,
@@ -1725,5 +1902,277 @@ mod tests {
             request.filter.and_then(|f| f.alarm_type).as_deref(),
             Some("container_crash")
         );
+    }
+
+    // ── Age windows (`since` / `older_than`) ──────────────────────────
+
+    #[test]
+    fn alarm_ages_parse_minutes_hours_days_and_weeks() {
+        for (value, minutes) in [
+            ("30m", 30),
+            ("24h", 24 * 60),
+            ("7d", 7 * 24 * 60),
+            (" 2w ", 14 * 24 * 60),
+        ] {
+            assert_eq!(
+                parse_alarm_age(value, "since").unwrap(),
+                chrono::Duration::minutes(minutes),
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_alarm_ages_are_400_problems_naming_the_field() {
+        for value in ["", "7", "d", "0d", "-1h", "1.5h", "7y", "99999w"] {
+            let problem = parse_alarm_age(value, "older_than").unwrap_err();
+            assert_eq!(problem.status_code, StatusCode::BAD_REQUEST, "{value:?}");
+            let detail = problem
+                .body
+                .get("detail")
+                .and_then(|detail| detail.as_str())
+                .unwrap_or_default()
+                .to_string();
+            assert!(detail.contains("older_than"), "{value:?}: {detail}");
+        }
+    }
+
+    #[test]
+    fn an_empty_age_window_is_rejected() {
+        let now = Utc::now();
+        assert!(parse_age_window(Some("1d"), Some("7d"), now).is_err());
+        assert!(parse_age_window(Some("7d"), Some("7d"), now).is_err());
+        let (after, before) = parse_age_window(Some("30d"), Some("7d"), now).unwrap();
+        assert_eq!(after, Some(now - chrono::Duration::days(30)));
+        assert_eq!(before, Some(now - chrono::Duration::days(7)));
+    }
+
+    #[test]
+    fn list_query_age_window_becomes_fired_at_bounds() {
+        let query = ListAlarmsQuery {
+            since: Some("24h".to_string()),
+            ..Default::default()
+        };
+        let before = Utc::now();
+        let filters = list_filters(&query).unwrap();
+        let after = filters.fired_after.unwrap();
+        assert!(after <= before - chrono::Duration::hours(24) + chrono::Duration::seconds(5));
+        assert!(after >= before - chrono::Duration::hours(24) - chrono::Duration::seconds(5));
+        assert!(filters.fired_before.is_none());
+    }
+
+    #[test]
+    fn bulk_filter_older_than_selects_a_stale_backlog() {
+        let request: BulkAlarmRequest = serde_json::from_str(
+            r#"{"action":"resolve","filter":{"alarm_type":"container_restart","older_than":"7d"}}"#,
+        )
+        .unwrap();
+        let Ok(BulkAlarmSelector::Matching(filters)) = bulk_selector(&request) else {
+            panic!("a filter request must select by filter");
+        };
+        assert_eq!(filters.alarm_type, Some(AlarmType::ContainerRestart));
+        assert!(filters.fired_after.is_none());
+        let cutoff = filters.fired_before.unwrap();
+        let expected = Utc::now() - chrono::Duration::days(7);
+        assert!((cutoff - expected).num_seconds().abs() < 5);
+
+        let bad: BulkAlarmRequest =
+            serde_json::from_str(r#"{"action":"resolve","filter":{"older_than":"soon"}}"#).unwrap();
+        assert!(bulk_selector(&bad).is_err());
+    }
+
+    #[test]
+    fn summary_response_carries_age_buckets_and_the_window() {
+        let since = chrono::DateTime::parse_from_rfc3339("2026-11-28T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let summary = AlarmSummary {
+            total_active: 6,
+            firing: 6,
+            by_age: AlarmAgeBuckets {
+                last_24h: 1,
+                from_1d_to_7d: 2,
+                older_than_7d: 3,
+            },
+            since: Some(since),
+            ..Default::default()
+        };
+        let body = serde_json::to_value(AlarmSummaryResponse::from(summary)).unwrap();
+        assert_eq!(body["by_age"]["last_24h"], 1);
+        assert_eq!(body["by_age"]["from_1d_to_7d"], 2);
+        assert_eq!(body["by_age"]["older_than_7d"], 3);
+        assert_eq!(body["since"], "2026-11-28T10:00:00Z");
+        // Fields that existed before keep their names.
+        for field in [
+            "total_active",
+            "firing",
+            "acknowledged",
+            "critical",
+            "warning",
+            "by_type",
+        ] {
+            assert!(body.get(field).is_some(), "missing {field}");
+        }
+    }
+
+    #[test]
+    fn openapi_documents_the_age_window_and_silence_scope() {
+        use utoipa::OpenApi as _;
+        let doc = serde_json::to_value(AlarmsApiDoc::openapi()).unwrap();
+        let params = |path: &str| -> Vec<String> {
+            doc["paths"][path]["get"]["parameters"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|p| p["name"].as_str().unwrap().to_string())
+                .collect()
+        };
+        assert!(params("/projects/{project_id}/alarms/summary").contains(&"since".to_string()));
+        assert!(params("/system/alarms/summary").contains(&"since".to_string()));
+        let list = params("/projects/{project_id}/alarms");
+        assert!(list.contains(&"since".to_string()) && list.contains(&"older_than".to_string()));
+        let silence =
+            doc["paths"]["/projects/{project_id}/alarms/{alarm_id}/silence"]["post"].to_string();
+        assert!(silence.contains("future re-fires"), "{silence}");
+        let bulk_filter = doc["components"]["schemas"]["BulkAlarmFilter"]["properties"].clone();
+        assert!(bulk_filter.get("older_than").is_some());
+    }
+
+    // ── Router: auth, permissions and Problem Details ─────────────────
+
+    fn session(role: temps_authz::Role) -> temps_authz::AuthContext {
+        let user = temps_entities::users::Model {
+            id: 1,
+            name: "Test".into(),
+            email: "test@example.com".into(),
+            password_hash: None,
+            email_verified: true,
+            email_verification_token: None,
+            email_verification_expires: None,
+            password_reset_token: None,
+            password_reset_expires: None,
+            must_change_password: false,
+            deleted_at: None,
+            mfa_secret: None,
+            mfa_enabled: false,
+            mfa_recovery_codes: None,
+            oidc_subject: None,
+            oidc_provider_id: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        temps_authz::AuthContext::new_session(user, role)
+    }
+
+    struct NoAudit;
+
+    #[async_trait]
+    impl temps_core::AuditLogger for NoAudit {
+        async fn create_audit_log(
+            &self,
+            _: &dyn temps_core::AuditOperation,
+        ) -> temps_core::AuditResult<()> {
+            Ok(())
+        }
+    }
+
+    async fn get(
+        db: sea_orm::DatabaseConnection,
+        auth: Option<temps_authz::AuthContext>,
+        uri: &str,
+    ) -> (StatusCode, serde_json::Value) {
+        use tower::ServiceExt as _;
+        let state = Arc::new(AlarmAppState {
+            alarm_service: make_alarm_service(db),
+            audit_service: Arc::new(NoAudit),
+            project_access_checker: None,
+        });
+        let mut request = axum::http::Request::builder()
+            .method("GET")
+            .uri(uri)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        if let Some(auth) = auth {
+            request.extensions_mut().insert(auth);
+        }
+        let response = configure_routes()
+            .with_state(state)
+            .oneshot(request)
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+        (status, body)
+    }
+
+    fn empty_db() -> sea_orm::DatabaseConnection {
+        MockDatabase::new(DatabaseBackend::Postgres).into_connection()
+    }
+
+    #[tokio::test]
+    async fn summary_routes_require_auth_and_the_right_permission() {
+        for uri in [
+            "/projects/1/alarms/summary?since=24h",
+            "/system/alarms/summary?since=24h",
+        ] {
+            let (status, _) = get(empty_db(), None, uri).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{uri}");
+        }
+        // A plain user cannot read host-wide system alarms.
+        let (status, body) = get(
+            empty_db(),
+            Some(session(temps_authz::Role::User)),
+            "/system/alarms/summary",
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(body["title"].is_string(), "{body}");
+    }
+
+    #[tokio::test]
+    async fn an_invalid_since_is_a_400_problem_before_any_query() {
+        for uri in [
+            "/projects/1/alarms/summary?since=yesterday",
+            "/projects/1/alarms?since=7d&older_than=30d",
+            "/system/alarms?older_than=0h",
+        ] {
+            // The mock has no results queued: reaching the database would fail.
+            let (status, body) =
+                get(empty_db(), Some(session(temps_authz::Role::Admin)), uri).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {body}");
+            assert!(body["detail"].is_string(), "{uri}: {body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn summary_with_since_returns_age_buckets() {
+        let row = maplit::btreemap! {
+            "status" => sea_orm::Value::String(Some(Box::new("firing".to_string()))),
+            "severity" => sea_orm::Value::String(Some(Box::new("critical".to_string()))),
+            "alarm_type" => sea_orm::Value::String(Some(Box::new("container_crash".to_string()))),
+            "cnt" => sea_orm::Value::BigInt(Some(2)),
+            "last_24h" => sea_orm::Value::BigInt(Some(2)),
+            "from_1d_to_7d" => sea_orm::Value::BigInt(Some(0)),
+            "older_than_7d" => sea_orm::Value::BigInt(Some(0)),
+        };
+        // One grouped query: every count comes from the same snapshot.
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results(vec![vec![row]])
+            .into_connection();
+
+        let (status, body) = get(
+            db,
+            Some(session(temps_authz::Role::Admin)),
+            "/projects/1/alarms/summary?since=24h",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["total_active"], 2);
+        assert_eq!(body["by_age"]["last_24h"], 2);
+        assert_eq!(body["by_type"]["container_crash"], 2);
+        assert!(body["since"].as_str().unwrap().ends_with('Z'), "{body}");
     }
 }
