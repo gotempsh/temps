@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { describe, expect, test } from 'bun:test'
-import { buildLimitsRequest, ingressSettingsRequest } from './admin.js'
+import { buildLimitsRequest, ingressSettingsRequest, leaseSecsFlag } from './admin.js'
 import { registerNodesCommands } from './index.js'
 import { runWithApi } from '../../lib/mock-api.js'
 
@@ -40,6 +40,24 @@ describe('node admin helpers', () => {
   })
 })
 
+describe('--lease', () => {
+  test('takes a duration from 5 minutes to 30 days, or default', () => {
+    expect(leaseSecsFlag('default')).toBeNull()
+    expect(leaseSecsFlag('5m')).toBe(300)
+    expect(leaseSecsFlag('1d')).toBe(86_400)
+    expect(leaseSecsFlag('7D')).toBe(604_800)
+    expect(leaseSecsFlag('30d')).toBe(2_592_000)
+    expect(leaseSecsFlag('3600')).toBe(3600)
+  })
+
+  test('refuses what the API would refuse, before asking it', () => {
+    expect(() => leaseSecsFlag('299')).toThrow(/outside 5m to 30d/)
+    expect(() => leaseSecsFlag('31d')).toThrow(/outside 5m to 30d/)
+    expect(() => leaseSecsFlag('forever')).toThrow(/not a duration/)
+    expect(() => leaseSecsFlag('-5m')).toThrow(/not a duration/)
+  })
+})
+
 describe('temps nodes (admin)', () => {
   const routes = {
     'GET /internal/nodes/3': { id: 3, name: 'worker-a' },
@@ -54,6 +72,7 @@ describe('temps nodes (admin)', () => {
     'PUT /internal/nodes/3/public-ingress/settings': { enabled: true },
     'PATCH /internal/nodes/3/public-ingress': { enabled: false },
     'POST /internal/nodes/3/public-ingress/check': { reachable: true },
+    'PUT /internal/nodes/3/public-ingress/lease': { enabled: true, http_port: 80, https_port: 443, lease_secs: 86400, effective_lease_secs: 86400 },
     'GET /internal/environments/9/workload-mode': { workload_mode: 'legacy' },
     'PUT /internal/environments/9/workload-mode': { workload_mode: 'shadow' },
   }
@@ -71,6 +90,12 @@ describe('temps nodes (admin)', () => {
     [['public-ingress', '3', '--https-port', '8443'], ['GET /internal/nodes/3/public-ingress/settings', 'PUT /internal/nodes/3/public-ingress/settings']],
     [['public-ingress', '3', '--disable', '--toggle-only', '--yes'], ['PATCH /internal/nodes/3/public-ingress']],
     [['public-ingress', '3', '--check'], ['POST /internal/nodes/3/public-ingress/check']],
+    [['public-ingress', '3', '--lease', '1d'], ['PUT /internal/nodes/3/public-ingress/lease']],
+    [['public-ingress', '3', '--lease', 'default'], ['PUT /internal/nodes/3/public-ingress/lease']],
+    [
+      ['public-ingress', '3', '--lease', '1d', '--https-port', '8443'],
+      ['PUT /internal/nodes/3/public-ingress/lease', 'GET /internal/nodes/3/public-ingress/settings', 'PUT /internal/nodes/3/public-ingress/settings'],
+    ],
     [['workload-mode', '9'], ['GET /internal/environments/9/workload-mode']],
     [['workload-mode', '9', 'shadow', '--yes'], ['PUT /internal/environments/9/workload-mode']],
   ])('nodes %p', async (argv, requests) => {
@@ -99,6 +124,14 @@ describe('temps nodes (admin)', () => {
     for (const extra of [[], ['--toggle-only'], ['--check']]) {
       const run = await runWithApi(registerNodesCommands, ['nodes', 'public-ingress', '3', '--enable', '--disable', ...extra, '--yes'], routes)
       expect(run.error?.message).toMatch(/not both/)
+      expect(run.requests).toEqual([])
+    }
+  })
+
+  test('public-ingress refuses a lease outside 5m to 30d before calling the API', async () => {
+    for (const lease of ['1m', '31d', 'forever']) {
+      const run = await runWithApi(registerNodesCommands, ['nodes', 'public-ingress', '3', '--lease', lease], routes)
+      expect(run.error?.message).toMatch(/--lease/)
       expect(run.requests).toEqual([])
     }
   })
