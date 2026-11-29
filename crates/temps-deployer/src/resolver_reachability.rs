@@ -169,12 +169,8 @@ impl ResolverReachability {
                 probed_from = %container,
                 firewall = %describe_firewall(self.firewall.as_ref()),
                 manual_rule = %access.manual_rule_hint(),
-                "Containers cannot reach the Temps DNS resolver at {}:53 although the host can: \
-                 the host firewall is dropping DNS queries from bridge {}, so containers cannot \
-                 resolve *.temps.local or public names. {}",
-                access.gateway(),
-                access.bridge(),
-                remediation(self.firewall.as_ref(), access)
+                "{}",
+                unreachable_message(access, container, self.firewall.as_ref())
             ),
             ContainerDnsReachability::Unverified { reason } => debug!(
                 bridge = access.bridge(),
@@ -214,17 +210,38 @@ fn describe_firewall(firewall: Option<&FirewallState>) -> String {
     }
 }
 
+/// The diagnostic for a container that got no valid answer. It states only
+/// what the probe observed -- no valid reply, while the host's own probe got
+/// one -- and names a filtering firewall as the likely cause, not a certain
+/// one: a timeout, a socket error and a malformed reply all look the same.
+fn unreachable_message(
+    access: &ResolverAccess,
+    container: &str,
+    firewall: Option<&FirewallState>,
+) -> String {
+    format!(
+        "No valid answer from the Temps DNS resolver at {gateway}:53 when queried from container \
+         {container} on bridge {bridge} ({PROBE_ATTEMPTS} attempts), although the host's own \
+         query is answered. Containers on this bridge may be unable to resolve *.temps.local or \
+         public names. A host firewall dropping DNS from the bridge is the most likely cause. {}",
+        remediation(firewall, access),
+        gateway = access.gateway(),
+        bridge = access.bridge(),
+    )
+}
+
 /// The operator's next step, given what Temps could do itself.
 fn remediation(firewall: Option<&FirewallState>, access: &ResolverAccess) -> String {
     match firewall {
         Some(FirewallState::Open(_)) | Some(FirewallState::NoIptables) => format!(
-            "Temps' iptables rule is not enough on this host, which means an nftables ruleset or \
-             firewalld drops the traffic first; add a rule there to {}.",
+            "Temps' own iptables rule is in place, so if a firewall is the cause it is one that \
+             iptables does not control, such as an nftables ruleset or firewalld; add a rule \
+             there to {}.",
             access.manual_rule_hint()
         ),
         Some(FirewallState::Failed(_)) | None => format!(
             "Temps could not add its own iptables rule (it needs CAP_NET_ADMIN and the iptables \
-             tools); add a rule to {}.",
+             tools); if a firewall is the cause, add a rule to {}.",
             access.manual_rule_hint()
         ),
     }
@@ -396,5 +413,25 @@ mod tests {
         );
         let text = remediation(Some(&FirewallState::Failed("denied".into())), &access);
         assert!(text.contains("CAP_NET_ADMIN"), "{text}");
+    }
+
+    #[test]
+    fn the_unreachable_diagnostic_states_only_what_was_observed() {
+        let access = access();
+        for firewall in [
+            Some(FirewallState::Open(vec!["iptables"])),
+            Some(FirewallState::Failed("denied".into())),
+            Some(FirewallState::NoIptables),
+            None,
+        ] {
+            let text = unreachable_message(&access, "app", firewall.as_ref());
+            assert!(text.starts_with("No valid answer from the Temps DNS resolver at 172.18.0.1:53 when queried from container app on bridge br-0a1b2c3d4e5f"), "{text}");
+            assert!(text.contains("most likely cause"), "{text}");
+            // A failed probe cannot tell a dropped packet from a timeout or a
+            // bad reply, so no firewall is named as the certain cause.
+            assert!(!text.contains("is dropping"), "{text}");
+            assert!(!text.contains("which means"), "{text}");
+            assert!(text.contains("from 172.18.0.0/16 to 172.18.0.1"), "{text}");
+        }
     }
 }
