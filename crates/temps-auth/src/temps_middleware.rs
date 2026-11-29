@@ -193,35 +193,42 @@ impl AuthMiddleware {
                 .extensions()
                 .get::<temps_core::RequestMetadata>()
                 .is_none_or(|metadata| metadata.is_secure);
-            if let Some(session_token) = self.extract_user_session_from_cookies(
+            let cookie_token = self.extract_user_session_from_cookies(
                 req.headers(),
                 secure_cookies,
                 &self.cookie_crypto,
-            ) {
+            );
+            // A plugin's page has an origin of its own, so its requests carry
+            // no cookie. Its address carries a ticket instead, which names
+            // the session the page was opened from and is accepted below
+            // that plugin only (see `plugin_page`).
+            //
+            // A valid ticket is the credential also when a cookie came
+            // along. Whether a browser sends the cookie with what a
+            // sandboxed page loads is the browser's call; the page must
+            // work, and be treated, the same either way.
+            let page_ticket = crate::plugin_page::ticket_in_path(req.uri().path()).and_then(
+                |(plugin, ticket)| {
+                    crate::plugin_page::session_of_ticket(
+                        &self.cookie_crypto,
+                        plugin,
+                        ticket,
+                        chrono::Utc::now(),
+                    )
+                    .map(|session_id| (plugin.to_string(), session_id))
+                },
+            );
+            // The session behind the request, and the plugin whose page
+            // ticket named it, when a ticket did.
+            let mut verified = None;
+            if let Some((plugin, session_id)) = page_ticket {
                 let lookup =
-                    bounded_lookup(self.auth_service.verify_session_details(&session_token)).await;
+                    bounded_lookup(self.auth_service.verify_session_by_id(session_id)).await;
                 match classify_session_lookup(lookup) {
-                    CredentialLookup::Valid(verified) => {
-                        let session_user = verified.user;
-                        // Resolved from the database on every request (never
-                        // cached on the session), so a role removal applies to
-                        // this session's very next request. A lookup failure
-                        // degrades to the least-privileged session role.
-                        let user_role = self
-                            .user_service
-                            .current_session_role(session_user.id)
-                            .await
-                            .unwrap_or(crate::permissions::Role::User);
-                        user = Some(session_user.clone());
-                        cookie_session = true;
-
-                        Some(crate::context::AuthContext::new_persisted_session(
-                            session_user,
-                            user_role,
-                            verified.session_id,
-                        ))
-                    }
-                    CredentialLookup::Rejected => None,
+                    CredentialLookup::Valid(session) => verified = Some((session, Some(plugin))),
+                    // The session ended and the ticket with it. A cookie
+                    // that came along still speaks for itself.
+                    CredentialLookup::Rejected => {}
                     CredentialLookup::Unavailable(reason) => {
                         return Ok(credential_check_unavailable(
                             CredentialKind::Session,
@@ -229,8 +236,58 @@ impl AuthMiddleware {
                         ));
                     }
                 }
-            } else {
-                None
+            }
+            if verified.is_none() {
+                if let Some(session_token) = &cookie_token {
+                    let lookup =
+                        bounded_lookup(self.auth_service.verify_session_details(session_token))
+                            .await;
+                    match classify_session_lookup(lookup) {
+                        CredentialLookup::Valid(session) => verified = Some((session, None)),
+                        CredentialLookup::Rejected => {}
+                        CredentialLookup::Unavailable(reason) => {
+                            return Ok(credential_check_unavailable(
+                                CredentialKind::Session,
+                                &reason,
+                            ));
+                        }
+                    }
+                }
+            }
+            match verified {
+                Some((verified, page_of)) => {
+                    let session_user = verified.user;
+                    // Resolved from the database on every request (never
+                    // cached on the session), so a role removal applies to
+                    // this session's very next request. A lookup failure
+                    // degrades to the least-privileged session role.
+                    let user_role = self
+                        .user_service
+                        .current_session_role(session_user.id)
+                        .await
+                        .unwrap_or(crate::permissions::Role::User);
+                    user = Some(session_user.clone());
+                    match page_of {
+                        // The ticket authenticated this request, not the
+                        // cookie, so the same-origin check below, which
+                        // exists for the cookie, does not apply: a page with
+                        // an origin of its own is never same-origin, and a
+                        // ticket is not something a browser attaches on its
+                        // own.
+                        Some(plugin) => {
+                            req.extensions_mut()
+                                .insert(crate::plugin_page::PluginPageTicket { plugin });
+                        }
+                        None => cookie_session = true,
+                    }
+
+                    Some(crate::context::AuthContext::new_persisted_session(
+                        session_user,
+                        user_role,
+                        verified.session_id,
+                    ))
+                }
+                None => None,
             }
         };
 
@@ -1439,6 +1496,185 @@ mod tests {
                 cleared.iter().any(|value| value.starts_with("session=;")),
                 "{cleared:?}"
             );
+        }
+    }
+
+    /// A plugin's page has an origin of its own and gets no session cookie:
+    /// the ticket in its address stands in for the session, below that
+    /// plugin and nowhere else.
+    mod page_ticket_http {
+        use crate::http_test_support::{
+            auth_state, behind_middleware, insert_user, sealed_session, send_with_headers,
+        };
+        use crate::plugin_page::{page_path, PluginPageTicket};
+        use crate::state::AuthState;
+        use axum::http::StatusCode;
+        use std::sync::Arc;
+        use temps_test_utils::TestDatabase;
+
+        async fn test_db() -> Option<TestDatabase> {
+            match TestDatabase::with_migrations().await {
+                Ok(db) => Some(db),
+                Err(error)
+                    if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+                {
+                    println!("Docker not available, skipping test: {error}");
+                    None
+                }
+                Err(error) => panic!("test database setup failed: {error}"),
+            }
+        }
+
+        /// Says who the middleware found behind a request, and for which
+        /// plugin's page a ticket was accepted.
+        async fn who(request: axum::extract::Request) -> axum::Json<serde_json::Value> {
+            let user = request
+                .extensions()
+                .get::<crate::AuthContext>()
+                .map(|auth| auth.user_id());
+            let page_of = request
+                .extensions()
+                .get::<PluginPageTicket>()
+                .map(|ticket| ticket.plugin.clone());
+            axum::Json(serde_json::json!({ "user": user, "page_of": page_of }))
+        }
+
+        struct Opened {
+            router: axum::Router,
+            state: Arc<AuthState>,
+            user_id: i32,
+            /// The sealed session cookie value of the session the page was
+            /// opened from.
+            cookie: String,
+            /// `/api/x/reports/~{ticket}/ui/`
+            page: String,
+        }
+
+        async fn open_reports_page(db: &TestDatabase) -> Opened {
+            let connection = db.connection_arc();
+            let state = auth_state(connection.clone());
+            let user = insert_user(
+                connection.as_ref(),
+                &format!("page-{}@example.com", uuid::Uuid::new_v4()),
+            )
+            .await;
+            let sealed = sealed_session(&state, user.id).await;
+            let token = state.cookie_crypto.decrypt(&sealed).expect("session token");
+            let session = state
+                .auth_service
+                .verify_session_details(&token)
+                .await
+                .expect("the session is valid");
+            let page = page_path(
+                &state.cookie_crypto,
+                "reports",
+                session.session_id,
+                chrono::Utc::now(),
+            )
+            .expect("a page path");
+            let routes = axum::Router::new()
+                .route("/api/x/{plugin}/{*rest}", axum::routing::any(who))
+                .route("/api/projects", axum::routing::any(who));
+            Opened {
+                router: behind_middleware(routes, state.clone(), connection, false),
+                state,
+                user_id: user.id,
+                cookie: format!("session={sealed}"),
+                page,
+            }
+        }
+
+        #[tokio::test]
+        async fn a_page_ticket_signs_its_reader_in_below_its_own_plugin_only() {
+            let Some(db) = test_db().await else { return };
+            let opened = open_reports_page(&db).await;
+            let ticket = opened
+                .page
+                .strip_prefix("/api/x/reports/")
+                .and_then(|rest| rest.strip_suffix("/ui/"))
+                .expect("the page path carries a ticket");
+
+            // The page and what it loads: no cookie, only the address.
+            let (status, body) =
+                send_with_headers(&opened.router, "GET", &opened.page, &[], None).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(body["user"], opened.user_id);
+            assert_eq!(body["page_of"], "reports");
+
+            // The same ticket below another plugin, below a path that only
+            // resolves to this plugin, and in front of the API itself.
+            for path in [
+                format!("/api/x/exports/{ticket}/ui/"),
+                format!("/api/x/exports/../reports/{ticket}/ui/"),
+                format!("/api/x/reports/{ticket}/../../projects"),
+                format!("/api/x/reports/ui/{ticket}"),
+                format!("/api/projects?ticket={ticket}"),
+            ] {
+                let (status, body) =
+                    send_with_headers(&opened.router, "GET", &path, &[], None).await;
+                assert_eq!(status, StatusCode::OK, "{path}");
+                assert!(body["user"].is_null(), "{path}: {body}");
+                assert!(body["page_of"].is_null(), "{path}: {body}");
+            }
+        }
+
+        #[tokio::test]
+        async fn a_page_call_is_not_held_to_the_cookie_s_same_origin_rule() {
+            let Some(db) = test_db().await else { return };
+            let opened = open_reports_page(&db).await;
+            let call = format!("{}api/items", opened.page.trim_end_matches("ui/"));
+            let cross_origin = [
+                ("host", "console.example"),
+                ("origin", "null"),
+                ("sec-fetch-site", "cross-site"),
+            ];
+
+            // A sandboxed page is never same-origin; its ticket is not a
+            // credential a browser attaches on its own, so nothing is forged.
+            let (status, body) =
+                send_with_headers(&opened.router, "POST", &call, &cross_origin, None).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["page_of"], "reports");
+
+            // A cookie that came along changes nothing: the ticket is
+            // the credential of a request below it.
+            let mut with_cookie = cross_origin.to_vec();
+            with_cookie.push(("cookie", &opened.cookie));
+            let (status, body) =
+                send_with_headers(&opened.router, "POST", &call, &with_cookie, None).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["page_of"], "reports");
+
+            // Below something that is not a ticket the cookie is the
+            // credential, and the cookie's rule applies.
+            let (status, body) = send_with_headers(
+                &opened.router,
+                "POST",
+                "/api/x/reports/~not-a-ticket/api/items",
+                &with_cookie,
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+            assert_eq!(body["title"], "Cross-Origin Request Refused");
+        }
+
+        #[tokio::test]
+        async fn a_page_ticket_ends_when_its_session_does() {
+            let Some(db) = test_db().await else { return };
+            let opened = open_reports_page(&db).await;
+            opened
+                .state
+                .auth_service
+                .logout(opened.user_id, &axum::http::HeaderMap::new())
+                .await
+                .expect("signed out");
+
+            let (status, body) =
+                send_with_headers(&opened.router, "GET", &opened.page, &[], None).await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(body["user"].is_null(), "{body}");
+            assert!(body["page_of"].is_null(), "{body}");
         }
     }
 }

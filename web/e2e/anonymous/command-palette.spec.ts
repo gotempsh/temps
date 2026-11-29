@@ -125,24 +125,25 @@ test.describe('command palette', () => {
 
     const items = page.locator('[cmdk-item]')
     const project = page.locator('[cmdk-item][data-value="project:999"]')
+    // The common page that is named like the service: disk monitoring, in
+    // settings. Alerts is found by "monitoring" too, as a keyword, further
+    // down.
     const navigation = page.locator(
-      '[cmdk-item][data-value="/monitoring/alerts"]'
+      '[cmdk-item][data-value="/settings/disk-monitoring"]'
     )
 
     await expect(project).toBeVisible()
     await expect(navigation).toBeVisible()
 
-    // The actual guarantee: the project outranks the similarly-named common
-    // page. Both earn an identical title boost ("monitor" prefixes both
-    // "monitoring-app" and "Monitoring"), so the ordering rests on the Fuse
-    // score alone -- 0.5990 vs 0.5958 at the time of writing. That margin is
-    // thin by design of the scoring, which is exactly why it is pinned here:
-    // a scoring or keyword change that flips it should fail this test.
+    // The actual guarantee: the service outranks the similarly-named common
+    // page. "monitor" is in the title of both ("monitoring-app" and "Disk
+    // monitoring"), so a scoring or keyword change that puts the page first
+    // should fail this test.
     const values = await items.evaluateAll((elements) =>
       elements.map((element) => element.getAttribute('data-value'))
     )
     const projectIndex = values.indexOf('project:999')
-    const navigationIndex = values.indexOf('/monitoring/alerts')
+    const navigationIndex = values.indexOf('/settings/disk-monitoring')
     expect(projectIndex).toBeGreaterThanOrEqual(0)
     expect(navigationIndex).toBeGreaterThanOrEqual(0)
     expect(projectIndex).toBeLessThan(navigationIndex)
@@ -153,7 +154,7 @@ test.describe('command palette', () => {
     // group of services.
     await expect(project.locator(':scope > span').last()).toHaveText('Service')
     await expect(navigation.locator(':scope > span').last()).toHaveText(
-      'Navigation'
+      'Settings'
     )
 
     // Icons survive the flattening: projects render an avatar, pages an svg.

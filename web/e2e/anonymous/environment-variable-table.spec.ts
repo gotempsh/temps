@@ -3,6 +3,7 @@
 
 import { expect, test } from '@playwright/test'
 import type { HttpCheckView, SaveHttpCheck } from '../../src/api/client'
+import { emptyShellBody } from '../fixtures'
 
 for (const width of [1440, 390]) {
   test(`environment variable table at ${width}px preserves secrets and explains checks`, async ({
@@ -39,8 +40,9 @@ for (const width of [1440, 390]) {
       updated_at: 1,
     }
     await page.route('**/api/**', async (route) => {
-      const path = new URL(route.request().url()).pathname.replace(/^\/api/, '')
-      let body: unknown = []
+      const url = new URL(route.request().url())
+      const path = url.pathname.replace(/^\/api/, '')
+      let body: unknown = emptyShellBody(url) ?? []
       if (path === '/projects/1/http-checks') {
         if (route.request().method() === 'POST') {
           saved = route.request().postDataJSON() as SaveHttpCheck
@@ -583,7 +585,8 @@ for (const width of [1440, 390]) {
       page.getByRole('table', { name: 'Environment variables' })
     ).toBeVisible()
     await expect(
-      page.getByRole('button', { name: /Show all|Reveal|Hide all/i })
+      // Anchored: the page's tab menu is a button named "… Show all views".
+      page.getByRole('button', { name: /^(Show all|Hide all)$|^Reveal\b/i })
     ).toHaveCount(0)
     expect(reveals).toHaveLength(1)
     await page.goto('/projects/example-app/environment-variables/999999')

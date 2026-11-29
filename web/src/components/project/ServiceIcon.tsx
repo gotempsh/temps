@@ -25,6 +25,7 @@ export interface ServiceIconProps {
     name: string
     service_template_image_url?: string | null
     source_type?: string | null
+    is_plugin?: boolean | null
   }
   size?: keyof typeof SIZES
   className?: string
@@ -33,7 +34,9 @@ export interface ServiceIconProps {
 /**
  * The one icon for a project or service, wherever one is listed beside its
  * name: its template image, then the favicon of its latest deployment, then
- * that deployment's screenshot, then its initial. Fetches its own media; icons
+ * that deployment's screenshot, then its initial. A service that runs a plugin
+ * shows a plugin mark instead: its address answers Temps only, so nothing is
+ * asked of it. Fetches its own media; icons
  * rendered together share one request (see service-media-batcher). Logos are
  * background context, so a failed read never reports the page as failing.
  */
@@ -42,8 +45,12 @@ export function ServiceIcon({
   size = 'md',
   className,
 }: ServiceIconProps) {
-  // An external project has no deployments to ask about.
-  const mediaId = service.source_type === 'external' ? undefined : service.id
+  // An external project has no deployments to ask about, and a plugin's
+  // deployment answers no one but Temps.
+  const mediaId =
+    service.source_type === 'external' || service.is_plugin
+      ? undefined
+      : service.id
   const media = useQuery({
     queryKey: ['service-media', mediaId],
     queryFn:
@@ -60,6 +67,7 @@ export function ServiceIcon({
       deploymentUrl={media.data?.url}
       screenshotLocation={media.data?.screenshot_location}
       templateImageUrl={service.service_template_image_url}
+      plugin={service.is_plugin}
       className={cn(s.box, className)}
       logoClassName={s.logo}
       fallbackClassName={s.initial}

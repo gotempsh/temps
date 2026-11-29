@@ -72,8 +72,9 @@ const GROUP = {
 }
 
 async function submit() {
+  // "Create project", or "Create with N services" once some are picked.
   const button = within(document.body).getByRole('button', {
-    name: /create project/i,
+    name: /^create (project|with \d+ services?)$/i,
   })
   await act(async () => {
     fireEvent.click(button)
@@ -151,5 +152,37 @@ test('shows the server error and keeps what was typed', async () => {
     'A project named Acme Shop exists'
   )
   expect(nameInput()?.value).toBe('Acme Shop')
+  api.restore()
+})
+
+test('asks to move a picked service that is in another project, and only then', async () => {
+  const moves: (string | null)[] = []
+  const api = mockApi({
+    'GET /projects': () => jsonResponse({ projects: [], total: 0 }),
+    'POST /project-groups': (request) => {
+      moves.push(new URL(request.url).searchParams.get('move'))
+      return jsonResponse(GROUP, 201)
+    },
+  })
+
+  const standalone = render(dialog(true, [{ id: 3, name: 'web' }]))
+  await act(async () => {
+    fireEvent.change(nameInput()!, { target: { value: 'Acme Shop' } })
+  })
+  await submit()
+  standalone.unmount()
+
+  render(
+    dialog(true, [
+      { id: 3, name: 'web' },
+      { id: 9, name: 'api', moves: true },
+    ])
+  )
+  await act(async () => {
+    fireEvent.change(nameInput()!, { target: { value: 'Acme Shop' } })
+  })
+  await submit()
+
+  expect(moves).toEqual([null, 'true'])
   api.restore()
 })

@@ -12,6 +12,18 @@ const services = [
   { id: 102, name: 'Cache Redis', service_type: 'redis', status: 'running' },
   { id: 103, name: 'App MariaDB', service_type: 'mariadb', status: 'running' },
 ]
+// More databases than are listed at a glance: these are found by searching.
+const manyServices = [
+  ...services,
+  ...[1, 2, 3, 4, 5].map((index) => ({
+    id: 200 + index,
+    name: `Reporting Postgres ${index}`,
+    service_type: 'postgres',
+    status: 'running',
+  })),
+]
+/** The databases on this server, which the console asks for a page at a time. */
+const SERVER_DATABASES_API = /\/api\/external-services(\?.*)?$/
 const providers = ['postgres', 'redis', 'mariadb', 'mongodb', 's3'].map(
   (service_type) => ({
     service_type,
@@ -28,8 +40,8 @@ test('existing databases can be searched and linked, while creation keeps projec
   const { projects } = await (await page.request.get('/api/projects')).json()
   const project = projects[0]
   expect(project).toBeTruthy()
-  await page.route('**/api/external-services', (route) =>
-    route.fulfill({ json: services })
+  await page.route(SERVER_DATABASES_API, (route) =>
+    route.fulfill({ json: manyServices })
   )
   let linked = false
   let fail = true
@@ -75,8 +87,11 @@ test('existing databases can be searched and linked, while creation keeps projec
   ).toBeEnabled()
   fail = false
   await page.getByRole('button', { name: 'Link database', exact: true }).click()
+  // Linked now, and listed as such instead of offered for linking.
   await expect(
-    page.getByRole('heading', { name: 'Linked', exact: true })
+    page
+      .getByRole('region', { name: 'Linked', exact: true })
+      .getByText('App MariaDB', { exact: true })
   ).toBeVisible()
   await page.getByRole('button', { name: /Create database/ }).click()
   await expect(page.getByRole('menuitem')).toHaveCount(5)
@@ -86,37 +101,63 @@ test('existing databases can be searched and linked, while creation keeps projec
   )
 })
 
-test('empty databases offer all supported types and load errors do not look empty', async ({
+test('a service without databases offers every supported type, and load errors do not look empty', async ({
   page,
 }) => {
   const { projects } = await (await page.request.get('/api/projects')).json()
   const project = projects[0]
-  let failed = true
-  await page.route('**/api/external-services', (route) =>
-    failed
+  let linksFail = true
+  let serverFails = true
+  await page.route(SERVER_DATABASES_API, (route) =>
+    serverFails
       ? route.fulfill({
           status: 500,
           json: { detail: 'Database list unavailable' },
         })
       : route.fulfill({ json: [] })
   )
-  await page.route(`**/api/external-services/projects/${project.id}`, (route) =>
-    route.fulfill({ json: [] })
+  await page.route(
+    `**/api/external-services/projects/${project.id}`,
+    (route) =>
+      linksFail
+        ? route.fulfill({
+            status: 500,
+            json: { detail: 'Database links unavailable' },
+          })
+        : route.fulfill({ json: [] })
   )
   await page.route('**/api/external-services/providers/metadata', (route) =>
     route.fulfill({ json: providers })
   )
   await page.goto(`/projects/${project.slug}/storage`)
+  // What the service is linked to is unknown: the page says so instead of
+  // looking like a service without databases.
   await expect(page.getByText('Databases could not be loaded')).toBeVisible()
+  const cards = page.getByRole('region', { name: 'Create a database' })
+  await expect(cards).toHaveCount(0)
+  await expect(page.getByText(/No databases are linked/)).toHaveCount(0)
+
+  linksFail = false
+  await page
+    .getByRole('alert')
+    .filter({ hasText: 'Databases could not be loaded' })
+    .getByRole('button', { name: 'Retry', exact: true })
+    .click()
+  await expect(cards).toBeVisible()
+  await expect(page.getByText(/No databases are linked/)).toBeVisible()
+  // The databases on the server still cannot be read: linking says so on
+  // its own, and what is linked and creating a database are unaffected.
+  const unreadable = page.getByRole('region', {
+    name: 'Link an existing database',
+  })
   await expect(
-    page.getByRole('heading', { name: 'Create your first database' })
-  ).toHaveCount(0)
-  failed = false
-  await page.getByRole('button', { name: 'Retry databases' }).click()
-  await expect(
-    page.getByRole('heading', { name: 'Create your first database' })
+    unreadable.getByText('The databases on this server could not be loaded')
   ).toBeVisible()
-  const cards = page.getByRole('region', { name: 'Create your first database' })
+  serverFails = false
+  await unreadable.getByRole('button', { name: 'Retry', exact: true }).click()
+  // The server has no database to link: linking is not offered at all.
+  await expect(unreadable).toHaveCount(0)
+
   await expect(cards.getByRole('link')).toHaveCount(5)
   await expect(page.getByRole('menu')).toHaveCount(0)
   await page.screenshot({
@@ -134,7 +175,7 @@ for (const mode of ['project', 'custom'] as const) {
     const { projects } = await (await page.request.get('/api/projects')).json()
     const project = projects[0]
     let selection: Record<string, unknown> | undefined
-    await page.route('**/api/external-services', (route) =>
+    await page.route(SERVER_DATABASES_API, (route) =>
       route.fulfill({ json: [services[0]] })
     )
     await page.route(
@@ -149,8 +190,9 @@ for (const mode of ['project', 'custom'] as const) {
       return route.fulfill({ json: {} })
     })
     await page.goto(`/projects/${project.slug}/storage`)
+    // Nothing is linked yet, so creating is not "a new" database.
     await expect(
-      page.getByRole('region', { name: 'Create a new database' })
+      page.getByRole('region', { name: 'Create a database' })
     ).toBeVisible()
     await page.getByRole('button', { name: 'Link', exact: true }).click()
     await page

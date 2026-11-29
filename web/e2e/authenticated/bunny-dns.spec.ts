@@ -266,6 +266,25 @@ test('delivery setup selects Bunny DNS and Bunny CDN independently using the des
   await page.route('**/api/projects/84/custom-domains', (r) =>
     r.fulfill({ json: { domains: [] } })
   )
+  // A service Temps serves lists its addresses per environment.
+  const reachability = '**/api/projects/84/environments/1/reachability'
+  await page.route(reachability, (r) =>
+    r.fulfill({
+      json: {
+        project_id: 84,
+        environment_id: 1,
+        environment_name: 'production',
+        deployed: false,
+        running_on: [],
+        state: 'not_reachable',
+        summary: 'Not deployed yet.',
+        addresses: [],
+        plan: null,
+        primary_address: null,
+      },
+    })
+  )
+  await page.route(`${reachability}/runs`, (r) => r.fulfill({ json: [] }))
   await page.route(
     /\/api\/projects\/84\/domain-delivery-bindings(?:\?.*)?$/,
     (r) => fulfillPage(r, [])
@@ -297,12 +316,11 @@ test('delivery setup selects Bunny DNS and Bunny CDN independently using the des
   )
   await page.goto('/projects/bunny-delivery-demo/settings/domains')
   await expect(
-    page.getByRole('heading', { name: 'No domains configured yet' })
+    page
+      .getByRole('region', { name: 'production', exact: true })
+      .getByText('No address yet. Make it reachable gives it one.')
   ).toBeVisible()
-  // The page header and the empty state both offer it (DESIGN.md).
-  await expect(
-    page.getByRole('button', { name: /^Add domain/ }).first()
-  ).toBeVisible()
+  await expect(page.getByRole('button', { name: /^Add domain/ })).toBeVisible()
   const settings = page.getByRole('button', { name: 'DNS and CDN settings' })
   await expect(settings).toHaveAttribute('aria-expanded', 'false')
   await expect(

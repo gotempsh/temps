@@ -40,6 +40,7 @@ pub mod mesh_doctor;
 pub mod occupied;
 pub mod overlay_name;
 pub mod overlay_routes;
+pub mod resolver_access;
 pub mod vm;
 pub mod vxlan_holder;
 

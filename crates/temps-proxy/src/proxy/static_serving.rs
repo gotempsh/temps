@@ -54,7 +54,7 @@ impl LoadBalancer {
             Self::traffic_classification(&ctx.path, &ctx.user_agent);
         let proxy_log_request = CreateProxyLogRequest {
             method: ctx.method.clone(),
-            path: ctx.path.clone(),
+            path: temps_core::plugin_page::path_for_log(&ctx.path).into_owned(),
             query_string: ctx.query_string.clone(),
             host: ctx.host.clone(),
             status_code,

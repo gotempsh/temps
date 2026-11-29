@@ -57,6 +57,8 @@ pub mod pagination;
 pub mod payload_blobs;
 pub mod plugin;
 pub mod plugin_builder;
+pub mod plugin_page;
+pub mod plugin_secret;
 pub mod private_ingress;
 pub mod private_network;
 pub mod problemdetails;
@@ -188,6 +190,7 @@ pub use managed_backup_scoped_credentials::{
 };
 pub use on_demand::*;
 pub use payload_blobs::{PayloadBlobError, PayloadBlobStore};
+pub use plugin_secret::{plugin_service_secret, PLUGIN_SECRET_ENV};
 pub use project_access::{
     ApplicationDataNetworkReconciler, MembershipPermissionResolver, ProjectAccessChecker,
 };

@@ -19,7 +19,7 @@ const destinations = [
 ]
 
 for (const width of [390, 768, 1920]) {
-  test(`sidebar pages share full-width content and one set of gutters at ${width}px`, async ({
+  test(`sidebar pages take the width their shell picks and one set of gutters at ${width}px`, async ({
     page,
   }) => {
     await page.setViewportSize({ width, height: 1080 })
@@ -39,6 +39,7 @@ for (const width of [390, 768, 1920]) {
           const childStyle = getComputedStyle(child)
           return {
             gutter: Number.parseFloat(outerStyle.paddingLeft),
+            pageWidth: element.getAttribute('data-page-width'),
             maxWidth: innerStyle.maxWidth,
             innerWidth: inner.getBoundingClientRect().width,
             childWidth: child.getBoundingClientRect().width,
@@ -50,7 +51,12 @@ for (const width of [390, 768, 1920]) {
         expect(dimensions.gutter).toBe(
           width >= 1024 ? 32 : width >= 640 ? 24 : 16
         )
-        expect(dimensions.maxWidth).toBe('none')
+        // The route shell picks the width: a form is capped and centered,
+        // a list or table takes the whole column. No page caps itself.
+        expect(['form', 'full']).toContain(dimensions.pageWidth)
+        expect(dimensions.maxWidth).toBe(
+          dimensions.pageWidth === 'form' ? '1024px' : 'none'
+        )
         expect(
           Math.abs(dimensions.innerWidth - dimensions.childWidth)
         ).toBeLessThan(2)

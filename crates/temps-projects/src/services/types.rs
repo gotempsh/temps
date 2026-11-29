@@ -91,6 +91,10 @@ pub struct Project {
     /// instance can live on any domain and a project may have no clone URL at
     /// all.
     pub git_provider_type: Option<String>,
+    /// Whether this service runs a plugin, or was created to run one and has
+    /// not been deployed yet. Such a service is added, updated and removed
+    /// from the plugin settings, and its address is not one people open.
+    pub is_plugin: bool,
     pub is_on_demand: bool,
     pub deployment_config: Option<temps_entities::prelude::DeploymentConfig>,
     pub attack_mode: bool,

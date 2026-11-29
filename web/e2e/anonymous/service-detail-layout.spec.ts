@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { expect, test, type Page } from '@playwright/test'
+import { emptyShellBody } from '../fixtures'
 
 const member = {
   container_id: 'abc123',
@@ -17,8 +18,9 @@ const member = {
 async function mockService(page: Page, width: number) {
   await page.setViewportSize({ width, height: 1000 })
   await page.route('**/api/**', async (route) => {
-    const path = new URL(route.request().url()).pathname.replace(/^\/api/, '')
-    let body: unknown = []
+    const url = new URL(route.request().url())
+    const path = url.pathname.replace(/^\/api/, '')
+    let body: unknown = emptyShellBody(url) ?? []
     if (path === '/user/me')
       body = {
         id: 1,
@@ -28,9 +30,6 @@ async function mockService(page: Page, width: number) {
         role: 'admin',
         mfa_enabled: false,
       }
-    else if (path === '/operations')
-      // The header's operations tray reads a page object.
-      body = { operations: [], total: 0, page: 1, per_page: 20, total_pages: 0 }
     else if (path === '/external-services/23')
       body = {
         service: {

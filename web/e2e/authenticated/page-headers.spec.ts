@@ -6,7 +6,10 @@ test('console page headers share gutters, typography, and top spacing', async ({
   page,
 }) => {
   await page.setViewportSize({ width: 1440, height: 1000 })
-  let reference: { x: number; y: number } | undefined
+  // Every header starts at the same gutter. Its distance from the top is
+  // shared by the pages of one kind: under a tab strip, or without one.
+  let gutter: number | undefined
+  const tops: { tabs?: number; plain?: number } = {}
   for (const route of [
     '/proxy-logs',
     '/logs',
@@ -21,17 +24,28 @@ test('console page headers share gutters, typography, and top spacing', async ({
     const header = page.locator('[data-page-header]').first()
     await expect(header).toBeVisible()
     const heading = header.locator('h1')
-    await expect(heading).toHaveCSS('font-size', '24px')
+    // A page a tab strip already names keeps its title for screen readers
+    // and outlines without printing the same words twice; any other page
+    // prints it, at one size.
+    const namedByTabs = await heading.evaluate((element) =>
+      element.classList.contains('sr-only')
+    )
+    if (namedByTabs)
+      await expect(
+        page.locator('[data-page-container] nav [aria-current]')
+      ).not.toHaveCount(0)
+    else await expect(heading).toHaveCSS('font-size', '24px')
     const bounds = await header.evaluate((element) => {
       const container = element.closest('[data-page-container]')!
       const outer = container.getBoundingClientRect()
       const inner = element.getBoundingClientRect()
       return { x: inner.x - outer.x, y: inner.y - outer.y }
     })
-    if (reference) {
-      expect(bounds!.x).toBe(reference.x)
-      expect(bounds!.y).toBe(reference.y)
-    } else reference = bounds!
+    gutter ??= bounds.x
+    expect(bounds.x, route).toBe(gutter)
+    const kind = namedByTabs ? 'tabs' : 'plain'
+    tops[kind] ??= bounds.y
+    expect(bounds.y, route).toBe(tops[kind])
   }
   await page.goto('/proxy-logs')
   await expect(page.locator('[data-page-header]')).toBeVisible()

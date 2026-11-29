@@ -62,6 +62,21 @@ test('a project with no deployment shows its initial, without a second label', a
   expect(view.container.querySelector('[role="img"]')).toBeNull()
 })
 
+test('a service that runs a plugin shows a plugin mark and asks for no media', async () => {
+  const api = mockApi({
+    [MEDIA]: () =>
+      jsonResponse({
+        projects: { 11: { url: 'https://plugin.example.test/' } },
+      }),
+  })
+  const view = icon({ id: 11, name: 'example', is_plugin: true })
+  await settle()
+  expect(api.calls).toEqual([])
+  expect(view.container.querySelector('img')).toBeNull()
+  expect(view.container.querySelector('[data-plugin-mark]')).not.toBeNull()
+  expect(view.container.textContent).toBe('')
+})
+
 test('a failed media request still shows the initial', async () => {
   mockApi({ [MEDIA]: () => jsonResponse({ title: 'Boom' }, 500) })
   const view = icon({ id: 10, name: 'example' })

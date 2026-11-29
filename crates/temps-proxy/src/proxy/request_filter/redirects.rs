@@ -239,8 +239,7 @@ impl LoadBalancer {
             debug!(
                 request_id = %ctx.request_id,
                 host = %ctx.host,
-                path = %ctx.path,
-                redirect_url = %redirect_url,
+                path = %temps_core::plugin_page::path_for_log(&ctx.path),
                 "Redirecting HTTP to HTTPS"
             );
 
