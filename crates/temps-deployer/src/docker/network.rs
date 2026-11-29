@@ -438,7 +438,11 @@ impl DockerRuntime {
             )
             .await
             .ok()?;
-        if info.driver.as_deref().is_some_and(|driver| driver != "bridge") {
+        if info
+            .driver
+            .as_deref()
+            .is_some_and(|driver| driver != "bridge")
+        {
             return None;
         }
         let interface = bridge_interface_name(info.id.as_deref(), info.options.as_ref())?;
@@ -447,7 +451,12 @@ impl DockerRuntime {
             let subnet = config.subnet?.parse::<ipnet::Ipv4Net>().ok()?;
             Some((subnet, gateway))
         })?;
-        match temps_network::resolver_access::ResolverAccess::new(&interface, subnet, gateway) {
+        match temps_network::resolver_access::ResolverAccess::new(
+            temps_network::resolver_access::ResolverAccessOwner::ControlPlane,
+            &interface,
+            subnet,
+            gateway,
+        ) {
             Ok(access) => Some(access),
             Err(error) => {
                 warn!(

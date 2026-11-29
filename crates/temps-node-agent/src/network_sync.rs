@@ -2606,11 +2606,13 @@ fn publish_resolver_address(
 /// most every `RESOLVER_ACCESS_RECHECK`; a failure is logged once until it
 /// changes or clears.
 async fn ensure_worker_resolver_access(bridge: &str, subnet: Ipv4Net, gateway: std::net::Ipv4Addr) {
-    use temps_network::resolver_access::{ResolverAccess, ResolverAccessGuard};
+    use temps_network::resolver_access::{
+        ResolverAccess, ResolverAccessGuard, ResolverAccessOwner,
+    };
     static STATE: tokio::sync::Mutex<(ResolverAccessGuard, Option<String>)> =
         tokio::sync::Mutex::const_new((ResolverAccessGuard::new(), None));
 
-    let access = match ResolverAccess::new(bridge, subnet, gateway) {
+    let access = match ResolverAccess::new(ResolverAccessOwner::Node, bridge, subnet, gateway) {
         Ok(access) => access,
         Err(error) => {
             warn!(bridge, subnet = %subnet, gateway = %gateway, error = %error, "Cannot describe the overlay bridge for the DNS resolver firewall rule");

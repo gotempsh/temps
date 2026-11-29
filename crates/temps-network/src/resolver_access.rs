@@ -12,7 +12,7 @@
 //! arrives on loopback. Containers then lose *all* name resolution, public
 //! names included, because the resolver is usually their only upstream.
 //!
-//! [`ResolverAccessGuard`] keeps exactly two rules at the top of `INPUT` --
+//! [`ResolverAccessGuard`] keeps exactly two rules per owner at the top of `INPUT` --
 //! UDP and TCP port 53, from the bridge's subnet, arriving on the bridge,
 //! addressed to its gateway -- on every iptables backend that has the chain.
 //! Each reconcile rewrites stale or misplaced owned rules in one
@@ -36,20 +36,43 @@ use ipnet::Ipv4Net;
 
 use crate::error::NetworkError;
 
-/// Ownership marker on the rules this module manages. Only rules carrying it
-/// are ever deleted.
-pub const RESOLVER_ACCESS_COMMENT: &str = "temps-resolver-access-v1";
+/// Prefix of every ownership marker this module writes. Rules are owned per
+/// [`ResolverAccessOwner`], so two owners on one host never delete each
+/// other's rules.
+pub const RESOLVER_ACCESS_COMMENT_PREFIX: &str = "temps-resolver-access-v1-";
 const INPUT_CHAIN: &str = "INPUT";
 const DNS_PORT: &str = "53";
 
-/// How long a verified state is trusted before the firewall is read again.
-/// Bounds how long a firewall reload can leave containers without DNS.
+/// How long a reconcile result is trusted before the firewall is read again,
+/// successful or not. Bounds how long a firewall reload can leave containers
+/// without DNS, and how often a failing backend is retried.
 pub const RESOLVER_ACCESS_RECHECK: Duration = Duration::from_secs(30);
+
+/// Which Temps process owns a pair of rules. `temps serve` (the control
+/// plane's resolver on the app bridge) and `temps agent` (a node's resolver
+/// on its overlay bridge) can both run natively on one host, each with its
+/// own bridge; each deletes only rules carrying its own marker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ResolverAccessOwner {
+    ControlPlane,
+    Node,
+}
+
+impl ResolverAccessOwner {
+    /// The exact `--comment` value on this owner's rules.
+    pub fn marker(self) -> &'static str {
+        match self {
+            Self::ControlPlane => "temps-resolver-access-v1-control-plane",
+            Self::Node => "temps-resolver-access-v1-node",
+        }
+    }
+}
 
 /// The single path the resolver must accept: queries from `subnet`, arriving
 /// on `bridge`, addressed to `gateway`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ResolverAccess {
+    owner: ResolverAccessOwner,
     bridge: String,
     subnet: Ipv4Net,
     gateway: Ipv4Addr,
@@ -59,7 +82,12 @@ impl ResolverAccess {
     /// Validate the bridge description before it is turned into firewall
     /// arguments. The interface name comes from Docker and the gateway from
     /// IPAM; both are checked so a malformed value can never widen the rule.
-    pub fn new(bridge: &str, subnet: Ipv4Net, gateway: Ipv4Addr) -> Result<Self, NetworkError> {
+    pub fn new(
+        owner: ResolverAccessOwner,
+        bridge: &str,
+        subnet: Ipv4Net,
+        gateway: Ipv4Addr,
+    ) -> Result<Self, NetworkError> {
         let valid_name = !bridge.is_empty()
             && bridge.len() <= 15
             && bridge
@@ -81,10 +109,15 @@ impl ResolverAccess {
             });
         }
         Ok(Self {
+            owner,
             bridge: bridge.to_string(),
             subnet,
             gateway,
         })
+    }
+
+    pub fn owner(&self) -> ResolverAccessOwner {
+        self.owner
     }
 
     pub fn bridge(&self) -> &str {
@@ -128,7 +161,7 @@ struct AccessRule {
 }
 
 impl AccessRule {
-    fn args(&self) -> Vec<String> {
+    fn args(&self, marker: &str) -> Vec<String> {
         [
             "-i",
             &self.input,
@@ -145,7 +178,7 @@ impl AccessRule {
             "-m",
             "comment",
             "--comment",
-            RESOLVER_ACCESS_COMMENT,
+            marker,
             "-j",
             "ACCEPT",
         ]
@@ -155,49 +188,91 @@ impl AccessRule {
     }
 }
 
-/// Whether a `-S INPUT` line carries our ownership marker, quoted or not.
-fn is_owned(tokens: &[&str]) -> bool {
-    tokens
-        .windows(2)
-        .any(|pair| pair[0] == "--comment" && pair[1].trim_matches('"') == RESOLVER_ACCESS_COMMENT)
+/// Split one `iptables -S` line the way `iptables-restore` reads it:
+/// whitespace separates arguments, double quotes group them, and a backslash
+/// escapes the next character. A comment containing spaces is therefore one
+/// argument, so text inside it can never pass for a separate `--comment`.
+/// `None` for an unterminated quote; such a line is never treated as ours.
+fn tokenize(line: &str) -> Option<Vec<String>> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut quoted = false;
+    let mut chars = line.chars();
+    while let Some(character) = chars.next() {
+        match character {
+            '\\' => {
+                current.push(chars.next()?);
+                in_token = true;
+            }
+            '"' => {
+                quoted = !quoted;
+                in_token = true;
+            }
+            character if character.is_ascii_whitespace() && !quoted => {
+                if in_token {
+                    tokens.push(std::mem::take(&mut current));
+                    in_token = false;
+                }
+            }
+            character => {
+                current.push(character);
+                in_token = true;
+            }
+        }
+    }
+    if quoted {
+        return None;
+    }
+    if in_token {
+        tokens.push(current);
+    }
+    Some(tokens)
 }
 
-/// Parse an owned rule. Anything with a clause we did not write (negation,
-/// another match, a different target) returns `None`, so it is rewritten
-/// rather than trusted because it resembles the desired rule.
-fn parse_rule(tokens: &[&str]) -> Option<AccessRule> {
+/// The rule's complete `--comment` values.
+fn comments(tokens: &[String]) -> impl Iterator<Item = &str> {
+    tokens
+        .windows(2)
+        .filter(|pair| pair[0] == "--comment")
+        .map(|pair| pair[1].as_str())
+}
+
+/// Parse a rule carrying `marker`. Anything with a clause we did not write
+/// (negation, another match, a different target) returns `None`, so it is
+/// rewritten rather than trusted because it resembles the desired rule.
+fn parse_rule(tokens: &[String], marker: &str) -> Option<AccessRule> {
     let mut input = None;
     let mut source = None;
     let mut destination = None;
-    let mut protocol = None;
+    let mut protocol: Option<&str> = None;
     let mut dport = None;
     let mut jump = None;
     let mut comment = None;
     let mut index = 2;
     while index < tokens.len() {
-        let value = *tokens.get(index + 1)?;
-        match tokens[index] {
+        let value = tokens.get(index + 1)?.as_str();
+        match tokens[index].as_str() {
             "-i" if input.is_none() => input = Some(value.to_string()),
             "-s" if source.is_none() => source = Some(value.parse::<Ipv4Net>().ok()?),
             "-d" if destination.is_none() => destination = Some(value.parse::<Ipv4Net>().ok()?),
-            "-p" if protocol.is_none() => protocol = Some(value.to_string()),
-            "-m" if value == "comment" || Some(value) == protocol.as_deref() => {}
+            "-p" if protocol.is_none() => protocol = Some(value),
+            "-m" if value == "comment" || Some(value) == protocol => {}
             "--dport" if dport.is_none() => dport = Some(value),
-            "--comment" if comment.is_none() => comment = Some(value.trim_matches('"')),
+            "--comment" if comment.is_none() => comment = Some(value),
             "-j" if jump.is_none() => jump = Some(value),
             _ => return None,
         }
         index += 2;
     }
-    if dport != Some(DNS_PORT) || jump != Some("ACCEPT") || comment != Some(RESOLVER_ACCESS_COMMENT)
-    {
+    if dport != Some(DNS_PORT) || jump != Some("ACCEPT") || comment != Some(marker) {
         return None;
     }
     Some(AccessRule {
         input: input?,
         source: source?,
         destination: destination?,
-        protocol: protocol?,
+        protocol: protocol?.to_string(),
     })
 }
 
@@ -210,19 +285,39 @@ enum Plan {
     /// host) never creates firewall state there; a firewall that later starts
     /// filtering is picked up on the next recheck.
     NotFiltering,
-    /// An `iptables-restore --noflush` batch: delete every owned rule, then
-    /// insert the desired pair at the top of the chain.
+    /// An `iptables-restore --noflush` batch: delete every rule this owner
+    /// wrote, then insert the desired pair at the top of the chain.
     Rewrite(String),
 }
 
-/// Decide from `iptables -S INPUT` output. The desired pair must be the first
-/// two rules of the chain and the only owned ones: anything after a rule
-/// another tool inserted may already have been dropped by it.
+/// One `-A INPUT` line: as printed (for an exact `-D`), and split.
+struct ListedRule<'a> {
+    line: &'a str,
+    tokens: Option<Vec<String>>,
+}
+
+impl ListedRule<'_> {
+    fn has_comment(&self, predicate: impl Fn(&str) -> bool) -> bool {
+        self.tokens
+            .as_deref()
+            .is_some_and(|tokens| comments(tokens).any(predicate))
+    }
+}
+
+/// Decide from `iptables -S INPUT` output. The desired pair must sit in the
+/// leading block of resolver-access rules (any owner's, so the control plane
+/// and a node on one host do not keep displacing each other) and be the only
+/// rules carrying this owner's marker. Anything after a rule another tool
+/// inserted may already have been dropped by it.
 fn plan(listing: &str, access: &ResolverAccess) -> Plan {
-    let rules: Vec<Vec<&str>> = listing
+    let marker = access.owner.marker();
+    let rules: Vec<ListedRule> = listing
         .lines()
-        .map(|line| line.split_ascii_whitespace().collect::<Vec<_>>())
-        .filter(|tokens| tokens.len() >= 2 && tokens[0] == "-A" && tokens[1] == INPUT_CHAIN)
+        .filter(|line| line.starts_with("-A INPUT "))
+        .map(|line| ListedRule {
+            line,
+            tokens: tokenize(line),
+        })
         .collect();
     let accept_policy = listing.lines().any(|line| {
         line.split_ascii_whitespace()
@@ -231,29 +326,35 @@ fn plan(listing: &str, access: &ResolverAccess) -> Plan {
     if rules.is_empty() && accept_policy {
         return Plan::NotFiltering;
     }
-    let owned: Vec<&Vec<&str>> = rules.iter().filter(|tokens| is_owned(tokens)).collect();
+    let owned: Vec<&ListedRule> = rules
+        .iter()
+        .filter(|rule| rule.has_comment(|comment| comment == marker))
+        .collect();
+    let leading: Vec<AccessRule> = rules
+        .iter()
+        .take_while(|rule| {
+            rule.has_comment(|comment| comment.starts_with(RESOLVER_ACCESS_COMMENT_PREFIX))
+        })
+        .filter_map(|rule| parse_rule(rule.tokens.as_deref()?, marker))
+        .collect();
     let desired = access.desired();
-    let leading_match = rules.len() >= desired.len()
-        && desired
-            .iter()
-            .zip(&rules)
-            .all(|(want, tokens)| parse_rule(tokens).as_ref() == Some(want));
-    if leading_match && owned.len() == desired.len() {
+    if owned.len() == desired.len() && desired.iter().all(|want| leading.contains(want)) {
         return Plan::Current;
     }
 
     let mut batch = String::from("*filter\n");
-    for tokens in owned {
+    for rule in owned {
+        // Deleted by the exact text iptables printed, quoting included.
         batch.push_str("-D");
-        for token in &tokens[1..] {
-            batch.push(' ');
-            batch.push_str(token);
-        }
+        batch.push_str(&rule.line[2..]);
         batch.push('\n');
     }
     // Inserted bottom-up so the UDP rule ends up first.
     for rule in desired.iter().rev() {
-        batch.push_str(&format!("-I {INPUT_CHAIN} 1 {}\n", rule.args().join(" ")));
+        batch.push_str(&format!(
+            "-I {INPUT_CHAIN} 1 {}\n",
+            rule.args(marker).join(" ")
+        ));
     }
     batch.push_str("COMMIT\n");
     Plan::Rewrite(batch)
@@ -278,38 +379,41 @@ impl ResolverAccessReport {
     }
 }
 
-/// Keeps the resolver path open across reboots and firewall reloads. Owns its
-/// last verified state so repeated calls on a fast reconcile loop only read
-/// the firewall every [`RESOLVER_ACCESS_RECHECK`].
+/// Keeps the resolver path open across reboots and firewall reloads. Repeated
+/// calls on a fast reconcile loop read the firewall at most every
+/// [`RESOLVER_ACCESS_RECHECK`] for unchanged access, whether the last attempt
+/// succeeded or failed; a change of bridge, subnet or gateway is reconciled
+/// immediately.
 #[derive(Debug, Default)]
 pub struct ResolverAccessGuard {
-    verified: Option<(ResolverAccess, Instant)>,
+    last_attempt: Option<(ResolverAccess, Instant)>,
 }
 
 impl ResolverAccessGuard {
     pub const fn new() -> Self {
-        Self { verified: None }
+        Self { last_attempt: None }
     }
 
-    /// Forget the verified state so the next call reads the firewall again,
+    /// Forget the last attempt so the next call reads the firewall again,
     /// e.g. after a probe from a container shows DNS is still unreachable.
     pub fn invalidate(&mut self) {
-        self.verified = None;
+        self.last_attempt = None;
     }
 
-    /// Reconcile `access`. Returns `None` when the state was verified recently
-    /// and the firewall was not read.
+    fn due(&self, access: &ResolverAccess, now: Instant) -> bool {
+        !self.last_attempt.as_ref().is_some_and(|(attempted, at)| {
+            attempted == access && now.saturating_duration_since(*at) < RESOLVER_ACCESS_RECHECK
+        })
+    }
+
+    /// Reconcile `access`. Returns `None` when it was attempted recently and
+    /// the firewall was not read.
     pub async fn ensure(&mut self, access: &ResolverAccess) -> Option<ResolverAccessReport> {
-        if self.verified.as_ref().is_some_and(|(verified, at)| {
-            verified == access && at.elapsed() < RESOLVER_ACCESS_RECHECK
-        }) {
+        if !self.due(access, Instant::now()) {
             return None;
         }
         let report = reconcile(access).await;
-        self.verified = report
-            .failed
-            .is_empty()
-            .then(|| (access.clone(), Instant::now()));
+        self.last_attempt = Some((access.clone(), Instant::now()));
         Some(report)
     }
 }
@@ -459,6 +563,7 @@ mod tests {
 
     fn access() -> ResolverAccess {
         ResolverAccess::new(
+            ResolverAccessOwner::ControlPlane,
             "br-0a1b2c3d4e5f",
             "172.18.0.0/16".parse().unwrap(),
             "172.18.0.1".parse().unwrap(),
@@ -466,9 +571,12 @@ mod tests {
         .unwrap()
     }
 
-    /// How `iptables -S INPUT` prints the desired pair.
-    const OWNED_UDP: &str = "-A INPUT -s 172.18.0.0/16 -d 172.18.0.1/32 -i br-0a1b2c3d4e5f -p udp -m udp --dport 53 -m comment --comment temps-resolver-access-v1 -j ACCEPT";
-    const OWNED_TCP: &str = "-A INPUT -s 172.18.0.0/16 -d 172.18.0.1/32 -i br-0a1b2c3d4e5f -p tcp -m tcp --dport 53 -m comment --comment temps-resolver-access-v1 -j ACCEPT";
+    /// How `iptables -S INPUT` prints the control plane's pair.
+    const OWNED_UDP: &str = "-A INPUT -s 172.18.0.0/16 -d 172.18.0.1/32 -i br-0a1b2c3d4e5f -p udp -m udp --dport 53 -m comment --comment temps-resolver-access-v1-control-plane -j ACCEPT";
+    const OWNED_TCP: &str = "-A INPUT -s 172.18.0.0/16 -d 172.18.0.1/32 -i br-0a1b2c3d4e5f -p tcp -m tcp --dport 53 -m comment --comment temps-resolver-access-v1-control-plane -j ACCEPT";
+    /// A node agent's pair on the same host, for its own bridge.
+    const NODE_UDP: &str = "-A INPUT -s 172.20.5.0/24 -d 172.20.5.1/32 -i br-temps0 -p udp -m udp --dport 53 -m comment --comment temps-resolver-access-v1-node -j ACCEPT";
+    const NODE_TCP: &str = "-A INPUT -s 172.20.5.0/24 -d 172.20.5.1/32 -i br-temps0 -p tcp -m tcp --dport 53 -m comment --comment temps-resolver-access-v1-node -j ACCEPT";
     const UFW_HOOK: &str = "-A INPUT -j ufw-before-logging-input";
 
     fn listing(rules: &[&str]) -> String {
@@ -487,14 +595,18 @@ mod tests {
         }
     }
 
+    fn delete(rule: &str) -> String {
+        rule.replacen("-A", "-D", 1)
+    }
+
     #[test]
     fn a_default_drop_chain_without_our_rules_gets_both_inserted_first() {
         let batch = batch(plan(&listing(&[UFW_HOOK]), &access()));
         assert_eq!(
             batch,
             "*filter\n\
-             -I INPUT 1 -i br-0a1b2c3d4e5f -s 172.18.0.0/16 -d 172.18.0.1/32 -p tcp -m tcp --dport 53 -m comment --comment temps-resolver-access-v1 -j ACCEPT\n\
-             -I INPUT 1 -i br-0a1b2c3d4e5f -s 172.18.0.0/16 -d 172.18.0.1/32 -p udp -m udp --dport 53 -m comment --comment temps-resolver-access-v1 -j ACCEPT\n\
+             -I INPUT 1 -i br-0a1b2c3d4e5f -s 172.18.0.0/16 -d 172.18.0.1/32 -p tcp -m tcp --dport 53 -m comment --comment temps-resolver-access-v1-control-plane -j ACCEPT\n\
+             -I INPUT 1 -i br-0a1b2c3d4e5f -s 172.18.0.0/16 -d 172.18.0.1/32 -p udp -m udp --dport 53 -m comment --comment temps-resolver-access-v1-control-plane -j ACCEPT\n\
              COMMIT\n"
         );
     }
@@ -509,24 +621,42 @@ mod tests {
 
     #[test]
     fn quoted_comments_from_iptables_nft_are_recognised() {
-        let udp = OWNED_UDP.replace(RESOLVER_ACCESS_COMMENT, "\"temps-resolver-access-v1\"");
-        let tcp = OWNED_TCP.replace(RESOLVER_ACCESS_COMMENT, "\"temps-resolver-access-v1\"");
+        let marker = ResolverAccessOwner::ControlPlane.marker();
+        let udp = OWNED_UDP.replace(marker, &format!("\"{marker}\""));
+        let tcp = OWNED_TCP.replace(marker, &format!("\"{marker}\""));
         assert_eq!(plan(&listing(&[&udp, &tcp]), &access()), Plan::Current);
     }
 
     #[test]
     fn rules_pushed_below_another_tools_hook_are_moved_back_up() {
         let batch = batch(plan(&listing(&[UFW_HOOK, OWNED_UDP, OWNED_TCP]), &access()));
-        assert!(batch.contains(&OWNED_UDP.replacen("-A", "-D", 1)));
-        assert!(batch.contains(&OWNED_TCP.replacen("-A", "-D", 1)));
+        assert!(batch.contains(&delete(OWNED_UDP)));
+        assert!(batch.contains(&delete(OWNED_TCP)));
         assert_eq!(batch.matches("-I INPUT 1 ").count(), 2);
     }
 
     #[test]
-    fn a_recreated_bridge_replaces_the_rules_for_the_old_one() {
+    fn a_recreated_bridge_replaces_this_owners_rules_for_the_old_one() {
         let stale = OWNED_UDP.replace("br-0a1b2c3d4e5f", "br-ffffffffffff");
         let batch = batch(plan(&listing(&[&stale, OWNED_UDP, OWNED_TCP]), &access()));
-        assert!(batch.contains(&stale.replacen("-A", "-D", 1)));
+        assert!(batch.contains(&delete(&stale)));
+        assert_eq!(batch.matches("-I INPUT 1 ").count(), 2);
+    }
+
+    #[test]
+    fn another_owners_rules_are_never_deleted() {
+        // The node's pair first, ours after it: both sit in the leading block
+        // of resolver-access rules, so neither owner rewrites.
+        assert_eq!(
+            plan(
+                &listing(&[NODE_UDP, NODE_TCP, OWNED_UDP, OWNED_TCP, UFW_HOOK]),
+                &access()
+            ),
+            Plan::Current
+        );
+        // Ours missing: only ours is inserted; the node's pair is left alone.
+        let batch = batch(plan(&listing(&[NODE_UDP, NODE_TCP, UFW_HOOK]), &access()));
+        assert!(!batch.contains("-D"), "{batch}");
         assert_eq!(batch.matches("-I INPUT 1 ").count(), 2);
     }
 
@@ -534,31 +664,34 @@ mod tests {
     fn an_owned_rule_someone_widened_is_rewritten_not_trusted() {
         let widened = OWNED_UDP.replace("-d 172.18.0.1/32 ", "");
         let batch = batch(plan(&listing(&[&widened, OWNED_TCP]), &access()));
-        assert!(batch.contains(&widened.replacen("-A", "-D", 1)));
+        assert!(batch.contains(&delete(&widened)));
     }
 
     #[test]
     fn other_tools_rules_are_never_deleted() {
         let foreign = "-A INPUT -i br-0a1b2c3d4e5f -p udp -m udp --dport 53 -j ACCEPT";
-        let batch = batch(plan(&listing(&[foreign]), &access()));
-        assert!(!batch.contains("-D"));
+        // Our marker inside a longer comment is not our marker.
+        let embedded = "-A INPUT -p udp -m udp --dport 53 -m comment --comment \"audit --comment temps-resolver-access-v1-control-plane note\" -j ACCEPT";
+        let batch = batch(plan(&listing(&[foreign, embedded]), &access()));
+        assert!(!batch.contains("-D"), "{batch}");
     }
 
     #[test]
-    fn invalid_bridge_names_and_foreign_gateways_are_refused() {
-        let subnet: Ipv4Net = "172.18.0.0/16".parse().unwrap();
-        let gateway: Ipv4Addr = "172.18.0.1".parse().unwrap();
-        for name in ["", "br x", "br-0a1b2c3d4e5f00", "-j ACCEPT", "br+"] {
-            assert!(
-                ResolverAccess::new(name, subnet, gateway).is_err(),
-                "{name:?}"
-            );
-        }
-        assert!(ResolverAccess::new("docker0", subnet, "10.0.0.1".parse().unwrap()).is_err());
-        // A host-bits subnet from IPAM is normalised, not rejected.
-        let access =
-            ResolverAccess::new("docker0", "172.18.0.1/16".parse().unwrap(), gateway).unwrap();
-        assert_eq!(access.subnet().to_string(), "172.18.0.0/16");
+    fn tokenize_keeps_quoted_comments_whole() {
+        assert_eq!(
+            tokenize(r#"-A INPUT -m comment --comment "a \"b\" c" -j ACCEPT"#).unwrap(),
+            [
+                "-A",
+                "INPUT",
+                "-m",
+                "comment",
+                "--comment",
+                "a \"b\" c",
+                "-j",
+                "ACCEPT"
+            ]
+        );
+        assert_eq!(tokenize(r#"-A INPUT --comment "open"#), None);
     }
 
     #[test]
@@ -573,6 +706,57 @@ mod tests {
             plan(&format!("-P INPUT ACCEPT\n{UFW_HOOK}\n"), &access()),
             Plan::Rewrite(_)
         ));
+    }
+
+    #[test]
+    fn owners_have_distinct_markers_under_one_prefix() {
+        let control_plane = ResolverAccessOwner::ControlPlane.marker();
+        let node = ResolverAccessOwner::Node.marker();
+        assert_ne!(control_plane, node);
+        assert!(control_plane.starts_with(RESOLVER_ACCESS_COMMENT_PREFIX));
+        assert!(node.starts_with(RESOLVER_ACCESS_COMMENT_PREFIX));
+    }
+
+    #[test]
+    fn attempts_are_throttled_whether_or_not_they_succeeded() {
+        let now = Instant::now();
+        let mut guard = ResolverAccessGuard::new();
+        assert!(guard.due(&access(), now));
+        guard.last_attempt = Some((access(), now));
+        assert!(!guard.due(&access(), now + Duration::from_secs(5)));
+        assert!(guard.due(&access(), now + RESOLVER_ACCESS_RECHECK));
+        // A different bridge is reconciled at once.
+        let other = ResolverAccess::new(
+            ResolverAccessOwner::ControlPlane,
+            "br-ffffffffffff",
+            "172.18.0.0/16".parse().unwrap(),
+            "172.18.0.1".parse().unwrap(),
+        )
+        .unwrap();
+        assert!(guard.due(&other, now));
+        guard.invalidate();
+        assert!(guard.due(&access(), now));
+    }
+
+    #[test]
+    fn invalid_bridge_names_and_foreign_gateways_are_refused() {
+        let owner = ResolverAccessOwner::ControlPlane;
+        let subnet: Ipv4Net = "172.18.0.0/16".parse().unwrap();
+        let gateway: Ipv4Addr = "172.18.0.1".parse().unwrap();
+        for name in ["", "br x", "br-0a1b2c3d4e5f00", "-j ACCEPT", "br+"] {
+            assert!(
+                ResolverAccess::new(owner, name, subnet, gateway).is_err(),
+                "{name:?}"
+            );
+        }
+        assert!(
+            ResolverAccess::new(owner, "docker0", subnet, "10.0.0.1".parse().unwrap()).is_err()
+        );
+        // A host-bits subnet from IPAM is normalised, not rejected.
+        let access =
+            ResolverAccess::new(owner, "docker0", "172.18.0.1/16".parse().unwrap(), gateway)
+                .unwrap();
+        assert_eq!(access.subnet().to_string(), "172.18.0.0/16");
     }
 
     #[test]

@@ -85,6 +85,21 @@ impl ResolverReachability {
         self.state.as_ref()
     }
 
+    /// Record the bridge this pass is for. A different bridge is a different
+    /// path: everything learned about the old one is dropped, so its first
+    /// probe result is reported even if it matches the old bridge's. Returns
+    /// whether the bridge changed (and a probe is due now).
+    fn note_access(&mut self, access: &ResolverAccess) -> bool {
+        if self.access.as_ref() == Some(access) {
+            return false;
+        }
+        self.access = Some(access.clone());
+        self.firewall = None;
+        self.state = None;
+        self.last_probe = None;
+        true
+    }
+
     /// Run one pass for the resolver bound on `gateway:53`.
     pub async fn reconcile(&mut self, runtime: &DockerRuntime, gateway: IpAddr) {
         let Some(access) = runtime.inspect_app_network_resolver_access().await else {
@@ -95,12 +110,7 @@ impl ResolverReachability {
             debug!(gateway = %gateway, bridge_gateway = %access.gateway(), "App bridge gateway changed under the resolver; next pass rebinds");
             return;
         }
-        let mut force_probe = false;
-        if self.access.as_ref() != Some(&access) {
-            self.access = Some(access.clone());
-            self.firewall = None;
-            force_probe = true;
-        }
+        let mut force_probe = self.note_access(&access);
 
         if let Some(report) = self.guard.ensure(&access).await {
             let firewall = firewall_state(&report);
@@ -286,11 +296,37 @@ mod tests {
 
     fn access() -> ResolverAccess {
         ResolverAccess::new(
+            temps_network::resolver_access::ResolverAccessOwner::ControlPlane,
             "br-0a1b2c3d4e5f",
             "172.18.0.0/16".parse().unwrap(),
             "172.18.0.1".parse().unwrap(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn a_replacement_bridge_forgets_the_old_bridges_result() {
+        let mut reachability = ResolverReachability::new();
+        assert!(reachability.note_access(&access()));
+        reachability.state = Some(ContainerDnsReachability::Unreachable {
+            container: "app".into(),
+        });
+        reachability.last_probe = Some(Instant::now());
+        // Same bridge: the result is kept, so a repeat stays quiet.
+        assert!(!reachability.note_access(&access()));
+        assert!(reachability.state().is_some());
+        // A recreated bridge (new interface name) starts from nothing, so an
+        // identical `Unreachable` for it is reported again.
+        let replacement = ResolverAccess::new(
+            temps_network::resolver_access::ResolverAccessOwner::ControlPlane,
+            "br-ffffffffffff",
+            "172.18.0.0/16".parse().unwrap(),
+            "172.18.0.1".parse().unwrap(),
+        )
+        .unwrap();
+        assert!(reachability.note_access(&replacement));
+        assert_eq!(reachability.state(), None);
+        assert_eq!(reachability.last_probe, None);
     }
 
     #[test]
