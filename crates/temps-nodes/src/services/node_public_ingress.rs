@@ -258,11 +258,14 @@ impl NodePublicIngressService {
             .await
             .map_err(|source| NodePublicIngressError::Load { node_id, source })?
             .ok_or(NodeError::NotFoundById { node_id })?;
-        if node.role != "worker" {
+        // A worker, or an edge registered by the old `temps edge` command,
+        // which has its own role: both serve from a snapshot.
+        if node.role != "worker" && !temps_core::node_labels::is_edge_node(&node.role, &node.labels)
+        {
             return Err(NodeError::Validation {
                 message: format!(
                     "Node {node_id} ('{}') has role '{}'; an ingress lease applies only to \
-                     worker nodes, which serve from a snapshot",
+                     worker and edge nodes, which serve from a snapshot",
                     node.name, node.role
                 ),
             }
@@ -399,13 +402,22 @@ mod tests {
         assert_eq!(cleared.previous_lease_secs, Some(2_592_000));
         assert_eq!(cleared.node.public_ingress_lease_secs, None);
 
-        // Only a worker serves from a snapshot, and a node that is not there
+        // An edge registered by the old `temps edge` command has its own role
+        // and serves from a snapshot too.
+        let legacy_edge = worker(db.as_ref(), "edge-a", "edge").await;
+        let edge = service
+            .set_lease(legacy_edge.id, Some(300))
+            .await
+            .expect("an edge takes a lease");
+        assert_eq!(edge.node.public_ingress_lease_secs, Some(300));
+
+        // Nothing else serves from a snapshot, and a node that is not there
         // is reported by its ID.
         let control_plane = worker(db.as_ref(), "main-server", "control-plane").await;
         match service.set_lease(control_plane.id, Some(300)).await {
             Err(NodePublicIngressError::Node(NodeError::Validation { message })) => {
                 assert!(message.contains("main-server"), "{message}");
-                assert!(message.contains("worker nodes"), "{message}");
+                assert!(message.contains("worker and edge nodes"), "{message}");
             }
             other => panic!("expected a validation error, got {other:?}"),
         }
