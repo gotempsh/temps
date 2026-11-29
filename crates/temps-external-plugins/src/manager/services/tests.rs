@@ -165,6 +165,71 @@ async fn serve_ordinary_service() -> (u16, tokio::task::JoinHandle<()>) {
     (port, task)
 }
 
+/// A service that answers the hello like plugin `name` and has nothing else:
+/// the channel is not found, so Temps is refused when it opens one.
+async fn serve_hello_only(name: &'static str) -> (u16, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("a free local port");
+    let port = listener.local_addr().expect("local address").port();
+    let hello = temps_plugin_protocol::PluginServiceHello {
+        protocol_version: temps_plugin_protocol::EXTERNAL_PLUGIN_PROTOCOL_VERSION,
+        manifest: Box::new(PluginManifest::builder(name, "1.0.0").build()),
+        has_ui: false,
+        openapi: None,
+    };
+    let app = axum::Router::new().route(
+        temps_plugin_protocol::PLUGIN_HELLO_PATH,
+        axum::routing::get(move || {
+            let hello = hello.clone();
+            async move { axum::Json(hello) }
+        }),
+    );
+    let task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (port, task)
+}
+
+/// A service that is up and refuses whatever it is asked, counting the
+/// requests it was sent.
+async fn serve_refusing_service() -> (u16, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("a free local port");
+    let port = listener.local_addr().expect("local address").port();
+    let asked = Arc::new(AtomicUsize::new(0));
+    let counted = asked.clone();
+    let app = axum::Router::new().fallback(move || {
+        counted.fetch_add(1, AtomicOrdering::SeqCst);
+        async { StatusCode::SERVICE_UNAVAILABLE }
+    });
+    let task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (port, asked, task)
+}
+
+/// The build the actor of plugin `name` is recorded with, and whether an
+/// administrator let that build offer AI tools.
+async fn build_and_consent(platform: &Platform, name: &str) -> (Option<String>, bool) {
+    let row = platform
+        .db()
+        .query_one(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT binary_sha256, ai_tools_enabled FROM external_plugin_actors \
+             WHERE plugin_name=$1 AND active=TRUE",
+            [name.into()],
+        ))
+        .await
+        .expect("read the actor")
+        .expect("the plugin has an actor");
+    (
+        row.try_get("", "binary_sha256").expect("build"),
+        row.try_get("", "ai_tools_enabled").expect("consent"),
+    )
+}
+
 /// Starts a stopped environment by running the SQL a test gave it, the way
 /// the on-demand manager starts containers and clears `sleeping`.
 #[derive(Default)]
@@ -749,6 +814,19 @@ async fn a_path_the_attached_manifest_does_not_leave_public_needs_a_session() {
     // With a session the same route answers.
     let (status, body) = through_proxy(&manager, "reports", "/items", true).await;
     assert_eq!((status, body.as_str()), (StatusCode::OK, "three items"));
+
+    // The paths of the attached manifest are shared by the requests that
+    // are forwarded, not copied for each one.
+    let once = manager
+        .service_request_target("reports")
+        .await
+        .expect("where the plugin answers");
+    let again = manager
+        .service_request_target("reports")
+        .await
+        .expect("where the plugin answers");
+    assert_eq!(&*once.public_paths, ["/hooks/*".to_string()]);
+    assert!(Arc::ptr_eq(&once.public_paths, &again.public_paths));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -905,26 +983,7 @@ async fn a_plugin_that_never_opened_its_channel_does_not_keep_its_name() {
     };
     // Answers the hello like a plugin; every other path, the channel
     // included, is not found.
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
-        .await
-        .expect("a free local port");
-    let half_port = listener.local_addr().expect("local address").port();
-    let hello = temps_plugin_protocol::PluginServiceHello {
-        protocol_version: temps_plugin_protocol::EXTERNAL_PLUGIN_PROTOCOL_VERSION,
-        manifest: Box::new(PluginManifest::builder("reports", "1.0.0").build()),
-        has_ui: false,
-        openapi: None,
-    };
-    let app = axum::Router::new().route(
-        temps_plugin_protocol::PLUGIN_HELLO_PATH,
-        axum::routing::get(move || {
-            let hello = hello.clone();
-            async move { axum::Json(hello) }
-        }),
-    );
-    let half = tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
+    let (half_port, half) = serve_hello_only("reports").await;
     let broken = platform.service("broken-service").await;
     platform.deploy(broken, half_port).await;
     let manager = platform.manager().await;
@@ -1358,6 +1417,121 @@ async fn the_approved_build_running_again_is_attached_without_asking() {
     );
 }
 
+/// An approved update that does not get as far as a channel changes nothing
+/// about the build that is still approved: what an administrator allowed
+/// that build stays allowed. A build that is attached takes its place, and
+/// what was allowed ends with the build it was allowed for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_approved_update_that_cannot_be_attached_leaves_the_approved_build_as_it_was() {
+    let Some(platform) = platform("approving an update that cannot be attached").await else {
+        return;
+    };
+    let first = serve_plugin("reports", SECRET);
+    let binding = platform.service("reports-service").await;
+    let first_deployment = platform.deploy(binding, first.port).await;
+    let manager = platform.manager().await;
+    manager.attach_service(binding, None).await.expect("attach");
+    platform
+        .db()
+        .execute_unprepared(
+            "UPDATE external_plugin_actors SET ai_tools_enabled=TRUE \
+             WHERE plugin_name='reports' AND active=TRUE",
+        )
+        .await
+        .expect("allow the approved build its AI tools");
+    let approved = build_and_consent(&platform, "reports").await;
+    assert!(approved.0.is_some() && approved.1, "{approved:?}");
+
+    // The next build answers the hello and refuses the channel.
+    let (half_port, half) = serve_hello_only("reports").await;
+    platform.deploy(binding, half_port).await;
+    first.stop();
+    eventually("the update waits", || async {
+        waiting_update(&platform, "reports").await.is_some()
+    })
+    .await;
+    let waiting = waiting_update(&platform, "reports")
+        .await
+        .expect("the update is recorded");
+
+    let error = manager
+        .approve_service_update("reports", &waiting.review)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, ServiceAttachError::ChannelRefused { plugin } if plugin == "reports"),
+        "{error}"
+    );
+    assert_eq!(build_and_consent(&platform, "reports").await, approved);
+    assert_eq!(
+        pinned_deployment(&platform, "reports").await,
+        Some(first_deployment)
+    );
+    half.abort();
+
+    // A build that can be attached is held, approved, and becomes the
+    // plugin's build.
+    let third = serve_plugin("reports", SECRET);
+    let third_deployment = platform.deploy(binding, third.port).await;
+    manager.end_retry_pause("reports").await;
+    let _ = manager.revive_service("reports").await;
+    let waiting = waiting_update(&platform, "reports")
+        .await
+        .expect("the next update is recorded");
+    assert_eq!(waiting.deployment_id, third_deployment);
+    manager
+        .approve_service_update("reports", &waiting.review)
+        .await
+        .expect("approve the build that works");
+    let (build, consent) = build_and_consent(&platform, "reports").await;
+    assert_ne!(build, approved.0);
+    assert!(!consent, "consent belonged to the build it was given for");
+    assert_eq!(
+        pinned_deployment(&platform, "reports").await,
+        Some(third_deployment)
+    );
+}
+
+/// Temps keeps trying to reach a plugin whose connection was lost. Once the
+/// plugin is switched off it is sent nothing more: not by the attempt that
+/// was waiting for its turn, and not by anything that attaches to it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_plugin_switched_off_while_temps_reconnects_is_not_asked_again() {
+    let Some(platform) = platform("disabling a plugin that is being reconnected").await else {
+        return;
+    };
+    let plugin = serve_plugin("reports", SECRET);
+    let binding = platform.service("reports-service").await;
+    platform.deploy(binding, plugin.port).await;
+    let manager = platform.manager().await;
+    manager.attach_service(binding, None).await.expect("attach");
+
+    // The service is replaced by one that is up and answers no hello, so
+    // Temps tries again after a pause, and again after a longer one.
+    let (refusing_port, asked, refusing) = serve_refusing_service().await;
+    platform.deploy(binding, refusing_port).await;
+    plugin.stop();
+    eventually("Temps tries to reach the plugin again", || async {
+        asked.load(AtomicOrdering::SeqCst) > 0
+    })
+    .await;
+
+    assert!(manager.disable_service("reports").await);
+    let asked_before = asked.load(AtomicOrdering::SeqCst);
+    // Past the pause before the next attempt.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let error = manager
+        .attach_service(binding, Some("reports"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, ServiceAttachError::Disabled { plugin } if plugin == "reports"),
+        "{error}"
+    );
+    assert_eq!(asked.load(AtomicOrdering::SeqCst), asked_before);
+    refusing.abort();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_idle_plugin_keeps_its_routes_and_is_started_by_the_next_request() {
     let Some(platform) = platform("stopping and starting an idle plugin").await else {
@@ -1596,12 +1770,22 @@ async fn a_restarted_temps_attaches_again_and_remembers_plugins_it_cannot_reach(
     drop(idle);
 
     // Temps starts while the plugin's container is down: the plugin is
-    // listed with the reason instead of vanishing.
+    // listed with the reason instead of vanishing, and keeps the routes of
+    // its approved manifest, because a request to them is what attaches to
+    // it once the container is back.
     platform.set_sleeping(binding, false).await;
     plugin.stop();
     let broken = platform.manager().await;
     let report = broken.discover_and_start_report().await;
-    assert!(report.manifests.is_empty());
+    assert_eq!(
+        report
+            .manifests
+            .iter()
+            .map(|manifest| manifest.name.as_str())
+            .collect::<Vec<_>>(),
+        ["reports"]
+    );
+    assert!(broken.proxy_for("reports").await.is_some());
     assert_eq!(report.failures.len(), 1);
     assert_eq!(report.failures[0].plugin.as_deref(), Some("reports"));
     assert!(
@@ -2034,18 +2218,38 @@ async fn a_disabled_plugin_is_cut_off_at_once_and_stays_off_until_it_is_enabled(
     .await;
     // Over HTTP too, which is how an event goes when the channel does not
     // take it.
-    assert!(PluginEventListener::deliver_over_http(&manager, "reports", &event).await);
-    assert_eq!(plugin.events.load(AtomicOrdering::SeqCst), 2);
     // An event whose subscribers were listed while the plugin still ran.
     let listed = PluginEventListener::resolve_targets(&manager, &event).await;
-    assert_eq!(listed, vec!["reports".to_string()]);
+    assert_eq!(
+        listed
+            .iter()
+            .map(|target| target.plugin.as_str())
+            .collect::<Vec<_>>(),
+        vec!["reports"]
+    );
+    assert!(PluginEventListener::deliver_over_http(&manager, &listed[0], &event).await);
+    assert_eq!(plugin.events.load(AtomicOrdering::SeqCst), 2);
+    // The grant was checked against the plugin's actor. A plugin under the
+    // same name that is another actor, as one added after this one was
+    // removed would be, is not given the event by either way in.
+    let replaced = crate::event_listener::EventTarget {
+        plugin: "reports".to_string(),
+        actor: "another-actor".to_string(),
+    };
+    assert!(
+        !manager
+            .send_event_via_channel("reports", &replaced.actor, &event)
+            .await
+    );
+    assert!(!PluginEventListener::deliver_over_http(&manager, &replaced, &event).await);
+    assert_eq!(plugin.events.load(AtomicOrdering::SeqCst), 2);
 
     assert!(!manager.disable_service("absent").await, "no such plugin");
     assert!(manager.disable_service("reports").await);
     // The plugin was disabled before that event got to it: nothing is sent,
     // though its service still runs and would take the request.
-    for plugin in &listed {
-        assert!(!PluginEventListener::deliver_over_http(&manager, plugin, &event).await);
+    for target in &listed {
+        assert!(!PluginEventListener::deliver_over_http(&manager, target, &event).await);
     }
 
     // It stays listed, with its routes, and says why nothing reaches it.

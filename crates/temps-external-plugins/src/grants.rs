@@ -248,6 +248,11 @@ impl PluginGrantService {
     /// Record that the active actor of `plugin_name` runs as a Temps service,
     /// the manifest it answered with, and the build Temps attached to: that
     /// build becomes the approved one, and no update waits any more.
+    ///
+    /// The build becomes the actor's own here too, with the pin and not
+    /// before: consent to AI tools belongs to a build, so it ends when the
+    /// build changes, and a build that never got as far as being attached
+    /// must not have ended it for the one still approved.
     pub async fn bind_service(
         &self,
         plugin_name: &str,
@@ -296,7 +301,7 @@ impl PluginGrantService {
         let result = transaction
             .execute(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
-                "UPDATE external_plugin_actors SET isolation='service',project_id=$2,environment_id=$3,manifest=$4,tier=$5,pinned_build=$6,pinned_deployment_id=$7,pending_build=NULL,pending_deployment_id=NULL,pending_manifest=NULL,pending_review=NULL,pending_since=NULL,updated_at=NOW() WHERE plugin_name=$1 AND active=TRUE",
+                "UPDATE external_plugin_actors SET isolation='service',project_id=$2,environment_id=$3,manifest=$4,tier=$5,pinned_build=$6,pinned_deployment_id=$7,ai_tools_enabled=CASE WHEN binary_sha256 IS DISTINCT FROM $6 THEN FALSE ELSE ai_tools_enabled END,binary_sha256=$6,pending_build=NULL,pending_deployment_id=NULL,pending_manifest=NULL,pending_review=NULL,pending_since=NULL,updated_at=NOW() WHERE plugin_name=$1 AND active=TRUE",
                 [
                     plugin_name.into(),
                     binding.project_id.into(),

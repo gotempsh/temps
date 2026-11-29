@@ -356,6 +356,11 @@ impl PluginChannel {
             })
     }
 
+    /// The actor this channel was opened for.
+    pub(crate) fn actor_id(&self) -> &str {
+        &self.actor_id
+    }
+
     pub async fn can_receive_events(&self) -> bool {
         self.grant_service
             .get(&self.plugin_name)

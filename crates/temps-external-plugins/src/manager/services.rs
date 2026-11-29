@@ -77,6 +77,9 @@ pub(super) enum BuildApproval<'a> {
 pub(super) struct AttachedService {
     pub(super) binding: ServiceBinding,
     pub(super) deployment_id: i32,
+    /// The paths the attached manifest leaves to the plugin to gate, shared
+    /// with every request that is forwarded instead of copied for each.
+    public_paths: Arc<[String]>,
     /// Distinguishes this attachment from an earlier one to the same
     /// plugin, so a channel that closes late detaches nothing current.
     generation: u64,
@@ -373,6 +376,16 @@ impl ExternalPluginManager {
             .await
             .clone()
             .ok_or(ServiceAttachError::Unavailable)?;
+        // Before anything is sent: a plugin that was switched off is not
+        // asked who it is either, because that request carries the secret
+        // that proves it comes from Temps.
+        if let Some(plugin) = expected_name {
+            if self.is_disabled(plugin).await {
+                return Err(ServiceAttachError::Disabled {
+                    plugin: plugin.to_string(),
+                });
+            }
+        }
         let target = service_runtime::resolve_target(&self.db, &runtime.runtime, binding).await?;
         if let BuildApproval::Adding(Some(expected)) = approval {
             if target.deployment_id != expected {
@@ -442,14 +455,18 @@ impl ExternalPluginManager {
             self.watch_ready.clone(),
             target.build.clone(),
             binding.source_identity(),
-            false,
+            // A plugin that is being added needs its actor before it has a
+            // channel. One that already has an actor keeps it as it is until
+            // the channel is open and its service is saved: an update that
+            // fails on the way must leave the approved build what it was.
+            !being_added,
             self.ai_service.clone(),
             self.audit_service.clone(),
             &auth_secret,
         )
         .await;
-        // Opening the channel recorded the plugin's actor. A plugin that was
-        // being added and did not get as far as its saved service must not
+        // Opening the channel recorded the actor of a plugin that is being
+        // added. One that did not get as far as its saved service must not
         // keep its name: nothing lists it, so nothing could remove it.
         let release_unadded = || async {
             if !being_added {
@@ -498,6 +515,7 @@ impl ExternalPluginManager {
             service: AttachedService {
                 binding,
                 deployment_id: target.deployment_id,
+                public_paths: manifest.public_paths.as_slice().into(),
                 generation,
             },
             has_ui: hello.has_ui,
@@ -626,9 +644,16 @@ impl ExternalPluginManager {
             }
             let _attaching = self.services.attach.lock().await;
             // A request may have attached it meanwhile, or an administrator
-            // removed the plugin.
+            // removed the plugin or switched it off: enabling it connects to
+            // it again, and nothing does before that.
             if self.plugins.read().await.contains_key(name)
-                || !self.services.dormant.read().await.contains_key(name)
+                || !self
+                    .services
+                    .dormant
+                    .read()
+                    .await
+                    .get(name)
+                    .is_some_and(|dormant| !dormant.disabled)
             {
                 return;
             }
@@ -803,21 +828,19 @@ impl ExternalPluginManager {
                         },
                     );
                     self.mark_dormant(&plugin.name, binding, &error, None).await;
-                    // A plugin that is stopped, or whose update waits, keeps
-                    // the routes and navigation of its approved manifest.
-                    match plugin
-                        .manifest
-                        .filter(|_| error.is_asleep() || error.is_update_waiting())
-                    {
-                        Some(manifest) => report.manifests.push(manifest),
-                        None => {
-                            warn!(plugin = %plugin.name, %error, "A plugin's service is not available");
-                            report.failures.push(PluginLoadFailure {
-                                plugin: Some(plugin.name),
-                                reason: error.public_reason(),
-                            });
-                        }
+                    // A plugin that is stopped, or whose update waits, is
+                    // not a failure. One that cannot be reached is, and it
+                    // keeps the routes of its approved manifest all the
+                    // same: a request to them is what attaches to it once
+                    // its service answers again, and nothing else would.
+                    if !(error.is_asleep() || error.is_update_waiting()) {
+                        warn!(plugin = %plugin.name, %error, "A plugin's service is not available");
+                        report.failures.push(PluginLoadFailure {
+                            plugin: Some(plugin.name),
+                            reason: error.public_reason(),
+                        });
                     }
+                    report.manifests.extend(plugin.manifest);
                 }
             }
         }
@@ -1061,7 +1084,7 @@ impl ExternalPluginManager {
                 ServiceTarget {
                     endpoint: process.endpoint.clone(),
                     auth_secret: process.auth_secret.clone(),
-                    public_paths: process.manifest.public_paths.clone(),
+                    public_paths: process.service.public_paths.clone(),
                 },
             )
         };

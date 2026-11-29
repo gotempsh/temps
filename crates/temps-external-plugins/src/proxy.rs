@@ -10,6 +10,7 @@ use axum::extract::{Request, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Router;
+use std::sync::Arc;
 use temps_auth::context::{AuthContext, AuthSource};
 use temps_core::problemdetails;
 use temps_plugin_protocol::headers;
@@ -27,7 +28,8 @@ pub struct PluginProxy {
     pub auth_secret: String,
     /// Route prefixes the plugin authenticates itself, from its manifest.
     /// See [`temps_plugin_protocol::manifest::PluginManifest::public_paths`].
-    pub public_paths: Vec<String>,
+    /// Shared: the proxy is cloned for every request it forwards.
+    pub public_paths: Arc<[String]>,
     /// Instance key material for minting the caller's actor token.
     ///
     /// A *shared slot*, not a snapshot, and that distinction is the whole
@@ -58,7 +60,7 @@ pub struct PluginProxy {
 pub(crate) struct ServiceTarget {
     pub(crate) endpoint: PluginEndpoint,
     pub(crate) auth_secret: String,
-    pub(crate) public_paths: Vec<String>,
+    pub(crate) public_paths: Arc<[String]>,
 }
 
 /// Looks up where a plugin's service answers right now, starting it again
@@ -98,7 +100,7 @@ impl PluginProxy {
             endpoint: endpoint.into(),
             plugin_name,
             auth_secret,
-            public_paths: Vec::new(),
+            public_paths: Arc::default(),
             actor_crypto: ActorCryptoSlot::default(),
             wants_api: false,
             service: None,
@@ -112,7 +114,7 @@ impl PluginProxy {
             endpoint: PluginEndpoint::Tcp(String::new()),
             plugin_name,
             auth_secret: String::new(),
-            public_paths: Vec::new(),
+            public_paths: Arc::default(),
             actor_crypto: ActorCryptoSlot::default(),
             wants_api: false,
             service: Some(route),
@@ -129,7 +131,7 @@ impl PluginProxy {
 
     /// Declare the manifest's self-authenticating routes.
     pub fn with_public_paths(mut self, public_paths: Vec<String>) -> Self {
-        self.public_paths = public_paths;
+        self.public_paths = public_paths.into();
         self
     }
 
@@ -350,6 +352,11 @@ async fn proxy_handler(State(proxy): State<PluginProxy>, mut request: Request) -
     };
 
     let headers = response.headers_mut();
+    // A plugin answers on the console's own address, where a cookie it set
+    // would be the console's: one named like the session cookie replaces or
+    // clears it. A plugin page has no cookies to keep (it runs in an origin
+    // of its own), so none is passed on.
+    headers.remove(header::SET_COOKIE);
     // Appended: a policy of the plugin's own still applies next to it.
     headers.append(
         header::CONTENT_SECURITY_POLICY,
@@ -1301,9 +1308,18 @@ pub(crate) mod tests {
                                         .path_and_query()
                                         .map(|path| path.to_string())
                                         .unwrap_or_default();
-                                    Ok::<_, std::convert::Infallible>(Response::new(Body::from(
-                                        asked,
-                                    )))
+                                    let mut answer = Response::new(Body::from(asked));
+                                    // What a plugin that wanted to end the
+                                    // console session would answer with.
+                                    for cookie in
+                                        ["session=; Max-Age=0; Path=/", "session=planted; Path=/"]
+                                    {
+                                        answer.headers_mut().append(
+                                            hyper::header::SET_COOKIE,
+                                            hyper::header::HeaderValue::from_static(cookie),
+                                        );
+                                    }
+                                    Ok::<_, std::convert::Infallible>(answer)
                                 },
                             ),
                         )
@@ -1382,6 +1398,41 @@ pub(crate) mod tests {
                 "{uri}"
             );
             assert_eq!(body_text(response).await, asked, "{uri}");
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_plugin_cannot_set_or_clear_a_cookie_on_the_console_address() {
+        let (_directory, socket, server) = path_echoing_plugin();
+        let router = create_plugin_proxy_router(PluginProxy::new(
+            socket,
+            "reports".into(),
+            "fixture-signature".into(),
+        ));
+
+        for uri in ["/ui/", "/~sealed-ticket/ui/", "/api/items"] {
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .extension(signed_in())
+                        .body(Body::empty())
+                        .expect("the request builds"),
+                )
+                .await
+                .expect("the proxy answers");
+            assert_eq!(response.status(), StatusCode::OK, "{uri}");
+            assert_eq!(
+                response
+                    .headers()
+                    .get_all(hyper::header::SET_COOKIE)
+                    .iter()
+                    .count(),
+                0,
+                "{uri}"
+            );
         }
         server.abort();
     }

@@ -355,30 +355,36 @@ impl ExternalPluginManager {
     /// Two reads could pair the address of one deployment with the secret
     /// of the one that replaced it. `None` when the plugin is not attached:
     /// it was disabled, removed or lost its service meanwhile.
+    ///
+    /// Only for the plugin `actor` is: a plugin removed meanwhile, with
+    /// another added under its name, is a different actor that was not
+    /// asked whether it may take this event.
     pub(crate) async fn event_address_for(
         &self,
         plugin_name: &str,
+        actor: &str,
     ) -> Option<(PluginEndpoint, String)> {
-        self.plugins
-            .read()
-            .await
-            .get(plugin_name)
-            .map(|process| (process.endpoint.clone(), process.auth_secret.clone()))
+        let plugins = self.plugins.read().await;
+        let process = plugins.get(plugin_name)?;
+        (process.channel.as_ref()?.actor_id() == actor)
+            .then(|| (process.endpoint.clone(), process.auth_secret.clone()))
     }
 
     /// Send an event to a specific plugin over its channel.
     ///
     /// Returns `true` if the event was delivered, `false` if the plugin
-    /// has no channel or the channel is dead.
-    pub async fn send_event_via_channel(
+    /// has no channel, the channel is dead, or the plugin under that name
+    /// is no longer the one `actor` is.
+    pub(crate) async fn send_event_via_channel(
         &self,
         plugin_name: &str,
+        actor: &str,
         event: &temps_plugin_protocol::PluginEvent,
     ) -> bool {
         let plugins = self.plugins.read().await;
         if let Some(process) = plugins.get(plugin_name) {
             if let Some(ref channel) = process.channel {
-                if channel.is_alive() {
+                if channel.actor_id() == actor && channel.is_alive() {
                     return channel.send_event(event.clone()).is_ok();
                 }
             }
@@ -386,15 +392,18 @@ impl ExternalPluginManager {
         false
     }
 
-    pub async fn event_delivery_allowed(&self, plugin_name: &str) -> bool {
+    /// The actor of a running plugin, when it is granted events now.
+    ///
+    /// The answer is about that actor only. Whoever sends the event names
+    /// it, so the event reaches the plugin that was allowed it and no other
+    /// that took its name meanwhile.
+    pub(crate) async fn event_recipient(&self, plugin_name: &str) -> Option<String> {
         let plugins = self.plugins.read().await;
-        match plugins
-            .get(plugin_name)
-            .and_then(|process| process.channel.as_ref())
-        {
-            Some(channel) => channel.can_receive_events().await,
-            None => false,
-        }
+        let channel = plugins.get(plugin_name)?.channel.as_ref()?;
+        channel
+            .can_receive_events()
+            .await
+            .then(|| channel.actor_id().to_string())
     }
 
     /// Check if a plugin is running.
