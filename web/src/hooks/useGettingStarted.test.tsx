@@ -59,9 +59,9 @@ test('an administrator is checked against every step', () => {
 
 test('steps a role cannot read are left out instead of counted as not done', () => {
   const html = renderAs('user')
-  expect(html).toContain('8:')
-  // Anyone who reads deployments is told whether apps reach Temps.
-  expect(html).toContain('temps-address')
+  expect(html).toContain('7:')
+  // Setting the address apps call Temps at is an administrator's step.
+  expect(html).not.toContain('temps-address')
   expect(html).not.toContain('dns')
   expect(html).not.toContain('team')
 })

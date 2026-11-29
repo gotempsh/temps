@@ -4,11 +4,15 @@
 import { expect, test } from 'bun:test'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { render as mount } from '@testing-library/react'
 import { MemoryRouter } from 'react-router'
-import type { ControlPlaneReachStatus } from '@/api/client'
+import type { ControlPlaneReachStatus, UserResponse } from '@/api/client'
 import { getControlPlaneReachQueryKey } from '@/api/client/@tanstack/react-query.gen'
 import { AuthContext } from '@/contexts/AuthContext-shared'
+import { installBrowserWindow } from '@/test/dom'
 import { ControlPlaneReachBanner } from './ControlPlaneReachBanner'
+
+installBrowserWindow()
 
 function render(
   reach: Partial<ControlPlaneReachStatus> | undefined,
@@ -107,4 +111,38 @@ test('it is hidden when apps reach Temps, nothing was checked, or nothing is kno
 
 test('the settings page says it next to the field instead', () => {
   expect(render(unset, { path: '/settings' })).toBe('')
+})
+
+test('a console left open asks again, so a new alarm appears and a cleared one goes', () => {
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false, staleTime: Infinity } },
+  })
+  client.setQueryData(getControlPlaneReachQueryKey(), unset)
+  const user = { id: 1, role: 'user' } as unknown as UserResponse
+  const view = mount(
+    <QueryClientProvider client={client}>
+      <MemoryRouter initialEntries={['/projects']}>
+        <AuthContext.Provider
+          value={{
+            user,
+            isLoading: false,
+            error: null,
+            logout: async () => {},
+            refetch: () => {},
+          }}
+        >
+          <ControlPlaneReachBanner />
+        </AuthContext.Provider>
+      </MemoryRouter>
+    </QueryClientProvider>
+  )
+  const intervals = client
+    .getQueryCache()
+    .findAll({ queryKey: getControlPlaneReachQueryKey() })
+    .flatMap((query) => query.observers)
+    .map((observer) => observer.options.refetchInterval)
+  view.unmount()
+  client.clear()
+
+  expect(intervals).toEqual([120_000])
 })

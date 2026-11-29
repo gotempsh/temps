@@ -3,7 +3,7 @@
 
 import { afterEach, expect, test } from 'bun:test'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { cleanup, render, waitFor } from '@testing-library/react'
+import { cleanup, fireEvent, render, waitFor } from '@testing-library/react'
 import { MemoryRouter } from 'react-router'
 import type { UserResponse } from '@/api/client'
 import { getControlPlaneReachQueryKey } from '@/api/client/@tanstack/react-query.gen'
@@ -18,7 +18,7 @@ import {
 } from '@/test/console-shell'
 import { installBrowserWindow } from '@/test/dom'
 import { installFakeScrollLayout } from '@/test/fake-scroll-layout'
-import { mockApi } from '@/test/fetch-mock'
+import { jsonResponse, mockApi } from '@/test/fetch-mock'
 import { Settings } from './Settings'
 
 installBrowserWindow()
@@ -31,11 +31,19 @@ const SETTINGS = {
   letsencrypt: { email: 'dev@example.com', environment: 'production' },
 } as PlatformSettings
 
-function renderSettings(entry: string) {
-  mockApi({})
-  const client = new QueryClient({
+function renderSettings(
+  entry: string,
+  routes: Parameters<typeof mockApi>[0] = {},
+  client = new QueryClient({
     defaultOptions: { queries: { retry: false, staleTime: Infinity } },
   })
+) {
+  mockApi(routes)
+  seed(client)
+  return renderWith(client, entry)
+}
+
+function seed(client: QueryClient) {
   client.setQueryData(['platform-settings'], SETTINGS)
   client.setQueryData(getControlPlaneReachQueryKey(), {
     api_url: 'https://console.example.com/api',
@@ -43,6 +51,9 @@ function renderSettings(entry: string) {
     reason:
       'Not checked: no deployed container is running on this machine to try console.example.com:443 from.',
   })
+}
+
+function renderWith(client: QueryClient, entry: string) {
   const user = { id: 1, role: 'admin' } as unknown as UserResponse
   return render(
     <QueryClientProvider client={client}>
@@ -98,4 +109,47 @@ test('the external URL field says what deployed apps use it for and can be linke
   expect(field?.textContent).toContain(
     'Not checked: no deployed container is running'
   )
+})
+
+test('saving the external URL asks again whether deployed apps reach Temps', async () => {
+  const saved = { ...SETTINGS, external_url: 'https://temps.example.com' }
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false, staleTime: Infinity } },
+  })
+  seed(client)
+  let stored = SETTINGS
+  const api = mockApi({
+    'GET /settings': () => jsonResponse(stored),
+    'PUT /settings': () => {
+      stored = saved
+      return jsonResponse(saved)
+    },
+    // What the server reports follows what is stored.
+    'GET /system/control-plane-reach': () =>
+      jsonResponse({
+        api_url: `${stored.external_url}/api`,
+        state: 'unknown',
+        reason: 'Not checked yet.',
+      }),
+  })
+  const view = renderWith(client, '/settings')
+  const input = await waitFor(() => {
+    const found = view.container.querySelector<HTMLInputElement>(
+      '#external-url input'
+    )
+    expect(found).not.toBeNull()
+    return found as HTMLInputElement
+  })
+  fireEvent.input(input, { target: { value: 'https://temps.example.com' } })
+  fireEvent.submit(view.container.querySelector('form') as HTMLFormElement)
+
+  // The line under the field is read again instead of showing the old address.
+  await waitFor(
+    () =>
+      expect(
+        view.container.querySelector('#external-url')?.textContent
+      ).toContain('https://temps.example.com/api'),
+    { timeout: 5000 }
+  )
+  expect(api.called('PUT', '/settings')).toBe(true)
 })

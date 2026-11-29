@@ -77,13 +77,16 @@ impl ReachAlarm for FakeAlarm {
         message: String,
         detail: serde_json::Value,
     ) -> Result<(), AlarmError> {
-        self.raised
-            .lock()
-            .unwrap()
-            .push((cause.to_string(), message, detail));
+        let api_url = detail["api_url"].as_str().map(str::to_string);
+        let id = {
+            let mut raised = self.raised.lock().unwrap();
+            raised.push((cause.to_string(), message, detail));
+            raised.len() as i32 + 6
+        };
         *self.open.lock().unwrap() = Some(OpenReachAlarm {
-            id: 7,
+            id,
             cause: Some(cause.to_string()),
+            api_url,
             fired_at: Utc::now(),
         });
         Ok(())
@@ -238,6 +241,75 @@ async fn correcting_the_address_ends_its_alarm_even_when_nothing_can_be_probed()
         status.reason
     );
     assert!(!status.reason.contains("shop-1"), "{}", status.reason);
+}
+
+#[tokio::test]
+async fn an_alarm_about_the_old_address_gives_way_to_what_is_wrong_now() {
+    let f = fixture("http://localhost:8080", true, running("shop-1"));
+    assert!(f.reach.check_once().await);
+    assert_eq!(f.alarm.raised.lock().unwrap().len(), 1);
+
+    // The address is corrected, but its port is closed to containers.
+    f.url.set(GOOD, true);
+    f.vantage.set(refused("shop-1"));
+    assert!(f.reach.check_once().await);
+    assert_eq!(
+        *f.alarm.cleared.lock().unwrap(),
+        1,
+        "the alarm about localhost is over"
+    );
+    let status = f.reach.status().await.unwrap();
+    assert_eq!(status.cause, Some(ControlPlaneReachCause::Connection));
+    assert_eq!(
+        status.alarm_id, None,
+        "one failed connection is not an alarm yet"
+    );
+
+    assert!(f.reach.check_once().await);
+    let raised = f.alarm.raised.lock().unwrap().clone();
+    assert_eq!(raised.len(), 2, "{raised:?}");
+    assert_eq!(raised[1].0, "connection");
+    assert_eq!(raised[1].2["api_url"], "https://temps.example.com/api");
+    assert!(!raised[1].1.contains("localhost"), "{}", raised[1].1);
+    let status = f.reach.status().await.unwrap();
+    assert_eq!(status.alarm_id, Some(8));
+
+    // Breaking the address again replaces the connection alarm in turn.
+    f.url.set("http://127.0.0.1:8080", true);
+    let status = f.reach.status().await.unwrap();
+    assert_eq!(status.cause, Some(ControlPlaneReachCause::Address));
+    assert_eq!(
+        status.alarm_id, None,
+        "the open alarm is about another address"
+    );
+    assert!(f.reach.check_once().await);
+    let raised = f.alarm.raised.lock().unwrap().clone();
+    assert_eq!(raised.len(), 3, "{raised:?}");
+    assert_eq!(raised[2].0, "address");
+    assert_eq!(raised[2].2["api_url"], "http://127.0.0.1:8080/api");
+    assert_eq!(f.reach.status().await.unwrap().alarm_id, Some(9));
+}
+
+#[tokio::test]
+async fn a_password_in_the_external_url_reaches_neither_the_status_nor_the_alarm() {
+    let f = fixture(
+        "http://admin:s3cret@localhost:8080",
+        true,
+        running("shop-1"),
+    );
+    assert!(f.reach.check_once().await);
+
+    let status = f.reach.status().await.unwrap();
+    assert_eq!(status.api_url, "http://localhost:8080/api");
+    assert!(!status.reason.contains("s3cret"), "{}", status.reason);
+    let raised = f.alarm.raised.lock().unwrap().clone();
+    assert_eq!(raised.len(), 1, "{raised:?}");
+    assert!(!raised[0].1.contains("s3cret"), "{}", raised[0].1);
+    assert!(
+        !raised[0].2.to_string().contains("s3cret"),
+        "{}",
+        raised[0].2
+    );
 }
 
 #[tokio::test]

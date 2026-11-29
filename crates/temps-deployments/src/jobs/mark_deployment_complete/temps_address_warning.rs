@@ -4,10 +4,37 @@
 //! Say in the deploy log when the app was given an address for Temps it
 //! cannot reach from inside its container.
 
+use crate::workflow::WorkflowContext;
 use temps_deployment_logs::LogLevel;
 use tracing::{info, warn};
 
 use super::MarkDeploymentCompleteJob;
+
+/// Whether this deployment started a container on this machine: the only
+/// kind that is handed the instance's external URL as it is. A static
+/// deployment runs no container, and one on a worker node may be given the
+/// control plane's private address in its place.
+pub(super) fn runs_a_container_here(context: &WorkflowContext) -> bool {
+    let containers = context
+        .get_output::<Vec<String>>("deploy_container", "container_ids")
+        .ok()
+        .flatten()
+        .map(|ids| ids.len())
+        .or_else(|| {
+            context
+                .get_output::<String>("deploy_container", "container_id")
+                .ok()
+                .flatten()
+                .map(|_| 1)
+        })
+        .unwrap_or(0);
+    let node_ids = context
+        .get_output::<Vec<Option<i32>>>("deploy_container", "node_ids")
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    (0..containers).any(|index| node_ids.get(index).copied().flatten().is_none())
+}
 
 impl MarkDeploymentCompleteJob {
     /// When the address this deployment was given to call Temps
@@ -53,5 +80,42 @@ impl MarkDeploymentCompleteJob {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::runs_a_container_here;
+    use crate::test_utils::create_test_context;
+
+    #[test]
+    fn only_a_container_started_on_this_machine_is_warned_about() {
+        // A static deployment starts no container.
+        let context = create_test_context("run".to_string(), 1, 1, 1);
+        assert!(!runs_a_container_here(&context));
+
+        // One container, no placement recorded: it runs here.
+        let mut context = create_test_context("run".to_string(), 1, 1, 1);
+        context
+            .set_output("deploy_container", "container_id", "c1")
+            .unwrap();
+        assert!(runs_a_container_here(&context));
+
+        // Every replica on a worker node: those may be given the control
+        // plane's private address, so nothing is claimed about them.
+        let mut context = create_test_context("run".to_string(), 1, 1, 1);
+        context
+            .set_output("deploy_container", "container_ids", vec!["c1", "c2"])
+            .unwrap();
+        context
+            .set_output("deploy_container", "node_ids", vec![Some(4), Some(5)])
+            .unwrap();
+        assert!(!runs_a_container_here(&context));
+
+        // One replica here, one on a worker.
+        context
+            .set_output("deploy_container", "node_ids", vec![Some(4), None])
+            .unwrap();
+        assert!(runs_a_container_here(&context));
     }
 }

@@ -40,7 +40,9 @@ pub enum WorkloadApiAddressProblem {
 /// Where a container is told to call Temps.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkloadApiAddress {
-    /// The value of `TEMPS_API_URL`.
+    /// The value of `TEMPS_API_URL`, with any user name and password in it
+    /// left out: this is shown to everyone who can read deployments, and
+    /// written to deploy logs and alarms.
     pub api_url: String,
     /// Host and port a container connects to; `None` when the URL is invalid.
     pub endpoint: Option<(String, u16)>,
@@ -52,7 +54,7 @@ impl WorkloadApiAddress {
     /// none is set) and whether an operator set it.
     pub fn from_base_url(base_url: &str, configured: bool) -> Self {
         let base = base_url.trim().trim_end_matches('/');
-        let api_url = format!("{base}/api");
+        let api_url = format!("{}/api", without_credentials(base));
         let endpoint = url::Url::parse(base).ok().and_then(|url| {
             if !matches!(url.scheme(), "http" | "https") {
                 return None;
@@ -122,6 +124,24 @@ impl WorkloadApiAddress {
     }
 }
 
+/// `base` without the user name and password of its authority
+/// (`https://user:secret@host` becomes `https://host`).
+fn without_credentials(base: &str) -> String {
+    let (scheme, rest) = match base.split_once("://") {
+        Some((scheme, rest)) => (Some(scheme), rest),
+        None => (None, base),
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(authority_end);
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    match scheme {
+        Some(scheme) => format!("{scheme}://{host}{tail}"),
+        None => format!("{host}{tail}"),
+    }
+}
+
 /// Whether `host` only ever means the machine a request starts on.
 fn names_this_machine(host: &str) -> bool {
     let host = host.trim_end_matches('.').to_ascii_lowercase();
@@ -156,6 +176,48 @@ mod tests {
         let lan = WorkloadApiAddress::from_base_url("http://192.168.1.20:8080", true);
         assert_eq!(lan.endpoint, Some(("192.168.1.20".to_string(), 8080)));
         assert_eq!(lan.problem, None);
+    }
+
+    #[test]
+    fn a_user_name_and_password_in_the_url_are_never_shown() {
+        for (base, api_url) in [
+            (
+                "https://admin:s3cret@temps.example.com",
+                "https://temps.example.com/api",
+            ),
+            (
+                "http://admin:s3cret@localhost:8080/",
+                "http://localhost:8080/api",
+            ),
+            (
+                "https://token@temps.example.com",
+                "https://temps.example.com/api",
+            ),
+            ("admin:s3cret@temps.example.com", "temps.example.com/api"),
+            // An `@` later in the URL is not a credential.
+            (
+                "https://temps.example.com/base@path",
+                "https://temps.example.com/base@path/api",
+            ),
+        ] {
+            let address = WorkloadApiAddress::from_base_url(base, true);
+            assert_eq!(address.api_url, api_url, "{base}");
+            for text in address
+                .deploy_log_lines()
+                .into_iter()
+                .chain(address.problem_reason())
+            {
+                assert!(!text.contains("s3cret"), "{text}");
+            }
+        }
+        // The host is still the one a container connects to.
+        let address =
+            WorkloadApiAddress::from_base_url("https://admin:s3cret@temps.example.com", true);
+        assert_eq!(
+            address.endpoint,
+            Some(("temps.example.com".to_string(), 443))
+        );
+        assert_eq!(address.problem, None);
     }
 
     #[test]

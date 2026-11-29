@@ -30,6 +30,7 @@ import {
 } from '@/hooks/useSettings'
 import { client } from '@/api/client/client.gen'
 import {
+  getControlPlaneReachQueryKey,
   getPreviewDomainStatusQueryKey,
   getPublicIngressStatusQueryKey,
 } from '@/api/client/@tanstack/react-query.gen'
@@ -222,13 +223,15 @@ export function Settings() {
         edge_target: normalized.edge_target || '',
         public_ingress_url: normalized.public_ingress_url || '',
       })
-      // The effective callback URL is derived from what was just saved.
-      await queryClient.invalidateQueries({
-        queryKey: getPublicIngressStatusQueryKey(),
-      })
-      await queryClient.invalidateQueries({
-        queryKey: getPreviewDomainStatusQueryKey(),
-      })
+      // The address deployed apps are given, shown under the field, and the
+      // effective callback URL are derived from what was just saved.
+      await Promise.all(
+        [
+          getControlPlaneReachQueryKey(),
+          getPublicIngressStatusQueryKey(),
+          getPreviewDomainStatusQueryKey(),
+        ].map((queryKey) => queryClient.invalidateQueries({ queryKey }))
+      )
       toast.success('Settings saved successfully')
     } catch {
       // useUpdateSettings already toasts this failure, with the server's reason.

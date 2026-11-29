@@ -16,6 +16,12 @@ import type { ControlPlaneReachStatus } from '@/api/client'
 /** Where the address deployed apps use to call Temps is edited. */
 export const TEMPS_ADDRESS_SETTINGS_PATH = '/settings#external-url'
 
+/**
+ * How often an open console asks again whether apps reach Temps. The
+ * monitor checks every minute while failing and every five while healthy.
+ */
+export const REACH_REFETCH_INTERVAL_MS = 2 * 60_000
+
 type Reach = Pick<ControlPlaneReachStatus, 'state' | 'cause'>
 
 /** The address itself cannot work: changing the external URL fixes it. */

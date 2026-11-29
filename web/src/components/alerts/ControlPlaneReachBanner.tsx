@@ -24,6 +24,7 @@ import {
   suggestedExternalUrl,
   TEMPS_ADDRESS_SETTINGS_PATH,
   type ExternalUrlFormData,
+  REACH_REFETCH_INTERVAL_MS,
 } from '@/lib/control-plane-reach'
 import { ROUTE_FAILURE_IGNORE } from '@/lib/route-query-failures'
 
@@ -54,6 +55,9 @@ export function ControlPlaneReachBanner() {
     ...getControlPlaneReachOptions(),
     retry: false,
     staleTime: 60_000,
+    // The monitor raises and clears the alarm on its own; a console left
+    // open has to ask again to show either.
+    refetchInterval: REACH_REFETCH_INTERVAL_MS,
     // A role that cannot read deployments is refused here, and an older
     // server has no such route: neither is a failure of the page.
     meta: { routeFailure: ROUTE_FAILURE_IGNORE },

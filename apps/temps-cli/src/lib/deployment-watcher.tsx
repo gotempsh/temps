@@ -70,6 +70,12 @@ interface WatchDeploymentOptions {
    * making it reachable are left out: nobody opens it there.
    */
   plugin?: boolean
+  /**
+   * The deployment publishes files and starts no container, so there is
+   * nothing inside one that could fail to reach Temps: that warning is
+   * left out.
+   */
+  staticFiles?: boolean
 }
 
 interface WatcherInternalProps extends WatchDeploymentOptions {
@@ -269,6 +275,7 @@ export function DeploymentWatcher({
   timeoutSecs,
   projectName,
   plugin = false,
+  staticFiles = false,
   apiUrl,
   apiKey,
   onComplete,
@@ -421,7 +428,9 @@ export function DeploymentWatcher({
             // Success — deployment is in a terminal success state. Before
             // saying so, ask whether the app can reach Temps at the address
             // it was given; an older server has no answer, which prints nothing.
-            setControlPlaneReach(await fetchControlPlaneReach(apiUrl, apiKey))
+            if (!staticFiles) {
+              setControlPlaneReach(await fetchControlPlaneReach(apiUrl, apiKey))
+            }
             setResult({ success: true, deployment: dep })
             return
           }

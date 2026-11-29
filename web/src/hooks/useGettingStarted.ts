@@ -150,8 +150,12 @@ export function useGettingStarted() {
   const items = allItems
     .filter(
       (item) =>
+        // Only an administrator can set the address, so nobody else is
+        // given a step that ends on a page they cannot open.
         !(
-          item.key === 'temps-address' && signals.unreadable.controlPlaneReach
+          item.key === 'temps-address' &&
+          (signals.unreadable.controlPlaneReach ||
+            signals.unreadable.externalUrl)
         ) &&
         !(item.key === 'dns' && signals.unreadable.dnsProviders) &&
         !(item.key === 'team' && signals.unreadable.team)

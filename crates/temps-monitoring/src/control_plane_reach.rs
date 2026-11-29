@@ -141,7 +141,7 @@ impl HostLookup for SystemLookup {
 /// The alarm this monitor owns.
 #[async_trait]
 pub trait ReachAlarm: Send + Sync {
-    /// The open alarm's `metadata.cause` and when it fired, when one is open.
+    /// The open alarm with what it was raised about, when one is open.
     async fn open(&self) -> Result<Option<OpenReachAlarm>, AlarmError>;
     async fn raise(
         &self,
@@ -155,8 +155,19 @@ pub trait ReachAlarm: Send + Sync {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenReachAlarm {
     pub id: i32,
+    /// `metadata.cause`: which check raised it.
     pub cause: Option<String>,
+    /// `metadata.api_url`: the address it was raised about.
+    pub api_url: Option<String>,
     pub fired_at: DateTime<Utc>,
+}
+
+impl OpenReachAlarm {
+    /// Whether this alarm says what is wrong now: its reason and fix are
+    /// about one cause and one address.
+    fn is_about(&self, cause: &str, api_url: &str) -> bool {
+        self.cause.as_deref() == Some(cause) && self.api_url.as_deref() == Some(api_url)
+    }
 }
 
 #[async_trait]
@@ -165,15 +176,21 @@ impl ReachAlarm for AlarmService {
         Ok(self
             .open_system_alarm(AlarmType::ControlPlaneUnreachable)
             .await?
-            .map(|alarm| OpenReachAlarm {
-                id: alarm.id,
-                cause: alarm
-                    .metadata
-                    .as_ref()
-                    .and_then(|metadata| metadata.get("cause"))
-                    .and_then(|cause| cause.as_str())
-                    .map(str::to_string),
-                fired_at: alarm.fired_at.with_timezone(&Utc),
+            .map(|alarm| {
+                let text = |key: &str| {
+                    alarm
+                        .metadata
+                        .as_ref()
+                        .and_then(|metadata| metadata.get(key))
+                        .and_then(|value| value.as_str())
+                        .map(str::to_string)
+                };
+                OpenReachAlarm {
+                    id: alarm.id,
+                    cause: text("cause"),
+                    api_url: text("api_url"),
+                    fired_at: alarm.fired_at.with_timezone(&Utc),
+                }
             }))
     }
 
@@ -409,6 +426,7 @@ impl ControlPlaneReach {
         match finding {
             Finding::Address { affected } => {
                 *self.failures.write().await = 0;
+                let open = self.current_alarm(open, CAUSE_ADDRESS, address).await;
                 // Before anything is deployed nobody is affected: the
                 // console says so during setup, and nobody is paged.
                 if let (Some(container), None) = (affected, &open) {
@@ -440,6 +458,7 @@ impl ControlPlaneReach {
                     *failures = failures.saturating_add(1);
                     *failures
                 };
+                let open = self.current_alarm(open, CAUSE_CONNECTION, address).await;
                 // With nothing running nobody is affected yet.
                 if let (Some(container), None, true) =
                     (container, &open, failures >= FAILURES_BEFORE_ALARM)
@@ -478,6 +497,23 @@ impl ControlPlaneReach {
         }
     }
 
+    /// `open` when it is about `cause` and this address. An alarm raised for
+    /// another cause or another address is resolved, so what is wrong now is
+    /// raised with its own reason and fix instead of hiding behind it.
+    async fn current_alarm(
+        &self,
+        open: Option<OpenReachAlarm>,
+        cause: &str,
+        address: &WorkloadApiAddress,
+    ) -> Option<OpenReachAlarm> {
+        let open = open?;
+        if open.is_about(cause, &address.api_url) {
+            return Some(open);
+        }
+        self.clear().await;
+        None
+    }
+
     async fn raise(&self, cause: &str, message: String, detail: serde_json::Value) {
         match self.alarm.raise(cause, message, detail).await {
             Ok(()) => warn!(cause, "Deployed containers cannot reach Temps"),
@@ -512,11 +548,18 @@ impl ControlPlaneReach {
         let last = self.last.read().await.clone();
         let observed = last.filter(|observed| observed.address == address);
         let mut status = describe(&address, observed.as_ref());
-        // An alarm about a connection is about the address it was raised
-        // for; one about the address ends when the address is corrected.
-        if status.state == ControlPlaneReachState::NotReachable {
-            status.alarm_id = open.as_ref().map(|alarm| alarm.id);
-            status.since = open.as_ref().map(|alarm| alarm.fired_at);
+        // Only the alarm raised about this cause and this address belongs
+        // to what is reported here; an older one is replaced on the next pass.
+        let cause = match status.cause {
+            Some(ControlPlaneReachCause::Address) => Some(CAUSE_ADDRESS),
+            Some(ControlPlaneReachCause::Connection) => Some(CAUSE_CONNECTION),
+            None => None,
+        };
+        if let Some(alarm) =
+            open.filter(|alarm| cause.is_some_and(|cause| alarm.is_about(cause, &status.api_url)))
+        {
+            status.alarm_id = Some(alarm.id);
+            status.since = Some(alarm.fired_at);
         }
         Ok(status)
     }

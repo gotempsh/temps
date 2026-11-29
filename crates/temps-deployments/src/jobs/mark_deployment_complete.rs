@@ -1281,7 +1281,9 @@ impl MarkDeploymentCompleteJob {
             self.warn_when_unreachable(deployment.project_id, environment_id)
                 .await;
         }
-        self.warn_when_temps_is_unreachable_from_the_app().await;
+        if temps_address_warning::runs_a_container_here(context) {
+            self.warn_when_temps_is_unreachable_from_the_app().await;
+        }
 
         // ── Phase 4: Emit DeploymentSucceeded event ──────────────────────
         // Get deployment URL from environment: prefer custom host, fall back to preview domain.
