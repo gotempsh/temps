@@ -5,10 +5,10 @@ SPDX-License-Identifier: MIT OR Apache-2.0
 
 # ADR-121: External plugins run in containers
 
-**Status:** Superseded — the plugin container, image, limits and isolation setting described here were removed by ADR-119; the reasoning about what a plugin must not reach stands
+**Status:** Superseded — the plugin container, image, limits and isolation setting described here were removed by ADR-122; the reasoning about what a plugin must not reach stands
 **Date:** 2026-11-27
 
-**Superseded in part by:** [ADR-119](./119-a-plugin-is-a-temps-service.md)
+**Superseded in part by:** [ADR-122](./122-a-plugin-is-a-temps-service.md)
 
 Related: ADR-054 (plugin builds on worker nodes), ADR-092 (plugin AI tools), ADR-055 (workload plane and runtime drivers).
 

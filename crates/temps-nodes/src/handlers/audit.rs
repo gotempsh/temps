@@ -61,6 +61,19 @@ pub struct NodePublicIngressSettingsChangedAudit {
     pub public_address: Option<String>,
 }
 
+/// ADR-080 D7: how long a node keeps serving public traffic without the
+/// control plane changed. `None` is the default lease.
+#[derive(Debug, Clone, Serialize)]
+pub struct NodePublicIngressLeaseChangedAudit {
+    pub context: AuditContext,
+    pub node_id: i32,
+    pub node_name: String,
+    pub previous_lease_secs: Option<i32>,
+    pub lease_secs: Option<i32>,
+    /// The lease the node is granted now, the default included.
+    pub effective_lease_secs: u64,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct NodeBuildLimitsChangedAudit {
     pub context: AuditContext,
@@ -328,6 +341,10 @@ impl_audit_operation!(NodePublicIngressCheckedAudit, "NODE_PUBLIC_INGRESS_CHECKE
 impl_audit_operation!(
     NodePublicIngressSettingsChangedAudit,
     "NODE_PUBLIC_INGRESS_SETTINGS_CHANGED"
+);
+impl_audit_operation!(
+    NodePublicIngressLeaseChangedAudit,
+    "NODE_PUBLIC_INGRESS_LEASE_CHANGED"
 );
 impl_audit_operation!(NodeBuildLimitsChangedAudit, "NODE_BUILD_LIMITS_CHANGED");
 impl_audit_operation!(NodeRemovalAudit, "NODE_REMOVAL");

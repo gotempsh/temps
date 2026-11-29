@@ -67,6 +67,8 @@ impl IngressHarness {
             identity_serve_routes: Vec::new(),
             shield_routes: Vec::new(),
             shield: None,
+            lease_secs: None,
+            edge_cache: false,
         });
 
         let shutdown = Arc::new(Notify::new());
@@ -170,6 +172,8 @@ fn enabled_public_store(snapshot_dir: &TempDir) -> SharedRouteStore {
         identity_serve_routes: Vec::new(),
         shield_routes: Vec::new(),
         shield: None,
+        lease_secs: None,
+        edge_cache: false,
     });
     store
 }
@@ -577,6 +581,8 @@ fn test_public_ingress_invalid_disk_lease_fails_closed() {
             identity_serve_routes: Vec::new(),
             shield_routes: Vec::new(),
             shield: None,
+            lease_secs: None,
+            edge_cache: false,
         });
         let mut persisted: serde_json::Value = serde_json::from_slice(
             &std::fs::read(&snapshot_path).expect("read persisted ingress snapshot"),
@@ -785,6 +791,8 @@ async fn test_public_ingress_https_uses_synced_certificate_and_forwards_request(
         identity_serve_routes: Vec::new(),
         shield_routes: Vec::new(),
         shield: None,
+        lease_secs: None,
+        edge_cache: false,
     });
 
     let shutdown = Arc::new(Notify::new());
@@ -937,6 +945,8 @@ async fn test_public_ingress_acme_relay_returns_plaintext_for_pending_host_only(
         identity_serve_routes: Vec::new(),
         shield_routes: Vec::new(),
         shield: None,
+        lease_secs: None,
+        edge_cache: false,
     });
     let ingress_shutdown = Arc::new(Notify::new());
     let ingress = public_ingress::spawn(
@@ -1617,6 +1627,8 @@ async fn test_private_addresses_are_served_only_by_the_private_listener_within_r
         identity_serve_routes: Vec::new(),
         shield_routes: Vec::new(),
         shield: None,
+        lease_secs: None,
+        edge_cache: false,
     });
     // ADR-115 D8: the worker's own consent decides who its private listener
     // admits, on top of each route's range; here it admits loopback.
@@ -1818,6 +1830,8 @@ fn serve_snapshot(
         shield_routes: Vec::new(),
         shield: None,
         gated_routes: Vec::new(),
+        lease_secs: None,
+        edge_cache: false,
     }
 }
 
@@ -2172,4 +2186,379 @@ async fn test_public_ingress_runs_shield_before_the_backend() {
 
     shutdown.notify_waiters();
     backend_shutdown.notify_waiters();
+}
+
+/// The app behind an edge: counts what reaches it and can be taken down.
+#[derive(Default)]
+struct EdgeApp {
+    requests: AtomicUsize,
+    down: std::sync::atomic::AtomicBool,
+}
+
+impl EdgeApp {
+    fn router(self: &Arc<Self>) -> axum::Router {
+        use axum::http::header::{CACHE_CONTROL, ETAG};
+        use axum::routing::get;
+
+        let app = Arc::clone(self);
+        axum::Router::new()
+            .route(
+                "/asset.js",
+                get({
+                    let app = Arc::clone(&app);
+                    move || async move {
+                        app.requests.fetch_add(1, Ordering::SeqCst);
+                        (
+                            [
+                                (CACHE_CONTROL, "public, max-age=31536000, immutable"),
+                                (ETAG, "\"v1\""),
+                            ],
+                            "asset",
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/account",
+                get({
+                    let app = Arc::clone(&app);
+                    move || async move {
+                        app.requests.fetch_add(1, Ordering::SeqCst);
+                        ([(CACHE_CONTROL, "private")], "account")
+                    }
+                }),
+            )
+            // Short-lived, and the app says a stale copy may stand in for
+            // it while it fails.
+            .route(
+                "/short",
+                get({
+                    let app = Arc::clone(&app);
+                    move || async move {
+                        app.requests.fetch_add(1, Ordering::SeqCst);
+                        if app.down.load(Ordering::SeqCst) {
+                            return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+                        }
+                        ([(CACHE_CONTROL, "s-maxage=1, stale-if-error=600")], "short")
+                            .into_response()
+                    }
+                }),
+            )
+            // Short-lived and nothing more: `s-maxage` alone means it is
+            // revalidated once stale.
+            .route(
+                "/revalidated",
+                get(move || async move {
+                    app.requests.fetch_add(1, Ordering::SeqCst);
+                    if app.down.load(Ordering::SeqCst) {
+                        return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    }
+                    ([(CACHE_CONTROL, "s-maxage=1")], "revalidated").into_response()
+                }),
+            )
+    }
+}
+
+/// The real TLS listener in front of an [`EdgeApp`], with a synced
+/// certificate and a client that trusts it and speaks HTTP/2.
+struct EdgeHarness {
+    app: Arc<EdgeApp>,
+    client: reqwest::Client,
+    origin: String,
+    https_address: std::net::SocketAddr,
+    ca_pem: String,
+    shutdown: Arc<Notify>,
+    _snapshot_dir: TempDir,
+}
+
+impl EdgeHarness {
+    async fn start(edge_cache: bool) -> Self {
+        const PRIVATE_KEY_B64: &str = "dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo=";
+        const PUBLIC_KEY_B64: &str = "hSDwCYkwp1R0i33ctD73Wg2/Og0mOBr066SpjqqbTmo=";
+        const HOST: &str = "app.example.test";
+
+        install_rustls_provider();
+        let app = Arc::new(EdgeApp::default());
+        let backend = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind the app");
+        let backend_address = backend.local_addr().expect("read the app's address");
+        let router = app.router();
+        tokio::spawn(async move {
+            let _ = axum::serve(backend, router).await;
+        });
+
+        let ca = temps_core::node_pki::generate_cluster_ca().expect("generate test CA");
+        let leaf = temps_core::node_pki::generate_node_keypair_csr(HOST, &[HOST.to_string()])
+            .expect("generate test leaf key and CSR");
+        let signed = temps_core::node_pki::sign_node_csr(
+            &ca.cert_pem,
+            &ca.key_pem,
+            &leaf.csr_pem,
+            &[HOST.to_string()],
+        )
+        .expect("sign test ingress certificate");
+        let encryption = temps_core::ecies::EncryptionSession::new(PUBLIC_KEY_B64)
+            .expect("create certificate encryption session");
+        let encrypted = encryption
+            .encrypt(format!("{}\n{}", signed.cert_pem, leaf.key_pem).as_bytes())
+            .expect("encrypt certificate bundle");
+
+        let snapshot_dir = TempDir::new().expect("create isolated route snapshot directory");
+        let store = Arc::new(RouteStore::new(snapshot_dir.path().join("routes.json")));
+        store.apply_public_snapshot(PublicIngressSnapshot {
+            enabled: true,
+            edge_cache,
+            routes: vec![RouteEntry {
+                host: HOST.to_string(),
+                backends: vec![RouteBackend {
+                    address: backend_address.to_string(),
+                    container_id: None,
+                    container_name: None,
+                }],
+                deployment_id: Some(61),
+                project_id: Some(62),
+                environment_id: Some(63),
+                gate: None,
+                shield: None,
+                allowed_callers: Vec::new(),
+                allowed_sandboxes: Vec::new(),
+            }],
+            certificates: Some(PublicIngressCertificates {
+                ephemeral_public_key: encryption.ephemeral_public_key().to_string(),
+                bundles: vec![PublicIngressCertBundle {
+                    domain: HOST.to_string(),
+                    ciphertext: encrypted.ciphertext,
+                    nonce: encrypted.nonce,
+                    fingerprint: temps_core::ecies::cert_fingerprint(&signed.cert_pem),
+                }],
+            }),
+            ..PublicIngressSnapshot::default()
+        });
+
+        let shutdown = Arc::new(Notify::new());
+        let ingress = public_ingress::spawn(
+            PublicIngressConfig {
+                http_address: "127.0.0.1:0".parse().expect("parse HTTP listen address"),
+                https_address: "127.0.0.1:0".parse().expect("parse HTTPS listen address"),
+                private_key_b64: PRIVATE_KEY_B64.to_string(),
+                // Nothing listens here: there is no manifest to pre-warm from.
+                control_plane_url: "http://127.0.0.1:9".to_string(),
+                control_plane_ca: None,
+                node_id: 7,
+                node_token: "test-node-token".to_string(),
+                private: false,
+                tailnet: None,
+            },
+            store,
+            Arc::clone(&shutdown),
+        )
+        .await
+        .expect("start the edge listener");
+
+        let client = reqwest::Client::builder()
+            .resolve(HOST, ingress.https_address())
+            .add_root_certificate(
+                reqwest::Certificate::from_pem(ca.cert_pem.as_bytes()).expect("parse test CA"),
+            )
+            // rustls offers HTTP/2 in the handshake, as a browser does.
+            .use_rustls_tls()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .expect("build the visitor's client");
+
+        Self {
+            app,
+            client,
+            origin: format!("https://{HOST}:{}", ingress.https_address().port()),
+            https_address: ingress.https_address(),
+            ca_pem: ca.cert_pem,
+            shutdown,
+            _snapshot_dir: snapshot_dir,
+        }
+    }
+
+    async fn get(&self, path: &str) -> reqwest::Response {
+        self.client
+            .get(format!("{}{path}", self.origin))
+            .send()
+            .await
+            .expect("request through the edge")
+    }
+
+    /// What the edge said it did, and the body.
+    async fn fetch(&self, path: &str) -> (Option<String>, String) {
+        let response = self.get(path).await;
+        assert_eq!(response.status(), 200, "{path}");
+        let cache = response
+            .headers()
+            .get("x-temps-cache")
+            .map(|value| value.to_str().expect("cache status is ASCII").to_string());
+        (cache, response.text().await.expect("read the body"))
+    }
+
+    /// Ask until the edge answers `path` from its cache. A response is
+    /// stored once its body has been relayed, just after the visitor has it.
+    async fn fetch_until_stored(&self, path: &str) -> String {
+        for _ in 0..100 {
+            let (cache, body) = self.fetch(path).await;
+            if cache.as_deref() == Some("HIT") {
+                return body;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("{path} was never served from the cache");
+    }
+
+    fn reached_the_app(&self) -> usize {
+        self.app.requests.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for EdgeHarness {
+    fn drop(&mut self) {
+        self.shutdown.notify_waiters();
+    }
+}
+
+#[tokio::test]
+async fn test_edge_serves_a_stored_asset_over_http2_without_the_app() {
+    let edge = EdgeHarness::start(true).await;
+
+    let first = edge.get("/asset.js").await;
+    assert_eq!(first.version(), reqwest::Version::HTTP_2);
+    assert_eq!(first.headers()["x-temps-cache"], "MISS");
+    assert_eq!(first.text().await.expect("read the body"), "asset");
+
+    assert_eq!(edge.fetch_until_stored("/asset.js").await, "asset");
+    let reached = edge.reached_the_app();
+    for _ in 0..5 {
+        let response = edge.get("/asset.js").await;
+        assert_eq!(response.headers()["x-temps-cache"], "HIT");
+        assert!(response.headers().contains_key("age"));
+        assert_eq!(response.headers()["etag"], "\"v1\"");
+    }
+    assert_eq!(edge.reached_the_app(), reached, "a hit asked the app");
+
+    // A visitor that already has it is told so, still without the app.
+    let revalidated = edge
+        .client
+        .get(format!("{}/asset.js", edge.origin))
+        .header("if-none-match", "\"v1\"")
+        .send()
+        .await
+        .expect("conditional request");
+    assert_eq!(revalidated.status(), 304);
+    assert_eq!(edge.reached_the_app(), reached);
+}
+
+#[tokio::test]
+async fn test_edge_never_stores_a_private_response_or_answers_a_signed_request_from_the_cache() {
+    let edge = EdgeHarness::start(true).await;
+
+    for expected in 1..=3 {
+        let (cache, body) = edge.fetch("/account").await;
+        assert_eq!(body, "account");
+        assert_ne!(cache.as_deref(), Some("HIT"));
+        assert_eq!(edge.reached_the_app(), expected);
+    }
+
+    edge.fetch_until_stored("/asset.js").await;
+    let reached = edge.reached_the_app();
+    let signed = edge
+        .client
+        .get(format!("{}/asset.js", edge.origin))
+        .header("authorization", "Bearer visitor-token")
+        .send()
+        .await
+        .expect("request with credentials");
+    assert_eq!(signed.status(), 200);
+    assert!(!signed.headers().contains_key("x-temps-cache"));
+    assert_eq!(edge.reached_the_app(), reached + 1);
+}
+
+#[tokio::test]
+async fn test_edge_answers_from_a_stale_copy_while_the_app_is_failing() {
+    let edge = EdgeHarness::start(true).await;
+    assert_eq!(edge.fetch_until_stored("/short").await, "short");
+    assert_eq!(edge.fetch_until_stored("/revalidated").await, "revalidated");
+
+    // Past its one second of freshness, with the app answering 503.
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    edge.app.down.store(true, Ordering::SeqCst);
+    let reached = edge.reached_the_app();
+    let (cache, body) = edge.fetch("/short").await;
+    assert_eq!(cache.as_deref(), Some("STALE-ERROR"));
+    assert_eq!(body, "short");
+    assert_eq!(
+        edge.reached_the_app(),
+        reached + 1,
+        "the app was asked first"
+    );
+
+    // `s-maxage` with no `stale-if-error` is never served stale: the app
+    // did not ask for it, and the visitor sees the failure.
+    let revalidated = edge.get("/revalidated").await;
+    assert_eq!(revalidated.status(), 503);
+    assert_ne!(
+        revalidated
+            .headers()
+            .get("x-temps-cache")
+            .and_then(|value| value.to_str().ok()),
+        Some("STALE-ERROR")
+    );
+
+    // Something never stored has nothing to fall back on.
+    let missing = edge.get("/short?never-stored").await;
+    assert_eq!(missing.status(), 503);
+}
+
+#[tokio::test]
+async fn test_a_worker_that_is_not_an_edge_caches_nothing() {
+    let edge = EdgeHarness::start(false).await;
+
+    for expected in 1..=3 {
+        let (cache, body) = edge.fetch("/asset.js").await;
+        assert_eq!(body, "asset");
+        assert_eq!(cache, None);
+        assert_eq!(edge.reached_the_app(), expected);
+    }
+}
+
+#[tokio::test]
+async fn test_public_ingress_keeps_a_connection_for_the_next_request() {
+    let edge = EdgeHarness::start(false).await;
+    // HTTP/1.1 over TLS, two requests on the one connection.
+    let mut roots = rustls::RootCertStore::empty();
+    let ca = rustls_pemfile::certs(&mut std::io::BufReader::new(edge.ca_pem.as_bytes()))
+        .next()
+        .expect("test CA PEM contains a certificate")
+        .expect("parse test CA certificate");
+    roots.add(ca).expect("trust test CA");
+    let config = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+    let tcp = TcpStream::connect(edge.https_address)
+        .await
+        .expect("connect");
+    let name = rustls::pki_types::ServerName::try_from("app.example.test").expect("DNS name");
+    let mut tls = connector.connect(name, tcp).await.expect("TLS handshake");
+    for _ in 0..2 {
+        tls.write_all(b"GET /account HTTP/1.1\r\nHost: app.example.test\r\n\r\n")
+            .await
+            .expect("write request");
+        let mut received = Vec::new();
+        while !received.ends_with(b"account") {
+            let mut chunk = [0u8; 1024];
+            let read = timeout(Duration::from_secs(3), tls.read(&mut chunk))
+                .await
+                .expect("response timed out")
+                .expect("read response");
+            assert!(read > 0, "the connection was closed after one request");
+            received.extend_from_slice(&chunk[..read]);
+        }
+        assert!(received.starts_with(b"HTTP/1.1 200"));
+    }
+    assert_eq!(edge.reached_the_app(), 2);
 }

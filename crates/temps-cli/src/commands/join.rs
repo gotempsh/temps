@@ -61,7 +61,9 @@ pub struct JoinCommand {
     pub relay_url: Option<String>,
 
     /// Labels for node scheduling (key=value pairs). `temps.sh/role=builder`
-    /// makes a build-only node, `temps.sh/role=dedicated` a dedicated one.
+    /// makes a build-only node, `temps.sh/role=dedicated` a dedicated one,
+    /// `temps.sh/role=edge` an edge that only takes public traffic (add
+    /// `region=<name>` to say where it is).
     /// Change them later with `temps agent labels set`
     #[arg(long, value_delimiter = ',')]
     pub labels: Vec<String>,

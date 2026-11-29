@@ -40,7 +40,7 @@ Current evidence sources in a Temps checkout:
 
 - `apps/temps-cli/src/commands/plugin/`: init, build, services, add-service, remove, grants and dev simulator.
 - `crates/temps-external-plugins/src/service_runtime.rs`: how Temps attaches to a plugin service.
-- `docs/adr/119-a-plugin-is-a-temps-service.md`: the runtime contract.
+- `docs/adr/122-a-plugin-is-a-temps-service.md`: the runtime contract.
 - `crates/temps-plugin-protocol/`: protocol, permissions, manifest and events.
 - `sdks/node/packages/plugin-sdk/src/` and `crates/temps-plugin-sdk/src/`: SDK APIs.
 - Root `DESIGN.md`, `web/src/components/ui/`, and `web/src/globals.css`: current console design.

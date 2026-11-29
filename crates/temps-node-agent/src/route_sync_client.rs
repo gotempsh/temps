@@ -87,6 +87,13 @@ struct SnapshotPublicIngress {
     /// that predates Shield on workers.
     #[serde(default)]
     shield: Option<temps_core::worker_shield::ShieldRef>,
+    /// ADR-119 D4: how long these routes outlive contact with the control
+    /// plane; absent from one that predates it.
+    #[serde(default)]
+    lease_secs: Option<u64>,
+    /// ADR-119 D3: this node caches its public routes' responses.
+    #[serde(default)]
+    edge_cache: bool,
 }
 
 /// Where a `tailnet_users` Serve socket sends requests (ADR 065 D6).
@@ -463,6 +470,8 @@ impl RouteSyncClient {
                 .map(snapshot_route_into_entry)
                 .collect(),
             shield: body.public_ingress.shield,
+            lease_secs: body.public_ingress.lease_secs,
+            edge_cache: body.public_ingress.edge_cache,
             serve_entries: body
                 .public_ingress
                 .serve_entries
@@ -702,6 +711,8 @@ mod tests {
             identity_serve_routes: Vec::new(),
             shield_routes: Vec::new(),
             shield: None,
+            lease_secs: None,
+            edge_cache: false,
         }
     }
 
@@ -830,6 +841,8 @@ mod tests {
             identity_serve_routes: Vec::new(),
             shield_routes: Vec::new(),
             shield: None,
+            lease_secs: None,
+            edge_cache: false,
         });
 
         crate::public_ingress::update_snapshot_health(&store);
@@ -1345,6 +1358,77 @@ mod tests {
             (Duration::from_secs(16), MAX_BACKOFF)
         );
         assert_eq!(retry_delay(MAX_BACKOFF, false), (MAX_BACKOFF, MAX_BACKOFF));
+    }
+
+    /// ADR-080 D7, ADR-119 D4: whatever lease the operator set for the node,
+    /// the longest one included, a refusal (the node removed or its token
+    /// revoked) drops its routes and certificates at once, and an outage
+    /// keeps them.
+    #[tokio::test]
+    async fn a_refusal_clears_routes_and_certificates_whatever_lease_the_node_was_given() {
+        let thirty_days = temps_core::worker_ingress::MAX_INGRESS_LEASE_SECS;
+        let leased = || PublicIngressSnapshot {
+            enabled: true,
+            routes: vec![route("app.example.test")],
+            certificates: Some(PublicIngressCertificates {
+                ephemeral_public_key: "ephemeral key".to_string(),
+                bundles: vec![PublicIngressCertBundle {
+                    domain: "app.example.test".to_string(),
+                    ciphertext: "ciphertext".to_string(),
+                    nonce: "nonce".to_string(),
+                    fingerprint: "fingerprint".to_string(),
+                }],
+            }),
+            lease_secs: Some(thirty_days),
+            ..PublicIngressSnapshot::default()
+        };
+        for (status, refused) in [
+            (StatusCode::UNAUTHORIZED, true),
+            (StatusCode::FORBIDDEN, true),
+            (StatusCode::NOT_FOUND, true),
+            (StatusCode::SERVICE_UNAVAILABLE, false),
+        ] {
+            let (control_plane_url, server_shutdown) =
+                spawn_snapshot_server(status, serde_json::json!({"error": "refused"})).await;
+            let snapshot_dir = TempDir::new().expect("create route snapshot directory");
+            let path = snapshot_dir.path().join("routes.json");
+            let store = Arc::new(RouteStore::new(path.clone()));
+            store.apply_public_snapshot(leased());
+            assert!(store.lookup_public("app.example.test").is_some());
+            assert!(store
+                .lookup_public_certificate("app.example.test")
+                .is_some());
+            let client = RouteSyncClient::new(
+                control_plane_url,
+                7,
+                "test-token".to_string(),
+                Arc::clone(&store),
+                Arc::new(Notify::new()),
+            )
+            .expect("create route sync client");
+
+            let error = client
+                .tick_once()
+                .await
+                .expect_err("non-2xx fails the round");
+            assert_eq!(error.refused, refused, "{status}: {error}");
+            let serving = store.lookup_public("app.example.test").is_some();
+            let certificate = store
+                .lookup_public_certificate("app.example.test")
+                .is_some();
+            assert_eq!(serving, !refused, "{status}: routes");
+            assert_eq!(certificate, !refused, "{status}: certificates");
+            // A refusal also reaches the snapshot on disk, so a restart does
+            // not bring the routes back.
+            let restarted = RouteStore::new(path);
+            restarted.load_from_disk();
+            assert_eq!(
+                restarted.lookup_public("app.example.test").is_some(),
+                !refused,
+                "{status}: after a restart"
+            );
+            server_shutdown.notify_waiters();
+        }
     }
 
     /// A 401/403/404 from the control plane is reported as a refusal; a 5xx

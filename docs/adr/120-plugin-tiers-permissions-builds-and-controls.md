@@ -8,11 +8,11 @@ SPDX-License-Identifier: MIT OR Apache-2.0
 **Status:** Proposed
 **Date:** 2026-11-28
 
-Related: [ADR-119](./119-a-plugin-is-a-temps-service.md) (a plugin is a Temps service), ADR-092 (plugin AI tools).
+Related: [ADR-122](./122-a-plugin-is-a-temps-service.md) (a plugin is a Temps service), ADR-092 (plugin AI tools).
 
 ## Context
 
-ADR-119 made a plugin an ordinary Temps service, so a plugin written by anyone runs in its own container and reaches Temps only through the platform API. What is left is what an administrator agrees to when adding one, and how they keep control afterwards: who stands behind the plugin, exactly what it may do, which build of it runs, and how to stop it.
+ADR-122 made a plugin an ordinary Temps service, so a plugin written by anyone runs in its own container and reaches Temps only through the platform API. What is left is what an administrator agrees to when adding one, and how they keep control afterwards: who stands behind the plugin, exactly what it may do, which build of it runs, and how to stop it.
 
 Each decision below is a column on the plugin's row or its grants row, changed through the API and audit-logged. None is an environment variable.
 
@@ -27,7 +27,7 @@ Each decision below is a column on the plugin's row or its grants row, changed t
 
 Every plugin added from a service is `community`. Nothing in the API can set `verified`.
 
-**Verified is reserved, not implemented.** The signed registry lists native executables by digest, and nothing runs those any more (ADR-119). Until a registry entry names something deployable (a pinned image or a Git commit) and Temps can check that a service was built from it, there is no way to know that a running service is the reviewed plugin, so no plugin can be given the tier. That registry format is a separate decision.
+**Verified is reserved, not implemented.** The signed registry lists native executables by digest, and nothing runs those any more (ADR-122). Until a registry entry names something deployable (a pinned image or a Git commit) and Temps can check that a service was built from it, there is no way to know that a running service is the reviewed plugin, so no plugin can be given the tier. That registry format is a separate decision.
 
 ### D2. A community plugin's own database
 

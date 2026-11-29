@@ -65,6 +65,8 @@ pub const DEFAULT_MAX_LOAD_THRESHOLD: f64 = 0.90;
 pub const ROLE_LABEL: &str = "temps.sh/role";
 pub const BUILDER_ROLE: &str = "builder";
 pub const DEDICATED_ROLE: &str = "dedicated";
+/// A dedicated edge (ADR-119 D1): takes public traffic, hosts nothing.
+pub const EDGE_ROLE: &str = "edge";
 
 const BYTES_PER_MB: f64 = 1024.0 * 1024.0;
 
@@ -134,6 +136,9 @@ pub enum NodeRole {
     Builder,
     /// Hosts only placements that pin it by id.
     Dedicated,
+    /// A dedicated edge (ADR-119 D1): takes public traffic and never hosts
+    /// a replica, even when a placement pins it.
+    Edge,
 }
 
 impl NodeRole {
@@ -142,6 +147,7 @@ impl NodeRole {
         match value {
             Some(BUILDER_ROLE) => NodeRole::Builder,
             Some(DEDICATED_ROLE) => NodeRole::Dedicated,
+            Some(EDGE_ROLE) => NodeRole::Edge,
             _ => NodeRole::Ordinary,
         }
     }
@@ -479,6 +485,8 @@ pub enum ExclusionReason {
     /// Not on the operator allow-list.
     NotAllowed,
     BuildOnly,
+    /// A dedicated edge (ADR-119 D1): never hosts a workload, pinned or not.
+    Edge,
     /// Dedicated, and this placement does not pin it.
     Dedicated,
     /// Its labels do not satisfy the selector.
@@ -521,6 +529,7 @@ impl ExclusionReason {
             ExclusionReason::TargetMissing
                 | ExclusionReason::NotAllowed
                 | ExclusionReason::BuildOnly
+                | ExclusionReason::Edge
                 | ExclusionReason::IncompatibleArchitecture { .. }
                 | ExclusionReason::DriverUnsupported { .. }
                 | ExclusionReason::SocketNotGranted { .. }
@@ -535,6 +544,7 @@ impl ExclusionReason {
             ExclusionReason::TargetMissing => "TargetNodeMissing",
             ExclusionReason::NotAllowed => "NodeNotAllowed",
             ExclusionReason::BuildOnly => "BuildOnlyNode",
+            ExclusionReason::Edge => "EdgeNode",
             ExclusionReason::Dedicated => "DedicatedNode",
             ExclusionReason::LabelMismatch => "LabelMismatch",
             ExclusionReason::IncompatibleArchitecture { .. } => "IncompatibleArchitecture",
@@ -560,6 +570,10 @@ impl fmt::Display for ExclusionReason {
             ExclusionReason::BuildOnly => {
                 f.write_str("is a build-only node (temps.sh/role=builder)")
             }
+            ExclusionReason::Edge => f.write_str(
+                "is an edge node (temps.sh/role=edge): it takes public traffic and never \
+                 hosts workloads",
+            ),
             ExclusionReason::Dedicated => f.write_str(
                 "is dedicated (temps.sh/role=dedicated) and only runs placements that pin it \
                  in target_nodes",
@@ -914,6 +928,7 @@ impl UnifiedScheduler {
         }
         match node.role {
             NodeRole::Builder => return Some(ExclusionReason::BuildOnly),
+            NodeRole::Edge => return Some(ExclusionReason::Edge),
             NodeRole::Dedicated if !pinned.is_some_and(|ids| ids.contains(&node.id)) => {
                 return Some(ExclusionReason::Dedicated);
             }
@@ -1874,6 +1889,43 @@ mod tests {
         );
         assert_eq!(outcome.nodes.len(), 1);
         assert!([0, 7].contains(&outcome.nodes[0]));
+    }
+
+    /// ADR-119 D1: an edge never hosts a workload. Unlike a dedicated node,
+    /// pinning it by id does not change that.
+    #[test]
+    fn an_edge_node_is_never_placed_on_even_when_pinned() {
+        assert_eq!(NodeRole::from_label(Some(EDGE_ROLE)), NodeRole::Edge);
+        let mut edge = worker(1, "edge-far");
+        edge.role = NodeRole::Edge;
+        let ok = worker(2, "worker");
+        let nodes = vec![edge, ok];
+        let resources = Resources::default();
+
+        let unpinned = PlacementSpec::default();
+        let outcome = scheduler()
+            .schedule(&nodes, &request(&unpinned, &resources))
+            .expect("the ordinary worker takes it");
+        assert_eq!(reasons(&outcome), vec![(1, "EdgeNode")]);
+        assert_eq!(outcome.nodes, vec![2]);
+        assert!(
+            outcome.exclusions[0]
+                .reason
+                .to_string()
+                .contains("temps.sh/role=edge"),
+            "{}",
+            outcome.exclusions[0].reason
+        );
+
+        let pinned = PlacementSpec {
+            nodes: Some(vec![1]),
+            ..PlacementSpec::default()
+        };
+        let refused = scheduler().schedule(&nodes, &request(&pinned, &resources));
+        assert!(
+            refused.is_err(),
+            "a placement pinned to an edge must fail, got {refused:?}"
+        );
     }
 
     #[test]

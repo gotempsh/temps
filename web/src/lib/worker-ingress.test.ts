@@ -6,6 +6,7 @@ import {
   joinIngressUnavailable,
   joinIngressFlag,
   privateIngressSummary,
+  staleSnapshotLine,
   workerIngressStatus,
   workerIngressWay,
   type WorkerIngressState,
@@ -166,5 +167,94 @@ describe('join ingress on a Mac (ADR 090)', () => {
     for (const choice of ['off', 'delegated', 'fixed', 'private'] as const) {
       expect(joinIngressUnavailable('linux', choice)).toBeNull()
     }
+  })
+})
+
+describe('a worker serving a snapshot it could not refresh', () => {
+  const day = 24 * 60 * 60
+  const agentLine =
+    'serving last snapshot from 2026-09-21T11:50:00Z; control plane unreachable. Serving stops at 2026-09-28T11:50:00Z unless a sync succeeds first'
+
+  test('shows the line the agent reported instead of a healthy state', () => {
+    const state = workerIngressStatus(
+      { ...running, public_ingress_last_error: agentLine },
+      now
+    )
+    expect(state.label).toBe('Serving last snapshot')
+    expect(state.description).toBe(agentLine)
+  })
+
+  test('keeps the agent line once the worker goes silent too', () => {
+    const silent = {
+      ...running,
+      last_heartbeat: new Date(now - 3600_000).toISOString(),
+      public_ingress_last_error: agentLine,
+      public_ingress_effective_lease_secs: 7 * day,
+    }
+    expect(staleSnapshotLine(silent, now)).toBe(agentLine)
+  })
+
+  test('says it from the control plane side when no heartbeat gets through', () => {
+    const silent = {
+      ...running,
+      last_heartbeat: '2026-09-21T10:00:00Z',
+      public_ingress_effective_lease_secs: day,
+    }
+    const state = workerIngressStatus(silent, now)
+    expect(state.label).toBe('Serving last snapshot')
+    expect(state.description).toBe(
+      'serving last snapshot from 2026-09-21T10:00:00Z; control plane unreachable. If the worker is still up, it keeps serving until 2026-09-22T10:00:00Z unless it reconnects first.'
+    )
+  })
+
+  test('says the lease ended once it has', () => {
+    const line = staleSnapshotLine(
+      {
+        ...running,
+        status: 'offline',
+        last_heartbeat: '2026-09-21T11:00:00Z',
+        public_ingress_effective_lease_secs: 300,
+      },
+      now
+    )
+    expect(line).toBe(
+      'No heartbeat since 2026-09-21T11:00:00Z, and its lease ended at 2026-09-21T11:05:00Z: it no longer serves public traffic until it reconnects.'
+    )
+  })
+
+  test('is not claimed for a healthy, never-serving or disabled worker', () => {
+    const lease = { public_ingress_effective_lease_secs: 7 * day }
+    // Heartbeat fresh, no report: healthy.
+    expect(staleSnapshotLine({ ...running, ...lease }, now)).toBeNull()
+    // Silent, but it never served: nothing to keep serving.
+    const silent = new Date(now - 3600_000).toISOString()
+    expect(
+      staleSnapshotLine(
+        {
+          ...running,
+          ...lease,
+          last_heartbeat: silent,
+          public_ingress_running: false,
+        },
+        now
+      )
+    ).toBeNull()
+    // Never reported at all.
+    expect(
+      staleSnapshotLine({ ...running, ...lease, last_heartbeat: null }, now)
+    ).toBeNull()
+    // Ingress off.
+    expect(
+      staleSnapshotLine(
+        {
+          ...running,
+          ...lease,
+          last_heartbeat: silent,
+          public_ingress_enabled: false,
+          public_ingress_last_error: agentLine,
+        },
+        now
+      )
+    ).toBeNull()
   })
 })

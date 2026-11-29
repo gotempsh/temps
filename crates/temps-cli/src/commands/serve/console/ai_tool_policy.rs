@@ -247,6 +247,7 @@ pub(super) const EXCLUDED: &[(&str, &[&str])] = &[
             "admin_set_node_public_ingress",
             "admin_set_node_resources",
             "admin_undrain_node",
+            "admin_update_node_public_ingress_lease",
             "admin_update_node_public_ingress_settings",
             "list_peers",
             "set_node_mode",

@@ -4108,6 +4108,7 @@ mod tests {
             let worker: std::net::IpAddr = "10.0.0.1".parse().unwrap();
             let policy = |blocking: &[&str]| crate::route_sync::WorkerRoutePolicy {
                 blocking_policies: blocking.iter().map(|b| b.to_string()).collect(),
+                project_policies: HashMap::new(),
                 registered_worker_addresses: HashSet::from([worker]),
             };
             let (entries, held) = crate::route_sync::worker_private_routes(&table, &policy(&[]), 3);
@@ -4155,6 +4156,7 @@ mod tests {
             assert!(held[0].contains("no private network range"), "{held:?}");
             let unregistered = crate::route_sync::WorkerRoutePolicy {
                 blocking_policies: Vec::new(),
+                project_policies: HashMap::new(),
                 registered_worker_addresses: HashSet::new(),
             };
             assert!(

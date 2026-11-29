@@ -427,7 +427,10 @@ fn is_node_route(path: &str) -> bool {
         ) || route
             .strip_prefix("instances/")
             .and_then(|rest| rest.strip_suffix("/env"))
-            .is_some_and(is_big_id))
+            .is_some_and(is_big_id)
+            // An edge asks for the assets of a deployment it now routes to
+            // (ADR-119 D3).
+            || route.strip_prefix("ingress/prewarm/").is_some_and(is_id))
 }
 
 /// A database id as it appears in a path: ASCII digits that fit an `i32`
@@ -570,6 +573,10 @@ mod tests {
                 "/internal/nodes/{node_id}/s3-credentials/{source_id}",
                 get(|| async { "s3" }),
             )
+            .route(
+                "/internal/nodes/{node_id}/ingress/prewarm/{deployment_id}",
+                get(|| async { "prewarm" }),
+            )
             .route("/internal/nodes", get(|| async { "admin list" }))
             .route(
                 "/internal/nodes/{node_id}",
@@ -606,6 +613,8 @@ mod tests {
             (Method::POST, "/api/internal/nodes/register"),
             (Method::POST, "/api/internal/nodes/7/heartbeat"),
             (Method::PUT, "/api/internal/nodes/7/network/wireguard"),
+            // An edge's pre-warm manifest (ADR-119 D3).
+            (Method::GET, "/api/internal/nodes/7/ingress/prewarm/41"),
             (
                 Method::POST,
                 "/api/internal/nodes/7/heartbeat?after=../drain",
@@ -655,6 +664,19 @@ mod tests {
             (Method::POST, "/api/internal/nodes/+7/heartbeat"),
             (Method::POST, "/api/internal/nodes/-7/heartbeat"),
             (Method::POST, "/api/internal/nodes/99999999999/heartbeat"),
+            // The pre-warm manifest takes a deployment id and nothing else.
+            (Method::GET, "/api/internal/nodes/7/ingress/prewarm"),
+            (Method::GET, "/api/internal/nodes/7/ingress/prewarm/"),
+            (Method::GET, "/api/internal/nodes/7/ingress/prewarm/-41"),
+            (Method::GET, "/api/internal/nodes/7/ingress/prewarm/41/x"),
+            (
+                Method::GET,
+                "/api/internal/nodes/7/ingress/prewarm/99999999999",
+            ),
+            (
+                Method::GET,
+                "/api/internal/nodes/7/ingress/prewarm/..%2F..%2F8",
+            ),
             (Method::GET, "/api/internal/nodes/7/s3-credentials/"),
             (Method::GET, "/api/internal/nodes/7/s3-credentials/2/x"),
         ] {

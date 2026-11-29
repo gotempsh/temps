@@ -23,6 +23,7 @@ import {
   adminSetNodeBuildLimits,
   adminSetNodePublicIngress,
   adminUndrainNode,
+  adminUpdateNodePublicIngressLease,
   adminUpdateNodePublicIngressSettings,
 } from '../../api/sdk.gen.js'
 import type {
@@ -96,6 +97,28 @@ export function ingressSettingsRequest(
     listen_address: address(flags.listenAddress, current.listen_address),
     public_address: address(flags.publicAddress, current.public_address),
   }
+}
+
+const LEASE_UNITS: Record<string, number> = { s: 1, m: 60, h: 3600, d: 86_400 }
+const MIN_LEASE_SECS = 300
+const MAX_LEASE_SECS = 30 * 86_400
+
+/**
+ * `--lease`: how long the node keeps serving its last snapshot without the
+ * control plane. `default` (7 days) is sent as `null`; otherwise seconds or a
+ * number with `s`, `m`, `h` or `d`, from 5 minutes to 30 days, as the API checks.
+ */
+export function leaseSecsFlag(raw: string): number | null {
+  const value = raw.trim().toLowerCase()
+  if (value === 'default') return null
+  const match = value.match(/^(\d+)([smhd]?)$/)
+  const unit = LEASE_UNITS[match?.[2] || 's']
+  if (!match?.[1] || unit === undefined)
+    throw new ValidationError(`--lease "${raw}" is not a duration: use e.g. 5m, 1d, 7d, 30d, a number of seconds, or default`)
+  const secs = Number(match[1]) * unit
+  if (secs < MIN_LEASE_SECS || secs > MAX_LEASE_SECS)
+    throw new ValidationError(`--lease ${raw} is outside 5m to 30d (${MIN_LEASE_SECS} to ${MAX_LEASE_SECS} seconds)`)
+  return secs
 }
 
 export function registerNodesAdminCommands(nodes: Command): void {
@@ -202,15 +225,27 @@ export function registerNodesAdminCommands(nodes: Command): void {
     .option('--https-port <port>', 'HTTPS port to listen on')
     .option('--listen-address <addr>', 'Local address to bind ("" for automatic)')
     .option('--public-address <addr>', 'Address DNS points at ("" for the listen address)')
+    .option('--lease <duration>', 'How long it keeps serving without the control plane: 5m to 30d, or default (7d)')
     .option('--toggle-only', 'Only flip enabled with --enable/--disable, without saving ports or addresses')
     .option('--check', 'Check from the control plane that the node answers on its public address')
     .option('-y, --yes', 'Do not ask before disabling')
     .option('--json', 'Output in JSON format')
-    .action(async (id: string, options: JsonOption & IngressFlags & { check?: boolean; toggleOnly?: boolean; yes?: boolean }) => {
+    .action(async (id: string, options: JsonOption & IngressFlags & { check?: boolean; toggleOnly?: boolean; yes?: boolean; lease?: string }) => {
       const node = nodeId(id)
       // Before any branch: --toggle-only and --check must not pick one of two contradictory switches.
       if (options.enable && options.disable) throw new ValidationError('Pass --enable or --disable, not both')
+      const lease = options.lease === undefined ? undefined : leaseSecsFlag(options.lease)
       await connect()
+      if (lease !== undefined) {
+        const saved = await call(`Could not save the ingress lease of node ${node}`, () =>
+          adminUpdateNodePublicIngressLease({ client, path: { node_id: node }, body: { lease_secs: lease } }),
+        )
+        // Alone, the lease is the whole change; with other flags they follow.
+        if (ingressSettingsRequest(saved, options) === null && !options.check && !options.toggleOnly) {
+          output(saved, options, undefined, `Ingress lease of node ${node} saved: ${saved.effective_lease_secs} seconds`)
+          return
+        }
+      }
       if (options.check) {
         output(await call(`Could not check the public ingress of node ${node}`, () => adminCheckNodePublicIngress({ client, path: { node_id: node } })), options, `Public ingress check of node ${node}`)
         return

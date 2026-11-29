@@ -3,7 +3,7 @@ SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 SPDX-License-Identifier: MIT OR Apache-2.0
 -->
 
-# ADR-119: A plugin is a Temps service
+# ADR-122: A plugin is a Temps service
 
 **Status:** Proposed — both steps under Sequencing are implemented
 **Date:** 2026-11-27

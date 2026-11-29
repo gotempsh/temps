@@ -128,6 +128,11 @@ pub struct Model {
     pub public_ingress_route_count: Option<i32>,
     pub public_ingress_unsupported_route_count: Option<i32>,
     pub public_ingress_unsupported_reasons: Json,
+    /// How long this node keeps serving public traffic from its last
+    /// snapshot without reaching the control plane, in seconds (ADR-080 D7).
+    /// `None` is the default, `temps_core::worker_ingress::INGRESS_LEASE_SECS`.
+    #[serde(default)]
+    pub public_ingress_lease_secs: Option<i32>,
     /// IPv4 ranges this node already uses outside Temps (ADR 056): unicast
     /// host routes on non-Temps devices and other Docker networks' subnets,
     /// as `[{"cidr": "...", "owner": "..."}]`. The allocator steers compute
@@ -367,6 +372,7 @@ mod tests {
             public_ingress_route_count: None,
             public_ingress_unsupported_route_count: None,
             public_ingress_unsupported_reasons: serde_json::json!([]),
+            public_ingress_lease_secs: None,
             occupied_ranges: None,
             overlay_status: None,
             overlay_last_error: None,

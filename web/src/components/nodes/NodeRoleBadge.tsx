@@ -5,7 +5,7 @@ import { Badge } from '@/components/ui/badge'
 import { NODE_ROLE_BADGE, nodeSchedulingRole } from '@/lib/node-role'
 
 /**
- * Badge for a node's scheduling role (`temps.sh/role=dedicated|builder`).
+ * Badge for a node's scheduling role (`temps.sh/role=dedicated|builder|edge`).
  * Renders nothing for an ordinary worker.
  */
 export function NodeRoleBadge({
