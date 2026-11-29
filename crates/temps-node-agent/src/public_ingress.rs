@@ -179,6 +179,13 @@ fn stale_snapshot_error(window: Option<(i64, i64)>, now: i64) -> Option<String> 
     ))
 }
 
+/// Whether `stale` is the first report of an outage. The line names the
+/// same two moments for as long as one snapshot is served, so comparing it
+/// with the last reported error logs each outage once.
+fn starts_an_outage(reported: Option<&str>, stale: &str) -> bool {
+    reported != Some(stale)
+}
+
 pub fn update_snapshot_health(store: &SharedRouteStore) {
     let snapshot = store.public_ingress_snapshot();
     let (configured_enabled, authorized, prepared_certificate_count) =
@@ -219,6 +226,11 @@ pub fn update_snapshot_health(store: &SharedRouteStore) {
         ) {
             // Ahead of a missing certificate: nothing reaches this worker
             // until a sync succeeds, a certificate included.
+            if starts_an_outage(health.last_error.as_deref(), &stale) {
+                // For whoever is on the node: the heartbeat that carries
+                // this line may not get through.
+                warn!(status = %stale, "public ingress is serving an old snapshot");
+            }
             health.last_error = Some(stale);
         } else if missing_certificates > 0 {
             health.last_error = Some(missing_certificates_error(missing_certificates));
@@ -818,6 +830,26 @@ mod tests {
         assert_eq!(stale_snapshot_error(window, ARRIVED - 3600), None);
         // Nothing is served without a lease, so nothing is stale.
         assert_eq!(stale_snapshot_error(None, ARRIVED + WEEK), None);
+    }
+
+    #[test]
+    fn an_outage_is_logged_once_and_a_later_one_again() {
+        let interval = temps_core::worker_sync::ROUTE_SYNC_INTERVAL_SECS as i64;
+        let window = Some((ARRIVED, ARRIVED + WEEK));
+        let first = stale_snapshot_error(window, ARRIVED + interval + 1).unwrap();
+        // Healthy before, or reporting something else: the outage starts.
+        assert!(starts_an_outage(None, &first));
+        assert!(starts_an_outage(
+            Some("public ingress listener is not running"),
+            &first
+        ));
+        // Every later health update of the same outage says the same line.
+        let days_in = stale_snapshot_error(window, ARRIVED + 3 * 24 * 60 * 60).unwrap();
+        assert!(!starts_an_outage(Some(&first), &days_in));
+        // A sync got through and the control plane went away again.
+        let later = Some((ARRIVED + WEEK, ARRIVED + 2 * WEEK));
+        let second = stale_snapshot_error(later, ARRIVED + WEEK + interval + 1).unwrap();
+        assert!(starts_an_outage(Some(&first), &second));
     }
 
     #[test]
