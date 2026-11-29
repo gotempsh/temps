@@ -140,9 +140,10 @@ Pick by who will open it, not by which one answered for you.
   that use it lose their calls to Temps, their telemetry and their error
   reports; `reason` and `fix` say why and what to change, `cause` says whether
   it is the address (`address`) or the network path (`connection`). `unknown`
-  means the check could not tell either way (no container is running on that
-  host yet, or a connection could not be tried from one); `reason` says
-  which. The connection is tried from one
+  is never a pass: the check has not run yet (also just after the external URL
+  changes), found no running container to try from (which is also what it
+  reports when the container runtime cannot be listed), or could not try a
+  connection from one; `reason` says which. The connection is tried from one
   container on the control-plane host: `reachable` says nothing about apps on
   worker nodes.
 - Changing the external URL is a mutation of platform settings: confirm it
