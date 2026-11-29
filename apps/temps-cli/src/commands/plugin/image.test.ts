@@ -157,8 +157,20 @@ function server(fake: Fake) {
     requests.push({ method: request.method, path, query: url.search, body });
     if (request.method === "GET" && path === "/x/plugins/services") {
       const lists = fake.lists ?? [[]];
-      const plugins = lists[Math.min(listed++, lists.length - 1)] ?? [];
-      return Response.json({ configured: true, plugins, retired: [] });
+      const all = lists[Math.min(listed, lists.length - 1)] ?? [];
+      // A page at a time, like the server: a list is over with its last page.
+      const page = Number(url.searchParams.get("page") ?? "1");
+      const size = Number(url.searchParams.get("page_size") ?? "20");
+      const plugins = all.slice((page - 1) * size, page * size);
+      if (page * size >= all.length) listed++;
+      return Response.json({
+        configured: true,
+        plugins,
+        total: all.length,
+        page,
+        page_size: size,
+        retired: [],
+      });
     }
     if (
       request.method === "GET" &&
@@ -310,9 +322,46 @@ test("an image deployed to a service that is a plugin is an update that waits", 
         .filter(({ method }) => method === "GET")
         .filter(({ path }) => path === "/x/plugins/services")
         .map(({ query }) => query),
-    ).toEqual(["?project_id=7", "?project_id=7", "?project_id=7"]);
+    ).toEqual(Array(3).fill("?project_id=7&page=1&page_size=100"));
     const printed = api.printed();
     expect(printed).toContain("Deployment 42");
+    expect(printed).toContain("waits for approval");
+    expect(printed).toContain(
+      "temps plugin approve-update reports --deployment 42 --review review-42",
+    );
+  } finally {
+    api.restore();
+  }
+});
+
+test("the plugin of this environment is found among those of the service's other environments", async () => {
+  // The service runs a plugin in each of two environments, and the one that
+  // is deployed to sorts last, on the second page of the list.
+  const elsewhere = Array.from({ length: 100 }, (_, index) =>
+    plugin({ name: `audit-${index}`, environment_id: 100 + index }),
+  );
+  const api = server({
+    existing: true,
+    lists: [
+      [...elsewhere, plugin({})],
+      [...elsewhere, plugin({})],
+      [...elsewhere, waiting],
+    ],
+  });
+  try {
+    await run(["--image", IMAGE, "--project", "reports"]);
+    // An update of the plugin that is there: nothing is set aside or added.
+    expect(api.posts()).toEqual(["/projects/7/environments/9/deploy/image"]);
+    expect(
+      api.requests
+        .filter(({ path }) => path === "/x/plugins/services")
+        .map(({ query }) => query)
+        .slice(0, 2),
+    ).toEqual([
+      "?project_id=7&page=1&page_size=100",
+      "?project_id=7&page=2&page_size=100",
+    ]);
+    const printed = api.printed();
     expect(printed).toContain("waits for approval");
     expect(printed).toContain(
       "temps plugin approve-update reports --deployment 42 --review review-42",

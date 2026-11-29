@@ -308,18 +308,43 @@ async function uploaded(
   return started;
 }
 
-/** The plugin that runs as this service, when one does. */
-async function pluginOf(found: Service): Promise<ServicePlugin | undefined> {
-  const result = await client.get<
-    { 200: PluginServicesResponse },
-    unknown,
-    true
-  >({
-    url: "/x/plugins/services",
-    query: { project_id: found.id },
-    throwOnError: true,
-  });
-  return result.data.plugins.find((plugin) => plugin.project_id === found.id);
+/** How many plugins are asked for at a time: the most the server gives. */
+const PLUGIN_PAGE_SIZE = 100;
+
+/**
+ * The plugin that runs as this service in this environment, when one does.
+ *
+ * A service may run one plugin in each of its environments, and the list
+ * comes a page at a time: the environment is matched on every page before a
+ * plugin is chosen, so the plugin of another environment is never taken for
+ * this one's, and this one's is found wherever it sorts.
+ */
+async function pluginOf(
+  found: Service,
+  environmentId: number,
+): Promise<ServicePlugin | undefined> {
+  for (let page = 1; ; page++) {
+    const result = await client.get<
+      { 200: PluginServicesResponse },
+      unknown,
+      true
+    >({
+      url: "/x/plugins/services",
+      query: { project_id: found.id, page, page_size: PLUGIN_PAGE_SIZE },
+      throwOnError: true,
+    });
+    const plugin = result.data.plugins.find(
+      (entry) =>
+        entry.project_id === found.id && entry.environment_id === environmentId,
+    );
+    if (plugin) return plugin;
+    // The last page: it is short, or the pages so far hold every match.
+    if (
+      result.data.plugins.length < PLUGIN_PAGE_SIZE ||
+      page * PLUGIN_PAGE_SIZE >= (result.data.total ?? 0)
+    )
+      return undefined;
+  }
 }
 
 /**
@@ -385,10 +410,7 @@ async function addFromImage(options: PluginImageOptions) {
       options.environment ?? "production",
     );
     if (created) console.log(`Created the service ${found.slug}.`);
-    const bound = async () => {
-      const plugin = await pluginOf(found);
-      return plugin?.environment_id === environment.id ? plugin : undefined;
-    };
+    const bound = () => pluginOf(found, environment.id);
     const existing = created ? undefined : await bound();
     // A service that is a plugin already has no working token. Any other is
     // set aside before the image first runs in it.
