@@ -2609,7 +2609,7 @@ async fn ensure_worker_resolver_access(bridge: &str, subnet: Ipv4Net, gateway: s
     use temps_network::resolver_access::{
         ResolverAccess, ResolverAccessGuard, ResolverAccessOwner,
     };
-    static STATE: tokio::sync::Mutex<(ResolverAccessGuard, Option<String>)> =
+    static STATE: tokio::sync::Mutex<(ResolverAccessGuard, Option<(ResolverAccess, String)>)> =
         tokio::sync::Mutex::const_new((ResolverAccessGuard::new(), None));
 
     let access = match ResolverAccess::new(ResolverAccessOwner::Node, bridge, subnet, gateway) {
@@ -2627,16 +2627,9 @@ async fn ensure_worker_resolver_access(bridge: &str, subnet: Ipv4Net, gateway: s
     if !report.changed.is_empty() {
         info!(bridge, subnet = %subnet, gateway = %gateway, backends = ?report.changed, "Allowed container DNS to the node resolver through the host firewall");
     }
-    let failure = (!report.failed.is_empty()).then(|| {
-        report
-            .failed
-            .iter()
-            .map(|(backend, reason)| format!("{backend}: {reason}"))
-            .collect::<Vec<_>>()
-            .join("; ")
-    });
+    let failure = resolver_access_failure(&access, &report);
     if failure != *last_failure {
-        match &failure {
+        match failure.as_ref().map(|(_, reason)| reason) {
             Some(reason) => warn!(
                 bridge,
                 gateway = %gateway,
@@ -2651,6 +2644,25 @@ async fn ensure_worker_resolver_access(bridge: &str, subnet: Ipv4Net, gateway: s
         }
         *last_failure = failure;
     }
+}
+
+/// The failure to remember after a resolver-access reconcile, keyed by the
+/// access it was for. A repeat is logged only when both are unchanged, so the
+/// same error on a replacement overlay bridge is reported again with that
+/// bridge's rule.
+fn resolver_access_failure(
+    access: &temps_network::resolver_access::ResolverAccess,
+    report: &temps_network::resolver_access::ResolverAccessReport,
+) -> Option<(temps_network::resolver_access::ResolverAccess, String)> {
+    (!report.failed.is_empty()).then(|| {
+        let reason = report
+            .failed
+            .iter()
+            .map(|(backend, reason)| format!("{backend}: {reason}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        (access.clone(), reason)
+    })
 }
 
 /// Build a [`DnsResolverHeartbeat`] snapshot and publish it to `dns_health`.
@@ -2804,6 +2816,40 @@ impl SyncError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_same_firewall_failure_on_a_replacement_bridge_is_reported_again() {
+        use temps_network::resolver_access::{
+            ResolverAccess, ResolverAccessOwner, ResolverAccessReport,
+        };
+        let on = |bridge: &str| {
+            ResolverAccess::new(
+                ResolverAccessOwner::Node,
+                bridge,
+                "172.20.5.0/24".parse().unwrap(),
+                "172.20.5.1".parse().unwrap(),
+            )
+            .unwrap()
+        };
+        let denied = ResolverAccessReport {
+            failed: vec![("iptables", "Permission denied".into())],
+            ..Default::default()
+        };
+        let first = resolver_access_failure(&on("br-temps0"), &denied);
+        assert_eq!(
+            first.as_ref().map(|(_, reason)| reason.as_str()),
+            Some("iptables: Permission denied")
+        );
+        // Same bridge, same error: unchanged, so it stays quiet.
+        assert_eq!(resolver_access_failure(&on("br-temps0"), &denied), first);
+        // Same error on a replacement bridge: a new failure to log.
+        assert_ne!(resolver_access_failure(&on("br-temps1"), &denied), first);
+        // Success clears it.
+        assert_eq!(
+            resolver_access_failure(&on("br-temps0"), &ResolverAccessReport::default()),
+            None
+        );
+    }
 
     #[test]
     fn only_a_mac_worker_runs_without_the_overlay() {

@@ -59,6 +59,9 @@ pub enum ResolverAccessOwner {
 }
 
 impl ResolverAccessOwner {
+    /// Every owner, for recognising another owner's valid rules.
+    pub const ALL: [Self; 2] = [Self::ControlPlane, Self::Node];
+
     /// The exact `--comment` value on this owner's rules.
     pub fn marker(self) -> &'static str {
         match self {
@@ -330,10 +333,17 @@ fn plan(listing: &str, access: &ResolverAccess) -> Plan {
         .iter()
         .filter(|rule| rule.has_comment(|comment| comment == marker))
         .collect();
+    // The leading block ends at the first rule that is not a valid resolver
+    // ACCEPT rule of some owner: a rule that merely carries a Temps marker
+    // (edited to `-j DROP`, say) may block DNS, so nothing below it counts.
     let leading: Vec<AccessRule> = rules
         .iter()
         .take_while(|rule| {
-            rule.has_comment(|comment| comment.starts_with(RESOLVER_ACCESS_COMMENT_PREFIX))
+            rule.tokens.as_deref().is_some_and(|tokens| {
+                ResolverAccessOwner::ALL
+                    .iter()
+                    .any(|owner| parse_rule(tokens, owner.marker()).is_some())
+            })
         })
         .filter_map(|rule| parse_rule(rule.tokens.as_deref()?, marker))
         .collect();
@@ -658,6 +668,21 @@ mod tests {
         let batch = batch(plan(&listing(&[NODE_UDP, NODE_TCP, UFW_HOOK]), &access()));
         assert!(!batch.contains("-D"), "{batch}");
         assert_eq!(batch.matches("-I INPUT 1 ").count(), 2);
+    }
+
+    #[test]
+    fn a_marked_rule_that_does_not_accept_ends_the_leading_block() {
+        // Another owner's marker on a DROP sits above our pair: our pair is no
+        // longer ahead of everything that can drop, so it is reinserted.
+        let blocking = NODE_UDP.replace("-j ACCEPT", "-j DROP");
+        let batch = batch(plan(
+            &listing(&[&blocking, OWNED_UDP, OWNED_TCP]),
+            &access(),
+        ));
+        assert!(batch.contains(&delete(OWNED_UDP)), "{batch}");
+        assert_eq!(batch.matches("-I INPUT 1 ").count(), 2);
+        // The other owner's rule is still not ours to delete.
+        assert!(!batch.contains(&delete(&blocking)), "{batch}");
     }
 
     #[test]
