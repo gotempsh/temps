@@ -26,6 +26,23 @@ use crate::manager::ExternalPluginManager;
 /// How long a plugin has to answer an event sent to it over HTTP.
 const EVENT_DELIVERY_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Why an event sent over HTTP did not reach a plugin.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum EventDeliveryError {
+    #[error("Plugin at {endpoint} did not answer event {event_type} within {deadline_ms} ms")]
+    TimedOut {
+        endpoint: String,
+        event_type: String,
+        deadline_ms: u128,
+    },
+    #[error("Event {event_type} was not delivered to the plugin at {endpoint}: {reason}")]
+    NotDelivered {
+        endpoint: String,
+        event_type: String,
+        reason: String,
+    },
+}
+
 /// A plugin an event is for, and the actor that was granted it.
 ///
 /// The actor is what the grant was checked against. A plugin removed while
@@ -480,17 +497,22 @@ impl PluginEventListener {
         auth_secret: &str,
         event: &PluginEvent,
         deadline: Duration,
-    ) -> Result<(), String> {
-        tokio::time::timeout(deadline, Self::deliver_event(endpoint, auth_secret, event))
+    ) -> Result<(), EventDeliveryError> {
+        match tokio::time::timeout(deadline, Self::deliver_event(endpoint, auth_secret, event))
             .await
-            .unwrap_or_else(|_| {
-                Err(format!(
-                    "Plugin at {} did not answer event {} within {} ms",
-                    endpoint,
-                    event.event_type,
-                    deadline.as_millis()
-                ))
-            })
+        {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(reason)) => Err(EventDeliveryError::NotDelivered {
+                endpoint: endpoint.to_string(),
+                event_type: event.event_type.clone(),
+                reason,
+            }),
+            Err(_) => Err(EventDeliveryError::TimedOut {
+                endpoint: endpoint.to_string(),
+                event_type: event.event_type.clone(),
+                deadline_ms: deadline.as_millis(),
+            }),
+        }
     }
 
     /// POST a `PluginEvent` to a plugin's `/_events` endpoint.
@@ -606,7 +628,11 @@ mod tests {
             started.elapsed()
         );
         assert!(
-            error.contains("did not answer event deployment.succeeded within 200 ms"),
+            matches!(
+                &error,
+                EventDeliveryError::TimedOut { event_type, deadline_ms: 200, .. }
+                    if event_type == "deployment.succeeded"
+            ),
             "{error}"
         );
         silent.abort();
