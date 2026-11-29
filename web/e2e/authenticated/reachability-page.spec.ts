@@ -273,12 +273,15 @@ test('offers only what can work, says why the rest cannot, and links the run', a
 
   await expectPage(page)
   const audiences = page.getByRole('radiogroup', { name: 'Who can open it' })
-  // Options that cannot work are shown, disabled, with the backend's reason.
+  // Only what can work is a choice. What cannot is named below the choices,
+  // with the backend's reason and what fixes it.
   await expect(
     audiences.getByRole('radio', { name: 'Only my private network' })
-  ).toBeDisabled()
+  ).toHaveCount(0)
   await expect(
-    page.getByText('No worker listens on a private address yet.')
+    page.getByText(
+      /Not possible for production yet:.*Only my private network.*No worker listens on a private address yet\./
+    )
   ).toBeVisible()
   await expect(page.getByText('temps agent ingress private')).toBeVisible()
   await expect(
@@ -303,6 +306,8 @@ test('offers only what can work, says why the rest cannot, and links the run', a
 
   await page.getByLabel('Address', { exact: true }).fill('app.example.com')
   await expect(page).toHaveURL(/address=app\.example\.com/)
+  // The plan is one click away, next to the button that applies it.
+  await page.getByRole('button', { name: 'What Temps will do' }).click()
   const steps = page.getByRole('list', { name: 'What Temps will do' })
   await expect(steps.getByRole('listitem')).toHaveText([
     /Attach app\.example\.com to production/,
