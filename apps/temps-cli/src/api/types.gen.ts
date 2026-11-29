@@ -8327,6 +8327,57 @@ export type ControlApplicationWorkspaceRequest = {
 };
 
 /**
+ * Which of the two checks found containers cannot reach Temps.
+ */
+export type ControlPlaneReachCause = 'address' | 'connection';
+
+/**
+ * Whether containers reach Temps.
+ */
+export type ControlPlaneReachState = 'reachable' | 'not_reachable' | 'unknown';
+
+/**
+ * What the console, the CLI and an agent are told.
+ *
+ * It never names the container a connection was tried from: anyone who can
+ * read deployments sees this, and that container may belong to a project
+ * they cannot. The alarm, which only an administrator reads, names it.
+ */
+export type ControlPlaneReachStatus = {
+    /**
+     * The open alarm about it, when one is.
+     */
+    alarm_id?: number | null;
+    /**
+     * What every deployment receives as `TEMPS_API_URL`.
+     */
+    api_url: string;
+    cause?: ControlPlaneReachCause | null;
+    /**
+     * When a connection was last tried. `None` before the first pass and
+     * for a problem with the address itself, which needs no connection.
+     */
+    checked_at?: string | null;
+    /**
+     * What to do, when something is wrong.
+     */
+    fix?: string | null;
+    /**
+     * One or two sentences: what was found.
+     */
+    reason: string;
+    /**
+     * Console path of the page that fixes it.
+     */
+    setup_path?: string | null;
+    /**
+     * Since when that alarm has been open.
+     */
+    since?: string | null;
+    state: ControlPlaneReachState;
+};
+
+/**
  * The control plane's scheduling settings (ADR-055 §5).
  *
  * `None` reserves take the §5 default for the control plane, which depends
@@ -108618,6 +108669,37 @@ export type SilenceSystemAlarmResponses = {
      */
     200: unknown;
 };
+
+export type GetControlPlaneReachData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/system/control-plane-reach';
+};
+
+export type GetControlPlaneReachErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * The instance settings could not be read
+     */
+    500: unknown;
+};
+
+export type GetControlPlaneReachResponses = {
+    /**
+     * Whether deployed containers reach this Temps instance
+     */
+    200: ControlPlaneReachStatus;
+};
+
+export type GetControlPlaneReachResponse = GetControlPlaneReachResponses[keyof GetControlPlaneReachResponses];
 
 export type ListTeamsData = {
     body?: never;

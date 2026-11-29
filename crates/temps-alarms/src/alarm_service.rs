@@ -106,6 +106,11 @@ pub enum AlarmType {
     /// where every `<env>.<project>.temps.local` name points: the names
     /// resolve and every call to them fails (ADR-095).
     DnsInternalProxyDown,
+    /// Deployed containers cannot reach this Temps instance at the address
+    /// they are given (`TEMPS_API_URL`): the address points at the container
+    /// itself, or a connection tried from inside a container's network does
+    /// not open. Instance-wide: no project owns it.
+    ControlPlaneUnreachable,
 }
 
 impl AlarmType {
@@ -144,6 +149,7 @@ impl AlarmType {
             Self::DnsSyncStale => "dns_sync_stale",
             Self::DnsQueryFailures => "dns_query_failures",
             Self::DnsInternalProxyDown => "dns_internal_proxy_down",
+            Self::ControlPlaneUnreachable => "control_plane_unreachable",
         }
     }
 
@@ -195,6 +201,7 @@ impl AlarmType {
             "dns_sync_stale" => Some(Self::DnsSyncStale),
             "dns_query_failures" => Some(Self::DnsQueryFailures),
             "dns_internal_proxy_down" => Some(Self::DnsInternalProxyDown),
+            "control_plane_unreachable" => Some(Self::ControlPlaneUnreachable),
             _ => None,
         }
     }
@@ -937,6 +944,45 @@ impl AlarmService {
 
         let firing_alarms = query.all(self.db.as_ref()).await?;
         self.resolve_firing_alarms(firing_alarms, alarm_type).await
+    }
+
+    /// The open (firing or acknowledged) alarm of `alarm_type` that belongs to
+    /// no project, when there is one: for instance-wide conditions a monitor
+    /// raises once and reads back, not on every pass.
+    pub async fn open_system_alarm(
+        &self,
+        alarm_type: AlarmType,
+    ) -> Result<Option<alarms::Model>, AlarmError> {
+        use sea_orm::QueryOrder;
+        Ok(alarms::Entity::find()
+            .filter(alarms::Column::ProjectId.is_null())
+            .filter(alarms::Column::AlarmType.eq(alarm_type.as_str()))
+            .filter(alarms::Column::Status.is_in([
+                AlarmStatus::Firing.as_str(),
+                AlarmStatus::Acknowledged.as_str(),
+            ]))
+            .order_by_desc(alarms::Column::FiredAt)
+            .one(self.db.as_ref())
+            .await?)
+    }
+
+    /// Resolve the open alarms of `alarm_type` that belong to no project,
+    /// acknowledged ones included: left open, one would stand in for the
+    /// next occurrence of the condition.
+    pub async fn resolve_system_alarms(
+        &self,
+        alarm_type: AlarmType,
+    ) -> Result<Vec<i32>, AlarmError> {
+        let open = alarms::Entity::find()
+            .filter(alarms::Column::ProjectId.is_null())
+            .filter(alarms::Column::AlarmType.eq(alarm_type.as_str()))
+            .filter(alarms::Column::Status.is_in([
+                AlarmStatus::Firing.as_str(),
+                AlarmStatus::Acknowledged.as_str(),
+            ]))
+            .all(self.db.as_ref())
+            .await?;
+        self.resolve_firing_alarms(open, alarm_type).await
     }
 
     /// Resolve one node's open alarms of `alarm_type`, leaving other nodes' alone.
@@ -2020,6 +2066,7 @@ mod tests {
             AlarmType::DnsSyncStale,
             AlarmType::DnsQueryFailures,
             AlarmType::DnsInternalProxyDown,
+            AlarmType::ControlPlaneUnreachable,
         ];
 
         for t in &types {
@@ -3234,6 +3281,43 @@ mod tests {
                 .unwrap()
                 .status
         }
+    }
+
+    #[tokio::test]
+    async fn system_alarm_lookups_cover_open_alarms_of_one_type_and_no_project() {
+        let Some(f) = bulk_fixture().await else {
+            return;
+        };
+        let kind = AlarmType::ControlPlaneUnreachable;
+        assert!(f.service.open_system_alarm(kind).await.unwrap().is_none());
+        assert!(f
+            .service
+            .resolve_system_alarms(kind)
+            .await
+            .unwrap()
+            .is_empty());
+
+        // None of these is an open instance-wide alarm of this type.
+        let resolved = f.alarm(None, kind.as_str(), "resolved").await;
+        let other_type = f.alarm(None, "disk_space_low", "firing").await;
+        let in_project = f.alarm(Some(f.project_a), kind.as_str(), "firing").await;
+        assert!(f.service.open_system_alarm(kind).await.unwrap().is_none());
+
+        let acknowledged = f.alarm(None, kind.as_str(), "acknowledged").await;
+        let open = f.service.open_system_alarm(kind).await.unwrap().unwrap();
+        assert_eq!(open.id, acknowledged);
+
+        let firing = f.alarm(None, kind.as_str(), "firing").await;
+        let mut ended = f.service.resolve_system_alarms(kind).await.unwrap();
+        ended.sort_unstable();
+        assert_eq!(ended, vec![acknowledged, firing]);
+        for id in [acknowledged, firing, resolved] {
+            assert_eq!(f.status_of(id).await, "resolved");
+        }
+        for id in [other_type, in_project] {
+            assert_eq!(f.status_of(id).await, "firing");
+        }
+        assert!(f.service.open_system_alarm(kind).await.unwrap().is_none());
     }
 
     #[tokio::test]

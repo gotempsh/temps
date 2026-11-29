@@ -13,6 +13,7 @@
 //! - HTTP handlers for the unified alarms read/ack/resolve API (ADR-025 Phase 1)
 
 pub mod container_health;
+pub mod control_plane_reach;
 pub mod disk_space;
 pub mod evaluator;
 pub mod handlers;

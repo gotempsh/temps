@@ -73,6 +73,7 @@ mod runtime_health_coordination;
 /// on the deployer's Docker toolchain. The deployer is where it is *applied*,
 /// so it is also reachable here.
 pub use temps_core::docker_socket_grant;
+pub mod control_plane_reach;
 pub mod metadata_egress;
 pub mod platform;
 pub mod plugin;

@@ -473,44 +473,54 @@ impl DockerRuntime {
     /// probe the resolver from a container's network namespace. `None` when
     /// no container is running there (nothing to probe from yet).
     pub async fn running_app_network_container_pid(&self) -> Option<(String, u32)> {
-        let docker = self.docker.cloned()?;
-        let mut filters = std::collections::HashMap::new();
-        filters.insert("network".to_string(), vec![self.network_name.clone()]);
-        filters.insert("status".to_string(), vec!["running".to_string()]);
-        let containers = docker
-            .list_containers(Some(bollard::query_parameters::ListContainersOptions {
-                filters: Some(filters),
-                limit: Some(5),
-                ..Default::default()
-            }))
-            .await
-            .ok()?;
-        for container in containers {
-            let Some(id) = container.id else { continue };
-            let Ok(inspect) = docker
-                .inspect_container(
-                    &id,
-                    None::<bollard::query_parameters::InspectContainerOptions>,
-                )
-                .await
-            else {
-                continue;
-            };
-            let pid = inspect
-                .state
-                .and_then(|state| state.pid)
-                .filter(|pid| *pid > 0)
-                .and_then(|pid| u32::try_from(pid).ok());
-            if let Some(pid) = pid {
-                let name = inspect
-                    .name
-                    .map(|name| name.trim_start_matches('/').to_string())
-                    .unwrap_or(id);
-                return Some((name, pid));
-            }
-        }
-        None
+        running_container_pid_on_network(&self.docker, &self.network_name).await
     }
+}
+
+/// Name and PID of one running container attached to `network`, to probe
+/// from inside its network namespace. `None` when Docker is unavailable or
+/// nothing runs there.
+pub async fn running_container_pid_on_network(
+    docker: &temps_core::DockerHandle,
+    network: &str,
+) -> Option<(String, u32)> {
+    let docker = docker.cloned()?;
+    let mut filters = std::collections::HashMap::new();
+    filters.insert("network".to_string(), vec![network.to_string()]);
+    filters.insert("status".to_string(), vec!["running".to_string()]);
+    let containers = docker
+        .list_containers(Some(bollard::query_parameters::ListContainersOptions {
+            filters: Some(filters),
+            limit: Some(5),
+            ..Default::default()
+        }))
+        .await
+        .ok()?;
+    for container in containers {
+        let Some(id) = container.id else { continue };
+        let Ok(inspect) = docker
+            .inspect_container(
+                &id,
+                None::<bollard::query_parameters::InspectContainerOptions>,
+            )
+            .await
+        else {
+            continue;
+        };
+        let pid = inspect
+            .state
+            .and_then(|state| state.pid)
+            .filter(|pid| *pid > 0)
+            .and_then(|pid| u32::try_from(pid).ok());
+        if let Some(pid) = pid {
+            let name = inspect
+                .name
+                .map(|name| name.trim_start_matches('/').to_string())
+                .unwrap_or(id);
+            return Some((name, pid));
+        }
+    }
+    None
 }
 
 /// The Linux interface Docker created for a bridge network.

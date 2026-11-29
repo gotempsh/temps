@@ -6,6 +6,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { cleanup, render, waitFor } from '@testing-library/react'
 import { MemoryRouter } from 'react-router'
 import type { UserResponse } from '@/api/client'
+import { getControlPlaneReachQueryKey } from '@/api/client/@tanstack/react-query.gen'
 import type { PlatformSettings } from '@/api/platformSettings'
 import { AuthContext } from '@/contexts/AuthContext-shared'
 import { BreadcrumbProvider } from '@/contexts/BreadcrumbContext'
@@ -36,6 +37,12 @@ function renderSettings(entry: string) {
     defaultOptions: { queries: { retry: false, staleTime: Infinity } },
   })
   client.setQueryData(['platform-settings'], SETTINGS)
+  client.setQueryData(getControlPlaneReachQueryKey(), {
+    api_url: 'https://console.example.com/api',
+    state: 'unknown',
+    reason:
+      'Not checked: no deployed container is running on this machine to try console.example.com:443 from.',
+  })
   const user = { id: 1, role: 'admin' } as unknown as UserResponse
   return render(
     <QueryClientProvider client={client}>
@@ -79,4 +86,16 @@ test('without the hash the settings page does not scroll', async () => {
   )
   expect(layout.scrolls).toEqual([])
   expect(layout.intoView).toEqual([])
+})
+
+test('the external URL field says what deployed apps use it for and can be linked to', async () => {
+  const view = renderSettings('/settings#external-url')
+  await waitFor(() =>
+    expect(view.container.querySelector('#external-url')).not.toBeNull()
+  )
+  const field = view.container.querySelector('#external-url')
+  expect(field?.textContent).toContain('https://console.example.com/api')
+  expect(field?.textContent).toContain(
+    'Not checked: no deployed container is running'
+  )
 })

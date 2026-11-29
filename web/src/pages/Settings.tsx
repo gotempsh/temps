@@ -6,6 +6,7 @@ import { isForbiddenRead } from '@/lib/read-failure'
 import { Button, Disclosure, Field, FormErrors, SaveRow } from '@temps-sdk/ds'
 
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
+import { ControlPlaneReachSummary } from '@/components/settings/ControlPlaneReachSummary'
 import { SettingsSection } from '@/components/ui/settings-section'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -266,44 +267,47 @@ export function Settings() {
             Platform
           </h2>
           <div className="min-w-0 space-y-5">
-            <Field
-              label="External URL"
-              optional
-              error={errors.external_url?.message}
-              help={{
-                label: 'About the external URL',
-                content:
-                  'Used for OAuth callbacks, webhooks, and external integrations.',
-              }}
-            >
-              {(fieldProps) => (
-                <Input
-                  {...fieldProps}
-                  type="url"
-                  placeholder="https://your-domain.com"
-                  {...register('external_url', {
-                    validate: (value) => {
-                      if (!value) return true // optional
-                      const trimmed = value.trim()
-                      if (!trimmed) return true
-                      if (
-                        !trimmed.startsWith('http://') &&
-                        !trimmed.startsWith('https://')
-                      )
-                        return 'Must start with http:// or https://'
-                      if (trimmed.includes('#') || trimmed.includes('?'))
-                        return 'Must not contain # or ? characters'
-                      try {
-                        new URL(trimmed)
-                      } catch {
-                        return 'Must be a valid URL'
-                      }
-                      return true
-                    },
-                  })}
-                />
-              )}
-            </Field>
+            <div id="external-url" className="scroll-mt-24">
+              <Field
+                label="External URL"
+                optional
+                error={errors.external_url?.message}
+                help={{
+                  label: 'About the external URL',
+                  content:
+                    'The address of this Temps instance. Deployed apps are given it as TEMPS_API_URL and send their telemetry and error reports to it, so it must be reachable from inside a container: use this machine’s domain or LAN address, not localhost. Also used for OAuth callbacks, webhooks and external integrations.',
+                }}
+              >
+                {(fieldProps) => (
+                  <Input
+                    {...fieldProps}
+                    type="url"
+                    placeholder="https://your-domain.com"
+                    {...register('external_url', {
+                      validate: (value) => {
+                        if (!value) return true // optional
+                        const trimmed = value.trim()
+                        if (!trimmed) return true
+                        if (
+                          !trimmed.startsWith('http://') &&
+                          !trimmed.startsWith('https://')
+                        )
+                          return 'Must start with http:// or https://'
+                        if (trimmed.includes('#') || trimmed.includes('?'))
+                          return 'Must not contain # or ? characters'
+                        try {
+                          new URL(trimmed)
+                        } catch {
+                          return 'Must be a valid URL'
+                        }
+                        return true
+                      },
+                    })}
+                  />
+                )}
+              </Field>
+              <ControlPlaneReachSummary />
+            </div>
 
             <div id="public-ingress" className="scroll-mt-24">
               <Field

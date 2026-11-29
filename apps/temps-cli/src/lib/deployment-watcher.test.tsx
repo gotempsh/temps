@@ -4,7 +4,7 @@
 import { describe, expect, test } from 'bun:test'
 import { PassThrough } from 'node:stream'
 import { render } from 'ink'
-import { DeploymentWatcher, formatDuration } from './deployment-watcher.js'
+import { DeploymentWatcher, fetchControlPlaneReach, formatDuration } from './deployment-watcher.js'
 
 async function watch(response: () => Response, jobs = () => Response.json({ jobs: [] })) {
   const paths: string[] = []
@@ -168,5 +168,38 @@ describe('formatDuration', () => {
   test('an unreadable timestamp gives no duration instead of NaN', () => {
     expect(formatDuration('not a date', '2026-11-25T10:01:05Z')).toBe('')
     expect(formatDuration('2026-11-25T10:00:00Z', 'soon')).toBe('')
+  })
+})
+
+describe('fetchControlPlaneReach', () => {
+  const reach = {
+    api_url: 'http://localho.st/api',
+    state: 'not_reachable' as const,
+    reason: 'No external URL is set for this Temps instance.',
+    fix: 'Set the external URL under Settings.',
+    setup_path: '/settings',
+  }
+
+  test('asks the server with the deploy key and returns its answer', async () => {
+    const seen: { url: string; authorization: string | null }[] = []
+    const fetcher = (async (url: string, init?: RequestInit) => {
+      seen.push({ url, authorization: new Headers(init?.headers).get('authorization') })
+      return Response.json(reach)
+    }) as unknown as typeof fetch
+    expect(await fetchControlPlaneReach('http://temps.test/api', 'test-token', fetcher)).toEqual(reach)
+    expect(seen).toEqual([
+      { url: 'http://temps.test/api/system/control-plane-reach', authorization: 'Bearer test-token' },
+    ])
+  })
+
+  test('says nothing when the server has no answer, so a deploy never fails on it', async () => {
+    for (const status of [401, 403, 404, 500]) {
+      const fetcher = (async () => new Response('no', { status })) as unknown as typeof fetch
+      expect(await fetchControlPlaneReach('http://temps.test/api', 'test-token', fetcher)).toBeNull()
+    }
+    const broken = (async () => {
+      throw new Error('connection refused')
+    }) as unknown as typeof fetch
+    expect(await fetchControlPlaneReach('http://temps.test/api', 'test-token', broken)).toBeNull()
   })
 })

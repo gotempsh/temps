@@ -37,6 +37,7 @@ const WORKER_APPLY_TIMEOUT_SECS: u64 = temps_core::worker_sync::WORKER_SYNC_RECO
 mod paused_sweep;
 mod read_at_switch;
 mod stop_grace;
+mod temps_address_warning;
 mod workflow_drain;
 mod workflow_warning;
 pub(crate) use paused_sweep::{
@@ -1280,6 +1281,7 @@ impl MarkDeploymentCompleteJob {
             self.warn_when_unreachable(deployment.project_id, environment_id)
                 .await;
         }
+        self.warn_when_temps_is_unreachable_from_the_app().await;
 
         // ── Phase 4: Emit DeploymentSucceeded event ──────────────────────
         // Get deployment URL from environment: prefer custom host, fall back to preview domain.

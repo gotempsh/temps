@@ -567,6 +567,77 @@ pub async fn udp_socket_in_process_netns(pid: u32) -> std::io::Result<std::net::
     }
 }
 
+/// Open a TCP connection to `target` from the network namespace of process
+/// `pid` (a container's init process) and close it again: whether a
+/// container on that network can reach `target`, through the routes and the
+/// host firewall its own traffic takes.
+///
+/// Like [`udp_socket_in_process_netns`], the namespace switch and the
+/// blocking connect happen on a short-lived thread that exits afterwards.
+/// Needs `CAP_SYS_ADMIN`. Off Linux, or without the capability, the probe
+/// could not run, which says nothing about the target: that is
+/// [`NetnsConnectError::Namespace`], while a connection that was tried and
+/// did not open is [`NetnsConnectError::Connect`].
+pub async fn tcp_connect_in_process_netns(
+    pid: u32,
+    target: std::net::SocketAddr,
+    timeout: Duration,
+) -> Result<(), NetnsConnectError> {
+    #[cfg(target_os = "linux")]
+    {
+        tokio::task::spawn_blocking(move || {
+            std::thread::Builder::new()
+                .name("temps-netns-probe".into())
+                .spawn(move || {
+                    let namespace = std::fs::File::open(format!("/proc/{pid}/ns/net"))
+                        .map_err(NetnsConnectError::Namespace)?;
+                    nix::sched::setns(&namespace, nix::sched::CloneFlags::CLONE_NEWNET)
+                        .map_err(|errno| NetnsConnectError::Namespace(errno.into()))?;
+                    std::net::TcpStream::connect_timeout(&target, timeout)
+                        .map(drop)
+                        .map_err(|source| NetnsConnectError::Connect { target, source })
+                })
+                .map_err(NetnsConnectError::Namespace)?
+                .join()
+                .map_err(|_| {
+                    NetnsConnectError::Namespace(std::io::Error::other(format!(
+                        "netns probe thread for pid {pid} panicked"
+                    )))
+                })?
+        })
+        .await
+        .map_err(|error| {
+            NetnsConnectError::Namespace(std::io::Error::other(format!(
+                "netns probe task for pid {pid}: {error}"
+            )))
+        })?
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (target, timeout);
+        Err(NetnsConnectError::Namespace(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            format!("network namespaces are Linux-only (pid {pid})"),
+        )))
+    }
+}
+
+/// Why a connection from another process's network namespace did not open.
+#[derive(Debug, thiserror::Error)]
+pub enum NetnsConnectError {
+    /// The namespace could not be entered, so nothing was tried: this says
+    /// nothing about the target.
+    #[error("could not enter the network namespace: {0}")]
+    Namespace(#[source] std::io::Error),
+    /// The namespace was entered and the connection did not open.
+    #[error("connection to {target} did not open: {source}")]
+    Connect {
+        target: std::net::SocketAddr,
+        #[source]
+        source: std::io::Error,
+    },
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -579,6 +650,45 @@ mod tests {
             "172.18.0.1".parse().unwrap(),
         )
         .unwrap()
+    }
+
+    /// From its own namespace the probe either opens the connection or
+    /// reports that it could not enter the namespace (no `CAP_SYS_ADMIN`,
+    /// or not Linux). It never reports a listening port as unreachable.
+    #[tokio::test]
+    async fn a_listening_port_is_never_reported_as_refused() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let target = listener.local_addr().unwrap();
+        match tcp_connect_in_process_netns(std::process::id(), target, Duration::from_secs(2)).await
+        {
+            Ok(()) | Err(NetnsConnectError::Namespace(_)) => {}
+            Err(error @ NetnsConnectError::Connect { .. }) => {
+                panic!("a listening port was reported unreachable: {error}")
+            }
+        }
+    }
+
+    /// A closed port, when the namespace can be entered, is a failed
+    /// connection and not a probe that could not run.
+    #[tokio::test]
+    async fn a_closed_port_is_a_failed_connection() {
+        let target = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap()
+        };
+        match tcp_connect_in_process_netns(std::process::id(), target, Duration::from_secs(2)).await
+        {
+            Err(NetnsConnectError::Namespace(_)) => {}
+            Err(error @ NetnsConnectError::Connect { .. }) => {
+                assert!(
+                    error
+                        .to_string()
+                        .starts_with(&format!("connection to {target} did not open: ")),
+                    "{error}"
+                );
+            }
+            Ok(()) => panic!("a closed port was reported reachable"),
+        }
     }
 
     /// How `iptables -S INPUT` prints the control plane's pair.

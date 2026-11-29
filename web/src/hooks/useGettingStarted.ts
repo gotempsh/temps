@@ -6,6 +6,7 @@ import type { StepKey } from '@/components/welcome/onboarding'
 import { useOnboarding } from '@/components/welcome/useOnboarding'
 import { useActivationSignals } from './useActivationSignals'
 import { useManualHarnessCompletion } from './useManualHarnessCompletion'
+import { TEMPS_ADDRESS_SETTINGS_PATH } from '@/lib/control-plane-reach'
 
 const DISMISSED_KEY = 'temps_getting_started_dismissed'
 
@@ -87,6 +88,17 @@ export function useGettingStarted() {
       href: '/settings#preview-domain',
       cta: 'Set up',
     },
+    // What every deployed app is told to call: without a usable address its
+    // calls to Temps, its telemetry and its error reports go nowhere.
+    {
+      key: 'temps-address',
+      label: 'Let your apps reach Temps',
+      description:
+        'Set the address deployed apps use to call Temps, send telemetry and report errors: this machine’s domain or LAN address, not localhost.',
+      done: signals.appsReachTemps,
+      href: TEMPS_ADDRESS_SETTINGS_PATH,
+      cta: 'Set address',
+    },
     {
       key: 'notifications',
       label: 'Configure notifications',
@@ -138,6 +150,9 @@ export function useGettingStarted() {
   const items = allItems
     .filter(
       (item) =>
+        !(
+          item.key === 'temps-address' && signals.unreadable.controlPlaneReach
+        ) &&
         !(item.key === 'dns' && signals.unreadable.dnsProviders) &&
         !(item.key === 'team' && signals.unreadable.team)
     )

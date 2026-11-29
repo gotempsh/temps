@@ -1,0 +1,244 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! The address a deployed container is given to call Temps, and whether it
+//! can work at all.
+//!
+//! Every deployment receives `TEMPS_API_URL`: the instance's external URL
+//! with `/api`. The same address carries its telemetry (`OTEL_EXPORTER_OTLP_ENDPOINT`)
+//! and its error reports. An instance whose external URL was never set, or
+//! is a name for "this machine", hands every container an address that
+//! points back at the container itself: nothing it sends arrives, and
+//! nothing says so.
+//!
+//! This module answers the part that needs no network: is the address one a
+//! container could ever reach. Whether the path is open right now is probed
+//! from inside a container's network by the monitor that uses it.
+
+use std::net::IpAddr;
+
+use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
+
+/// The console page the instance's external URL is set on.
+pub const WORKLOAD_API_ADDRESS_SETUP_PATH: &str = "/settings";
+
+/// Why the address cannot work from inside a container, whatever the network.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkloadApiAddressProblem {
+    /// No external URL is set, so containers are given the local default.
+    NotConfigured,
+    /// The external URL names the machine it is opened on (`localhost`,
+    /// `127.0.0.1`, a name under `localho.st`): inside a container that is
+    /// the container.
+    PointsAtItself,
+    /// The external URL is not an `http` or `https` URL with a host.
+    Invalid,
+}
+
+/// Where a container is told to call Temps.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkloadApiAddress {
+    /// The value of `TEMPS_API_URL`.
+    pub api_url: String,
+    /// Host and port a container connects to; `None` when the URL is invalid.
+    pub endpoint: Option<(String, u16)>,
+    pub problem: Option<WorkloadApiAddressProblem>,
+}
+
+impl WorkloadApiAddress {
+    /// From the instance's base URL (the external URL, or the default when
+    /// none is set) and whether an operator set it.
+    pub fn from_base_url(base_url: &str, configured: bool) -> Self {
+        let base = base_url.trim().trim_end_matches('/');
+        let api_url = format!("{base}/api");
+        let endpoint = url::Url::parse(base).ok().and_then(|url| {
+            if !matches!(url.scheme(), "http" | "https") {
+                return None;
+            }
+            let host = url.host_str()?.trim_matches(['[', ']']).to_string();
+            let port = url.port_or_known_default()?;
+            Some((host, port))
+        });
+        let problem = match &endpoint {
+            None => Some(WorkloadApiAddressProblem::Invalid),
+            Some(_) if !configured => Some(WorkloadApiAddressProblem::NotConfigured),
+            Some((host, _)) if names_this_machine(host) => {
+                Some(WorkloadApiAddressProblem::PointsAtItself)
+            }
+            Some(_) => None,
+        };
+        Self {
+            api_url,
+            endpoint,
+            problem,
+        }
+    }
+
+    /// One sentence saying why containers cannot use the address, for a
+    /// deploy log, an alert and the console. `None` when nothing is wrong
+    /// with the address itself.
+    pub fn problem_reason(&self) -> Option<String> {
+        let api_url = &self.api_url;
+        match self.problem.as_ref()? {
+            WorkloadApiAddressProblem::NotConfigured => Some(format!(
+                "No external URL is set for this Temps instance, so containers are given \
+                 TEMPS_API_URL={api_url}, which points at the container itself. Calls to the \
+                 Temps API, telemetry and error reports from deployed apps go nowhere."
+            )),
+            WorkloadApiAddressProblem::PointsAtItself => Some(format!(
+                "Containers are given TEMPS_API_URL={api_url}. Inside a container that name is \
+                 the container itself, not this Temps instance, so calls to the Temps API, \
+                 telemetry and error reports from deployed apps go nowhere."
+            )),
+            WorkloadApiAddressProblem::Invalid => Some(format!(
+                "Containers are given TEMPS_API_URL={api_url}, which is not an http or https \
+                 address with a host name."
+            )),
+        }
+    }
+
+    /// What to do about [`Self::problem_reason`].
+    pub fn problem_fix(&self) -> Option<&'static str> {
+        self.problem.as_ref().map(|_| {
+            "Set the external URL under Settings to an address containers can reach (this \
+             machine's domain or LAN address, not localhost), then redeploy the apps that \
+             need it."
+        })
+    }
+
+    /// The block a deploy log ends with when the address cannot work: what
+    /// is wrong, then what to do. Empty when nothing is wrong with it.
+    pub fn deploy_log_lines(&self) -> Vec<String> {
+        match (self.problem_reason(), self.problem_fix()) {
+            (Some(reason), Some(fix)) => vec![
+                "This app cannot reach Temps from inside its container:".to_string(),
+                format!("    • {reason}"),
+                format!("    • {fix}"),
+            ],
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// Whether `host` only ever means the machine a request starts on.
+fn names_this_machine(host: &str) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return ip.is_loopback() || ip.is_unspecified();
+    }
+    ["localhost", "localho.st"]
+        .iter()
+        .any(|base| host == *base || host.ends_with(&format!(".{base}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn problem(base_url: &str, configured: bool) -> Option<WorkloadApiAddressProblem> {
+        WorkloadApiAddress::from_base_url(base_url, configured).problem
+    }
+
+    #[test]
+    fn an_address_other_machines_can_use_has_no_problem() {
+        let address = WorkloadApiAddress::from_base_url("https://temps.example.com/", true);
+        assert_eq!(address.api_url, "https://temps.example.com/api");
+        assert_eq!(
+            address.endpoint,
+            Some(("temps.example.com".to_string(), 443))
+        );
+        assert_eq!(address.problem, None);
+        assert_eq!(address.problem_reason(), None);
+        assert_eq!(address.problem_fix(), None);
+
+        let lan = WorkloadApiAddress::from_base_url("http://192.168.1.20:8080", true);
+        assert_eq!(lan.endpoint, Some(("192.168.1.20".to_string(), 8080)));
+        assert_eq!(lan.problem, None);
+    }
+
+    #[test]
+    fn an_unset_external_url_is_reported_as_not_configured() {
+        let address = WorkloadApiAddress::from_base_url("http://localho.st", false);
+        assert_eq!(
+            address.problem,
+            Some(WorkloadApiAddressProblem::NotConfigured)
+        );
+        let reason = address.problem_reason().expect("reason");
+        assert!(reason.contains("No external URL is set"), "{reason}");
+        assert!(
+            reason.contains("TEMPS_API_URL=http://localho.st/api"),
+            "{reason}"
+        );
+        assert!(address.problem_fix().is_some());
+    }
+
+    #[test]
+    fn names_for_this_machine_point_a_container_at_itself() {
+        for base in [
+            "http://localhost:8080",
+            "http://LOCALHOST",
+            "http://127.0.0.1:3000",
+            "http://127.9.9.9",
+            "http://[::1]:8080",
+            "http://0.0.0.0:8080",
+            "https://console.localho.st",
+            "http://app.localhost",
+        ] {
+            assert_eq!(
+                problem(base, true),
+                Some(WorkloadApiAddressProblem::PointsAtItself),
+                "{base}"
+            );
+        }
+        // Names that only contain the words are other machines.
+        for base in [
+            "https://localhost.example.com",
+            "https://notlocalho.st",
+            "http://10.0.0.5",
+        ] {
+            assert_eq!(problem(base, true), None, "{base}");
+        }
+    }
+
+    #[test]
+    fn the_deploy_log_says_what_is_wrong_and_what_to_do_only_when_something_is() {
+        let fine = WorkloadApiAddress::from_base_url("https://temps.example.com", true);
+        assert!(fine.deploy_log_lines().is_empty());
+
+        let lines =
+            WorkloadApiAddress::from_base_url("http://localhost:8080", true).deploy_log_lines();
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert_eq!(
+            lines[0],
+            "This app cannot reach Temps from inside its container:"
+        );
+        assert!(
+            lines[1].contains("TEMPS_API_URL=http://localhost:8080/api"),
+            "{lines:?}"
+        );
+        assert!(
+            lines[2].contains("Set the external URL under Settings"),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn a_value_that_is_not_a_web_address_is_invalid() {
+        for base in [
+            "",
+            "temps.example.com",
+            "ftp://temps.example.com",
+            "http://",
+        ] {
+            let address = WorkloadApiAddress::from_base_url(base, true);
+            assert_eq!(
+                address.problem,
+                Some(WorkloadApiAddressProblem::Invalid),
+                "{base}"
+            );
+            assert_eq!(address.endpoint, None, "{base}");
+        }
+    }
+}
