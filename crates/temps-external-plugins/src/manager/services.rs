@@ -379,12 +379,14 @@ impl ExternalPluginManager {
         // Before anything is sent: a plugin that was switched off is not
         // asked who it is either, because that request carries the secret
         // that proves it comes from Temps.
-        if let Some(plugin) = expected_name {
-            if self.is_disabled(plugin).await {
-                return Err(ServiceAttachError::Disabled {
-                    plugin: plugin.to_string(),
-                });
-            }
+        // An add request names the service only, so the plugin is the one
+        // that was switched off on it.
+        let switched_off = match expected_name {
+            Some(plugin) => self.is_disabled(plugin).await.then(|| plugin.to_string()),
+            None => self.disabled_on(binding).await,
+        };
+        if let Some(plugin) = switched_off {
+            return Err(ServiceAttachError::Disabled { plugin });
         }
         let target = service_runtime::resolve_target(&self.db, &runtime.runtime, binding).await?;
         if let BuildApproval::Adding(Some(expected)) = approval {
@@ -839,6 +841,18 @@ impl ExternalPluginManager {
                             plugin: Some(plugin.name),
                             reason: error.public_reason(),
                         });
+                    } else if plugin.manifest.is_none() {
+                        // Stopped, and nothing says which routes it has: no
+                        // request can reach it to start it, which is a
+                        // failure the administrator has to be told about.
+                        warn!(plugin = %plugin.name, %error, "A stopped plugin has no saved manifest to take its routes from");
+                        report.failures.push(PluginLoadFailure {
+                            plugin: Some(plugin.name),
+                            reason: format!(
+                                "{} Temps has no readable record of its routes, so nothing reaches it until its service runs and Temps is restarted or the plugin is added again.",
+                                error.public_reason()
+                            ),
+                        });
                     }
                     report.manifests.extend(plugin.manifest);
                 }
@@ -956,6 +970,18 @@ impl ExternalPluginManager {
             .await
             .get(plugin_name)
             .is_some_and(|dormant| dormant.disabled)
+    }
+
+    /// The plugin an administrator switched off on the service `binding`
+    /// names, if there is one.
+    async fn disabled_on(&self, binding: ServiceBinding) -> Option<String> {
+        self.services
+            .dormant
+            .read()
+            .await
+            .iter()
+            .find(|(_, dormant)| dormant.disabled && dormant.binding == Some(binding))
+            .map(|(name, _)| name.clone())
     }
 
     /// Cut `plugin_name` off from Temps at once: close its channel and

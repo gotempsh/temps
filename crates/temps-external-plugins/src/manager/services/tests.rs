@@ -1529,6 +1529,14 @@ async fn a_plugin_switched_off_while_temps_reconnects_is_not_asked_again() {
         "{error}"
     );
     assert_eq!(asked.load(AtomicOrdering::SeqCst), asked_before);
+    // Adding the same service again names no plugin. It is not asked who it
+    // is either: Temps knows which plugin was switched off on that service.
+    let error = manager.add_service(binding, None).await.unwrap_err();
+    assert!(
+        matches!(&error, ServiceAttachError::Disabled { plugin } if plugin == "reports"),
+        "{error}"
+    );
+    assert_eq!(asked.load(AtomicOrdering::SeqCst), asked_before);
     refusing.abort();
 }
 
@@ -1768,6 +1776,44 @@ async fn a_restarted_temps_attaches_again_and_remembers_plugins_it_cannot_reach(
     );
     assert!(idle.proxy_for("reports").await.is_some());
     drop(idle);
+
+    // The same, but the saved manifest cannot be read: the plugin has no
+    // routes a request could start it through, and that is reported.
+    let set_manifest = |sql: &'static str| {
+        let db = platform.db();
+        async move {
+            db.execute(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                sql,
+                ["reports".into()],
+            ))
+            .await
+            .expect("rewrite the saved manifest");
+        }
+    };
+    set_manifest(
+        "UPDATE external_plugin_actors SET manifest=jsonb_build_object('unreadable', manifest) \
+         WHERE plugin_name=$1 AND active=TRUE",
+    )
+    .await;
+    let unreadable = platform.manager().await;
+    let report = unreadable.discover_and_start_report().await;
+    assert!(report.manifests.is_empty(), "{:?}", report.manifests);
+    assert_eq!(report.failures.len(), 1, "{:?}", report.failures);
+    assert_eq!(report.failures[0].plugin.as_deref(), Some("reports"));
+    assert!(
+        report.failures[0]
+            .reason
+            .contains("no readable record of its routes"),
+        "{}",
+        report.failures[0].reason
+    );
+    drop(unreadable);
+    set_manifest(
+        "UPDATE external_plugin_actors SET manifest=manifest->'unreadable' \
+         WHERE plugin_name=$1 AND active=TRUE",
+    )
+    .await;
 
     // Temps starts while the plugin's container is down: the plugin is
     // listed with the reason instead of vanishing, and keeps the routes of
@@ -2229,6 +2275,17 @@ async fn a_disabled_plugin_is_cut_off_at_once_and_stays_off_until_it_is_enabled(
     );
     assert!(PluginEventListener::deliver_over_http(&manager, &listed[0], &event).await);
     assert_eq!(plugin.events.load(AtomicOrdering::SeqCst), 2);
+    // The plugin under a name answers for its own subscriptions: an event
+    // matched against the manifest of one that held the name before is not
+    // given to a plugin that never asked for that type.
+    assert!(manager
+        .event_recipient("reports", "deployment.succeeded")
+        .await
+        .is_some());
+    assert!(manager
+        .event_recipient("reports", "backup.completed")
+        .await
+        .is_none());
     // The grant was checked against the plugin's actor. A plugin under the
     // same name that is another actor, as one added after this one was
     // removed would be, is not given the event by either way in.

@@ -387,7 +387,7 @@ impl PluginEventListener {
                     }
                     continue;
                 }
-                let Some(actor) = manager.event_recipient(&manifest.name).await else {
+                let Some(actor) = manager.event_recipient(&manifest.name, event_type).await else {
                     warn!(plugin = %manifest.name, event_type = %event_type, "Plugin event delivery denied by current host grant");
                     continue;
                 };
@@ -423,7 +423,7 @@ impl PluginEventListener {
             );
             return false;
         }
-        let Some(actor) = manager.event_recipient(&plugin).await else {
+        let Some(actor) = manager.event_recipient(&plugin, &event.event_type).await else {
             warn!(plugin = %plugin, event_type = %event.event_type, "Plugin event delivery denied by current host grant");
             return false;
         };
@@ -452,7 +452,7 @@ impl PluginEventListener {
     ///
     /// Supports exact match (e.g., "deployment.succeeded") and wildcard
     /// prefixes (e.g., "deployment.*" matches all deployment events).
-    fn manifest_subscribes_to(manifest: &PluginManifest, event_type: &str) -> bool {
+    pub(crate) fn manifest_subscribes_to(manifest: &PluginManifest, event_type: &str) -> bool {
         for subscribed in &manifest.events {
             if subscribed == event_type {
                 return true;

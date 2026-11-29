@@ -397,9 +397,24 @@ impl ExternalPluginManager {
     /// The answer is about that actor only. Whoever sends the event names
     /// it, so the event reaches the plugin that was allowed it and no other
     /// that took its name meanwhile.
-    pub(crate) async fn event_recipient(&self, plugin_name: &str) -> Option<String> {
+    ///
+    /// It is also about that plugin's own subscriptions: the caller matched
+    /// `event_type` against a manifest listed a moment ago, which may have
+    /// been another plugin's that held this name.
+    pub(crate) async fn event_recipient(
+        &self,
+        plugin_name: &str,
+        event_type: &str,
+    ) -> Option<String> {
         let plugins = self.plugins.read().await;
-        let channel = plugins.get(plugin_name)?.channel.as_ref()?;
+        let process = plugins.get(plugin_name)?;
+        if !crate::event_listener::PluginEventListener::manifest_subscribes_to(
+            &process.manifest,
+            event_type,
+        ) {
+            return None;
+        }
+        let channel = process.channel.as_ref()?;
         channel
             .can_receive_events()
             .await
