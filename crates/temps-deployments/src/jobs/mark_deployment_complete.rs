@@ -4152,12 +4152,17 @@ mod teardown_tests {
 
     #[tokio::test]
     async fn the_content_an_image_resolved_to_is_stored_before_the_deployment_is_current() {
+        // Skipped only where no container can be started for the database:
+        // a database that cannot be set up is a failure, not a pass.
         let test_db = match TestDatabase::with_migrations().await {
             Ok(db) => db,
-            Err(_) => {
-                println!("Postgres not available, skipping");
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                println!("Docker not available, skipping");
                 return;
             }
+            Err(error) => panic!("fixture database: {error}"),
         };
         let db = test_db.connection_arc();
         let (project, environment) = seed_project_env(&db).await;
