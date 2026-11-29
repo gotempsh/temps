@@ -17,6 +17,9 @@ describe('nodeSchedulingRole', () => {
     expect(
       nodeSchedulingRole({ 'temps.sh/role': 'builder', gpu: 'true' })
     ).toBe('builder')
+    expect(
+      nodeSchedulingRole({ 'temps.sh/role': 'edge', region: 'us-east' })
+    ).toBe('edge')
   })
 
   test('is null for an ordinary worker or an unknown role', () => {
@@ -50,6 +53,12 @@ describe('targetNodesHint', () => {
     ])
     expect(hint).toContain('except dedicated ones')
     expect(hint).toContain('label selectors never match it')
+  })
+
+  test('an edge node alone does not change the hint', () => {
+    expect(
+      targetNodesHint([{ labels: { 'temps.sh/role': 'edge' } }])
+    ).not.toContain('dedicated')
   })
 
   test('a builder node alone does not change the hint', () => {

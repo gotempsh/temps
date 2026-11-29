@@ -7,6 +7,8 @@
 //!   what the agent can bind and what it bound.
 //! - `PUT` the same path: turn ingress on or off and choose where it listens
 //!   and what DNS points at. The agent applies it from its next snapshot.
+//! - `PUT /internal/nodes/{id}/public-ingress/lease`: how long the worker
+//!   keeps serving its last snapshot without the control plane (ADR-080 D7).
 //! - `POST /internal/nodes/{id}/public-ingress/check`: dial the public
 //!   address from the control plane and say what is in the way.
 
@@ -20,8 +22,8 @@ use serde::{Deserialize, Serialize};
 use temps_auth::{permission_guard, RequireAuth};
 use temps_core::problemdetails::{self, Problem};
 use temps_core::worker_ingress::{
-    address_scope, probe_answer, AddressScope, IngressMode, ReportedInterface, PROBE_NONCE_LEN,
-    PROBE_PATH_PREFIX,
+    address_scope, granted_ingress_lease_secs, probe_answer, AddressScope, IngressMode,
+    ReportedInterface, INGRESS_LEASE_SECS, PROBE_NONCE_LEN, PROBE_PATH_PREFIX,
 };
 use temps_core::{AuditContext, RequestMetadata};
 use temps_entities::{node_public_ingress, nodes};
@@ -29,7 +31,8 @@ use tracing::error;
 use utoipa::ToSchema;
 
 use crate::handlers::audit::{
-    NodePublicIngressCheckedAudit, NodePublicIngressSettingsChangedAudit,
+    NodePublicIngressCheckedAudit, NodePublicIngressLeaseChangedAudit,
+    NodePublicIngressSettingsChangedAudit,
 };
 use crate::handlers::types::NodeAdminState;
 use crate::services::node_public_ingress::{
@@ -104,6 +107,35 @@ pub struct PublicIngressSettings {
     /// Revision of the settings above that a save writes. Send it back as
     /// `expected_revision`, so a save made since this read is not reverted.
     pub revision: String,
+    /// How long the worker keeps serving its last snapshot without reaching
+    /// the control plane, in seconds, as set for this node (ADR-080 D7).
+    /// `None` is the default. Changed with `PUT .../public-ingress/lease`.
+    pub lease_secs: Option<i32>,
+    /// The lease the worker is granted with every snapshot: `lease_secs`,
+    /// or `default_lease_secs` when it is not set.
+    pub effective_lease_secs: u64,
+    /// The lease of a node without its own: seven days.
+    pub default_lease_secs: u64,
+}
+
+/// `PUT /internal/nodes/{node_id}/public-ingress/lease`.
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+pub struct UpdatePublicIngressLeaseRequest {
+    /// Seconds, from 300 (5 minutes) to 2592000 (30 days), or `null` for the
+    /// default (7 days). Required: a body without it is refused rather than
+    /// read as a reset.
+    #[serde(deserialize_with = "present_or_null")]
+    #[schema(required = true, minimum = 300, maximum = 2592000)]
+    pub lease_secs: Option<i64>,
+}
+
+/// `null` is a value here (the default lease); a missing field is not, so it
+/// is not given serde's usual `None` for an absent `Option`.
+fn present_or_null<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<i64>::deserialize(deserializer)
 }
 
 #[derive(Debug, Clone, Deserialize, ToSchema)]
@@ -247,6 +279,9 @@ fn view(node: &nodes::Model, row: Option<&node_public_ingress::Model>) -> Public
             .and_then(|v| serde_json::from_value(v).ok()),
         checked_at: row.and_then(|r| r.checked_at),
         revision: crate::services::node_public_ingress::settings_revision(node, row),
+        lease_secs: node.public_ingress_lease_secs,
+        effective_lease_secs: granted_ingress_lease_secs(node.public_ingress_lease_secs),
+        default_lease_secs: INGRESS_LEASE_SECS,
     }
 }
 
@@ -257,6 +292,19 @@ impl From<NodePublicIngressError> for Problem {
             NodePublicIngressError::StaleRevision(stale) => {
                 temps_core::revision::stale_revision_problem(&stale)
             }
+            error @ NodePublicIngressError::LeaseOutOfRange {
+                lease_secs,
+                min_secs,
+                max_secs,
+                ..
+            } => temps_core::error_builder::bad_request()
+                .type_("https://temps.sh/probs/ingress-lease-out-of-range")
+                .title("Ingress Lease Out of Range")
+                .detail(error.to_string())
+                .value("lease_secs", lease_secs)
+                .value("min_lease_secs", min_secs)
+                .value("max_lease_secs", max_secs)
+                .build(),
             error @ (NodePublicIngressError::Load { .. } | NodePublicIngressError::Save { .. }) => {
                 internal(error.to_string())
             }
@@ -415,6 +463,56 @@ pub async fn update_public_ingress_settings(
     };
     if let Err(error) = state.audit_service.create_audit_log(&audit).await {
         error!(node_id, %error, "public ingress settings changed but audit record failed");
+    }
+    let (node, row) = load(&state, node_id).await?;
+    Ok(Json(view(&node, row.as_ref())))
+}
+
+#[utoipa::path(
+    tag = "Nodes", put, path = "/internal/nodes/{node_id}/public-ingress/lease",
+    operation_id = "admin_update_node_public_ingress_lease",
+    params(("node_id" = i32, Path, description = "Worker node ID")),
+    request_body = UpdatePublicIngressLeaseRequest,
+    responses((status = 200, body = PublicIngressSettings, description = "The lease is saved; the worker is granted it with its next snapshot"),
+        (status = 400, description = "The lease is outside 300 to 2592000 seconds, or the node is not a worker; nothing was saved"),
+        (status = 401, description = "Not signed in"),
+        (status = 403, description = "Missing the settings:write permission"),
+        (status = 404, description = "Node not found"),
+        (status = 422, description = "The body has no `lease_secs` field, or it is not an integer or null"),
+        (status = 500, description = "The lease could not be read or saved")),
+    security(("bearer_auth" = []))
+)]
+/// Set how long a worker keeps serving public traffic from its last snapshot
+/// while the control plane is unreachable (ADR-080 D7). `null` goes back to
+/// the seven-day default. A refusal (the node removed or its token revoked)
+/// still stops it at once when it reconnects; the lease bounds how long it
+/// serves while it cannot reconnect at all.
+pub async fn update_public_ingress_lease(
+    RequireAuth(auth): RequireAuth,
+    State(state): State<Arc<NodeAdminState>>,
+    Extension(metadata): Extension<RequestMetadata>,
+    Path(node_id): Path<i32>,
+    Json(request): Json<UpdatePublicIngressLeaseRequest>,
+) -> Result<impl IntoResponse, Problem> {
+    permission_guard!(auth, SettingsWrite);
+    let change = state
+        .node_public_ingress_service
+        .set_lease(node_id, request.lease_secs)
+        .await?;
+    let audit = NodePublicIngressLeaseChangedAudit {
+        context: AuditContext {
+            user_id: auth.user_id(),
+            ip_address: Some(metadata.ip_address.clone()),
+            user_agent: metadata.user_agent.clone(),
+        },
+        node_id,
+        node_name: change.node.name.clone(),
+        previous_lease_secs: change.previous_lease_secs,
+        lease_secs: change.node.public_ingress_lease_secs,
+        effective_lease_secs: granted_ingress_lease_secs(change.node.public_ingress_lease_secs),
+    };
+    if let Err(error) = state.audit_service.create_audit_log(&audit).await {
+        error!(node_id, %error, "ingress lease changed but audit record failed");
     }
     let (node, row) = load(&state, node_id).await?;
     Ok(Json(view(&node, row.as_ref())))
@@ -686,5 +784,203 @@ fn describe_dial_error(target: SocketAddr, error: &str, timed_out: bool, hint: S
         format!("{target} is unreachable from the control plane: no route to it.{hint}")
     } else {
         format!("{target}: {error}.{hint}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::handlers::wireguard_mesh::admin_test_support::*;
+    use axum::routing::put;
+    use axum::Router;
+    use sea_orm::{ActiveModelTrait, ActiveValue::Set, DatabaseConnection};
+
+    const WEEK: u64 = 7 * 24 * 60 * 60;
+
+    fn app(db: Arc<DatabaseConnection>, audit: Arc<RecordingAuditLogger>) -> Router {
+        let Ok(mut state) = Arc::try_unwrap(node_admin_state(db)) else {
+            panic!("the test state has one owner");
+        };
+        state.audit_service = audit;
+        Router::new()
+            .route(
+                "/internal/nodes/{node_id}/public-ingress/lease",
+                put(update_public_ingress_lease),
+            )
+            .with_state(Arc::new(state))
+    }
+
+    fn mock_app() -> Router {
+        app(
+            Arc::new(mock_db().into_connection()),
+            Arc::new(RecordingAuditLogger::default()),
+        )
+    }
+
+    fn lease(secs: Option<i64>) -> Option<serde_json::Value> {
+        Some(serde_json::json!({ "lease_secs": secs }))
+    }
+
+    #[tokio::test]
+    async fn setting_a_lease_needs_a_signed_in_user() {
+        let (status, _, _) = send(
+            mock_app(),
+            "PUT",
+            "/internal/nodes/7/public-ingress/lease",
+            lease(Some(86_400)),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn setting_a_lease_needs_settings_write() {
+        for auth in [settings_reader(), outsider()] {
+            let (status, _, body) = send(
+                mock_app(),
+                "PUT",
+                "/internal/nodes/7/public-ingress/lease",
+                lease(Some(86_400)),
+                Some(auth),
+            )
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lease_outside_five_minutes_to_thirty_days_is_a_400_that_says_the_bounds() {
+        // The mock database has nothing queued: the value is refused before
+        // anything is read or written.
+        for refused in [-1_i64, 0, 299, 2_592_001, i64::from(i32::MAX) + 1] {
+            let (status, _, body) = send(
+                mock_app(),
+                "PUT",
+                "/internal/nodes/7/public-ingress/lease",
+                lease(Some(refused)),
+                Some(admin()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}: {body}");
+            assert_eq!(body["title"], "Ingress Lease Out of Range", "{body}");
+            assert_eq!(
+                body["type"],
+                "https://temps.sh/probs/ingress-lease-out-of-range"
+            );
+            assert_eq!(body["lease_secs"], refused);
+            assert_eq!(body["min_lease_secs"], 300);
+            assert_eq!(body["max_lease_secs"], 2_592_000);
+            let detail = body["detail"].as_str().unwrap_or_default();
+            assert!(detail.contains("node 7"), "{detail}");
+            assert!(detail.contains(&refused.to_string()), "{detail}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_body_without_lease_secs_is_refused_rather_than_read_as_a_reset() {
+        for body in [
+            serde_json::json!({}),
+            serde_json::json!({"lease_secs": "1d"}),
+        ] {
+            let (status, _, _) = send(
+                mock_app(),
+                "PUT",
+                "/internal/nodes/7/public-ingress/lease",
+                Some(body.clone()),
+                Some(admin()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lease_is_set_audited_and_reset_to_seven_days_with_null() {
+        if !temps_test_utils::docker_available().await {
+            eprintln!("Skipping ingress lease handler test: Docker unavailable");
+            return;
+        }
+        let test_db = temps_test_utils::TestDatabase::with_migrations()
+            .await
+            .expect("test database");
+        let db = test_db.connection_arc();
+        let insert = |name: &str, role: &str| {
+            nodes::ActiveModel {
+                name: Set(name.to_string()),
+                token_hash: Set("unused".to_string()),
+                address: Set("https://10.100.0.9:3100".to_string()),
+                private_address: Set("10.100.0.9".to_string()),
+                role: Set(role.to_string()),
+                status: Set("active".to_string()),
+                labels: Set(serde_json::json!({})),
+                capacity: Set(serde_json::json!({})),
+                dns_resolver_consecutive_failures: Set(0),
+                public_ingress_enabled: Set(true),
+                ..Default::default()
+            }
+            .insert(db.as_ref())
+        };
+        let worker = insert("edge-eu", "worker").await.expect("worker");
+        let audit = Arc::new(RecordingAuditLogger::default());
+        let uri = format!("/internal/nodes/{}/public-ingress/lease", worker.id);
+
+        let (status, _, body) = send(
+            app(db.clone(), audit.clone()),
+            "PUT",
+            &uri,
+            lease(Some(86_400)),
+            Some(admin()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["lease_secs"], 86_400);
+        assert_eq!(body["effective_lease_secs"], 86_400);
+        assert_eq!(body["default_lease_secs"], WEEK);
+
+        let (status, _, body) = send(
+            app(db.clone(), audit.clone()),
+            "PUT",
+            &uri,
+            lease(None),
+            Some(admin()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["lease_secs"], serde_json::Value::Null);
+        assert_eq!(body["effective_lease_secs"], WEEK);
+
+        // One record per change, each naming the lease it replaced.
+        let records = audit.records();
+        assert_eq!(records.len(), 2, "{records:?}");
+        let bodies: Vec<serde_json::Value> = records
+            .iter()
+            .map(|record| {
+                assert_eq!(record.operation, "NODE_PUBLIC_INGRESS_LEASE_CHANGED");
+                assert_eq!(record.ip_address.as_deref(), Some(CLIENT_IP));
+                assert_eq!(record.user_agent, CLIENT_AGENT);
+                serde_json::from_str(&record.body).expect("audit body")
+            })
+            .collect();
+        assert_eq!(bodies[0]["node_name"], "edge-eu");
+        assert_eq!(bodies[0]["previous_lease_secs"], serde_json::Value::Null);
+        assert_eq!(bodies[0]["lease_secs"], 86_400);
+        assert_eq!(bodies[1]["previous_lease_secs"], 86_400);
+        assert_eq!(bodies[1]["lease_secs"], serde_json::Value::Null);
+        assert_eq!(bodies[1]["effective_lease_secs"], WEEK);
+
+        // A node that does not exist is a 404 naming it; nothing is audited.
+        let (status, _, body) = send(
+            app(db.clone(), audit.clone()),
+            "PUT",
+            "/internal/nodes/987654/public-ingress/lease",
+            lease(Some(300)),
+            Some(admin()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert!(body["detail"].to_string().contains("987654"), "{body}");
+        assert_eq!(audit.records().len(), 2);
+        drop(test_db);
     }
 }

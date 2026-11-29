@@ -54001,12 +54001,26 @@
               "null"
             ]
           },
+          "public_ingress_effective_lease_secs": {
+            "description": "The lease the node is granted with its snapshots: its own, or the\nseven-day default.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "public_ingress_enabled": {
             "type": "boolean"
           },
           "public_ingress_last_error": {
             "type": [
               "string",
+              "null"
+            ]
+          },
+          "public_ingress_lease_secs": {
+            "description": "How long this node keeps serving public traffic from its last\nsnapshot without reaching the control plane, in seconds, as the\noperator set it (ADR-080 D7). `None` is the default.",
+            "format": "int32",
+            "type": [
+              "integer",
               "null"
             ]
           },
@@ -54065,7 +54079,8 @@
           "build_limits_revision",
           "created_at",
           "public_ingress_enabled",
-          "public_ingress_unsupported_reasons"
+          "public_ingress_unsupported_reasons",
+          "public_ingress_effective_lease_secs"
         ],
         "type": "object"
       },
@@ -65773,6 +65788,18 @@
               "null"
             ]
           },
+          "default_lease_secs": {
+            "description": "The lease of a node without its own: seven days.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "effective_lease_secs": {
+            "description": "The lease the worker is granted with every snapshot: `lease_secs`,\nor `default_lease_secs` when it is not set.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "effective_public_address": {
             "description": "The address DNS should point at, as far as Temps can tell.",
             "type": [
@@ -65822,6 +65849,14 @@
           "last_error": {
             "type": [
               "string",
+              "null"
+            ]
+          },
+          "lease_secs": {
+            "description": "How long the worker keeps serving its last snapshot without reaching\nthe control plane, in seconds, as set for this node (ADR-080 D7).\n`None` is the default. Changed with `PUT .../public-ingress/lease`.",
+            "format": "int32",
+            "type": [
+              "integer",
               "null"
             ]
           },
@@ -65903,7 +65938,9 @@
           "interfaces",
           "private_on_tailscale",
           "behind_nat",
-          "revision"
+          "revision",
+          "effective_lease_secs",
+          "default_lease_secs"
         ],
         "type": "object"
       },
@@ -90921,6 +90958,25 @@
             ]
           }
         },
+        "type": "object"
+      },
+      "UpdatePublicIngressLeaseRequest": {
+        "description": "`PUT /internal/nodes/{node_id}/public-ingress/lease`.",
+        "properties": {
+          "lease_secs": {
+            "description": "Seconds, from 300 (5 minutes) to 2592000 (30 days), or `null` for the\ndefault (7 days). Required: a body without it is refused rather than\nread as a reset.",
+            "format": "int64",
+            "maximum": 2592000,
+            "minimum": 300,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "lease_secs"
+        ],
         "type": "object"
       },
       "UpdatePublicIngressSettingsRequest": {
@@ -138590,6 +138646,72 @@
             "bearer_auth": []
           }
         ],
+        "tags": [
+          "Nodes"
+        ]
+      }
+    },
+    "/internal/nodes/{node_id}/public-ingress/lease": {
+      "put": {
+        "operationId": "admin_update_node_public_ingress_lease",
+        "parameters": [
+          {
+            "description": "Worker node ID",
+            "in": "path",
+            "name": "node_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdatePublicIngressLeaseRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PublicIngressSettings"
+                }
+              }
+            },
+            "description": "The lease is saved; the worker is granted it with its next snapshot"
+          },
+          "400": {
+            "description": "The lease is outside 300 to 2592000 seconds, or the node is not a worker; nothing was saved"
+          },
+          "401": {
+            "description": "Not signed in"
+          },
+          "403": {
+            "description": "Missing the settings:write permission"
+          },
+          "404": {
+            "description": "Node not found"
+          },
+          "422": {
+            "description": "The body has no `lease_secs` field, or it is not an integer or null"
+          },
+          "500": {
+            "description": "The lease could not be read or saved"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Set how long a worker keeps serving public traffic from its last snapshot\nwhile the control plane is unreachable (ADR-080 D7). `null` goes back to\nthe seven-day default. A refusal (the node removed or its token revoked)\nstill stops it at once when it reconnects; the lease bounds how long it\nserves while it cannot reconnect at all.",
         "tags": [
           "Nodes"
         ]

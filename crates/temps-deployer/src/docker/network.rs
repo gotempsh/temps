@@ -420,11 +420,142 @@ impl DockerRuntime {
             .filter_map(|gw| gw.parse::<std::net::IpAddr>().ok())
             .find(|ip| ip.is_ipv4())
     }
+
+    /// Describe the app bridge as the host firewall sees it: the Linux
+    /// interface Docker created for the network, its IPv4 subnet and the
+    /// gateway the resolver binds. Docker names a user-defined bridge
+    /// `br-<first 12 characters of the network id>` unless the network sets
+    /// `com.docker.network.bridge.name` (as `docker0` does). Returns `None`
+    /// on inspect failure, for a non-bridge driver, or without IPv4 IPAM.
+    pub async fn inspect_app_network_resolver_access(
+        &self,
+    ) -> Option<temps_network::resolver_access::ResolverAccess> {
+        let docker = self.docker.cloned()?;
+        let info = docker
+            .inspect_network(
+                &self.network_name,
+                None::<bollard::query_parameters::InspectNetworkOptions>,
+            )
+            .await
+            .ok()?;
+        if info
+            .driver
+            .as_deref()
+            .is_some_and(|driver| driver != "bridge")
+        {
+            return None;
+        }
+        let interface = bridge_interface_name(info.id.as_deref(), info.options.as_ref())?;
+        let (subnet, gateway) = info.ipam?.config?.into_iter().find_map(|config| {
+            let gateway = config.gateway?.parse::<std::net::Ipv4Addr>().ok()?;
+            let subnet = config.subnet?.parse::<ipnet::Ipv4Net>().ok()?;
+            Some((subnet, gateway))
+        })?;
+        match temps_network::resolver_access::ResolverAccess::new(
+            temps_network::resolver_access::ResolverAccessOwner::ControlPlane,
+            &interface,
+            subnet,
+            gateway,
+        ) {
+            Ok(access) => Some(access),
+            Err(error) => {
+                warn!(
+                    network = %self.network_name,
+                    error = %error,
+                    "App network cannot be described for the DNS resolver firewall rule"
+                );
+                None
+            }
+        }
+    }
+
+    /// PID of one running container attached to the app network, used to
+    /// probe the resolver from a container's network namespace. `None` when
+    /// no container is running there (nothing to probe from yet).
+    pub async fn running_app_network_container_pid(&self) -> Option<(String, u32)> {
+        let docker = self.docker.cloned()?;
+        let mut filters = std::collections::HashMap::new();
+        filters.insert("network".to_string(), vec![self.network_name.clone()]);
+        filters.insert("status".to_string(), vec!["running".to_string()]);
+        let containers = docker
+            .list_containers(Some(bollard::query_parameters::ListContainersOptions {
+                filters: Some(filters),
+                limit: Some(5),
+                ..Default::default()
+            }))
+            .await
+            .ok()?;
+        for container in containers {
+            let Some(id) = container.id else { continue };
+            let Ok(inspect) = docker
+                .inspect_container(
+                    &id,
+                    None::<bollard::query_parameters::InspectContainerOptions>,
+                )
+                .await
+            else {
+                continue;
+            };
+            let pid = inspect
+                .state
+                .and_then(|state| state.pid)
+                .filter(|pid| *pid > 0)
+                .and_then(|pid| u32::try_from(pid).ok());
+            if let Some(pid) = pid {
+                let name = inspect
+                    .name
+                    .map(|name| name.trim_start_matches('/').to_string())
+                    .unwrap_or(id);
+                return Some((name, pid));
+            }
+        }
+        None
+    }
+}
+
+/// The Linux interface Docker created for a bridge network.
+fn bridge_interface_name(
+    network_id: Option<&str>,
+    options: Option<&std::collections::HashMap<String, String>>,
+) -> Option<String> {
+    if let Some(name) = options
+        .and_then(|options| options.get("com.docker.network.bridge.name"))
+        .filter(|name| !name.is_empty())
+    {
+        return Some(name.clone());
+    }
+    let id = network_id?;
+    (id.len() >= 12).then(|| format!("br-{}", &id[..12]))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bridge_interface_name_follows_docker_naming() {
+        let id = "0a1b2c3d4e5f67890a1b2c3d4e5f67890a1b2c3d4e5f67890a1b2c3d4e5f6789";
+        assert_eq!(
+            bridge_interface_name(Some(id), None).as_deref(),
+            Some("br-0a1b2c3d4e5f")
+        );
+        let mut options = std::collections::HashMap::new();
+        options.insert(
+            "com.docker.network.bridge.name".to_string(),
+            "docker0".to_string(),
+        );
+        assert_eq!(
+            bridge_interface_name(Some(id), Some(&options)).as_deref(),
+            Some("docker0")
+        );
+        options.insert("com.docker.network.bridge.name".to_string(), String::new());
+        assert_eq!(
+            bridge_interface_name(Some(id), Some(&options)).as_deref(),
+            Some("br-0a1b2c3d4e5f")
+        );
+        assert_eq!(bridge_interface_name(Some("short"), None), None);
+        assert_eq!(bridge_interface_name(None, None), None);
+    }
 
     /// The caller's message names the network once, with the daemon's error
     /// after it.

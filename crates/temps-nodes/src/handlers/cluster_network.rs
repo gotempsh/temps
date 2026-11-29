@@ -402,6 +402,7 @@ mod tests {
             public_ingress_route_count: None,
             public_ingress_unsupported_route_count: None,
             public_ingress_unsupported_reasons: serde_json::json!([]),
+            public_ingress_lease_secs: None,
             occupied_ranges: Some(serde_json::json!([
                 {"cidr": "172.20.0.0/16", "source": "route", "name": "br-f6051ccc7abf"}
             ])),

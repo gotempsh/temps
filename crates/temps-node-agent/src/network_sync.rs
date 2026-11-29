@@ -2263,6 +2263,19 @@ async fn apply(
         slots,
     )
     .await;
+    // Containers query the resolver on the bridge gateway, i.e. the host
+    // itself, so a default-drop INPUT policy would cut them off from all DNS
+    // while the resolver looks healthy from the host.
+    if payload.cluster_dns_enabled {
+        if let IpAddr::V4(gateway) = bridge_address {
+            ensure_worker_resolver_access(
+                &manager.config().bridge_name,
+                alloc_for_docker.compute_cidr,
+                gateway,
+            )
+            .await;
+        }
+    }
 
     // Re-inject per-peer routes inside every overlay-attached
     // container's netns. The routes don't survive a container netns
@@ -2588,6 +2601,70 @@ fn publish_resolver_address(
     }
 }
 
+/// Keep the host firewall open for DNS from this node's bridge to its
+/// resolver (see `temps_network::resolver_access`). Reads the firewall at
+/// most every `RESOLVER_ACCESS_RECHECK`; a failure is logged once until it
+/// changes or clears.
+async fn ensure_worker_resolver_access(bridge: &str, subnet: Ipv4Net, gateway: std::net::Ipv4Addr) {
+    use temps_network::resolver_access::{
+        ResolverAccess, ResolverAccessGuard, ResolverAccessOwner,
+    };
+    static STATE: tokio::sync::Mutex<(ResolverAccessGuard, Option<(ResolverAccess, String)>)> =
+        tokio::sync::Mutex::const_new((ResolverAccessGuard::new(), None));
+
+    let access = match ResolverAccess::new(ResolverAccessOwner::Node, bridge, subnet, gateway) {
+        Ok(access) => access,
+        Err(error) => {
+            warn!(bridge, subnet = %subnet, gateway = %gateway, error = %error, "Cannot describe the overlay bridge for the DNS resolver firewall rule");
+            return;
+        }
+    };
+    let mut state = STATE.lock().await;
+    let (guard, last_failure) = &mut *state;
+    let Some(report) = guard.ensure(&access).await else {
+        return;
+    };
+    if !report.changed.is_empty() {
+        info!(bridge, subnet = %subnet, gateway = %gateway, backends = ?report.changed, "Allowed container DNS to the node resolver through the host firewall");
+    }
+    let failure = resolver_access_failure(&access, &report);
+    if failure != *last_failure {
+        match failure.as_ref().map(|(_, reason)| reason) {
+            Some(reason) => warn!(
+                bridge,
+                gateway = %gateway,
+                reason = %reason,
+                manual_rule = %access.manual_rule_hint(),
+                "Could not install the host firewall rule that lets containers reach the node DNS resolver; \
+                 on a host whose firewall drops inbound traffic, containers here cannot resolve names"
+            ),
+            None => {
+                info!(bridge, gateway = %gateway, "Host firewall rule for container DNS is in place again")
+            }
+        }
+        *last_failure = failure;
+    }
+}
+
+/// The failure to remember after a resolver-access reconcile, keyed by the
+/// access it was for. A repeat is logged only when both are unchanged, so the
+/// same error on a replacement overlay bridge is reported again with that
+/// bridge's rule.
+fn resolver_access_failure(
+    access: &temps_network::resolver_access::ResolverAccess,
+    report: &temps_network::resolver_access::ResolverAccessReport,
+) -> Option<(temps_network::resolver_access::ResolverAccess, String)> {
+    (!report.failed.is_empty()).then(|| {
+        let reason = report
+            .failed
+            .iter()
+            .map(|(backend, reason)| format!("{backend}: {reason}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        (access.clone(), reason)
+    })
+}
+
 /// Build a [`DnsResolverHeartbeat`] snapshot and publish it to `dns_health`.
 ///
 /// `running` and `status` should agree (`status.is_some() == running`) for
@@ -2739,6 +2816,40 @@ impl SyncError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_same_firewall_failure_on_a_replacement_bridge_is_reported_again() {
+        use temps_network::resolver_access::{
+            ResolverAccess, ResolverAccessOwner, ResolverAccessReport,
+        };
+        let on = |bridge: &str| {
+            ResolverAccess::new(
+                ResolverAccessOwner::Node,
+                bridge,
+                "172.20.5.0/24".parse().unwrap(),
+                "172.20.5.1".parse().unwrap(),
+            )
+            .unwrap()
+        };
+        let denied = ResolverAccessReport {
+            failed: vec![("iptables", "Permission denied".into())],
+            ..Default::default()
+        };
+        let first = resolver_access_failure(&on("br-temps0"), &denied);
+        assert_eq!(
+            first.as_ref().map(|(_, reason)| reason.as_str()),
+            Some("iptables: Permission denied")
+        );
+        // Same bridge, same error: unchanged, so it stays quiet.
+        assert_eq!(resolver_access_failure(&on("br-temps0"), &denied), first);
+        // Same error on a replacement bridge: a new failure to log.
+        assert_ne!(resolver_access_failure(&on("br-temps1"), &denied), first);
+        // Success clears it.
+        assert_eq!(
+            resolver_access_failure(&on("br-temps0"), &ResolverAccessReport::default()),
+            None
+        );
+    }
 
     #[test]
     fn only_a_mac_worker_runs_without_the_overlay() {

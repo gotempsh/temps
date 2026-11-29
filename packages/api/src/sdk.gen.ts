@@ -150,6 +150,9 @@ import type {
   AdminUndrainNodeData,
   AdminUndrainNodeErrors,
   AdminUndrainNodeResponses,
+  AdminUpdateNodePublicIngressLeaseData,
+  AdminUpdateNodePublicIngressLeaseErrors,
+  AdminUpdateNodePublicIngressLeaseResponses,
   AdminUpdateNodePublicIngressSettingsData,
   AdminUpdateNodePublicIngressSettingsErrors,
   AdminUpdateNodePublicIngressSettingsResponses,
@@ -18147,6 +18150,36 @@ export const adminCheckNodePublicIngress = <
     security: [{ scheme: "bearer", type: "http" }],
     url: "/internal/nodes/{node_id}/public-ingress/check",
     ...options,
+  });
+
+/**
+ * Set how long a worker keeps serving public traffic from its last snapshot
+ * while the control plane is unreachable (ADR-080 D7). `null` goes back to
+ * the seven-day default. A refusal (the node removed or its token revoked)
+ * still stops it at once when it reconnects; the lease bounds how long it
+ * serves while it cannot reconnect at all.
+ */
+export const adminUpdateNodePublicIngressLease = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<AdminUpdateNodePublicIngressLeaseData, ThrowOnError>,
+): RequestResult<
+  AdminUpdateNodePublicIngressLeaseResponses,
+  AdminUpdateNodePublicIngressLeaseErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).put<
+    AdminUpdateNodePublicIngressLeaseResponses,
+    AdminUpdateNodePublicIngressLeaseErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/internal/nodes/{node_id}/public-ingress/lease",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
   });
 
 export const adminGetNodePublicIngressSettings = <

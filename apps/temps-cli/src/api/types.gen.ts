@@ -25321,8 +25321,19 @@ export type NodeInfoResponse = {
     overlay_status?: string | null;
     private_address: string;
     public_ingress_certificate_count?: number | null;
+    /**
+     * The lease the node is granted with its snapshots: its own, or the
+     * seven-day default.
+     */
+    public_ingress_effective_lease_secs: number;
     public_ingress_enabled: boolean;
     public_ingress_last_error?: string | null;
+    /**
+     * How long this node keeps serving public traffic from its last
+     * snapshot without reaching the control plane, in seconds, as the
+     * operator set it (ADR-080 D7). `None` is the default.
+     */
+    public_ingress_lease_secs?: number | null;
     public_ingress_route_count?: number | null;
     public_ingress_running?: boolean | null;
     public_ingress_unsupported_reasons: Array<string>;
@@ -30919,6 +30930,15 @@ export type PublicIngressSettings = {
     behind_nat: boolean;
     checked_at?: string | null;
     /**
+     * The lease of a node without its own: seven days.
+     */
+    default_lease_secs: number;
+    /**
+     * The lease the worker is granted with every snapshot: `lease_secs`,
+     * or `default_lease_secs` when it is not set.
+     */
+    effective_lease_secs: number;
+    /**
      * The address DNS should point at, as far as Temps can tell.
      */
     effective_public_address?: string | null;
@@ -30929,6 +30949,12 @@ export type PublicIngressSettings = {
     interfaces: Array<PublicIngressInterface>;
     last_check?: PublicIngressCheck | null;
     last_error?: string | null;
+    /**
+     * How long the worker keeps serving its last snapshot without reaching
+     * the control plane, in seconds, as set for this node (ADR-080 D7).
+     * `None` is the default. Changed with `PUT .../public-ingress/lease`.
+     */
+    lease_secs?: number | null;
     /**
      * Configured listen address; `None` means automatic.
      */
@@ -42699,6 +42725,18 @@ export type UpdateProviderRequest = {
     config?: unknown;
     enabled?: boolean | null;
     name?: string | null;
+};
+
+/**
+ * `PUT /internal/nodes/{node_id}/public-ingress/lease`.
+ */
+export type UpdatePublicIngressLeaseRequest = {
+    /**
+     * Seconds, from 300 (5 minutes) to 2592000 (30 days), or `null` for the
+     * default (7 days). Required: a body without it is refused rather than
+     * read as a reset.
+     */
+    lease_secs: number | null;
 };
 
 export type UpdatePublicIngressSettingsRequest = {
@@ -70517,6 +70555,54 @@ export type AdminCheckNodePublicIngressResponses = {
 };
 
 export type AdminCheckNodePublicIngressResponse = AdminCheckNodePublicIngressResponses[keyof AdminCheckNodePublicIngressResponses];
+
+export type AdminUpdateNodePublicIngressLeaseData = {
+    body: UpdatePublicIngressLeaseRequest;
+    path: {
+        /**
+         * Worker node ID
+         */
+        node_id: number;
+    };
+    query?: never;
+    url: '/internal/nodes/{node_id}/public-ingress/lease';
+};
+
+export type AdminUpdateNodePublicIngressLeaseErrors = {
+    /**
+     * The lease is outside 300 to 2592000 seconds, or the node is not a worker; nothing was saved
+     */
+    400: unknown;
+    /**
+     * Not signed in
+     */
+    401: unknown;
+    /**
+     * Missing the settings:write permission
+     */
+    403: unknown;
+    /**
+     * Node not found
+     */
+    404: unknown;
+    /**
+     * The body has no `lease_secs` field, or it is not an integer or null
+     */
+    422: unknown;
+    /**
+     * The lease could not be read or saved
+     */
+    500: unknown;
+};
+
+export type AdminUpdateNodePublicIngressLeaseResponses = {
+    /**
+     * The lease is saved; the worker is granted it with its next snapshot
+     */
+    200: PublicIngressSettings;
+};
+
+export type AdminUpdateNodePublicIngressLeaseResponse = AdminUpdateNodePublicIngressLeaseResponses[keyof AdminUpdateNodePublicIngressLeaseResponses];
 
 export type AdminGetNodePublicIngressSettingsData = {
     body?: never;

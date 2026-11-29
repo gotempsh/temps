@@ -566,6 +566,16 @@ impl ComposePlacementService {
                     ),
                 });
             }
+            if super::node_scheduler::is_edge_node(&node) {
+                return Err(ComposePlacementError::InvalidMove {
+                    environment_id,
+                    reason: format!(
+                        "worker node '{}' (id {node_id}) is an edge node (temps.sh/role=edge), \
+                         which takes public traffic and never runs application containers",
+                        node.name
+                    ),
+                });
+            }
         }
         // A first deployment may pin the stack between the locked read
         // finding no row and the insert; that insert then does nothing and
@@ -848,6 +858,16 @@ impl ComposePlacementService {
                     reason: format!(
                         "worker node '{}' (id {node_id}) is a build-only node \
                          (temps.sh/role=builder), which never hosts workloads",
+                        node.name
+                    ),
+                });
+            }
+            if super::node_scheduler::is_edge_node(&node) {
+                return Err(ComposePlacementError::InvalidMove {
+                    environment_id,
+                    reason: format!(
+                        "worker node '{}' (id {node_id}) is an edge node (temps.sh/role=edge), \
+                         which takes public traffic and never hosts workloads",
                         node.name
                     ),
                 });
@@ -1582,6 +1602,21 @@ mod tests {
             "{error}"
         );
         assert!(error.to_string().contains("build-only"), "{error}");
+
+        // Nor does an edge (ADR-119 D1): it takes public traffic only.
+        let mut edge: nodes::ActiveModel = node.clone().into();
+        edge.status = Set("active".to_string());
+        edge.labels = Set(serde_json::json!({ "temps.sh/role": "edge" }));
+        edge.update(db.as_ref()).await?;
+        let error = service
+            .move_stack(project.id, environment.id, node.id, true)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, ComposePlacementError::InvalidMove { .. }),
+            "{error}"
+        );
+        assert!(error.to_string().contains("edge node"), "{error}");
         assert_eq!(
             service
                 .status(project.id, environment.id)

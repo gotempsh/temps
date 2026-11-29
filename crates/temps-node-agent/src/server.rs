@@ -744,6 +744,15 @@ fn spawn_heartbeat_loop(
             last_beat = Some(tokio::time::Instant::now());
 
             let mut capacity = capacity_sampler.sample().await;
+            // ADR-119 D3: an edge's cache counters ride in `capacity`, like
+            // every other agent-derived figure the console shows.
+            if let Some(stats) = crate::public_ingress::edge_cache_stats() {
+                if let (Some(fields), Ok(stats)) =
+                    (capacity.as_object_mut(), serde_json::to_value(stats))
+                {
+                    fields.insert("edge_cache".to_string(), stats);
+                }
+            }
             // Where the agent API is served on the WireGuard mesh: what lets
             // the control plane call this node through the mesh (an agent
             // that never reports it keeps being called at its registered

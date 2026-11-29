@@ -33,6 +33,14 @@ pub async fn probe_resolver(address: SocketAddr) -> bool {
         Ok(socket) => socket,
         Err(_) => return false,
     };
+    probe_resolver_from(socket, address).await
+}
+
+/// [`probe_resolver`] sent from an already bound `socket`, e.g. one created
+/// inside a container's network namespace. A probe from this host arrives on
+/// loopback, so it proves the listener answers but not that containers can
+/// reach it through the host firewall; one from a container does.
+pub async fn probe_resolver_from(socket: tokio::net::UdpSocket, address: SocketAddr) -> bool {
     if socket.connect(address).await.is_err() {
         return false;
     }
