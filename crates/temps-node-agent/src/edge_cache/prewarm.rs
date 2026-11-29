@@ -52,7 +52,10 @@ const MAX_HOSTS_PER_PASS: usize = 64;
 ///
 /// Bounded, so a route to a deployment that never is "live" (no
 /// environment's current one), or a cache that stays full, costs a few
-/// requests and then none.
+/// requests and then none. A deployment given up on as not live is not
+/// counted as warmed: the next change of the routes asks about it again
+/// ([`Warmed`]), so one that is live by then, after a rollback for
+/// instance, is warmed after all.
 pub const RETRY_PASSES: u8 = 5;
 const MANIFEST_TIMEOUT: Duration = Duration::from_secs(15);
 /// Largest manifest body read: a thousand paths fit many times over.
@@ -264,6 +267,12 @@ pub struct Warmed {
     done: HashMap<String, i32>,
     /// Hosts being tried again, at most [`RETRY_PASSES`] times each.
     retrying: HashMap<String, Retry>,
+    /// Hosts whose deployment was still not live after [`RETRY_PASSES`],
+    /// with the routes' revision when they were given up on
+    /// ([`crate::route_store::RouteStore::prewarm_revision`]). Not warmed:
+    /// they are asked about again once the routes change, even when they
+    /// change back to the same deployment before a pass sees them.
+    not_live: HashMap<String, (i32, u64)>,
 }
 
 /// A host that gets another pass, and why.
@@ -304,7 +313,17 @@ impl Warmed {
 
     fn settle(&mut self, target: &PrewarmTarget) {
         self.retrying.remove(&target.host);
+        self.not_live.remove(&target.host);
         self.done.insert(target.host.clone(), target.deployment_id);
+    }
+
+    /// Stop asking about `target` until the routes change: its deployment
+    /// is still not live. Not recorded as warmed.
+    fn give_up_until_routes_change(&mut self, target: &PrewarmTarget, revision: u64) {
+        self.retrying.remove(&target.host);
+        self.done.remove(&target.host);
+        self.not_live
+            .insert(target.host.clone(), (target.deployment_id, revision));
     }
 }
 
@@ -329,14 +348,22 @@ pub async fn pass(
         // Turned off: forget, so turning it back on warms again.
         warmed.done.clear();
         warmed.retrying.clear();
+        warmed.not_live.clear();
         return report;
     }
+    // Read before the targets: a change in between makes the next pass ask
+    // again, never the other way round.
+    let revision = store.prewarm_revision();
     let targets = store.prewarm_targets();
     let routed: HashSet<&str> = targets.iter().map(|target| target.host.as_str()).collect();
     warmed.done.retain(|host, _| routed.contains(host.as_str()));
     warmed
         .retrying
         .retain(|host, _| routed.contains(host.as_str()));
+    // Given up on while the routes were as they are now, and only then.
+    warmed.not_live.retain(|host, (_, given_up_at)| {
+        routed.contains(host.as_str()) && *given_up_at == revision
+    });
 
     // One manifest per deployment per pass, however many hosts share it.
     let mut manifests: HashMap<i32, Asked> = HashMap::new();
@@ -344,7 +371,12 @@ pub async fn pass(
     // Hosts dealt with in this pass, warmed or asked about.
     let mut handled = 0;
     for target in targets.iter() {
-        if warmed.done.get(&target.host) == Some(&target.deployment_id) {
+        if warmed.done.get(&target.host) == Some(&target.deployment_id)
+            || warmed
+                .not_live
+                .get(&target.host)
+                .is_some_and(|(deployment_id, _)| *deployment_id == target.deployment_id)
+        {
             continue;
         }
         if handled >= MAX_HOSTS_PER_PASS {
@@ -405,14 +437,14 @@ pub async fn pass(
                             // again.
                             report.hosts_waiting += 1;
                         } else {
-                            // Still not live: it fills on demand from here.
+                            // Still not live: it fills on demand until the
+                            // routes change, and is not counted as warmed.
                             debug!(
                                 host = %target.host,
                                 deployment_id = target.deployment_id,
-                                "edge cache pre-warm given up: the deployment is not live"
+                                "edge cache pre-warm paused until the routes change: the deployment is not live"
                             );
-                            warmed.settle(target);
-                            report.hosts_warmed += 1;
+                            warmed.give_up_until_routes_change(target, revision);
                         }
                         continue;
                     }

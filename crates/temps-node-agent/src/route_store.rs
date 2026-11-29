@@ -468,6 +468,12 @@ impl RouteStore {
         self.prewarm_changed.subscribe()
     }
 
+    /// How many times [`Self::prewarm_targets`] (or the cache switch) has
+    /// changed: what [`Self::subscribe_prewarm`] carries.
+    pub fn prewarm_revision(&self) -> u64 {
+        *self.prewarm_changed.borrow()
+    }
+
     pub fn public_ingress_snapshot(&self) -> PublicIngressSnapshot {
         let mut snapshot = self.public_ingress.read().clone();
         if !self.public_ingress_authorized() {

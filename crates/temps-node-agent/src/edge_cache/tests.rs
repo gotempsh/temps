@@ -1809,8 +1809,9 @@ mod prewarm {
             assert_eq!(report.hosts_warmed, 0, "pass {attempt}");
         }
         let last = pass(&cache, &store, &client, &config, &mut warmed).await;
+        // Given up on, and not counted as warmed.
         assert_eq!(last.hosts_waiting, 0);
-        assert_eq!(last.hosts_warmed, 2);
+        assert_eq!(last.hosts_warmed, 0);
         let settled = pass(&cache, &store, &client, &config, &mut warmed).await;
         assert_eq!(settled, PassReport::default());
 
@@ -1820,6 +1821,59 @@ mod prewarm {
             usize::from(RETRY_PASSES)
         );
         assert_eq!(backend.requests.load(Ordering::SeqCst), 0);
+    }
+
+    /// A deployment given up on as not live is not recorded as warmed: when
+    /// the routes move away and back to it before a pass runs (a rollback),
+    /// and it is live by then, it is warmed.
+    #[tokio::test]
+    async fn a_deployment_given_up_on_as_not_live_is_warmed_when_the_routes_return_to_it() {
+        use crate::edge_cache::prewarm::RETRY_PASSES;
+        let (backend_address, _backend) = start_backend().await;
+        let live = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let (control_plane, manifest_requests) =
+            start_changing_control_plane(Arc::clone(&live), false).await;
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let store = store_with(
+            &dir,
+            vec![route("app.example.test", 41, backend_address)],
+            true,
+        );
+        let (cache, _jobs) = EdgeCache::new(DEFAULT_MEMORY_BYTES);
+        let client = reqwest::Client::new();
+        let config = config(control_plane);
+        let mut warmed = Warmed::default();
+        for _ in 0..RETRY_PASSES {
+            pass(&cache, &store, &client, &config, &mut warmed).await;
+        }
+        // Given up on: the same routes ask nothing more.
+        let asked = manifest_requests.load(Ordering::SeqCst);
+        assert_eq!(asked, usize::from(RETRY_PASSES));
+        assert_eq!(
+            pass(&cache, &store, &client, &config, &mut warmed).await,
+            PassReport::default()
+        );
+        assert_eq!(manifest_requests.load(Ordering::SeqCst), asked);
+
+        // Away to 42 and back to 41 with no pass in between; 41 is live now.
+        let snapshot = |deployment_id| PublicIngressSnapshot {
+            enabled: true,
+            routes: vec![route("app.example.test", deployment_id, backend_address)],
+            edge_cache: true,
+            ..PublicIngressSnapshot::default()
+        };
+        store.apply_public_snapshot(snapshot(42));
+        store.apply_public_snapshot(snapshot(41));
+        live.lock().push(manifest(41, &["/asset.js"]));
+
+        let report = pass(&cache, &store, &client, &config, &mut warmed).await;
+        assert_eq!(report.hosts_warmed, 1);
+        assert_eq!(report.stored, 1);
+        assert_eq!(manifest_requests.load(Ordering::SeqCst), asked + 1);
+        assert!(cache
+            .find(&key("app.example.test", 41, "/asset.js"))
+            .await
+            .is_some());
     }
 
     /// A cache with room for 2000 bytes stored and 1000 more still being
