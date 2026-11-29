@@ -289,14 +289,21 @@ async function resolveScope(options: ScopeOptions): Promise<AlarmScope> {
   return { kind: 'project', projectId: data.id }
 }
 
+const STALE_AGE = '7d'
+
 /**
- * The command that clears the stale part of the summarized backlog. It names
- * the scope explicitly: a project resolved from `--project` must not turn
- * into whatever project the current directory happens to be linked to.
+ * The command that clears exactly the stale part of the summarized backlog:
+ * alarms older than 7 days, within the summary's `--since` window when one was
+ * given (otherwise it would also resolve alarms the summary never counted). It
+ * names the scope explicitly: a project resolved from `--project` must not
+ * turn into whatever project the current directory happens to be linked to.
+ * `undefined` when the window cannot hold an alarm older than 7 days.
  */
-export function backlogCleanupCommand(scope: AlarmScope): string {
+export function backlogCleanupCommand(scope: AlarmScope, since?: string): string | undefined {
+  if (since !== undefined && ageMinutes(since) <= ageMinutes(STALE_AGE)) return undefined
+  const window = since === undefined ? '' : ` --since ${since}`
   const target = scope.kind === 'system' ? '--system' : `--project-id ${scope.projectId}`
-  return `alarms resolve --all --older-than 7d ${target}`
+  return `temps alarms resolve --all --older-than ${STALE_AGE}${window} ${target}`
 }
 
 function scopeLabel(scope: AlarmScope): string {
@@ -416,8 +423,9 @@ async function summaryAction(options: SummaryOptions): Promise<void> {
     keyValue('Fired in the last 24h', summary.by_age.last_24h)
     keyValue('Fired 1-7 days ago', summary.by_age.from_1d_to_7d)
     keyValue('Fired over 7 days ago', summary.by_age.older_than_7d)
-    if (summary.by_age.older_than_7d > 0) {
-      info(`Clear a stale backlog without silencing anything: ${backlogCleanupCommand(scope)}`)
+    const cleanup = backlogCleanupCommand(scope, since)
+    if (summary.by_age.older_than_7d > 0 && cleanup) {
+      info(`Clear a stale backlog without silencing anything: ${cleanup}`)
     }
   }
   newline()

@@ -128,13 +128,27 @@ describe('silence help', () => {
 })
 
 describe('backlogCleanupCommand', () => {
-  test('targets the summarized project explicitly, not the linked directory', () => {
+  test('is a runnable command naming the summarized project, not the linked directory', () => {
     expect(backlogCleanupCommand({ kind: 'project', projectId: 7 })).toBe(
-      'alarms resolve --all --older-than 7d --project-id 7',
+      'temps alarms resolve --all --older-than 7d --project-id 7',
     )
   })
 
   test('keeps --system for a system summary', () => {
-    expect(backlogCleanupCommand({ kind: 'system' })).toBe('alarms resolve --all --older-than 7d --system')
+    expect(backlogCleanupCommand({ kind: 'system' })).toBe('temps alarms resolve --all --older-than 7d --system')
+  })
+
+  test('stays inside the summary --since window', () => {
+    const command = backlogCleanupCommand({ kind: 'project', projectId: 7 }, '30d')
+    expect(command).toBe('temps alarms resolve --all --older-than 7d --since 30d --project-id 7')
+    // The suggested filter is one the API accepts.
+    expect(buildAgeWindow({ since: '30d', olderThan: '7d' })).toEqual({ since: '30d', older_than: '7d' })
+  })
+
+  test('suggests nothing when the window cannot hold a week-old alarm', () => {
+    expect(backlogCleanupCommand({ kind: 'system' }, '7d')).toBeUndefined()
+    expect(backlogCleanupCommand({ kind: 'system' }, '24h')).toBeUndefined()
+    expect(backlogCleanupCommand({ kind: 'system' }, '1w')).toBeUndefined()
+    expect(backlogCleanupCommand({ kind: 'system' }, '8d')).toBe('temps alarms resolve --all --older-than 7d --since 8d --system')
   })
 })
