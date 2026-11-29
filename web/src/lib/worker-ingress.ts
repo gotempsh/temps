@@ -12,6 +12,59 @@ export interface WorkerIngressState {
   public_ingress_certificate_count?: number | null
   public_ingress_route_count?: number | null
   public_ingress_unsupported_route_count?: number | null
+  /** The lease the node is granted with its snapshots, in seconds. */
+  public_ingress_effective_lease_secs?: number
+}
+
+/** How old a heartbeat may be before the worker counts as unreachable. */
+const HEARTBEAT_STALE_MS = 90_000
+
+/** The prefix of the agent's own line while it serves a stale snapshot. */
+const AGENT_STALE_PREFIX = 'serving last snapshot from '
+
+/** Seconds precision, as the agent writes it: `2026-11-01T00:00:00Z`. */
+function instant(ms: number): string {
+  return new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z')
+}
+
+/** Whether `line` is the agent's report of serving a stale snapshot. */
+export function isStaleSnapshotReport(line?: string | null): boolean {
+  return !!line?.startsWith(AGENT_STALE_PREFIX)
+}
+
+/**
+ * What a worker that takes public traffic is serving while it cannot reach
+ * the control plane (ADR-080 D7, ADR-119 D4), or null when it is not in
+ * that state. The agent reports it once its snapshot is older than one sync
+ * interval; that reaches us only with a heartbeat that gets through. With
+ * none, the same line is said from here: the last heartbeat, and the lease
+ * it was granted, counted from it.
+ */
+export function staleSnapshotLine(
+  node: WorkerIngressState,
+  now = Date.now()
+): string | null {
+  if (!node.public_ingress_enabled) return null
+  const heartbeat = node.last_heartbeat ? Date.parse(node.last_heartbeat) : NaN
+  const silent =
+    node.status === 'offline' ||
+    !Number.isFinite(heartbeat) ||
+    now - heartbeat > HEARTBEAT_STALE_MS
+  if (isStaleSnapshotReport(node.public_ingress_last_error)) {
+    // The agent's own times are exact. Silent since, it is still the best
+    // account of what the worker serves.
+    return node.public_ingress_last_error ?? null
+  }
+  // Only a worker last seen serving can be serving now.
+  if (!silent || !Number.isFinite(heartbeat) || !node.public_ingress_running)
+    return null
+  const lease = node.public_ingress_effective_lease_secs
+  if (!lease) return null
+  const ends = heartbeat + lease * 1000
+  if (now >= ends) {
+    return `No heartbeat since ${instant(heartbeat)}, and its lease ended at ${instant(ends)}: it no longer serves public traffic until it reconnects.`
+  }
+  return `${AGENT_STALE_PREFIX}${instant(heartbeat)}; control plane unreachable. If the worker is still up, it keeps serving until ${instant(ends)} unless it reconnects first.`
 }
 
 export function workerIngressStatus(
@@ -25,11 +78,17 @@ export function workerIngressStatus(
         'Enable public ingress to receive application traffic on this worker.',
     }
   }
+  // Ahead of every healthy-looking state: what the worker serves is not
+  // what the control plane holds now.
+  const stale = staleSnapshotLine(node, now)
+  if (stale) {
+    return { label: 'Serving last snapshot', description: stale }
+  }
   const heartbeat = node.last_heartbeat ? Date.parse(node.last_heartbeat) : NaN
   if (
     node.status === 'offline' ||
     !Number.isFinite(heartbeat) ||
-    now - heartbeat > 90_000
+    now - heartbeat > HEARTBEAT_STALE_MS
   ) {
     return {
       label: 'Unconfirmed',

@@ -140,3 +140,41 @@ describe('nodeOverviewAlerts', () => {
     ).toEqual([])
   })
 })
+
+describe('nodeOverviewAlerts: a worker serving its last snapshot', () => {
+  test('says what it serves while the control plane cannot reach it', () => {
+    const alerts = nodeOverviewAlerts({
+      node: node({
+        status: 'offline',
+        last_heartbeat: '2026-10-27T10:00:00Z',
+        public_ingress_enabled: true,
+        public_ingress_running: true,
+        public_ingress_effective_lease_secs: 7 * 24 * 60 * 60,
+      }),
+      now: NOW,
+    })
+    expect(alerts.map((a) => a.key)).toEqual(['unreachable', 'ingress'])
+    const ingress = alerts.find((a) => a.key === 'ingress')
+    expect(ingress?.title).toBe('Serving its last snapshot')
+    expect(ingress?.description).toStartWith(
+      'serving last snapshot from 2026-10-27T10:00:00Z; control plane unreachable.'
+    )
+    expect(ingress?.description).toContain('2026-11-03T10:00:00Z')
+  })
+
+  test('shows the line the agent reported while its heartbeat still gets through', () => {
+    const line =
+      'serving last snapshot from 2026-10-27T11:00:00Z; control plane unreachable. Serving stops at 2026-11-03T11:00:00Z unless a sync succeeds first'
+    const alerts = nodeOverviewAlerts({
+      node: node({
+        public_ingress_enabled: true,
+        public_ingress_running: true,
+        public_ingress_last_error: line,
+      }),
+      now: NOW,
+    })
+    expect(alerts).toHaveLength(1)
+    expect(alerts[0].title).toBe('Serving its last snapshot')
+    expect(alerts[0].description).toBe(line)
+  })
+})
