@@ -10,7 +10,13 @@
 use std::sync::Arc;
 
 use sea_orm::sea_query::OnConflict;
-use sea_orm::{ActiveValue::Set, DatabaseConnection, EntityTrait, QuerySelect, TransactionTrait};
+use sea_orm::{
+    ActiveModelTrait, ActiveValue::Set, ConnectionTrait, DatabaseConnection, EntityTrait,
+    QuerySelect, TransactionTrait,
+};
+use temps_core::worker_ingress::{
+    is_ingress_lease_secs, MAX_INGRESS_LEASE_SECS, MIN_INGRESS_LEASE_SECS,
+};
 use temps_entities::{node_public_ingress, nodes};
 use thiserror::Error;
 
@@ -37,6 +43,26 @@ pub enum NodePublicIngressError {
 
     #[error(transparent)]
     StaleRevision(#[from] temps_core::revision::StaleRevision),
+
+    #[error(
+        "An ingress lease of {lease_secs} seconds for node {node_id} is not allowed: use \
+         {min_secs} to {max_secs} seconds (5 minutes to 30 days), or none for the default"
+    )]
+    LeaseOutOfRange {
+        node_id: i32,
+        lease_secs: i64,
+        min_secs: u64,
+        max_secs: u64,
+    },
+}
+
+/// A node's ingress lease after [`NodePublicIngressService::set_lease`].
+#[derive(Debug, Clone)]
+pub struct IngressLeaseChange {
+    /// The node as stored now.
+    pub node: nodes::Model,
+    /// What it had before, `None` for the default.
+    pub previous_lease_secs: Option<i32>,
 }
 
 /// The HTTP port of a node with no stored settings.
@@ -195,6 +221,69 @@ impl NodePublicIngressService {
         Ok(())
     }
 
+    /// Set how long the node keeps serving public traffic from its last
+    /// snapshot without the control plane (ADR-080 D7), or `None` to go back
+    /// to the default (`temps_core::worker_ingress::INGRESS_LEASE_SECS`).
+    ///
+    /// Only what every agent applies unchanged is stored: a value outside
+    /// five minutes to thirty days is refused with
+    /// [`NodePublicIngressError::LeaseOutOfRange`] and nothing changes. The
+    /// node gets the new lease with its next snapshot; one that is out of
+    /// reach keeps the lease it was last granted.
+    pub async fn set_lease(
+        &self,
+        node_id: i32,
+        lease_secs: Option<i64>,
+    ) -> Result<IngressLeaseChange, NodePublicIngressError> {
+        let stored = lease_secs
+            .map(|secs| {
+                i32::try_from(secs)
+                    .ok()
+                    .filter(|_| is_ingress_lease_secs(secs))
+                    .ok_or(NodePublicIngressError::LeaseOutOfRange {
+                        node_id,
+                        lease_secs: secs,
+                        min_secs: MIN_INGRESS_LEASE_SECS,
+                        max_secs: MAX_INGRESS_LEASE_SECS,
+                    })
+            })
+            .transpose()?;
+        let save = |source| NodePublicIngressError::Save { node_id, source };
+        // The row is locked, so two changes apply one after the other and
+        // each one's audit record names the lease it really replaced.
+        let txn = self.db.begin().await.map_err(save)?;
+        let node = nodes::Entity::find_by_id(node_id)
+            .lock_exclusive()
+            .one(&txn)
+            .await
+            .map_err(|source| NodePublicIngressError::Load { node_id, source })?
+            .ok_or(NodeError::NotFoundById { node_id })?;
+        if node.role != "worker" {
+            return Err(NodeError::Validation {
+                message: format!(
+                    "Node {node_id} ('{}') has role '{}'; an ingress lease applies only to \
+                     worker nodes, which serve from a snapshot",
+                    node.name, node.role
+                ),
+            }
+            .into());
+        }
+        let previous_lease_secs = node.public_ingress_lease_secs;
+        let mut active: nodes::ActiveModel = node.into();
+        active.public_ingress_lease_secs = Set(stored);
+        let node = active.update(&txn).await.map_err(save)?;
+        // Delivered at commit: the node's parked snapshot request answers
+        // with the new lease instead of at the end of its long-poll.
+        txn.execute_unprepared("SELECT pg_notify('route_table_changes', '')")
+            .await
+            .map_err(save)?;
+        txn.commit().await.map_err(save)?;
+        Ok(IngressLeaseChange {
+            node,
+            previous_lease_secs,
+        })
+    }
+
     /// Keep the latest reachability check, leaving the settings as they are.
     pub async fn record_check(
         &self,
@@ -237,7 +326,130 @@ impl NodePublicIngressService {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sea_orm::ActiveModelTrait;
+
+    async fn worker(db: &DatabaseConnection, name: &str, role: &str) -> nodes::Model {
+        nodes::ActiveModel {
+            name: Set(name.to_string()),
+            token_hash: Set("unused".to_string()),
+            address: Set("https://10.100.0.9:3100".to_string()),
+            private_address: Set("10.100.0.9".to_string()),
+            role: Set(role.to_string()),
+            status: Set("active".to_string()),
+            labels: Set(serde_json::json!({})),
+            capacity: Set(serde_json::json!({})),
+            dns_resolver_consecutive_failures: Set(0),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .expect("node row")
+    }
+
+    #[tokio::test]
+    async fn a_lease_is_stored_within_bounds_and_cleared_back_to_the_default() {
+        if !temps_test_utils::docker_available().await {
+            eprintln!("Skipping ingress lease test: Docker unavailable");
+            return;
+        }
+        let test_db = temps_test_utils::TestDatabase::with_migrations()
+            .await
+            .expect("test database");
+        let db = test_db.connection_arc();
+        let node = worker(db.as_ref(), "ingress-worker", "worker").await;
+        let service =
+            NodePublicIngressService::new(db.clone(), Arc::new(NodeService::new(db.clone())));
+        // A node nobody configured has the default.
+        assert_eq!(node.public_ingress_lease_secs, None);
+
+        // Both bounds are allowed, and each change reports what it replaced.
+        let day = service.set_lease(node.id, Some(86_400)).await.expect("1d");
+        assert_eq!(day.previous_lease_secs, None);
+        assert_eq!(day.node.public_ingress_lease_secs, Some(86_400));
+        let shortest = service.set_lease(node.id, Some(300)).await.expect("5m");
+        assert_eq!(shortest.previous_lease_secs, Some(86_400));
+        let longest = service
+            .set_lease(node.id, Some(2_592_000))
+            .await
+            .expect("30d");
+        assert_eq!(longest.previous_lease_secs, Some(300));
+        assert_eq!(longest.node.public_ingress_lease_secs, Some(2_592_000));
+
+        // Outside them it is refused, with the value and the node, and the
+        // stored lease stays.
+        for refused in [i64::MIN, -1, 0, 299, 2_592_001, i64::MAX] {
+            match service.set_lease(node.id, Some(refused)).await {
+                Err(NodePublicIngressError::LeaseOutOfRange {
+                    node_id,
+                    lease_secs,
+                    min_secs,
+                    max_secs,
+                }) => {
+                    assert_eq!(node_id, node.id);
+                    assert_eq!(lease_secs, refused);
+                    assert_eq!((min_secs, max_secs), (300, 2_592_000));
+                }
+                other => panic!("{refused} seconds: expected a refusal, got {other:?}"),
+            }
+        }
+        let (stored, _) = service.load(node.id).await.expect("load");
+        assert_eq!(stored.public_ingress_lease_secs, Some(2_592_000));
+
+        // None goes back to the default.
+        let cleared = service.set_lease(node.id, None).await.expect("default");
+        assert_eq!(cleared.previous_lease_secs, Some(2_592_000));
+        assert_eq!(cleared.node.public_ingress_lease_secs, None);
+
+        // Only a worker serves from a snapshot, and a node that is not there
+        // is reported by its ID.
+        let control_plane = worker(db.as_ref(), "main-server", "control-plane").await;
+        match service.set_lease(control_plane.id, Some(300)).await {
+            Err(NodePublicIngressError::Node(NodeError::Validation { message })) => {
+                assert!(message.contains("main-server"), "{message}");
+                assert!(message.contains("worker nodes"), "{message}");
+            }
+            other => panic!("expected a validation error, got {other:?}"),
+        }
+        match service.set_lease(987_654, Some(300)).await {
+            Err(NodePublicIngressError::Node(NodeError::NotFoundById { node_id })) => {
+                assert_eq!(node_id, 987_654);
+            }
+            other => panic!("expected not found, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lease_out_of_range_is_refused_before_the_database_is_asked() {
+        let db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection(),
+        );
+        let service =
+            NodePublicIngressService::new(db.clone(), Arc::new(NodeService::new(db.clone())));
+        // The mock has no results queued: any query would fail differently.
+        let error = service.set_lease(7, Some(299)).await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "An ingress lease of 299 seconds for node 7 is not allowed: use 300 to 2592000 \
+             seconds (5 minutes to 30 days), or none for the default"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_database_failure_while_setting_a_lease_names_the_node() {
+        let db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_errors([sea_orm::DbErr::Custom("connection lost".to_string())])
+                .into_connection(),
+        );
+        let service =
+            NodePublicIngressService::new(db.clone(), Arc::new(NodeService::new(db.clone())));
+        match service.set_lease(7, Some(300)).await {
+            Err(NodePublicIngressError::Load { node_id, source }) => {
+                assert_eq!(node_id, 7);
+                assert!(source.to_string().contains("connection lost"), "{source}");
+            }
+            other => panic!("expected a load failure, got {other:?}"),
+        }
+    }
 
     /// #2081: admin A reads a worker's ingress settings, admin B saves, then
     /// A saves what it read with one field changed. A's save must be refused
@@ -252,21 +464,7 @@ mod tests {
             .await
             .expect("test database");
         let db = test_db.connection_arc();
-        let node = nodes::ActiveModel {
-            name: Set("ingress-worker".to_string()),
-            token_hash: Set("unused".to_string()),
-            address: Set("https://10.100.0.9:3100".to_string()),
-            private_address: Set("10.100.0.9".to_string()),
-            role: Set("worker".to_string()),
-            status: Set("active".to_string()),
-            labels: Set(serde_json::json!({})),
-            capacity: Set(serde_json::json!({})),
-            dns_resolver_consecutive_failures: Set(0),
-            ..Default::default()
-        }
-        .insert(db.as_ref())
-        .await
-        .expect("worker row");
+        let node = worker(db.as_ref(), "ingress-worker", "worker").await;
         let service =
             NodePublicIngressService::new(db.clone(), Arc::new(NodeService::new(db.clone())));
         async fn revision(service: &NodePublicIngressService, node_id: i32) -> String {

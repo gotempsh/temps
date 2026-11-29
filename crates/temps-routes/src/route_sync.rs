@@ -189,7 +189,8 @@ pub struct PublicIngressSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shield: Option<temps_core::worker_shield::ShieldRef>,
     /// How long the node may keep serving this snapshot, routes and
-    /// certificates, without reaching the control plane again (ADR-119 D4).
+    /// certificates, without reaching the control plane again (ADR-119 D4):
+    /// the node's own `public_ingress_lease_secs`, or seven days.
     /// An agent that predates it ignores the field and keeps its five
     /// minutes. A refusal (401, 403, 404) still drops everything at once.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1366,7 +1367,10 @@ pub(crate) async fn build_snapshot(
         public_ingress.identity_serve_routes = identity_serve_routes;
     }
     if public_ingress.enabled {
-        public_ingress.lease_secs = Some(temps_core::worker_ingress::INGRESS_LEASE_SECS);
+        // The node's own lease when the operator set one, else seven days.
+        public_ingress.lease_secs = Some(temps_core::worker_ingress::granted_ingress_lease_secs(
+            node.public_ingress_lease_secs,
+        ));
     }
     Ok(RouteSnapshot {
         generation,
@@ -2129,6 +2133,7 @@ pub(crate) mod tests {
             public_ingress_route_count: None,
             public_ingress_unsupported_route_count: None,
             public_ingress_unsupported_reasons: serde_json::json!([]),
+            public_ingress_lease_secs: None,
             occupied_ranges: None,
             overlay_status: None,
             overlay_last_error: None,
@@ -2488,12 +2493,10 @@ pub(crate) mod tests {
             ["project edge rules are enabled"]
         );
 
-        // ADR-119 D4 and D3: every node that takes ingress gets the long
-        // lease; only an edge is told to cache.
-        assert_eq!(
-            narrowed.lease_secs,
-            Some(temps_core::worker_ingress::INGRESS_LEASE_SECS)
-        );
+        // ADR-119 D4 and D3: every node that takes ingress and has no lease
+        // of its own gets seven days; only an edge is told to cache.
+        assert_eq!(node.public_ingress_lease_secs, None);
+        assert_eq!(narrowed.lease_secs, Some(7 * 24 * 60 * 60));
         assert!(!narrowed.edge_cache);
         let build_for = |node: nodes::Model| {
             let db = test_db.db.clone();
@@ -2537,13 +2540,35 @@ pub(crate) mod tests {
         // keeps the short lease.
         let idle_edge = build_for(nodes::Model {
             public_ingress_enabled: false,
-            ..edge
+            ..edge.clone()
         })
         .await?
         .public_ingress;
         assert!(!idle_edge.edge_cache);
         assert!(idle_edge.routes.is_empty());
         assert_eq!(idle_edge.lease_secs, None);
+
+        // A node's own lease is the one its snapshot carries, on a worker
+        // and on an edge, at either bound.
+        for (own, of) in [(300, node.clone()), (30 * 24 * 60 * 60, edge.clone())] {
+            let leased = build_for(nodes::Model {
+                public_ingress_lease_secs: Some(own),
+                ..of
+            })
+            .await?
+            .public_ingress;
+            assert_eq!(leased.lease_secs, Some(own as u64));
+            assert_eq!(leased.routes.len(), 1);
+        }
+        // And with ingress off there is no lease to grant, whatever is set.
+        let idle_leased = build_for(nodes::Model {
+            public_ingress_enabled: false,
+            public_ingress_lease_secs: Some(300),
+            ..node.clone()
+        })
+        .await?
+        .public_ingress;
+        assert_eq!(idle_leased.lease_secs, None);
 
         test_db.cleanup().await?;
         Ok(())
