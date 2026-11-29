@@ -82,7 +82,8 @@ function PluginFrame() {
   const syncedPathRef = useRef<string | undefined>(pluginPath)
 
   /**
-   * The sub-route this page was opened at, frozen at mount.
+   * The address the page is framed at, and the sub-route the console was at
+   * when Temps gave that address.
    *
    * The iframe `src` is derived from it and must never be recomputed as the
    * route changes: assigning `src` reloads the document, so mirroring a
@@ -90,11 +91,17 @@ function PluginFrame() {
    * chat, a half-filled form, a running build — on every click. Later
    * navigation goes through `postMessage`, which does not reload.
    *
-   * State rather than a ref because the manifest list is still loading on the
-   * first render, so the value has to survive until `plugin` resolves, and
-   * reading a ref during render is what actually renders the `src`.
+   * The route is taken again only with a new address, which reloads the
+   * page anyway: a renewed ticket opens the plugin where the reader was,
+   * not where they first came in.
+   *
+   * State rather than a ref because reading a ref during render is what
+   * actually renders the `src`; set while rendering, when the address
+   * changes, so no render frames the new address at the old route.
    */
-  const [initialPath] = useState(() => pluginPath ?? '')
+  const [opened, setOpened] = useState<{ address: string; path: string }>()
+  if (pagePath.data && opened?.address !== pagePath.data)
+    setOpened({ address: pagePath.data, path: pluginPath ?? '' })
 
   /** The console URL for a path inside this plugin. */
   const consoleUrlFor = useCallback(
@@ -205,9 +212,9 @@ function PluginFrame() {
 
   const displayName = plugin.display_name ?? plugin.name
   const iframeSrc =
-    pagePath.data && initialPath
-      ? `${pagePath.data}#/${initialPath}`
-      : pagePath.data
+    opened && opened.path
+      ? `${opened.address}#/${opened.path}`
+      : opened?.address
   // Shown while the address is asked for, again on a retry, and until the
   // page it leads to has loaded.
   const opening = pagePath.isFetching || (Boolean(iframeSrc) && isLoading)

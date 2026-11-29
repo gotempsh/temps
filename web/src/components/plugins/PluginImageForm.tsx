@@ -8,6 +8,7 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import type { useAddPluginFromImage } from '@/hooks/usePlugins'
 import {
+  PLUGIN_DEFAULT_PORT,
   PLUGIN_IMAGE_STEPS,
   imagePinnedByDigest,
   pluginImageCommand,
@@ -82,7 +83,7 @@ export function PluginImageForm({
   const id = useId()
   const form = useForm<Values>({
     resolver: zodResolver(schema),
-    defaultValues: { image: '', name: '', port: 8080 },
+    defaultValues: { image: '', name: '', port: PLUGIN_DEFAULT_PORT },
   })
   const { reset, setValue, register } = form
   const resetFlow = flow.reset
@@ -93,12 +94,16 @@ export function PluginImageForm({
     reset({
       image: initialImage,
       name: initialName || pluginServiceName(initialImage),
-      port: 8080,
+      port: PLUGIN_DEFAULT_PORT,
     })
     resetFlow()
   }, [open, initialImage, initialName, reset, resetFlow])
 
   const image = useWatch({ control: form.control, name: 'image' })
+  const name = useWatch({ control: form.control, name: 'name' })
+  const port = useWatch({ control: form.control, name: 'port' })
+  // What the form would do, for a terminal: the same service name and port.
+  const command = pluginImageCommand(image, { name, port })
   const errors = form.formState.errors
   const nameEdited = form.formState.dirtyFields.name === true
 
@@ -202,10 +207,10 @@ export function PluginImageForm({
       <div className="flex min-w-0 items-center gap-2 text-xs text-muted-foreground">
         <span className="shrink-0">From a terminal:</span>
         <code className="min-w-0 flex-1 rounded bg-muted px-2 py-1 [overflow-wrap:anywhere]">
-          {pluginImageCommand(image)}
+          {command}
         </code>
         <CopyButton
-          value={pluginImageCommand(image)}
+          value={command}
           label="Copy the command that adds this plugin from a terminal"
           className="h-8 shrink-0 rounded-md border bg-background px-3"
         >

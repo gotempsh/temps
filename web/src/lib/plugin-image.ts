@@ -14,10 +14,37 @@ import {
 import type { AddedServicePluginResponse } from '@/api/client/types.gen'
 import { firstDeployPhase } from './first-deploy'
 
-/** The command that adds a plugin from this image, for a terminal. */
-export function pluginImageCommand(image?: string): string {
+/** The port a plugin listens on unless another one is given. */
+export const PLUGIN_DEFAULT_PORT = 8080
+
+/**
+ * The command that adds a plugin from this image, for a terminal. A service
+ * name or a port that the command would not choose on its own is passed to
+ * it, so it adds the plugin a form with these choices would. A choice that
+ * is not a valid one yet is left out.
+ */
+export function pluginImageCommand(
+  image?: string,
+  choices: { name?: string; port?: number } = {}
+): string {
   const named = image?.trim()
-  return `temps plugin add --image ${named ? named : '<image>'}`
+  const command = [`temps plugin add --image ${named ? named : '<image>'}`]
+  const name = choices.name?.trim() ?? ''
+  if (
+    /^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/.test(name) &&
+    name !== pluginServiceName(named ?? '')
+  )
+    command.push(`--name ${name}`)
+  const port = choices.port
+  if (
+    port !== undefined &&
+    Number.isInteger(port) &&
+    port >= 1 &&
+    port <= 65535 &&
+    port !== PLUGIN_DEFAULT_PORT
+  )
+    command.push(`--port ${port}`)
+  return command.join(' ')
 }
 
 /** Whether an image reference names exact content, not a tag that can move. */
@@ -90,8 +117,6 @@ export interface PluginImageProgress {
   name?: string
   projectId?: number
   projectSlug?: string
-  /** The service is set aside for a plugin: its deployment token opens nothing. */
-  reserved?: boolean
   /** The port the service was last told to route to. */
   port?: number
   environmentId?: number
@@ -194,18 +219,6 @@ export async function addPluginFromImage(
   const projectId = progress.projectId
   const projectSlug = progress.projectSlug
 
-  // Before the image first runs: from here on the service's deployment
-  // token opens nothing, so the plugin's code never holds one that works,
-  // not even between its first start and being added.
-  if (!progress.reserved) {
-    report('service')
-    await reservePluginService({
-      body: { project_id: projectId },
-      throwOnError: true,
-    })
-    progress.reserved = true
-  }
-
   // A port corrected after a failed try belongs to the service that was
   // made, and only another deployment routes to it.
   if (progress.port !== values.port) {
@@ -241,7 +254,16 @@ export async function addPluginFromImage(
   const environmentId = progress.environmentId
 
   if (progress.deploymentId === undefined) {
+    // Before the image runs, each time it is deployed: from here on the
+    // service's deployment token opens nothing, so the plugin's code never
+    // holds one that works, not even between its start and being added.
+    // An earlier try is not taken at its word: the service may have been
+    // given back since, and setting it aside again changes nothing.
     report('deploy')
+    await reservePluginService({
+      body: { project_id: projectId },
+      throwOnError: true,
+    })
     const started = (
       await deployFromImage({
         path: { project_id: projectId, environment_id: environmentId },

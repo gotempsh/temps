@@ -45,8 +45,9 @@ function page(
     ...routes,
   })
   const plugins = [manifest('reports'), manifest('audit')]
+  const client = new QueryClient()
   const view = render(
-    <QueryClientProvider client={new QueryClient()}>
+    <QueryClientProvider client={client}>
       <AuthContext.Provider value={{ user: { role: 'user' } } as never}>
         <PluginsContext.Provider
           value={{
@@ -76,7 +77,7 @@ function page(
       </AuthContext.Provider>
     </QueryClientProvider>
   )
-  return { ...view, api }
+  return { ...view, api, client }
 }
 
 /** The console's address, as the address bar would show it. */
@@ -100,6 +101,50 @@ test("a plugin's page is framed at the address Temps gives, with an origin of it
   expect(sandbox).toContain('allow-scripts')
   expect(sandbox).not.toContain('allow-same-origin')
   expect(api.called('POST', '/x/plugins/reports/page')).toBe(true)
+})
+
+test('a renewed address opens the plugin at the route it was last at', async () => {
+  const addresses = [REPORTS_PAGE, '/api/x/reports/~renewed-ticket/ui/']
+  const { container, client } = page(
+    {
+      'POST /x/plugins/reports/page': () =>
+        jsonResponse({ path: addresses.shift() }),
+    },
+    '/plugins/reports/app/21'
+  )
+  await waitFor(() =>
+    expect(frameOf(container)?.getAttribute('src')).toBe(
+      `${REPORTS_PAGE}#/app/21`
+    )
+  )
+
+  // The reader moves on inside the plugin, which tells the console.
+  act(() => {
+    window.dispatchEvent(
+      new MessageEvent('message', {
+        data: { type: 'temps:route', path: '/app/34/logs' },
+        origin: 'null',
+        source: frameOf(container)?.contentWindow ?? null,
+      })
+    )
+  })
+  await waitFor(() =>
+    expect(screen.getByTestId('address').textContent).toBe(
+      '/plugins/reports/app/34/logs'
+    )
+  )
+  // Moving inside the plugin never loads its page again.
+  expect(frameOf(container)?.getAttribute('src')).toBe(
+    `${REPORTS_PAGE}#/app/21`
+  )
+
+  // The ticket is renewed: the page loads again, where the reader was.
+  await act(() => client.refetchQueries({ queryKey: ['plugin-page'] }))
+  await waitFor(() =>
+    expect(frameOf(container)?.getAttribute('src')).toBe(
+      '/api/x/reports/~renewed-ticket/ui/#/app/34/logs'
+    )
+  )
 })
 
 test("one plugin's unavailable notice is not shown for the plugin opened next", async () => {

@@ -193,6 +193,24 @@ test('one click creates the service, deploys the image and adds the plugin', asy
   api.restore()
 })
 
+test('the command for a terminal adds the service the form would', () => {
+  const view = renderForm({ onAdded: () => {}, onCancel: () => {} })
+  fireEvent.change(view.getByLabelText('Image'), { target: { value: IMAGE } })
+  fireEvent.change(view.getByLabelText('Service name'), {
+    target: { value: 'audit' },
+  })
+  fireEvent.change(view.getByLabelText('Port'), { target: { value: '3000' } })
+
+  const command = `temps plugin add --image ${IMAGE} --name audit --port 3000`
+  expect(view.getByText(command)).toBeTruthy()
+  expect(
+    view
+      .getByRole('button', { name: /Copy the command/ })
+      .closest('div')
+      ?.querySelector('code')?.textContent
+  ).toBe(command)
+})
+
 test('a listing fills in its image and names the service after the plugin', async () => {
   const { api, sent } = temps()
   const added: string[] = []

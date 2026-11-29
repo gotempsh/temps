@@ -43,6 +43,26 @@ test('the terminal command names the image once one is given', () => {
   )
 })
 
+test('the terminal command carries a name or port it would not choose itself', () => {
+  // What the command chooses on its own is not repeated.
+  expect(pluginImageCommand(IMAGE, { name: 'reports', port: 8080 })).toBe(
+    `temps plugin add --image ${IMAGE}`
+  )
+  expect(pluginImageCommand(IMAGE, { name: 'audit-reports', port: 3000 })).toBe(
+    `temps plugin add --image ${IMAGE} --name audit-reports --port 3000`
+  )
+  expect(pluginImageCommand(IMAGE, { name: 'reports', port: 3000 })).toBe(
+    `temps plugin add --image ${IMAGE} --port 3000`
+  )
+  // A choice that is not valid yet is not put into a command.
+  expect(
+    pluginImageCommand(IMAGE, { name: 'Not A Name; rm', port: Number.NaN })
+  ).toBe(`temps plugin add --image ${IMAGE}`)
+  expect(pluginImageCommand(IMAGE, { name: '', port: 70000 })).toBe(
+    `temps plugin add --image ${IMAGE}`
+  )
+})
+
 test('an image is shown with the content it resolved to', () => {
   const id = `sha256:${'0123456789abcdef'.repeat(4)}`
   expect(shortImageId(id)).toBe('0123456789ab')
@@ -223,6 +243,7 @@ test('a port corrected after a failed deployment is given to the service before 
     'POST /x/plugins/services/reserve',
     'POST /projects/7/environments/9/deploy/image',
     'PATCH /projects/7/deployment-config',
+    'POST /x/plugins/services/reserve',
     'POST /projects/7/environments/9/deploy/image',
   ])
 
@@ -247,12 +268,15 @@ test('a deployment that fails adds nothing, and trying again deploys to the same
   expect(progress.deploymentId).toBeUndefined()
 
   // The second deployment starts over; it fails the same way here, which is
-  // enough to see what a retry sends.
+  // enough to see what a retry sends. The service is set aside again before
+  // the image runs again: it may have been given back since the first try,
+  // and a plugin's code must never start with a deployment token that works.
   await run(progress).result.catch(() => {})
   expect(server.posts()).toEqual([
     '/projects',
     '/x/plugins/services/reserve',
     '/projects/7/environments/9/deploy/image',
+    '/x/plugins/services/reserve',
     '/projects/7/environments/9/deploy/image',
   ])
 })
@@ -271,7 +295,7 @@ test('a service that cannot be set aside for a plugin gets no image, and trying 
   // Nothing ran in the service: its token still works, and that is safe
   // only while no plugin's code has started there.
   expect(server.posts()).toEqual(['/projects', '/x/plugins/services/reserve'])
-  expect(progress.reserved).toBeUndefined()
+  expect(progress.deploymentId).toBeUndefined()
 
   const { added } = await run(progress).result
   expect(added.name).toBe('reports')
