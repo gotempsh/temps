@@ -73,6 +73,9 @@ function AddServicesForm({
       try {
         await add.mutateAsync({
           path: { group_id: group.id, project_id: service.id },
+          // What the picker told the user: a service of another project
+          // moves here.
+          query: service.moves ? { move: true } : undefined,
         })
       } catch (err) {
         failures.push(
