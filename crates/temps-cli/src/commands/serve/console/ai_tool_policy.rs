@@ -401,6 +401,7 @@ pub(super) const EXCLUDED: &[(&str, &[&str])] = &[
             "get_public_status_page_json",
             "ingest_logs",
             "ingest_logs_by_path",
+            "ingest_logs_ndjson",
             "ingest_metrics",
             "ingest_metrics_by_path",
             "ingest_nel_reports",
