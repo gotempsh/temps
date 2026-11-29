@@ -26,6 +26,17 @@ use temps_entities::alarms;
 use thiserror::Error;
 use tracing::{error, info, warn};
 
+mod auto_resolve;
+mod summary;
+#[cfg(test)]
+mod test_support;
+
+pub use auto_resolve::{
+    CONTAINER_LIFECYCLE_ALARM_TYPES, CONTAINER_RESOURCE_ALARM_TYPES,
+    MAX_REMOVED_CONTAINER_ALARMS_PER_SWEEP,
+};
+pub use summary::{AlarmAgeBuckets, AlarmSummary};
+
 /// Alarm types that the system can fire
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum AlarmType {
@@ -460,6 +471,12 @@ fn alarm_filters_condition(filters: &AlarmFilters) -> Condition {
     }
     if let Some(severity) = &filters.severity {
         condition = condition.add(alarms::Column::Severity.eq(severity.as_str()));
+    }
+    if let Some(fired_after) = filters.fired_after {
+        condition = condition.add(alarms::Column::FiredAt.gte(fired_after));
+    }
+    if let Some(fired_before) = filters.fired_before {
+        condition = condition.add(alarms::Column::FiredAt.lt(fired_before));
     }
     condition
 }
@@ -1307,13 +1324,19 @@ impl AlarmService {
         })
     }
 
-    /// Mute an alarm — and any future re-fire of the same
+    /// Mute an alarm's **scope**: while it holds, a new breach of the same
     /// (project, alarm_type, deployment, container, service, alert rule)
-    /// scope — until `Utc::now() + duration`, or until the alarm is resolved,
-    /// whichever comes first. Unlike acknowledge/resolve this is not a
-    /// terminal lifecycle transition: `status` is left as-is, and the mute
-    /// simply expires on its own once `silenced_until` passes. Silencing an
+    /// scope raises no new alarm and sends no notification. It lasts until
+    /// `Utc::now() + duration`, or until this alarm is resolved, whichever
+    /// comes first. Unlike acknowledge/resolve this is not a terminal
+    /// lifecycle transition: `status` is left as-is, and the mute simply
+    /// expires on its own once `silenced_until` passes. Silencing an
     /// already-resolved alarm is a no-op — there's nothing left to mute.
+    ///
+    /// Because muting re-fires is the silence's only effect, there is no
+    /// "this instance only" silence: to deal with one alarm (or a stale
+    /// backlog) without muting future ones, acknowledge or resolve it
+    /// ([`Self::bulk_update_alarms`] with an age filter for a backlog).
     pub async fn silence_alarm(
         &self,
         alarm_id: i32,
@@ -1414,113 +1437,6 @@ impl AlarmService {
             .await?;
 
         Ok((items, total))
-    }
-
-    /// Get alarm counts by status for a project (for dashboard summary widget).
-    ///
-    /// Uses a single aggregating SQL query (`GROUP BY status, severity`) instead
-    /// of loading all non-resolved alarms into memory, which is unsafe at scale.
-    /// `project_id: None` summarizes host/control-plane-wide (system) alarms
-    /// instead of a specific project's.
-    pub async fn get_alarm_summary(
-        &self,
-        project_id: Option<i32>,
-    ) -> Result<AlarmSummary, AlarmError> {
-        let project_id_sql = match project_id {
-            Some(id) => format!("project_id = {id}"),
-            None => "project_id IS NULL".to_string(),
-        };
-
-        // Aggregate by status + severity in one round-trip.
-        let status_severity_sql = format!(
-            "SELECT status, severity, COUNT(*)::bigint AS cnt \
-             FROM alarms \
-             WHERE {project_id_sql} \
-               AND status != 'resolved' \
-             GROUP BY status, severity",
-        );
-
-        let ss_rows = self
-            .db
-            .query_all(Statement::from_string(
-                DatabaseBackend::Postgres,
-                status_severity_sql,
-            ))
-            .await
-            .map_err(|e| AlarmError::Database {
-                operation: "get_alarm_summary status/severity aggregation".to_string(),
-                reason: e.to_string(),
-            })?;
-
-        // Aggregate by alarm_type in one round-trip.
-        let type_sql = format!(
-            "SELECT alarm_type, COUNT(*)::bigint AS cnt \
-             FROM alarms \
-             WHERE {project_id_sql} \
-               AND status != 'resolved' \
-             GROUP BY alarm_type",
-        );
-
-        let type_rows = self
-            .db
-            .query_all(Statement::from_string(DatabaseBackend::Postgres, type_sql))
-            .await
-            .map_err(|e| AlarmError::Database {
-                operation: "get_alarm_summary alarm_type aggregation".to_string(),
-                reason: e.to_string(),
-            })?;
-
-        let mut summary = AlarmSummary::default();
-
-        for row in ss_rows {
-            let status: String = row
-                .try_get("", "status")
-                .map_err(|e| AlarmError::Database {
-                    operation: "get_alarm_summary status read".to_string(),
-                    reason: e.to_string(),
-                })?;
-            let severity: String =
-                row.try_get("", "severity")
-                    .map_err(|e| AlarmError::Database {
-                        operation: "get_alarm_summary severity read".to_string(),
-                        reason: e.to_string(),
-                    })?;
-            let cnt: i64 = row.try_get("", "cnt").map_err(|e| AlarmError::Database {
-                operation: "get_alarm_summary count read".to_string(),
-                reason: e.to_string(),
-            })?;
-            let cnt = cnt as u32;
-
-            if status == AlarmStatus::Firing.as_str() {
-                summary.firing += cnt;
-            } else if status == AlarmStatus::Acknowledged.as_str() {
-                summary.acknowledged += cnt;
-            }
-
-            if severity == AlarmSeverity::Critical.as_str() {
-                summary.critical += cnt;
-            } else if severity == AlarmSeverity::Warning.as_str() {
-                summary.warning += cnt;
-            }
-        }
-
-        summary.total_active = summary.firing + summary.acknowledged;
-
-        for row in type_rows {
-            let alarm_type: String =
-                row.try_get("", "alarm_type")
-                    .map_err(|e| AlarmError::Database {
-                        operation: "get_alarm_summary alarm_type read".to_string(),
-                        reason: e.to_string(),
-                    })?;
-            let cnt: i64 = row.try_get("", "cnt").map_err(|e| AlarmError::Database {
-                operation: "get_alarm_summary type count read".to_string(),
-                reason: e.to_string(),
-            })?;
-            summary.by_type.insert(alarm_type, cnt as u32);
-        }
-
-        Ok(summary)
     }
 
     /// Check if the same alarm already fired within the cooldown, or is still
@@ -1840,17 +1756,10 @@ pub struct AlarmFilters {
     pub alarm_type: Option<AlarmType>,
     pub status: Option<AlarmStatus>,
     pub severity: Option<AlarmSeverity>,
-}
-
-/// Summary counts for dashboard widget
-#[derive(Debug, Default, Serialize, Deserialize)]
-pub struct AlarmSummary {
-    pub total_active: u32,
-    pub firing: u32,
-    pub acknowledged: u32,
-    pub critical: u32,
-    pub warning: u32,
-    pub by_type: HashMap<String, u32>,
+    /// Only alarms that fired at or after this instant (`--since 24h`).
+    pub fired_after: Option<chrono::DateTime<Utc>>,
+    /// Only alarms that fired strictly before this instant (`--older-than 7d`).
+    pub fired_before: Option<chrono::DateTime<Utc>>,
 }
 
 #[cfg(test)]
@@ -2937,96 +2846,6 @@ mod tests {
         assert_eq!(notification_service.send_count(), 0);
     }
 
-    // ── AlarmService.get_alarm_summary tests ──────────────────────────
-    // NOTE: get_alarm_summary now uses two raw SQL aggregation queries rather
-    // than loading all alarm rows. We mock both query result sets with btreemap
-    // rows matching the SELECT columns (status, severity, cnt) and (alarm_type, cnt).
-
-    #[tokio::test]
-    async fn test_get_alarm_summary_mixed() {
-        // First query: GROUP BY status, severity
-        // Data: 3 firing/warning, 2 firing/critical, 1 acknowledged/warning
-        // (mimics: container_restart=warning/firing, outage×2=critical/firing,
-        //          high_cpu=warning/acknowledged)
-        let status_severity_rows = vec![
-            maplit::btreemap! {
-                "status"   => sea_orm::Value::String(Some(Box::new("firing".to_string()))),
-                "severity" => sea_orm::Value::String(Some(Box::new("warning".to_string()))),
-                "cnt"      => sea_orm::Value::BigInt(Some(1)),
-            },
-            maplit::btreemap! {
-                "status"   => sea_orm::Value::String(Some(Box::new("firing".to_string()))),
-                "severity" => sea_orm::Value::String(Some(Box::new("critical".to_string()))),
-                "cnt"      => sea_orm::Value::BigInt(Some(2)),
-            },
-            maplit::btreemap! {
-                "status"   => sea_orm::Value::String(Some(Box::new("acknowledged".to_string()))),
-                "severity" => sea_orm::Value::String(Some(Box::new("warning".to_string()))),
-                "cnt"      => sea_orm::Value::BigInt(Some(1)),
-            },
-        ];
-
-        // Second query: GROUP BY alarm_type
-        let alarm_type_rows = vec![
-            maplit::btreemap! {
-                "alarm_type" => sea_orm::Value::String(Some(Box::new("outage".to_string()))),
-                "cnt"        => sea_orm::Value::BigInt(Some(2)),
-            },
-            maplit::btreemap! {
-                "alarm_type" => sea_orm::Value::String(Some(Box::new("container_restart".to_string()))),
-                "cnt"        => sea_orm::Value::BigInt(Some(1)),
-            },
-            maplit::btreemap! {
-                "alarm_type" => sea_orm::Value::String(Some(Box::new("high_cpu".to_string()))),
-                "cnt"        => sea_orm::Value::BigInt(Some(1)),
-            },
-        ];
-
-        let db = MockDatabase::new(DatabaseBackend::Postgres)
-            .append_query_results(vec![status_severity_rows])
-            .append_query_results(vec![alarm_type_rows])
-            .into_connection();
-
-        let notification_service = Arc::new(TrackingNotificationService::new());
-        let job_queue = Arc::new(TrackingJobQueue::new());
-
-        let service = AlarmService::new(Arc::new(db), notification_service, job_queue);
-
-        let summary = service.get_alarm_summary(Some(1)).await.unwrap();
-        assert_eq!(summary.firing, 3); // 1 warning + 2 critical
-        assert_eq!(summary.acknowledged, 1);
-        assert_eq!(summary.total_active, 4);
-        assert_eq!(summary.critical, 2);
-        assert_eq!(summary.warning, 2); // 1 firing/warning + 1 acknowledged/warning
-        assert_eq!(summary.by_type.get("outage"), Some(&2));
-        assert_eq!(summary.by_type.get("container_restart"), Some(&1));
-        assert_eq!(summary.by_type.get("high_cpu"), Some(&1));
-    }
-
-    #[tokio::test]
-    async fn test_get_alarm_summary_empty() {
-        // Both queries return empty result sets.
-        let db = MockDatabase::new(DatabaseBackend::Postgres)
-            .append_query_results(vec![
-                Vec::<std::collections::BTreeMap<&str, sea_orm::Value>>::new(),
-            ])
-            .append_query_results(vec![
-                Vec::<std::collections::BTreeMap<&str, sea_orm::Value>>::new(),
-            ])
-            .into_connection();
-
-        let notification_service = Arc::new(TrackingNotificationService::new());
-        let job_queue = Arc::new(TrackingJobQueue::new());
-
-        let service = AlarmService::new(Arc::new(db), notification_service, job_queue);
-
-        let summary = service.get_alarm_summary(Some(1)).await.unwrap();
-        assert_eq!(summary.total_active, 0);
-        assert_eq!(summary.firing, 0);
-        assert_eq!(summary.acknowledged, 0);
-        assert!(summary.by_type.is_empty());
-    }
-
     // ── AlarmService.list_alarms tests ────────────────────────────────
 
     #[tokio::test]
@@ -3372,6 +3191,105 @@ mod tests {
             .await
             .unwrap();
         assert!(again.updated_ids.is_empty());
+    }
+
+    /// Clearing a stale backlog by age resolves only the old alarms of the
+    /// chosen type and silences nothing: the same scope can still fire.
+    #[tokio::test]
+    async fn bulk_resolve_older_than_clears_the_backlog_without_silencing() {
+        let Some(f) = bulk_fixture().await else {
+            return;
+        };
+        let backdate = |id: i32, age: Duration| {
+            let db = f.db.clone();
+            async move {
+                alarms::ActiveModel {
+                    id: Set(id),
+                    fired_at: Set(Utc::now() - age),
+                    ..Default::default()
+                }
+                .update(db.as_ref())
+                .await
+                .unwrap();
+            }
+        };
+        let stale = f
+            .alarm(Some(f.project_a), "container_restart", "firing")
+            .await;
+        backdate(stale, Duration::days(10)).await;
+        let stale_acked = f
+            .alarm(Some(f.project_a), "container_restart", "acknowledged")
+            .await;
+        backdate(stale_acked, Duration::days(8)).await;
+        let recent = f
+            .alarm(Some(f.project_a), "container_restart", "firing")
+            .await;
+        backdate(recent, Duration::hours(1)).await;
+        let stale_other_type = f.alarm(Some(f.project_a), "outage", "firing").await;
+        backdate(stale_other_type, Duration::days(10)).await;
+
+        let outcome = f
+            .service
+            .bulk_update_alarms(
+                Some(f.project_a),
+                BulkAlarmSelector::Matching(AlarmFilters {
+                    alarm_type: Some(AlarmType::ContainerRestart),
+                    fired_before: Some(Utc::now() - Duration::days(7)),
+                    ..Default::default()
+                }),
+                BulkAlarmAction::Resolve,
+                f.user_id,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(outcome.updated_ids, vec![stale, stale_acked]);
+        assert_eq!(f.status_of(recent).await, "firing");
+        assert_eq!(f.status_of(stale_other_type).await, "firing");
+        let silenced = alarms::Entity::find()
+            .filter(alarms::Column::SilencedUntil.is_not_null())
+            .count(f.db.as_ref())
+            .await
+            .unwrap();
+        assert_eq!(silenced, 0, "a bulk resolve must never silence anything");
+
+        // The recent alarm is the only one a `since` window still lists.
+        let (listed, total) = f
+            .service
+            .list_alarms(
+                Some(f.project_a),
+                AlarmFilters {
+                    alarm_type: Some(AlarmType::ContainerRestart),
+                    fired_after: Some(Utc::now() - Duration::hours(24)),
+                    ..Default::default()
+                },
+                1,
+                20,
+            )
+            .await
+            .unwrap();
+        assert_eq!(total, 1);
+        assert_eq!(listed[0].id, recent);
+
+        // The cleared scope still raises and notifies a new breach.
+        let fired = f
+            .service
+            .fire_alarm(FireAlarmRequest {
+                project_id: Some(f.project_a),
+                environment_id: None,
+                deployment_id: None,
+                container_id: None,
+                service_id: None,
+                alarm_type: AlarmType::ContainerRestart,
+                severity: AlarmSeverity::Warning,
+                title: "restarted again".to_string(),
+                message: "restarted again".to_string(),
+                metadata: None,
+            })
+            .await
+            .unwrap();
+        assert!(fired.is_some(), "the backlog clean-up muted future alarms");
+        assert_eq!(f.notifications.send_count(), 1);
     }
 
     #[tokio::test]

@@ -49,6 +49,8 @@ interface FilterOptions {
   type?: string
   environmentId?: string
   deploymentId?: string
+  since?: string
+  olderThan?: string
 }
 
 interface ListOptions extends ScopeOptions, FilterOptions {
@@ -59,6 +61,7 @@ interface ListOptions extends ScopeOptions, FilterOptions {
 }
 
 interface SummaryOptions extends ScopeOptions {
+  since?: string
   json?: boolean
 }
 
@@ -84,6 +87,47 @@ function addFilterOptions(command: Command): Command {
     .option('--type <type>', 'Filter by alarm type (e.g. container_crash)')
     .option('--environment-id <id>', 'Filter by environment ID')
     .option('--deployment-id <id>', 'Filter by deployment ID')
+    .option('--since <duration>', 'Only alarms that fired within this long (e.g. 30m, 24h, 7d, 2w)')
+    .option('--older-than <duration>', 'Only alarms that fired more than this long ago (e.g. 7d)')
+}
+
+const AGE = /^\s*([1-9]\d*)\s*([mhdw])\s*$/
+
+/**
+ * Validate an age flag (`30m`, `24h`, `7d`, `2w`) before any network call and
+ * return it in the form the API takes. The server re-validates it.
+ */
+export function parseAlarmAge(value: string | undefined, flag: string): string | undefined {
+  if (value === undefined) return undefined
+  const match = AGE.exec(value)
+  if (!match) {
+    throw new Error(
+      `Invalid ${flag} "${value}": use a positive number followed by m, h, d or w (e.g. 30m, 24h, 7d, 2w)`,
+    )
+  }
+  return `${match[1]}${match[2]}`
+}
+
+const AGE_MINUTES: Record<string, number> = { m: 1, h: 60, d: 1440, w: 10080 }
+
+function ageMinutes(age: string): number {
+  return Number(age.slice(0, -1)) * (AGE_MINUTES[age.slice(-1)] ?? 0)
+}
+
+/** Validated `since` / `older_than` query fields, rejecting a window no alarm can match. */
+export function buildAgeWindow(options: { since?: string; olderThan?: string }): {
+  since?: string
+  older_than?: string
+} {
+  const since = parseAlarmAge(options.since, '--since')
+  const olderThan = parseAlarmAge(options.olderThan, '--older-than')
+  if (since && olderThan && ageMinutes(since) <= ageMinutes(olderThan)) {
+    throw new Error(`--since ${since} must be longer than --older-than ${olderThan}, otherwise no alarm can match`)
+  }
+  return {
+    ...(since && { since }),
+    ...(olderThan && { older_than: olderThan }),
+  }
 }
 
 export function registerAlarmsCommands(program: Command): void {
@@ -107,9 +151,17 @@ export function registerAlarmsCommands(program: Command): void {
   addScopeOptions(
     alarms
       .command('summary')
-      .description('Show active alarm counts by status, severity, and type'),
+      .description('Show active alarm counts by status, severity, type, and age'),
   )
+    .option('--since <duration>', 'Only count alarms that fired within this long (e.g. 24h, 7d)')
     .option('--json', 'Output in JSON format')
+    .addHelpText('after', `
+Counts are split by age (last 24h, 1-7 days, older than 7 days) so a stale
+backlog stands apart from new problems.
+
+Examples:
+  $ bunx @temps-sdk/cli alarms summary -p my-app
+  $ bunx @temps-sdk/cli alarms summary -p my-app --since 24h --json`)
     .action(summaryAction)
 
   for (const [name, alias, action, verb] of [
@@ -126,9 +178,15 @@ export function registerAlarmsCommands(program: Command): void {
       .option('--all', 'Target every alarm matching the filters instead of explicit IDs')
       .option('--json', 'Output in JSON format')
       .addHelpText('after', `
+${name === 'resolve'
+  ? `Resolving never silences anything: alarms that fire later are raised and
+notified as usual. Use --older-than to clear a stale backlog.
+`
+  : ''}
 Examples:
   $ bunx @temps-sdk/cli alarms ${name} 12 13 14 -p my-app
   $ bunx @temps-sdk/cli alarms ${name} --all --type container_crash -p my-app
+  $ bunx @temps-sdk/cli alarms ${name} --all --older-than 7d --type container_restart -p my-app
   $ bunx @temps-sdk/cli alarms ${name} --all --system`)
       .action((ids: string[], options: BulkOptions) => bulkAction(action, ids, options))
   }
@@ -165,6 +223,7 @@ export function buildBulkFilter(options: FilterOptions): BulkAlarmFilter {
   if (environmentId !== undefined) filter.environment_id = environmentId
   const deploymentId = parseOptionalId(options.deploymentId, '--deployment-id')
   if (deploymentId !== undefined) filter.deployment_id = deploymentId
+  Object.assign(filter, buildAgeWindow(options))
   return filter
 }
 
@@ -178,7 +237,13 @@ export function buildBulkRequest(
   options: BulkOptions,
 ): BulkAlarmRequest {
   const hasFilters = Boolean(
-    options.status || options.severity || options.type || options.environmentId || options.deploymentId,
+    options.status ||
+      options.severity ||
+      options.type ||
+      options.environmentId ||
+      options.deploymentId ||
+      options.since ||
+      options.olderThan,
   )
   if (rawIds.length > 0 && options.all) {
     throw new Error('Pass alarm IDs or --all, not both')
@@ -264,6 +329,7 @@ async function listAlarmsAction(options: ListOptions): Promise<void> {
     ...(options.serviceId && { service_id: parseOptionalId(options.serviceId, '--service-id') }),
     ...(options.page && { page: parseOptionalId(options.page, '--page') }),
     ...(options.pageSize && { page_size: parseOptionalId(options.pageSize, '--page-size') }),
+    ...buildAgeWindow(options),
   }
   const scope = await resolveScope(options)
 
@@ -307,12 +373,14 @@ async function listAlarmsAction(options: ListOptions): Promise<void> {
 async function summaryAction(options: SummaryOptions): Promise<void> {
   await requireAuth()
   await setupClient()
+  const since = parseAlarmAge(options.since, '--since')
+  const query = since ? { since } : undefined
   const scope = await resolveScope(options)
 
   const summary = await withSpinner('Fetching alarm summary...', async (): Promise<AlarmSummaryResponse> => {
     const { data, error } = scope.kind === 'system'
-      ? await getSystemAlarmsSummary({ client })
-      : await getProjectAlarmsSummary({ client, path: { project_id: scope.projectId } })
+      ? await getSystemAlarmsSummary({ client, query })
+      : await getProjectAlarmsSummary({ client, path: { project_id: scope.projectId }, query })
     if (error || !data) {
       throw new Error(error ? getErrorMessage(error) : 'The server returned no response body')
     }
@@ -325,7 +393,7 @@ async function summaryAction(options: SummaryOptions): Promise<void> {
   }
 
   newline()
-  header(`${icons.warning} Alarm summary for ${scopeLabel(scope)}`)
+  header(`${icons.warning} Alarm summary for ${scopeLabel(scope)}${since ? ` (fired in the last ${since})` : ''}`)
   keyValue('Active', summary.total_active)
   keyValue('Firing', summary.firing)
   keyValue('Acknowledged', summary.acknowledged)
@@ -333,6 +401,14 @@ async function summaryAction(options: SummaryOptions): Promise<void> {
   keyValue('Warning', summary.warning)
   for (const [type, count] of Object.entries(summary.by_type).sort(([a], [b]) => a.localeCompare(b))) {
     keyValue(`  ${type}`, count)
+  }
+  if (summary.by_age) {
+    keyValue('Fired in the last 24h', summary.by_age.last_24h)
+    keyValue('Fired 1-7 days ago', summary.by_age.from_1d_to_7d)
+    keyValue('Fired over 7 days ago', summary.by_age.older_than_7d)
+    if (summary.by_age.older_than_7d > 0) {
+      info(`Clear a stale backlog without silencing anything: alarms resolve --all --older-than 7d${scope.kind === 'system' ? ' --system' : ''}`)
+    }
   }
   newline()
 }

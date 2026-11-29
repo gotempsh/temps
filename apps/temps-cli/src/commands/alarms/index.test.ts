@@ -2,7 +2,15 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { test, expect, describe } from 'bun:test'
-import { buildBulkFilter, buildBulkRequest, MAX_BULK_ALARM_IDS, parseAlarmIds } from './index.js'
+import {
+  buildAgeWindow,
+  buildBulkFilter,
+  buildBulkRequest,
+  MAX_BULK_ALARM_IDS,
+  parseAlarmAge,
+  parseAlarmIds,
+} from './index.js'
+import { SILENCE_DURATION_HELP } from './endpoints.js'
 
 describe('parseAlarmIds', () => {
   test('parses and de-duplicates positive integer IDs', () => {
@@ -74,5 +82,46 @@ describe('buildBulkRequest', () => {
   test('rejects more IDs than one request may carry', () => {
     const ids = Array.from({ length: MAX_BULK_ALARM_IDS + 1 }, (_, i) => String(i + 1))
     expect(() => buildBulkRequest('resolve', ids, {})).toThrow(`At most ${MAX_BULK_ALARM_IDS}`)
+  })
+})
+
+describe('age windows', () => {
+  test('accepts minutes, hours, days and weeks', () => {
+    expect(parseAlarmAge('30m', '--since')).toBe('30m')
+    expect(parseAlarmAge(' 7d ', '--since')).toBe('7d')
+    expect(parseAlarmAge('2w', '--older-than')).toBe('2w')
+    expect(parseAlarmAge(undefined, '--since')).toBeUndefined()
+  })
+
+  test('rejects anything else, naming the flag', () => {
+    for (const bad of ['', '7', '0d', '-1h', '1.5h', '7y', 'yesterday']) {
+      expect(() => parseAlarmAge(bad, '--older-than')).toThrow('--older-than')
+    }
+  })
+
+  test('maps onto the API query fields and rejects an empty window', () => {
+    expect(buildAgeWindow({ since: '30d', olderThan: '7d' })).toEqual({ since: '30d', older_than: '7d' })
+    expect(buildAgeWindow({})).toEqual({})
+    expect(() => buildAgeWindow({ since: '1d', olderThan: '7d' })).toThrow('must be longer')
+    expect(() => buildAgeWindow({ since: '24h', olderThan: '1d' })).toThrow('must be longer')
+  })
+
+  test('--all --older-than becomes a stale-backlog bulk filter', () => {
+    expect(buildBulkRequest('resolve', [], { all: true, olderThan: '7d', type: 'container_restart' })).toEqual({
+      action: 'resolve',
+      filter: { alarm_type: 'container_restart', older_than: '7d' },
+    })
+    expect(buildBulkFilter({ since: '24h' })).toEqual({ since: '24h' })
+  })
+
+  test('age flags are filters too, so they need --all', () => {
+    expect(() => buildBulkRequest('resolve', ['1'], { olderThan: '7d' })).toThrow('only apply with --all')
+  })
+})
+
+describe('silence help', () => {
+  test('says the silence covers future alarms of the scope, not only this one', () => {
+    expect(SILENCE_DURATION_HELP).toContain('new alarms of this scope')
+    expect(SILENCE_DURATION_HELP).toContain('not only this alarm')
   })
 })

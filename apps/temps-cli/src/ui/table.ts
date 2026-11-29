@@ -4,6 +4,7 @@
 import Table from 'cli-table3'
 import chalk from 'chalk'
 import { colors } from './output.js'
+import { isQuietMode } from './spinner.js'
 import { sanitizeTerminalText } from './terminal.js'
 
 export interface TableColumn<T> {
@@ -163,6 +164,8 @@ export function printTable<T>(
   columns: TableColumn<T>[],
   options: TableOptions = {}
 ): void {
+  // Tables are terminal chrome: with --json, stdout carries only the document.
+  if (isQuietMode()) return
   if (data.length === 0) {
     console.log(colors.muted('  No data to display'))
     return
@@ -176,6 +179,7 @@ export function printTable<T>(
 export function detailsTable(
   details: Record<string, string | number | boolean | null | undefined>
 ): void {
+  if (isQuietMode()) return
   const table = new Table({
     ...stylePresets.borderless,
     colWidths: [20, null],

@@ -1639,6 +1639,25 @@ export type AiWorkspaceFileLimitsSettings = {
 };
 
 /**
+ * Open (firing or acknowledged) alarms by how long ago they fired. The
+ * buckets are disjoint and add up to `total_active`.
+ */
+export type AlarmAgeBucketsResponse = {
+    /**
+     * Fired between 24 hours and 7 days ago.
+     */
+    from_1d_to_7d: number;
+    /**
+     * Fired less than 24 hours ago.
+     */
+    last_24h: number;
+    /**
+     * Fired 7 days ago or earlier.
+     */
+    older_than_7d: number;
+};
+
+/**
  * Paginated list of alarms.
  */
 export type AlarmListResponse = {
@@ -1689,11 +1708,12 @@ export type AlarmResponse = {
     service_id?: number | null;
     severity: string;
     /**
-     * ISO-8601 UTC timestamp this alarm (and future re-fires of the same
-     * type/scope) are muted until, if currently silenced. Not cleared when
-     * the silence expires — check against the current time, or compare to
-     * `fired_at` on a *new* alarm of the same scope to know a silence has
-     * lapsed.
+     * ISO-8601 UTC timestamp until which new alarms of this alarm's scope
+     * (same type, project, deployment, container, service and alert rule)
+     * are suppressed, if it was silenced. The silence mutes re-fires; it
+     * does not change this alarm's own status. Not cleared when the silence
+     * expires — check against the current time, or compare to `fired_at` on
+     * a *new* alarm of the same scope to know a silence has lapsed.
      */
     silenced_until?: string | null;
     status: string;
@@ -1705,15 +1725,25 @@ export type AlarmResponse = {
 };
 
 /**
- * Re-export AlarmSummary for the OpenAPI schema.
+ * Counts of open (firing or acknowledged) alarms.
  */
 export type AlarmSummaryResponse = {
     acknowledged: number;
+    /**
+     * Open alarms split by age, so a stale backlog is distinguishable from
+     * new problems.
+     */
+    by_age: AlarmAgeBucketsResponse;
     by_type: {
         [key: string]: number;
     };
     critical: number;
     firing: number;
+    /**
+     * ISO-8601 UTC cut-off the counts are restricted to, when `since` was
+     * given.
+     */
+    since?: string | null;
     total_active: number;
     warning: number;
 };
@@ -4969,9 +4999,19 @@ export type BulkAlarmFilter = {
      */
     environment_id?: number | null;
     /**
+     * Only alarms that fired more than this long ago (`7d` clears a stale
+     * backlog without touching new alarms or silencing anything).
+     */
+    older_than?: string | null;
+    /**
      * Filter by severity: `info`, `warning`, or `critical`.
      */
     severity?: string | null;
+    /**
+     * Only alarms that fired within this long before now (`30m`, `24h`,
+     * `7d`, `2w`).
+     */
+    since?: string | null;
     /**
      * Filter by status: `firing` or `acknowledged`.
      */
@@ -37683,8 +37723,11 @@ export type Signal = {
  */
 export type SilenceAlarmRequest = {
     /**
-     * How long to mute this alarm (and future re-fires of the same
-     * type/scope) for, in hours. Must be between 1 and 168 (7 days).
+     * How long, in hours (1 to 168), to suppress new alarms of this alarm's
+     * scope: the same type, project, deployment, container, service and
+     * alert rule. The silence covers future re-fires of that scope, not
+     * only this alarm, and ends early if this alarm is resolved. To clear
+     * alarms without muting future ones, acknowledge or resolve them.
      */
     duration_hours: number;
 };
@@ -82734,6 +82777,16 @@ export type ListProjectAlarmsData = {
          */
         service_id?: number | null;
         /**
+         * Only alarms that fired within this long before now, as a number and a
+         * unit: `m`, `h`, `d` or `w` (e.g. `30m`, `24h`, `7d`).
+         */
+        since?: string | null;
+        /**
+         * Only alarms that fired more than this long ago (same format as
+         * `since`), e.g. `7d` for a stale backlog.
+         */
+        older_than?: string | null;
+        /**
          * Page number (1-based, default 1).
          */
         page?: number | null;
@@ -82746,6 +82799,10 @@ export type ListProjectAlarmsData = {
 };
 
 export type ListProjectAlarmsErrors = {
+    /**
+     * Invalid filter (alarm_type, status, severity, since or older_than)
+     */
+    400: unknown;
     /**
      * Unauthorized
      */
@@ -82821,11 +82878,21 @@ export type GetProjectAlarmsSummaryData = {
          */
         project_id: number;
     };
-    query?: never;
+    query?: {
+        /**
+         * Only count alarms that fired within this long before now, as a number
+         * and a unit: `m`, `h`, `d` or `w` (e.g. `24h`, `7d`).
+         */
+        since?: string | null;
+    };
     url: '/projects/{project_id}/alarms/summary';
 };
 
 export type GetProjectAlarmsSummaryErrors = {
+    /**
+     * Invalid since
+     */
+    400: unknown;
     /**
      * Unauthorized
      */
@@ -108722,6 +108789,16 @@ export type ListSystemAlarmsData = {
          */
         service_id?: number | null;
         /**
+         * Only alarms that fired within this long before now, as a number and a
+         * unit: `m`, `h`, `d` or `w` (e.g. `30m`, `24h`, `7d`).
+         */
+        since?: string | null;
+        /**
+         * Only alarms that fired more than this long ago (same format as
+         * `since`), e.g. `7d` for a stale backlog.
+         */
+        older_than?: string | null;
+        /**
          * Page number (1-based, default 1).
          */
         page?: number | null;
@@ -108734,6 +108811,10 @@ export type ListSystemAlarmsData = {
 };
 
 export type ListSystemAlarmsErrors = {
+    /**
+     * Invalid filter (alarm_type, status, severity, since or older_than)
+     */
+    400: unknown;
     /**
      * Unauthorized
      */
@@ -108799,11 +108880,21 @@ export type BulkUpdateSystemAlarmsResponse = BulkUpdateSystemAlarmsResponses[key
 export type GetSystemAlarmsSummaryData = {
     body?: never;
     path?: never;
-    query?: never;
+    query?: {
+        /**
+         * Only count alarms that fired within this long before now, as a number
+         * and a unit: `m`, `h`, `d` or `w` (e.g. `24h`, `7d`).
+         */
+        since?: string | null;
+    };
     url: '/system/alarms/summary';
 };
 
 export type GetSystemAlarmsSummaryErrors = {
+    /**
+     * Invalid since
+     */
+    400: unknown;
     /**
      * Unauthorized
      */
