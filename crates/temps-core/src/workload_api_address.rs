@@ -40,9 +40,9 @@ pub enum WorkloadApiAddressProblem {
 /// Where a container is told to call Temps.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkloadApiAddress {
-    /// The value of `TEMPS_API_URL`, with any user name and password in it
-    /// left out: this is shown to everyone who can read deployments, and
-    /// written to deploy logs and alarms.
+    /// The value of `TEMPS_API_URL`, with any user name, password, query
+    /// string and fragment in it left out: this is shown to everyone who can
+    /// read deployments, and written to deploy logs and alarms.
     pub api_url: String,
     /// Host and port a container connects to; `None` when the URL is invalid.
     pub endpoint: Option<(String, u16)>,
@@ -54,7 +54,7 @@ impl WorkloadApiAddress {
     /// none is set) and whether an operator set it.
     pub fn from_base_url(base_url: &str, configured: bool) -> Self {
         let base = base_url.trim().trim_end_matches('/');
-        let api_url = format!("{}/api", without_credentials(base));
+        let api_url = format!("{}/api", without_secrets(base));
         let endpoint = url::Url::parse(base).ok().and_then(|url| {
             if !matches!(url.scheme(), "http" | "https") {
                 return None;
@@ -124,26 +124,38 @@ impl WorkloadApiAddress {
     }
 }
 
-/// `base` without a user name and password.
+/// `base` as it may be shown: without a user name and password, and
+/// without a query string or fragment, which can carry a token as well.
 ///
 /// Whether a URL carries them is decided by the parser that also finds the
 /// host a container connects to, so the two never disagree (extra slashes
 /// after the scheme, for one, do not hide them). A value that parser cannot
-/// read keeps only what follows its last `@`.
-fn without_credentials(base: &str) -> String {
+/// read keeps only what comes before its first `?` or `#` and after the
+/// last `@` in that.
+fn without_secrets(base: &str) -> String {
     match url::Url::parse(base) {
         Ok(url) if url.has_host() => {
-            if url.username().is_empty() && url.password().is_none() {
+            let plain = url.username().is_empty()
+                && url.password().is_none()
+                && url.query().is_none()
+                && url.fragment().is_none();
+            if plain {
                 return base.to_string();
             }
             let mut shown = url;
+            shown.set_query(None);
+            shown.set_fragment(None);
             if shown.set_username("").is_ok() && shown.set_password(None).is_ok() {
                 return shown.as_str().trim_end_matches('/').to_string();
             }
-            after_last_at(base)
+            after_last_at(before_query(base))
         }
-        _ => after_last_at(base),
+        _ => after_last_at(before_query(base)),
     }
+}
+
+fn before_query(text: &str) -> &str {
+    text.split(['?', '#']).next().unwrap_or(text)
 }
 
 fn after_last_at(text: &str) -> String {
@@ -252,6 +264,23 @@ mod tests {
             (
                 "//admin:s3cret@temps.example.com/base",
                 "temps.example.com/base/api",
+            ),
+            // A query string or a fragment can carry a token too.
+            (
+                "https://temps.example.com/?token=s3cret",
+                "https://temps.example.com/api",
+            ),
+            (
+                "https://temps.example.com/base?token=s3cret#s3cret",
+                "https://temps.example.com/base/api",
+            ),
+            (
+                "https://admin:s3cret@temps.example.com#s3cret",
+                "https://temps.example.com/api",
+            ),
+            (
+                "admin:s3cret@temps.example.com?token=s3cret@x",
+                "temps.example.com/api",
             ),
             // An `@` later in the URL is not a credential.
             (
