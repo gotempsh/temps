@@ -3878,6 +3878,35 @@
         },
         "type": "object"
       },
+      "AlarmAgeBucketsResponse": {
+        "description": "Open (firing or acknowledged) alarms by how long ago they fired. The\nbuckets are disjoint and add up to `total_active`.",
+        "properties": {
+          "from_1d_to_7d": {
+            "description": "Fired between 24 hours and 7 days ago.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "last_24h": {
+            "description": "Fired less than 24 hours ago.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "older_than_7d": {
+            "description": "Fired 7 days ago or earlier.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "last_24h",
+          "from_1d_to_7d",
+          "older_than_7d"
+        ],
+        "type": "object"
+      },
       "AlarmListResponse": {
         "description": "Paginated list of alarms.",
         "properties": {
@@ -4000,7 +4029,7 @@
             "type": "string"
           },
           "silenced_until": {
-            "description": "ISO-8601 UTC timestamp this alarm (and future re-fires of the same\ntype/scope) are muted until, if currently silenced. Not cleared when\nthe silence expires — check against the current time, or compare to\n`fired_at` on a *new* alarm of the same scope to know a silence has\nlapsed.",
+            "description": "ISO-8601 UTC timestamp until which new alarms of this alarm's scope\n(same type, project, deployment, container, service and alert rule)\nare suppressed, if it was silenced. The silence mutes re-fires; it\ndoes not change this alarm's own status. Not cleared when the silence\nexpires — check against the current time, or compare to `fired_at` on\na *new* alarm of the same scope to know a silence has lapsed.",
             "type": [
               "string",
               "null"
@@ -4030,12 +4059,16 @@
         "type": "object"
       },
       "AlarmSummaryResponse": {
-        "description": "Re-export AlarmSummary for the OpenAPI schema.",
+        "description": "Counts of open (firing or acknowledged) alarms.",
         "properties": {
           "acknowledged": {
             "format": "int32",
             "minimum": 0,
             "type": "integer"
+          },
+          "by_age": {
+            "$ref": "#/components/schemas/AlarmAgeBucketsResponse",
+            "description": "Open alarms split by age, so a stale backlog is distinguishable from\nnew problems."
           },
           "by_type": {
             "additionalProperties": {
@@ -4058,6 +4091,13 @@
             "minimum": 0,
             "type": "integer"
           },
+          "since": {
+            "description": "ISO-8601 UTC cut-off the counts are restricted to, when `since` was\ngiven.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "total_active": {
             "format": "int32",
             "minimum": 0,
@@ -4075,7 +4115,8 @@
           "acknowledged",
           "critical",
           "warning",
-          "by_type"
+          "by_type",
+          "by_age"
         ],
         "type": "object"
       },
@@ -10653,8 +10694,22 @@
               "null"
             ]
           },
+          "older_than": {
+            "description": "Only alarms that fired more than this long ago (`7d` clears a stale\nbacklog without touching new alarms or silencing anything).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "severity": {
             "description": "Filter by severity: `info`, `warning`, or `critical`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "since": {
+            "description": "Only alarms that fired within this long before now (`30m`, `24h`,\n`7d`, `2w`).",
             "type": [
               "string",
               "null"
@@ -79779,7 +79834,7 @@
         "description": "Request body for `POST .../alarms/{alarm_id}/silence`.",
         "properties": {
           "duration_hours": {
-            "description": "How long to mute this alarm (and future re-fires of the same\ntype/scope) for, in hours. Must be between 1 and 168 (7 days).",
+            "description": "How long, in hours (1 to 168), to suppress new alarms of this alarm's\nscope: the same type, project, deployment, container, service and\nalert rule. The silence covers future re-fires of that scope, not\nonly this alarm, and ends early if this alarm is resolved. To clear\nalarms from the open backlog without muting future ones, resolve them\n(acknowledged alarms stay open).",
             "format": "int64",
             "type": "integer"
           }
@@ -158679,6 +158734,30 @@
             }
           },
           {
+            "description": "Only alarms that fired within this long before now, as a number and a\nunit: `m`, `h`, `d` or `w` (e.g. `30m`, `24h`, `7d`).",
+            "in": "query",
+            "name": "since",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "Only alarms that fired more than this long ago (same format as\n`since`), e.g. `7d` for a stale backlog.",
+            "in": "query",
+            "name": "older_than",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
             "description": "Page number (1-based, default 1).",
             "in": "query",
             "name": "page",
@@ -158717,6 +158796,9 @@
               }
             },
             "description": "Paginated list of alarms"
+          },
+          "400": {
+            "description": "Invalid filter (alarm_type, status, severity, since or older_than)"
           },
           "401": {
             "description": "Unauthorized"
@@ -158796,7 +158878,7 @@
             "bearer_auth": []
           }
         ],
-        "summary": "Acknowledge or resolve many alarms of a project at once — either the\nexplicit `alarm_ids` or every alarm matching `filter`.",
+        "summary": "Acknowledge or resolve many alarms of a project at once — either the\nexplicit `alarm_ids` or every alarm matching `filter`. A filter with\n`older_than` (and optionally `alarm_type`) clears a stale backlog without\nsilencing anything: alarms that fire later are raised and notified as\nusual.",
         "tags": [
           "Alarms"
         ]
@@ -158815,6 +158897,18 @@
               "format": "int32",
               "type": "integer"
             }
+          },
+          {
+            "description": "Only count alarms that fired within this long before now, as a number\nand a unit: `m`, `h`, `d` or `w` (e.g. `24h`, `7d`).",
+            "in": "query",
+            "name": "since",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
           }
         ],
         "responses": {
@@ -158827,6 +158921,9 @@
               }
             },
             "description": "Alarm summary counts"
+          },
+          "400": {
+            "description": "Invalid since"
           },
           "401": {
             "description": "Unauthorized"
@@ -158843,7 +158940,7 @@
             "bearer_auth": []
           }
         ],
-        "summary": "Get alarm counts by status/severity/type for a project (dashboard summary widget).",
+        "summary": "Get open alarm counts by status/severity/type/age for a project\n(dashboard summary widget), optionally only for alarms fired `since` ago.",
         "tags": [
           "Alarms"
         ]
@@ -159066,7 +159163,7 @@
             "bearer_auth": []
           }
         ],
-        "summary": "Silence an alarm (and future re-fires of the same type/scope) for a\nchosen duration, without permanently resolving it.",
+        "summary": "Silence an alarm's scope: for the chosen duration, new alarms of the same\ntype, project, deployment, container, service and alert rule are not\nraised or notified. This mutes future re-fires, not just this alarm, and\ndoes not resolve it. To clear alarms from the open backlog without muting\nnew ones, resolve them (`POST .../alarms/bulk` accepts `older_than`);\nacknowledged alarms stay open.",
         "tags": [
           "Alarms"
         ]
@@ -200518,6 +200615,30 @@
             }
           },
           {
+            "description": "Only alarms that fired within this long before now, as a number and a\nunit: `m`, `h`, `d` or `w` (e.g. `30m`, `24h`, `7d`).",
+            "in": "query",
+            "name": "since",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "Only alarms that fired more than this long ago (same format as\n`since`), e.g. `7d` for a stale backlog.",
+            "in": "query",
+            "name": "older_than",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
             "description": "Page number (1-based, default 1).",
             "in": "query",
             "name": "page",
@@ -200556,6 +200677,9 @@
               }
             },
             "description": "Paginated list of system alarms"
+          },
+          "400": {
+            "description": "Invalid filter (alarm_type, status, severity, since or older_than)"
           },
           "401": {
             "description": "Unauthorized"
@@ -200632,6 +200756,20 @@
     "/system/alarms/summary": {
       "get": {
         "operationId": "getSystemAlarmsSummary",
+        "parameters": [
+          {
+            "description": "Only count alarms that fired within this long before now, as a number\nand a unit: `m`, `h`, `d` or `w` (e.g. `24h`, `7d`).",
+            "in": "query",
+            "name": "since",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -200642,6 +200780,9 @@
               }
             },
             "description": "System alarm summary counts"
+          },
+          "400": {
+            "description": "Invalid since"
           },
           "401": {
             "description": "Unauthorized"
@@ -200658,7 +200799,7 @@
             "bearer_auth": []
           }
         ],
-        "summary": "Get alarm counts by status/severity/type for system alarms (dashboard summary widget).",
+        "summary": "Get open alarm counts by status/severity/type/age for system alarms\n(dashboard summary widget), optionally only for alarms fired `since` ago.",
         "tags": [
           "Alarms"
         ]
@@ -200841,7 +200982,7 @@
             "bearer_auth": []
           }
         ],
-        "summary": "Silence a system alarm (and future re-fires of the same type/scope) for a\nchosen duration, without permanently resolving it.",
+        "summary": "Silence a system alarm's scope: for the chosen duration, new alarms of the\nsame type and scope are not raised or notified. This mutes future\nre-fires, not just this alarm, and does not resolve it. To clear alarms\nfrom the open backlog without muting new ones, resolve them\n(`POST /system/alarms/bulk` accepts `older_than`); acknowledged alarms\nstay open.",
         "tags": [
           "Alarms"
         ]

@@ -19,6 +19,13 @@ import {
 } from '../../api/sdk.gen.js'
 import { endpoint, topGroup } from '../../lib/endpoint.js'
 
+/**
+ * A silence mutes the alarm's whole scope, not just the one alarm; say so
+ * wherever the duration is asked for.
+ */
+export const SILENCE_DURATION_HELP =
+  'Hours (1-168) to suppress new alarms of this scope (same type, deployment, container, service and rule), not only this alarm'
+
 export function registerAlarmsEndpoints(program: Command): void {
   const group = topGroup(program, 'alarms', "alarms")
 
@@ -43,10 +50,10 @@ export function registerAlarmsEndpoints(program: Command): void {
 
   endpoint(group, silenceAlarm, {
     name: "silence",
-    description: "Silence an alarm (and future re-fires of the same type/scope) for a chosen duration, without permanently..",
+    description: "Mute this alarm's scope: new alarms of the same type, deployment, container, service and rule are not raised or notified for the duration. To clear alarms without muting future ones, use `alarms resolve`",
     path: { project_id: 'project', alarm_id: 'int' },
     body: {
-      duration_hours: { kind: 'int!', help: "How long to mute this alarm (and future re-fires of the same type/scope) for, in hours" },
+      duration_hours: { kind: 'int!', help: SILENCE_DURATION_HELP },
     },
   })
 
@@ -71,10 +78,10 @@ export function registerAlarmsEndpoints(program: Command): void {
 
   endpoint(group, silenceSystemAlarm, {
     name: "system silence",
-    description: "Silence a system alarm (and future re-fires of the same type/scope) for a chosen duration, without..",
+    description: "Mute a system alarm's scope: new alarms of the same type and scope are not raised or notified for the duration. To clear alarms without muting future ones, use `alarms resolve --system`",
     path: { alarm_id: 'int' },
     body: {
-      duration_hours: { kind: 'int!', help: "How long to mute this alarm (and future re-fires of the same type/scope) for, in hours" },
+      duration_hours: { kind: 'int!', help: SILENCE_DURATION_HELP },
     },
   })
 }

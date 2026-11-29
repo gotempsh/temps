@@ -9610,7 +9610,10 @@ export const listProjectAlarms = <ThrowOnError extends boolean = false>(options:
 
 /**
  * Acknowledge or resolve many alarms of a project at once — either the
- * explicit `alarm_ids` or every alarm matching `filter`.
+ * explicit `alarm_ids` or every alarm matching `filter`. A filter with
+ * `older_than` (and optionally `alarm_type`) clears a stale backlog without
+ * silencing anything: alarms that fire later are raised and notified as
+ * usual.
  */
 export const bulkUpdateProjectAlarms = <ThrowOnError extends boolean = false>(options: Options<BulkUpdateProjectAlarmsData, ThrowOnError>): RequestResult<BulkUpdateProjectAlarmsResponses, BulkUpdateProjectAlarmsErrors, ThrowOnError> => (options.client ?? client).post<BulkUpdateProjectAlarmsResponses, BulkUpdateProjectAlarmsErrors, ThrowOnError>({
     security: [{ scheme: 'bearer', type: 'http' }],
@@ -9623,7 +9626,8 @@ export const bulkUpdateProjectAlarms = <ThrowOnError extends boolean = false>(op
 });
 
 /**
- * Get alarm counts by status/severity/type for a project (dashboard summary widget).
+ * Get open alarm counts by status/severity/type/age for a project
+ * (dashboard summary widget), optionally only for alarms fired `since` ago.
  */
 export const getProjectAlarmsSummary = <ThrowOnError extends boolean = false>(options: Options<GetProjectAlarmsSummaryData, ThrowOnError>): RequestResult<GetProjectAlarmsSummaryResponses, GetProjectAlarmsSummaryErrors, ThrowOnError> => (options.client ?? client).get<GetProjectAlarmsSummaryResponses, GetProjectAlarmsSummaryErrors, ThrowOnError>({
     security: [{ scheme: 'bearer', type: 'http' }],
@@ -9660,8 +9664,12 @@ export const unsilenceAlarm = <ThrowOnError extends boolean = false>(options: Op
 });
 
 /**
- * Silence an alarm (and future re-fires of the same type/scope) for a
- * chosen duration, without permanently resolving it.
+ * Silence an alarm's scope: for the chosen duration, new alarms of the same
+ * type, project, deployment, container, service and alert rule are not
+ * raised or notified. This mutes future re-fires, not just this alarm, and
+ * does not resolve it. To clear alarms from the open backlog without muting
+ * new ones, resolve them (`POST .../alarms/bulk` accepts `older_than`);
+ * acknowledged alarms stay open.
  */
 export const silenceAlarm = <ThrowOnError extends boolean = false>(options: Options<SilenceAlarmData, ThrowOnError>): RequestResult<SilenceAlarmResponses, SilenceAlarmErrors, ThrowOnError> => (options.client ?? client).post<SilenceAlarmResponses, SilenceAlarmErrors, ThrowOnError>({
     security: [{ scheme: 'bearer', type: 'http' }],
@@ -15924,7 +15932,8 @@ export const bulkUpdateSystemAlarms = <ThrowOnError extends boolean = false>(opt
 });
 
 /**
- * Get alarm counts by status/severity/type for system alarms (dashboard summary widget).
+ * Get open alarm counts by status/severity/type/age for system alarms
+ * (dashboard summary widget), optionally only for alarms fired `since` ago.
  */
 export const getSystemAlarmsSummary = <ThrowOnError extends boolean = false>(options?: Options<GetSystemAlarmsSummaryData, ThrowOnError>): RequestResult<GetSystemAlarmsSummaryResponses, GetSystemAlarmsSummaryErrors, ThrowOnError> => (options?.client ?? client).get<GetSystemAlarmsSummaryResponses, GetSystemAlarmsSummaryErrors, ThrowOnError>({
     security: [{ scheme: 'bearer', type: 'http' }],
@@ -15960,8 +15969,12 @@ export const unsilenceSystemAlarm = <ThrowOnError extends boolean = false>(optio
 });
 
 /**
- * Silence a system alarm (and future re-fires of the same type/scope) for a
- * chosen duration, without permanently resolving it.
+ * Silence a system alarm's scope: for the chosen duration, new alarms of the
+ * same type and scope are not raised or notified. This mutes future
+ * re-fires, not just this alarm, and does not resolve it. To clear alarms
+ * from the open backlog without muting new ones, resolve them
+ * (`POST /system/alarms/bulk` accepts `older_than`); acknowledged alarms
+ * stay open.
  */
 export const silenceSystemAlarm = <ThrowOnError extends boolean = false>(options: Options<SilenceSystemAlarmData, ThrowOnError>): RequestResult<SilenceSystemAlarmResponses, SilenceSystemAlarmErrors, ThrowOnError> => (options.client ?? client).post<SilenceSystemAlarmResponses, SilenceSystemAlarmErrors, ThrowOnError>({
     security: [{ scheme: 'bearer', type: 'http' }],

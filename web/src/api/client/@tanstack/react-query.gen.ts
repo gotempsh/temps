@@ -18917,7 +18917,10 @@ export const listProjectAlarmsInfiniteOptions = (options: Options<ListProjectAla
 
 /**
  * Acknowledge or resolve many alarms of a project at once — either the
- * explicit `alarm_ids` or every alarm matching `filter`.
+ * explicit `alarm_ids` or every alarm matching `filter`. A filter with
+ * `older_than` (and optionally `alarm_type`) clears a stale backlog without
+ * silencing anything: alarms that fire later are raised and notified as
+ * usual.
  */
 export const bulkUpdateProjectAlarmsMutation = (options?: Partial<Options<BulkUpdateProjectAlarmsData>>): UseMutationOptions<BulkUpdateProjectAlarmsResponse, DefaultError, Options<BulkUpdateProjectAlarmsData>> => {
     const mutationOptions: UseMutationOptions<BulkUpdateProjectAlarmsResponse, DefaultError, Options<BulkUpdateProjectAlarmsData>> = {
@@ -18936,7 +18939,8 @@ export const bulkUpdateProjectAlarmsMutation = (options?: Partial<Options<BulkUp
 export const getProjectAlarmsSummaryQueryKey = (options: Options<GetProjectAlarmsSummaryData>) => createQueryKey('getProjectAlarmsSummary', options);
 
 /**
- * Get alarm counts by status/severity/type for a project (dashboard summary widget).
+ * Get open alarm counts by status/severity/type/age for a project
+ * (dashboard summary widget), optionally only for alarms fired `since` ago.
  */
 export const getProjectAlarmsSummaryOptions = (options: Options<GetProjectAlarmsSummaryData>) => queryOptions<GetProjectAlarmsSummaryResponse, DefaultError, GetProjectAlarmsSummaryResponse, ReturnType<typeof getProjectAlarmsSummaryQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -19004,8 +19008,12 @@ export const unsilenceAlarmMutation = (options?: Partial<Options<UnsilenceAlarmD
 };
 
 /**
- * Silence an alarm (and future re-fires of the same type/scope) for a
- * chosen duration, without permanently resolving it.
+ * Silence an alarm's scope: for the chosen duration, new alarms of the same
+ * type, project, deployment, container, service and alert rule are not
+ * raised or notified. This mutes future re-fires, not just this alarm, and
+ * does not resolve it. To clear alarms from the open backlog without muting
+ * new ones, resolve them (`POST .../alarms/bulk` accepts `older_than`);
+ * acknowledged alarms stay open.
  */
 export const silenceAlarmMutation = (options?: Partial<Options<SilenceAlarmData>>): UseMutationOptions<unknown, DefaultError, Options<SilenceAlarmData>> => {
     const mutationOptions: UseMutationOptions<unknown, DefaultError, Options<SilenceAlarmData>> = {
@@ -31478,7 +31486,8 @@ export const bulkUpdateSystemAlarmsMutation = (options?: Partial<Options<BulkUpd
 export const getSystemAlarmsSummaryQueryKey = (options?: Options<GetSystemAlarmsSummaryData>) => createQueryKey('getSystemAlarmsSummary', options);
 
 /**
- * Get alarm counts by status/severity/type for system alarms (dashboard summary widget).
+ * Get open alarm counts by status/severity/type/age for system alarms
+ * (dashboard summary widget), optionally only for alarms fired `since` ago.
  */
 export const getSystemAlarmsSummaryOptions = (options?: Options<GetSystemAlarmsSummaryData>) => queryOptions<GetSystemAlarmsSummaryResponse, DefaultError, GetSystemAlarmsSummaryResponse, ReturnType<typeof getSystemAlarmsSummaryQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -31545,8 +31554,12 @@ export const unsilenceSystemAlarmMutation = (options?: Partial<Options<Unsilence
 };
 
 /**
- * Silence a system alarm (and future re-fires of the same type/scope) for a
- * chosen duration, without permanently resolving it.
+ * Silence a system alarm's scope: for the chosen duration, new alarms of the
+ * same type and scope are not raised or notified. This mutes future
+ * re-fires, not just this alarm, and does not resolve it. To clear alarms
+ * from the open backlog without muting new ones, resolve them
+ * (`POST /system/alarms/bulk` accepts `older_than`); acknowledged alarms
+ * stay open.
  */
 export const silenceSystemAlarmMutation = (options?: Partial<Options<SilenceSystemAlarmData>>): UseMutationOptions<unknown, DefaultError, Options<SilenceSystemAlarmData>> => {
     const mutationOptions: UseMutationOptions<unknown, DefaultError, Options<SilenceSystemAlarmData>> = {
