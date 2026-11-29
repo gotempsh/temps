@@ -29735,6 +29735,12 @@ export type ProjectResponse = {
      */
     image_retention_hours?: number | null;
     /**
+     * Whether this service runs a plugin, or was created to run one and has
+     * not been deployed yet. Temps reaches a plugin inside its container; the
+     * service's own address is not one people open.
+     */
+    is_plugin: boolean;
+    /**
      * Authoritative repository visibility. A missing connection alone does
      * not imply that an incompletely configured repository is public.
      */

@@ -63085,6 +63085,11 @@
               "null"
             ]
           },
+          "is_plugin": {
+            "description": "Whether this service runs a plugin, or was created to run one and has\nnot been deployed yet. Temps reaches a plugin inside its container; the\nservice's own address is not one people open.",
+            "example": false,
+            "type": "boolean"
+          },
           "is_public_repo": {
             "description": "Authoritative repository visibility. A missing connection alone does\nnot imply that an incompletely configured repository is public.",
             "type": "boolean"
@@ -63235,6 +63240,7 @@
           "project_type",
           "created_at",
           "updated_at",
+          "is_plugin",
           "is_public_repo",
           "deployment_config",
           "attack_mode",
