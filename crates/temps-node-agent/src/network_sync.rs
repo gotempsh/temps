@@ -2263,6 +2263,19 @@ async fn apply(
         slots,
     )
     .await;
+    // Containers query the resolver on the bridge gateway, i.e. the host
+    // itself, so a default-drop INPUT policy would cut them off from all DNS
+    // while the resolver looks healthy from the host.
+    if payload.cluster_dns_enabled {
+        if let IpAddr::V4(gateway) = bridge_address {
+            ensure_worker_resolver_access(
+                &manager.config().bridge_name,
+                alloc_for_docker.compute_cidr,
+                gateway,
+            )
+            .await;
+        }
+    }
 
     // Re-inject per-peer routes inside every overlay-attached
     // container's netns. The routes don't survive a container netns
@@ -2585,6 +2598,56 @@ fn publish_resolver_address(
     match overlay_bridge_address.write() {
         Ok(mut slot) => *slot = address,
         Err(poisoned) => *poisoned.into_inner() = address,
+    }
+}
+
+/// Keep the host firewall open for DNS from this node's bridge to its
+/// resolver (see `temps_network::resolver_access`). Reads the firewall at
+/// most every `RESOLVER_ACCESS_RECHECK`; a failure is logged once until it
+/// changes or clears.
+async fn ensure_worker_resolver_access(bridge: &str, subnet: Ipv4Net, gateway: std::net::Ipv4Addr) {
+    use temps_network::resolver_access::{ResolverAccess, ResolverAccessGuard};
+    static STATE: tokio::sync::Mutex<(ResolverAccessGuard, Option<String>)> =
+        tokio::sync::Mutex::const_new((ResolverAccessGuard::new(), None));
+
+    let access = match ResolverAccess::new(bridge, subnet, gateway) {
+        Ok(access) => access,
+        Err(error) => {
+            warn!(bridge, subnet = %subnet, gateway = %gateway, error = %error, "Cannot describe the overlay bridge for the DNS resolver firewall rule");
+            return;
+        }
+    };
+    let mut state = STATE.lock().await;
+    let (guard, last_failure) = &mut *state;
+    let Some(report) = guard.ensure(&access).await else {
+        return;
+    };
+    if !report.changed.is_empty() {
+        info!(bridge, subnet = %subnet, gateway = %gateway, backends = ?report.changed, "Allowed container DNS to the node resolver through the host firewall");
+    }
+    let failure = (!report.failed.is_empty()).then(|| {
+        report
+            .failed
+            .iter()
+            .map(|(backend, reason)| format!("{backend}: {reason}"))
+            .collect::<Vec<_>>()
+            .join("; ")
+    });
+    if failure != *last_failure {
+        match &failure {
+            Some(reason) => warn!(
+                bridge,
+                gateway = %gateway,
+                reason = %reason,
+                manual_rule = %access.manual_rule_hint(),
+                "Could not install the host firewall rule that lets containers reach the node DNS resolver; \
+                 on a host whose firewall drops inbound traffic, containers here cannot resolve names"
+            ),
+            None => {
+                info!(bridge, gateway = %gateway, "Host firewall rule for container DNS is in place again")
+            }
+        }
+        *last_failure = failure;
     }
 }
 

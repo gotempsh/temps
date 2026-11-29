@@ -80,6 +80,7 @@ pub mod readiness;
 pub mod remote;
 pub mod replica_aware;
 pub mod resolver_coverage;
+pub mod resolver_reachability;
 pub mod s3_static_deployer;
 pub mod static_deployer;
 pub mod static_ingestion;
