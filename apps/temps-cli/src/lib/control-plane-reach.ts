@@ -22,15 +22,17 @@ export interface ControlPlaneReach {
 }
 
 /**
- * The block a finished deploy ends with when the app cannot reach Temps.
- * Empty when it can, and when Temps has not been able to check yet.
+ * The block a finished deploy ends with when deployed containers cannot
+ * reach Temps. It is what the instance reports for every app, not a check of
+ * the one just deployed. Empty when they can, and when Temps has not been
+ * able to check yet.
  */
 export function controlPlaneReachWarningLines(
   status: ControlPlaneReach | null | undefined,
   webUrl?: string | null,
 ): string[] {
   if (!status || status.state !== 'not_reachable') return []
-  const lines = ['⚠ This app cannot reach Temps from inside its container:', `  ${status.reason}`]
+  const lines = ['⚠ Deployed containers cannot reach this Temps instance:', `  ${status.reason}`]
   if (status.fix) lines.push(`    • ${status.fix}`)
   if (webUrl && status.setup_path) {
     lines.push(`    • Settings: ${webUrl.replace(/\/+$/, '')}${status.setup_path}`)

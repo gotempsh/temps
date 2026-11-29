@@ -364,6 +364,24 @@ async fn one_failed_connection_is_not_an_alarm_and_two_in_a_row_are() {
 }
 
 #[tokio::test]
+async fn a_failure_of_the_previous_address_does_not_count_against_a_new_one() {
+    let f = fixture(GOOD, true, refused("shop-1"));
+    assert!(f.reach.check_once().await);
+
+    f.url.set("https://other.example.com", true);
+    assert!(f.reach.check_once().await);
+    assert!(
+        f.alarm.raised.lock().unwrap().is_empty(),
+        "the new address has failed once"
+    );
+
+    assert!(f.reach.check_once().await);
+    let raised = f.alarm.raised.lock().unwrap().clone();
+    assert_eq!(raised.len(), 1, "{raised:?}");
+    assert_eq!(raised[0].2["api_url"], "https://other.example.com/api");
+}
+
+#[tokio::test]
 async fn a_success_between_failures_starts_the_count_again() {
     let f = fixture(GOOD, true, refused("shop-1"));
     assert!(f.reach.check_once().await);

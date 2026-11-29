@@ -20,7 +20,7 @@ const unset: ControlPlaneReach = {
 describe('controlPlaneReachWarningLines', () => {
   test('says what is wrong, what to do and where', () => {
     expect(controlPlaneReachWarningLines(unset, 'https://temps.example.com/')).toEqual([
-      '⚠ This app cannot reach Temps from inside its container:',
+      '⚠ Deployed containers cannot reach this Temps instance:',
       `  ${unset.reason}`,
       `    • ${unset.fix}`,
       '    • Settings: https://temps.example.com/settings',

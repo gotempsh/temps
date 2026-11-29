@@ -57,8 +57,18 @@ test('names for this machine are recognised, and look-alikes are not', () => {
     'notlocalho.st',
     '10.0.0.5',
     'temps.example.com',
+    '203-0-113-42.sslip.io',
+    'app.192.168.1.20.nip.io',
   ]) {
     expect(namesThisMachine(host)).toBe(false)
+  }
+  for (const host of [
+    '127-0-0-1.sslip.io',
+    'app.127-0-0-1.sslip.io',
+    '127.0.0.1.nip.io',
+    '0-0-0-0.sslip.io',
+  ]) {
+    expect(namesThisMachine(host)).toBe(true)
   }
 })
 

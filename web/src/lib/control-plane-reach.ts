@@ -56,11 +56,24 @@ export function namesThisMachine(host: string): boolean {
     .replace(/^\[|\]$/g, '')
     .replace(/\.$/, '')
     .toLowerCase()
-  if (name === '::1' || name === '0.0.0.0' || name === '::') return true
-  if (/^127(\.\d{1,3}){3}$/.test(name)) return true
-  return ['localhost', 'localho.st'].some(
-    (base) => name === base || name.endsWith(`.${base}`)
-  )
+  if (name === '::1' || name === '::') return true
+  if (isThisMachineIpv4(name)) return true
+  if (
+    ['localhost', 'localho.st'].some(
+      (base) => name === base || name.endsWith(`.${base}`)
+    )
+  ) {
+    return true
+  }
+  // A wildcard DNS name answers with the address written in it:
+  // `127-0-0-1.sslip.io` is 127.0.0.1, the name a local install is set up with.
+  const wildcard =
+    /(?:^|\.)(\d{1,3}(?:[-.]\d{1,3}){3})\.(?:sslip|nip)\.io$/.exec(name)
+  return wildcard ? isThisMachineIpv4(wildcard[1].replace(/-/g, '.')) : false
+}
+
+function isThisMachineIpv4(address: string): boolean {
+  return address === '0.0.0.0' || /^127(\.\d{1,3}){3}$/.test(address)
 }
 
 /**

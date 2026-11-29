@@ -366,6 +366,12 @@ impl ControlPlaneReach {
                 return false;
             }
         };
+        // A failure counted against another address says nothing about
+        // this one.
+        let changed = (self.last.read().await.as_ref()).is_some_and(|last| last.address != address);
+        if changed {
+            *self.failures.write().await = 0;
+        }
         let finding = self.observe(&address).await;
         let failing = self.apply(&address, &finding).await;
         *self.last.write().await = Some(Observed {

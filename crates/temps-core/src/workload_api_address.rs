@@ -124,22 +124,32 @@ impl WorkloadApiAddress {
     }
 }
 
-/// `base` without the user name and password of its authority
-/// (`https://user:secret@host` becomes `https://host`).
+/// `base` without a user name and password.
+///
+/// Whether a URL carries them is decided by the parser that also finds the
+/// host a container connects to, so the two never disagree (extra slashes
+/// after the scheme, for one, do not hide them). A value that parser cannot
+/// read keeps only what follows its last `@`.
 fn without_credentials(base: &str) -> String {
-    let (scheme, rest) = match base.split_once("://") {
-        Some((scheme, rest)) => (Some(scheme), rest),
-        None => (None, base),
-    };
-    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let (authority, tail) = rest.split_at(authority_end);
-    let host = authority
-        .rsplit_once('@')
-        .map_or(authority, |(_, host)| host);
-    match scheme {
-        Some(scheme) => format!("{scheme}://{host}{tail}"),
-        None => format!("{host}{tail}"),
+    match url::Url::parse(base) {
+        Ok(url) if url.has_host() => {
+            if url.username().is_empty() && url.password().is_none() {
+                return base.to_string();
+            }
+            let mut shown = url;
+            if shown.set_username("").is_ok() && shown.set_password(None).is_ok() {
+                return shown.as_str().trim_end_matches('/').to_string();
+            }
+            after_last_at(base)
+        }
+        _ => after_last_at(base),
     }
+}
+
+fn after_last_at(text: &str) -> String {
+    text.rsplit_once('@')
+        .map_or(text, |(_, rest)| rest)
+        .to_string()
 }
 
 /// Whether `host` only ever means the machine a request starts on.
@@ -148,9 +158,31 @@ fn names_this_machine(host: &str) -> bool {
     if let Ok(ip) = host.parse::<IpAddr>() {
         return ip.is_loopback() || ip.is_unspecified();
     }
-    ["localhost", "localho.st"]
+    if ["localhost", "localho.st"]
         .iter()
         .any(|base| host == *base || host.ends_with(&format!(".{base}")))
+    {
+        return true;
+    }
+    address_in_name(&host).is_some_and(|ip| ip.is_loopback() || ip.is_unspecified())
+}
+
+/// The IPv4 address a wildcard DNS name answers with: `127-0-0-1.sslip.io`
+/// and `app.127.0.0.1.nip.io` both resolve to `127.0.0.1`. A local install
+/// is set up with such a name.
+fn address_in_name(host: &str) -> Option<std::net::Ipv4Addr> {
+    let name = [".sslip.io", ".nip.io"]
+        .iter()
+        .find_map(|suffix| host.strip_suffix(suffix))?;
+    let labels: Vec<&str> = name.split('.').collect();
+    let dashed = labels.last()?.replace('-', ".");
+    if let Ok(ip) = dashed.parse() {
+        return Some(ip);
+    }
+    labels
+        .len()
+        .checked_sub(4)
+        .and_then(|start| labels[start..].join(".").parse().ok())
 }
 
 #[cfg(test)]
@@ -194,6 +226,19 @@ mod tests {
                 "https://temps.example.com/api",
             ),
             ("admin:s3cret@temps.example.com", "temps.example.com/api"),
+            // Extra slashes after the scheme still name a user to the parser.
+            (
+                "https:////admin:s3cret@temps.example.com",
+                "https://temps.example.com/api",
+            ),
+            (
+                "https://admin:p@s3cret@temps.example.com",
+                "https://temps.example.com/api",
+            ),
+            (
+                "//admin:s3cret@temps.example.com/base",
+                "temps.example.com/base/api",
+            ),
             // An `@` later in the URL is not a credential.
             (
                 "https://temps.example.com/base@path",
@@ -247,6 +292,11 @@ mod tests {
             "http://0.0.0.0:8080",
             "https://console.localho.st",
             "http://app.localhost",
+            // The name a local install is set up with resolves to loopback.
+            "http://127-0-0-1.sslip.io",
+            "http://app.127-0-0-1.sslip.io:8080",
+            "http://127.0.0.1.nip.io",
+            "http://0-0-0-0.sslip.io",
         ] {
             assert_eq!(
                 problem(base, true),
@@ -259,6 +309,9 @@ mod tests {
             "https://localhost.example.com",
             "https://notlocalho.st",
             "http://10.0.0.5",
+            "http://203-0-113-42.sslip.io",
+            "http://app.192.168.1.20.nip.io",
+            "http://console.sslip.io",
         ] {
             assert_eq!(problem(base, true), None, "{base}");
         }
