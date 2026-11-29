@@ -92,6 +92,68 @@ describe('deployment watcher HTTP polling', () => {
   }
 })
 
+/** What the watcher wrote once the deployment `body` describes was over. */
+async function summary(body: object, plugin: boolean): Promise<string> {
+  const server = Bun.serve({
+    port: 0,
+    hostname: '127.0.0.1',
+    fetch(request) {
+      return new URL(request.url).pathname.endsWith('/jobs')
+        ? Response.json({ jobs: [] })
+        : Response.json(body)
+    },
+  })
+  const output = new PassThrough()
+  let written = ''
+  output.on('data', (chunk) => { written += String(chunk) })
+  let instance: ReturnType<typeof render> | undefined
+  try {
+    await new Promise((resolve) => {
+      instance = render(<DeploymentWatcher projectId={7} deploymentId={42} projectName="reports"
+        plugin={plugin} timeoutSecs={4} apiUrl={`http://127.0.0.1:${server.port}/api`}
+        apiKey="test-token" onComplete={resolve} />,
+      { stdout: output as unknown as NodeJS.WriteStream, stderr: output as unknown as NodeJS.WriteStream, stdin: new PassThrough() as unknown as NodeJS.ReadStream, exitOnCtrlC: false, patchConsole: false })
+    })
+    // The summary is drawn with the render that follows the result.
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    return written
+  } finally {
+    instance?.unmount()
+    server.stop(true)
+    output.destroy()
+  }
+}
+
+describe('what a finished deployment says about its address', () => {
+  const live = {
+    id: 42,
+    status: 'completed',
+    url: 'http://reports-1.example.test',
+    reachability_warning: {
+      environment_id: 9,
+      environment: 'reports-production',
+      headline: 'Make reports-production reachable',
+      reason: 'reports-production.example.test only resolves on this computer.',
+      fixes: [{ kind: 'add_domain', label: 'Add a domain to this environment' }],
+    },
+  }
+
+  test('a service says where it answers', async () => {
+    const written = await summary(live, false)
+    expect(written).toContain('URL: ')
+    expect(written).toContain('http://reports-1.example.test')
+    expect(written).toContain('only resolves on this computer')
+  })
+
+  test('a plugin is reached through Temps, so its own address is not offered', async () => {
+    const written = await summary(live, true)
+    expect(written).toContain('Deployment completed successfully')
+    expect(written).not.toContain('URL: ')
+    expect(written).not.toContain('reports-1.example.test')
+    expect(written).not.toContain('only resolves on this computer')
+  })
+})
+
 describe('formatDuration', () => {
   test('reads the ISO 8601 timestamps the API sends', () => {
     expect(formatDuration('2026-11-25T10:00:00Z', '2026-11-25T10:01:05.250Z')).toBe('1m 5s')

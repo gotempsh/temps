@@ -396,6 +396,21 @@ pub(super) fn apply_deployment_owned_variables(
     }
 }
 
+/// Give a deployment the secret it shares with the plugin host, should its
+/// service be added as a plugin. The secret belongs to this deployment alone
+/// (see `temps_core::plugin_secret`), and a value a tenant set under the same
+/// name is replaced.
+pub(super) fn apply_plugin_secret(
+    resolved: &mut HashMap<String, String>,
+    encryption: &EncryptionService,
+    deployment_id: i32,
+) {
+    resolved.insert(
+        temps_core::PLUGIN_SECRET_ENV.to_string(),
+        temps_core::plugin_service_secret(encryption, deployment_id),
+    );
+}
+
 /// Resolves the full environment-variable map for a `(project, environment,
 /// deployment)`. Holds the six services the resolution needs; cheap to clone
 /// (every field is an `Arc`).
@@ -709,6 +724,8 @@ impl DeploymentEnvResolver {
                 );
             }
         }
+
+        apply_plugin_secret(&mut env_vars_map, &self.encryption_service, deployment.id);
 
         // 4. Get or create deployment token for API access
         // This provides TEMPS_API_URL and TEMPS_API_TOKEN environment variables
@@ -1256,6 +1273,29 @@ services:
 
         assert_eq!(resolved.get("DATABASE_A"), Some(&"postgres-a".to_string()));
         assert_eq!(resolved.get("DATABASE_B"), Some(&"postgres-b".to_string()));
+    }
+
+    #[test]
+    fn each_deployment_is_given_its_own_plugin_secret() {
+        let encryption = temps_core::EncryptionService::new(&"7a".repeat(32)).expect("a key");
+        let mut approved = HashMap::from([(
+            "TEMPS_PLUGIN_SECRET".to_string(),
+            "set-by-the-tenant".to_string(),
+        )]);
+        let mut update = HashMap::new();
+
+        super::apply_plugin_secret(&mut approved, &encryption, 41);
+        super::apply_plugin_secret(&mut update, &encryption, 42);
+
+        assert_eq!(
+            approved.get("TEMPS_PLUGIN_SECRET"),
+            Some(&temps_core::plugin_service_secret(&encryption, 41))
+        );
+        assert_ne!(
+            approved.get("TEMPS_PLUGIN_SECRET"),
+            update.get("TEMPS_PLUGIN_SECRET"),
+            "a new build does not hold the secret of the one before it"
+        );
     }
 
     #[test]

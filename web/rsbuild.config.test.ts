@@ -4,9 +4,10 @@
 import { describe, expect, it } from 'bun:test'
 import { readFileSync } from 'node:fs'
 
-import {
+import config, {
   consoleSocketProxy,
   deriveConsoleTarget,
+  devServerCors,
   htmlTemplatePath,
   isApiHttpRequest,
   isApiWebSocket,
@@ -165,5 +166,22 @@ describe('consoleSocketProxy', () => {
     const target = 'https://console.example.test'
     expect(socketHeaders(target, 'https://other.example.test')).toEqual({})
     expect(socketHeaders(target, undefined)).toEqual({})
+  })
+})
+
+describe('dev server cross-origin rules', () => {
+  it('passes a preflight on to the API instead of answering it', () => {
+    // A plugin page's origin is `null`: the dev server allows local origins
+    // only, so an answer of its own refused the page's calls to its plugin.
+    expect(devServerCors.preflightContinue).toBe(true)
+    expect(devServerCors.origin.test('null')).toBe(false)
+    expect(config.server?.cors).toBe(devServerCors)
+  })
+
+  it('still allows the console itself on a local address', () => {
+    for (const origin of ['http://localhost:3000', 'http://127.0.0.1:3000']) {
+      expect(devServerCors.origin.test(origin)).toBe(true)
+    }
+    expect(devServerCors.origin.test('https://example.test')).toBe(false)
   })
 })

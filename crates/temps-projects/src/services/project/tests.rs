@@ -1329,6 +1329,123 @@ async fn connected_projects_report_the_provider_they_are_linked_to() {
     assert_eq!(after_write_unconnected.git_provider_type, None);
 }
 
+/// The console marks a service that runs a plugin, so it is not taken for an
+/// ordinary one. The answer comes with the project in the same query, for a
+/// service whose container answered as a plugin and for one set aside for a
+/// plugin before its first deployment.
+#[tokio::test]
+async fn a_service_that_runs_a_plugin_is_marked_as_one() {
+    use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+
+    let Ok(test_db) = TestDatabase::with_migrations().await else {
+        eprintln!("Test database unavailable, skipping");
+        return;
+    };
+    let db = test_db.db.clone();
+    let service = create_test_services(db.clone(), Arc::new(MockJobQueue::new())).await;
+
+    let mut ids = Vec::new();
+    for slug in ["ordinary", "set-aside", "running", "removed"] {
+        let project = temps_entities::projects::ActiveModel {
+            name: Set(slug.to_string()),
+            slug: Set(slug.to_string()),
+            repo_name: Set("image".to_string()),
+            repo_owner: Set("owner".to_string()),
+            preset: Set(Preset::NextJs),
+            main_branch: Set("main".to_string()),
+            directory: Set("/".to_string()),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .unwrap();
+        ids.push(project.id);
+    }
+    let [ordinary, set_aside, running, removed] = ids[..] else {
+        panic!("four projects were inserted");
+    };
+
+    db.execute(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "INSERT INTO plugin_service_reservations (project_id) VALUES ($1)",
+        [set_aside.into()],
+    ))
+    .await
+    .unwrap();
+    // Two actors on the running service: the marker must not return it twice.
+    for (name, project_id, active) in [
+        ("notes", running, true),
+        ("notes-again", running, true),
+        ("gone", removed, false),
+    ] {
+        db.execute(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO external_plugin_actors \
+             (id, plugin_name, binary_sha256, source_identity, active, isolation, project_id) \
+             VALUES (gen_random_uuid(), $1, '', $2, $3, 'service', $4)",
+            [
+                name.into(),
+                format!("service:{name}").into(),
+                active.into(),
+                project_id.into(),
+            ],
+        ))
+        .await
+        .unwrap();
+    }
+
+    assert!(!service.get_project(ordinary).await.unwrap().is_plugin);
+    assert!(service.get_project(set_aside).await.unwrap().is_plugin);
+    assert!(service.get_project(running).await.unwrap().is_plugin);
+    assert!(
+        !service.get_project(removed).await.unwrap().is_plugin,
+        "once the plugin is removed its service is an ordinary one again"
+    );
+    assert!(
+        service
+            .get_project_by_slug("running")
+            .await
+            .unwrap()
+            .is_plugin
+    );
+
+    let (listed, total) = service
+        .get_projects_paginated_excluding_search(1, 100, &[], None)
+        .await
+        .unwrap();
+    let marked: Vec<i32> = listed
+        .iter()
+        .filter(|project| project.is_plugin)
+        .map(|project| project.id)
+        .collect();
+    assert_eq!(marked.len(), 2, "each plugin service is listed once");
+    assert!(marked.contains(&set_aside) && marked.contains(&running));
+    assert_eq!(total, listed.len() as i64, "the marker adds no rows");
+
+    // A write answers with the marker too.
+    let after_write = service
+        .set_allow_alternate_sources(
+            running,
+            true,
+            temps_core::docker_socket_grant::DeployCaller::default(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        after_write.is_plugin,
+        "an update response must not turn a plugin's service into an ordinary one"
+    );
+    let after_write_ordinary = service
+        .set_allow_alternate_sources(
+            ordinary,
+            true,
+            temps_core::docker_socket_grant::DeployCaller::default(),
+        )
+        .await
+        .unwrap();
+    assert!(!after_write_ordinary.is_plugin);
+}
+
 #[tokio::test]
 async fn test_update_project_emits_event() {
     // Setup test database

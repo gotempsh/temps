@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { expect, test } from '@playwright/test'
+import { emptyShellBody } from '../fixtures'
 
 const managedVariables = [
   {
@@ -44,7 +45,7 @@ test('renders backend-managed and selected-database variables without a false em
   await page.route('**/api/**', async (route) => {
     const url = new URL(route.request().url())
     const path = url.pathname.replace(/^\/api/, '')
-    let body: unknown = []
+    let body: unknown = emptyShellBody(url) ?? []
 
     if (path === '/user/me') {
       body = {

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { cn } from '@/lib/utils'
+import { Puzzle } from 'lucide-react'
 import { useState } from 'react'
 import { projectCardMediaSources } from './project-card-media'
 
@@ -17,6 +18,11 @@ interface ProjectCardMediaProps {
   fallbackClassName?: string
   /** The name is already written beside the image, so do not announce it twice. */
   decorative?: boolean
+  /**
+   * The service runs a plugin. Its address answers Temps only, so no favicon
+   * or screenshot is asked of it; a plugin mark stands in for the image.
+   */
+  plugin?: boolean | null
 }
 
 export function ProjectCardMedia({
@@ -28,18 +34,22 @@ export function ProjectCardMedia({
   logoClassName,
   fallbackClassName,
   decorative,
+  plugin,
 }: ProjectCardMediaProps) {
+  const fromDeployment = plugin ? undefined : deploymentUrl
+  const screenshot = plugin ? undefined : screenshotLocation
   return (
     <ProjectCardMediaContent
-      key={`${templateImageUrl ?? ''}:${deploymentUrl ?? ''}:${screenshotLocation ?? ''}`}
+      key={`${templateImageUrl ?? ''}:${fromDeployment ?? ''}:${screenshot ?? ''}`}
       name={name}
-      deploymentUrl={deploymentUrl}
-      screenshotLocation={screenshotLocation}
+      deploymentUrl={fromDeployment}
+      screenshotLocation={screenshot}
       templateImageUrl={templateImageUrl}
       className={className}
       logoClassName={logoClassName}
       fallbackClassName={fallbackClassName}
       decorative={decorative}
+      plugin={plugin}
     />
   )
 }
@@ -53,6 +63,7 @@ function ProjectCardMediaContent({
   logoClassName,
   fallbackClassName,
   decorative = false,
+  plugin,
 }: ProjectCardMediaProps) {
   const sources = projectCardMediaSources(
     deploymentUrl,
@@ -85,6 +96,12 @@ function ProjectCardMediaContent({
               : 'object-cover object-top'
           )}
           onError={() => setSourceIndex((current) => current + 1)}
+        />
+      ) : plugin ? (
+        <Puzzle
+          data-plugin-mark=""
+          className="size-1/2 text-muted-foreground"
+          aria-hidden
         />
       ) : (
         <span

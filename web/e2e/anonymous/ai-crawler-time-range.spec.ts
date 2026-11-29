@@ -2,11 +2,12 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { expect, test, type Page } from '@playwright/test'
+import { emptyShellBody } from '../fixtures'
 
 async function mockCrawlerPage(page: Page) {
   await page.route('**/api/**', async (route) => {
     const url = new URL(route.request().url())
-    let json: unknown = []
+    let json: unknown = emptyShellBody(url) ?? []
     if (url.pathname === '/api/user/me')
       json = {
         id: 42,

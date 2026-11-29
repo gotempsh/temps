@@ -235,10 +235,14 @@ for (const width of [390, 1280]) {
     await expect(
       page.getByRole('heading', { name: 'Activity report', exact: true })
     ).toBeVisible()
+    // The report is one of the pages behind a tab of the analytics strip,
+    // which names the page it shows and is marked as the current one.
     if (width === 1280)
       await expect(
-        page.getByRole('link', { name: 'Activity report', exact: true })
-      ).toHaveAttribute('aria-current', 'page')
+        page
+          .getByRole('navigation', { name: 'Analytics pages' })
+          .getByRole('button', { name: /Activity report/ })
+      ).toHaveAttribute('aria-current', 'true')
     await expect(page.getByRole('button', { name: 'Run now' })).toHaveCount(0)
     await expect(
       page.getByRole('textbox', {

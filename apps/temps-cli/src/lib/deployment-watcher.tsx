@@ -60,6 +60,12 @@ interface WatchDeploymentOptions {
   deploymentId: number
   timeoutSecs: number
   projectName?: string
+  /**
+   * The deployment runs a plugin. A plugin is reached through Temps, at the
+   * instance's own address, so the service's address and the advice on
+   * making it reachable are left out: nobody opens it there.
+   */
+  plugin?: boolean
 }
 
 interface WatcherInternalProps extends WatchDeploymentOptions {
@@ -235,6 +241,7 @@ export function DeploymentWatcher({
   deploymentId,
   timeoutSecs,
   projectName,
+  plugin = false,
   apiUrl,
   apiKey,
   onComplete,
@@ -465,13 +472,14 @@ export function DeploymentWatcher({
               <Box marginLeft={1}>
                 <Text color="green" bold>✓ Deployment completed successfully!</Text>
               </Box>
-              {deployment?.url && (
+              {!plugin && deployment?.url && (
                 <Box marginLeft={3}>
                   <Text>URL: </Text>
                   <Text color="cyan" bold>{deployment.url}</Text>
                 </Box>
               )}
-              {deployment?.environment &&
+              {!plugin &&
+                deployment?.environment &&
                 primaryEnvironmentUrl(deployment.environment) && (
                   <Box marginLeft={3}>
                     <Text>Domain: </Text>
@@ -480,7 +488,7 @@ export function DeploymentWatcher({
                     </Text>
                   </Box>
                 )}
-              {deployment?.reachability_warning && (
+              {!plugin && deployment?.reachability_warning && (
                 // The deploy succeeded; this says who cannot reach it yet.
                 <Box marginLeft={1} marginTop={1} flexDirection="column">
                   {reachabilityWarningLines(deployment.reachability_warning).map(
@@ -492,7 +500,7 @@ export function DeploymentWatcher({
                   )}
                 </Box>
               )}
-              {deployment?.environment?.service_urls?.map((route) => (
+              {!plugin && deployment?.environment?.service_urls?.map((route) => (
                 <Box key={route.url} marginLeft={3}>
                   <Text>
                     {`Service ${route.service}:${route.port}: `}

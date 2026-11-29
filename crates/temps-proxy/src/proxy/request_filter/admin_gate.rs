@@ -56,7 +56,7 @@ impl LoadBalancer {
                             debug!(
                                 host = %ctx.host,
                                 client_ip = %client_ip,
-                                path = %ctx.path,
+                                path = %temps_core::plugin_page::path_for_log(&ctx.path),
                                 "admin gate denied request; serving the public-only surface"
                             );
                             ctx.public_surface_only = true;
@@ -65,7 +65,7 @@ impl LoadBalancer {
                             warn!(
                                 host = %ctx.host,
                                 client_ip = %client_ip,
-                                path = %ctx.path,
+                                path = %temps_core::plugin_page::path_for_log(&ctx.path),
                                 "admin gate denied request to non-admin host"
                             );
                             let mut response = ResponseHeader::build(StatusCode::NOT_FOUND, None)?;

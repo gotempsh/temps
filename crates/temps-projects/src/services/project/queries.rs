@@ -55,6 +55,9 @@ async fn has_ready_deployment(
 struct ProjectWithGitProviderType {
     project: projects::Model,
     git_provider_type: Option<String>,
+    /// Whether the service runs a plugin or is set aside for one: one more
+    /// column of the same query (see [`is_plugin_expr`]).
+    is_plugin: bool,
 }
 
 impl sea_orm::FromQueryResult for ProjectWithGitProviderType {
@@ -62,6 +65,7 @@ impl sea_orm::FromQueryResult for ProjectWithGitProviderType {
         Ok(Self {
             project: projects::Model::from_query_result(result, pre)?,
             git_provider_type: result.try_get(pre, GIT_PROVIDER_TYPE_ALIAS)?,
+            is_plugin: result.try_get(pre, IS_PLUGIN_ALIAS)?,
         })
     }
 }
@@ -69,6 +73,37 @@ impl sea_orm::FromQueryResult for ProjectWithGitProviderType {
 /// Alias for the joined-in `git_providers.provider_type` column. Named rather
 /// than bare so it can never collide with a `projects` column.
 const GIT_PROVIDER_TYPE_ALIAS: &str = "git_provider_type";
+
+/// Alias for the computed "this service is a plugin" column.
+const IS_PLUGIN_ALIAS: &str = "is_plugin";
+
+/// Whether a project's service runs a plugin, or is set aside for one.
+///
+/// The same two sets the API uses to refuse such a service's deployment
+/// tokens: a service whose container answered as a plugin (an active actor
+/// that runs as a service), and a service created for a plugin that has not
+/// been deployed yet. Two `IN` subqueries rather than joins, so no project is
+/// ever returned twice.
+fn is_plugin_expr() -> sea_orm::sea_query::SimpleExpr {
+    use sea_orm::sea_query::{Expr, Query};
+    use temps_entities::{external_plugin_actors, plugin_service_reservations};
+
+    let set_aside = Query::select()
+        .column(plugin_service_reservations::Column::ProjectId)
+        .from(plugin_service_reservations::Entity)
+        .to_owned();
+    let running = Query::select()
+        .column(external_plugin_actors::Column::ProjectId)
+        .from(external_plugin_actors::Entity)
+        .and_where(external_plugin_actors::Column::Active.eq(true))
+        .and_where(external_plugin_actors::Column::Isolation.eq("service"))
+        .and_where(external_plugin_actors::Column::ProjectId.is_not_null())
+        .to_owned();
+    let project_id = || Expr::col((projects::Entity, projects::Column::Id));
+    project_id()
+        .in_subquery(set_aside)
+        .or(project_id().in_subquery(running))
+}
 
 impl ProjectService {
     pub async fn get_projects(&self) -> Result<Vec<Project>, ProjectError> {
@@ -423,11 +458,13 @@ impl ProjectService {
                 git_provider_connections::Relation::Provider.def(),
             )
             .column_as(git_providers::Column::ProviderType, GIT_PROVIDER_TYPE_ALIAS)
+            .column_as(is_plugin_expr(), IS_PLUGIN_ALIAS)
     }
 
     fn map_db_project_row_to_project(row: ProjectWithGitProviderType) -> Project {
         let mut project = Self::map_db_project_to_project(row.project);
         project.git_provider_type = row.git_provider_type;
+        project.is_plugin = row.is_plugin;
         project
     }
 
@@ -473,8 +510,29 @@ impl ProjectService {
             }
         };
 
+        // The same holds for the plugin marker: a write must not answer that
+        // a plugin's service is an ordinary one.
+        let is_plugin = match projects::Entity::find_by_id(db_project.id)
+            .select_only()
+            .column_as(is_plugin_expr(), IS_PLUGIN_ALIAS)
+            .into_tuple::<bool>()
+            .one(self.db.as_ref())
+            .await
+        {
+            Ok(is_plugin) => is_plugin.unwrap_or(false),
+            Err(e) => {
+                warn!(
+                    "Failed to read whether project {} runs a plugin after a successful \
+                     write; responding without it: {}",
+                    db_project.id, e
+                );
+                false
+            }
+        };
+
         let mut project = Self::map_db_project_to_project(db_project);
         project.git_provider_type = git_provider_type;
+        project.is_plugin = is_plugin;
         project
     }
 
@@ -563,6 +621,8 @@ impl ProjectService {
             // from the joined read query, or `map_written_project` after a
             // mutation. Both are the only ways a `Project` reaches a client.
             git_provider_type: None,
+            // Not on the project row either; filled in by the same two callers.
+            is_plugin: false,
             is_on_demand: false, // Deprecated field, default to false
             deployment_config: deployment_config.clone(),
             attack_mode: db_project.attack_mode,
