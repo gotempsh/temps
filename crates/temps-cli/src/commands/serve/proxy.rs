@@ -184,6 +184,7 @@ pub(crate) fn spawn_control_plane_dns_bootstrap(
             temps_core::NETWORK_NAME.to_string(),
         );
         let mut active: Option<temps_dns::ControlPlaneResolver> = None;
+        let mut reachability = temps_deployer::resolver_reachability::ResolverReachability::new();
         let mut failures = 0u32;
         let mut enabled = false;
         // ADR-095: node 0 reports its resolver through the same store the
@@ -393,7 +394,16 @@ pub(crate) fn spawn_control_plane_dns_bootstrap(
                 }
             }
             match attempt {
-                Ok(()) => failures = 0,
+                Ok(()) => {
+                    failures = 0;
+                    // The readiness probe above arrives on loopback; this keeps
+                    // the path from the app bridge open through the host
+                    // firewall and verifies it from a container, which is what
+                    // containers actually depend on.
+                    if let Some(gateway) = now_served {
+                        reachability.reconcile(&docker_runtime, gateway).await;
+                    }
+                }
                 Err(error) => {
                     let _ = publish_dns_gateway(&overlay_dns_slot, None);
                     if let Some(resolver) = active.take() {

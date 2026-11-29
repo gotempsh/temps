@@ -381,11 +381,11 @@ fn settle_mesh_forwarding(
 /// used the other backend (its own binary choice, or a host switched
 /// between them), and a rule added through the wrong one lands in a table
 /// Docker's drop does not consult.
-const IPTABLES_BACKENDS: [&str; 3] = ["iptables", "iptables-nft", "iptables-legacy"];
+pub(crate) const IPTABLES_BACKENDS: [&str; 3] = ["iptables", "iptables-nft", "iptables-legacy"];
 
 /// What `<backend> -S DOCKER-USER` said.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum ChainProbe {
+pub(crate) enum ChainProbe {
     Present,
     /// The chain, or the whole table, does not exist on this backend.
     Absent,
@@ -413,7 +413,7 @@ async fn probe_docker_user(backend: &'static str) -> ChainProbe {
     }
 }
 
-fn classify_chain_probe(code: Option<i32>, stderr: &str) -> ChainProbe {
+pub(crate) fn classify_chain_probe(code: Option<i32>, stderr: &str) -> ChainProbe {
     if code == Some(0) {
         return ChainProbe::Present;
     }
