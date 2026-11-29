@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Command } from "commander";
 import { config, credentials } from "../../config/store.js";
+import { setQuietMode, startSpinner, stopSpinner } from "../../ui/spinner.js";
 import {
   imageDeployment,
   imageReference,
@@ -114,9 +115,14 @@ function server(fake: Fake) {
     () => "https://temps.invalid" as never,
   );
   const watched: number[] = [];
+  // Whether the upload's progress line was ended by the time the deployment
+  // was watched, for each deployment that was.
+  const watchedWithUploadLineEnded: boolean[] = [];
+  let uploadLineRuns = false;
   const watch = spyOn(imageDeployment, "watch").mockImplementation(
     async ({ deploymentId }) => {
       watched.push(deploymentId);
+      watchedWithUploadLineEnded.push(!uploadLineRuns);
       return fake.live === false
         ? { success: false, error: "the container exited" }
         : { success: true };
@@ -126,7 +132,19 @@ function server(fake: Fake) {
   const upload = spyOn(imageDeployment, "upload").mockImplementation(
     async (options) => {
       uploads.push(options);
-      return fake.refuseUpload ? undefined : { id: 43, slug: "deploy-43" };
+      if (fake.refuseUpload) return undefined;
+      // As the real upload does: its progress line still runs when it
+      // returns, for the caller to end.
+      setQuietMode(true);
+      const line = startSpinner("Uploading image to server...");
+      uploadLineRuns = true;
+      const ended = () => {
+        uploadLineRuns = false;
+        return line;
+      };
+      spyOn(line, "stop").mockImplementation(ended);
+      spyOn(line, "succeed").mockImplementation(ended);
+      return { id: 43, slug: "deploy-43" };
     },
   );
   const builds: Array<Parameters<typeof imageDeployment.build>[0]> = [];
@@ -214,6 +232,7 @@ function server(fake: Fake) {
   return {
     requests,
     watched,
+    watchedWithUploadLineEnded,
     uploads,
     builds,
     posts: () =>
@@ -227,6 +246,8 @@ function server(fake: Fake) {
       exists.mockRestore();
       build.mockRestore();
       upload.mockRestore();
+      stopSpinner();
+      setQuietMode(false);
       watch.mockRestore();
       apiUrl.mockRestore();
       apiKey.mockRestore();
@@ -524,6 +545,9 @@ test("an image in your Docker is uploaded, deployed and added, with no registry"
     ]);
     expect(api.builds).toEqual([]);
     expect(api.watched).toEqual([43]);
+    // The upload's progress line is ended before the deployment is drawn:
+    // left running it writes over the rest and the command never ends.
+    expect(api.watchedWithUploadLineEnded).toEqual([true]);
     const printed = api.printed();
     expect(printed).toContain("pinned to deployment 43");
     // What was uploaded is the content itself: there is no tag to move.

@@ -19,6 +19,7 @@ import {
   dockerBuild,
   uploadLocalImage,
 } from "../deploy/deploy-local-image.js";
+import { succeedSpinner } from "../../ui/spinner.js";
 import { PluginCommandError } from "./grants.js";
 import type { PluginServicesResponse, ServicePlugin } from "./services.js";
 import { updateLines } from "./updates.js";
@@ -305,6 +306,10 @@ async function uploaded(
     throw new PluginCommandError(
       `The image ${image} was not uploaded to ${found.slug}, so nothing was deployed or added as a plugin. Run this again with --project ${found.slug} once the reason above is fixed.`,
     );
+  // The upload leaves its progress line running for whoever goes on from
+  // there. Left running, it would write over the deployment's progress and
+  // keep the command from ending once the plugin is added.
+  succeedSpinner(`Image uploaded: deployment ${started.id} started`);
   return started;
 }
 
@@ -427,6 +432,7 @@ async function addFromImage(options: PluginImageOptions) {
       deploymentId: deployment.id,
       timeoutSecs,
       projectName: found.slug,
+      plugin: true,
     });
     if (!deployed.success)
       throw new PluginCommandError(
