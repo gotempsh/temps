@@ -230,7 +230,8 @@ pub struct SilenceAlarmRequest {
     /// scope: the same type, project, deployment, container, service and
     /// alert rule. The silence covers future re-fires of that scope, not
     /// only this alarm, and ends early if this alarm is resolved. To clear
-    /// alarms without muting future ones, acknowledge or resolve them.
+    /// alarms from the open backlog without muting future ones, resolve them
+    /// (acknowledged alarms stay open).
     pub duration_hours: i64,
 }
 
@@ -858,8 +859,9 @@ pub async fn resolve_alarm(
 /// Silence an alarm's scope: for the chosen duration, new alarms of the same
 /// type, project, deployment, container, service and alert rule are not
 /// raised or notified. This mutes future re-fires, not just this alarm, and
-/// does not resolve it. To clear alarms without muting new ones, acknowledge
-/// or resolve them (`POST .../alarms/bulk` accepts `older_than`).
+/// does not resolve it. To clear alarms from the open backlog without muting
+/// new ones, resolve them (`POST .../alarms/bulk` accepts `older_than`);
+/// acknowledged alarms stay open.
 #[utoipa::path(
     post,
     path = "/projects/{project_id}/alarms/{alarm_id}/silence",
@@ -1249,7 +1251,9 @@ pub async fn resolve_system_alarm(
 /// Silence a system alarm's scope: for the chosen duration, new alarms of the
 /// same type and scope are not raised or notified. This mutes future
 /// re-fires, not just this alarm, and does not resolve it. To clear alarms
-/// without muting new ones, acknowledge or resolve them.
+/// from the open backlog without muting new ones, resolve them
+/// (`POST /system/alarms/bulk` accepts `older_than`); acknowledged alarms
+/// stay open.
 #[utoipa::path(
     post,
     path = "/system/alarms/{alarm_id}/silence",
@@ -2148,18 +2152,15 @@ mod tests {
         let row = maplit::btreemap! {
             "status" => sea_orm::Value::String(Some(Box::new("firing".to_string()))),
             "severity" => sea_orm::Value::String(Some(Box::new("critical".to_string()))),
+            "alarm_type" => sea_orm::Value::String(Some(Box::new("container_crash".to_string()))),
             "cnt" => sea_orm::Value::BigInt(Some(2)),
             "last_24h" => sea_orm::Value::BigInt(Some(2)),
             "from_1d_to_7d" => sea_orm::Value::BigInt(Some(0)),
             "older_than_7d" => sea_orm::Value::BigInt(Some(0)),
         };
-        let type_row = maplit::btreemap! {
-            "alarm_type" => sea_orm::Value::String(Some(Box::new("container_crash".to_string()))),
-            "cnt" => sea_orm::Value::BigInt(Some(2)),
-        };
+        // One grouped query: every count comes from the same snapshot.
         let db = MockDatabase::new(DatabaseBackend::Postgres)
             .append_query_results(vec![vec![row]])
-            .append_query_results(vec![vec![type_row]])
             .into_connection();
 
         let (status, body) = get(

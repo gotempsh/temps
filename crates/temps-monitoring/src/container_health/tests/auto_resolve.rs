@@ -11,6 +11,40 @@ use chrono::{Duration, Utc};
 use sea_orm::ActiveModelTrait;
 use temps_entities::alarms;
 
+/// Records every notification, to count recovery messages per container.
+#[derive(Default)]
+struct RecordingNotifications {
+    sent: std::sync::Mutex<Vec<NotificationData>>,
+}
+
+impl RecordingNotifications {
+    fn sent(&self) -> Vec<NotificationData> {
+        self.sent
+            .lock()
+            .map(|sent| sent.clone())
+            .unwrap_or_default()
+    }
+}
+
+#[async_trait]
+impl NotificationService for RecordingNotifications {
+    async fn send_notification(
+        &self,
+        notification: NotificationData,
+    ) -> Result<(), NotificationError> {
+        if let Ok(mut sent) = self.sent.lock() {
+            sent.push(notification);
+        }
+        Ok(())
+    }
+    async fn send_email(&self, _message: EmailMessage) -> Result<(), NotificationError> {
+        Ok(())
+    }
+    async fn is_configured(&self) -> Result<bool, NotificationError> {
+        Ok(true)
+    }
+}
+
 impl ExitFixture {
     async fn open_alarm(
         &self,
@@ -72,6 +106,22 @@ impl ExitFixture {
             make_alarm_service(self.db.clone()),
             config,
         )
+    }
+
+    /// A monitor whose alarm service records the notifications it sends.
+    fn recording_monitor(
+        &self,
+        deployer: Arc<MockDeployer>,
+        config: ContainerHealthConfig,
+    ) -> (ContainerHealthMonitor, Arc<RecordingNotifications>) {
+        let notifications = Arc::new(RecordingNotifications::default());
+        let alarm_service = Arc::new(AlarmService::new(
+            self.db.clone(),
+            notifications.clone(),
+            Arc::new(NoopJobQueue),
+        ));
+        let monitor = monitor_with_local_runtime(self.db.clone(), deployer, alarm_service, config);
+        (monitor, notifications)
     }
 }
 
@@ -227,7 +277,8 @@ async fn a_cpu_alarm_clears_after_as_many_healthy_checks_as_it_took_to_fire() {
     // 10% of one core on a 4-core host, memory at 19.5%: both healthy.
     let deployer = running_since(Some(Utc::now() - Duration::minutes(1))).await;
     deployer.set_cpu(10.0, None, 4).await;
-    let monitor = fixture.monitor(deployer.clone(), ContainerHealthConfig::default());
+    let (monitor, notifications) =
+        fixture.recording_monitor(deployer.clone(), ContainerHealthConfig::default());
 
     for _ in 0..2 {
         monitor.check_all_containers().await.unwrap();
@@ -237,8 +288,25 @@ async fn a_cpu_alarm_clears_after_as_many_healthy_checks_as_it_took_to_fire() {
     monitor.check_all_containers().await.unwrap();
     let cpu_row = fixture.alarm_row(cpu.id).await;
     assert_eq!(cpu_row.status, "resolved");
-    assert_eq!(cpu_row.metadata.unwrap()["resolution"], "condition_cleared");
-    assert_eq!(fixture.alarm_row(memory.id).await.status, "resolved");
+    let cpu_metadata = cpu_row.metadata.unwrap();
+    assert_eq!(cpu_metadata["resolution"], "condition_cleared");
+    assert!(
+        cpu_metadata["resolution_detail"]
+            .as_str()
+            .unwrap()
+            .starts_with("CPU back"),
+        "{cpu_metadata}"
+    );
+    let memory_row = fixture.alarm_row(memory.id).await;
+    assert_eq!(memory_row.status, "resolved");
+    assert!(memory_row.metadata.unwrap()["resolution_detail"]
+        .as_str()
+        .unwrap()
+        .starts_with("Memory back"),);
+    // CPU and memory cleared on the same poll: one message, not one each.
+    let sent = notifications.sent();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(sent[0].title.contains("2 alarms"), "{}", sent[0].title);
 
     // A new breach starts a new stretch: its next alarm can clear again.
     deployer.set_cpu(400.0, None, 4).await;
@@ -252,4 +320,44 @@ async fn a_cpu_alarm_clears_after_as_many_healthy_checks_as_it_took_to_fire() {
             .contains_key(&key),
         "a breach must reset the healthy streak"
     );
+}
+
+#[tokio::test]
+async fn lifecycle_and_resource_recovery_on_one_poll_send_one_notification() {
+    let Some(fixture) = exit_fixture().await else {
+        return;
+    };
+    let container = fixture.serving_container().await;
+    let oom = fixture
+        .open_alarm(&container, AlarmType::ContainerOomKilled)
+        .await;
+    let memory = fixture.open_alarm(&container, AlarmType::HighMemory).await;
+
+    let deployer = running_since(Some(Utc::now() - Duration::minutes(20))).await;
+    deployer.set_cpu(10.0, None, 4).await;
+    let config = ContainerHealthConfig {
+        consecutive_threshold_checks: 1,
+        ..Default::default()
+    };
+    let (monitor, notifications) = fixture.recording_monitor(deployer, config);
+    monitor.check_all_containers().await.unwrap();
+
+    assert_eq!(fixture.alarm_row(oom.id).await.status, "resolved");
+    assert_eq!(fixture.alarm_row(memory.id).await.status, "resolved");
+    let sent = notifications.sent();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(
+        sent[0].message.contains("without restarting or exiting"),
+        "{}",
+        sent[0].message
+    );
+    assert!(
+        sent[0].message.contains("Memory back"),
+        "{}",
+        sent[0].message
+    );
+
+    // Both stretches are marked cleared: the next poll resolves nothing.
+    monitor.check_all_containers().await.unwrap();
+    assert_eq!(notifications.sent().len(), 1);
 }

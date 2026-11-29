@@ -32,7 +32,7 @@ mod summary;
 mod test_support;
 
 pub use auto_resolve::{
-    CONTAINER_LIFECYCLE_ALARM_TYPES, CONTAINER_RESOURCE_ALARM_TYPES,
+    ClearedCondition, CONTAINER_LIFECYCLE_ALARM_TYPES, CONTAINER_RESOURCE_ALARM_TYPES,
     MAX_REMOVED_CONTAINER_ALARMS_PER_SWEEP,
 };
 pub use summary::{AlarmAgeBuckets, AlarmSummary};
@@ -742,7 +742,7 @@ impl AlarmService {
             {
                 error!(alarm_id=alarm.id,%error,"Failed to emit runtime AlarmResolved event");
             }
-            self.send_resolved_notification(&alarm).await;
+            self.send_resolved_notification(&alarm, None).await;
         }
         Ok(())
     }
@@ -798,7 +798,7 @@ impl AlarmService {
         }
 
         // Send recovery notification
-        self.send_resolved_notification(&alarm).await;
+        self.send_resolved_notification(&alarm, None).await;
 
         Ok(())
     }
@@ -908,7 +908,7 @@ impl AlarmService {
                 );
             }
 
-            self.send_resolved_notification(alarm).await;
+            self.send_resolved_notification(alarm, None).await;
         }
 
         Ok(ids)
@@ -1076,7 +1076,7 @@ impl AlarmService {
                 );
             }
 
-            self.send_resolved_notification(alarm).await;
+            self.send_resolved_notification(alarm, None).await;
         }
 
         Ok(ids)
@@ -1335,8 +1335,9 @@ impl AlarmService {
     ///
     /// Because muting re-fires is the silence's only effect, there is no
     /// "this instance only" silence: to deal with one alarm (or a stale
-    /// backlog) without muting future ones, acknowledge or resolve it
+    /// backlog) without muting future ones, resolve it
     /// ([`Self::bulk_update_alarms`] with an age filter for a backlog).
+    /// Acknowledging marks an alarm as seen but leaves it open.
     pub async fn silence_alarm(
         &self,
         alarm_id: i32,
@@ -1714,17 +1715,21 @@ impl AlarmService {
     }
 
     /// Send recovery notification when an alarm resolves (failure is logged, not propagated)
-    async fn send_resolved_notification(&self, alarm: &alarms::Model) {
+    /// `detail`, when given, says why it resolved (an automatic recovery).
+    async fn send_resolved_notification(&self, alarm: &alarms::Model, detail: Option<&str>) {
         let mut metadata = self
             .build_notification_metadata(alarm.project_id, alarm.service_id, alarm.environment_id)
             .await;
         metadata.insert("status".to_string(), "resolved".to_string());
 
+        let reason = detail
+            .map(|detail| format!("{detail}\n"))
+            .unwrap_or_default();
         let notification = NotificationData {
             id: uuid::Uuid::new_v4().to_string(),
             title: format!("Resolved: {}", alarm.title),
             message: format!(
-                "Alarm '{}' has been resolved.\nOriginal severity: {}",
+                "Alarm '{}' has been resolved.\n{reason}Original severity: {}",
                 alarm.title, alarm.severity
             ),
             notification_type: NotificationType::Info,

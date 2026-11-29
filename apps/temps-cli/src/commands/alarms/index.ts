@@ -289,6 +289,16 @@ async function resolveScope(options: ScopeOptions): Promise<AlarmScope> {
   return { kind: 'project', projectId: data.id }
 }
 
+/**
+ * The command that clears the stale part of the summarized backlog. It names
+ * the scope explicitly: a project resolved from `--project` must not turn
+ * into whatever project the current directory happens to be linked to.
+ */
+export function backlogCleanupCommand(scope: AlarmScope): string {
+  const target = scope.kind === 'system' ? '--system' : `--project-id ${scope.projectId}`
+  return `alarms resolve --all --older-than 7d ${target}`
+}
+
 function scopeLabel(scope: AlarmScope): string {
   return scope.kind === 'system' ? 'system' : `project ${scope.projectId}`
 }
@@ -407,7 +417,7 @@ async function summaryAction(options: SummaryOptions): Promise<void> {
     keyValue('Fired 1-7 days ago', summary.by_age.from_1d_to_7d)
     keyValue('Fired over 7 days ago', summary.by_age.older_than_7d)
     if (summary.by_age.older_than_7d > 0) {
-      info(`Clear a stale backlog without silencing anything: alarms resolve --all --older-than 7d${scope.kind === 'system' ? ' --system' : ''}`)
+      info(`Clear a stale backlog without silencing anything: ${backlogCleanupCommand(scope)}`)
     }
   }
   newline()

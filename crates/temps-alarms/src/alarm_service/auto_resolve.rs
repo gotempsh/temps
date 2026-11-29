@@ -67,45 +67,86 @@ fn alarm_type_placeholders(alarm_types: &[AlarmType], first: usize) -> (String, 
 }
 
 /// `SET` clause marking an alarm resolved now, with `metadata.resolution`
-/// set to `$1` and `metadata.resolution_detail` to `$2`. A stored `metadata`
-/// that is not a JSON object (absent, or a bare `null`) starts from `{}`.
-const RESOLVE_WITH_REASON: &str = "status = 'resolved', \
-     resolved_at = clock_timestamp(), \
-     updated_at = clock_timestamp(), \
-     metadata = (CASE WHEN jsonb_typeof(metadata) = 'object' THEN metadata ELSE '{}'::jsonb END) \
-         || jsonb_build_object('resolution', $1::text, 'resolution_detail', $2::text)";
+/// set to `$1` and `metadata.resolution_detail` to the SQL expression
+/// `detail`. A stored `metadata` that is not a JSON object (absent, or a bare
+/// `null`) starts from `{}`.
+fn resolve_with_reason(detail: &str) -> String {
+    format!(
+        "status = 'resolved', \
+         resolved_at = clock_timestamp(), \
+         updated_at = clock_timestamp(), \
+         metadata = (CASE WHEN jsonb_typeof(metadata) = 'object' THEN metadata ELSE '{{}}'::jsonb END) \
+             || jsonb_build_object('resolution', $1::text, 'resolution_detail', {detail})"
+    )
+}
+
+/// One condition the health monitor found cleared for a container: the
+/// alarm types it clears and the human-readable reason recorded on each.
+#[derive(Debug, Clone, Copy)]
+pub struct ClearedCondition<'a> {
+    pub alarm_types: &'a [AlarmType],
+    pub detail: &'a str,
+}
+
+/// The `alarm_type IN (...)` list and the `CASE alarm_type WHEN ... END`
+/// detail expression for `cleared`, with placeholders from `$first`, and
+/// their values (type, detail, type, detail, ...).
+fn cleared_condition_sql(
+    cleared: &[ClearedCondition<'_>],
+    first: usize,
+) -> (String, String, Vec<Value>) {
+    let mut types = Vec::new();
+    let mut cases = Vec::new();
+    let mut values = Vec::new();
+    for condition in cleared {
+        for alarm_type in condition.alarm_types {
+            let type_param = first + values.len();
+            types.push(format!("${type_param}"));
+            cases.push(format!("WHEN ${type_param} THEN ${}::text", type_param + 1));
+            values.push(Value::from(alarm_type.as_str()));
+            values.push(Value::from(condition.detail));
+        }
+    }
+    (
+        types.join(", "),
+        format!("CASE alarm_type {} END", cases.join(" ")),
+        values,
+    )
+}
 
 impl AlarmService {
-    /// Resolve the open (firing or acknowledged) alarms of `alarm_types` for
-    /// one container because the condition that raised them has cleared.
+    /// Resolve the open (firing or acknowledged) alarms of one container
+    /// whose conditions have cleared, every condition found cleared on the
+    /// same poll in one call.
     ///
     /// One guarded `UPDATE … RETURNING`, so a concurrent manual resolve
     /// cannot double-transition a row. Emits an `AlarmResolved` job per alarm
     /// and sends one recovery notification for the container (the alarm's
-    /// own "Resolved:" message when only one cleared), never one per alarm:
-    /// a container that crash-looped for an hour must not answer with dozens
-    /// of messages when it recovers. `detail` is stored as
-    /// `metadata.resolution_detail` and shown in the notification.
+    /// own "Resolved:" message, with its detail, when only one cleared),
+    /// never one per alarm or per condition: a container that crash-looped
+    /// for an hour, or whose CPU and memory recover together, must not answer
+    /// with several messages. Each condition's `detail` is stored as the
+    /// `metadata.resolution_detail` of the alarms it cleared and shown in the
+    /// notification.
     pub async fn resolve_cleared_container_alarms(
         &self,
         container_id: i32,
-        alarm_types: &[AlarmType],
-        detail: &str,
+        cleared: &[ClearedCondition<'_>],
     ) -> Result<Vec<i32>, AlarmError> {
-        if alarm_types.is_empty() {
+        let (type_list, detail_case, condition_values) = cleared_condition_sql(cleared, 3);
+        if condition_values.is_empty() {
             return Ok(Vec::new());
         }
-        let (type_list, type_values) = alarm_type_placeholders(alarm_types, 4);
+        let set = resolve_with_reason(&detail_case);
         let sql = format!(
-            "UPDATE alarms SET {RESOLVE_WITH_REASON} \
-             WHERE container_id = $3 \
+            "UPDATE alarms SET {set} \
+             WHERE container_id = $2 \
                AND status IN ('firing', 'acknowledged') \
                AND alarm_type IN ({type_list}) \
              RETURNING *"
         );
-        let mut values: Vec<Value> =
-            vec![CONDITION_CLEARED.into(), detail.into(), container_id.into()];
-        values.extend(type_values);
+        let mut values: Vec<Value> = vec![CONDITION_CLEARED.into(), container_id.into()];
+        values.extend(condition_values);
 
         let mut resolved = alarms::Model::find_by_statement(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
@@ -117,8 +158,9 @@ impl AlarmService {
         .map_err(|e| AlarmError::Database {
             operation: format!(
                 "resolve cleared alarms {:?} of container {container_id}",
-                alarm_types
+                cleared
                     .iter()
+                    .flat_map(|condition| condition.alarm_types)
                     .map(AlarmType::as_str)
                     .collect::<Vec<_>>()
             ),
@@ -132,11 +174,10 @@ impl AlarmService {
         info!(
             container_id,
             resolved = resolved.len(),
-            detail,
             "Resolved container alarms whose condition cleared"
         );
         self.emit_resolved_jobs(&resolved).await;
-        self.send_container_recovery_notification(container_id, &resolved, detail)
+        self.send_container_recovery_notification(container_id, &resolved)
             .await;
         Ok(resolved.into_iter().map(|alarm| alarm.id).collect())
     }
@@ -157,8 +198,9 @@ impl AlarmService {
             .copied()
             .collect();
         let (type_list, type_values) = alarm_type_placeholders(&alarm_types, 4);
+        let set = resolve_with_reason("$2::text");
         let sql = format!(
-            "UPDATE alarms SET {RESOLVE_WITH_REASON} \
+            "UPDATE alarms SET {set} \
              WHERE id IN ( \
                  SELECT a.id FROM alarms a \
                  LEFT JOIN deployment_containers c ON c.id = a.container_id \
@@ -223,18 +265,25 @@ impl AlarmService {
         }
     }
 
-    /// One recovery notification for a container whose alarms cleared.
+    /// One recovery notification for a container whose alarms cleared,
+    /// carrying the recorded `resolution_detail` of each.
     async fn send_container_recovery_notification(
         &self,
         container_id: i32,
         resolved: &[alarms::Model],
-        detail: &str,
     ) {
         let [first, ..] = resolved else {
             return;
         };
+        let mut details: Vec<&str> = Vec::new();
+        for detail in resolved.iter().filter_map(resolution_detail) {
+            if !details.contains(&detail) {
+                details.push(detail);
+            }
+        }
         if resolved.len() == 1 {
-            self.send_resolved_notification(first).await;
+            self.send_resolved_notification(first, details.first().copied())
+                .await;
             return;
         }
         let container_name = first
@@ -266,7 +315,7 @@ impl AlarmService {
                 "Resolved: {} alarms for container '{container_name}'",
                 resolved.len()
             ),
-            message: format!("{detail}\nResolved: {}.", counts.join(", ")),
+            message: format!("{}\nResolved: {}.", details.join("\n"), counts.join(", ")),
             notification_type: NotificationType::Info,
             priority: NotificationPriority::Normal,
             severity: None,
@@ -287,6 +336,11 @@ impl AlarmService {
     }
 }
 
+/// The `metadata.resolution_detail` an automatic resolve recorded.
+fn resolution_detail(alarm: &alarms::Model) -> Option<&str> {
+    alarm.metadata.as_ref()?.get("resolution_detail")?.as_str()
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::test_support::alarm_db;
@@ -300,6 +354,32 @@ mod tests {
         let (list, values) = alarm_type_placeholders(&CONTAINER_LIFECYCLE_ALARM_TYPES, 4);
         assert_eq!(list, "$4, $5, $6");
         assert_eq!(values.len(), 3);
+    }
+
+    #[test]
+    fn each_cleared_type_binds_its_own_detail() {
+        let (types, case, values) = cleared_condition_sql(
+            &[
+                ClearedCondition {
+                    alarm_types: &[AlarmType::HighCpu],
+                    detail: "cpu",
+                },
+                ClearedCondition {
+                    alarm_types: &[AlarmType::HighMemory],
+                    detail: "memory",
+                },
+            ],
+            3,
+        );
+        assert_eq!(types, "$3, $5");
+        assert_eq!(
+            case,
+            "CASE alarm_type WHEN $3 THEN $4::text WHEN $5 THEN $6::text END"
+        );
+        assert_eq!(values.len(), 4);
+
+        let (_, _, none) = cleared_condition_sql(&[], 3);
+        assert!(none.is_empty());
     }
 
     #[tokio::test]
@@ -338,8 +418,10 @@ mod tests {
             .service
             .resolve_cleared_container_alarms(
                 container.id,
-                &CONTAINER_LIFECYCLE_ALARM_TYPES,
-                "Running for 10 minutes without a restart.",
+                &[ClearedCondition {
+                    alarm_types: &CONTAINER_LIFECYCLE_ALARM_TYPES,
+                    detail: "Running for 10 minutes without a restart.",
+                }],
             )
             .await
             .unwrap();
@@ -363,11 +445,24 @@ mod tests {
         let sent = fx.notifications.sent();
         assert_eq!(sent.len(), 1, "one recovery message per container");
         assert!(sent[0].title.contains("2 alarms"), "{}", sent[0].title);
+        assert!(
+            sent[0]
+                .message
+                .contains("Running for 10 minutes without a restart."),
+            "{}",
+            sent[0].message
+        );
 
         // A second pass finds nothing left to do.
         let again = fx
             .service
-            .resolve_cleared_container_alarms(container.id, &CONTAINER_LIFECYCLE_ALARM_TYPES, "x")
+            .resolve_cleared_container_alarms(
+                container.id,
+                &[ClearedCondition {
+                    alarm_types: &CONTAINER_LIFECYCLE_ALARM_TYPES,
+                    detail: "x",
+                }],
+            )
             .await
             .unwrap();
         assert!(again.is_empty());
@@ -395,8 +490,10 @@ mod tests {
         fx.service
             .resolve_cleared_container_alarms(
                 container.id,
-                &[AlarmType::HighMemory],
-                "Memory back under threshold.",
+                &[ClearedCondition {
+                    alarm_types: &[AlarmType::HighMemory],
+                    detail: "Memory back under threshold.",
+                }],
             )
             .await
             .unwrap();
@@ -404,10 +501,72 @@ mod tests {
         let metadata = fx.reload(alarm.id).await.metadata.unwrap();
         assert_eq!(metadata["memory_percent"], 97.5);
         assert_eq!(metadata["resolution"], "condition_cleared");
-        // A single alarm reuses its own "Resolved:" message.
+        // A single alarm reuses its own "Resolved:" message, with the reason.
         let sent = fx.notifications.sent();
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].title, "Resolved: high_memory alarm");
+        assert!(
+            sent[0].message.contains("Memory back under threshold."),
+            "{}",
+            sent[0].message
+        );
+    }
+
+    #[tokio::test]
+    async fn conditions_cleared_together_record_their_own_detail_and_notify_once() {
+        let Some(fx) = alarm_db("conditions_cleared_together").await else {
+            return;
+        };
+        let container = fx.container("web").await;
+        let fired = Utc::now() - Duration::hours(1);
+        let cpu = fx
+            .alarm(Some(container.id), "high_cpu", "firing", fired)
+            .await;
+        let memory = fx
+            .alarm(Some(container.id), "high_memory", "acknowledged", fired)
+            .await;
+
+        let resolved = fx
+            .service
+            .resolve_cleared_container_alarms(
+                container.id,
+                &[
+                    ClearedCondition {
+                        alarm_types: &CONTAINER_LIFECYCLE_ALARM_TYPES,
+                        detail: "Stable for 10 minutes.",
+                    },
+                    ClearedCondition {
+                        alarm_types: &[AlarmType::HighCpu],
+                        detail: "CPU back at 10%.",
+                    },
+                    ClearedCondition {
+                        alarm_types: &[AlarmType::HighMemory],
+                        detail: "Memory back at 20%.",
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(resolved, vec![cpu.id, memory.id]);
+        let cpu_metadata = fx.reload(cpu.id).await.metadata.unwrap();
+        assert_eq!(cpu_metadata["resolution_detail"], "CPU back at 10%.");
+        let memory_metadata = fx.reload(memory.id).await.metadata.unwrap();
+        assert_eq!(memory_metadata["resolution_detail"], "Memory back at 20%.");
+        let sent = fx.notifications.sent();
+        assert_eq!(sent.len(), 1, "one recovery message per container");
+        assert!(
+            sent[0].message.contains("CPU back at 10%."),
+            "{}",
+            sent[0].message
+        );
+        assert!(
+            sent[0].message.contains("Memory back at 20%."),
+            "{}",
+            sent[0].message
+        );
+        // No lifecycle alarm was open, so its reason is not claimed.
+        assert!(!sent[0].message.contains("Stable"), "{}", sent[0].message);
     }
 
     #[tokio::test]

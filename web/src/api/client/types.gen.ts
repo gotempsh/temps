@@ -37727,7 +37727,8 @@ export type SilenceAlarmRequest = {
      * scope: the same type, project, deployment, container, service and
      * alert rule. The silence covers future re-fires of that scope, not
      * only this alarm, and ends early if this alarm is resolved. To clear
-     * alarms without muting future ones, acknowledge or resolve them.
+     * alarms from the open backlog without muting future ones, resolve them
+     * (acknowledged alarms stay open).
      */
     duration_hours: number;
 };

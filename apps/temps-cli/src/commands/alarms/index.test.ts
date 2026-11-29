@@ -3,6 +3,7 @@
 
 import { test, expect, describe } from 'bun:test'
 import {
+  backlogCleanupCommand,
   buildAgeWindow,
   buildBulkFilter,
   buildBulkRequest,
@@ -123,5 +124,17 @@ describe('silence help', () => {
   test('says the silence covers future alarms of the scope, not only this one', () => {
     expect(SILENCE_DURATION_HELP).toContain('new alarms of this scope')
     expect(SILENCE_DURATION_HELP).toContain('not only this alarm')
+  })
+})
+
+describe('backlogCleanupCommand', () => {
+  test('targets the summarized project explicitly, not the linked directory', () => {
+    expect(backlogCleanupCommand({ kind: 'project', projectId: 7 })).toBe(
+      'alarms resolve --all --older-than 7d --project-id 7',
+    )
+  })
+
+  test('keeps --system for a system summary', () => {
+    expect(backlogCleanupCommand({ kind: 'system' })).toBe('alarms resolve --all --older-than 7d --system')
   })
 })

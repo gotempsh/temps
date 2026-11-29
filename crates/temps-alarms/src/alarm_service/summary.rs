@@ -42,7 +42,7 @@ pub struct AlarmSummary {
     pub since: Option<DateTime<Utc>>,
 }
 
-/// `WHERE` clause shared by both aggregation queries: the project (or system)
+/// `WHERE` clause of the aggregation query: the project (or system)
 /// scope, open alarms only, and the optional `since` cut-off. Placeholders
 /// start at `$first`.
 fn open_alarms_scope(
@@ -86,9 +86,9 @@ impl AlarmService {
     ///
     /// `project_id: None` summarizes host/control-plane-wide (system) alarms.
     /// `since` restricts every count to alarms that fired at or after it.
-    /// Two aggregating queries (`GROUP BY status, severity` with the age
-    /// buckets as `FILTER`ed counts, then `GROUP BY alarm_type`), never a
-    /// row load.
+    /// One aggregating query (`GROUP BY status, severity, alarm_type` with
+    /// the age buckets as `FILTER`ed counts), never a row load, so every
+    /// count in the summary agrees with every other.
     pub async fn get_alarm_summary(
         &self,
         project_id: Option<i32>,
@@ -110,44 +110,29 @@ impl AlarmService {
         let (scope, scope_values) = open_alarms_scope(project_id, since, 3);
         let mut values: Vec<Value> = vec![day_ago.into(), week_ago.into()];
         values.extend(scope_values);
-        let status_severity_sql = format!(
-            "SELECT status, severity, COUNT(*)::bigint AS cnt, \
+        // One statement, so every count comes from the same snapshot: two
+        // queries could each see a different set of open alarms (one
+        // resolving in between) and disagree on `total_active` vs `by_type`.
+        let sql = format!(
+            "SELECT status, severity, alarm_type, COUNT(*)::bigint AS cnt, \
                     COUNT(*) FILTER (WHERE fired_at >= $1)::bigint AS last_24h, \
                     COUNT(*) FILTER (WHERE fired_at < $1 AND fired_at >= $2)::bigint AS from_1d_to_7d, \
                     COUNT(*) FILTER (WHERE fired_at < $2)::bigint AS older_than_7d \
              FROM alarms WHERE {scope} \
-             GROUP BY status, severity"
+             GROUP BY status, severity, alarm_type"
         );
-        let status_rows = self
+        let rows = self
             .db
             .query_all(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
-                status_severity_sql,
+                sql,
                 values,
             ))
             .await
             .map_err(|e| AlarmError::Database {
                 operation: format!(
-                    "aggregate alarm summary by status/severity for project {project_id:?}"
+                    "aggregate alarm summary by status/severity/type for project {project_id:?}"
                 ),
-                reason: e.to_string(),
-            })?;
-
-        let (scope, values) = open_alarms_scope(project_id, since, 1);
-        let type_sql = format!(
-            "SELECT alarm_type, COUNT(*)::bigint AS cnt FROM alarms WHERE {scope} \
-             GROUP BY alarm_type"
-        );
-        let type_rows = self
-            .db
-            .query_all(Statement::from_sql_and_values(
-                DatabaseBackend::Postgres,
-                type_sql,
-                values,
-            ))
-            .await
-            .map_err(|e| AlarmError::Database {
-                operation: format!("aggregate alarm summary by type for project {project_id:?}"),
                 reason: e.to_string(),
             })?;
 
@@ -155,9 +140,10 @@ impl AlarmService {
             since,
             ..Default::default()
         };
-        for row in status_rows {
+        for row in rows {
             let status = read_text(&row, "status")?;
             let severity = read_text(&row, "severity")?;
+            let alarm_type = read_text(&row, "alarm_type")?;
             let count = read_count(&row, "cnt")?;
 
             if status == AlarmStatus::Firing.as_str() {
@@ -170,16 +156,12 @@ impl AlarmService {
             } else if severity == AlarmSeverity::Warning.as_str() {
                 summary.warning += count;
             }
+            *summary.by_type.entry(alarm_type).or_default() += count;
             summary.by_age.last_24h += read_count(&row, "last_24h")?;
             summary.by_age.from_1d_to_7d += read_count(&row, "from_1d_to_7d")?;
             summary.by_age.older_than_7d += read_count(&row, "older_than_7d")?;
         }
         summary.total_active = summary.firing + summary.acknowledged;
-
-        for row in type_rows {
-            let alarm_type = read_text(&row, "alarm_type")?;
-            summary.by_type.insert(alarm_type, read_count(&row, "cnt")?);
-        }
 
         Ok(summary)
     }
@@ -193,21 +175,20 @@ mod tests {
     use std::collections::BTreeMap;
     use std::sync::Arc;
 
-    fn status_row(status: &str, severity: &str, counts: [i64; 4]) -> BTreeMap<&'static str, Value> {
+    fn summary_row(
+        status: &str,
+        severity: &str,
+        alarm_type: &str,
+        counts: [i64; 4],
+    ) -> BTreeMap<&'static str, Value> {
         maplit::btreemap! {
             "status" => Value::String(Some(Box::new(status.to_string()))),
             "severity" => Value::String(Some(Box::new(severity.to_string()))),
+            "alarm_type" => Value::String(Some(Box::new(alarm_type.to_string()))),
             "cnt" => Value::BigInt(Some(counts[0])),
             "last_24h" => Value::BigInt(Some(counts[1])),
             "from_1d_to_7d" => Value::BigInt(Some(counts[2])),
             "older_than_7d" => Value::BigInt(Some(counts[3])),
-        }
-    }
-
-    fn type_row(alarm_type: &str, count: i64) -> BTreeMap<&'static str, Value> {
-        maplit::btreemap! {
-            "alarm_type" => Value::String(Some(Box::new(alarm_type.to_string()))),
-            "cnt" => Value::BigInt(Some(count)),
         }
     }
 
@@ -238,14 +219,9 @@ mod tests {
     async fn summary_adds_up_status_severity_type_and_age() {
         let db = MockDatabase::new(DatabaseBackend::Postgres)
             .append_query_results(vec![vec![
-                status_row("firing", "warning", [1, 1, 0, 0]),
-                status_row("firing", "critical", [2, 0, 1, 1]),
-                status_row("acknowledged", "warning", [1, 0, 0, 1]),
-            ]])
-            .append_query_results(vec![vec![
-                type_row("outage", 2),
-                type_row("container_restart", 1),
-                type_row("high_cpu", 1),
+                summary_row("firing", "warning", "high_cpu", [1, 1, 0, 0]),
+                summary_row("firing", "critical", "outage", [2, 0, 1, 1]),
+                summary_row("acknowledged", "warning", "container_restart", [1, 0, 0, 1]),
             ]])
             .into_connection();
 
@@ -260,6 +236,12 @@ mod tests {
         assert_eq!(summary.warning, 2);
         assert_eq!(summary.by_type.get("outage"), Some(&2));
         assert_eq!(summary.by_type.get("container_restart"), Some(&1));
+        assert_eq!(summary.by_type.get("high_cpu"), Some(&1));
+        assert_eq!(
+            summary.by_type.values().sum::<u32>(),
+            summary.total_active,
+            "every count comes from the same rows"
+        );
         assert_eq!(
             summary.by_age,
             AlarmAgeBuckets {
@@ -274,7 +256,6 @@ mod tests {
     #[tokio::test]
     async fn empty_summary_is_all_zero() {
         let db = MockDatabase::new(DatabaseBackend::Postgres)
-            .append_query_results(vec![Vec::<BTreeMap<&str, Value>>::new()])
             .append_query_results(vec![Vec::<BTreeMap<&str, Value>>::new()])
             .into_connection();
 
@@ -356,6 +337,8 @@ mod tests {
             }
         );
         assert_eq!(all.by_type.get("container_oom_killed"), Some(&2));
+        assert_eq!(all.by_type.get("container_restart"), Some(&2));
+        assert_eq!(all.by_type.values().sum::<u32>(), all.total_active);
         assert_eq!(all.by_type.get("outage"), None);
 
         let since = now - Duration::days(7);

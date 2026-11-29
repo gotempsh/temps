@@ -10,7 +10,8 @@
 //! - Containers that exited unexpectedly
 
 use crate::alarm_service::{
-    AlarmService, AlarmSeverity, AlarmType, FireAlarmRequest, CONTAINER_LIFECYCLE_ALARM_TYPES,
+    AlarmService, AlarmSeverity, AlarmType, ClearedCondition, FireAlarmRequest,
+    CONTAINER_LIFECYCLE_ALARM_TYPES,
 };
 use futures::{stream, StreamExt};
 use sea_orm::{
@@ -82,6 +83,24 @@ struct ContainerState {
 struct ResourceClearState {
     healthy_checks: u32,
     cleared: bool,
+}
+
+/// Which of a container's alarm conditions a poll found cleared.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClearKind {
+    /// Restart, OOM and crash: stable for the whole window.
+    Lifecycle,
+    /// CPU or memory: back under threshold for enough checks.
+    Resource(AlarmType),
+}
+
+/// A cleared condition with the reason recorded on the alarms it resolves.
+/// Collected over one poll and resolved in one call, so a container whose
+/// CPU and memory (or lifecycle) recover together gets one notification.
+#[derive(Debug)]
+struct PendingClear {
+    kind: ClearKind,
+    detail: String,
 }
 
 type RuntimeCache =
@@ -662,10 +681,16 @@ impl ContainerHealthMonitor {
                 )
             })?;
 
-        self.process_container_info(container, deployment, &info)
-            .await;
-        self.check_resource_usage(container, deployment, deployer)
-            .await;
+        let mut cleared: Vec<PendingClear> = self
+            .process_container_info(container, deployment, &info)
+            .await
+            .into_iter()
+            .collect();
+        cleared.extend(
+            self.check_resource_usage(container, deployment, deployer)
+                .await,
+        );
+        self.resolve_cleared_alarms(container, cleared).await;
 
         Ok(())
     }
@@ -702,12 +727,15 @@ impl ContainerHealthMonitor {
             info.status,
             temps_deployer::ContainerStatus::Exited | temps_deployer::ContainerStatus::Dead
         ) {
-            self.process_container_info(container, deployment, &info)
+            let cleared = self
+                .process_container_info(container, deployment, &info)
+                .await;
+            self.resolve_cleared_alarms(container, cleared.into_iter().collect())
                 .await;
             return Ok(());
         }
 
-        let ((), stats) = tokio::join!(
+        let (lifecycle, stats) = tokio::join!(
             self.process_container_info(container, deployment, &info),
             async {
                 match tokio::time::timeout_at(
@@ -734,19 +762,25 @@ impl ContainerHealthMonitor {
             },
         );
 
+        let mut cleared: Vec<PendingClear> = lifecycle.into_iter().collect();
         if let Some(stats) = stats {
-            self.check_resource_stats(container, deployment, &stats)
-                .await;
+            cleared.extend(
+                self.check_resource_stats(container, deployment, &stats)
+                    .await,
+            );
         }
+        self.resolve_cleared_alarms(container, cleared).await;
         Ok(())
     }
 
+    /// Returns the lifecycle condition found cleared, for the caller to
+    /// resolve together with any resource conditions of the same poll.
     async fn process_container_info(
         &self,
         container: &deployment_containers::Model,
         deployment: &deployments::Model,
         info: &temps_deployer::ContainerInfo,
-    ) {
+    ) -> Option<PendingClear> {
         // Check restart count
         let restarted = self.check_restart_count(container, deployment, info).await;
 
@@ -793,9 +827,8 @@ impl ContainerHealthMonitor {
         self.check_container_status(container, deployment, info)
             .await;
 
-        // Resolve restart/OOM/crash alarms once the container has stayed up.
-        self.resolve_cleared_lifecycle_alarms(container, info, restarted)
-            .await;
+        // Restart/OOM/crash alarms clear once the container has stayed up.
+        self.lifecycle_clear_due(container, info, restarted).await
     }
 
     /// Reconcile runtime metadata and published ports after container restarts.
@@ -943,8 +976,8 @@ impl ContainerHealthMonitor {
         true
     }
 
-    /// Resolve a container's open restart, OOM and crash alarms once it has
-    /// run for [`ContainerHealthConfig::stable_window_secs`] without
+    /// Whether a container's restart, OOM and crash alarms are due to clear:
+    /// it has run for [`ContainerHealthConfig::stable_window_secs`] without
     /// restarting or exiting.
     ///
     /// The stretch starts at Docker's `started_at` (a restart or a new start
@@ -952,52 +985,92 @@ impl ContainerHealthMonitor {
     /// first saw the container running. Any restart or non-running poll
     /// starts a new stretch. Each stretch resolves at most once, so a stable
     /// fleet costs one query per container per stretch, not one per poll.
-    async fn resolve_cleared_lifecycle_alarms(
+    async fn lifecycle_clear_due(
         &self,
         container: &deployment_containers::Model,
         info: &temps_deployer::ContainerInfo,
         restarted: bool,
-    ) {
+    ) -> Option<PendingClear> {
         let now = chrono::Utc::now();
         let running = matches!(info.status, temps_deployer::ContainerStatus::Running);
         let stable_for = {
             let mut states = self.container_states.write().await;
-            let Some(state) = states.get_mut(&container.id) else {
-                return;
-            };
+            let state = states.get_mut(&container.id)?;
             if !running || restarted {
                 state.observed_running_since = None;
                 state.lifecycle_alarms_cleared = false;
-                return;
+                return None;
             }
             let observed = *state.observed_running_since.get_or_insert(now);
             if state.lifecycle_alarms_cleared {
-                return;
+                return None;
             }
             now - info.started_at.unwrap_or(observed)
         };
         let window_secs = i64::try_from(self.config.stable_window_secs).unwrap_or(i64::MAX);
         if stable_for < chrono::Duration::seconds(window_secs) {
-            return;
+            return None;
         }
 
-        let detail = format!(
-            "Container '{}' has been running for {} minute(s) without restarting or exiting.",
-            container.container_name,
-            stable_for.num_minutes()
-        );
+        Some(PendingClear {
+            kind: ClearKind::Lifecycle,
+            detail: format!(
+                "Container '{}' has been running for {} minute(s) without restarting or exiting.",
+                container.container_name,
+                stable_for.num_minutes()
+            ),
+        })
+    }
+
+    /// Resolve every condition this poll found cleared for `container` in
+    /// one call, so the container gets one recovery notification however
+    /// many of its conditions (lifecycle, CPU, memory) cleared together.
+    /// Each cleared stretch is marked only once the resolve succeeded, so a
+    /// failed write is retried on the next poll.
+    async fn resolve_cleared_alarms(
+        &self,
+        container: &deployment_containers::Model,
+        pending: Vec<PendingClear>,
+    ) {
+        if pending.is_empty() {
+            return;
+        }
+        let cleared: Vec<ClearedCondition<'_>> = pending
+            .iter()
+            .map(|clear| ClearedCondition {
+                alarm_types: match &clear.kind {
+                    ClearKind::Lifecycle => &CONTAINER_LIFECYCLE_ALARM_TYPES[..],
+                    ClearKind::Resource(alarm_type) => std::slice::from_ref(alarm_type),
+                },
+                detail: &clear.detail,
+            })
+            .collect();
         match self
             .alarm_service
-            .resolve_cleared_container_alarms(
-                container.id,
-                &CONTAINER_LIFECYCLE_ALARM_TYPES,
-                &detail,
-            )
+            .resolve_cleared_container_alarms(container.id, &cleared)
             .await
         {
             Ok(_) => {
-                if let Some(state) = self.container_states.write().await.get_mut(&container.id) {
-                    state.lifecycle_alarms_cleared = true;
+                for clear in &pending {
+                    match clear.kind {
+                        ClearKind::Lifecycle => {
+                            if let Some(state) =
+                                self.container_states.write().await.get_mut(&container.id)
+                            {
+                                state.lifecycle_alarms_cleared = true;
+                            }
+                        }
+                        ClearKind::Resource(alarm_type) => {
+                            if let Some(state) = self
+                                .resource_clear_states
+                                .write()
+                                .await
+                                .get_mut(&(container.id, alarm_type.as_str()))
+                            {
+                                state.cleared = true;
+                            }
+                        }
+                    }
                 }
                 self.log_state
                     .report_op_success(container, ContainerOp::ResolveClearedAlarms);
@@ -1402,13 +1475,14 @@ impl ContainerHealthMonitor {
             .unwrap_or(false)
     }
 
-    /// Check CPU and memory usage against thresholds
+    /// Check CPU and memory usage against thresholds. Returns the resource
+    /// conditions found cleared on this check.
     async fn check_resource_usage(
         &self,
         container: &deployment_containers::Model,
         deployment: &deployments::Model,
         deployer: &dyn ContainerDeployer,
-    ) {
+    ) -> Vec<PendingClear> {
         let stats = match deployer.get_container_stats(&container.container_id).await {
             Ok(s) => s,
             Err(e) => {
@@ -1416,12 +1490,12 @@ impl ContainerHealthMonitor {
                     "Failed to get stats for container {} ({}): {}",
                     container.id, container.container_name, e
                 );
-                return;
+                return Vec::new();
             }
         };
 
         self.check_resource_stats(container, deployment, &stats)
-            .await;
+            .await
     }
 
     async fn check_resource_stats(
@@ -1429,7 +1503,8 @@ impl ContainerHealthMonitor {
         container: &deployment_containers::Model,
         deployment: &deployments::Model,
         stats: &temps_deployer::ContainerStats,
-    ) {
+    ) -> Vec<PendingClear> {
+        let mut cleared = Vec::new();
         // Check CPU.
         //
         // `stats.cpu_percent` is the raw Docker number where 100% == one core, so
@@ -1487,13 +1562,15 @@ impl ContainerHealthMonitor {
         } else {
             self.reset_resource_counter(container.id, AlarmType::HighCpu.as_str())
                 .await;
-            self.note_resource_healthy(container, AlarmType::HighCpu, || {
-                format!(
-                    "CPU back at {cpu_utilization:.0}% of available capacity, under the {:.0}% threshold.",
-                    self.config.cpu_threshold_percent
-                )
-            })
-            .await;
+            cleared.extend(
+                self.note_resource_healthy(container, AlarmType::HighCpu, || {
+                    format!(
+                        "CPU back at {cpu_utilization:.0}% of available capacity, under the {:.0}% threshold.",
+                        self.config.cpu_threshold_percent
+                    )
+                })
+                .await,
+            );
         }
 
         // Check memory
@@ -1527,13 +1604,15 @@ impl ContainerHealthMonitor {
             } else {
                 self.reset_resource_counter(container.id, AlarmType::HighMemory.as_str())
                     .await;
-                self.note_resource_healthy(container, AlarmType::HighMemory, || {
-                    format!(
-                        "Memory back at {mem_percent:.1}%, under the {:.0}% threshold.",
-                        self.config.memory_threshold_percent
-                    )
-                })
-                .await;
+                cleared.extend(
+                    self.note_resource_healthy(container, AlarmType::HighMemory, || {
+                        format!(
+                            "Memory back at {mem_percent:.1}%, under the {:.0}% threshold.",
+                            self.config.memory_threshold_percent
+                        )
+                    })
+                    .await,
+                );
             }
         }
 
@@ -1543,6 +1622,7 @@ impl ContainerHealthMonitor {
             self.write_container_metrics(store, container, deployment, stats)
                 .await;
         }
+        cleared
     }
 
     /// Emit container resource metric points to the metrics store.
@@ -1800,46 +1880,30 @@ impl ContainerHealthMonitor {
 
     /// Record a below-threshold check. After as many consecutive healthy
     /// checks as it takes to fire ([`ContainerHealthConfig::consecutive_threshold_checks`]),
-    /// resolve the container's open alarms of `alarm_type`, once per
+    /// the container's open alarms of `alarm_type` are due to clear, once per
     /// healthy stretch.
     async fn note_resource_healthy(
         &self,
         container: &deployment_containers::Model,
         alarm_type: AlarmType,
         detail: impl FnOnce() -> String,
-    ) {
+    ) -> Option<PendingClear> {
         let key = (container.id, alarm_type.as_str());
         {
             let mut states = self.resource_clear_states.write().await;
             let state = states.entry(key).or_default();
             if state.cleared {
-                return;
+                return None;
             }
             state.healthy_checks = state.healthy_checks.saturating_add(1);
             if state.healthy_checks < self.config.consecutive_threshold_checks.max(1) {
-                return;
+                return None;
             }
         }
-        match self
-            .alarm_service
-            .resolve_cleared_container_alarms(container.id, &[alarm_type], &detail())
-            .await
-        {
-            Ok(_) => {
-                if let Some(state) = self.resource_clear_states.write().await.get_mut(&key) {
-                    state.cleared = true;
-                }
-                self.log_state
-                    .report_op_success(container, ContainerOp::ResolveClearedAlarms);
-            }
-            Err(error) => {
-                self.log_state.report_op_failure(
-                    container,
-                    ContainerOp::ResolveClearedAlarms,
-                    &error,
-                );
-            }
-        }
+        Some(PendingClear {
+            kind: ClearKind::Resource(alarm_type),
+            detail: detail(),
+        })
     }
 }
 

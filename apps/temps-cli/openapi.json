@@ -79857,7 +79857,7 @@
         "description": "Request body for `POST .../alarms/{alarm_id}/silence`.",
         "properties": {
           "duration_hours": {
-            "description": "How long, in hours (1 to 168), to suppress new alarms of this alarm's\nscope: the same type, project, deployment, container, service and\nalert rule. The silence covers future re-fires of that scope, not\nonly this alarm, and ends early if this alarm is resolved. To clear\nalarms without muting future ones, acknowledge or resolve them.",
+            "description": "How long, in hours (1 to 168), to suppress new alarms of this alarm's\nscope: the same type, project, deployment, container, service and\nalert rule. The silence covers future re-fires of that scope, not\nonly this alarm, and ends early if this alarm is resolved. To clear\nalarms from the open backlog without muting future ones, resolve them\n(acknowledged alarms stay open).",
             "format": "int64",
             "type": "integer"
           }
@@ -159186,7 +159186,7 @@
             "bearer_auth": []
           }
         ],
-        "summary": "Silence an alarm's scope: for the chosen duration, new alarms of the same\ntype, project, deployment, container, service and alert rule are not\nraised or notified. This mutes future re-fires, not just this alarm, and\ndoes not resolve it. To clear alarms without muting new ones, acknowledge\nor resolve them (`POST .../alarms/bulk` accepts `older_than`).",
+        "summary": "Silence an alarm's scope: for the chosen duration, new alarms of the same\ntype, project, deployment, container, service and alert rule are not\nraised or notified. This mutes future re-fires, not just this alarm, and\ndoes not resolve it. To clear alarms from the open backlog without muting\nnew ones, resolve them (`POST .../alarms/bulk` accepts `older_than`);\nacknowledged alarms stay open.",
         "tags": [
           "Alarms"
         ]
@@ -201005,7 +201005,7 @@
             "bearer_auth": []
           }
         ],
-        "summary": "Silence a system alarm's scope: for the chosen duration, new alarms of the\nsame type and scope are not raised or notified. This mutes future\nre-fires, not just this alarm, and does not resolve it. To clear alarms\nwithout muting new ones, acknowledge or resolve them.",
+        "summary": "Silence a system alarm's scope: for the chosen duration, new alarms of the\nsame type and scope are not raised or notified. This mutes future\nre-fires, not just this alarm, and does not resolve it. To clear alarms\nfrom the open backlog without muting new ones, resolve them\n(`POST /system/alarms/bulk` accepts `older_than`); acknowledged alarms\nstay open.",
         "tags": [
           "Alarms"
         ]

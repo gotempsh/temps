@@ -19011,8 +19011,9 @@ export const unsilenceAlarmMutation = (options?: Partial<Options<UnsilenceAlarmD
  * Silence an alarm's scope: for the chosen duration, new alarms of the same
  * type, project, deployment, container, service and alert rule are not
  * raised or notified. This mutes future re-fires, not just this alarm, and
- * does not resolve it. To clear alarms without muting new ones, acknowledge
- * or resolve them (`POST .../alarms/bulk` accepts `older_than`).
+ * does not resolve it. To clear alarms from the open backlog without muting
+ * new ones, resolve them (`POST .../alarms/bulk` accepts `older_than`);
+ * acknowledged alarms stay open.
  */
 export const silenceAlarmMutation = (options?: Partial<Options<SilenceAlarmData>>): UseMutationOptions<unknown, DefaultError, Options<SilenceAlarmData>> => {
     const mutationOptions: UseMutationOptions<unknown, DefaultError, Options<SilenceAlarmData>> = {
@@ -31556,7 +31557,9 @@ export const unsilenceSystemAlarmMutation = (options?: Partial<Options<Unsilence
  * Silence a system alarm's scope: for the chosen duration, new alarms of the
  * same type and scope are not raised or notified. This mutes future
  * re-fires, not just this alarm, and does not resolve it. To clear alarms
- * without muting new ones, acknowledge or resolve them.
+ * from the open backlog without muting new ones, resolve them
+ * (`POST /system/alarms/bulk` accepts `older_than`); acknowledged alarms
+ * stay open.
  */
 export const silenceSystemAlarmMutation = (options?: Partial<Options<SilenceSystemAlarmData>>): UseMutationOptions<unknown, DefaultError, Options<SilenceSystemAlarmData>> => {
     const mutationOptions: UseMutationOptions<unknown, DefaultError, Options<SilenceSystemAlarmData>> = {
