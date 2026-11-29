@@ -75,6 +75,17 @@ struct Connection {
 }
 
 impl TempsClientInner {
+    /// Whether `connection_id` is the platform connection in use.
+    fn is_current(&self, connection_id: u64) -> bool {
+        let current = match self.connection.read() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        current
+            .as_ref()
+            .is_some_and(|connection| connection.id == connection_id)
+    }
+
     /// A connection is gone: forget it unless a newer one already took its
     /// place, and fail only the requests that were sent on it.
     async fn connection_ended(&self, connection_id: u64) {
@@ -268,6 +279,14 @@ impl TempsClient {
                         }
                     }
                     ChannelMessage::Event(evt) => {
+                        // A replaced connection may stay open: what the
+                        // platform still sends on it is not from the
+                        // connection it authenticated last, and the plugin
+                        // must not act on it.
+                        if !reader_inner.is_current(connection_id) {
+                            debug!("Discarding an event from a replaced platform connection");
+                            break;
+                        }
                         if let Err(mpsc::error::TrySendError::Full(_)) =
                             reader_inner.events.try_send(evt.event)
                         {
@@ -554,6 +573,57 @@ mod tests {
             .matches("events behind; dropping an event")
             .count();
         assert_eq!(warnings, DROPPED, "one warning per dropped event");
+    }
+
+    /// The platform connects again while its previous connection is still
+    /// open. An event that arrives on the previous one afterwards is not
+    /// handed to the plugin: only the connection in use delivers events.
+    #[tokio::test]
+    async fn an_event_arriving_on_a_replaced_connection_is_discarded() {
+        use tokio_tungstenite::tungstenite::protocol::Role;
+        use tokio_tungstenite::WebSocketStream;
+
+        fn event_frame(id: &str) -> Message {
+            let event: temps_plugin_protocol::PluginEvent =
+                serde_json::from_value(serde_json::json!({
+                    "id": id,
+                    "event_type": "deployment.succeeded",
+                    "timestamp": "2026-01-01T00:00:00Z",
+                    "project_id": 1,
+                    "data": {},
+                }))
+                .unwrap();
+            let frame =
+                serde_json::to_string(&ChannelMessage::Event(ChannelEvent { event })).unwrap();
+            Message::Text(frame.into())
+        }
+
+        let (plugin_io, platform_io) = tokio::io::duplex(64 * 1024);
+        let plugin_ws = WebSocketStream::from_raw_socket(plugin_io, Role::Client, None).await;
+        let mut replaced_platform =
+            WebSocketStream::from_raw_socket(platform_io, Role::Server, None).await;
+        let (client, mut events) = TempsClient::from_ws(plugin_ws);
+
+        let (plugin_io, platform_io) = tokio::io::duplex(64 * 1024);
+        let plugin_ws = WebSocketStream::from_raw_socket(plugin_io, Role::Client, None).await;
+        let mut platform_ws =
+            WebSocketStream::from_raw_socket(platform_io, Role::Server, None).await;
+        client.attach(plugin_ws);
+
+        replaced_platform.send(event_frame("late")).await.unwrap();
+        platform_ws.send(event_frame("current")).await.unwrap();
+
+        let delivered = tokio::time::timeout(std::time::Duration::from_secs(5), events.recv())
+            .await
+            .expect("the connection in use delivers its event")
+            .expect("the event queue is open");
+        assert_eq!(delivered.id, "current");
+        let more = tokio::time::timeout(std::time::Duration::from_millis(300), events.recv()).await;
+        assert!(
+            more.is_err(),
+            "nothing else is delivered: {:?}",
+            more.map(|event| event.map(|event| event.id))
+        );
     }
 
     /// The platform connects again while its previous connection is still

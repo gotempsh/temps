@@ -779,11 +779,14 @@ async fn serve<P: ExternalPlugin>(
 
     info!(plugin = %plugin_name, "Plugin fully initialized and serving requests");
 
-    // Spawn event delivery task (events received via channel)
+    // Spawn event delivery task (events received via channel). It ends with
+    // this function: the context it holds keeps the event queue open, so it
+    // would otherwise wait for events for as long as the program runs, and
+    // keep the plugin and its platform client with it.
     let event_plugin = plugin.clone();
     let event_ctx = ctx.clone();
     let event_plugin_name = plugin_name.clone();
-    spawn_event_delivery(event_rx, event_plugin, event_ctx, event_plugin_name);
+    let _event_task = spawn_event_delivery(event_rx, event_plugin, event_ctx, event_plugin_name);
 
     // Wait for shutdown
     shutdown.await;
@@ -804,14 +807,15 @@ impl Drop for AbortOnDrop {
     }
 }
 
-/// Spawn a task that reads events from the channel and calls on_event.
+/// Spawn a task that reads events from the channel and calls on_event. The
+/// task is stopped when what this returns is dropped.
 fn spawn_event_delivery<P: ExternalPlugin>(
     mut event_rx: EventReceiver,
     plugin: Arc<P>,
     ctx: PluginContext,
     plugin_name: String,
-) {
-    tokio::spawn(async move {
+) -> AbortOnDrop {
+    AbortOnDrop(tokio::spawn(async move {
         while let Some(event) = event_rx.recv().await {
             debug!(
                 plugin = %plugin_name,
@@ -821,7 +825,7 @@ fn spawn_event_delivery<P: ExternalPlugin>(
             plugin.on_event(&ctx, event);
         }
         debug!(plugin = %plugin_name, "Event delivery task ended");
-    });
+    }))
 }
 
 /// Simple health check handler.
@@ -1509,6 +1513,43 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         assert_eq!(body, "error: Platform channel closed unexpectedly");
+    }
+
+    /// The task that hands events to the plugin ends when the plugin stops
+    /// being served, although the plugin's context still holds the queue the
+    /// events come from: it lets go of the plugin and of the queue.
+    #[tokio::test]
+    async fn the_event_task_ends_when_the_plugin_is_no_longer_served() {
+        let (client, events) = TempsClient::detached();
+        let ctx = PluginContext::new(
+            client,
+            "probe".to_string(),
+            // Named, never opened: the task under test touches no file.
+            std::path::PathBuf::from("probe-data"),
+            None,
+            None,
+            None,
+            SECRET.to_string(),
+        );
+        let plugin = Arc::new(Probe::default());
+
+        let task = spawn_event_delivery(events, plugin.clone(), ctx.clone(), "probe".to_string());
+        assert_eq!(Arc::strong_count(&plugin), 2);
+        drop(task);
+
+        for _ in 0..500 {
+            if Arc::strong_count(&plugin) == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            Arc::strong_count(&plugin),
+            1,
+            "the task still holds the plugin after it was stopped"
+        );
+        // The context, and with it the event queue, outlives the task.
+        assert_eq!(ctx.plugin_name(), "probe");
     }
 
     /// A plugin started as a child process keeps its single channel: a second
