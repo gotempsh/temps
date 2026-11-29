@@ -3,6 +3,7 @@
 
 import { expect, test } from '@playwright/test'
 import type { DeploymentResponse } from '../../src/api/client'
+import { emptyShellBody } from '../fixtures'
 
 const now = Date.now()
 const deployments: DeploymentResponse[] = Array.from(
@@ -74,7 +75,7 @@ for (const width of [1920, 1024, 768, 640, 390, 320]) {
     await page.route('**/api/**', async (route) => {
       const url = new URL(route.request().url())
       const path = url.pathname
-      let json: unknown = []
+      let json: unknown = emptyShellBody(url) ?? []
       if (path === '/api/user/me')
         json = {
           id: 42,
