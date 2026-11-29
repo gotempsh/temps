@@ -75,15 +75,30 @@ struct Connection {
 }
 
 impl TempsClientInner {
-    /// Whether `connection_id` is the platform connection in use.
-    fn is_current(&self, connection_id: u64) -> bool {
+    /// Hand `event` to the plugin if `connection_id` is still the platform
+    /// connection in use. Returns whether it is.
+    ///
+    /// The connection is held as it is until the event is queued, so a
+    /// connection that replaces this one cannot queue an event of its own
+    /// ahead of one that was accepted from this one.
+    fn queue_event(&self, connection_id: u64, event: temps_plugin_protocol::PluginEvent) -> bool {
         let current = match self.connection.read() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
-        current
+        if !current
             .as_ref()
             .is_some_and(|connection| connection.id == connection_id)
+        {
+            return false;
+        }
+        if let Err(mpsc::error::TrySendError::Full(_)) = self.events.try_send(event) {
+            warn!(
+                "Plugin event handler is {} events behind; dropping an event",
+                EVENT_CHANNEL_CAPACITY
+            );
+        }
+        true
     }
 
     /// A connection is gone: forget it unless a newer one already took its
@@ -283,17 +298,9 @@ impl TempsClient {
                         // platform still sends on it is not from the
                         // connection it authenticated last, and the plugin
                         // must not act on it.
-                        if !reader_inner.is_current(connection_id) {
+                        if !reader_inner.queue_event(connection_id, evt.event) {
                             debug!("Discarding an event from a replaced platform connection");
                             break;
-                        }
-                        if let Err(mpsc::error::TrySendError::Full(_)) =
-                            reader_inner.events.try_send(evt.event)
-                        {
-                            warn!(
-                                "Plugin event handler is {} events behind; dropping an event",
-                                EVENT_CHANNEL_CAPACITY
-                            );
                         }
                     }
                     ChannelMessage::Request(_) => {
