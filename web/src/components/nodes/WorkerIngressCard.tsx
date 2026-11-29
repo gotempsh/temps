@@ -59,6 +59,7 @@ import {
 } from '@/components/ui/select'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Switch } from '@/components/ui/switch'
+import { WorkerIngressLease } from '@/components/nodes/WorkerIngressLease'
 import { WorkerIngressSummary } from '@/components/nodes/WorkerIngressSummary'
 import { WorkerTunnels } from '@/components/nodes/WorkerTunnels'
 import { ingressSetupUrl } from '@/components/nodes/ingress-setup'
@@ -743,6 +744,10 @@ export function WorkerIngressCard({ node }: { node: NodeInfoResponse }) {
             {!workerOff && !tunnelFirst && (
               <div className="border-t pt-4">{tunnels}</div>
             )}
+
+            {!workerOff && (
+              <WorkerIngressLease nodeId={node.id} settings={settings} />
+            )}
           </div>
         )}
 
@@ -786,9 +791,9 @@ export function WorkerIngressCard({ node }: { node: NodeInfoResponse }) {
                   health-checking load balancer for ingress failover.
                 </li>
                 <li>
-                  Workers retain their last authorized routing configuration for
-                  up to five minutes without the control plane. After that, new
-                  requests fail closed until synchronization recovers.
+                  Without the control plane, a worker keeps its last routes and
+                  certificates for its lease (above), then fails closed until it
+                  syncs again. Certificates do not renew in the meantime.
                 </li>
                 <li>
                   Before turning ingress off, move DNS or load-balancer traffic
