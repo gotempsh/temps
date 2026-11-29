@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import path from 'node:path'
-import { defineConfig } from '@rsbuild/core'
+import { defaultAllowedOrigins, defineConfig } from '@rsbuild/core'
 import { pluginReact } from '@rsbuild/plugin-react'
 
 const rsbuildOutputPath = process.env.RSBUILD_OUTPUT_PATH as string | undefined
@@ -116,6 +116,21 @@ export const consoleSocketProxy = (target: string) => {
   }
 }
 
+/**
+ * Which pages may call the dev server from another origin.
+ *
+ * The dev server would answer every preflight itself, for the local origins
+ * it allows. A plugin's page runs in a sandboxed frame whose origin is `null`
+ * and is none of them, so its calls to its own plugin were refused before they
+ * reached the API, which is what knows the page's ticket and answers that
+ * preflight. Preflights are passed on instead: the API answers the ones under
+ * `/api`, as it does behind the production binary.
+ */
+export const devServerCors = {
+  origin: defaultAllowedOrigins,
+  preflightContinue: true,
+}
+
 /** HTML shell for the console; carries `<html lang="en">`. */
 export const htmlTemplatePath = path.resolve(import.meta.dirname, 'index.html')
 const consoleKitEntry = path.resolve(
@@ -150,6 +165,7 @@ export default defineConfig({
     template: htmlTemplatePath,
   },
   server: {
+    cors: devServerCors,
     // API WebSockets go to the Console listener, the remaining /api surface
     // to the API listener. Use the native http-proxy-middleware filter: its
     // WebSocket upgrade handler evaluates every configured proxy, so a broad
