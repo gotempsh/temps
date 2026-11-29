@@ -23,6 +23,7 @@ import type {
   NodeInfoResponse,
 } from '@/api/client'
 import { nodeIsUnreachable, WORKER_NODES_URL } from '@/lib/worker-nodes'
+import { staleSnapshotLine } from '@/lib/worker-ingress'
 
 export type NodeSection =
   'overview' | 'monitoring' | 'networking' | 'builds' | 'scheduling'
@@ -130,7 +131,9 @@ export interface NodeAlertInput {
     overlay_status?: string | null
     overlay_last_error?: string | null
     public_ingress_enabled: boolean
+    public_ingress_running?: boolean | null
     public_ingress_last_error?: string | null
+    public_ingress_effective_lease_secs?: number
   }
   /** This node's resolver as the cluster DNS status reports it. */
   dns?: {
@@ -209,7 +212,16 @@ export function nodeOverviewAlerts(input: NodeAlertInput): NodeAlert[] {
     })
   }
 
-  if (node.public_ingress_enabled && node.public_ingress_last_error) {
+  const stale = staleSnapshotLine(node, input.now)
+  if (stale) {
+    alerts.push({
+      key: 'ingress',
+      tone: 'warn',
+      title: 'Serving its last snapshot',
+      description: stale,
+      action: { label: 'Open networking', to: networking },
+    })
+  } else if (node.public_ingress_enabled && node.public_ingress_last_error) {
     alerts.push({
       key: 'ingress',
       tone: 'warn',

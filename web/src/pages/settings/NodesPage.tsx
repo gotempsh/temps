@@ -43,6 +43,7 @@ import { queryKeyPrefix } from '@/lib/refresh'
 import { workerIngressWay } from '@/lib/worker-ingress'
 import { ingressSetupUrl } from '@/components/nodes/ingress-setup'
 import { NodeSandboxesPanel } from '@/components/nodes/NodeSandboxesPanel'
+import { EdgeCacheCard } from '@/components/nodes/EdgeCacheCard'
 import { NodeRoleBadge } from '@/components/nodes/NodeRoleBadge'
 import { NodeLabelsCard } from '@/components/nodes/NodeLabelsCard'
 import { NodeRowActions } from '@/components/nodes/NodeRowActions'
@@ -1665,6 +1666,7 @@ function NodeDetail({
         <>
           <NodeNetworkStatusCard node={node} />
           {node.role === 'worker' && <WorkerIngressCard node={node} />}
+          {node.role === 'worker' && <EdgeCacheCard node={node} />}
           {(node.role === 'worker' || node.role === 'control-plane') && (
             <NodeNetworkPolicySettings
               key={`policy-${node.id}`}

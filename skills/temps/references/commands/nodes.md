@@ -388,6 +388,7 @@ Show or change whether a node serves public HTTP(S) traffic itself, and on which
 | `--https-port <port>` | HTTPS port to listen on | - | No |
 | `--listen-address <addr>` | Local address to bind ("" for automatic) | - | No |
 | `--public-address <addr>` | Address DNS points at ("" for the listen address) | - | No |
+| `--lease <duration>` | How long it keeps serving without the control plane: 5m to 30d, or default (7d) | - | No |
 | `--toggle-only` | Only flip enabled with --enable/--disable, without saving ports or addresses | - | No |
 | `--check` | Check from the control plane that the node answers on its public address | - | No |
 | `-y, --yes` | Do not ask before disabling | - | No |

@@ -4,14 +4,14 @@
 /**
  * Scheduling role of a worker node, read from its `temps.sh/role` label.
  *
- * Mirrors `NODE_ROLE_LABEL` / `BUILDER_NODE_ROLE` / `DEDICATED_NODE_ROLE` in
- * `crates/temps-nodes/src/services/node_scheduler.rs`. The nodes API
+ * Mirrors `NODE_ROLE_LABEL` and `NODE_ROLES` in
+ * `crates/temps-core/src/node_labels.rs`. The nodes API
  * already returns every label, so the console derives the role instead of
  * the server shipping a second copy of the same fact.
  */
 export const NODE_ROLE_LABEL = 'temps.sh/role'
 
-export type NodeSchedulingRole = 'builder' | 'dedicated'
+export type NodeSchedulingRole = 'builder' | 'dedicated' | 'edge'
 
 /** The node's scheduling role, or `null` for an ordinary worker. */
 export function nodeSchedulingRole(labels: unknown): NodeSchedulingRole | null {
@@ -19,7 +19,9 @@ export function nodeSchedulingRole(labels: unknown): NodeSchedulingRole | null {
     return null
   }
   const role = (labels as Record<string, unknown>)[NODE_ROLE_LABEL]
-  return role === 'builder' || role === 'dedicated' ? role : null
+  return role === 'builder' || role === 'dedicated' || role === 'edge'
+    ? role
+    : null
 }
 
 export const NODE_ROLE_BADGE: Record<
@@ -35,6 +37,11 @@ export const NODE_ROLE_BADGE: Record<
     label: 'Dedicated',
     description:
       'Dedicated node (temps.sh/role=dedicated): only runs environments that pin it in Target nodes. Unpinned deployments, label selectors and automatic sandbox placement skip it.',
+  },
+  edge: {
+    label: 'Edge',
+    description:
+      "Edge node (temps.sh/role=edge): takes visitors' traffic near them, caches what apps mark cacheable and forwards the rest to the worker running the app. Never hosts applications, builds or sandboxes.",
   },
 }
 

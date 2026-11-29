@@ -26,6 +26,7 @@ function node(overrides: Partial<NodeInfoResponse> = {}): NodeInfoResponse {
     created_at: new Date(NOW - 86_400_000).toISOString(),
     public_ingress_enabled: false,
     public_ingress_unsupported_reasons: [],
+    public_ingress_effective_lease_secs: 7 * 24 * 60 * 60,
     serving_containers: 0,
     live_sandboxes: 0,
     ...overrides,

@@ -114,6 +114,8 @@ Ingress nodes run the same Pingora engine as the control-plane proxy, fed by the
 
 Ingress routes and certificates are **fail-static**: an ingress node that cannot reach the control plane keeps its last snapshot, and drops everything on an explicit rejection (401/403/404: removed or revoked). Certificates work until they expire; renewal needs the control plane. This matters most for a laptop control plane, which is offline whenever the laptop sleeps.
 
+How long "keeps its last snapshot" lasts is a lease the control plane grants with every snapshot, set per node (`nodes.public_ingress_lease_secs`, 5 minutes to 30 days, 7 days when unset) on the worker's page; ADR-119 D4 has the details. A node removed while it is unreachable keeps serving until its lease ends or it reconnects and is refused, so a shorter lease bounds that exposure and a longer one rides out a longer outage. While a node serves a snapshot it could not refresh, it reports `serving last snapshot from <time>; control plane unreachable`, and the node page shows that rather than a healthy state.
+
 ### D8. DNS and certificates for ingress nodes
 
 - A node records its public ingress address. Self-hosted operators point DNS at one or more ingress addresses, listed in the UI.
