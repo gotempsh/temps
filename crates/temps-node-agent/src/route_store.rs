@@ -476,6 +476,19 @@ impl RouteStore {
         snapshot
     }
 
+    /// When the snapshot being served arrived from the control plane, and
+    /// when its lease ends, as seconds since the epoch. The lease counts
+    /// from the arrival, so a restart reads the same two moments from
+    /// `routes.json`. `None` while nothing is served under a lease: before
+    /// the first snapshot, with ingress off, or after a refusal.
+    pub(crate) fn public_ingress_lease_window(&self) -> Option<(i64, i64)> {
+        let expires_at = self.public_ingress_expires_at.load(Ordering::Acquire);
+        (expires_at > 0 && self.public_enabled.load(Ordering::Acquire)).then(|| {
+            let lease = lease_secs(&self.public_ingress.read());
+            (expires_at.saturating_sub(lease), expires_at)
+        })
+    }
+
     pub(crate) fn public_ingress_runtime_status(&self) -> (bool, bool, usize) {
         (
             self.public_enabled.load(Ordering::Acquire),
@@ -1516,6 +1529,34 @@ mod tests {
     }
 
     #[test]
+    fn the_lease_window_starts_when_the_snapshot_arrived() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("routes.json");
+        let store = RouteStore::new(path.clone());
+        assert_eq!(store.public_ingress_lease_window(), None);
+
+        let day = 24 * 60 * 60;
+        let before = chrono::Utc::now().timestamp();
+        store.apply_public_snapshot(leased_snapshot(Some(day)));
+        let after = chrono::Utc::now().timestamp();
+        let (arrived, ends) = store.public_ingress_lease_window().unwrap();
+        assert!((before..=after).contains(&arrived), "{arrived}");
+        assert_eq!(ends - arrived, day as i64);
+
+        // Restarted six hours into the outage: the snapshot is as old as it
+        // was, not as new as the process.
+        let mut on_disk = persisted(&path);
+        on_disk["public_ingress_expires_at"] = serde_json::json!(after + 18 * 60 * 60);
+        std::fs::write(&path, on_disk.to_string()).unwrap();
+        let restarted = RouteStore::new(path);
+        restarted.load_from_disk();
+        assert_eq!(
+            restarted.public_ingress_lease_window(),
+            Some((after - 6 * 60 * 60, after + 18 * 60 * 60))
+        );
+    }
+
+    #[test]
     fn a_refusal_stops_serving_whatever_the_lease() {
         let dir = TempDir::new().unwrap();
         let store = RouteStore::new(dir.path().join("routes.json"));
@@ -1527,6 +1568,8 @@ mod tests {
         store.apply_public_snapshot(PublicIngressSnapshot::default());
         assert!(store.lookup_public("app.example.test").is_none());
         assert!(!store.edge_cache_enabled());
+        // Nothing is left to serve, so no lease is running either.
+        assert_eq!(store.public_ingress_lease_window(), None);
     }
 
     #[test]

@@ -514,6 +514,13 @@ pub struct NodeInfoResponse {
     pub public_ingress_route_count: Option<i32>,
     pub public_ingress_unsupported_route_count: Option<i32>,
     pub public_ingress_unsupported_reasons: Vec<String>,
+    /// How long this node keeps serving public traffic from its last
+    /// snapshot without reaching the control plane, in seconds, as the
+    /// operator set it (ADR-080 D7). `None` is the default.
+    pub public_ingress_lease_secs: Option<i32>,
+    /// The lease the node is granted with its snapshots: its own, or the
+    /// seven-day default.
+    pub public_ingress_effective_lease_secs: u64,
     /// This node's subnet of the cluster compute pool, if allocated.
     #[serde(default)]
     pub compute_cidr: Option<String>,
@@ -810,6 +817,7 @@ pub struct ClusterDnsStatusResponse {
         admin_set_node_public_ingress,
         crate::handlers::node_public_ingress::get_public_ingress_settings,
         crate::handlers::node_public_ingress::update_public_ingress_settings,
+        crate::handlers::node_public_ingress::update_public_ingress_lease,
         crate::handlers::node_public_ingress::check_public_ingress,
         admin_get_node_build_limits,
         admin_set_node_build_limits,
@@ -910,6 +918,7 @@ pub struct ClusterDnsStatusResponse {
         crate::handlers::node_public_ingress::PublicIngressCheck,
         crate::handlers::node_public_ingress::PublicIngressCheckStep,
         crate::handlers::node_public_ingress::UpdatePublicIngressSettingsRequest,
+        crate::handlers::node_public_ingress::UpdatePublicIngressLeaseRequest,
         temps_core::worker_ingress::AddressScope,
         temps_core::worker_ingress::IngressMode,
     )),
@@ -973,6 +982,10 @@ pub fn configure_admin_routes() -> Router<Arc<NodeAdminState>> {
             "/internal/nodes/{node_id}/public-ingress/settings",
             get(crate::handlers::node_public_ingress::get_public_ingress_settings)
                 .put(crate::handlers::node_public_ingress::update_public_ingress_settings),
+        )
+        .route(
+            "/internal/nodes/{node_id}/public-ingress/lease",
+            axum::routing::put(crate::handlers::node_public_ingress::update_public_ingress_lease),
         )
         .route(
             "/internal/nodes/{node_id}/public-ingress/check",
@@ -2934,6 +2947,8 @@ fn control_plane_node_response(app_state: &NodeAdminState) -> NodeInfoResponse {
         public_ingress_route_count: None,
         public_ingress_unsupported_route_count: None,
         public_ingress_unsupported_reasons: Vec::new(),
+        public_ingress_lease_secs: None,
+        public_ingress_effective_lease_secs: temps_core::worker_ingress::INGRESS_LEASE_SECS,
         // The control plane's overlay is shown under Cluster network.
         compute_cidr: None,
         overlay_status: None,
@@ -3022,6 +3037,9 @@ async fn admin_list_nodes(
                 n.public_ingress_unsupported_reasons,
             )
             .unwrap_or_default(),
+            public_ingress_lease_secs: n.public_ingress_lease_secs,
+            public_ingress_effective_lease_secs:
+                temps_core::worker_ingress::granted_ingress_lease_secs(n.public_ingress_lease_secs),
             compute_cidr: n.compute_cidr,
             overlay_status: n.overlay_status,
             overlay_last_error: n.overlay_last_error,
@@ -3120,6 +3138,10 @@ async fn admin_get_node(
             node.public_ingress_unsupported_reasons,
         )
         .unwrap_or_default(),
+        public_ingress_lease_secs: node.public_ingress_lease_secs,
+        public_ingress_effective_lease_secs: temps_core::worker_ingress::granted_ingress_lease_secs(
+            node.public_ingress_lease_secs,
+        ),
         compute_cidr: node.compute_cidr,
         overlay_status: node.overlay_status,
         overlay_last_error: node.overlay_last_error,
@@ -5433,6 +5455,7 @@ mod tests {
             public_ingress_route_count: None,
             public_ingress_unsupported_route_count: None,
             public_ingress_unsupported_reasons: serde_json::json!([]),
+            public_ingress_lease_secs: None,
             occupied_ranges: None,
             overlay_status: None,
             overlay_last_error: None,

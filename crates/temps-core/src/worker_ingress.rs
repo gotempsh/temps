@@ -453,6 +453,29 @@ pub const INGRESS_LEASE_SECS: u64 = 7 * 24 * 60 * 60;
 /// thirty days. A certificate renews well inside that.
 pub const MAX_INGRESS_LEASE_SECS: u64 = 30 * 24 * 60 * 60;
 
+/// The shortest lease a node applies, and so the shortest an operator can
+/// set: a shorter one would drop routes between two ordinary syncs.
+pub const MIN_INGRESS_LEASE_SECS: u64 = LEGACY_INGRESS_LEASE_SECS;
+
+/// Whether `secs` is a lease an operator can set for a node: one every
+/// agent applies unchanged.
+pub fn is_ingress_lease_secs(secs: i64) -> bool {
+    u64::try_from(secs)
+        .is_ok_and(|secs| (MIN_INGRESS_LEASE_SECS..=MAX_INGRESS_LEASE_SECS).contains(&secs))
+}
+
+/// The lease the control plane grants a node: the node's own
+/// (`nodes.public_ingress_lease_secs`) when the operator set one, else
+/// [`INGRESS_LEASE_SECS`]. A stored value outside the bounds, which the API
+/// and the column both refuse, is brought inside them rather than sent.
+pub fn granted_ingress_lease_secs(configured: Option<i32>) -> u64 {
+    configured.map_or(INGRESS_LEASE_SECS, |secs| {
+        u64::try_from(secs)
+            .unwrap_or(MIN_INGRESS_LEASE_SECS)
+            .clamp(MIN_INGRESS_LEASE_SECS, MAX_INGRESS_LEASE_SECS)
+    })
+}
+
 /// The lease a node applies for what the control plane sent: the legacy
 /// five minutes when it sent none, never more than
 /// [`MAX_INGRESS_LEASE_SECS`], and never less than the legacy lease (a
@@ -596,6 +619,40 @@ mod lease_tests {
             effective_ingress_lease_secs(Some(u64::MAX)),
             MAX_INGRESS_LEASE_SECS
         );
+    }
+
+    #[test]
+    fn a_node_without_its_own_lease_is_granted_seven_days() {
+        assert_eq!(granted_ingress_lease_secs(None), 7 * 24 * 60 * 60);
+    }
+
+    #[test]
+    fn a_nodes_own_lease_is_the_one_granted() {
+        assert_eq!(granted_ingress_lease_secs(Some(300)), 300);
+        assert_eq!(granted_ingress_lease_secs(Some(86_400)), 86_400);
+        assert_eq!(
+            granted_ingress_lease_secs(Some(30 * 24 * 60 * 60)),
+            MAX_INGRESS_LEASE_SECS
+        );
+        // What the column cannot hold is never sent as it is.
+        assert_eq!(granted_ingress_lease_secs(Some(-1)), MIN_INGRESS_LEASE_SECS);
+        assert_eq!(granted_ingress_lease_secs(Some(1)), MIN_INGRESS_LEASE_SECS);
+        assert_eq!(
+            granted_ingress_lease_secs(Some(i32::MAX)),
+            MAX_INGRESS_LEASE_SECS
+        );
+    }
+
+    #[test]
+    fn a_lease_can_be_set_from_five_minutes_to_thirty_days() {
+        for secs in [300, 301, 86_400, 604_800, 2_592_000] {
+            assert!(is_ingress_lease_secs(secs), "{secs}");
+            // What can be set is what an agent applies unchanged.
+            assert_eq!(effective_ingress_lease_secs(Some(secs as u64)), secs as u64);
+        }
+        for secs in [i64::MIN, -1, 0, 1, 299, 2_592_001, i64::MAX] {
+            assert!(!is_ingress_lease_secs(secs), "{secs}");
+        }
     }
 
     #[test]

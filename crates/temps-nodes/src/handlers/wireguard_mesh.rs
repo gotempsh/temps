@@ -587,7 +587,14 @@ pub mod admin_test_support {
         let config_service = config_service(temps_config::AppSettings::default());
         let enrollment_token_service =
             Arc::new(temps_config::EnrollmentTokenService::new(db.clone()));
-        let docker = bollard::Docker::connect_with_local_defaults().expect("docker client");
+        // Never dialled by these tests: a client for an address nothing
+        // listens on, so the state builds on a host without a Docker socket.
+        let docker = bollard::Docker::connect_with_http(
+            "http://127.0.0.1:1",
+            1,
+            bollard::API_DEFAULT_VERSION,
+        )
+        .expect("docker client");
         let db_for_dns = db.clone();
         let dns_config_service = config_service.clone();
         let dns_encryption_service = encryption_service.clone();
@@ -677,6 +684,7 @@ pub mod admin_test_support {
             public_ingress_route_count: None,
             public_ingress_unsupported_route_count: None,
             public_ingress_unsupported_reasons: serde_json::json!([]),
+            public_ingress_lease_secs: None,
             occupied_ranges: None,
             overlay_status: None,
             overlay_last_error: None,

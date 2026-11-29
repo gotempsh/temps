@@ -155,6 +155,30 @@ fn missing_certificates_error(missing: usize) -> String {
     )
 }
 
+/// What a worker reports while it serves a snapshot older than one sync
+/// interval (ADR-080 D7): the control plane has not answered since, and
+/// routes, certificates and removals made after `arrived_at` are not here.
+/// `None` while the snapshot is no older than a healthy round leaves it.
+fn stale_snapshot_error(window: Option<(i64, i64)>, now: i64) -> Option<String> {
+    let (arrived_at, expires_at) = window?;
+    let interval = i64::try_from(temps_core::worker_sync::ROUTE_SYNC_INTERVAL_SECS).ok()?;
+    if now.saturating_sub(arrived_at) <= interval {
+        return None;
+    }
+    let time = |seconds: i64| {
+        chrono::DateTime::from_timestamp(seconds, 0).map_or_else(
+            || seconds.to_string(),
+            |at| at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        )
+    };
+    Some(format!(
+        "serving last snapshot from {}; control plane unreachable. Serving stops at {} unless a \
+         sync succeeds first",
+        time(arrived_at),
+        time(expires_at)
+    ))
+}
+
 pub fn update_snapshot_health(store: &SharedRouteStore) {
     let snapshot = store.public_ingress_snapshot();
     let (configured_enabled, authorized, prepared_certificate_count) =
@@ -189,6 +213,13 @@ pub fn update_snapshot_health(store: &SharedRouteStore) {
                 "public ingress authorization lease expired; waiting for control-plane sync"
                     .to_string(),
             );
+        } else if let Some(stale) = stale_snapshot_error(
+            store.public_ingress_lease_window(),
+            chrono::Utc::now().timestamp(),
+        ) {
+            // Ahead of a missing certificate: nothing reaches this worker
+            // until a sync succeeds, a certificate included.
+            health.last_error = Some(stale);
         } else if missing_certificates > 0 {
             health.last_error = Some(missing_certificates_error(missing_certificates));
             health.unsupported_reasons.push(
@@ -772,6 +803,77 @@ impl ConnectionWatch {
 mod tests {
     use super::*;
     use crate::route_store::{PrivateRouteEntry, PublicIngressSnapshot, RouteEntry};
+
+    /// 2026-11-01T00:00:00Z.
+    const ARRIVED: i64 = 1_793_491_200;
+    const WEEK: i64 = 7 * 24 * 60 * 60;
+
+    #[test]
+    fn a_snapshot_within_one_sync_interval_is_not_reported() {
+        let interval = temps_core::worker_sync::ROUTE_SYNC_INTERVAL_SECS as i64;
+        let window = Some((ARRIVED, ARRIVED + WEEK));
+        assert_eq!(stale_snapshot_error(window, ARRIVED), None);
+        assert_eq!(stale_snapshot_error(window, ARRIVED + interval), None);
+        // A clock set back never makes a fresh snapshot look old.
+        assert_eq!(stale_snapshot_error(window, ARRIVED - 3600), None);
+        // Nothing is served without a lease, so nothing is stale.
+        assert_eq!(stale_snapshot_error(None, ARRIVED + WEEK), None);
+    }
+
+    #[test]
+    fn a_snapshot_older_than_one_sync_interval_says_when_it_arrived_and_when_it_ends() {
+        let interval = temps_core::worker_sync::ROUTE_SYNC_INTERVAL_SECS as i64;
+        let window = Some((ARRIVED, ARRIVED + WEEK));
+        let line = stale_snapshot_error(window, ARRIVED + interval + 1).unwrap();
+        assert_eq!(
+            line,
+            "serving last snapshot from 2026-11-01T00:00:00Z; control plane unreachable. \
+             Serving stops at 2026-11-08T00:00:00Z unless a sync succeeds first"
+        );
+        // Three days in, the same snapshot and the same end.
+        assert_eq!(
+            stale_snapshot_error(window, ARRIVED + 3 * 24 * 60 * 60).unwrap(),
+            line
+        );
+    }
+
+    #[test]
+    fn a_worker_restarted_during_an_outage_reports_the_snapshot_it_came_back_with() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("routes.json");
+        let store = crate::route_store::RouteStore::new(path.clone());
+        store.apply_public_snapshot(PublicIngressSnapshot {
+            enabled: true,
+            lease_secs: Some(WEEK as u64),
+            ..PublicIngressSnapshot::default()
+        });
+        let now = chrono::Utc::now().timestamp();
+        // Just synced: healthy.
+        assert_eq!(
+            stale_snapshot_error(store.public_ingress_lease_window(), now),
+            None
+        );
+
+        // The file as it is two days into an outage.
+        let mut on_disk: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        on_disk["public_ingress_expires_at"] = serde_json::json!(now + 5 * 24 * 60 * 60);
+        std::fs::write(&path, on_disk.to_string()).unwrap();
+        let restarted = crate::route_store::RouteStore::new(path);
+        restarted.load_from_disk();
+
+        let line = stale_snapshot_error(restarted.public_ingress_lease_window(), now).unwrap();
+        assert!(line.starts_with("serving last snapshot from "), "{line}");
+        assert!(line.contains("; control plane unreachable"), "{line}");
+
+        // Refused (what the sync client applies on a 401, 403 or 404):
+        // nothing is served, so nothing is reported as stale, then or later.
+        restarted.apply_public_snapshot(PublicIngressSnapshot::default());
+        assert_eq!(
+            stale_snapshot_error(restarted.public_ingress_lease_window(), now + WEEK),
+            None
+        );
+    }
 
     fn route(host: &str) -> RouteEntry {
         RouteEntry {

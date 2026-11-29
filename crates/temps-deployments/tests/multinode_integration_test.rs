@@ -62,6 +62,7 @@ fn make_node(id: i32, name: &str, status: &str, heartbeat_age_secs: i64) -> node
         public_ingress_route_count: None,
         public_ingress_unsupported_route_count: None,
         public_ingress_unsupported_reasons: serde_json::json!([]),
+        public_ingress_lease_secs: None,
         occupied_ranges: None,
         overlay_status: None,
         overlay_last_error: None,

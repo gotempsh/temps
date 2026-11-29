@@ -30,6 +30,12 @@ const DNS_ROUND_SECS: u64 = 2 * DNS_SYNC_REQUEST_TIMEOUT_SECS;
 const ROUTE_ROUND_SECS: u64 =
     ROUTE_ACK_TIMEOUT_SECS + ROUTE_SNAPSHOT_TIMEOUT_SECS + ROUTE_ACK_TIMEOUT_SECS;
 
+/// One sync interval: the longest a worker goes between two snapshots while
+/// every request of a round succeeds just inside its timeout. A snapshot
+/// older than this means a round failed, and the worker is serving what it
+/// last received (ADR-080 D7).
+pub const ROUTE_SYNC_INTERVAL_SECS: u64 = ROUTE_ROUND_SECS;
+
 /// Longest a worker takes to ACK from the moment it starts its longest retry
 /// backoff, when every request of the next round succeeds just inside its
 /// timeout. A worker that fails that round too is not recovering, and is not
