@@ -126,16 +126,18 @@ Lookups are lock-free reads of a concurrent map. Counters (hits, misses, stale s
 
 ### D4. Staying up without the control plane (fail-static)
 
-ADR-080 D7, implemented as a lease the control plane sets:
+ADR-080 D7, implemented as a lease the control plane sets for each node:
 
-- The snapshot carries `lease_secs`. The node keeps serving its last snapshot, routes and certificates, for that long after its last successful sync. The control plane sends 7 days.
+- The snapshot carries `lease_secs`. The node keeps serving its last snapshot, routes and certificates, for that long after its last successful sync. The control plane sends the node's own lease, `nodes.public_ingress_lease_secs`, or 7 days when it has none (`NULL`, which every node has until an operator sets one, edges included).
 - An explicit refusal (401, 403, 404: the node was removed or its ingress turned off) still clears everything at once, as today.
 - A node that predates the field keeps 300 s; a new node talking to an old control plane gets no field and keeps 300 s. Neither side can lengthen the other's exposure by being upgraded first.
 - The lease is on disk with the snapshot, so a restart during an outage keeps serving.
 - Cached responses are served stale during an outage of the backend as far as D3's `stale-if-error` rules allow.
 - Certificates work until they expire; renewal needs the control plane.
 
-Seven days is a constant today. It belongs in the cluster's network settings (a column, audited) and is listed under "Not built".
+**The lease is a per-node setting.** It is set on the worker's page (presets of 5 minutes, 1 day, 7 days and 30 days) or with `PUT /internal/nodes/{node_id}/public-ingress/lease` (`settings:write`, audited as `NODE_PUBLIC_INGRESS_LEASE_CHANGED` with the lease it replaced); `null` goes back to the default. It is per node rather than per cluster so that an edge in a less trusted location can stop sooner than one in the operator's own rack. The API refuses, with a 400 that names the bounds, anything the agent would not apply unchanged: less than 300 s (shorter would drop routes between two ordinary syncs) or more than 30 days. A database constraint holds the same range. There is no unbounded lease: certificates cannot renew without the control plane, so serving forever is not on offer. The node gets a new lease with its next snapshot, at once if it is connected; a node that is cut off keeps the lease it was last granted, which is the trade-off the setting makes visible: a node removed while it is unreachable keeps serving until its lease ends or it reconnects and is refused.
+
+**A node that is serving a stale snapshot says so.** Once its last snapshot is older than one sync interval (`ROUTE_SYNC_INTERVAL_SECS`, a full round of the route client with every request just inside its timeout), the agent's ingress health reads `serving last snapshot from <time>; control plane unreachable`, with the time the lease ends. It reaches the console with the next heartbeat that gets through. When none does, the console says the same from the control plane's side: the node's last heartbeat, and when its lease ends counted from it. The node page shows that line instead of the healthy listener state.
 
 ### D5. Policies travel with the route
 
@@ -362,7 +364,7 @@ So the verdict stands, with the second condition now measured rather than assume
 - **The cache is a shared cache.** It never stores a response with `Set-Cookie`, `private`, or to a request with `Authorization`; it never serves a host that has a sign-in gate; lookups come after Shield and the gate, so a blocked visitor is not answered from the cache. The key includes the host, so one tenant's response is never served for another's.
 - **Cache poisoning.** Only headers the key includes vary the response (`Accept-Encoding`); a response with any other `Vary` is not stored. The request path and query are part of the key as received.
 - **Pre-warm** is answered only for an edge node that takes direct traffic and only for a deployment that is live now. It returns paths and sizes (no content) of assets that are public by definition, and the node fetches them from the backend it already routes to. The node refuses a path that is not a plain absolute path.
-- **Fail-static** keeps a removed node serving until its removal reaches it or its lease ends (D4): up to seven days for a node that is cut off from the control plane at the moment it is removed, where it was five minutes. That is the price of ADR-080 D7. The lease is the control plane's to set, which is the lever to shorten it, and the agent never accepts more than 30 days or less than five minutes whatever it is sent.
+- **Fail-static** keeps a removed node serving until its removal reaches it or its lease ends (D4): up to its lease (seven days by default) for a node that is cut off from the control plane at the moment it is removed, where it was five minutes. That is the price of ADR-080 D7. The lease is set per node, which is the lever to shorten it for a node in a less trusted place, and the agent never accepts more than 30 days or less than five minutes whatever it is sent.
 - **The scheduler exclusion is not a security boundary.** It keeps workloads off edges; an edge still has a container runtime if one is installed.
 
 ## Scalability
@@ -383,11 +385,11 @@ Expected load: an edge on 1 vCPU serves cached assets at the listener's own requ
 | 2 | Listener keep-alive, HTTP/2, 4 KiB TLS records, `TCP_NODELAY` (D2) | Built |
 | 3 | Cache with deployment-keyed purge, `stale-while-revalidate`, `stale-if-error` (D3) | Built |
 | 4 | Deploy-time pre-warm (D3) | Built |
-| 5 | Fail-static lease (D4) | Built |
+| 5 | Fail-static lease (D4), set per node, and the stale-snapshot health line | Built |
 | 6 | Per-project policies hold back only their project (D5) | Built |
 | 7 | Benchmark harness and real-run script (the benchmark section) | Built; the simulation and a cluster test on microVMs are run, the real run is not |
 | 8 | Console: edges, regions, cache hit ratio, health | Built |
-| 9 | Disk tier; pre-dialled upstream pool; announce before flip; lease as a setting; a limit on unacknowledged data on upstream sockets | Not built |
+| 9 | Disk tier; pre-dialled upstream pool; announce before flip; a limit on unacknowledged data on upstream sockets | Not built |
 | 10 | Global policies enforced on the ingress (D5 table); static sites and redirects in the snapshot | Not built |
 | 11 | Pingora engine on ingress nodes (D7); control-plane proxy `off` (D8); GeoDNS records through the DNS provider (D6); remove `temps-edge` | Not built |
 
@@ -409,6 +411,6 @@ The "State" column is what this change contains; the report that accompanies it 
 1. Should the flip of a deployment wait for edges to report warm, and for how long?
 2. GeoDNS through the DNS provider API: which providers first, and what does Temps do for those without geo records?
 3. Rate-limit semantics with several ingress nodes (ADR-080's question 3), which decides whether global rate limiting can ever leave the cluster-wide list.
-4. Should the lease (D4) be per node rather than per cluster, so an edge in a less trusted location gets a shorter one?
+4. ~~Should the lease (D4) be per node rather than per cluster?~~ Answered: per node (D4).
 5. Should the cache key include the request headers a response's `Vary` names, up to a small number of them, so that prerendered Next.js pages can be stored? Today any `Vary` other than `Accept-Encoding` means the response is not stored.
 6. Should an edge receive the key of the platform's wildcard certificate, as ADR-080 allows for a tenant's own ingress nodes, so that an app's default address works on it?
