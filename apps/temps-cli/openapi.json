@@ -17364,6 +17364,97 @@
         ],
         "type": "object"
       },
+      "ControlPlaneReachCause": {
+        "description": "Which of the two checks found containers cannot reach Temps.",
+        "enum": [
+          "address",
+          "connection"
+        ],
+        "type": "string"
+      },
+      "ControlPlaneReachState": {
+        "description": "Whether containers reach Temps.",
+        "enum": [
+          "reachable",
+          "not_reachable",
+          "unknown"
+        ],
+        "type": "string"
+      },
+      "ControlPlaneReachStatus": {
+        "description": "What the console, the CLI and an agent are told.\n\nIt never names the container a connection was tried from: anyone who can\nread deployments sees this, and that container may belong to a project\nthey cannot. The alarm, which only an administrator reads, names it.",
+        "properties": {
+          "alarm_id": {
+            "description": "The open alarm about it, when one is.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "api_url": {
+            "description": "What every deployment receives as `TEMPS_API_URL`.",
+            "example": "https://temps.example.com/api",
+            "type": "string"
+          },
+          "cause": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ControlPlaneReachCause",
+                "description": "Why, when `state` is `not_reachable`."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "checked_at": {
+            "description": "When a connection was last tried. `None` before the first pass and\nfor a problem with the address itself, which needs no connection.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "fix": {
+            "description": "What to do, when something is wrong.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reason": {
+            "description": "One or two sentences: what was found.",
+            "example": "A connection from inside a running container to temps.example.com:443 opened.",
+            "type": "string"
+          },
+          "setup_path": {
+            "description": "Console path of the page that fixes it.",
+            "example": "/settings",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "since": {
+            "description": "Since when that alarm has been open.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state": {
+            "$ref": "#/components/schemas/ControlPlaneReachState"
+          }
+        },
+        "required": [
+          "api_url",
+          "state",
+          "reason"
+        ],
+        "type": "object"
+      },
       "ControlPlaneResourceSettings": {
         "description": "The control plane's scheduling settings (ADR-055 §5).\n\n`None` reserves take the §5 default for the control plane, which depends\non whether its PostgreSQL runs on the same host (0.5 vCPU / 1 GB) or not\n(0.25 vCPU / 512 MB). Those defaults are estimates.",
         "properties": {
@@ -200892,6 +200983,42 @@
           }
         ],
         "summary": "Silence a system alarm's scope: for the chosen duration, new alarms of the\nsame type and scope are not raised or notified. This mutes future\nre-fires, not just this alarm, and does not resolve it. To clear alarms\nfrom the open backlog without muting new ones, resolve them\n(`POST /system/alarms/bulk` accepts `older_than`); acknowledged alarms\nstay open.",
+        "tags": [
+          "Alarms"
+        ]
+      }
+    },
+    "/system/control-plane-reach": {
+      "get": {
+        "description": "Every deployment is given `TEMPS_API_URL`; its telemetry and error\nreports go to the same address. `state` is `not_reachable` when that\naddress cannot work from a container (no external URL is set, or it is a\nname for \"this machine\") or when a connection tried from inside a\nrunning container did not open; `reason` says which, and `fix` and\n`setup_path` say what to change. `unknown` means nothing could be tried\nyet, which is normal before the first deployment.",
+        "operationId": "getControlPlaneReach",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ControlPlaneReachStatus"
+                }
+              }
+            },
+            "description": "Whether deployed containers reach this Temps instance"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          },
+          "500": {
+            "description": "The instance settings could not be read"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Whether deployed containers can reach this Temps instance.",
         "tags": [
           "Alarms"
         ]

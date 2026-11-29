@@ -4,7 +4,7 @@
 import { describe, expect, test } from 'bun:test'
 import { PassThrough } from 'node:stream'
 import { render } from 'ink'
-import { DeploymentWatcher, formatDuration } from './deployment-watcher.js'
+import { DeploymentWatcher, fetchControlPlaneReach, formatDuration } from './deployment-watcher.js'
 
 async function watch(response: () => Response, jobs = () => Response.json({ jobs: [] })) {
   const paths: string[] = []
@@ -93,12 +93,20 @@ describe('deployment watcher HTTP polling', () => {
 })
 
 /** What the watcher wrote once the deployment `body` describes was over. */
-async function summary(body: object, plugin: boolean): Promise<string> {
+async function summary(
+  body: object,
+  plugin: boolean,
+  { staticFiles = false, reach }: { staticFiles?: boolean; reach?: object } = {},
+): Promise<string> {
   const server = Bun.serve({
     port: 0,
     hostname: '127.0.0.1',
     fetch(request) {
-      return new URL(request.url).pathname.endsWith('/jobs')
+      const pathname = new URL(request.url).pathname
+      if (pathname.endsWith('/system/control-plane-reach')) {
+        return reach ? Response.json(reach) : new Response('not found', { status: 404 })
+      }
+      return pathname.endsWith('/jobs')
         ? Response.json({ jobs: [] })
         : Response.json(body)
     },
@@ -110,7 +118,7 @@ async function summary(body: object, plugin: boolean): Promise<string> {
   try {
     await new Promise((resolve) => {
       instance = render(<DeploymentWatcher projectId={7} deploymentId={42} projectName="reports"
-        plugin={plugin} timeoutSecs={4} apiUrl={`http://127.0.0.1:${server.port}/api`}
+        plugin={plugin} staticFiles={staticFiles} timeoutSecs={4} apiUrl={`http://127.0.0.1:${server.port}/api`}
         apiKey="test-token" onComplete={resolve} />,
       { stdout: output as unknown as NodeJS.WriteStream, stderr: output as unknown as NodeJS.WriteStream, stdin: new PassThrough() as unknown as NodeJS.ReadStream, exitOnCtrlC: false, patchConsole: false })
     })
@@ -154,6 +162,30 @@ describe('what a finished deployment says about its address', () => {
   })
 })
 
+describe('what a finished deployment says about reaching Temps', () => {
+  const done = { id: 42, status: 'completed' }
+  const reach = {
+    api_url: 'http://localho.st/api',
+    state: 'not_reachable',
+    cause: 'address',
+    reason: 'No external URL is set for this Temps instance.',
+    fix: 'Set the external URL under Settings.',
+    setup_path: '/settings',
+  }
+
+  test('an app that runs in a container is told it cannot reach Temps', async () => {
+    const written = await summary(done, false, { reach })
+    expect(written).toContain('No external URL is set')
+    expect(written).toContain('Set the external URL under Settings')
+  })
+
+  test('published files run no container, so nothing is said', async () => {
+    const written = await summary(done, false, { reach, staticFiles: true })
+    expect(written).toContain('Deployment completed successfully')
+    expect(written).not.toContain('No external URL is set')
+  })
+})
+
 describe('formatDuration', () => {
   test('reads the ISO 8601 timestamps the API sends', () => {
     expect(formatDuration('2026-11-25T10:00:00Z', '2026-11-25T10:01:05.250Z')).toBe('1m 5s')
@@ -168,5 +200,38 @@ describe('formatDuration', () => {
   test('an unreadable timestamp gives no duration instead of NaN', () => {
     expect(formatDuration('not a date', '2026-11-25T10:01:05Z')).toBe('')
     expect(formatDuration('2026-11-25T10:00:00Z', 'soon')).toBe('')
+  })
+})
+
+describe('fetchControlPlaneReach', () => {
+  const reach = {
+    api_url: 'http://localho.st/api',
+    state: 'not_reachable' as const,
+    reason: 'No external URL is set for this Temps instance.',
+    fix: 'Set the external URL under Settings.',
+    setup_path: '/settings',
+  }
+
+  test('asks the server with the deploy key and returns its answer', async () => {
+    const seen: { url: string; authorization: string | null }[] = []
+    const fetcher = (async (url: string, init?: RequestInit) => {
+      seen.push({ url, authorization: new Headers(init?.headers).get('authorization') })
+      return Response.json(reach)
+    }) as unknown as typeof fetch
+    expect(await fetchControlPlaneReach('http://temps.test/api', 'test-token', fetcher)).toEqual(reach)
+    expect(seen).toEqual([
+      { url: 'http://temps.test/api/system/control-plane-reach', authorization: 'Bearer test-token' },
+    ])
+  })
+
+  test('says nothing when the server has no answer, so a deploy never fails on it', async () => {
+    for (const status of [401, 403, 404, 500]) {
+      const fetcher = (async () => new Response('no', { status })) as unknown as typeof fetch
+      expect(await fetchControlPlaneReach('http://temps.test/api', 'test-token', fetcher)).toBeNull()
+    }
+    const broken = (async () => {
+      throw new Error('connection refused')
+    }) as unknown as typeof fetch
+    expect(await fetchControlPlaneReach('http://temps.test/api', 'test-token', broken)).toBeNull()
   })
 })

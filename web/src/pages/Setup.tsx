@@ -98,8 +98,8 @@ function buildRecommendations(
       icon: Globe,
       tone: 'default',
       title: 'Set your external URL',
-      body: 'OAuth callbacks, webhooks, and integrations need a stable public URL to work correctly.',
-      href: '/settings',
+      body: 'Deployed apps call Temps, send telemetry and report errors at this address, and OAuth callbacks, webhooks and integrations use it too. Until it is set, apps are given an address that only works on this machine.',
+      href: '/settings#external-url',
       cta: 'Configure',
     })
   }

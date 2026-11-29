@@ -11,6 +11,10 @@ import {
   reachabilityWarningLines,
   type ReachabilityWarning,
 } from './reachability-warning.js'
+import {
+  controlPlaneReachWarningLines,
+  type ControlPlaneReach,
+} from './control-plane-reach.js'
 
 interface DeploymentEnvironment {
   id: number
@@ -66,6 +70,12 @@ interface WatchDeploymentOptions {
    * making it reachable are left out: nobody opens it there.
    */
   plugin?: boolean
+  /**
+   * The deployment publishes files and starts no container, so there is
+   * nothing inside one that could fail to reach Temps: that warning is
+   * left out.
+   */
+  staticFiles?: boolean
 }
 
 interface WatcherInternalProps extends WatchDeploymentOptions {
@@ -235,6 +245,29 @@ function JobRow({ jobState, isFinished }: { jobState: JobState; isFinished?: boo
   )
 }
 
+/**
+ * Whether deployed containers reach Temps, asked once when a deploy
+ * succeeds. `null` when the server does not say (an older server, a key
+ * without the permission, a network error): the deploy result never
+ * depends on it.
+ */
+export async function fetchControlPlaneReach(
+  apiUrl: string,
+  apiKey: string,
+  fetcher: typeof fetch = fetch,
+): Promise<ControlPlaneReach | null> {
+  try {
+    const response = await fetcher(`${apiUrl}/system/control-plane-reach`, {
+      headers: { Authorization: `Bearer ${apiKey}` },
+      signal: AbortSignal.timeout(5000),
+    })
+    if (!response.ok) return null
+    return (await response.json()) as ControlPlaneReach
+  } catch {
+    return null
+  }
+}
+
 // Main deployment watcher component
 export function DeploymentWatcher({
   projectId,
@@ -242,6 +275,7 @@ export function DeploymentWatcher({
   timeoutSecs,
   projectName,
   plugin = false,
+  staticFiles = false,
   apiUrl,
   apiKey,
   onComplete,
@@ -252,6 +286,7 @@ export function DeploymentWatcher({
   const [elapsed, setElapsed] = useState('0s')
   const [error, setError] = useState<string | null>(null)
   const [result, setResult] = useState<WatchDeploymentResult | null>(null)
+  const [controlPlaneReach, setControlPlaneReach] = useState<ControlPlaneReach | null>(null)
 
   // Update elapsed time
   useEffect(() => {
@@ -390,7 +425,12 @@ export function DeploymentWatcher({
               return
             }
 
-            // Success — deployment is in a terminal success state
+            // Success — deployment is in a terminal success state. Before
+            // saying so, ask whether the app can reach Temps at the address
+            // it was given; an older server has no answer, which prints nothing.
+            if (!staticFiles) {
+              setControlPlaneReach(await fetchControlPlaneReach(apiUrl, apiKey))
+            }
             setResult({ success: true, deployment: dep })
             return
           }
@@ -492,6 +532,19 @@ export function DeploymentWatcher({
                 // The deploy succeeded; this says who cannot reach it yet.
                 <Box marginLeft={1} marginTop={1} flexDirection="column">
                   {reachabilityWarningLines(deployment.reachability_warning).map(
+                    (line, index) => (
+                      <Text key={index} color="yellow">
+                        {line}
+                      </Text>
+                    ),
+                  )}
+                </Box>
+              )}
+              {controlPlaneReachWarningLines(controlPlaneReach, webUrl).length > 0 && (
+                // The deploy succeeded; the app's calls to Temps, its
+                // telemetry and its error reports will not arrive.
+                <Box marginLeft={1} marginTop={1} flexDirection="column">
+                  {controlPlaneReachWarningLines(controlPlaneReach, webUrl).map(
                     (line, index) => (
                       <Text key={index} color="yellow">
                         {line}

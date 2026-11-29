@@ -152,6 +152,7 @@ pub mod stages;
 pub mod types;
 pub mod url_validation;
 pub mod utils;
+pub mod workload_api_address;
 // Re-export commonly used types
 pub use audit::*;
 pub use clickhouse_compression::{ClickHouseCompression, ParseClickHouseCompressionError};
