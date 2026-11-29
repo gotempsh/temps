@@ -23,10 +23,13 @@
 //! an operator-managed cluster whose archiving is paused on purpose (an empty
 //! `archive_command` queues WAL until the archive is back), is never changed:
 //! marking those queued segments archived would break point-in-time recovery
-//! across the gap. A server archiving through `archive_library` (loaded or
-//! staged), or whose empty `archive_command` comes from a source `ALTER
-//! SYSTEM` cannot override (the command line), is left alone too, and a
-//! change is reported only once the server applies it.
+//! across the gap. Even there, only a server whose `archive_command` was
+//! never set is changed: an empty command an operator set (in a configuration
+//! file, with `ALTER SYSTEM`, or on the command line) is a deliberate pause,
+//! and a command or `archive_library` staged in a configuration file but not
+//! yet reloaded is a change in progress. Both are left alone, as is a server
+//! archiving through `archive_library`, and a change is reported only once
+//! the server applies it.
 
 use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
 use tracing::{info, warn};
@@ -52,9 +55,16 @@ pub enum WalRetentionOutcome {
     /// The database does not carry [`OWNERSHIP_SETTING`]: it is not the
     /// package's own, and its archive settings are its operator's.
     NotOwned,
-    /// WAL goes to an `archive_library`, loaded or staged in a configuration
-    /// file; an `archive_command` beside it is not allowed.
+    /// WAL goes to an `archive_library`; an `archive_command` beside it is
+    /// not allowed.
     ArchiveLibrarySet,
+    /// An operator set the empty `archive_command` (its `pg_settings.source`
+    /// is not `default`): a deliberate pause, during which the server keeps
+    /// WAL until archiving resumes.
+    PausedByOperator { setting_source: String },
+    /// A configuration file sets `archive_command` or `archive_library` for
+    /// the next reload: an operator's change in progress.
+    ChangeStaged,
 }
 
 /// Why the archive settings of Temps' database could not be read or changed.
@@ -80,17 +90,6 @@ pub enum WalRetentionError {
         statement: &'static str,
         #[source]
         source: sea_orm::DbErr,
-    },
-
-    #[error(
-        "Temps' own database keeps every WAL segment (archive_mode {archive_mode}, no \
-         archive_command), and its empty archive_command is set by the {setting_source}, which \
-         ALTER SYSTEM cannot override. Remove the archive_command setting from the \
-         {setting_source}, or set it to '{DISCARD_ARCHIVE_COMMAND}' there"
-    )]
-    Overridden {
-        archive_mode: String,
-        setting_source: String,
     },
 
     #[error(
@@ -129,16 +128,20 @@ pub async fn stop_unarchived_wal_retention<C: ConnectionTrait>(
     if !retains_unarchived_wal(&settings.archive_mode, &settings.archive_command) {
         return Ok(WalRetentionOutcome::ArchiveCommandSet);
     }
+    if settings.command_source.trim() != "default" {
+        return Ok(WalRetentionOutcome::PausedByOperator {
+            setting_source: settings.command_source,
+        });
+    }
     if settings.superuser != Some(true) {
         return Err(WalRetentionError::NotSuperuser {
             archive_mode: settings.archive_mode,
         });
     }
-    if !alter_system_applies(&settings.command_source) {
-        return Err(WalRetentionError::Overridden {
-            archive_mode: settings.archive_mode,
-            setting_source: settings.command_source,
-        });
+    // Read only now: `pg_file_settings` is for superusers, and an ordinary
+    // role must reach the outcomes above.
+    if change_staged(db).await? {
+        return Ok(WalRetentionOutcome::ChangeStaged);
     }
 
     // `ALTER SYSTEM` cannot run inside a transaction block: two statements.
@@ -192,11 +195,21 @@ pub async fn stop_unarchived_wal_retention<C: ConnectionTrait>(
 const RELOAD_CHECKS: usize = 10;
 const RELOAD_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_millis(200);
 
-/// Whether `ALTER SYSTEM` (`postgresql.auto.conf`) takes effect over a
-/// setting whose `pg_settings.source` is `source`: only over the default and
-/// configuration files.
-fn alter_system_applies(source: &str) -> bool {
-    matches!(source.trim(), "default" | "configuration file")
+/// Whether a configuration file (`postgresql.conf`, `postgresql.auto.conf`
+/// or an include) sets `archive_command` or `archive_library` for the next
+/// reload. Needs a superuser.
+async fn change_staged<C: ConnectionTrait>(db: &C) -> Result<bool, WalRetentionError> {
+    let row = db
+        .query_one(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "SELECT EXISTS (SELECT 1 FROM pg_file_settings \
+                            WHERE name IN ('archive_command', 'archive_library')) AS staged",
+        ))
+        .await
+        .map_err(WalRetentionError::Read)?;
+    Ok(row
+        .and_then(|row| row.try_get::<bool>("", "staged").ok())
+        .unwrap_or(true))
 }
 
 /// The archive settings [`stop_unarchived_wal_retention`] decides on.
@@ -206,15 +219,14 @@ struct ArchiveSettings {
     archive_mode: String,
     archive_command: String,
     command_source: String,
-    /// An `archive_library` is in effect, or set in a configuration file and
-    /// waiting for a reload.
+    /// An `archive_library` is in effect.
     archive_library_set: bool,
     superuser: Option<bool>,
 }
 
 async fn read_settings<C: ConnectionTrait>(db: &C) -> Result<ArchiveSettings, WalRetentionError> {
     // `archive_library` exists from PostgreSQL 15 on: `current_setting(.., true)`
-    // is NULL before. `pg_file_settings` (superusers only) shows a staged one.
+    // is NULL before. Every value here is readable by any role.
     let row = db
         .query_one(Statement::from_string(
             DatabaseBackend::Postgres,
@@ -224,11 +236,7 @@ async fn read_settings<C: ConnectionTrait>(db: &C) -> Result<ArchiveSettings, Wa
                     current_setting('archive_command') AS archive_command, \
                     (SELECT source FROM pg_settings WHERE name = 'archive_command') \
                         AS command_source, \
-                    (COALESCE(current_setting('archive_library', true), '') <> '' \
-                     OR (pg_has_role(current_user, 'pg_read_all_settings', 'USAGE') \
-                         AND EXISTS (SELECT 1 FROM pg_file_settings \
-                                     WHERE name = 'archive_library' \
-                                       AND COALESCE(setting, '') <> ''))) \
+                    COALESCE(current_setting('archive_library', true), '') <> '' \
                         AS archive_library_set, \
                     (SELECT rolsuper FROM pg_roles WHERE rolname = current_user) AS superuser"
             ),
@@ -273,6 +281,15 @@ pub async fn guard_unarchived_wal<C: ConnectionTrait>(db: &C) {
              until backups are configured, which replaces it with the backup command",
             DISCARD_ARCHIVE_COMMAND
         ),
+        Ok(WalRetentionOutcome::PausedByOperator { setting_source }) => warn!(
+            %setting_source,
+            "Temps' database has archive_mode on and an empty archive_command set by the {}: \
+             Temps treats this as a deliberate pause and leaves it, so PostgreSQL keeps every \
+             WAL segment until archiving resumes. If nothing will archive WAL, set \
+             archive_command to '{}' there",
+            setting_source,
+            DISCARD_ARCHIVE_COMMAND
+        ),
         Ok(outcome) => info!(?outcome, "Temps' database WAL archiving checked"),
         Err(error) => warn!(%error, "Temps' database may be retaining WAL it never archives"),
     }
@@ -306,6 +323,10 @@ mod tests {
         row
     }
 
+    fn staged(staged: bool) -> BTreeMap<&'static str, Value> {
+        BTreeMap::from([("staged", Value::from(Some(staged)))])
+    }
+
     fn reloaded(ok: bool) -> BTreeMap<&'static str, Value> {
         BTreeMap::from([("reloaded", Value::from(Some(ok)))])
     }
@@ -335,6 +356,7 @@ mod tests {
     async fn archiving_without_a_command_is_switched_to_discard() {
         let db = MockDatabase::new(DatabaseBackend::Postgres)
             .append_query_results([vec![settings("on", "", true)]])
+            .append_query_results([vec![staged(false)]])
             .append_exec_results([executed()])
             .append_query_results([vec![reloaded(true)]])
             .append_query_results([vec![settings("on", DISCARD_ARCHIVE_COMMAND, true)]])
@@ -403,26 +425,66 @@ mod tests {
         }
     }
 
-    /// An empty command from the command line cannot be overridden: refused
-    /// before anything is written.
+    /// An empty command an operator set (a configuration file, `ALTER
+    /// SYSTEM`, the command line) is a deliberate pause: left alone, for any
+    /// role, before anything privileged is read or written.
     #[tokio::test]
-    async fn a_command_line_setting_is_refused_with_the_reason() {
+    async fn an_operators_empty_command_is_a_pause_left_alone() {
+        for (source, superuser) in [
+            ("configuration file", true),
+            ("command line", true),
+            ("configuration file", false),
+        ] {
+            let db = MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![with(
+                    settings("on", "", superuser),
+                    "command_source",
+                    Value::from(Some(source.to_string())),
+                )]])
+                .into_connection();
+
+            let outcome = stop_unarchived_wal_retention(&db).await.unwrap();
+
+            assert_eq!(
+                outcome,
+                WalRetentionOutcome::PausedByOperator {
+                    setting_source: source.to_string()
+                }
+            );
+            assert_eq!(db.into_transaction_log().len(), 1, "only the read ran");
+        }
+    }
+
+    /// A command or library a configuration file stages for the next reload
+    /// is an operator's change in progress: never overwritten.
+    #[tokio::test]
+    async fn a_staged_archive_change_is_left_alone() {
         let db = MockDatabase::new(DatabaseBackend::Postgres)
-            .append_query_results([vec![with(
-                settings("on", "", true),
-                "command_source",
-                Value::from(Some("command line".to_string())),
-            )]])
+            .append_query_results([vec![settings("on", "", true)]])
+            .append_query_results([vec![staged(true)]])
             .into_connection();
 
-        let error = stop_unarchived_wal_retention(&db).await.unwrap_err();
+        let outcome = stop_unarchived_wal_retention(&db).await.unwrap();
 
-        assert!(
-            matches!(error, WalRetentionError::Overridden { .. }),
-            "{error}"
-        );
-        assert!(error.to_string().contains("command line"), "{error}");
-        assert_eq!(db.into_transaction_log().len(), 1, "nothing was written");
+        assert_eq!(outcome, WalRetentionOutcome::ChangeStaged);
+        let log = db.into_transaction_log();
+        assert_eq!(log.len(), 2, "nothing was written");
+        assert!(format!("{:?}", log[1]).contains("pg_file_settings"));
+    }
+
+    /// The settings read needs no privilege beyond any role's: the restricted
+    /// `pg_file_settings` view is read only once the role is a superuser.
+    #[tokio::test]
+    async fn the_first_read_never_touches_pg_file_settings() {
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![settings("on", "", false)]])
+            .into_connection();
+
+        stop_unarchived_wal_retention(&db).await.unwrap_err();
+
+        let log = db.into_transaction_log();
+        assert_eq!(log.len(), 1);
+        assert!(!format!("{:?}", log[0]).contains("pg_file_settings"));
     }
 
     /// A reload that fails, or a setting that never takes effect, is an
@@ -431,6 +493,7 @@ mod tests {
     async fn a_change_the_server_does_not_apply_is_not_reported_as_done() {
         let db = MockDatabase::new(DatabaseBackend::Postgres)
             .append_query_results([vec![settings("on", "", true)]])
+            .append_query_results([vec![staged(false)]])
             .append_exec_results([executed()])
             .append_query_results([vec![reloaded(false)]])
             .into_connection();
@@ -442,6 +505,7 @@ mod tests {
 
         let mut db = MockDatabase::new(DatabaseBackend::Postgres)
             .append_query_results([vec![settings("on", "", true)]])
+            .append_query_results([vec![staged(false)]])
             .append_exec_results([executed()])
             .append_query_results([vec![reloaded(true)]]);
         for _ in 0..RELOAD_CHECKS {

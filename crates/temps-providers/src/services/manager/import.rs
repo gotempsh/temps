@@ -483,6 +483,7 @@ impl ExternalServiceManager {
             }
         };
         temps_providers_core::externalsvc::import_attach::settle_import_attachment(&container_id);
+        self.forget_import_join(&container_id).await;
         imported_service_info(external_service)
     }
 
@@ -543,6 +544,7 @@ impl ExternalServiceManager {
                 temps_providers_core::externalsvc::import_attach::settle_import_attachment(
                     container_id,
                 );
+                self.forget_import_join(container_id).await;
                 // On the cleanup's own transaction: a second connection could
                 // be the one the pool no longer has while this holds one.
                 let registration = match inserted_id {

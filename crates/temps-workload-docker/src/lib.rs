@@ -304,9 +304,15 @@ impl CreatedInstanceCleanup {
         self.container_id = Some(container_id.to_string());
     }
 
-    /// The container was returned, or already removed on an error path.
+    /// The container was returned: nothing is removed.
     fn disarm(&mut self) {
         self.armed = false;
+    }
+
+    /// An error path removed the container itself: only this create's own
+    /// secrets directory is left to delete, when the guard drops.
+    fn container_discarded(&mut self) {
+        self.container_id = None;
     }
 }
 
@@ -442,9 +448,14 @@ impl DockerDriver {
             )),
             Some(secrets::SecretDelivery::Upload) => Ok(PreparedSecrets::Upload),
             Some(secrets::SecretDelivery::HostDirectory(root)) => {
-                secrets::validate_secret_dir_name(&spec.name)
+                // One directory per create, never one per instance name: two
+                // creates of the same instance (overlapping passes) must not
+                // write, or delete, each other's files. Removal finds it from
+                // the container's own `/run/secrets` mount.
+                let dir_name = staging::staging_name(&spec.name);
+                secrets::validate_secret_dir_name(&dir_name)
                     .map_err(|e| Self::secrets_error(spec, format!("derive host dir: {e}")))?;
-                let dir = root.join(&spec.name);
+                let dir = root.join(&dir_name);
                 let owner = secrets::image_owner(&self.docker, &spec.image).await;
                 secrets::write_secrets_to_host_dir(&dir, &Self::secret_files_of(spec), Some(owner))
                     .map_err(|e| {
@@ -484,47 +495,7 @@ impl DockerDriver {
         handle: &InstanceHandle,
         error: DriverError,
     ) -> DriverError {
-        self.discard(handle, error, true).await
-    }
-
-    /// [`Self::discard_failed_create`] for a create whose final rename lost
-    /// to another create of the same instance: only this container goes. The
-    /// host secrets directory under the instance's name is the one the
-    /// winner mounts.
-    async fn discard_lost_rename(
-        &self,
-        handle: &InstanceHandle,
-        error: DriverError,
-    ) -> DriverError {
-        self.discard(handle, error, false).await
-    }
-
-    async fn discard(
-        &self,
-        handle: &InstanceHandle,
-        error: DriverError,
-        remove_secrets: bool,
-    ) -> DriverError {
-        let removed = if remove_secrets {
-            self.remove(handle, true).await
-        } else {
-            match self
-                .docker
-                .remove_container(
-                    &handle.id,
-                    Some(RemoveContainerOptions {
-                        force: true,
-                        v: true,
-                        ..Default::default()
-                    }),
-                )
-                .await
-            {
-                Ok(()) => Ok(()),
-                Err(e) if is_not_found(&e) => Ok(()),
-                Err(e) => Err(runtime("remove", &handle.name)(e)),
-            }
-        };
+        let removed = self.remove(handle, true).await;
         match removed {
             Ok(()) => error,
             Err(removal) => {
@@ -552,13 +523,33 @@ impl DockerDriver {
         }
     }
 
-    /// The secrets directory of instance `name`, when this driver keeps one.
-    fn secrets_dir_of(&self, name: &str) -> Option<PathBuf> {
+    /// The secrets directory of instance `name` as drivers before per-create
+    /// directories named it, when this driver keeps them.
+    fn legacy_secrets_dir_of(&self, name: &str) -> Option<PathBuf> {
         let Some(secrets::SecretDelivery::HostDirectory(root)) = &self.secret_delivery else {
             return None;
         };
         secrets::validate_secret_dir_name(name).ok()?;
         Some(root.join(name))
+    }
+
+    /// The secrets directory `inspected` mounts at `/run/secrets`, when it is
+    /// one of this driver's (under its secrets root).
+    fn mounted_secrets_dir(
+        &self,
+        inspected: &bollard::models::ContainerInspectResponse,
+    ) -> Option<PathBuf> {
+        let Some(secrets::SecretDelivery::HostDirectory(root)) = &self.secret_delivery else {
+            return None;
+        };
+        inspected
+            .mounts
+            .iter()
+            .flatten()
+            .find(|mount| mount.destination.as_deref() == Some("/run/secrets"))
+            .and_then(|mount| mount.source.as_deref())
+            .map(PathBuf::from)
+            .filter(|dir| dir.starts_with(root) && dir != root)
     }
 
     /// Creates the container with the caller's host-local binds (see
@@ -829,21 +820,21 @@ impl RuntimeDriver for DockerDriver {
             // container: remove it and report why.
             if let Err(error) = self.upload_secret_files(spec, &handle).await {
                 let error = self.discard_failed_create(&handle, error).await;
-                created.disarm();
+                created.container_discarded();
                 return Err(error);
             }
         }
         if let Err(error) = self.attach_networks(&handle, attach).await {
             let error = self.discard_failed_create(&handle, error).await;
-            created.disarm();
+            created.container_discarded();
             return Err(error);
         }
         if staged {
             if let Err(error) = staging::rename_to_final(&self.docker, &handle.id, &spec.name).await
             {
                 let error = runtime("rename the finished container", &spec.name)(error);
-                let error = self.discard_lost_rename(&handle, error).await;
-                created.disarm();
+                let error = self.discard_failed_create(&handle, error).await;
+                created.container_discarded();
                 return Err(error);
             }
         }
@@ -880,6 +871,26 @@ impl RuntimeDriver for DockerDriver {
             v: purge,
             ..Default::default()
         };
+        // Only the container's own record names its secrets directory, and
+        // it is gone with the container: read it first. A container already
+        // gone has none left to find; any other failure stops here, so a
+        // retry can still find it.
+        let mounted = if matches!(
+            self.secret_delivery,
+            Some(secrets::SecretDelivery::HostDirectory(_))
+        ) {
+            match self
+                .docker
+                .inspect_container(&handle.id, None::<InspectContainerOptions>)
+                .await
+            {
+                Ok(inspected) => self.mounted_secrets_dir(&inspected),
+                Err(e) if is_not_found(&e) => None,
+                Err(e) => return Err(runtime("inspect before removing", &handle.name)(e)),
+            }
+        } else {
+            None
+        };
         let removed = match self
             .docker
             .remove_container(&handle.id, Some(options))
@@ -891,7 +902,11 @@ impl RuntimeDriver for DockerDriver {
         };
         // The container is gone, so nothing holds its secrets any more.
         if removed.is_ok() {
-            if let Some(dir) = self.secrets_dir_of(&handle.name) {
+            if let Some(dir) = mounted {
+                secrets::remove_secrets_dir(&dir);
+            }
+            // A container created before per-create directories.
+            if let Some(dir) = self.legacy_secrets_dir_of(&handle.name) {
                 secrets::remove_secrets_dir(&dir);
             }
         }
@@ -1382,10 +1397,11 @@ mod tests {
     }
 
     /// A staged create whose final rename loses to another create of the
-    /// same instance removes only its own container: the host secrets
-    /// directory under the instance's name is the one the winner mounts.
+    /// same instance removes its own container and its own secrets
+    /// directory: each create writes one of its own, so the winner's (here,
+    /// another directory of the same instance) is never touched.
     #[tokio::test]
-    async fn a_lost_rename_keeps_the_winners_secrets() {
+    async fn a_lost_rename_removes_only_its_own_secrets() {
         let fake = temps_docker_capture::FakeDocker::start().await.unwrap();
         fake.allow_create("shop-production-31");
         fake.respond(
@@ -1401,6 +1417,9 @@ mod tests {
             serde_json::json!({ "message": "Conflict. The container name is already in use" }),
         );
         let root = tempfile::tempdir().unwrap();
+        let winner = root.path().join("shop-production-31-creating-0a1b");
+        std::fs::create_dir(&winner).unwrap();
+        std::fs::write(winner.join("API_TOKEN"), "winner").unwrap();
         let driver = DockerDriver::new(fake.docker()).with_secrets_root(root.path());
         let s = with_secret(spec());
         let mut attach = attach();
@@ -1411,13 +1430,17 @@ mod tests {
             .await
             .expect_err("the rename lost");
 
-        assert!(
-            root.path()
-                .join("shop-production-31")
-                .join("API_TOKEN")
-                .exists(),
+        assert_eq!(
+            std::fs::read_to_string(winner.join("API_TOKEN")).unwrap(),
+            "winner",
             "the winner's secrets stay"
         );
+        let left: Vec<_> = std::fs::read_dir(root.path())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .collect();
+        assert_eq!(left, vec![winner], "its own directory went");
         assert!(
             fake.calls().iter().any(|call| call.method == "DELETE"
                 && call.path == "/containers/fake-shop-production-31"),
@@ -1439,7 +1462,14 @@ mod tests {
         });
         let handle = driver.create(&s, &attach()).await.expect("created");
 
-        let dir = root.path().join("shop-production-31");
+        let dir = only_secrets_dir(root.path());
+        assert!(
+            dir.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("shop-production-31-creating-")),
+            "a directory of this create's own: {}",
+            dir.display()
+        );
         assert_eq!(
             std::fs::read_to_string(dir.join("API_TOKEN")).unwrap(),
             "seeded-token-value"
@@ -1452,8 +1482,29 @@ mod tests {
         );
         assert!(!body.contains("seeded-token-value"), "{body}");
 
+        // Removal finds the directory from the container's own mount.
+        fake.respond(
+            temps_docker_capture::Method::GET,
+            &format!("/containers/{}/json", handle.id),
+            200,
+            serde_json::json!({
+                "Id": handle.id,
+                "Mounts": [{ "Type": "bind", "Source": dir.display().to_string(), "Destination": "/run/secrets" }],
+            }),
+        );
         driver.remove(&handle, true).await.expect("removed");
         assert!(!dir.exists(), "removing the instance removes its secrets");
+    }
+
+    /// The one secrets directory under `root`.
+    fn only_secrets_dir(root: &std::path::Path) -> std::path::PathBuf {
+        let dirs: Vec<_> = std::fs::read_dir(root)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .collect();
+        assert_eq!(dirs.len(), 1, "{dirs:?}");
+        dirs[0].clone()
     }
 
     /// A containerized control plane cannot bind a directory it wrote: the
@@ -1894,7 +1945,7 @@ mod tests {
             "{:?}",
             fake.calls()
         );
-        assert!(root.path().join("shop-production-31").exists());
+        only_secrets_dir(root.path());
     }
 
     #[tokio::test]

@@ -733,8 +733,11 @@ impl StagedSnapshot {
         // A snapshot cancelled mid-download (its request dropped) never
         // reaches the error cleanup: these remove the spool always, and the
         // archive unless it was written whole.
-        let _spool = RemoveOnDrop::new(spooled.clone());
-        let mut archive = RemoveOnDrop::new(self.workspace_tmp_path.clone());
+        // Both move into the rewrite once it is queued: a snapshot cancelled
+        // while the blocking pool still holds it leaves the job owning them,
+        // so its dropped result removes what it wrote.
+        let mut spool = Some(RemoveOnDrop::new(spooled.clone()));
+        let mut archive = Some(RemoveOnDrop::new(self.workspace_tmp_path.clone()));
         let result = async {
             let options = bollard::query_parameters::DownloadFromContainerOptionsBuilder::default()
                 .path(CONTAINER_WORK_DIR)
@@ -765,16 +768,24 @@ impl StagedSnapshot {
             drop(file);
             let spooled_for_rewrite = spooled.clone();
             let destination = self.workspace_tmp_path.clone();
-            tokio::task::spawn_blocking(move || {
-                rewrite_daemon_workspace_archive(&spooled_for_rewrite, &destination, limit)
+            let spool_guard = spool.take();
+            let archive_guard = archive.take();
+            let (rewritten, mut archive_guard) = tokio::task::spawn_blocking(move || {
+                let rewritten =
+                    rewrite_daemon_workspace_archive(&spooled_for_rewrite, &destination, limit);
+                drop(spool_guard);
+                (rewritten, archive_guard)
             })
             .await
-            .map_err(|error| std::io::Error::other(format!("rewrite task failed: {error}")))?
+            .map_err(|error| std::io::Error::other(format!("rewrite task failed: {error}")))?;
+            if rewritten.is_ok() {
+                if let Some(guard) = archive_guard.as_mut() {
+                    guard.keep();
+                }
+            }
+            rewritten
         }
         .await;
-        if result.is_ok() {
-            archive.keep();
-        }
         result
     }
 

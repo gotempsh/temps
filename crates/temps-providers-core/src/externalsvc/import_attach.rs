@@ -306,6 +306,21 @@ pub async fn verify_imported_container_for_environment<T>(
         drop(held);
         None
     } else {
+        // Recorded durably before the connect: a control plane that stops
+        // before the service is registered leaves the record, and the next
+        // start undoes this attachment ([`ImportJoinJournal`]). Without the
+        // record, nothing would ever undo it, so the import does not attach.
+        if let Some(journal) = import_join_journal() {
+            journal
+                .intend(container.container_id, network_name)
+                .await
+                .map_err(|cause| {
+                    attach_failed(format!(
+                        "recording the attachment first (so a restart can undo it) failed: \
+                         {cause}"
+                    ))
+                })?;
+        }
         let joined = JoinedNetwork {
             docker: docker.clone(),
             container_id: container.container_id.to_string(),
@@ -315,10 +330,16 @@ pub async fn verify_imported_container_for_environment<T>(
             held: Some(held),
         };
         match attach(docker, container).await {
-            Ok(Attachment::Joined) => Some(joined),
+            Ok(Attachment::Joined) => {
+                record_joined_endpoint(docker, container.container_id).await;
+                Some(joined)
+            }
             // Attached by someone else between the check and the connect:
             // not this import's to undo.
             Ok(Attachment::AlreadyAttached) => {
+                if let Some(journal) = import_join_journal() {
+                    forget_join(&*journal, container.container_id).await;
+                }
                 joined.keep();
                 None
             }
@@ -635,15 +656,179 @@ async fn detach(docker: &Docker, container_id: &str, container_name: &str, engin
         force: None,
     };
     match docker.disconnect_network(network_name, request).await {
-        Ok(()) => info!(
-            "Disconnected imported {} container '{}' from {}: the import did not complete",
-            engine, container_name, network_name
-        ),
+        Ok(()) => {
+            info!(
+                "Disconnected imported {} container '{}' from {}: the import did not complete",
+                engine, container_name, network_name
+            );
+            if let Some(journal) = import_join_journal() {
+                forget_join(&*journal, container_id).await;
+            }
+        }
         Err(e) => warn!(
             "Imported {} container '{}' stays attached to {} after a failed import; \
              disconnecting it failed: {}. Disconnect it with `docker network disconnect {} {}`",
             engine, container_name, network_name, e, network_name, container_name
         ),
+    }
+}
+
+/// Where imports record the network attachments they make before their
+/// service is registered, durably: a control plane that stops in between
+/// leaves the record, and the next start undoes exactly that attachment (its
+/// endpoint ID). Set once at startup by the layer that owns the database
+/// ([`set_import_join_journal`]); without one, imports attach unrecorded.
+#[async_trait::async_trait]
+pub trait ImportJoinJournal: Send + Sync {
+    /// The import is about to join container `container_id` (a full ID) to
+    /// `network`.
+    async fn intend(&self, container_id: &str, network: &str) -> std::result::Result<(), String>;
+    /// The join created endpoint `endpoint_id`.
+    async fn joined(
+        &self,
+        container_id: &str,
+        endpoint_id: &str,
+    ) -> std::result::Result<(), String>;
+    /// The attachment is the registered service's now, or was undone.
+    async fn forget(&self, container_id: &str) -> std::result::Result<(), String>;
+}
+
+static IMPORT_JOIN_JOURNAL: std::sync::OnceLock<Arc<dyn ImportJoinJournal>> =
+    std::sync::OnceLock::new();
+
+/// Record imports' network attachments in `journal`. The first one set wins:
+/// there is one per process.
+pub fn set_import_join_journal(journal: Arc<dyn ImportJoinJournal>) {
+    let _ = IMPORT_JOIN_JOURNAL.set(journal);
+}
+
+fn import_join_journal() -> Option<Arc<dyn ImportJoinJournal>> {
+    IMPORT_JOIN_JOURNAL.get().cloned()
+}
+
+/// Record the endpoint the join of `container_id` created. Without it the
+/// record cannot prove an attachment found later is this one, and a restart
+/// leaves it (with a warning) rather than guess.
+async fn record_joined_endpoint(docker: &Docker, container_id: &str) {
+    let Some(journal) = import_join_journal() else {
+        return;
+    };
+    let endpoint = match joined_endpoint(docker, container_id).await {
+        Ok(Some(endpoint)) => endpoint,
+        Ok(None) => {
+            warn!(
+                container_id,
+                "The imported container's new endpoint could not be read"
+            );
+            return;
+        }
+        Err(error) => {
+            warn!(container_id, %error, "The imported container's new endpoint could not be read");
+            return;
+        }
+    };
+    if let Err(error) = journal.joined(container_id, &endpoint).await {
+        warn!(container_id, %error, "Could not record the imported container's endpoint");
+    }
+}
+
+/// The ID of the endpoint container `container_id` has on the Temps network.
+pub async fn joined_endpoint(
+    docker: &Docker,
+    container_id: &str,
+) -> std::result::Result<Option<String>, bollard::errors::Error> {
+    let inspected = docker
+        .inspect_container(
+            container_id,
+            None::<bollard::query_parameters::InspectContainerOptions>,
+        )
+        .await?;
+    Ok(inspected
+        .network_settings
+        .and_then(|settings| settings.networks)
+        .and_then(|mut networks| networks.remove(temps_core::NETWORK_NAME.as_str()))
+        .and_then(|endpoint| endpoint.endpoint_id)
+        .filter(|endpoint| !endpoint.is_empty()))
+}
+
+async fn forget_join(journal: &dyn ImportJoinJournal, container_id: &str) {
+    if let Err(error) = journal.forget(container_id).await {
+        warn!(container_id, %error, "Could not clear the record of an import's attachment");
+    }
+}
+
+/// Disconnect container `container_id` from the Temps network if its
+/// endpoint there is still `endpoint_id`: the attachment an import made and
+/// recorded before the control plane stopped. Run under the container's
+/// reservation, with no service owning it. Returns whether the record is
+/// settled (disconnected, or nothing of it left); `false` keeps it for the
+/// next start.
+pub async fn release_recorded_join(
+    docker: &Docker,
+    container_id: &str,
+    endpoint_id: Option<&str>,
+) -> bool {
+    let _held = lock_container_for_import(container_id).await;
+    let current = match joined_endpoint(docker, container_id).await {
+        Ok(current) => current,
+        Err(bollard::errors::Error::DockerResponseServerError {
+            status_code: 404, ..
+        }) => return true,
+        Err(error) => {
+            warn!(
+                container_id,
+                %error,
+                "Could not check an attachment an interrupted import left; checking again at the \
+                 next start"
+            );
+            return false;
+        }
+    };
+    let Some(recorded) = endpoint_id else {
+        if current.is_some() {
+            warn!(
+                container_id,
+                "An import was interrupted while attaching container {container_id} to {}; Temps \
+                 cannot tell whether the attachment is that import's and leaves it. If no service \
+                 manages the container, disconnect it with `docker network disconnect {} \
+                 {container_id}`",
+                temps_core::NETWORK_NAME.as_str(),
+                temps_core::NETWORK_NAME.as_str()
+            );
+        }
+        return true;
+    };
+    if current.as_deref() != Some(recorded) {
+        // Gone, or attached again since (an operator's endpoint): not the
+        // import's to undo.
+        return true;
+    }
+    let request = NetworkDisconnectRequest {
+        container: container_id.to_string(),
+        force: None,
+    };
+    match docker
+        .disconnect_network(temps_core::NETWORK_NAME.as_str(), request)
+        .await
+    {
+        Ok(()) => {
+            info!(
+                container_id,
+                "Disconnected container {container_id} from {}: an import attached it and was \
+                 interrupted before its service was registered",
+                temps_core::NETWORK_NAME.as_str()
+            );
+            true
+        }
+        Err(error) => {
+            warn!(
+                container_id,
+                %error,
+                "Could not disconnect an attachment an interrupted import left; trying again at \
+                 the next start"
+            );
+            false
+        }
     }
 }
 
@@ -1323,6 +1508,69 @@ mod tests {
             serde_json::Value::Null,
         );
         fake
+    }
+
+    /// At startup, an attachment an interrupted import recorded is undone
+    /// only while the container's endpoint is still the recorded one: a later
+    /// attachment (an operator's) has another endpoint ID and stays. A daemon
+    /// that cannot be asked keeps the record for the next start.
+    #[tokio::test]
+    async fn test_a_recorded_join_is_released_only_while_its_endpoint_is_the_recorded_one() {
+        let id = "interrupted-import-000000000000000000000000000000000000000000000000";
+        let attached = |endpoint: &str| {
+            serde_json::json!({
+                "Id": id,
+                "Name": "/legacy-db",
+                "NetworkSettings": { "Networks": { (temps_core::NETWORK_NAME.as_str()): {
+                    "IPAddress": "10.213.0.9", "EndpointID": endpoint,
+                } } },
+            })
+        };
+        let daemon = |status: u16, body: serde_json::Value| async move {
+            let fake = FakeDocker::start().await.unwrap();
+            fake.respond(Method::GET, "/containers/", status, body);
+            fake.respond(
+                Method::POST,
+                &network_path("disconnect"),
+                200,
+                serde_json::Value::Null,
+            );
+            fake
+        };
+
+        let fake = daemon(200, attached("endpoint-of-the-import")).await;
+        assert!(release_recorded_join(&fake.docker(), id, Some("endpoint-of-the-import")).await);
+        assert!(
+            called(&fake, &network_path("disconnect")),
+            "its own attachment goes"
+        );
+
+        let fake = daemon(200, attached("endpoint-made-later")).await;
+        assert!(release_recorded_join(&fake.docker(), id, Some("endpoint-of-the-import")).await);
+        assert!(
+            !called(&fake, &network_path("disconnect")),
+            "a later one stays"
+        );
+
+        let fake = daemon(200, attached("endpoint-of-the-import")).await;
+        assert!(release_recorded_join(&fake.docker(), id, None).await);
+        assert!(
+            !called(&fake, &network_path("disconnect")),
+            "unproven stays"
+        );
+
+        let fake = daemon(404, serde_json::json!({ "message": "No such container" })).await;
+        assert!(
+            release_recorded_join(&fake.docker(), id, Some("e")).await,
+            "gone"
+        );
+
+        let fake = daemon(500, serde_json::json!({ "message": "daemon busy" })).await;
+        assert!(
+            !release_recorded_join(&fake.docker(), id, Some("e")).await,
+            "kept for the next start"
+        );
+        assert!(!called(&fake, &network_path("disconnect")));
     }
 
     /// An attachment made by someone else (here, already in place when the

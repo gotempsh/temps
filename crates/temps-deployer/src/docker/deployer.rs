@@ -1258,13 +1258,27 @@ impl ContainerDeployer for DockerRuntime {
     async fn remove_container(&self, container_id: &str) -> Result<(), DeployerError> {
         let docker = self.require_docker()?;
 
-        // Look up the container name before removal so we can clean up its
-        // per-container secrets host directory (if any). Inspect failures are
-        // non-fatal: we still try to remove the container.
-        let inspected = docker
+        // Inspect before removal: only the container's own record names its
+        // secrets volume and secrets directory, and it is gone once the
+        // container is. A container already gone (404) has nothing left to
+        // find; any other failure stops here, so a retry can still find them
+        // rather than leave plaintext secrets behind.
+        let inspected = match docker
             .inspect_container(container_id, None::<InspectContainerOptions>)
             .await
-            .ok();
+        {
+            Ok(inspected) => Some(inspected),
+            Err(bollard::errors::Error::DockerResponseServerError {
+                status_code: 404, ..
+            }) => None,
+            Err(error) => {
+                return Err(DeployerError::Other(format!(
+                    "Cannot remove container '{container_id}' yet: inspecting it first failed, \
+                     and without that its uploaded secrets volume and secrets directory could \
+                     not be found afterwards; retry the removal: {error}"
+                )))
+            }
+        };
         let immutable_id = inspected
             .as_ref()
             .and_then(|container| container.id.clone())

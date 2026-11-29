@@ -88,6 +88,31 @@ async fn removal_keeps_data_volumes_and_removes_only_the_secrets_volume() {
     }
 }
 
+/// A removal whose inspect fails (other than "no such container") removes
+/// nothing: once the container is gone, nothing names its secrets volume.
+#[tokio::test]
+async fn a_failed_inspect_removes_nothing() {
+    let fake = temps_docker_capture::FakeDocker::start().await.unwrap();
+    fake.respond(
+        temps_docker_capture::Method::GET,
+        "/containers/app-1/json",
+        500,
+        serde_json::json!({ "message": "daemon busy" }),
+    );
+    let runtime = DockerRuntime::new(Arc::new(fake.docker()), false, "test-network".to_string());
+
+    let error = crate::ContainerDeployer::remove_container(&runtime, "app-1")
+        .await
+        .expect_err("not removed");
+
+    assert!(error.to_string().contains("retry the removal"), "{error}");
+    assert!(
+        !fake.calls().iter().any(|call| call.method == "DELETE"),
+        "{:?}",
+        fake.calls()
+    );
+}
+
 /// Removing a deployment also removes the secrets directories its earlier,
 /// interrupted attempts left; never one a container mounts, one written
 /// moments ago, or another deployment's whose name starts with this one's.

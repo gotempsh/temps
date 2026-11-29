@@ -126,6 +126,13 @@ pub enum DaemonMountError {
     RelativePath { path: String },
 
     #[error(
+        "Cannot mount '{path}' into a workload: the path (with its links resolved) is not valid \
+         UTF-8, and the Docker API names mounts in UTF-8, so the daemon would be given a \
+         different directory. Rename the directory, or point the path at one with a UTF-8 name"
+    )]
+    NotUtf8 { path: String },
+
+    #[error(
         "Cannot mount '{path}' into a workload: the path contains '..', so the directory the \
          daemon would mount can differ from the one Temps prepared. Use a path without '..' \
          (check TEMPS_DATA_DIR)"
@@ -226,6 +233,13 @@ impl DaemonFilesystemView {
     ) -> Result<DaemonMountSource, DaemonMountError> {
         if !path.is_absolute() {
             return Err(DaemonMountError::RelativePath {
+                path: path.display().to_string(),
+            });
+        }
+        // The daemon gets the path as a JSON string: a byte that is not UTF-8
+        // would be replaced, naming another directory.
+        if path.to_str().is_none() {
+            return Err(DaemonMountError::NotUtf8 {
                 path: path.display().to_string(),
             });
         }
@@ -726,6 +740,27 @@ mod tests {
             source,
             DaemonMountSource::HostPath(PathBuf::from("/var/lib/temps/secrets/web"))
         );
+    }
+
+    /// A path that is not UTF-8 is refused: the daemon would receive a
+    /// lossy name, which can be another directory.
+    #[cfg(unix)]
+    #[test]
+    fn a_path_that_is_not_utf8_is_refused() {
+        use std::os::unix::ffi::OsStrExt;
+        let path = Path::new(std::ffi::OsStr::from_bytes(b"/app/data/ws-\xff"));
+        for view in [
+            DaemonFilesystemView::Shared,
+            container_view(Vec::new(), "1.47"),
+        ] {
+            assert!(
+                matches!(
+                    view.resolve_with_access(path, true),
+                    Err(DaemonMountError::NotUtf8 { .. })
+                ),
+                "{view:?}"
+            );
+        }
     }
 
     #[test]
