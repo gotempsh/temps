@@ -136,10 +136,13 @@ Pick by who will open it, not by which one answered for you.
   give one to an app as the address of Temps or of another app, and never set
   one as the external URL of a server that runs deployments.
 - After a deploy, run `platform reach --json`. `state: "not_reachable"` means
-  the app's calls to Temps, its telemetry and its error reports are being
-  lost; `reason` and `fix` say why and what to change, `cause` says whether it
-  is the address (`address`) or the network path (`connection`). `unknown`
-  means nothing could be checked yet.
+  the check found that containers cannot reach Temps at that address, so apps
+  that use it lose their calls to Temps, their telemetry and their error
+  reports; `reason` and `fix` say why and what to change, `cause` says whether
+  it is the address (`address`) or the network path (`connection`). `unknown`
+  means nothing could be checked yet. The connection is tried from one
+  container on the control-plane host: `reachable` says nothing about apps on
+  worker nodes.
 - Changing the external URL is a mutation of platform settings: confirm it
   first, and redeploy the apps that need the new address afterwards.
 

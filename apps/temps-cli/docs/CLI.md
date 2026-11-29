@@ -3374,7 +3374,7 @@ View platform and server information
 - `info` - Get platform information
 - `features` - Show which capabilities the server process actually provides
 - `access` - Get access and networking information
-- `reach` - Check whether deployed apps can reach Temps at the address they are given (TEMPS_API_URL)
+- `reach` - Check whether deployed apps can reach Temps at the address they are given (TEMPS_API_URL). The connection is tried from one container on the control-plane host; apps on worker nodes are not tried
 - `private-ip` - Get the server private IP address
 - `public-ip` - Get the server public IP address
 - `update` - Check for and apply temps releases on the server
@@ -3467,7 +3467,7 @@ Get access and networking information
 
 ### `platform reach`
 
-Check whether deployed apps can reach Temps at the address they are given (TEMPS_API_URL)
+Check whether deployed apps can reach Temps at the address they are given (TEMPS_API_URL). The connection is tried from one container on the control-plane host; apps on worker nodes are not tried
 
 **Options:**
 

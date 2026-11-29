@@ -164,25 +164,39 @@ fn names_this_machine(host: &str) -> bool {
     {
         return true;
     }
-    address_in_name(&host).is_some_and(|ip| ip.is_loopback() || ip.is_unspecified())
+    let written = addresses_in_name(&host);
+    !written.is_empty()
+        && written
+            .iter()
+            .all(|ip| ip.is_loopback() || ip.is_unspecified())
 }
 
-/// The IPv4 address a wildcard DNS name answers with: `127-0-0-1.sslip.io`
-/// and `app.127.0.0.1.nip.io` both resolve to `127.0.0.1`. A local install
-/// is set up with such a name.
-fn address_in_name(host: &str) -> Option<std::net::Ipv4Addr> {
-    let name = [".sslip.io", ".nip.io"]
+/// The IPv4 addresses written in a wildcard DNS name, which answers with
+/// one of them: `127-0-0-1.sslip.io`, `app-127-0-0-1.sslip.io` and
+/// `app.127.0.0.1.nip.io` all resolve to `127.0.0.1`. A local install is set
+/// up with such a name. A name with several different addresses in it is
+/// answered by the provider's own precedence, so the caller only trusts a
+/// name whose addresses agree and leaves the rest to the live check.
+fn addresses_in_name(host: &str) -> Vec<std::net::Ipv4Addr> {
+    let Some(name) = [".sslip.io", ".nip.io"]
         .iter()
-        .find_map(|suffix| host.strip_suffix(suffix))?;
-    let labels: Vec<&str> = name.split('.').collect();
-    let dashed = labels.last()?.replace('-', ".");
-    if let Ok(ip) = dashed.parse() {
-        return Some(ip);
-    }
+        .find_map(|suffix| host.strip_suffix(suffix))
+    else {
+        return Vec::new();
+    };
+    let labels: Vec<&str> = name.split(['.', '-']).collect();
+    let separators: Vec<char> = name.chars().filter(|c| matches!(c, '.' | '-')).collect();
+    // Four numbers in a row joined by the same separator, dots or dashes.
     labels
-        .len()
-        .checked_sub(4)
-        .and_then(|start| labels[start..].join(".").parse().ok())
+        .windows(4)
+        .enumerate()
+        .filter(|(start, _)| {
+            separators
+                .get(*start..start + 3)
+                .is_some_and(|joins| joins.iter().all(|join| *join == joins[0]))
+        })
+        .filter_map(|(_, numbers)| numbers.join(".").parse().ok())
+        .collect()
 }
 
 #[cfg(test)]
@@ -295,6 +309,8 @@ mod tests {
             // The name a local install is set up with resolves to loopback.
             "http://127-0-0-1.sslip.io",
             "http://app.127-0-0-1.sslip.io:8080",
+            "http://app-127-0-0-1.sslip.io",
+            "http://app-127-0-0-1-web.nip.io",
             "http://127.0.0.1.nip.io",
             "http://0-0-0-0.sslip.io",
         ] {
@@ -312,6 +328,11 @@ mod tests {
             "http://203-0-113-42.sslip.io",
             "http://app.192.168.1.20.nip.io",
             "http://console.sslip.io",
+            // Two different addresses in one name: the provider picks one by
+            // its own precedence, so the live check decides.
+            "http://192-168-1-20.127-0-0-1.sslip.io",
+            // Numbers joined by mixed separators are not an address.
+            "http://127.0-0.1.sslip.io",
         ] {
             assert_eq!(problem(base, true), None, "{base}");
         }

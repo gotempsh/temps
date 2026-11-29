@@ -65,11 +65,34 @@ export function namesThisMachine(host: string): boolean {
   ) {
     return true
   }
-  // A wildcard DNS name answers with the address written in it:
+  // A wildcard DNS name answers with an address written in it:
   // `127-0-0-1.sslip.io` is 127.0.0.1, the name a local install is set up with.
-  const wildcard =
-    /(?:^|\.)(\d{1,3}(?:[-.]\d{1,3}){3})\.(?:sslip|nip)\.io$/.exec(name)
-  return wildcard ? isThisMachineIpv4(wildcard[1].replace(/-/g, '.')) : false
+  const written = addressesInName(name)
+  return written.length > 0 && written.every(isThisMachineIpv4)
+}
+
+/**
+ * The IPv4 addresses written in a wildcard DNS name: four numbers in a row
+ * joined by the same separator, dots or dashes. A name with several
+ * different addresses is answered by the provider's own precedence, so only
+ * a name whose addresses agree is trusted.
+ */
+function addressesInName(name: string): string[] {
+  const wildcard = /^(.+)\.(?:sslip|nip)\.io$/.exec(name)
+  if (!wildcard) return []
+  const labels = wildcard[1].split(/[.-]/)
+  const separators = wildcard[1].replace(/[^.-]/g, '')
+  const found: string[] = []
+  for (let start = 0; start + 4 <= labels.length; start += 1) {
+    const joins = separators.slice(start, start + 3)
+    const numbers = labels.slice(start, start + 4)
+    const sameSeparator = joins === joins[0].repeat(3)
+    const octets = numbers.every(
+      (label) => /^(0|[1-9]\d{0,2})$/.test(label) && Number(label) <= 255
+    )
+    if (sameSeparator && octets) found.push(numbers.join('.'))
+  }
+  return found
 }
 
 function isThisMachineIpv4(address: string): boolean {

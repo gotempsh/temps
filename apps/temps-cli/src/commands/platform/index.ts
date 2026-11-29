@@ -54,7 +54,7 @@ export function registerPlatformCommands(program: Command): void {
   platform
     .command('reach')
     .description(
-      'Check whether deployed apps can reach Temps at the address they are given (TEMPS_API_URL)'
+      'Check whether deployed apps can reach Temps at the address they are given (TEMPS_API_URL). The connection is tried from one container on the control-plane host; apps on worker nodes are not tried'
     )
     .option('--json', 'Output in JSON format')
     .action(platformReachAction)

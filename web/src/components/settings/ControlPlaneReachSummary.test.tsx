@@ -65,3 +65,37 @@ test('before anything is deployed it says nothing was checked, not that it works
 test('while the answer is loading it holds its place', () => {
   expect(render(undefined)).toContain('animate-pulse')
 })
+
+function renderFailed(error: object) {
+  const client = new QueryClient({
+    defaultOptions: {
+      queries: { retry: false, retryOnMount: false, staleTime: Infinity },
+    },
+  })
+  const query = client
+    .getQueryCache()
+    .build(client, { queryKey: getControlPlaneReachQueryKey() })
+  query.setState({
+    status: 'error',
+    fetchStatus: 'idle',
+    error: error as Error,
+    errorUpdatedAt: Date.now(),
+  })
+  const html = renderToStaticMarkup(
+    <QueryClientProvider client={client}>
+      <ControlPlaneReachSummary />
+    </QueryClientProvider>
+  )
+  client.clear()
+  return html
+}
+
+test('a check that could not be read says so and offers to try again', () => {
+  const html = renderFailed({ status: 503, title: 'Service Unavailable' })
+  expect(html).toContain('Reach check for deployed apps unavailable')
+  expect(html).toContain('Retry')
+})
+
+test('an older server without the check says nothing', () => {
+  expect(renderFailed({ status: 404, title: 'Not Found' })).toBe('')
+})

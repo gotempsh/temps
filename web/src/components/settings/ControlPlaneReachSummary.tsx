@@ -5,7 +5,9 @@ import { useQuery } from '@tanstack/react-query'
 import { AlertTriangle, CheckCircle2 } from 'lucide-react'
 import { getControlPlaneReachOptions } from '@/api/client/@tanstack/react-query.gen'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
+import { ReadFailure } from '@/components/ui/read-failure'
 import { Skeleton } from '@/components/ui/skeleton'
+import { httpStatusOf } from '@/lib/http-error-status'
 import { ROUTE_FAILURE_IGNORE } from '@/lib/route-query-failures'
 
 /**
@@ -14,15 +16,34 @@ import { ROUTE_FAILURE_IGNORE } from '@/lib/route-query-failures'
  * is for and whether the saved value works from inside a container.
  */
 export function ControlPlaneReachSummary() {
-  const { data: reach, isPending } = useQuery({
+  const {
+    data: reach,
+    isPending,
+    error,
+    refetch,
+    isFetching,
+  } = useQuery({
     ...getControlPlaneReachOptions(),
     retry: false,
     staleTime: 60_000,
     meta: { routeFailure: ROUTE_FAILURE_IGNORE },
   })
   if (isPending) return <Skeleton className="mt-2 h-4 w-72 max-w-full" />
-  // An older server has no answer: say nothing rather than guess.
-  if (!reach) return null
+  if (!reach) {
+    // An older server has no such route: say nothing rather than guess.
+    // Anything else is a check that did not run, which is not "all is well".
+    if (!error || httpStatusOf(error) === 404) return null
+    return (
+      <div className="mt-2">
+        <ReadFailure
+          resource="Reach check for deployed apps"
+          error={error}
+          onRetry={() => void refetch()}
+          retrying={isFetching}
+        />
+      </div>
+    )
+  }
 
   return (
     <div className="mt-2 space-y-2">
