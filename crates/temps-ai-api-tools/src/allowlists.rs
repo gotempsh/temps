@@ -228,6 +228,10 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     "listHttpCheckPresets",
     "listSystemAlarms",
     "getSystemAlarmsSummary",
+    // Whether deployed containers reach this instance at the address they
+    // are given: state, reason and fix. The address is shown without
+    // credentials; permission_guard DeploymentsRead.
+    "getControlPlaneReach",
     "list_global_error_groups",
     // ── Cross-project analytics and traces (same scope rules as the
     //    per-project reads above). API traffic summaries, routes and
