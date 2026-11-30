@@ -3651,14 +3651,13 @@ impl OtelStorage for ClickHouseOtelStorage {
         };
         // Each result carries its group values, so the row limit keeps the
         // same (bucket, group) keys the histogram readers selected: all of
-        // them order groups by their values.
+        // them order groups by their values. Scalar rows never include
+        // histogram points, so a scalar row and a histogram window with the
+        // same key (a query over several metrics) are different data and
+        // both are returned, scalar first.
         let mut buckets: Vec<(Vec<String>, MetricBucket)> =
             Vec::with_capacity(rows.len() + hist_map.len());
         for r in rows {
-            // A histogram window for the same (bucket, group) wins.
-            if hist_map.contains_key(&(r.bucket_ms, r.series_values.clone())) {
-                continue;
-            }
             buckets.push((
                 r.series_values.clone(),
                 MetricBucket {

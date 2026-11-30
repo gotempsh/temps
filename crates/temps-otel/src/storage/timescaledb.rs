@@ -1663,17 +1663,16 @@ impl OtelStorage for TimescaleDbStorage {
 
         // Each result carries its group key, so the row limit keeps the same
         // (bucket, group) keys the histogram readers selected: both order
-        // groups by this key's bytes.
+        // groups by this key's bytes. Scalar rows never include histogram
+        // points, so a scalar row and a histogram window with the same key
+        // (a query over several metrics) are different data and both are
+        // returned, scalar first.
         let mut buckets: Vec<(String, MetricBucket)> = Vec::new();
         for r in scalar_rows {
             let key = (
                 r.bucket.timestamp_millis(),
                 series_json_key(&r.series_values_json),
             );
-            // A histogram window for the same (bucket, group) wins.
-            if hist_map.contains_key(&key) {
-                continue;
-            }
             let agg_value = r.agg_value;
             let quantiles = match agg.quantile() {
                 Some(qq) => vec![(qq, agg_value)],

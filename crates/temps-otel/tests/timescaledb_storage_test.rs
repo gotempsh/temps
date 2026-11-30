@@ -3848,6 +3848,34 @@ async fn the_row_limit_keeps_one_group_whole_across_temporalities() {
     assert_eq!(buckets[0].count, 107);
 }
 
+/// A query over several metrics (no `metric_name`) may hold a gauge row and
+/// a histogram window with the same bucket and group. They are different
+/// data, so both are returned; neither replaces the other.
+#[tokio::test]
+async fn a_gauge_and_a_histogram_in_one_bucket_are_both_returned() {
+    let Some((_db, storage)) = setup_storage().await else {
+        return;
+    };
+    let project_id = 148;
+    let origin = window_origin();
+    let mut gauge = gauge_point(project_id, "app.queue.depth", 7.0, BTreeMap::new());
+    gauge.timestamp = origin + Duration::minutes(1);
+    let mut histogram = histogram_point(project_id, "app.job.duration");
+    histogram.timestamp = origin + Duration::minutes(2);
+    storage.store_metrics(vec![gauge, histogram]).await.unwrap();
+
+    let mut query = p95_query(project_id, "unused", origin, origin + Duration::minutes(5));
+    query.metric_name = None;
+    query.aggregation = MetricAggregation::Count;
+    let buckets = storage.query_metrics(query).await.unwrap();
+    let got: Vec<_> = buckets
+        .iter()
+        .map(|b| (b.bucket, b.count, b.histogram_summary.is_some()))
+        .collect();
+    let bucket = origin;
+    assert_eq!(got, vec![(bucket, 1, false), (bucket, 100, true)]);
+}
+
 /// A cumulative histogram is a running total since the series started, so the
 /// p95 of a 5-minute bucket must come from the observations made *in* that
 /// bucket (latest snapshot minus the one before it), not from the lifetime

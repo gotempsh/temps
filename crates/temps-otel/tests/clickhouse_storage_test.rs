@@ -1339,6 +1339,41 @@ async fn query_metrics_missing_sums_pre_start_baselines_and_limited_groups() {
     assert_eq!(limited[0].count, 12);
 }
 
+/// A gauge row and a histogram window with the same bucket and group (a
+/// query without `metric_name`) are both returned (see the TimescaleDB twin).
+#[tokio::test]
+async fn query_metrics_returns_a_gauge_and_a_histogram_sharing_a_bucket() {
+    let Some((storage, _container)) = setup().await else {
+        return; // Docker unavailable — skip gracefully.
+    };
+    let t0 = ch_window_origin();
+    let gauge = gauge_at(7014, t0 + Duration::minutes(1));
+    let mut histogram =
+        ch_cumulative_snapshot(7014, t0, t0 + Duration::minutes(2), [3, 0, 0, 0], &[]);
+    histogram.temporality = Some(AggregationTemporality::Delta);
+    histogram.metric_name = "app.job.duration".into();
+    storage
+        .store_metrics(vec![gauge, histogram])
+        .await
+        .expect("store");
+    let buckets = storage
+        .query_metrics(MetricQuery {
+            project_id: 7014,
+            start_time: Some(t0),
+            end_time: Some(t0 + Duration::minutes(5)),
+            bucket_interval: Some("5 minutes".into()),
+            aggregation: MetricAggregation::Count,
+            ..Default::default()
+        })
+        .await
+        .expect("count query");
+    let got: Vec<_> = buckets
+        .iter()
+        .map(|b| (b.bucket, b.count, b.histogram_summary.is_some()))
+        .collect();
+    assert_eq!(got, vec![(t0, 1, false), (t0, 3, true)]);
+}
+
 /// A five-minute-aligned instant two hours back.
 fn ch_window_origin() -> chrono::DateTime<Utc> {
     use chrono::{DurationRound, TimeDelta};
