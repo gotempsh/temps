@@ -15,7 +15,7 @@ use temps_core::AuditLogger;
 
 pub struct AppState {
     pub deployment_service: Arc<DeploymentService>,
-    pub log_service: Arc<temps_logs::LogService>,
+    pub log_service: Arc<temps_deployment_logs::LogService>,
     pub cron_service: Arc<DatabaseCronConfigService>,
     pub external_deployment_manager: Arc<ExternalDeploymentManager>,
     /// Starts on-demand screenshot captures (`take_screenshot` operation)
@@ -40,9 +40,6 @@ pub struct AppState {
     pub audit_service: Arc<dyn AuditLogger>,
     /// Node service for listing/getting worker nodes (UI-facing)
     pub node_service: Arc<NodeService>,
-    /// A worker's direct-ingress settings and last reachability check.
-    pub node_public_ingress_service:
-        Arc<crate::services::node_public_ingress::NodePublicIngressService>,
     /// Placement policy for this process, used by the node capability
     /// endpoint to answer "can anything run here?" with the same rules the
     /// deploy path applies.
@@ -56,9 +53,6 @@ pub struct AppState {
     /// Resolved lazily via `.require()` at point of use so a control-plane
     /// process (no local daemon) fails typed rather than panicking at boot.
     pub docker: Arc<temps_core::DockerHandle>,
-    /// On-demand `docker system df` for the control-plane host (server
-    /// monitoring page). See [`crate::services::DockerDiskUsageService`].
-    pub docker_disk_usage: Arc<crate::services::DockerDiskUsageService>,
     /// Optional gate checked before manual-deploy handlers transition a
     /// deployment to `Running` (e.g. a plugin implementing manual
     /// approvals). `None` when no such plugin is registered — deploys
@@ -85,11 +79,6 @@ pub struct AppState {
     /// Builds and sends deploy-failure reports (redacted trace, user-edited,
     /// sent on request) -- see [`crate::services::failure_report_service`].
     pub failure_report_service: Arc<crate::services::FailureReportService>,
-    /// Single-use enrollment tokens that `temps join` redeems (ADR-020 WS-1.1).
-    pub enrollment_token_service: Arc<temps_config::EnrollmentTokenService>,
-    /// Starts and cancels node pairings (ADR 048 D2b); shared with the admin
-    /// pairing routes so SSH enrollment pairs nodes the same way.
-    pub node_pairing_admin: Arc<crate::services::node_pairing_admin::NodePairingAdminService>,
     /// Central policy evaluator for sensitive mutations (e.g. draining a
     /// node) -- challenges with MFA step-up when the acting user has one
     /// enrolled. See [`temps_core::SensitiveActionAuthorizer`].
@@ -132,9 +121,8 @@ pub struct DeploymentContainerLogResponse {
     pub node_id: Option<i32>,
     pub size_bytes: i64,
     pub truncated: bool,
-    /// Unix epoch milliseconds of when the logs were captured (just before
-    /// teardown). Matches the timestamp convention used by `DeploymentResponse`.
-    pub captured_at: i64,
+    /// When the logs were captured (just before teardown), ISO 8601 in UTC.
+    pub captured_at: chrono::DateTime<chrono::Utc>,
 }
 
 impl From<temps_entities::deployment_container_logs::Model> for DeploymentContainerLogResponse {
@@ -148,7 +136,7 @@ impl From<temps_entities::deployment_container_logs::Model> for DeploymentContai
             node_id: m.node_id,
             size_bytes: m.size_bytes,
             truncated: m.truncated,
-            captured_at: m.captured_at.timestamp_millis(),
+            captured_at: m.captured_at,
         }
     }
 }
@@ -167,7 +155,7 @@ pub struct DeploymentContainerLogContentResponse {
     pub service_name: Option<String>,
     pub size_bytes: i64,
     pub truncated: bool,
-    pub captured_at: i64,
+    pub captured_at: chrono::DateTime<chrono::Utc>,
     /// The captured plain-text log content.
     pub content: String,
 }
@@ -288,12 +276,12 @@ pub struct DeploymentResponse {
     pub commit_message: Option<String>,
     pub branch: Option<String>,
     pub tag: Option<String>,
-    pub created_at: i64,
-    pub started_at: Option<i64>,
-    pub finished_at: Option<i64>,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub started_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub finished_at: Option<chrono::DateTime<chrono::Utc>>,
     pub screenshot_location: Option<String>,
     pub commit_author: Option<String>,
-    pub commit_date: Option<i64>,
+    pub commit_date: Option<chrono::DateTime<chrono::Utc>>,
     pub is_current: bool,
     pub cancelled_reason: Option<String>,
     /// Classified cause of a failed deployment: the stage it failed in, a
@@ -312,6 +300,18 @@ pub struct DeploymentResponse {
     /// deployment itself stays successful.
     #[serde(default)]
     pub reachability_warning: Option<temps_core::environment_address::ReachabilityWarning>,
+    /// Whether this deployment's image runs its process as root (uid 0).
+    /// Resolved once by the deploy pipeline, before any replica started,
+    /// against the image's own `/etc/passwd`. `false` when the image runs as
+    /// another user, its user could not be resolved, or the deployment
+    /// predates the check. Advisory: a root image still deploys.
+    #[serde(default)]
+    pub runs_as_root: bool,
+    /// The `USER` the image declares, as written (`nodejs`, `10001:10001`).
+    /// `null` when it declares none (it then runs as root) or the deployment
+    /// was not checked.
+    #[serde(default)]
+    pub image_user: Option<String>,
 }
 
 // Add new struct for environment info in response
@@ -338,7 +338,10 @@ pub struct DeploymentEnvironmentResponse {
 impl DeploymentResponse {
     pub fn from_service_deployment(deployment: Deployment) -> Self {
         let failure = if deployment.status == "failed" {
-            crate::services::describe_failure(deployment.cancelled_reason.as_deref())
+            crate::services::describe_failure(
+                deployment.cancelled_reason.as_deref(),
+                Some(deployment.project_id),
+            )
         } else {
             None
         };
@@ -369,17 +372,19 @@ impl DeploymentResponse {
             commit_message: deployment.commit_message,
             branch: deployment.branch,
             tag: deployment.tag,
-            created_at: deployment.created_at.timestamp_millis(),
-            started_at: deployment.started_at.map(|d| d.timestamp_millis()),
-            finished_at: deployment.finished_at.map(|d| d.timestamp_millis()),
+            created_at: deployment.created_at,
+            started_at: deployment.started_at,
+            finished_at: deployment.finished_at,
             screenshot_location: deployment.screenshot_location,
             commit_author: deployment.commit_author,
-            commit_date: deployment.commit_date.map(|d| d.timestamp_millis()),
+            commit_date: deployment.commit_date,
             is_current: deployment.is_current,
             cancelled_reason: deployment.cancelled_reason,
             failure,
             deployment_config: deployment.deployment_config,
             metadata: deployment.metadata,
+            runs_as_root: deployment.runs_as_root,
+            image_user: deployment.image_user,
         }
     }
 }
@@ -442,8 +447,8 @@ pub struct EnvironmentVariableResponse {
     pub id: i32,
     pub key: String,
     pub value: String,
-    pub created_at: i64,
-    pub updated_at: i64,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub updated_at: chrono::DateTime<chrono::Utc>,
     pub environments: Vec<EnvironmentInfo>,
 }
 
@@ -466,8 +471,8 @@ pub struct EnvironmentResponse {
     pub slug: String,
     pub main_url: String,
     pub current_deployment_id: Option<i32>,
-    pub created_at: i64,
-    pub updated_at: i64,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub updated_at: chrono::DateTime<chrono::Utc>,
     pub cpu_request: Option<i32>,
     pub cpu_limit: Option<i32>,
     pub memory_request: Option<i32>,
@@ -485,8 +490,8 @@ impl From<temps_entities::environments::Model> for EnvironmentResponse {
             slug: env.slug,
             main_url: env.subdomain,
             current_deployment_id: env.current_deployment_id,
-            created_at: env.created_at.timestamp_millis(),
-            updated_at: env.updated_at.timestamp_millis(),
+            created_at: env.created_at,
+            updated_at: env.updated_at,
             cpu_request: env.deployment_config.as_ref().and_then(|c| c.cpu_request),
             cpu_limit: env.deployment_config.as_ref().and_then(|c| c.cpu_limit),
             memory_request: env
@@ -505,7 +510,7 @@ pub struct EnvironmentDomainResponse {
     pub id: i32,
     pub environment_id: i32,
     pub domain: String,
-    pub created_at: i64,
+    pub created_at: chrono::DateTime<chrono::Utc>,
 }
 
 #[derive(Serialize, Deserialize, ToSchema)]
@@ -566,8 +571,8 @@ pub struct Pipeline {
     pub id: i32,
     pub project_id: i32,
     pub status: String,
-    pub created_at: i64,
-    pub updated_at: i64,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub updated_at: chrono::DateTime<chrono::Utc>,
     pub commit_hash: Option<String>,
     pub commit_message: Option<String>,
     pub branch: Option<String>,
@@ -580,8 +585,8 @@ impl From<crate::services::types::Pipeline> for Pipeline {
             id: pipeline.id,
             project_id: pipeline.project_id,
             status: pipeline.status,
-            created_at: pipeline.created_at.timestamp_millis(),
-            updated_at: pipeline.updated_at.timestamp_millis(),
+            created_at: pipeline.created_at,
+            updated_at: pipeline.updated_at,
             commit_hash: pipeline.commit_sha,
             commit_message: pipeline.commit_message,
             branch: pipeline.branch_ref,
@@ -595,6 +600,13 @@ pub struct UpdateCustomDomainRequest {
     pub redirect_to: Option<String>,
     pub status_code: Option<i32>,
     pub branch: Option<String>,
+}
+
+/// Result of purging cached static assets.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct AssetCachePurgeResponse {
+    /// How many cached asset entries were removed (0 when the cache was empty).
+    pub deleted: u64,
 }
 
 #[derive(Serialize, Deserialize, ToSchema)]
@@ -692,10 +704,10 @@ pub struct DeploymentJobResponse {
     pub name: String,
     pub description: Option<String>,
     pub status: String,
-    pub created_at: i64,
-    pub updated_at: i64,
-    pub started_at: Option<i64>,
-    pub finished_at: Option<i64>,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub updated_at: chrono::DateTime<chrono::Utc>,
+    pub started_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub finished_at: Option<chrono::DateTime<chrono::Utc>>,
     pub log_id: String,
     pub error_message: Option<String>,
     /// Internal workflow configuration is intentionally redacted. It can
@@ -749,10 +761,10 @@ impl From<temps_entities::deployment_jobs::Model> for DeploymentJobResponse {
             name: job.name,
             description: job.description,
             status: job.status.to_string(),
-            created_at: job.created_at.timestamp_millis(),
-            updated_at: job.updated_at.timestamp_millis(),
-            started_at: job.started_at.map(|t| t.timestamp_millis()),
-            finished_at: job.finished_at.map(|t| t.timestamp_millis()),
+            created_at: job.created_at,
+            updated_at: job.updated_at,
+            started_at: job.started_at,
+            finished_at: job.finished_at,
             log_id: job.log_id,
             error_message: job.error_message,
             // Job configuration is executor-internal. Returning it here would
@@ -786,6 +798,11 @@ pub struct ContainerInfoResponse {
     pub container_name: String,
     pub image_name: String,
     pub status: String,
+    /// What runs this container: `docker` for a Docker container,
+    /// `firecracker` for a microVM replica (`micro_vm` isolation).
+    #[schema(example = "docker")]
+    #[serde(default = "default_container_runtime")]
+    pub runtime: String,
     #[schema(example = "2025-10-12T12:15:47.609192Z")]
     pub created_at: String,
     /// Node name where this container is running. None for local (single-node) deployments.
@@ -846,6 +863,10 @@ pub struct ServicePublicUrl {
     pub url: String,
 }
 
+fn default_container_runtime() -> String {
+    "docker".to_string()
+}
+
 impl ContainerInfoResponse {
     pub fn from_info(
         info: temps_deployer::ContainerInfo,
@@ -861,6 +882,7 @@ impl ContainerInfoResponse {
             health_state: "unknown".to_string(),
             health_checked_at: None,
             health_detail: None,
+            runtime: temps_deployer::container_runtime(&info.labels).to_string(),
             container_id: info.container_id,
             container_name: info.container_name,
             image_name: info.image_name,
@@ -1010,6 +1032,14 @@ pub struct ContainerMetricsResponse {
     pub network_rx_bytes: u64,
     /// Network bytes transmitted
     pub network_tx_bytes: u64,
+    /// Cumulative bytes read from block devices. Null when the runtime does
+    /// not report it.
+    #[schema(nullable = true)]
+    pub block_read_bytes: Option<u64>,
+    /// Cumulative bytes written to block devices. Null when the runtime does
+    /// not report it.
+    #[schema(nullable = true)]
+    pub block_write_bytes: Option<u64>,
     /// Timestamp of metrics collection
     #[schema(example = "2025-10-12T12:15:47.609192Z")]
     pub timestamp: String,
@@ -1166,5 +1196,105 @@ mod health_probe_openapi_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_container_reports_docker_unless_the_plane_names_another_runtime() {
+        let docker = super::ContainerInfoResponse::from(temps_deployer::ContainerInfo::default());
+        assert_eq!(docker.runtime, "docker");
+
+        let labelled = |runtime: &str| temps_deployer::ContainerInfo {
+            labels: std::collections::HashMap::from([(
+                temps_deployer::RUNTIME_LABEL.to_string(),
+                runtime.to_string(),
+            )]),
+            ..Default::default()
+        };
+        assert_eq!(
+            super::ContainerInfoResponse::from(labelled("firecracker")).runtime,
+            "firecracker"
+        );
+        assert_eq!(
+            super::ContainerInfoResponse::from(labelled("")).runtime,
+            "docker",
+            "an empty label is no runtime"
+        );
+
+        let doc = super::super::deployments::DeploymentsApiDoc::openapi();
+        let json = serde_json::to_value(&doc).unwrap();
+        assert!(
+            !json["components"]["schemas"]["ContainerInfoResponse"]["properties"]["runtime"]
+                .is_null(),
+            "the console reads runtime from the OpenAPI client"
+        );
+    }
+}
+
+#[cfg(test)]
+mod deployment_response_tests {
+    use super::*;
+    use crate::services::types::DeploymentEnvironment;
+
+    fn deployment(runs_as_root: bool, image_user: Option<&str>) -> Deployment {
+        Deployment {
+            id: 7,
+            project_id: 1,
+            environment_id: 2,
+            environment: DeploymentEnvironment {
+                id: 2,
+                name: "Production".to_string(),
+                slug: "production".to_string(),
+                domains: vec!["my-app.example.com".to_string()],
+                primary_url: None,
+                no_address_reason: None,
+                reachability_warning: None,
+            },
+            status: "completed".to_string(),
+            url: "https://my-app.example.com".to_string(),
+            commit_hash: None,
+            commit_message: None,
+            branch: None,
+            tag: None,
+            created_at: chrono::Utc::now(),
+            started_at: None,
+            finished_at: None,
+            screenshot_location: None,
+            commit_author: None,
+            commit_date: None,
+            is_current: true,
+            cancelled_reason: None,
+            deployment_config: None,
+            metadata: None,
+            runs_as_root,
+            image_user: image_user.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn the_response_reports_whether_the_image_runs_as_root() {
+        let root = DeploymentResponse::from_service_deployment(deployment(true, None));
+        let json = serde_json::to_value(&root).unwrap();
+        assert_eq!(json["runs_as_root"], serde_json::json!(true));
+        assert_eq!(json["image_user"], serde_json::Value::Null);
+
+        let non_root =
+            DeploymentResponse::from_service_deployment(deployment(false, Some("nodejs")));
+        let json = serde_json::to_value(&non_root).unwrap();
+        assert_eq!(json["runs_as_root"], serde_json::json!(false));
+        assert_eq!(json["image_user"], serde_json::json!("nodejs"));
+    }
+
+    #[test]
+    fn a_response_from_an_older_server_reads_as_not_root() {
+        let mut json = serde_json::to_value(DeploymentResponse::from_service_deployment(
+            deployment(true, Some("0")),
+        ))
+        .unwrap();
+        let object = json.as_object_mut().unwrap();
+        object.remove("runs_as_root");
+        object.remove("image_user");
+        let parsed: DeploymentResponse = serde_json::from_value(json).unwrap();
+        assert!(!parsed.runs_as_root);
+        assert_eq!(parsed.image_user, None);
     }
 }

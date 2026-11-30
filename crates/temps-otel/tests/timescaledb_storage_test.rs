@@ -6,6 +6,14 @@
 //! These tests require a Docker-accessible TimescaleDB instance.
 //! They skip gracefully when Docker is unavailable (no `#[ignore]`).
 
+// Test-only helpers outside `#[test]` fns (fixtures, mock servers, setup):
+// a panic there is the test failure, which is what we want.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "integration-test helpers: panicking is how a test fails"
+)]
+
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, Duration, Timelike, Utc};
@@ -19,8 +27,8 @@ use temps_otel::types::*;
 ///
 /// Uses `TestDatabase::with_migrations()` which acquires a global lock to avoid
 /// concurrent extension creation conflicts on the shared container.
-async fn setup_storage() -> Option<(temps_database::test_utils::TestDatabase, TimescaleDbStorage)> {
-    let test_db = match temps_database::test_utils::TestDatabase::with_migrations().await {
+async fn setup_storage() -> Option<(temps_test_utils::TestDatabase, TimescaleDbStorage)> {
+    let test_db = match temps_test_utils::TestDatabase::with_migrations().await {
         Ok(db) => db,
         Err(e) => {
             println!("Docker/TestDatabase not available, skipping test: {}", e);
@@ -38,8 +46,8 @@ async fn setup_storage() -> Option<(temps_database::test_utils::TestDatabase, Ti
 /// `facets` maps attribute key -> slot (1..=20).
 async fn setup_storage_with_facets(
     facets: &[(&str, u8)],
-) -> Option<(temps_database::test_utils::TestDatabase, TimescaleDbStorage)> {
-    let test_db = match temps_database::test_utils::TestDatabase::with_migrations().await {
+) -> Option<(temps_test_utils::TestDatabase, TimescaleDbStorage)> {
+    let test_db = match temps_test_utils::TestDatabase::with_migrations().await {
         Ok(db) => db,
         Err(e) => {
             println!("Docker/TestDatabase not available, skipping test: {}", e);
@@ -126,9 +134,10 @@ fn sample_log(
     trace_id: Option<&str>,
 ) -> LogRecord {
     LogRecord {
+        workload: None,
         ingest_identity: None,
         attribute_types: Default::default(),
-        project_id,
+        project_id: Some(project_id),
         deployment_id: None,
         resource: test_resource(),
         timestamp: Utc::now(),
@@ -856,8 +865,8 @@ async fn test_trace_summary_reconciliation_handles_out_of_order_commit() {
             .expect("lower-ID transaction commits after reconciliation starts");
     };
     let (reconciliation, competing_reconciliation, ()) = tokio::join!(
-        temps_database::reconcile_otel_trace_summaries(&reconcile_db),
-        temps_database::reconcile_otel_trace_summaries(&competing_db),
+        temps_schema::reconcile_otel_trace_summaries(&reconcile_db),
+        temps_schema::reconcile_otel_trace_summaries(&competing_db),
         release_held,
     );
     reconciliation.expect("reconciliation succeeds");
@@ -995,6 +1004,138 @@ async fn duplicate_metric_batch_insert_duplicates_rows() {
         "otel_metrics has no unique key, so the same point is counted twice — \
          a retried batch would inflate every aggregate built on it"
     );
+}
+
+/// Records the platform observed about a workload are stored with its kind
+/// and id and read back by them alone: another workload's, another kind's
+/// with the same id, and the project's own logs are not returned. A
+/// workload without a project keeps its records, which no project sees.
+#[tokio::test]
+async fn log_records_are_stored_and_read_per_workload() {
+    use temps_workload::{WorkloadKind, WorkloadRef};
+
+    let Some((_db, storage)) = setup_storage().await else {
+        return;
+    };
+    let sandbox = |id| WorkloadRef::new(WorkloadKind::Sandbox, id);
+    let observed = |workload: Option<WorkloadRef>, body: &str| LogRecord {
+        workload,
+        ..sample_log(1, LogSeverity::Info, body, None)
+    };
+    storage
+        .store_logs(vec![
+            observed(None, "workload line"),
+            observed(Some(sandbox(42)), "sandbox 42 connection"),
+            observed(Some(sandbox(43)), "sandbox 43 connection"),
+            observed(
+                Some(WorkloadRef::new(WorkloadKind::Deployment, 42)),
+                "environment 42 connection",
+            ),
+            LogRecord {
+                project_id: None,
+                ..observed(Some(sandbox(44)), "projectless sandbox connection")
+            },
+        ])
+        .await
+        .expect("store");
+
+    let of = |workload: WorkloadRef, project_id: i32| LogQuery {
+        project_id,
+        workload: Some(workload),
+        ..Default::default()
+    };
+    let found = storage
+        .query_logs(of(sandbox(42), 1))
+        .await
+        .expect("workload query");
+    assert_eq!(
+        found
+            .iter()
+            .map(|r| (r.body.as_str(), r.workload, r.project_id))
+            .collect::<Vec<_>>(),
+        vec![("sandbox 42 connection", Some(sandbox(42)), Some(1))]
+    );
+    let environment = storage
+        .query_logs(of(WorkloadRef::new(WorkloadKind::Deployment, 42), 1))
+        .await
+        .expect("query");
+    assert_eq!(
+        environment
+            .iter()
+            .map(|r| r.body.as_str())
+            .collect::<Vec<_>>(),
+        vec!["environment 42 connection"],
+        "the same id of another kind is another workload"
+    );
+
+    // Project 0 names no project: nothing, never everything.
+    let none = storage.query_logs(of(sandbox(44), 0)).await.expect("query");
+    assert!(none.is_empty(), "{none:?}");
+    // Only a caller that authorized the workload itself reads it in any
+    // project, or none.
+    let unowned = storage
+        .query_logs(LogQuery {
+            workload_in_any_project: true,
+            ..of(sandbox(44), 0)
+        })
+        .await
+        .expect("query");
+    assert_eq!(
+        unowned
+            .iter()
+            .map(|r| (r.body.as_str(), r.project_id))
+            .collect::<Vec<_>>(),
+        vec![("projectless sandbox connection", None)],
+        "a workload without a project keeps its records"
+    );
+
+    let count = |workload| {
+        storage.count_logs(LogQuery {
+            project_id: 1,
+            workload,
+            limit: Some(1),
+            ..Default::default()
+        })
+    };
+    assert_eq!(count(Some(sandbox(42))).await.expect("count"), 1);
+    assert_eq!(
+        count(None).await.expect("count"),
+        4,
+        "the count ignores the limit, and the project does not see the projectless record"
+    );
+
+    let all = storage
+        .query_logs(LogQuery {
+            project_id: 1,
+            ..Default::default()
+        })
+        .await
+        .expect("project query");
+    assert_eq!(all.len(), 4);
+}
+
+/// More rows than one statement can bind (PostgreSQL's 65,535 parameters,
+/// 16 per row) are stored, in several statements of one transaction.
+#[tokio::test]
+async fn a_log_batch_larger_than_one_statement_is_stored_whole() {
+    let Some((db, storage)) = setup_storage().await else {
+        return;
+    };
+    let logs: Vec<LogRecord> = (0..4_200)
+        .map(|i| sample_log(31, LogSeverity::Warn, &format!("line {i}"), None))
+        .collect();
+    assert_eq!(storage.store_logs(logs).await.unwrap(), 4_200);
+    use sea_orm::ConnectionTrait;
+    let row = db
+        .db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT COUNT(*)::BIGINT AS n FROM otel_log_events WHERE project_id = 31",
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.try_get::<i64>("", "n").unwrap(), 4_200);
 }
 
 #[tokio::test]
@@ -1254,6 +1395,104 @@ async fn test_archive_logs_without_s3() {
     // No S3 configured => returns 0
     let archived = storage.archive_logs(vec![log]).await.unwrap();
     assert_eq!(archived, 0);
+}
+
+/// An S3 endpoint on loopback that accepts every upload and counts them.
+async fn s3_stub() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let uploads = std::sync::Arc::new(AtomicUsize::new(0));
+    let counted = uploads.clone();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let counted = counted.clone();
+            tokio::spawn(async move {
+                let mut buffer = Vec::new();
+                loop {
+                    // One request: its head, then a body of Content-Length.
+                    let head_end = loop {
+                        if let Some(end) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break end + 4;
+                        }
+                        let mut chunk = [0u8; 8192];
+                        match stream.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buffer.extend_from_slice(&chunk[..n]),
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buffer[..head_end]).to_ascii_lowercase();
+                    let length: usize = head
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length:"))
+                        .and_then(|value| value.trim().parse().ok())
+                        .unwrap_or(0);
+                    if head.contains("expect: 100-continue") {
+                        let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await;
+                    }
+                    while buffer.len() < head_end + length {
+                        let mut chunk = [0u8; 8192];
+                        match stream.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buffer.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                    buffer.drain(..head_end + length);
+                    if head.starts_with("put ") {
+                        counted.fetch_add(1, Ordering::SeqCst);
+                    }
+                    let answer = b"HTTP/1.1 200 OK\r\nETag: \"stub\"\r\nContent-Length: 0\r\n\r\n";
+                    if stream.write_all(answer).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    (format!("http://{address}"), uploads)
+}
+
+/// With S3 configured, the count returned is what was archived: records of
+/// a workload without a project stay out of the archive and its count.
+#[tokio::test]
+async fn archived_logs_are_counted_without_the_projectless_ones() {
+    // Archiving touches no database: a mock connection, so the test always
+    // runs, with or without one.
+    let db = std::sync::Arc::new(
+        sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection(),
+    );
+    let (endpoint, uploads) = s3_stub().await;
+    let archiver = temps_otel::storage::timescaledb::S3LogArchiver::new(
+        "us-east-1",
+        Some(&endpoint),
+        "test-access-key",
+        "test-secret-key",
+        "logs".to_string(),
+        "archive".to_string(),
+    )
+    .await
+    .unwrap();
+    let storage = TimescaleDbStorage::new(db, Some(std::sync::Arc::new(archiver)));
+    let projectless = LogRecord {
+        project_id: None,
+        ..sample_log(1, LogSeverity::Info, "a projectless workload's line", None)
+    };
+    let archived = storage
+        .archive_logs(vec![
+            sample_log(1, LogSeverity::Info, "one", None),
+            projectless,
+            sample_log(1, LogSeverity::Info, "two", None),
+            sample_log(2, LogSeverity::Info, "three", None),
+        ])
+        .await
+        .unwrap();
+    assert_eq!(archived, 3);
+    assert_eq!(
+        uploads.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "one object per project"
+    );
 }
 
 // ── Storage quota ───────────────────────────────────────────────────
@@ -2451,6 +2690,7 @@ fn stats_query(project_ids: Vec<i32>, start: DateTime<Utc>, end: DateTime<Utc>) 
         sort_order: SortOrder::default(),
         limit: None,
         offset: None,
+        apdex_threshold_ms: None,
     }
 }
 
@@ -2535,6 +2775,26 @@ async fn test_span_stats_aggregates_percentiles_and_ratios() {
     // steady one is not meaningfully faster on average.
     assert!(erratic.tail_ratio > steady.tail_ratio);
     assert!(erratic.coefficient_of_variation > steady.coefficient_of_variation);
+    assert_eq!(erratic.apdex, None, "no threshold asked for, no score");
+
+    // Apdex with T = 100ms: steady has one satisfied call (100ms) and 19
+    // tolerating ones; erratic has 18 satisfied and the two 2s calls
+    // frustrate.
+    let scored = storage
+        .query_span_stats(SpanStatsQuery {
+            apdex_threshold_ms: Some(100.0),
+            ..stats_query(vec![1], window_start, now)
+        })
+        .await
+        .expect("query span stats with apdex");
+    let steady = scored.iter().find(|r| r.span_name == "steady").unwrap();
+    assert_eq!(steady.satisfied_count, Some(1));
+    assert_eq!(steady.tolerating_count, Some(19));
+    assert_eq!(steady.apdex, Some(0.525));
+    let erratic = scored.iter().find(|r| r.span_name == "erratic").unwrap();
+    assert_eq!(erratic.satisfied_count, Some(18));
+    assert_eq!(erratic.frustrated_count, Some(2));
+    assert_eq!(erratic.apdex, Some(0.9));
 }
 
 #[tokio::test]
@@ -3171,5 +3431,111 @@ async fn typed_log_column_default_preserves_compressed_history() {
     assert!(
         logs[0].attribute_types.is_empty(),
         "historical types must not be invented"
+    );
+}
+
+/// `http.target` carries the query string, so a page path matches it with or
+/// without one, and nothing that merely starts with the same characters,
+/// through the JSON attributes and through a facet column alike.
+#[tokio::test]
+async fn test_query_spans_matches_a_request_path_with_or_without_its_query() {
+    for faceted in [false, true] {
+        let setup = if faceted {
+            setup_storage_with_facets(&[("http.target", 2)]).await
+        } else {
+            setup_storage().await
+        };
+        let Some((_db, storage)) = setup else {
+            return;
+        };
+        let project_id = 31;
+        let targets = [
+            ("p001", "/products/42"),
+            ("p002", "/products/42?ref=home"),
+            ("p003", "/products/42#reviews"),
+            ("p004", "/products/420"),
+            ("p005", "/products/42/reviews"),
+        ];
+        let spans = targets
+            .iter()
+            .map(|(span_id, target)| {
+                let mut span = sample_span(
+                    project_id,
+                    &format!("trace_{span_id}"),
+                    span_id,
+                    None,
+                    "GET /products/:id",
+                    SpanKind::Server,
+                    SpanStatusCode::Ok,
+                    20.0,
+                );
+                span.attributes
+                    .insert("http.target".to_string(), target.to_string());
+                span
+            })
+            .collect();
+        storage.store_spans(spans).await.unwrap();
+
+        let mut found: Vec<String> = storage
+            .query_spans(TraceQuery {
+                project_id,
+                attribute_path: Some(AttributePath {
+                    key: "http.target".to_string(),
+                    path: "/products/42".to_string(),
+                }),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|span| span.span_id)
+            .collect();
+        found.sort();
+        assert_eq!(found, vec!["p001", "p002", "p003"], "faceted: {faceted}");
+    }
+}
+
+/// A bounded trace read returns the first spans by start time and no more.
+#[tokio::test]
+async fn test_get_trace_spans_reads_only_the_first_spans_of_a_trace() {
+    let Some((_db, storage)) = setup_storage().await else {
+        return;
+    };
+    let project_id = 32;
+    let base = Utc::now() - Duration::minutes(10);
+    let spans = (0..5)
+        .map(|index| {
+            let mut span = sample_span(
+                project_id,
+                "trace_bounded",
+                &format!("s{index}"),
+                None,
+                "SELECT row",
+                SpanKind::Client,
+                SpanStatusCode::Ok,
+                1.0,
+            );
+            span.start_time = base + Duration::seconds(index);
+            span.end_time = span.start_time + Duration::milliseconds(1);
+            span
+        })
+        .collect();
+    storage.store_spans(spans).await.unwrap();
+
+    let first: Vec<String> = storage
+        .get_trace_spans(project_id, "trace_bounded", 3)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|span| span.span_id)
+        .collect();
+    assert_eq!(first, vec!["s0", "s1", "s2"]);
+    assert_eq!(
+        storage
+            .get_trace(project_id, "trace_bounded")
+            .await
+            .unwrap()
+            .len(),
+        5
     );
 }

@@ -9,7 +9,6 @@
 
 use chrono::Utc;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
-use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use temps_database::DbConnection;
 use temps_entities::deployment_tokens::{
@@ -79,6 +78,14 @@ impl DeploymentTokenValidationService {
         let token_model = DeploymentTokenEntity::find()
             .filter(temps_entities::deployment_tokens::Column::TokenHash.eq(&token_hash))
             .filter(temps_entities::deployment_tokens::Column::TokenPrefix.eq(&token_prefix))
+            .filter(
+                temps_entities::deployment_tokens::Column::ProjectId
+                    .not_in_subquery(projects_that_run_a_plugin()),
+            )
+            .filter(
+                temps_entities::deployment_tokens::Column::ProjectId
+                    .not_in_subquery(projects_set_aside_for_a_plugin()),
+            )
             .one(self.db.as_ref())
             .await?
             .ok_or(DeploymentTokenValidationError::InvalidToken)?;
@@ -150,22 +157,105 @@ impl DeploymentTokenValidationService {
 
     /// Hash a token using SHA256
     fn hash_token(&self, token: &str) -> String {
-        let mut hasher = Sha256::new();
-        hasher.update(token.as_bytes());
-        hex::encode(hasher.finalize())
+        temps_core::crypto::sha256_hex(token)
     }
+}
+
+/// The projects whose service runs as an external plugin.
+///
+/// A deployment token of such a project authenticates nothing. Every
+/// deployment is handed a token for its own project in `TEMPS_API_TOKEN`,
+/// and for an ordinary service that is the point. A plugin is code an
+/// administrator allowed a chosen set of things: it reaches Temps through
+/// its channel, where each call is checked against what it was granted and
+/// recorded under its name, and where switching it off cuts it off. The
+/// token would be a second way in that knows none of that, so it is refused
+/// for as long as the service is a plugin, and works again once the plugin
+/// is removed and the service is an ordinary one.
+///
+/// A service is a plugin only once its container answered as one. Until
+/// then the same holds for a service set aside for a plugin before its first
+/// deployment (see [`projects_set_aside_for_a_plugin`]), so a plugin's image
+/// never holds a token that opens anything.
+///
+/// Part of the lookup itself rather than a second query: a token is
+/// validated on every request it authenticates.
+fn projects_that_run_a_plugin() -> sea_orm::sea_query::SelectStatement {
+    use temps_entities::external_plugin_actors::{Column, Entity};
+    sea_orm::sea_query::Query::select()
+        .column(Column::ProjectId)
+        .from(Entity)
+        .and_where(Column::Active.eq(true))
+        .and_where(Column::Isolation.eq("service"))
+        // `NOT IN` over a NULL is never true: a plugin whose service was
+        // deleted must not refuse every token there is.
+        .and_where(Column::ProjectId.is_not_null())
+        .to_owned()
+}
+
+/// The projects set aside for a plugin: created to run one, and refused
+/// their deployment tokens from before the first deployment. The key is
+/// never NULL, so `NOT IN` needs no guard here.
+fn projects_set_aside_for_a_plugin() -> sea_orm::sea_query::SelectStatement {
+    use temps_entities::plugin_service_reservations::{Column, Entity};
+    sea_orm::sea_query::Query::select()
+        .column(Column::ProjectId)
+        .from(Entity)
+        .to_owned()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use sea_orm::{DatabaseBackend, MockDatabase, MockExecResult};
+    use sha2::{Digest, Sha256};
 
     /// Helper to create a service with mock database
     fn create_service_with_mock(
         db: sea_orm::DatabaseConnection,
     ) -> DeploymentTokenValidationService {
         DeploymentTokenValidationService::new(Arc::new(db))
+    }
+
+    /// The lookup a token is validated with leaves out every project whose
+    /// service runs as a plugin or is set aside for one. (What that does to a real token is tested
+    /// where plugins are bound: `temps-external-plugins`.)
+    #[tokio::test]
+    async fn the_token_of_a_project_that_runs_a_plugin_is_not_found() {
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results(vec![Vec::<temps_entities::deployment_tokens::Model>::new()])
+                .into_connection(),
+        );
+        let service = DeploymentTokenValidationService::new(db.clone());
+        let result = service.validate_token("dt_tokenofapluginservice").await;
+        assert!(matches!(
+            result,
+            Err(DeploymentTokenValidationError::InvalidToken)
+        ));
+        drop(service);
+
+        let log = Arc::try_unwrap(db)
+            .expect("the service was dropped")
+            .into_transaction_log();
+        let lookup = log
+            .first()
+            .and_then(|transaction| transaction.statements().first())
+            .map(|statement| statement.sql.clone())
+            .expect("one lookup");
+        for part in [
+            r#""project_id" NOT IN (SELECT "project_id" FROM "external_plugin_actors""#,
+            r#""external_plugin_actors"."active" = "#,
+            r#""external_plugin_actors"."isolation" = "#,
+            // Without it one plugin whose service was deleted would refuse
+            // every token: `NOT IN` over a NULL is never true.
+            r#""external_plugin_actors"."project_id" IS NOT NULL"#,
+            // A service set aside for a plugin, before it is one.
+            r#""project_id" NOT IN (SELECT "project_id" FROM "plugin_service_reservations")"#,
+        ] {
+            assert!(lookup.contains(part), "{part} is missing from {lookup}");
+        }
+        assert_eq!(log.len(), 1, "one round trip: {log:?}");
     }
 
     #[test]

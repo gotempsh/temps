@@ -14,11 +14,14 @@ import { TimeAgo } from '@/components/utils/TimeAgo'
 import { ProviderLogo } from '@/components/git/ProviderLogo'
 import {
   AlertCircle,
+  ChevronRight,
   Container,
   FileUp,
   GitFork,
   Network,
   PackageOpen,
+  Puzzle,
+  Radar,
   Users,
 } from 'lucide-react'
 import { Link } from 'react-router'
@@ -82,7 +85,11 @@ const HEALTH_TONE_STYLES: Record<
  * Always rendered. There is no health state — including "we could not measure
  * it" — that is better communicated by drawing nothing.
  */
-function ProjectHealth({ indicator }: { indicator: ProjectHealthIndicator }) {
+export function ProjectHealth({
+  indicator,
+}: {
+  indicator: ProjectHealthIndicator
+}) {
   const tone = HEALTH_TONE_STYLES[indicator.tone]
 
   return (
@@ -149,12 +156,27 @@ export function ExternalBadge() {
   )
 }
 
+/** The service runs a plugin: Temps manages it from the plugin settings. */
+export function PluginBadge() {
+  return (
+    <Badge
+      variant="outline"
+      className="h-4 shrink-0 gap-1 px-1.5 text-[10px] font-medium text-muted-foreground"
+      title="Runs a plugin. Temps reaches it inside its container; add, update and remove it under Settings, Plugins."
+    >
+      <Puzzle className="size-2.5" aria-hidden />
+      Plugin
+    </Badge>
+  )
+}
+
 function ProjectIdentitySubtitle({ project }: { project: ProjectResponse }) {
   const isServiceTemplate = project.project_type === 'service'
   const isExternal = project.hosting === 'external'
+  const isPlugin = project.is_plugin
   const showSlug = project.slug !== project.name
 
-  if (!showSlug && !isServiceTemplate && !isExternal) return null
+  if (!showSlug && !isServiceTemplate && !isExternal && !isPlugin) return null
 
   return (
     <div className="flex min-w-0 items-center gap-2">
@@ -162,6 +184,7 @@ function ProjectIdentitySubtitle({ project }: { project: ProjectResponse }) {
         <p className="truncate text-xs text-muted-foreground">{project.slug}</p>
       )}
       {isExternal && <ExternalBadge />}
+      {isPlugin && <PluginBadge />}
       {isServiceTemplate && (
         <Badge
           variant="outline"
@@ -196,10 +219,13 @@ export function ProjectCard({
 }: ProjectCardProps) {
   const repository = projectRepository(project)
   const buildSource = projectBuildSource(project)
+  // A monitored service runs elsewhere: no build, preset or deployment. In
+  // the dense list it stays one row like its siblings, saying so.
+  const monitored =
+    project.source_type === 'external' || project.hosting === 'external'
   // Temps never deploys an app that runs elsewhere, so "Not deployed" would
   // read as something to fix.
-  const notDeployed =
-    project.hosting === 'external' ? 'Runs outside Temps' : 'Not deployed'
+  const notDeployed = monitored ? 'Runs outside Temps' : 'Not deployed'
   const totalVisitors = analytics?.unique_visitors ?? 0
   const apiRequests = health?.total_requests ?? 0
   const healthIndicator = projectHealthIndicator({
@@ -274,7 +300,7 @@ export function ProjectCard({
       </div>
     )
 
-  if (project.source_type === 'external') {
+  if (project.source_type === 'external' && layout !== 'dense') {
     return (
       <Link
         to={`/projects/${project.slug}/project`}
@@ -331,6 +357,7 @@ export function ProjectCard({
               deploymentUrl={latestDeploymentMedia?.url}
               screenshotLocation={latestDeploymentMedia?.screenshot_location}
               templateImageUrl={project.service_template_image_url}
+              plugin={project.is_plugin}
             />
             <div className="min-w-0 flex-1">
               <div className="flex min-w-0 items-center gap-2">
@@ -399,7 +426,7 @@ export function ProjectCard({
     return (
       <Link
         to={`/projects/${project.slug}`}
-        className="group grid gap-3 px-3 py-2.5 transition-colors hover:bg-muted/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring md:grid-cols-[minmax(12rem,1fr)_minmax(12rem,1fr)_minmax(13rem,1fr)_minmax(10rem,0.8fr)] md:items-center"
+        className="group grid gap-3 px-3 py-2.5 transition-colors hover:bg-muted/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring md:grid-cols-[minmax(12rem,1fr)_minmax(12rem,1fr)_minmax(13rem,1fr)_minmax(10rem,0.8fr)_auto] md:items-center"
       >
         <div className="flex min-w-0 items-center gap-2.5">
           <ProjectCardMedia
@@ -407,6 +434,7 @@ export function ProjectCard({
             deploymentUrl={latestDeploymentMedia?.url}
             screenshotLocation={latestDeploymentMedia?.screenshot_location}
             templateImageUrl={project.service_template_image_url}
+            plugin={project.is_plugin}
             className="size-8"
           />
           <div className="min-w-0">
@@ -427,16 +455,23 @@ export function ProjectCard({
             )}
           </div>
         </div>
-        <div className="flex min-w-0 items-center gap-2 text-sm">
-          <BuildSourceIcon kind={buildSource.kind} />
-          <span className="truncate">
-            {repository?.label ?? buildSource.label}
-          </span>
-          <span className="text-muted-foreground">·</span>
-          <span className="truncate text-muted-foreground">
-            {projectPresetLabel(project.preset)}
-          </span>
-        </div>
+        {monitored ? (
+          <div className="flex min-w-0 items-center gap-2 text-sm">
+            <Radar className="size-4 shrink-0 text-muted-foreground" />
+            <span className="truncate">Monitored</span>
+          </div>
+        ) : (
+          <div className="flex min-w-0 items-center gap-2 text-sm">
+            <BuildSourceIcon kind={buildSource.kind} />
+            <span className="truncate">
+              {repository?.label ?? buildSource.label}
+            </span>
+            <span className="text-muted-foreground">·</span>
+            <span className="truncate text-muted-foreground">
+              {projectPresetLabel(project.preset)}
+            </span>
+          </div>
+        )}
         <div className="min-w-0">{activityContent}</div>
         <div className="min-w-0 text-sm">
           {project.last_deployment ? (
@@ -450,6 +485,10 @@ export function ProjectCard({
             <span className="text-muted-foreground">{notDeployed}</span>
           )}
         </div>
+        <ChevronRight
+          aria-hidden="true"
+          className="hidden size-4 text-muted-foreground/60 transition-transform group-hover:translate-x-0.5 group-hover:text-muted-foreground md:block"
+        />
       </Link>
     )
   }

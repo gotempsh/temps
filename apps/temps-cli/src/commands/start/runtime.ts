@@ -213,6 +213,90 @@ export function releaseAssetUrl(version: string, target: string, suffix = '.tar.
   return `https://github.com/${RELEASE_REPO}/releases/download/${encodeURIComponent(version)}/${target}${suffix}`
 }
 
+/** The workflow that signs every release archive, as `gh` names it. */
+export const RELEASE_WORKFLOW = `${RELEASE_REPO}/.github/workflows/release.yml`
+
+/** The OIDC issuer of GitHub Actions workload identities. */
+export const GITHUB_ACTIONS_ISSUER = 'https://token.actions.githubusercontent.com'
+
+/**
+ * The certificate identity a genuine signature on `version` carries: the
+ * release workflow of this repository at that exact tag, for stable, beta and
+ * nightly releases alike. Matched exactly, never as a pattern.
+ */
+export function releaseIdentity(version: string): string {
+  return `https://github.com/${RELEASE_WORKFLOW}@refs/tags/${version}`
+}
+
+/**
+ * Shell commands that download `target`'s archive and bundle for `version`
+ * and verify the signature with the identity pinned, for a user who had no
+ * verifier when `temps start` ran.
+ */
+export function manualVerifyCommands(version: string, target: string): string[] {
+  const archive = `${target}.tar.gz`
+  return [
+    `gh release download ${version} --repo ${RELEASE_REPO} --pattern ${archive} --pattern ${archive}.sigstore.json`,
+    `cosign verify-blob --bundle ${archive}.sigstore.json --certificate-identity ${releaseIdentity(version)} ` +
+      `--certificate-oidc-issuer ${GITHUB_ACTIONS_ISSUER} ${archive}`,
+    target.startsWith('temps-darwin') ? `shasum -a 256 ${archive}` : `sha256sum ${archive}`,
+  ]
+}
+
+/** `cosign verify-blob` against a release's Sigstore bundle, identity pinned. */
+export function cosignVerifyArgs(archive: string, bundle: string, version: string): string[] {
+  return [
+    'verify-blob',
+    '--bundle', bundle,
+    '--certificate-identity', releaseIdentity(version),
+    '--certificate-oidc-issuer', GITHUB_ACTIONS_ISSUER,
+    archive,
+  ]
+}
+
+/**
+ * `gh attestation verify` pinned to the release workflow at `version`. The
+ * certificate identity is matched exactly: `--signer-workflow` is a prefix
+ * match in some gh releases, which a workflow such as `release.yml-x.yml`
+ * would also satisfy.
+ *
+ * The source ref is checked by `attestationBuiltFromTag` on the JSON output
+ * rather than with `--source-ref`: gh only gained that flag in 2.68.0, and an
+ * older gh rejects it with its usage text, which made a genuine release look
+ * tampered with. gh also compared `--source-ref` case-insensitively until
+ * 2.102.0; the check below is exact.
+ */
+export function ghAttestationArgs(archive: string, version: string): string[] {
+  return [
+    'attestation', 'verify', archive,
+    '--repo', RELEASE_REPO,
+    '--cert-identity', releaseIdentity(version),
+    '--cert-oidc-issuer', GITHUB_ACTIONS_ISSUER,
+    '--format', 'json',
+  ]
+}
+
+/**
+ * Whether `gh attestation verify --format json` output contains a verified
+ * attestation built from `refs/tags/<version>`, compared exactly. Anything
+ * that is not the expected JSON counts as no.
+ */
+export function attestationBuiltFromTag(ghJson: string, version: string): boolean {
+  const expected = `refs/tags/${version}`
+  let results: unknown
+  try {
+    results = JSON.parse(ghJson)
+  } catch {
+    return false
+  }
+  if (!Array.isArray(results)) return false
+  return results.some((result) => {
+    const ref = (result as { verificationResult?: { signature?: { certificate?: { sourceRepositoryRef?: unknown } } } })
+      ?.verificationResult?.signature?.certificate?.sourceRepositoryRef
+    return ref === expected
+  })
+}
+
 export interface ReleaseSummary {
   tag_name: string
   draft?: boolean
@@ -307,6 +391,23 @@ export function parsePort(value: string): number {
     throw new StartError('preflight', 'bad_port', `--port must be a whole number from 1 to 65535 (got "${value}").`)
   }
   return port
+}
+
+/**
+ * An `--email` value for the administrator a fresh install creates. Lenient,
+ * like the console's sign-in form: something@something with no spaces, so a
+ * local address such as `admin@localhost` stays valid.
+ */
+export function parseAdminEmail(value: string): string {
+  const email = value.trim()
+  if (!/^[^\s@]+@[^\s@]+$/.test(email)) {
+    throw new StartError(
+      'preflight',
+      'bad_email',
+      `--email must be an email address such as you@example.com (got "${value}").`,
+    )
+  }
+  return email
 }
 
 /** Whether parsed JSON has the shape of a state file this version wrote. */

@@ -6,7 +6,10 @@ use sea_orm::{
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-use temps_core::external_plugin::channel::{PluginActorInfo, PluginHostPermission};
+use temps_plugin_protocol::channel::{PluginActorInfo, PluginHostPermission};
+
+use crate::scope::{PluginWriteArea, MAX_WRITE_PROJECTS};
+use crate::service_runtime::ServiceBinding;
 use thiserror::Error;
 
 pub const MAX_PROMPT_BYTES: u32 = 65_536;
@@ -18,6 +21,12 @@ pub struct PluginGrantConfig {
     pub permissions: Vec<PluginHostPermission>,
     pub ai_daily_call_limit: u32,
     pub ai_max_output_tokens: u32,
+    /// What a plugin granted `api_write` may change. Empty: nothing.
+    #[serde(default)]
+    pub write_areas: Vec<PluginWriteArea>,
+    /// The only projects those changes may touch. Absent: every project.
+    #[serde(default)]
+    pub write_project_ids: Option<Vec<i32>>,
 }
 
 impl Default for PluginGrantConfig {
@@ -26,6 +35,8 @@ impl Default for PluginGrantConfig {
             permissions: Vec::new(),
             ai_daily_call_limit: 100,
             ai_max_output_tokens: 1_024,
+            write_areas: Vec::new(),
+            write_project_ids: None,
         }
     }
 }
@@ -36,8 +47,32 @@ pub struct PluginGrants {
     pub config: PluginGrantConfig,
 }
 
+/// A plugin that runs as a Temps service, as its actor row records it.
+#[derive(Debug, Clone)]
+pub struct StoredServicePlugin {
+    pub name: String,
+    /// The service and environment it runs as; `None` once either has been
+    /// deleted.
+    pub binding: Option<ServiceBinding>,
+    /// The manifest it last answered with.
+    pub manifest: Option<temps_plugin_protocol::PluginManifest>,
+    /// Who stands behind the plugin.
+    pub tier: crate::tier::PluginTier,
+    /// The build it is pinned to, and the update that waits, if any.
+    pub pin: crate::updates::BuildPin,
+    /// An administrator switched it off: Temps attaches to nothing.
+    pub disabled: bool,
+    pub disabled_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// The user who switched it off, while that user exists.
+    pub disabled_by: Option<i32>,
+}
+
 #[derive(Debug, Error)]
 pub enum GrantError {
+    #[error(
+        "AI consent was saved for plugin '{plugin_name}', but publishing tools failed: {source}"
+    )]
+    AiToolsPublication { plugin_name: String, source: DbErr },
     #[error("Plugin actor for '{plugin_name}' was not found or is inactive")]
     NotFound { plugin_name: String },
     #[error("Invalid grant configuration for plugin '{plugin_name}': {reason}")]
@@ -114,7 +149,9 @@ impl PluginGrantService {
         let id = uuid::Uuid::new_v4();
         // A reinstallation never inherits the previous actor's authority.
         // Active, authenticated upgrades retain the actor but cannot expand
-        // its grants; source-conflict checks happen before activation.
+        // its grants; source-conflict checks happen before activation. Startup
+        // also reconciles a verified binary activated before a crash: AI consent
+        // belongs to that binary, even if activation's database commit was lost.
         let transaction = self
             .db
             .begin()
@@ -149,7 +186,7 @@ impl PluginGrantService {
                 source,
             })?;
         transaction.execute(Statement::from_sql_and_values(DatabaseBackend::Postgres,
-            "INSERT INTO external_plugin_actors (id, plugin_name, binary_sha256, source_identity, active) VALUES ($1,$2,$3,$4,TRUE) ON CONFLICT (plugin_name) DO NOTHING",
+            "INSERT INTO external_plugin_actors (id, plugin_name, binary_sha256, source_identity, active) VALUES ($1,$2,$3,$4,TRUE) ON CONFLICT (plugin_name) DO UPDATE SET ai_tools_enabled=CASE WHEN external_plugin_actors.binary_sha256 IS DISTINCT FROM EXCLUDED.binary_sha256 THEN FALSE ELSE external_plugin_actors.ai_tools_enabled END,binary_sha256=EXCLUDED.binary_sha256,updated_at=NOW()",
             [id.into(), plugin_name.into(), sha256.into(), source_identity.into()])).await
             .map_err(|source| GrantError::Database { plugin_name: plugin_name.into(), operation: "ensure actor", source })?;
         let bound_id: String = transaction
@@ -180,24 +217,147 @@ impl PluginGrantService {
         Ok(grants)
     }
 
-    /// Commit the binary identity only after the candidate has passed startup
-    /// verification and its installation has been activated.
-    pub async fn commit_binary_hash(
+    /// Where the active actor of `plugin_name` was installed from, or `None`
+    /// when the plugin has no active actor.
+    pub async fn active_source(&self, plugin_name: &str) -> Result<Option<String>, GrantError> {
+        let database = |operation| {
+            move |source| GrantError::Database {
+                plugin_name: plugin_name.into(),
+                operation,
+                source,
+            }
+        };
+        let row = self
+            .db
+            .query_one(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT source_identity FROM external_plugin_actors WHERE plugin_name=$1 AND active=TRUE",
+                [plugin_name.into()],
+            ))
+            .await
+            .map_err(database("read actor source"))?;
+        match row {
+            None => Ok(None),
+            Some(row) => row
+                .try_get("", "source_identity")
+                .map(Some)
+                .map_err(database("decode actor source")),
+        }
+    }
+
+    /// Record that the active actor of `plugin_name` runs as a Temps service,
+    /// the manifest it answered with, and the build Temps attached to: that
+    /// build becomes the approved one, and no update waits any more.
+    ///
+    /// The build becomes the actor's own here too, with the pin and not
+    /// before: consent to AI tools belongs to a build, so it ends when the
+    /// build changes, and a build that never got as far as being attached
+    /// must not have ended it for the one still approved.
+    pub async fn bind_service(
         &self,
         plugin_name: &str,
-        sha256: &str,
+        binding: ServiceBinding,
+        manifest: &temps_plugin_protocol::PluginManifest,
+        build: &str,
+        deployment_id: i32,
+    ) -> Result<(), GrantError> {
+        // What an earlier build was allowed and this build no longer asks
+        // for is taken away with it. Otherwise a later build that asks for
+        // it again would have it at once, without anyone choosing to allow
+        // it, although its review says the permission is new.
+        let requested = manifest
+            .host_permissions
+            .iter()
+            .map(|permission| permission.as_str().to_string())
+            .collect::<Vec<_>>();
+        let manifest = serde_json::to_value(manifest).map_err(|error| GrantError::Invalid {
+            plugin_name: plugin_name.into(),
+            reason: format!("its manifest cannot be stored: {error}"),
+        })?;
+        // Both writes or neither: a build whose pin could not be saved must
+        // not have cost the approved build the permissions it was granted.
+        // Dropping the transaction on any early return rolls it back.
+        let transaction = self
+            .db
+            .begin()
+            .await
+            .map_err(|source| GrantError::Database {
+                plugin_name: plugin_name.into(),
+                operation: "begin binding its service",
+                source,
+            })?;
+        transaction
+            .execute(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "UPDATE external_plugin_grants g SET permissions=ARRAY(SELECT p FROM unnest(g.permissions) AS p WHERE p = ANY($2::text[])) FROM external_plugin_actors a WHERE g.actor_id=a.id AND a.plugin_name=$1 AND a.active=TRUE",
+                [plugin_name.into(), requested.into()],
+            ))
+            .await
+            .map_err(|source| GrantError::Database {
+                plugin_name: plugin_name.into(),
+                operation: "drop the grants its build no longer asks for",
+                source,
+            })?;
+        let result = transaction
+            .execute(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "UPDATE external_plugin_actors SET isolation='service',project_id=$2,environment_id=$3,manifest=$4,tier=$5,pinned_build=$6,pinned_deployment_id=$7,ai_tools_enabled=CASE WHEN binary_sha256 IS DISTINCT FROM $6 THEN FALSE ELSE ai_tools_enabled END,binary_sha256=$6,pending_build=NULL,pending_deployment_id=NULL,pending_manifest=NULL,pending_review=NULL,pending_since=NULL,updated_at=NOW() WHERE plugin_name=$1 AND active=TRUE",
+                [
+                    plugin_name.into(),
+                    binding.project_id.into(),
+                    binding.environment_id.into(),
+                    manifest.into(),
+                    crate::tier::PluginTier::of_added_service().as_str().into(),
+                    build.into(),
+                    deployment_id.into(),
+                ],
+            ))
+            .await
+            .map_err(|source| GrantError::Database {
+                plugin_name: plugin_name.into(),
+                operation: "bind service",
+                source,
+            })?;
+        if result.rows_affected() != 1 {
+            return Err(GrantError::NotFound {
+                plugin_name: plugin_name.into(),
+            });
+        }
+        transaction
+            .commit()
+            .await
+            .map_err(|source| GrantError::Database {
+                plugin_name: plugin_name.into(),
+                operation: "save the binding of its service",
+                source,
+            })
+    }
+
+    /// Record that an administrator switched the active plugin `plugin_name`
+    /// off (`by` is who) or on again.
+    pub async fn set_disabled(
+        &self,
+        plugin_name: &str,
+        disabled: Option<i32>,
     ) -> Result<(), GrantError> {
         let result = self
             .db
             .execute(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
-                "UPDATE external_plugin_actors SET binary_sha256=$2,updated_at=NOW() WHERE plugin_name=$1 AND active=TRUE",
-                [plugin_name.into(), sha256.into()],
+                "UPDATE external_plugin_actors SET disabled=$2, \
+                 disabled_at=CASE WHEN $2 THEN NOW() ELSE NULL END, disabled_by=$3, \
+                 updated_at=NOW() \
+                 WHERE plugin_name=$1 AND active=TRUE",
+                [
+                    plugin_name.into(),
+                    disabled.is_some().into(),
+                    disabled.into(),
+                ],
             ))
             .await
             .map_err(|source| GrantError::Database {
                 plugin_name: plugin_name.into(),
-                operation: "commit activated binary identity",
+                operation: "record whether the plugin is disabled",
                 source,
             })?;
         if result.rows_affected() != 1 {
@@ -208,63 +368,81 @@ impl PluginGrantService {
         Ok(())
     }
 
-    pub async fn commit_actor(
+    /// Every active plugin that runs as a Temps service, in one query.
+    pub async fn service_plugins(&self) -> Result<Vec<StoredServicePlugin>, GrantError> {
+        self.stored_service_plugins(None).await
+    }
+
+    /// The active plugins that run as a Temps service among `names`, in one
+    /// query: what one page of the list needs, and no more.
+    pub async fn service_plugins_named(
         &self,
-        plugin_name: &str,
-        actor_id: &str,
-        sha256: &str,
-        source_identity: &str,
-    ) -> Result<(), GrantError> {
-        let transaction = self
+        names: &[String],
+    ) -> Result<Vec<StoredServicePlugin>, GrantError> {
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.stored_service_plugins(Some(names)).await
+    }
+
+    async fn stored_service_plugins(
+        &self,
+        names: Option<&[String]>,
+    ) -> Result<Vec<StoredServicePlugin>, GrantError> {
+        let database = |source| GrantError::Database {
+            plugin_name: "*".into(),
+            operation: "list service plugins",
+            source,
+        };
+        let named = if names.is_some() {
+            " AND plugin_name = ANY($1)"
+        } else {
+            ""
+        };
+        let rows = self
             .db
-            .begin()
-            .await
-            .map_err(|source| GrantError::Database {
-                plugin_name: plugin_name.into(),
-                operation: "begin actor activation",
-                source,
-            })?;
-        transaction
-            .execute(Statement::from_sql_and_values(
+            .query_all(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
-                "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
-                [plugin_name.into()],
+                format!(
+                    "SELECT plugin_name, project_id, environment_id, tier, disabled, disabled_at, disabled_by, {} FROM external_plugin_actors WHERE active=TRUE AND isolation='service'{named} ORDER BY plugin_name",
+                    crate::updates::BuildPin::COLUMNS
+                ),
+                names.map(|names| vec![names.to_vec().into()]).unwrap_or_default(),
             ))
             .await
-            .map_err(|source| GrantError::Database {
-                plugin_name: plugin_name.into(),
-                operation: "lock actor activation",
-                source,
-            })?;
-        transaction.execute(Statement::from_sql_and_values(
-            DatabaseBackend::Postgres,
-            "DELETE FROM external_plugin_actors WHERE plugin_name=$1 AND (active=FALSE OR source_identity<>$2)",
-            [plugin_name.into(), source_identity.into()],
-        )).await.map_err(|source| GrantError::Database { plugin_name: plugin_name.into(), operation: "rotate activated actor", source })?;
-        let result = transaction.execute(Statement::from_sql_and_values(
-            DatabaseBackend::Postgres,
-            "INSERT INTO external_plugin_actors(id,plugin_name,binary_sha256,source_identity,active) VALUES($1::uuid,$2,$3,$4,TRUE) ON CONFLICT(plugin_name) DO UPDATE SET binary_sha256=EXCLUDED.binary_sha256,updated_at=NOW() WHERE external_plugin_actors.id=EXCLUDED.id AND external_plugin_actors.source_identity=EXCLUDED.source_identity",
-            [actor_id.into(), plugin_name.into(), sha256.into(), source_identity.into()],
-        )).await.map_err(|source| GrantError::Database { plugin_name: plugin_name.into(), operation: "commit activated actor", source })?;
-        if result.rows_affected() != 1 {
-            return Err(GrantError::ActorChanged {
-                plugin_name: plugin_name.into(),
+            .map_err(database)?;
+        let mut plugins = Vec::with_capacity(rows.len());
+        for row in rows {
+            let name: String = row.try_get("", "plugin_name").map_err(database)?;
+            let project_id: Option<i32> = row.try_get("", "project_id").map_err(database)?;
+            let environment_id: Option<i32> =
+                row.try_get("", "environment_id").map_err(database)?;
+            let tier: String = row.try_get("", "tier").map_err(database)?;
+            let pin = crate::updates::BuildPin::from_row(&row).map_err(database)?;
+            plugins.push(StoredServicePlugin {
+                disabled: row.try_get("", "disabled").map_err(database)?,
+                disabled_at: row.try_get("", "disabled_at").map_err(database)?,
+                disabled_by: row.try_get("", "disabled_by").map_err(database)?,
+                tier: crate::tier::PluginTier::from_stored(&tier),
+                binding: project_id
+                    .zip(environment_id)
+                    .map(|(project_id, environment_id)| ServiceBinding {
+                        project_id,
+                        environment_id,
+                    }),
+                // A manifest this build cannot read is the same as none: the
+                // plugin answers a current one when it is next attached to.
+                manifest: pin.approved.clone(),
+                pin,
+                name,
             });
         }
-        transaction
-            .commit()
-            .await
-            .map_err(|source| GrantError::Database {
-                plugin_name: plugin_name.into(),
-                operation: "commit actor activation",
-                source,
-            })?;
-        Ok(())
+        Ok(plugins)
     }
 
     pub async fn get(&self, plugin_name: &str) -> Result<PluginGrants, GrantError> {
         let row = self.db.query_one(Statement::from_sql_and_values(DatabaseBackend::Postgres,
-            "SELECT a.id::text AS id,a.plugin_name,a.active,COALESCE(g.permissions,ARRAY[]::text[]) AS permissions,COALESCE(g.ai_daily_call_limit,100) AS ai_daily_call_limit,COALESCE(g.ai_max_output_tokens,1024) AS ai_max_output_tokens FROM external_plugin_actors a LEFT JOIN external_plugin_grants g ON g.actor_id=a.id WHERE a.plugin_name=$1 AND a.active=TRUE",
+            "SELECT a.id::text AS id,a.plugin_name,a.active,COALESCE(g.permissions,ARRAY[]::text[]) AS permissions,COALESCE(g.ai_daily_call_limit,100) AS ai_daily_call_limit,COALESCE(g.ai_max_output_tokens,1024) AS ai_max_output_tokens,COALESCE(g.write_areas,ARRAY[]::text[]) AS write_areas,g.write_project_ids FROM external_plugin_actors a LEFT JOIN external_plugin_grants g ON g.actor_id=a.id WHERE a.plugin_name=$1 AND a.active=TRUE",
             [plugin_name.into()])).await
             .map_err(|source| GrantError::Database { plugin_name: plugin_name.into(), operation: "read grants", source })?
             .ok_or_else(|| GrantError::NotFound { plugin_name: plugin_name.into() })?;
@@ -298,6 +476,25 @@ impl PluginGrantService {
                     operation: "decode AI token limit",
                     source,
                 })?;
+        let decode = |operation: &'static str| {
+            move |source| GrantError::Database {
+                plugin_name: plugin_name.into(),
+                operation,
+                source,
+            }
+        };
+        let stored_areas: Vec<String> = row
+            .try_get("", "write_areas")
+            .map_err(decode("decode write areas"))?;
+        // An area this build does not know grants nothing.
+        let mut write_areas: Vec<PluginWriteArea> = stored_areas
+            .iter()
+            .filter_map(|value| PluginWriteArea::from_stored(value))
+            .collect();
+        write_areas.sort();
+        let write_project_ids: Option<Vec<i32>> = row
+            .try_get("", "write_project_ids")
+            .map_err(decode("decode write projects"))?;
         Ok(PluginGrants {
             actor: PluginActorInfo {
                 id: row
@@ -314,6 +511,8 @@ impl PluginGrantService {
                 permissions,
                 ai_daily_call_limit: daily.max(0) as u32,
                 ai_max_output_tokens: output.max(0) as u32,
+                write_areas,
+                write_project_ids,
             },
         })
     }
@@ -336,14 +535,20 @@ impl PluginGrantService {
         config: PluginGrantConfig,
     ) -> Result<PluginGrants, GrantError> {
         validate(plugin_name, &config)?;
+        self.ensure_projects_exist(plugin_name, &config).await?;
         let values = config
             .permissions
             .iter()
             .map(|p| p.as_str().to_string())
             .collect::<Vec<_>>();
+        let areas = config
+            .write_areas
+            .iter()
+            .map(|area| area.as_str().to_string())
+            .collect::<Vec<_>>();
         let result = self.db.execute(Statement::from_sql_and_values(DatabaseBackend::Postgres,
-            "INSERT INTO external_plugin_grants(actor_id,permissions,ai_daily_call_limit,ai_max_output_tokens) SELECT id,$3,$4,$5 FROM external_plugin_actors WHERE plugin_name=$1 AND id=$2::uuid AND active=TRUE ON CONFLICT(actor_id) DO UPDATE SET permissions=EXCLUDED.permissions,ai_daily_call_limit=EXCLUDED.ai_daily_call_limit,ai_max_output_tokens=EXCLUDED.ai_max_output_tokens,updated_at=NOW()",
-            [plugin_name.into(), actor_id.into(), values.into(), (config.ai_daily_call_limit as i32).into(), (config.ai_max_output_tokens as i32).into()])).await
+            "INSERT INTO external_plugin_grants(actor_id,permissions,ai_daily_call_limit,ai_max_output_tokens,write_areas,write_project_ids) SELECT id,$3,$4,$5,$6,$7 FROM external_plugin_actors WHERE plugin_name=$1 AND id=$2::uuid AND active=TRUE ON CONFLICT(actor_id) DO UPDATE SET permissions=EXCLUDED.permissions,ai_daily_call_limit=EXCLUDED.ai_daily_call_limit,ai_max_output_tokens=EXCLUDED.ai_max_output_tokens,write_areas=EXCLUDED.write_areas,write_project_ids=EXCLUDED.write_project_ids,updated_at=NOW()",
+            [plugin_name.into(), actor_id.into(), values.into(), (config.ai_daily_call_limit as i32).into(), (config.ai_max_output_tokens as i32).into(), areas.into(), config.write_project_ids.clone().into()])).await
             .map_err(|source| GrantError::Database { plugin_name: plugin_name.into(), operation: "update grants", source })?;
         if result.rows_affected() != 1 {
             return Err(GrantError::ActorChanged {
@@ -353,9 +558,128 @@ impl PluginGrantService {
         self.get(plugin_name).await
     }
 
+    /// A limit to some projects may only name projects that exist: a limit
+    /// to a project that was deleted, or mistyped, would look like a limit
+    /// and allow nothing.
+    async fn ensure_projects_exist(
+        &self,
+        plugin_name: &str,
+        config: &PluginGrantConfig,
+    ) -> Result<(), GrantError> {
+        let Some(projects) = &config.write_project_ids else {
+            return Ok(());
+        };
+        let database = |source| GrantError::Database {
+            plugin_name: plugin_name.into(),
+            operation: "check the projects a plugin is limited to",
+            source,
+        };
+        let rows = self
+            .db
+            .query_all(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT id FROM projects WHERE id = ANY($1) AND deleted_at IS NULL",
+                [projects.clone().into()],
+            ))
+            .await
+            .map_err(database)?;
+        let mut existing = Vec::with_capacity(rows.len());
+        for row in rows {
+            existing.push(row.try_get::<i32>("", "id").map_err(database)?);
+        }
+        match projects.iter().find(|id| !existing.contains(id)) {
+            None => Ok(()),
+            Some(missing) => Err(GrantError::Invalid {
+                plugin_name: plugin_name.into(),
+                reason: format!(
+                    "project {missing} does not exist, so changes cannot be limited to it"
+                ),
+            }),
+        }
+    }
+
+    /// Give up the name a service reserved and never got to keep: its actor
+    /// was recorded when its first channel was opened, and Temps stopped
+    /// before the service was saved. Nothing lists such a plugin, so nothing
+    /// else could remove it. Returns whether a name was released.
+    ///
+    /// A plugin installed from anywhere else, and a service that was saved,
+    /// are left alone.
+    pub async fn release_unsaved_service(&self, plugin_name: &str) -> Result<bool, GrantError> {
+        let released = self.db.execute(Statement::from_sql_and_values(DatabaseBackend::Postgres,
+            "UPDATE external_plugin_actors SET active=FALSE,updated_at=NOW() WHERE plugin_name=$1 AND active=TRUE AND isolation<>'service' AND source_identity LIKE 'service:%'", [plugin_name.into()])).await
+            .map_err(|source| GrantError::Database { plugin_name: plugin_name.into(), operation: "release the name of a service that was never saved", source })?;
+        Ok(released.rows_affected() > 0)
+    }
+
+    /// Set the service `project_id` aside for a plugin, on behalf of the
+    /// user `by`. From now on the API refuses the service's deployment
+    /// tokens, whether or not it has been deployed yet. Doing it again
+    /// changes nothing.
+    pub async fn reserve_service(&self, project_id: i32, by: i32) -> Result<(), GrantError> {
+        self.db
+            .execute(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "INSERT INTO plugin_service_reservations (project_id, reserved_by) \
+                 VALUES ($1, $2) ON CONFLICT (project_id) DO NOTHING",
+                [project_id.into(), by.into()],
+            ))
+            .await
+            .map_err(|source| GrantError::Database {
+                plugin_name: format!("service:{project_id}"),
+                operation: "set a service aside for a plugin",
+                source,
+            })?;
+        Ok(())
+    }
+
+    /// The plugin that runs as the service `project_id`, when one does.
+    pub async fn plugin_of_service(&self, project_id: i32) -> Result<Option<String>, GrantError> {
+        let database = |source| GrantError::Database {
+            plugin_name: format!("service:{project_id}"),
+            operation: "read the plugin a service runs",
+            source,
+        };
+        self.db
+            .query_one(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT plugin_name FROM external_plugin_actors \
+                 WHERE project_id=$1 AND active=TRUE AND isolation='service' LIMIT 1",
+                [project_id.into()],
+            ))
+            .await
+            .map_err(database)?
+            .map(|row| row.try_get::<String>("", "plugin_name").map_err(database))
+            .transpose()
+    }
+
+    /// Give back a service that was set aside for a plugin and never became
+    /// one: the API takes its deployment tokens again. Returns whether it
+    /// was set aside.
+    pub async fn release_service(&self, project_id: i32) -> Result<bool, GrantError> {
+        let released = self
+            .db
+            .execute(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "DELETE FROM plugin_service_reservations WHERE project_id=$1",
+                [project_id.into()],
+            ))
+            .await
+            .map_err(|source| GrantError::Database {
+                plugin_name: format!("service:{project_id}"),
+                operation: "give back a service that was set aside for a plugin",
+                source,
+            })?;
+        Ok(released.rows_affected() > 0)
+    }
+
+    /// Take a plugin's actor away. A service that was set aside for the
+    /// plugin is released in the same statement: once the plugin is removed
+    /// its service is an ordinary one again, deployment token included.
     pub async fn revoke_actor(&self, plugin_name: &str) -> Result<(), GrantError> {
         self.db.execute(Statement::from_sql_and_values(DatabaseBackend::Postgres,
-            "UPDATE external_plugin_actors SET active=FALSE,updated_at=NOW() WHERE plugin_name=$1", [plugin_name.into()])).await
+            "WITH revoked AS (UPDATE external_plugin_actors SET active=FALSE,updated_at=NOW() WHERE plugin_name=$1 RETURNING project_id) \
+             DELETE FROM plugin_service_reservations WHERE project_id IN (SELECT project_id FROM revoked WHERE project_id IS NOT NULL)", [plugin_name.into()])).await
             .map_err(|source| GrantError::Database { plugin_name: plugin_name.into(), operation: "revoke actor", source })?;
         Ok(())
     }
@@ -385,6 +709,44 @@ fn validate(plugin_name: &str, config: &PluginGrantConfig) -> Result<(), GrantEr
             ),
         });
     }
+    let invalid = |reason: String| GrantError::Invalid {
+        plugin_name: plugin_name.into(),
+        reason,
+    };
+    let may_write = config.permissions.contains(&PluginHostPermission::ApiWrite);
+    if !may_write && (!config.write_areas.is_empty() || config.write_project_ids.is_some()) {
+        return Err(invalid(
+            "what a plugin may change can only be chosen together with the api_write permission"
+                .to_string(),
+        ));
+    }
+    let mut areas = config.write_areas.clone();
+    areas.sort();
+    areas.dedup();
+    if areas.len() != config.write_areas.len() {
+        return Err(invalid("an area to change is listed twice".to_string()));
+    }
+    if let Some(projects) = &config.write_project_ids {
+        if projects.is_empty() {
+            return Err(invalid(
+                "a limit to some projects must list at least one; omit it to allow every project"
+                    .to_string(),
+            ));
+        }
+        if projects.len() > MAX_WRITE_PROJECTS {
+            return Err(invalid(format!(
+                "changes can be limited to at most {MAX_WRITE_PROJECTS} projects"
+            )));
+        }
+        let mut unique = projects.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        if unique.len() != projects.len() || projects.iter().any(|id| *id <= 0) {
+            return Err(invalid(
+                "the projects to limit changes to must be distinct positive ids".to_string(),
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -405,46 +767,6 @@ fn parse_permission(value: &str) -> Option<PluginHostPermission> {
 mod tests {
     use super::*;
     use sea_orm::{DatabaseBackend, MockDatabase, MockExecResult};
-
-    #[tokio::test]
-    async fn commit_binary_hash_requires_one_active_actor() {
-        let db = Arc::new(
-            MockDatabase::new(DatabaseBackend::Postgres)
-                .append_exec_results([MockExecResult {
-                    last_insert_id: 0,
-                    rows_affected: 0,
-                }])
-                .into_connection(),
-        );
-        let service = PluginGrantService::new(db);
-
-        let result = service
-            .commit_binary_hash("missing-plugin", "sha256:verified")
-            .await;
-
-        assert!(matches!(
-            result,
-            Err(GrantError::NotFound { plugin_name }) if plugin_name == "missing-plugin"
-        ));
-    }
-
-    #[tokio::test]
-    async fn commit_binary_hash_accepts_exactly_one_active_actor() {
-        let db = Arc::new(
-            MockDatabase::new(DatabaseBackend::Postgres)
-                .append_exec_results([MockExecResult {
-                    last_insert_id: 0,
-                    rows_affected: 1,
-                }])
-                .into_connection(),
-        );
-        let service = PluginGrantService::new(db);
-
-        service
-            .commit_binary_hash("active-plugin", "sha256:verified")
-            .await
-            .expect("the activated actor hash should commit");
-    }
 
     #[tokio::test]
     async fn update_for_actor_rejects_a_rotated_actor_without_granting_replacement() {

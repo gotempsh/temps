@@ -5,12 +5,17 @@ import { describe, expect, test } from 'bun:test'
 import {
   StartError,
   consoleApiUrl,
+  cosignVerifyArgs,
+  attestationBuiltFromTag,
+  ghAttestationArgs,
+  manualVerifyCommands,
   databaseUrl,
   generateAdminPassword,
   isLocalServerCommand,
   isLocalState,
   localPaths,
   localUrls,
+  parseAdminEmail,
   parseChannel,
   parseChecksum,
   parseJsonOutput,
@@ -19,6 +24,7 @@ import {
   pickRelease,
   proxyPortCandidates,
   releaseAssetUrl,
+  releaseIdentity,
   releaseTarget,
   resolveSkillsScope,
   volumeOwnership,
@@ -61,6 +67,59 @@ describe('pickRelease', () => {
 
   test('stable skips prereleases and drafts', () => {
     expect(pickRelease(releases, 'stable', 'temps-darwin-arm64')).toBe('v0.0.8')
+  })
+})
+
+describe('release signature commands', () => {
+  test('pin the release workflow at the exact tag', () => {
+    expect(releaseIdentity('v0.1.0-beta.62')).toBe(
+      'https://github.com/gotempsh/temps/.github/workflows/release.yml@refs/tags/v0.1.0-beta.62',
+    )
+    expect(cosignVerifyArgs('/s/a.tar.gz', '/s/a.tar.gz.sigstore.json', 'v1.2.3')).toEqual([
+      'verify-blob',
+      '--bundle', '/s/a.tar.gz.sigstore.json',
+      '--certificate-identity', 'https://github.com/gotempsh/temps/.github/workflows/release.yml@refs/tags/v1.2.3',
+      '--certificate-oidc-issuer', 'https://token.actions.githubusercontent.com',
+      '/s/a.tar.gz',
+    ])
+    expect(ghAttestationArgs('/s/a.tar.gz', 'v1.2.3')).toEqual([
+      'attestation', 'verify', '/s/a.tar.gz',
+      '--repo', 'gotempsh/temps',
+      '--cert-identity', 'https://github.com/gotempsh/temps/.github/workflows/release.yml@refs/tags/v1.2.3',
+      '--cert-oidc-issuer', 'https://token.actions.githubusercontent.com',
+      '--format', 'json',
+    ])
+  })
+
+  test('gh args avoid --source-ref, which gh before 2.68.0 rejects with its usage text', () => {
+    expect(ghAttestationArgs('/s/a.tar.gz', 'v1.2.3')).not.toContain('--source-ref')
+  })
+})
+
+describe('attestationBuiltFromTag', () => {
+  const attested = (ref: unknown) =>
+    JSON.stringify([{ verificationResult: { signature: { certificate: { sourceRepositoryRef: ref } } } }])
+
+  test('accepts an attestation built from the release tag', () => {
+    expect(attestationBuiltFromTag(attested('refs/tags/v1.2.3'), 'v1.2.3')).toBe(true)
+    const mixed = JSON.stringify([
+      ...JSON.parse(attested('refs/heads/main')),
+      ...JSON.parse(attested('refs/tags/v1.2.3')),
+    ])
+    expect(attestationBuiltFromTag(mixed, 'v1.2.3')).toBe(true)
+  })
+
+  test('rejects another ref, a ref differing only in case, or a prefix', () => {
+    expect(attestationBuiltFromTag(attested('refs/heads/main'), 'v1.2.3')).toBe(false)
+    expect(attestationBuiltFromTag(attested('refs/tags/V1.2.3'), 'v1.2.3')).toBe(false)
+    expect(attestationBuiltFromTag(attested('refs/tags/v1.2.3-evil'), 'v1.2.3')).toBe(false)
+    expect(attestationBuiltFromTag(attested(['refs/tags/v1.2.3']), 'v1.2.3')).toBe(false)
+  })
+
+  test('treats anything but the expected JSON as no attestation', () => {
+    for (const output of ['', 'Usage: gh attestation verify', '{}', 'null', '[]', '[null]', '[{"verificationResult":{}}]']) {
+      expect(attestationBuiltFromTag(output, 'v1.2.3')).toBe(false)
+    }
   })
 })
 
@@ -214,6 +273,28 @@ describe('parseLocalServerPids', () => {
   })
 })
 
+describe('parseAdminEmail', () => {
+  test('accepts the email the user gives, trimmed, including a local address', () => {
+    expect(parseAdminEmail('  me@example.com ')).toBe('me@example.com')
+    expect(parseAdminEmail('admin@localhost')).toBe('admin@localhost')
+  })
+
+  test('refuses something that is not an email, quoting it', () => {
+    for (const value of ['', 'me', 'me@', '@example.com', 'me @example.com', 'a@b@c']) {
+      const error = (() => {
+        try {
+          parseAdminEmail(value)
+        } catch (e) {
+          return e as { reason?: string; message: string }
+        }
+        return null
+      })()
+      expect(error?.reason).toBe('bad_email')
+      expect(error?.message).toContain(`"${value}"`)
+    }
+  })
+})
+
 describe('parsePort', () => {
   test('accepts whole port numbers', () => {
     expect(parsePort('1')).toBe(1)
@@ -297,5 +378,23 @@ describe('volumeOwnership', () => {
     expect(volumeOwnership(volume({}, Number.NaN), [service], INSTALLED).owned).toBe(false)
     expect(volumeOwnership(volume(), [service], null).owned).toBe(false)
     expect(volumeOwnership(volume(), [], INSTALLED).owned).toBe(false)
+  })
+})
+
+describe('manualVerifyCommands', () => {
+  test('download the release assets and verify them with the identity pinned to the tag', () => {
+    const [download, verify, digest] = manualVerifyCommands('v1.2.3', 'temps-linux-amd64')
+    expect(download).toBe(
+      'gh release download v1.2.3 --repo gotempsh/temps --pattern temps-linux-amd64.tar.gz --pattern temps-linux-amd64.tar.gz.sigstore.json',
+    )
+    expect(verify).toContain(
+      '--certificate-identity https://github.com/gotempsh/temps/.github/workflows/release.yml@refs/tags/v1.2.3',
+    )
+    expect(verify).toContain('--certificate-oidc-issuer https://token.actions.githubusercontent.com temps-linux-amd64.tar.gz')
+    expect(digest).toBe('sha256sum temps-linux-amd64.tar.gz')
+  })
+
+  test('use the digest tool macOS ships with on darwin', () => {
+    expect(manualVerifyCommands('v1.2.3', 'temps-darwin-arm64')[2]).toBe('shasum -a 256 temps-darwin-arm64.tar.gz')
   })
 })

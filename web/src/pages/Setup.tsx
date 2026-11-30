@@ -3,6 +3,7 @@
 
 import { useEffect } from 'react'
 import { Link, useNavigate } from 'react-router'
+import { toast } from 'sonner'
 import {
   ArrowRight,
   Bell,
@@ -34,6 +35,7 @@ import {
 import { useActivationSignals } from '@/hooks/useActivationSignals'
 import { nextIncompleteGettingStartedItem } from '@/components/dashboard/onboarding-next-step'
 import { PageContainer, PageHeader } from '@/components/layout/PageContainer'
+import { WELCOME_PATH } from '@/components/welcome/useWelcomeRedirect'
 
 // Per-step icon so the checklist reads visually, not just as text rows.
 const STEP_ICONS: Record<string, LucideIcon> = {
@@ -96,8 +98,8 @@ function buildRecommendations(
       icon: Globe,
       tone: 'default',
       title: 'Set your external URL',
-      body: 'OAuth callbacks, webhooks, and integrations need a stable public URL to work correctly.',
-      href: '/settings',
+      body: 'Deployed apps call Temps, send telemetry and report errors at this address, and OAuth callbacks, webhooks and integrations use it too. Until it is set, apps are given an address that only works on this machine.',
+      href: '/settings#external-url',
       cta: 'Configure',
     })
   }
@@ -136,8 +138,15 @@ function buildRecommendations(
 export function Setup() {
   const navigate = useNavigate()
   const { setBreadcrumbs } = useBreadcrumbs()
-  const { items, completedCount, totalCount, allDone, isLoaded } =
-    useGettingStarted()
+  const {
+    items,
+    completedCount,
+    totalCount,
+    allDone,
+    isLoaded,
+    markHarnessCompleted,
+    welcomeOpen,
+  } = useGettingStarted()
   const signals = useActivationSignals()
 
   useEffect(() => {
@@ -160,6 +169,13 @@ export function Setup() {
       <PageHeader
         title="Finish setting up"
         description="A few one-time steps to get your platform production-ready."
+        actions={
+          welcomeOpen ? (
+            <Button asChild variant="outline" size="sm">
+              <Link to={WELCOME_PATH}>Continue the welcome</Link>
+            </Button>
+          ) : undefined
+        }
       />
 
       {!isLoaded ? (
@@ -197,6 +213,24 @@ export function Setup() {
               totalCount={totalCount}
               pct={pct}
               onContinue={() => goToStep(nextStep)}
+              onMarkCompleted={
+                nextStep.key === 'ai'
+                  ? () => {
+                      try {
+                        markHarnessCompleted()
+                        toast.success(
+                          'Harness setup marked as completed in this browser.'
+                        )
+                      } catch (error) {
+                        toast.error(
+                          error instanceof Error
+                            ? error.message
+                            : 'Could not save checklist progress.'
+                        )
+                      }
+                    }
+                  : undefined
+              }
             />
           )}
 
@@ -270,6 +304,11 @@ export function Setup() {
                             {!item.done && (
                               <p className="text-xs text-muted-foreground mt-0.5">
                                 {item.description}
+                              </p>
+                            )}
+                            {!item.done && item.laterReason && (
+                              <p className="mt-0.5 text-xs text-muted-foreground">
+                                Left for later: {item.laterReason}
                               </p>
                             )}
                           </div>
@@ -357,12 +396,15 @@ function NextStepHero({
   totalCount,
   pct,
   onContinue,
+  onMarkCompleted,
 }: {
   step: GettingStartedItem
   completedCount: number
   totalCount: number
   pct: number
   onContinue: () => void
+  /** Only for a step Temps cannot check itself (the AI harness). */
+  onMarkCompleted?: () => void
 }) {
   const Icon = STEP_ICONS[step.key] ?? Sparkles
   return (
@@ -392,10 +434,21 @@ function NextStepHero({
                 </p>
               </div>
             </div>
-            <Button size="lg" className="shrink-0" onClick={onContinue}>
-              {step.cta}
-              <ArrowRight className="h-4 w-4 ml-1.5" />
-            </Button>
+            <div className="flex shrink-0 flex-col-reverse gap-2 sm:flex-row sm:items-center">
+              {onMarkCompleted && (
+                <Button
+                  variant="ghost"
+                  title="Save this checklist acknowledgment for your account in this browser"
+                  onClick={onMarkCompleted}
+                >
+                  Mark as completed
+                </Button>
+              )}
+              <Button size="lg" onClick={onContinue}>
+                {step.cta}
+                <ArrowRight className="h-4 w-4 ml-1.5" />
+              </Button>
+            </div>
           </div>
 
           <div className="mt-5 flex items-center gap-3">

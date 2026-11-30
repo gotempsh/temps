@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { PageHeader } from '@/components/layout/PageContainer'
 import {
   CustomDomainResponse,
   ProjectResponse,
@@ -9,6 +10,10 @@ import {
 import {
   deleteCustomDomainMutation,
   listCustomDomainsForProjectOptions,
+  listCustomDomainsForProjectQueryKey,
+  getEnvironmentReachabilityQueryKey,
+  listIngressHostnamesQueryKey,
+  listReachabilityRunsQueryKey,
 } from '@/api/client/@tanstack/react-query.gen'
 import { ConfirmDeleteDialog } from '@/components/ui/confirm-delete-dialog'
 import { Button } from '@/components/ui/button'
@@ -18,12 +23,15 @@ import {
   CollapsibleContent,
   CollapsibleTrigger,
 } from '@/components/ui/collapsible'
+import { RefreshButton } from '@/components/ui/refresh-button'
+import { queryKeyPrefix } from '@/lib/refresh'
 import { Skeleton } from '@/components/ui/skeleton'
 import { DomainDeliveryBindings } from '@/components/domains/DomainDeliveryBindings'
 import { DomainDeliverySetup } from '@/components/domains/DomainDeliverySetup'
 import { ProjectDeliverySettings } from '@/components/domains/ProjectDeliverySettings'
 import { deliveryError } from '@/components/domains/delivery-errors'
-import { HostnameTunnelStatus } from '@/components/domains/TunnelHostnames'
+import { CustomDomainRow } from '@/components/domains/CustomDomainParts'
+import { HostnameTunnelMenu } from '@/components/domains/TunnelHostnames'
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -34,7 +42,7 @@ import {
 import { EmptyState } from '@/components/ui/empty-state'
 import { KbdBadge } from '@/components/ui/kbd-badge'
 import { useKeyboardShortcut } from '@/hooks/useKeyboardShortcut'
-import { useMutation, useQuery } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { ChevronDown, EllipsisVertical, Globe } from 'lucide-react'
 import { useState } from 'react'
 import { toast } from 'sonner'
@@ -91,6 +99,22 @@ export function DomainsSettings({ project }: DomainsSettingsProps) {
     }),
   })
 
+  const queryClient = useQueryClient()
+  // A domain change moves addresses between environments: the reachability
+  // the list shows them by is refreshed with the domains, for this project.
+  const refreshDomains = () => {
+    refetchCustomDomains()
+    for (const queryKey of [
+      queryKeyPrefix(getEnvironmentReachabilityQueryKey, {
+        path: { project_id: project.id },
+      }),
+      queryKeyPrefix(listReachabilityRunsQueryKey, {
+        path: { project_id: project.id },
+      }),
+    ])
+      void queryClient.invalidateQueries({ queryKey })
+  }
+
   const deleteDomain = useMutation({
     ...deleteCustomDomainMutation(),
     meta: {
@@ -98,19 +122,19 @@ export function DomainsSettings({ project }: DomainsSettingsProps) {
     },
     onSuccess: () => {
       toast.success('Domain deleted successfully')
-      refetchCustomDomains()
+      refreshDomains()
     },
   })
 
   const handleAddSuccess = () => {
     setIsAddDialogOpen(false)
-    refetchCustomDomains()
+    refreshDomains()
   }
 
   const handleEditSuccess = () => {
     setIsEditDialogOpen(false)
     setEditingDomain(undefined)
-    refetchCustomDomains()
+    refreshDomains()
   }
 
   const handleDelete = (domainId: number) => {
@@ -121,26 +145,76 @@ export function DomainsSettings({ project }: DomainsSettingsProps) {
       },
     })
   }
+  const domains = customDomains?.domains ?? []
+  const servedByTemps =
+    project.hosting !== 'external' && project.source_type !== 'external'
+  const domainMenu = (domain: CustomDomainResponse) => (
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>
+        <Button
+          variant="ghost"
+          size="icon"
+          className="-my-1 h-8 w-8 shrink-0"
+          aria-label={`Actions for ${domain.domain}`}
+        >
+          <EllipsisVertical className="h-4 w-4" />
+        </Button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="end">
+        <DropdownMenuItem
+          onClick={() => {
+            setEditingDomain(domain)
+            setIsEditDialogOpen(true)
+          }}
+        >
+          Edit
+        </DropdownMenuItem>
+        <DropdownMenuItem
+          onClick={() =>
+            configureDelivery(domain.domain, domain.environment?.id)
+          }
+        >
+          Configure delivery
+        </DropdownMenuItem>
+        <HostnameTunnelMenu hostname={domain.domain} />
+        <DropdownMenuSeparator />
+        <DropdownMenuItem
+          className="text-destructive"
+          onClick={() => setDomainToDelete(domain)}
+        >
+          Delete
+        </DropdownMenuItem>
+      </DropdownMenuContent>
+    </DropdownMenu>
+  )
+
   return (
     <div className="space-y-6">
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-        <h2 className="text-lg font-semibold">Domains</h2>
-        <div className="flex flex-wrap gap-2">
-          <Button onClick={() => setIsAddDialogOpen(true)}>
-            Add domain
-            <KbdBadge keys={['N']} className="ml-2 hidden sm:inline-flex" />
-          </Button>
-        </div>
-      </div>
+      <PageHeader
+        title="Domains"
+        actions={
+          <>
+            <RefreshButton
+              queryKeys={[
+                listCustomDomainsForProjectQueryKey({
+                  path: { project_id: project.id },
+                }),
+                queryKeyPrefix(listIngressHostnamesQueryKey),
+                queryKeyPrefix(getEnvironmentReachabilityQueryKey),
+                queryKeyPrefix(listReachabilityRunsQueryKey),
+                // The managed-delivery rows under DNS and CDN, not its form.
+                ['delivery-bindings', project.id],
+              ]}
+            />
+            <Button onClick={() => setIsAddDialogOpen(true)}>
+              Add domain
+              <KbdBadge keys={['N']} className="ml-2 hidden sm:inline-flex" />
+            </Button>
+          </>
+        }
+      />
 
-      <p className="text-sm text-muted-foreground mb-6">
-        Configure domains for your service. Each domain can be assigned to a
-        specific environment and optionally set up with redirects.
-      </p>
-
-      {isPending ? (
-        <Skeleton className="h-24 w-full" />
-      ) : error ? (
+      {error && (
         <Alert variant="destructive">
           <AlertDescription>
             {deliveryError(error)}{' '}
@@ -149,89 +223,46 @@ export function DomainsSettings({ project }: DomainsSettingsProps) {
             </Button>
           </AlertDescription>
         </Alert>
-      ) : customDomains && customDomains?.domains?.length > 0 ? (
-        <div className="space-y-4">
-          {customDomains.domains.map((domain) => (
-            <div
-              key={domain.id}
-              className="flex items-center justify-between gap-4 p-4 rounded-lg border"
-            >
-              <div className="min-w-0">
-                <p className="break-all font-medium">{domain.domain}</p>
-                {domain.environment && (
-                  <p className="text-sm text-muted-foreground">
-                    Environment: {domain.environment.slug}
-                  </p>
-                )}
-                {domain.service_name && (
-                  <p className="text-sm text-muted-foreground">
-                    Service: {domain.service_name}
-                  </p>
-                )}
-                {domain.redirect_to && (
-                  <p className="text-sm text-muted-foreground">
-                    Redirects to: {domain.redirect_to} ({domain.status_code})
-                  </p>
-                )}
-                <HostnameTunnelStatus hostname={domain.domain} />
-              </div>
-              <DropdownMenu>
-                <DropdownMenuTrigger asChild>
-                  <Button
-                    variant="ghost"
-                    size="icon"
-                    aria-label={`Actions for ${domain.domain}`}
-                  >
-                    <EllipsisVertical className="h-4 w-4" />
-                  </Button>
-                </DropdownMenuTrigger>
-                <DropdownMenuContent align="end">
-                  <DropdownMenuItem
-                    onClick={() =>
-                      configureDelivery(domain.domain, domain.environment?.id)
-                    }
-                  >
-                    Configure delivery
-                  </DropdownMenuItem>
-                  <DropdownMenuItem
-                    onClick={() => {
-                      setEditingDomain(domain)
-                      setIsEditDialogOpen(true)
-                    }}
-                  >
-                    Edit
-                  </DropdownMenuItem>
-                  <DropdownMenuSeparator />
-                  <DropdownMenuItem
-                    className="text-destructive"
-                    onClick={() => setDomainToDelete(domain)}
-                  >
-                    Delete
-                  </DropdownMenuItem>
-                </DropdownMenuContent>
-              </DropdownMenu>
-            </div>
-          ))}
-        </div>
-      ) : (
-        <EmptyState
-          icon={Globe}
-          title="No domains configured yet"
-          description="Add a domain to get started."
-          action={
-            <Button onClick={() => setIsAddDialogOpen(true)}>
-              Add Domain
-              <KbdBadge keys={['N']} className="ml-2 hidden sm:inline-flex" />
-            </Button>
-          }
-        />
       )}
-
-      {/* Domains lead the page (DESIGN.md); each environment's reachability
-          follows them. An app hosted elsewhere is never served by Temps'
-          ingress. */}
-      {project.hosting !== 'external' && project.source_type !== 'external' && (
-        <EnvironmentReachabilityList projectId={project.id} />
+      {servedByTemps ? (
+        // Each custom domain appears once, on the address it is, in its
+        // environment's list.
+        <EnvironmentReachabilityList
+          projectId={project.id}
+          projectSlug={project.slug}
+          domains={customDomains ? domains : undefined}
+          domainsPending={isPending}
+          domainMenu={domainMenu}
+        />
+      ) : isPending ? (
+        <Skeleton className="h-24 w-full" />
+      ) : domains.length > 0 ? (
+        // An app hosted elsewhere is never served by Temps' ingress, so its
+        // domains have no reachability to show.
+        <ul className="divide-y rounded-lg border">
+          {domains.map((domain) => (
+            <CustomDomainRow
+              key={domain.id}
+              domain={domain}
+              menu={domainMenu}
+            />
+          ))}
+        </ul>
+      ) : (
+        !error && (
+          <EmptyState
+            size="compact"
+            icon={Globe}
+            title="No domains configured yet"
+            description="Add a domain to get started."
+            action={
+              <Button onClick={() => setIsAddDialogOpen(true)}>
+                Add domain
+                <KbdBadge keys={['N']} className="ml-2 hidden sm:inline-flex" />
+              </Button>
+            }
+          />
+        )
       )}
 
       <Collapsible className="border-t pt-6">
@@ -274,7 +305,7 @@ export function DomainsSettings({ project }: DomainsSettingsProps) {
         open={deliveryOpen}
         onOpenChange={(open) => {
           setDeliveryOpen(open)
-          if (!open) refetchCustomDomains()
+          if (!open) refreshDomains()
         }}
         initialHostname={deliveryTarget.hostname}
         initialEnvironmentId={deliveryTarget.environmentId}

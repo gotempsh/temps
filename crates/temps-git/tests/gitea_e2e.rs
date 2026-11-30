@@ -22,6 +22,14 @@
 //! Tests detect Docker availability at runtime and skip gracefully (printing a
 //! message) when Docker is unreachable. They do NOT use #[ignore] (per CLAUDE.md).
 
+// Container-lifecycle helpers live outside `#[test]` fns; a panic there is
+// the test failure, which is what we want.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "integration-test helpers: panicking is how a test fails"
+)]
+
 use bollard::Docker;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -577,7 +585,7 @@ async fn gitea_provider_e2e() {
         .list_branches(&token, ADMIN_USER, REPO_NAME)
         .await
         .expect("list_branches should succeed");
-    let branch_names: Vec<&str> = branches.iter().map(|b| b.name.as_str()).collect();
+    let branch_names: Vec<&str> = branches.branches.iter().map(|b| b.name.as_str()).collect();
     assert!(
         branch_names.contains(&default_branch.as_str()),
         "list_branches should contain default branch '{}', got: {:?}",

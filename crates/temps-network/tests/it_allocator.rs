@@ -12,7 +12,16 @@
 //! These tests are deliberately NOT gated on `integration_kernel` — they
 //! don't need privileged Linux, just Docker.
 
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "integration-test helpers: panicking is how a test fails"
+)]
 #![cfg(feature = "control_plane")]
+#![allow(
+    clippy::disallowed_methods,
+    reason = "integration test: reads fixture configuration from the environment"
+)]
 
 use ipnet::Ipv4Net;
 use sea_orm::{ActiveModelTrait, ConnectionTrait, Database, DatabaseConnection, EntityTrait, Set};
@@ -22,6 +31,7 @@ use std::sync::Arc;
 use temps_entities::{network_config, nodes};
 use temps_migrations::Migrator;
 use temps_network::allocator::{AllocatorError, ComputeNetworkAllocator, PostgresAllocator};
+use temps_test_containers::TestContainerExt;
 use testcontainers::{core::WaitFor, runners::AsyncRunner, GenericImage, ImageExt};
 
 // ---------------------------------------------------------------------------
@@ -60,6 +70,7 @@ async fn fixture_with(create_options: &str) -> Option<Fixture> {
                 .with_env_var("POSTGRES_PASSWORD", "postgres")
                 .with_env_var("POSTGRES_HOST_AUTH_METHOD", "trust")
                 .with_startup_timeout(std::time::Duration::from_secs(120))
+                .with_test_labels()
                 .start()
                 .await
             {
@@ -743,9 +754,14 @@ async fn mesh_registration_assigns_stable_addresses_and_switches_the_underlay() 
     // Peer lists: a worker sees the control plane (once published) and the
     // other worker, never itself; the control plane sees every worker.
     let cp_key = mesh_key(9);
-    mesh::publish_control_plane(&db, &cp_key, Some("192.0.2.1:51820".parse().unwrap()))
-        .await
-        .unwrap();
+    mesh::publish_control_plane(
+        &db,
+        &cp_key,
+        Some("192.0.2.1:51820".parse().unwrap()),
+        &mesh::load_settings(&db).await.unwrap().unwrap(),
+    )
+    .await
+    .unwrap();
     let for_a = mesh::peers(&db, Some(node_a)).await.unwrap();
     assert_eq!(
         for_a
@@ -776,6 +792,61 @@ async fn mesh_registration_assigns_stable_addresses_and_switches_the_underlay() 
     let for_a = mesh::peers(&db, Some(node_a)).await.unwrap();
     assert_eq!(for_a.len(), 1);
     assert_eq!(for_a[0].name, "control-plane");
+}
+
+/// An upgraded cluster whose compute pool covers the stored default mesh
+/// pool (`10.201.0.0/16`, never used because the mesh was off): turning the
+/// mesh on with that default is refused, but naming a clear range works.
+#[tokio::test]
+async fn the_mesh_turns_on_with_a_requested_range_when_the_default_overlaps_the_compute_pool() {
+    use temps_network::mesh::{self, MeshError, DEFAULT_MESH_CIDR};
+
+    let Some(fx) = fixture().await else { return };
+    let db = fx.db.clone();
+    fx.db
+        .execute_unprepared(
+            "UPDATE network_config SET compute_pool_cidr = '10.201.0.0/16' WHERE id = 1",
+        )
+        .await
+        .unwrap();
+    let stored = network_config::Entity::find_by_id(1)
+        .one(db.as_ref())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.wireguard_cidr, DEFAULT_MESH_CIDR.to_string());
+    assert!(!stored.wireguard_enabled);
+
+    // No range asked for: the default overlaps, and the error says so.
+    assert_eq!(
+        mesh::enable(&db, None, None, None).await,
+        Err(MeshError::OverlapsComputePool {
+            mesh: DEFAULT_MESH_CIDR,
+            pool: "10.201.0.0/16".parse().unwrap(),
+        })
+    );
+    assert_eq!(mesh::load_settings(&db).await.unwrap(), None);
+
+    // A requested range clear of the compute pool is not held back by the
+    // stored default, and becomes the stored pool.
+    let settings = mesh::enable(&db, Some("10.250.0.0/24"), Some(51820), None)
+        .await
+        .unwrap();
+    assert_eq!(settings.cidr.to_string(), "10.250.0.0/24");
+    assert_eq!(settings.control_plane_address().to_string(), "10.250.0.1");
+    assert_eq!(
+        mesh::load_settings(&db).await.unwrap(),
+        Some(settings.clone())
+    );
+
+    // Turning it on again without a range keeps the requested one.
+    assert_eq!(mesh::enable(&db, None, None, None).await, Ok(settings));
+
+    // A requested range that overlaps is still refused.
+    assert!(matches!(
+        mesh::enable(&db, Some("10.201.4.0/24"), None, None).await,
+        Err(MeshError::OverlapsComputePool { .. })
+    ));
 }
 
 /// One-paste pairing (ADR 048 D2b): a pairing reserves an address, the
@@ -826,9 +897,14 @@ async fn a_pairing_reserves_an_address_and_hands_it_to_the_node_it_enrolls() {
     mesh::enable(&db, Some("10.203.0.0/24"), Some(51820), None)
         .await
         .unwrap();
-    mesh::publish_control_plane(&db, &mesh_key(90), None)
-        .await
-        .unwrap();
+    mesh::publish_control_plane(
+        &db,
+        &mesh_key(90),
+        None,
+        &mesh::load_settings(&db).await.unwrap().unwrap(),
+    )
+    .await
+    .unwrap();
 
     let a = pairing::create(&db, new("paired-a", token_a, "198.51.100.7:51820"))
         .await
@@ -1100,9 +1176,14 @@ async fn mesh_links_keep_byte_order_under_a_locale_collation() {
         .await
         .unwrap();
     // 90 → "Wl…", 56 → "ODg…", 112 → "cHB…".
-    mesh::publish_control_plane(&db, &mesh_key(90), None)
-        .await
-        .unwrap();
+    mesh::publish_control_plane(
+        &db,
+        &mesh_key(90),
+        None,
+        &mesh::load_settings(&db).await.unwrap().unwrap(),
+    )
+    .await
+    .unwrap();
     for (name, seed, ip) in [
         ("node-o", 56, "203.0.113.10"),
         ("node-c", 112, "203.0.113.11"),
@@ -1143,9 +1224,14 @@ async fn a_hub_carries_pairs_that_never_connected_until_it_is_removed() {
     mesh::enable(&db, Some("10.201.0.0/24"), Some(51820), None)
         .await
         .unwrap();
-    mesh::publish_control_plane(&db, &mesh_key(90), None)
-        .await
-        .unwrap();
+    mesh::publish_control_plane(
+        &db,
+        &mesh_key(90),
+        None,
+        &mesh::load_settings(&db).await.unwrap().unwrap(),
+    )
+    .await
+    .unwrap();
     let a = insert_node(&db, "node-a", Some("203.0.113.10")).await;
     let b = insert_node(&db, "node-b", Some("198.51.100.20")).await;
     let off_mesh = insert_node(&db, "node-off", Some("198.51.100.30")).await;
@@ -1273,9 +1359,14 @@ async fn a_pairing_cancelled_after_the_link_check_never_links() {
     mesh::enable(&db, Some("10.204.0.0/24"), Some(51820), None)
         .await
         .unwrap();
-    mesh::publish_control_plane(&db, &mesh_key(90), None)
-        .await
-        .unwrap();
+    mesh::publish_control_plane(
+        &db,
+        &mesh_key(90),
+        None,
+        &mesh::load_settings(&db).await.unwrap().unwrap(),
+    )
+    .await
+    .unwrap();
     let token = enrollment_token("late-cancel")
         .insert(db.as_ref())
         .await
@@ -1335,9 +1426,14 @@ async fn pairings_refuse_taken_keys_and_link_atomically() {
     mesh::enable(&db, Some("10.203.0.0/24"), Some(51820), None)
         .await
         .unwrap();
-    mesh::publish_control_plane(&db, &mesh_key(90), None)
-        .await
-        .unwrap();
+    mesh::publish_control_plane(
+        &db,
+        &mesh_key(90),
+        None,
+        &mesh::load_settings(&db).await.unwrap().unwrap(),
+    )
+    .await
+    .unwrap();
     let minutes = chrono::Duration::minutes;
     let token_a = enrollment_token("paired-a")
         .insert(db.as_ref())
@@ -1719,6 +1815,7 @@ async fn an_outbound_pairing_starts_with_its_key_and_links_a_node_without_an_end
         &db,
         &mesh_key(90),
         Some("203.0.113.1:51820".parse().unwrap()),
+        &mesh::load_settings(&db).await.unwrap().unwrap(),
     )
     .await
     .unwrap();
@@ -1909,6 +2006,7 @@ async fn a_node_registers_on_the_mesh_without_an_endpoint() {
         &db,
         &mesh_key(90),
         Some("203.0.113.1:51820".parse().unwrap()),
+        &mesh::load_settings(&db).await.unwrap().unwrap(),
     )
     .await
     .unwrap();

@@ -25,7 +25,7 @@ const forbidden = {
   detail: 'Requires UsersRead permission',
 }
 
-/** Only instance admins are offered "Add User", so render the page as one. */
+/** Only instance admins are offered "Add user", so render the page as one. */
 const admin: UserResponse = {
   id: 1,
   name: 'Admin',
@@ -72,9 +72,9 @@ function render(client: QueryClient) {
   )
 }
 
-/** The page header always offers "Add User"; the empty state adds a second. */
+/** The page header always offers "Add user"; the empty state adds a second. */
 function addUserButtons(html: string) {
-  return html.split('Add User').length - 1
+  return html.split('Add user').length - 1
 }
 
 function expectNoEmptyState(html: string) {
@@ -132,8 +132,8 @@ test('cached users stay visible when a refresh fails', () => {
         image: '',
         mfa_enabled: false,
         must_change_password: false,
-        created_at: Date.parse('2026-01-01T00:00:00Z'),
-        updated_at: Date.parse('2026-01-01T00:00:00Z'),
+        created_at: '2026-01-01T00:00:00Z',
+        updated_at: '2026-01-01T00:00:00Z',
       },
       roles: [],
     },
@@ -161,8 +161,8 @@ test('a user row is a link, not a button that contains the row menu', () => {
         image: '',
         mfa_enabled: false,
         must_change_password: false,
-        created_at: Date.parse('2026-01-01T00:00:00Z'),
-        updated_at: Date.parse('2026-01-01T00:00:00Z'),
+        created_at: '2026-01-01T00:00:00Z',
+        updated_at: '2026-01-01T00:00:00Z',
       },
       roles: [],
     },

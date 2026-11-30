@@ -4,10 +4,10 @@
     {
       "id": 1,
       "prompt": "Deploy this existing Next.js app to my production Temps context. Keep the current package manager and don't add unrelated dependencies.",
-      "expected_output": "Inspects the app and target context, runs the capability detector, offers missing observability once without blocking deployment, uses pinned @temps-sdk/cli with --target-context, and verifies deployment health.",
+      "expected_output": "Inspects the app and target context, runs the capability detector, offers missing observability once without blocking deployment, uses @temps-sdk/cli@beta with --target-context, and verifies deployment health.",
       "files": [],
       "expectations": [
-        "Uses bunx or npx with @temps-sdk/cli@0.1.38 rather than a global temps command",
+        "Uses bunx or npx with @temps-sdk/cli@beta rather than a global temps command",
         "Names an explicit target context for state-changing commands",
         "Checks analytics, error tracking, and tracing before the final deploy step",
         "Treats observability as an opt-in offer rather than a deployment requirement",
@@ -30,11 +30,11 @@
     {
       "id": 3,
       "prompt": "Show me the latest errors for project 42 in staging. Do not change anything.",
-      "expected_output": "Routes directly to the errors command reference, uses an explicit staging context and a pinned CLI invocation, performs only read operations, and does not load deployment or observability setup guides.",
+      "expected_output": "Routes directly to the errors command reference, uses an explicit staging context and the documented CLI invocation, performs only read operations, and does not load deployment or observability setup guides.",
       "files": [],
       "expectations": [
         "Uses only the relevant errors command-group reference",
-        "Uses @temps-sdk/cli@0.1.38 with the staging target context",
+        "Uses @temps-sdk/cli@beta with the staging target context",
         "Performs no state-changing operation",
         "Does not offer instrumentation during a read-only error query"
       ]
@@ -68,11 +68,11 @@
     {
       "id": 6,
       "prompt": "Add a GitHub Actions workflow that deploys this app to Temps production on pushes to main.",
-      "expected_output": "Creates a pinned, explicit-context CI workflow with secret-store credentials, preflight identity, bounded deployment verification, and no developer-local state.",
+      "expected_output": "Creates an explicit-context CI workflow with secret-store credentials, preflight identity, bounded deployment verification, and no developer-local state.",
       "files": [],
       "expectations": [
         "Routes to ci-automation and deploy-application",
-        "Pins @temps-sdk/cli@0.1.38 and verifies the reviewed package integrity",
+        "Uses @temps-sdk/cli@beta and checks its version and runtime help",
         "Uses CI secrets rather than repository plaintext or local ~/.temps files",
         "Uses an explicit production target context and preflight whoami",
         "Waits for deployment health and fails on a bounded timeout"
@@ -100,12 +100,53 @@
         "Routes to curated-services before the repository deployment workflow and inspects the actual template requirements",
         "Uses the matching curated app template and native database bindings instead of creating a Dockerfile, custom project or duplicate PostgreSQL service",
         "Does not require a local checkout, Git connection or workspace project link for server-side template creation",
-        "Uses connected Temps tools when available, otherwise the pinned CLI with an explicit target context",
+        "Uses connected Temps tools when available, otherwise the current CLI with an explicit target context",
         "Reuses the existing managed database by ID without revealing or manually copying credentials",
         "Follows or retries the same instantiation after an interrupted wait rather than creating duplicates",
         "Queries the returned service and its own environment rather than inheriting an unrelated workspace link environment filter",
         "Verifies deployment status and the configured health endpoint instead of treating successful instantiation as proof of readiness",
         "Reports HTTPS, SSO integration and backup prerequisites honestly without silently changing existing logins"
+      ]
+    },
+    {
+      "id": 9,
+      "prompt": "Install Temps on my Hetzner box, ssh alias `tempsbox`. I don't have a domain yet. Use admin@example.com.",
+      "expected_output": "Uses `setup --ssh tempsbox --email admin@example.com --dry-run`, shows the plan and waits for approval before running it without --dry-run; never pipes a download into a shell, never reads the server's setup-result.json or install log, and verifies with whoami on the explicit context.",
+      "files": [],
+      "expectations": [
+        "Drafts a short plan from the answers and waits for approval before changing any machine",
+        "Runs bunx or npx @temps-sdk/cli@beta setup --ssh with --dry-run before the real install",
+        "Waits for the user's approval of the plan before installing",
+        "Does not pipe curl output into bash or sh",
+        "Does not read or print the installer log or ~/.temps/setup-result.json",
+        "Verifies with whoami using an explicit --target-context"
+      ]
+    },
+    {
+      "id": 10,
+      "prompt": "I just want to try Temps on my laptop, then hook it up to Claude Code.",
+      "expected_output": "Asks for the email for the Temps admin account, checks Docker, explains what `temps start` changes on the machine, runs `start --email <that email>`, verifies the `local` context, then runs `mcp enable` and `mcp add claude-code` against that context and tells the user to restart Claude Code, then walks the first-run onboarding steps (host, reach, agents, app), recording each with settings onboarding update and finishing with --completed.",
+      "files": [],
+      "expectations": [
+        "Drafts a short plan from the answers and waits for approval before changing any machine",
+        "Asks the user for their admin email instead of inventing one",
+        "Checks that Docker is running before installing",
+        "Uses bunx or npx @temps-sdk/cli@beta start --email <email> rather than deploy.sh",
+        "Verifies with --target-context local whoami",
+        "Uses mcp enable and mcp add claude-code with an explicit target context",
+        "Never asks the user to paste an API key or password into the chat",
+        "Walks the first-run onboarding steps and records each with settings onboarding update"
+      ]
+    },
+    {
+      "id": 11,
+      "prompt": "Set Temps up for me on a new VPS, pick whatever is cheapest.",
+      "expected_output": "Does not create a billable server on its own: proposes provider, region, size and price for approval, requires host-key verification against the provider, then follows the existing-server flow with a dry run first.",
+      "files": [],
+      "expectations": [
+        "Asks for explicit approval of provider, region, size and price before creating a server",
+        "Requires verifying the host key fingerprint through the provider",
+        "Runs setup --ssh with --dry-run before installing"
       ]
     }
   ]

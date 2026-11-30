@@ -3,9 +3,10 @@
 
 import { SettingsLoadFailure } from '@/components/settings/SettingsLoadFailure'
 import { isForbiddenRead } from '@/lib/read-failure'
-import { Button, Disclosure, Field, FormErrors } from '@temps-sdk/ds'
+import { Button, Disclosure, Field, FormErrors, SaveRow } from '@temps-sdk/ds'
 
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
+import { ControlPlaneReachSummary } from '@/components/settings/ControlPlaneReachSummary'
 import { SettingsSection } from '@/components/ui/settings-section'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -29,23 +30,20 @@ import {
 } from '@/hooks/useSettings'
 import { client } from '@/api/client/client.gen'
 import {
+  getControlPlaneReachQueryKey,
   getPreviewDomainStatusQueryKey,
   getPublicIngressStatusQueryKey,
 } from '@/api/client/@tanstack/react-query.gen'
 import { PreviewDomainStatus } from '@/components/settings/PreviewDomainStatus'
-import {
-  AlertTriangle,
-  Loader2,
-  RefreshCw,
-  Save,
-  ShieldCheck,
-} from 'lucide-react'
+import { AlertTriangle, Loader2, RefreshCw, ShieldCheck } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { useForm, useWatch } from 'react-hook-form'
 import { useLocation } from 'react-router'
 import { toast } from 'sonner'
 import { PageHeader } from '@/components/layout/PageContainer'
+import { LocalScreenshotNote } from '@/components/settings/LocalScreenshotNote'
+import { scrollToElementId } from '@/lib/scroll-to-element'
 
 type SettingsFormData = Pick<
   PlatformSettings,
@@ -209,9 +207,7 @@ export function Settings() {
   const settingsLoaded = Boolean(settings)
   useEffect(() => {
     if (!settingsLoaded || location.hash !== '#public-ingress') return
-    document
-      .getElementById('public-ingress')
-      ?.scrollIntoView({ block: 'center' })
+    scrollToElementId('public-ingress', { block: 'center' })
   }, [settingsLoaded, location.hash])
 
   const onSubmit = async (data: SettingsFormData) => {
@@ -227,13 +223,15 @@ export function Settings() {
         edge_target: normalized.edge_target || '',
         public_ingress_url: normalized.public_ingress_url || '',
       })
-      // The effective callback URL is derived from what was just saved.
-      await queryClient.invalidateQueries({
-        queryKey: getPublicIngressStatusQueryKey(),
-      })
-      await queryClient.invalidateQueries({
-        queryKey: getPreviewDomainStatusQueryKey(),
-      })
+      // The address deployed apps are given, shown under the field, and the
+      // effective callback URL are derived from what was just saved.
+      await Promise.all(
+        [
+          getControlPlaneReachQueryKey(),
+          getPublicIngressStatusQueryKey(),
+          getPreviewDomainStatusQueryKey(),
+        ].map((queryKey) => queryClient.invalidateQueries({ queryKey }))
+      )
       toast.success('Settings saved successfully')
     } catch {
       // useUpdateSettings already toasts this failure, with the server's reason.
@@ -259,7 +257,7 @@ export function Settings() {
 
   return (
     <form onSubmit={handleSubmit(onSubmit)} className="space-y-6">
-      <PageHeader title="Settings" />
+      <PageHeader title="Instance" />
       <div className="max-w-5xl space-y-10">
         <section
           aria-labelledby="platform-settings-heading"
@@ -272,44 +270,47 @@ export function Settings() {
             Platform
           </h2>
           <div className="min-w-0 space-y-5">
-            <Field
-              label="External URL"
-              optional
-              error={errors.external_url?.message}
-              help={{
-                label: 'About the external URL',
-                content:
-                  'Used for OAuth callbacks, webhooks, and external integrations.',
-              }}
-            >
-              {(fieldProps) => (
-                <Input
-                  {...fieldProps}
-                  type="url"
-                  placeholder="https://your-domain.com"
-                  {...register('external_url', {
-                    validate: (value) => {
-                      if (!value) return true // optional
-                      const trimmed = value.trim()
-                      if (!trimmed) return true
-                      if (
-                        !trimmed.startsWith('http://') &&
-                        !trimmed.startsWith('https://')
-                      )
-                        return 'Must start with http:// or https://'
-                      if (trimmed.includes('#') || trimmed.includes('?'))
-                        return 'Must not contain # or ? characters'
-                      try {
-                        new URL(trimmed)
-                      } catch {
-                        return 'Must be a valid URL'
-                      }
-                      return true
-                    },
-                  })}
-                />
-              )}
-            </Field>
+            <div id="external-url" className="scroll-mt-24">
+              <Field
+                label="External URL"
+                optional
+                error={errors.external_url?.message}
+                help={{
+                  label: 'About the external URL',
+                  content:
+                    'The address of this Temps instance. Deployed apps are given it as TEMPS_API_URL and send their telemetry and error reports to it, so it must be reachable from inside a container: use this machine’s domain or LAN address, not localhost. Also used for OAuth callbacks, webhooks and external integrations.',
+                }}
+              >
+                {(fieldProps) => (
+                  <Input
+                    {...fieldProps}
+                    type="url"
+                    placeholder="https://your-domain.com"
+                    {...register('external_url', {
+                      validate: (value) => {
+                        if (!value) return true // optional
+                        const trimmed = value.trim()
+                        if (!trimmed) return true
+                        if (
+                          !trimmed.startsWith('http://') &&
+                          !trimmed.startsWith('https://')
+                        )
+                          return 'Must start with http:// or https://'
+                        if (trimmed.includes('#') || trimmed.includes('?'))
+                          return 'Must not contain # or ? characters'
+                        try {
+                          new URL(trimmed)
+                        } catch {
+                          return 'Must be a valid URL'
+                        }
+                        return true
+                      },
+                    })}
+                  />
+                )}
+              </Field>
+              <ControlPlaneReachSummary />
+            </div>
 
             <div id="public-ingress" className="scroll-mt-24">
               <Field
@@ -340,7 +341,7 @@ export function Settings() {
             </div>
 
             <div className="space-y-2">
-              <Label htmlFor="preview-domain">Preview Domain</Label>
+              <Label htmlFor="preview-domain">Preview domain</Label>
               <Input
                 id="preview-domain"
                 type="text"
@@ -457,7 +458,7 @@ export function Settings() {
           </h2>
           <div className="min-w-0 space-y-5">
             <div className="space-y-2">
-              <Label htmlFor="letsencrypt-email">Contact Email</Label>
+              <Label htmlFor="letsencrypt-email">Contact email</Label>
               <Input
                 id="letsencrypt-email"
                 type="email"
@@ -557,7 +558,7 @@ export function Settings() {
               <div className="flex items-center justify-between">
                 <div className="space-y-0.5">
                   <Label htmlFor="screenshots-enabled">
-                    Enable Screenshots
+                    Enable screenshots
                   </Label>
                   <p className="text-sm text-muted-foreground">
                     Generate screenshots of deployments for previews
@@ -591,14 +592,16 @@ export function Settings() {
                       </SelectTrigger>
                       <SelectContent>
                         <SelectItem value="local">
-                          Local Screenshot Service
+                          Local screenshot service
                         </SelectItem>
                         <SelectItem value="external">
-                          External Screenshot API
+                          External screenshot API
                         </SelectItem>
                       </SelectContent>
                     </Select>
                   </div>
+
+                  {screenshots.provider === 'local' && <LocalScreenshotNote />}
 
                   {screenshots.provider === 'external' && (
                     <div className="space-y-2">
@@ -684,32 +687,7 @@ export function Settings() {
           'Contact email': errors.letsencrypt?.email?.message,
         }}
       />
-      <div className="sticky bottom-0 bg-background border-t pt-4 pb-2">
-        <div className="flex flex-col gap-2 sm:flex-row sm:justify-between sm:items-center">
-          <p className="text-sm text-muted-foreground">
-            {isDirty ? 'You have unsaved changes' : 'All changes saved'}
-          </p>
-          <Button
-            type="submit"
-            busy={isSubmitting}
-            busyLabel="Saving…"
-            disabled={!isDirty && !isSubmitting}
-            className="w-full sm:w-auto"
-          >
-            {isSubmitting ? (
-              <>
-                <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-                Saving...
-              </>
-            ) : (
-              <>
-                <Save className="mr-2 h-4 w-4" />
-                Save Changes
-              </>
-            )}
-          </Button>
-        </div>
-      </div>
+      <SaveRow sticky dirty={isDirty} saving={isSubmitting} />
     </form>
   )
 }

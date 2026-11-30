@@ -4,6 +4,23 @@
 
 Apply [the CLI runtime and safety contract](../cli-runtime.md) before executing a command. Runtime `--help` is authoritative.
 
+## Contents
+
+- [`nodes capability`](#nodes-capability)
+- [`nodes mesh`](#nodes-mesh)
+- [`nodes pair`](#nodes-pair)
+- [`nodes ssh`](#nodes-ssh)
+- [`nodes resources`](#nodes-resources)
+- [`nodes state-status`](#nodes-state-status)
+- [`nodes show`](#nodes-show)
+- [`nodes containers`](#nodes-containers)
+- [`nodes drain`](#nodes-drain)
+- [`nodes undrain`](#nodes-undrain)
+- [`nodes remove`](#nodes-remove-alias-rm)
+- [`nodes build-limits`](#nodes-build-limits)
+- [`nodes public-ingress`](#nodes-public-ingress)
+- [`nodes workload-mode`](#nodes-workload-mode)
+
 ## `nodes`
 
 Worker nodes and workload placement
@@ -14,6 +31,16 @@ Worker nodes and workload placement
 - `mesh` - WireGuard mesh: lets nodes that only share the internet with the control plane join it, encrypted. Shows whether it is on and how each node is connected
 - `pair` - Pair nodes this control plane dials: for a control plane nodes cannot reach (a laptop, a server behind NAT). Lists recent pairings and their progress
 - `ssh` - Add servers over SSH: the control plane logs in, installs temps if needed, pairs the server and starts its agent. Lists recent ones and their progress
+- `resources` - What the scheduler keeps for the OS and Temps on a node, and whether a placement that does not fit the remaining capacity is refused
+- `state-status` - Show the workload plane's desired-state stream: whether it runs here, its lag and counters
+- `show` - Show one node: status, addresses, labels and capacity
+- `containers` - List the containers running on a node
+- `drain` - Stop scheduling on a node and move its replicas elsewhere (redeploys the affected environments)
+- `undrain` - Let a drained node accept new deployments again
+- `remove` (`rm`) - Remove a drained node from the cluster and from every placement that targets it
+- `build-limits` - Show a worker node's build limits, or change them with flags
+- `public-ingress` - Show or change whether a node serves public HTTP(S) traffic itself, and on which ports and addresses
+- `workload-mode` - Show an environment's workload mode, or set it (legacy, shadow, enforce); operator-only
 
 ### `nodes capability`
 
@@ -37,13 +64,14 @@ WireGuard mesh: lets nodes that only share the internet with the control plane j
 
 **Subcommands:**
 
-- `enable` - Turn the WireGuard mesh on. The control plane and every agent move onto it within a minute; it cannot be turned off again
+- `enable` - Turn the WireGuard mesh on. The control plane and every agent move onto it within a minute; it can be turned off again only while no node is on it
+- `disable` - Turn the WireGuard mesh off. Refused, with the reason, while a node is on it, a pairing is in progress or the cluster network runs over it. The control plane stops tending its end; the interface itself goes away when `temps serve` restarts
 - `hub` - Mesh hub: a member that relays between members that cannot reach each other (two nodes behind NAT). Shows the hub and every pair it carries
 - `doctor` - Check the mesh from the control plane: its end, every node link and every pairing in progress, each failure with what fixes it. Exits 1 when a check fails. For a node's own end, run `temps doctor mesh` on it
 
 #### `nodes mesh enable`
 
-Turn the WireGuard mesh on. The control plane and every agent move onto it within a minute; it cannot be turned off again
+Turn the WireGuard mesh on. The control plane and every agent move onto it within a minute; it can be turned off again only while no node is on it
 
 **Options:**
 
@@ -52,6 +80,17 @@ Turn the WireGuard mesh on. The control plane and every agent move onto it withi
 | `--cidr <cidr>` | Mesh address pool (private IPv4, clear of the compute pool) | - | No |
 | `--port <port>` | UDP port every node must accept from the others | - | No |
 | `--node-api-port <port>` | TCP port nodes reach this control plane on over the mesh (default: the mesh port) | - | No |
+| `-y, --yes` | Skip the confirmation prompt (for automation) | - | No |
+| `--json` | Output in JSON format | - | No |
+
+#### `nodes mesh disable`
+
+Turn the WireGuard mesh off. Refused, with the reason, while a node is on it, a pairing is in progress or the cluster network runs over it. The control plane stops tending its end; the interface itself goes away when `temps serve` restarts
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
 | `-y, --yes` | Skip the confirmation prompt (for automation) | - | No |
 | `--json` | Output in JSON format | - | No |
 
@@ -73,6 +112,8 @@ Mesh hub: a member that relays between members that cannot reach each other (two
 ##### `nodes mesh hub set`
 
 Make <member> the hub: control-plane, or a node name. Pairs that never connect move onto it within a few minutes. The hub can read the traffic it relays: pick your own machine
+
+**Usage:** `nodes mesh hub set <member> [options]`
 
 **Options:**
 
@@ -133,6 +174,8 @@ Start pairing the node at --address. Prints the one command to run on it; the co
 
 Cancel a pending pairing: its command stops working and its address is released
 
+**Usage:** `nodes pair cancel <id> [options]`
+
 **Options:**
 
 | Flag | Description | Default | Required |
@@ -148,6 +191,8 @@ Add servers over SSH: the control plane logs in, installs temps if needed, pairs
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
+| `--page <n>` | Page to show (default 1) | - | No |
+| `--per-page <n>` | Servers per page (default 20, max 100) | - | No |
 | `--json` | Output in JSON format | - | No |
 
 **Subcommands:**
@@ -193,8 +238,171 @@ Read the SSH host key of the server at --host, to verify it before `nodes ssh ad
 
 Show one enrollment: its progress and the log with the server output
 
+**Usage:** `nodes ssh show <id> [options]`
+
 **Options:**
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+### `nodes resources`
+
+What the scheduler keeps for the OS and Temps on a node, and whether a placement that does not fit the remaining capacity is refused
+
+**Subcommands:**
+
+- `show` - Show a node's reservation and resource policy (node id; 0 or "control-plane" for the control plane)
+- `set` - Change a node's resource policy or reservation. Giving only one of --reserve-cpu and --reserve-memory keeps the node's current value for the other
+
+#### `nodes resources show`
+
+Show a node's reservation and resource policy (node id; 0 or "control-plane" for the control plane)
+
+**Usage:** `nodes resources show <node> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+#### `nodes resources set`
+
+Change a node's resource policy or reservation. Giving only one of --reserve-cpu and --reserve-memory keeps the node's current value for the other
+
+**Usage:** `nodes resources set <node> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--policy <policy>` | best_effort (reservations not checked) or enforced (placements that do not fit are refused) | - | No |
+| `--reserve-cpu <millis>` | CPU kept for the OS and Temps, in millicores (1000 = one core) | - | No |
+| `--reserve-memory <mb>` | Memory kept for the OS and Temps, in MB | - | No |
+| `--reset-reserved` | Go back to the default reservation for the node's role | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `nodes state-status`
+
+Show the workload plane's desired-state stream: whether it runs here, its lag and counters
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+### `nodes show`
+
+Show one node: status, addresses, labels and capacity
+
+**Usage:** `nodes show <node-id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+### `nodes containers`
+
+List the containers running on a node
+
+**Usage:** `nodes containers <node-id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+### `nodes drain`
+
+Stop scheduling on a node and move its replicas elsewhere (redeploys the affected environments)
+
+**Usage:** `nodes drain <node-id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--status` | Only show drain progress | - | No |
+| `-y, --yes` | Do not ask for confirmation | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `nodes undrain`
+
+Let a drained node accept new deployments again
+
+**Usage:** `nodes undrain <node-id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+### `nodes remove` (alias: `rm`)
+
+Remove a drained node from the cluster and from every placement that targets it
+
+**Usage:** `nodes remove <node-id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--force` | Remove even if the node is not drained (its containers are not moved first) | - | No |
+| `-y, --yes` | Do not ask for confirmation | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `nodes build-limits`
+
+Show a worker node's build limits, or change them with flags
+
+**Usage:** `nodes build-limits <node-id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--timeout <seconds>` | Longest a build may run | - | No |
+| `--concurrency <n>` | Builds that may run at once | - | No |
+| `--queue-wait <seconds>` | Longest a build may wait for a slot | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `nodes public-ingress`
+
+Show or change whether a node serves public HTTP(S) traffic itself, and on which ports and addresses
+
+**Usage:** `nodes public-ingress <node-id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--enable` | Serve public traffic on this node | - | No |
+| `--disable` | Stop serving public traffic on this node | - | No |
+| `--http-port <port>` | HTTP port to listen on | - | No |
+| `--https-port <port>` | HTTPS port to listen on | - | No |
+| `--listen-address <addr>` | Local address to bind ("" for automatic) | - | No |
+| `--public-address <addr>` | Address DNS points at ("" for the listen address) | - | No |
+| `--lease <duration>` | How long it keeps serving without the control plane: 5m to 30d, or default (7d) | - | No |
+| `--toggle-only` | Only flip enabled with --enable/--disable, without saving ports or addresses | - | No |
+| `--check` | Check from the control plane that the node answers on its public address | - | No |
+| `-y, --yes` | Do not ask before disabling | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `nodes workload-mode`
+
+Show an environment's workload mode, or set it (legacy, shadow, enforce); operator-only
+
+**Usage:** `nodes workload-mode <environment-id> [mode] [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-y, --yes` | Do not ask before changing it | - | No |
 | `--json` | Output in JSON format | - | No |

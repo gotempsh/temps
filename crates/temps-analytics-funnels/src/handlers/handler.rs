@@ -7,19 +7,54 @@ use axum::{
     response::{IntoResponse, Json},
 };
 use std::sync::Arc;
-use temps_auth::RequireAuth;
-use temps_auth::{permission_guard, project_access_guard};
+use temps_authz::RequireAuth;
+use temps_authz::{permission_guard, project_access_guard, project_scope_guard};
+use temps_core::PageQuery;
 
 use super::types::{
-    AppState, CreateFunnelRequest, CreateFunnelResponse, CreateFunnelStep, EventType,
-    EventTypesResponse, FunnelMetricsResponse, FunnelResponse, GetFunnelMetricsQuery,
-    GetUniqueEventsQuery, StepConversionResponse,
+    AppState, CreateFunnelRequest, CreateFunnelStep, EventType, EventTypesResponse, FunnelList,
+    FunnelMessageResponse, FunnelMetricsResponse, FunnelResponse, FunnelStepResponse,
+    GetFunnelMetricsQuery, GetUniqueEventsQuery, StepConversionResponse,
 };
 use crate::services::{
     CreateFunnelRequest as ServiceCreateFunnelRequest, CreateFunnelStep as ServiceCreateFunnelStep,
-    FunnelFilter,
+    FunnelError, FunnelFilter,
 };
-use temps_core::problemdetails::Problem;
+use temps_core::problemdetails::{self, Problem};
+
+/// 404 when the funnel isn't there, so a client can tell "doesn't exist"
+/// from "Temps is broken" (500).
+impl From<FunnelError> for Problem {
+    fn from(error: FunnelError) -> Self {
+        match error {
+            FunnelError::NotFound { .. } => problemdetails::new(StatusCode::NOT_FOUND)
+                .with_title("Funnel Not Found")
+                .with_detail(error.to_string()),
+            FunnelError::Database(ref source) => {
+                tracing::error!(error = %source, "funnels: database failure");
+                problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
+                    .with_title("Funnel Operation Failed")
+                    .with_detail(error.to_string())
+            }
+        }
+    }
+}
+
+/// Map an HTTP funnel definition to the service request.
+fn service_request(request: CreateFunnelRequest) -> ServiceCreateFunnelRequest {
+    ServiceCreateFunnelRequest {
+        name: request.name,
+        description: request.description,
+        steps: request
+            .steps
+            .into_iter()
+            .map(|step| ServiceCreateFunnelStep {
+                event_name: step.event_name,
+                event_filter: step.event_filter,
+            })
+            .collect(),
+    }
+}
 
 /// Create a new funnel
 #[utoipa::path(
@@ -30,9 +65,10 @@ use temps_core::problemdetails::Problem;
     ),
     request_body = CreateFunnelRequest,
     responses(
-        (status = 201, description = "Funnel created successfully", body = CreateFunnelResponse),
+        (status = 201, description = "Funnel created; the body is the funnel with its steps", body = FunnelResponse),
         (status = 400, description = "Bad request"),
         (status = 401, description = "Unauthorized"),
+        (status = 403, description = "Insufficient permissions"),
         (status = 500, description = "Internal server error")
     ),
     tag = "Funnels",
@@ -47,40 +83,56 @@ pub async fn create_funnel(
     Json(request): Json<CreateFunnelRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, FunnelWrite);
+    project_scope_guard!(auth, project_id);
     project_access_guard!(auth, project_id, state.project_access_checker);
-    // Map HTTP request to service request
-    let service_request = ServiceCreateFunnelRequest {
-        name: request.name,
-        description: request.description,
-        steps: request
-            .steps
-            .into_iter()
-            .map(|step| ServiceCreateFunnelStep {
-                event_name: step.event_name,
-                event_filter: step.event_filter,
-            })
-            .collect(),
-    };
 
-    match state
+    let funnel_id = state
         .funnel_service
-        .create_funnel(project_id, service_request)
+        .create_funnel(project_id, service_request(request))
         .await
-    {
-        Ok(funnel_id) => Ok((
-            StatusCode::CREATED,
-            Json(CreateFunnelResponse {
-                funnel_id,
-                message: "Funnel created successfully".to_string(),
-            }),
-        )),
-        Err(e) => Err(temps_core::error_builder::ErrorBuilder::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-        )
-        .title("Failed to create funnel")
-        .detail(format!("Error creating funnel: {}", e))
-        .build()),
-    }
+        .map_err(Problem::from)?;
+    let funnel = state
+        .funnel_service
+        .get_funnel(project_id, funnel_id)
+        .await
+        .map_err(Problem::from)?;
+    Ok((StatusCode::CREATED, Json(FunnelResponse::from(funnel))))
+}
+
+/// Get one funnel with its steps
+#[utoipa::path(
+    get,
+    path = "/projects/{project_id}/funnels/{funnel_id}",
+    params(
+        ("project_id" = i32, Path, description = "Project ID"),
+        ("funnel_id" = i32, Path, description = "Funnel ID")
+    ),
+    responses(
+        (status = 200, description = "The funnel with its steps", body = FunnelResponse),
+        (status = 401, description = "Unauthorized"),
+        (status = 403, description = "Insufficient permissions"),
+        (status = 404, description = "No active funnel with this ID in the project"),
+        (status = 500, description = "Internal server error")
+    ),
+    tag = "Funnels",
+    security(
+        ("bearer_auth" = [])
+    )
+)]
+pub async fn get_funnel(
+    RequireAuth(auth): RequireAuth,
+    State(state): State<Arc<AppState>>,
+    Path((project_id, funnel_id)): Path<(i32, i32)>,
+) -> Result<Json<FunnelResponse>, Problem> {
+    permission_guard!(auth, FunnelRead);
+    project_scope_guard!(auth, project_id);
+    project_access_guard!(auth, project_id, state.project_access_checker);
+    let funnel = state
+        .funnel_service
+        .get_funnel(project_id, funnel_id)
+        .await
+        .map_err(Problem::from)?;
+    Ok(Json(FunnelResponse::from(funnel)))
 }
 
 /// Get funnel metrics
@@ -154,34 +206,29 @@ pub async fn get_funnel_metrics(
             };
             Ok(Json(response))
         }
-        Err(e) => {
-            let (_status, title) = match e {
-                sea_orm::DbErr::RecordNotFound(_) => (StatusCode::NOT_FOUND, "Funnel not found"),
-                _ => (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "Failed to get funnel metrics",
-                ),
-            };
-            Err(
-                temps_core::error_builder::ErrorBuilder::new(StatusCode::INTERNAL_SERVER_ERROR)
-                    .title(title)
-                    .detail(format!("Error retrieving funnel metrics: {}", e))
-                    .build(),
-            )
+        // The metrics query reports a funnel it cannot find as
+        // `RecordNotFound`; this handler knows which one it asked for.
+        Err(sea_orm::DbErr::RecordNotFound(_)) => Err(FunnelError::NotFound {
+            project_id,
+            funnel_id,
         }
+        .into()),
+        Err(e) => Err(FunnelError::Database(e).into()),
     }
 }
 
-/// List all funnels for a project
+/// List a project's active funnels, newest first, with their steps
 #[utoipa::path(
     get,
     path = "/projects/{project_id}/funnels",
     params(
-        ("project_id" = i32, Path, description = "Project ID")
+        ("project_id" = i32, Path, description = "Project ID"),
+        PageQuery
     ),
     responses(
-        (status = 200, description = "Funnels retrieved successfully", body = Vec<FunnelResponse>),
+        (status = 200, description = "One page of funnels, newest first", body = FunnelList),
         (status = 401, description = "Unauthorized"),
+        (status = 403, description = "Insufficient permissions"),
         (status = 500, description = "Internal server error")
     ),
     tag = "Funnels",
@@ -193,35 +240,26 @@ pub async fn list_funnels(
     RequireAuth(auth): RequireAuth,
     State(state): State<Arc<AppState>>,
     Path(project_id): Path<i32>,
-) -> Result<Json<Vec<FunnelResponse>>, Problem> {
+    Query(page): Query<PageQuery>,
+) -> Result<Json<FunnelList>, Problem> {
     permission_guard!(auth, FunnelRead);
+    project_scope_guard!(auth, project_id);
     project_access_guard!(auth, project_id, state.project_access_checker);
-    match state.funnel_service.list_funnels(project_id).await {
-        Ok(funnels) => {
-            let funnel_responses: Vec<FunnelResponse> = funnels
-                .into_iter()
-                .map(|funnel| FunnelResponse {
-                    id: funnel.id,
-                    name: funnel.name,
-                    description: funnel.description,
-                    is_active: funnel.is_active,
-                    created_at: funnel.created_at.to_string(),
-                    updated_at: funnel.updated_at.to_string(),
-                })
-                .collect();
-
-            Ok(Json(funnel_responses))
-        }
-        Err(e) => Err(temps_core::error_builder::ErrorBuilder::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-        )
-        .title("Failed to retrieve funnels")
-        .detail(format!("Error retrieving funnels: {}", e))
-        .build()),
-    }
+    let (funnels, total) = state
+        .funnel_service
+        .list_funnel_page(project_id, page)
+        .await
+        .map_err(Problem::from)?;
+    Ok(Json(FunnelList::new(
+        funnels.into_iter().map(FunnelResponse::from).collect(),
+        total,
+        page,
+    )))
 }
 
 /// Update a funnel
+///
+/// Replaces the funnel's name, description and steps.
 #[utoipa::path(
     put,
     path = "/projects/{project_id}/funnels/{funnel_id}",
@@ -231,9 +269,10 @@ pub async fn list_funnels(
     ),
     request_body = CreateFunnelRequest,
     responses(
-        (status = 200, description = "Funnel updated successfully"),
+        (status = 200, description = "Funnel updated; the body is the funnel with its steps", body = FunnelResponse),
         (status = 400, description = "Bad request"),
         (status = 401, description = "Unauthorized"),
+        (status = 403, description = "Insufficient permissions"),
         (status = 404, description = "Funnel not found"),
         (status = 500, description = "Internal server error")
     ),
@@ -247,44 +286,21 @@ pub async fn update_funnel(
     State(state): State<Arc<AppState>>,
     Path((project_id, funnel_id)): Path<(i32, i32)>,
     Json(request): Json<CreateFunnelRequest>,
-) -> Result<Json<serde_json::Value>, Problem> {
+) -> Result<Json<FunnelResponse>, Problem> {
     permission_guard!(auth, FunnelWrite);
+    project_scope_guard!(auth, project_id);
     project_access_guard!(auth, project_id, state.project_access_checker);
-    // Map HTTP request to service request
-    let service_request = ServiceCreateFunnelRequest {
-        name: request.name,
-        description: request.description,
-        steps: request
-            .steps
-            .into_iter()
-            .map(|step| ServiceCreateFunnelStep {
-                event_name: step.event_name,
-                event_filter: step.event_filter,
-            })
-            .collect(),
-    };
-
-    match state
+    state
         .funnel_service
-        .update_funnel(project_id, funnel_id, service_request)
+        .update_funnel(project_id, funnel_id, service_request(request))
         .await
-    {
-        Ok(_) => Ok(Json(serde_json::json!({
-            "message": "Funnel updated successfully"
-        }))),
-        Err(e) => {
-            let (_status, title) = match e {
-                sea_orm::DbErr::RecordNotFound(_) => (StatusCode::NOT_FOUND, "Funnel not found"),
-                _ => (StatusCode::INTERNAL_SERVER_ERROR, "Failed to update funnel"),
-            };
-            Err(
-                temps_core::error_builder::ErrorBuilder::new(StatusCode::INTERNAL_SERVER_ERROR)
-                    .title(title)
-                    .detail(format!("Error updating funnel: {}", e))
-                    .build(),
-            )
-        }
-    }
+        .map_err(Problem::from)?;
+    let funnel = state
+        .funnel_service
+        .get_funnel(project_id, funnel_id)
+        .await
+        .map_err(Problem::from)?;
+    Ok(Json(FunnelResponse::from(funnel)))
 }
 
 /// Delete a funnel
@@ -296,8 +312,9 @@ pub async fn update_funnel(
         ("funnel_id" = i32, Path, description = "Funnel ID")
     ),
     responses(
-        (status = 200, description = "Funnel deleted successfully"),
+        (status = 200, description = "Funnel deleted successfully", body = FunnelMessageResponse),
         (status = 401, description = "Unauthorized"),
+        (status = 403, description = "Insufficient permissions"),
         (status = 404, description = "Funnel not found"),
         (status = 500, description = "Internal server error")
     ),
@@ -310,29 +327,19 @@ pub async fn delete_funnel(
     RequireAuth(auth): RequireAuth,
     State(state): State<Arc<AppState>>,
     Path((project_id, funnel_id)): Path<(i32, i32)>,
-) -> Result<Json<serde_json::Value>, Problem> {
+) -> Result<Json<FunnelMessageResponse>, Problem> {
     permission_guard!(auth, FunnelWrite);
+    project_scope_guard!(auth, project_id);
     project_access_guard!(auth, project_id, state.project_access_checker);
     match state
         .funnel_service
         .delete_funnel(project_id, funnel_id)
         .await
     {
-        Ok(_) => Ok(Json(serde_json::json!({
-            "message": "Funnel deleted successfully"
-        }))),
-        Err(e) => {
-            let (_status, title) = match e {
-                sea_orm::DbErr::RecordNotFound(_) => (StatusCode::NOT_FOUND, "Funnel not found"),
-                _ => (StatusCode::INTERNAL_SERVER_ERROR, "Failed to delete funnel"),
-            };
-            Err(
-                temps_core::error_builder::ErrorBuilder::new(StatusCode::INTERNAL_SERVER_ERROR)
-                    .title(title)
-                    .detail(format!("Error deleting funnel: {}", e))
-                    .build(),
-            )
-        }
+        Ok(_) => Ok(Json(FunnelMessageResponse {
+            message: "Funnel deleted successfully".to_string(),
+        })),
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -498,13 +505,16 @@ pub async fn preview_funnel_metrics(
         preview_funnel_metrics,
         get_unique_events,
         list_funnels,
+        get_funnel,
         update_funnel,
         delete_funnel
     ),
     components(
         schemas(
             FunnelResponse,
-            CreateFunnelResponse,
+            FunnelStepResponse,
+            FunnelList,
+            FunnelMessageResponse,
             CreateFunnelRequest,
             CreateFunnelStep,
             FunnelMetricsResponse,
@@ -522,7 +532,7 @@ pub async fn preview_funnel_metrics(
 pub struct FunnelApiDoc;
 
 pub fn configure_routes() -> axum::Router<Arc<super::types::AppState>> {
-    use axum::routing::{delete, get, post, put};
+    use axum::routing::{get, post};
 
     axum::Router::new()
         .route("/projects/{project_id}/funnels", post(create_funnel))
@@ -537,14 +547,403 @@ pub fn configure_routes() -> axum::Router<Arc<super::types::AppState>> {
         )
         .route(
             "/projects/{project_id}/funnels/{funnel_id}",
-            put(update_funnel),
-        )
-        .route(
-            "/projects/{project_id}/funnels/{funnel_id}",
-            delete(delete_funnel),
+            get(get_funnel).put(update_funnel).delete(delete_funnel),
         )
         .route(
             "/projects/{project_id}/funnels/{funnel_id}/metrics",
             get(get_funnel_metrics),
         )
+}
+
+#[cfg(test)]
+mod funnel_handler_tests {
+    use super::*;
+    use crate::services::FunnelService;
+    use sea_orm::{DatabaseBackend, MockDatabase, MockExecResult};
+    use temps_authz::context::AuthContext;
+    use temps_authz::permissions::{Permission, Role};
+    use temps_entities::{funnel_steps, funnels, users};
+    use tower::ServiceExt;
+    use utoipa::OpenApi;
+
+    fn user() -> users::Model {
+        let now = chrono::Utc::now();
+        users::Model {
+            id: 1,
+            name: "Test User".to_string(),
+            email: "test@example.com".to_string(),
+            password_hash: None,
+            email_verified: true,
+            email_verification_token: None,
+            email_verification_expires: None,
+            password_reset_token: None,
+            password_reset_expires: None,
+            must_change_password: false,
+            deleted_at: None,
+            mfa_secret: None,
+            mfa_enabled: false,
+            mfa_recovery_codes: None,
+            oidc_subject: None,
+            oidc_provider_id: None,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    fn admin() -> AuthContext {
+        AuthContext::new_session(user(), Role::Admin)
+    }
+
+    /// An API key that can do everything with funnels except `granted`'s
+    /// complement: it holds only the listed permissions.
+    fn api_key(granted: Vec<Permission>) -> AuthContext {
+        AuthContext::new_api_key(user(), None, Some(granted), "ci".to_string(), 3)
+    }
+
+    fn funnel() -> funnels::Model {
+        let now = chrono::Utc::now();
+        funnels::Model {
+            id: 2,
+            project_id: 1,
+            name: "Checkout".to_string(),
+            description: None,
+            is_active: true,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    fn step(order: i32, filter: Option<&str>) -> funnel_steps::Model {
+        funnel_steps::Model {
+            id: 10 + order,
+            funnel_id: 2,
+            step_order: order,
+            event_name: format!("step_{order}"),
+            event_filter: filter.map(str::to_string),
+            created_at: chrono::Utc::now(),
+        }
+    }
+
+    fn state(db: MockDatabase) -> Arc<AppState> {
+        Arc::new(AppState {
+            funnel_service: Arc::new(FunnelService::new(Arc::new(db.into_connection()))),
+            project_access_checker: None,
+        })
+    }
+
+    fn empty_state() -> Arc<AppState> {
+        state(MockDatabase::new(DatabaseBackend::Postgres))
+    }
+
+    /// A database that finds the funnel and its two steps.
+    fn db_with_funnel() -> MockDatabase {
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([[funnel()]])
+            .append_query_results([[step(1, None), step(2, Some(r#"{"pathname":"/thanks"}"#))]])
+    }
+
+    async fn body_json(response: axum::response::Response) -> serde_json::Value {
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .expect("the response body is buffered");
+        serde_json::from_slice(&bytes).expect("the response body is JSON")
+    }
+
+    fn request(
+        method: &str,
+        uri: &str,
+        auth: Option<AuthContext>,
+    ) -> axum::http::Request<axum::body::Body> {
+        let mut request = axum::http::Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                r#"{"name":"Checkout","steps":[{"event_name":"step_1"}]}"#,
+            ))
+            .expect("a valid request");
+        if let Some(auth) = auth {
+            request.extensions_mut().insert(auth);
+        }
+        request
+    }
+
+    #[test]
+    fn a_missing_funnel_is_a_404_naming_the_ids_and_a_database_failure_a_500() {
+        let missing = Problem::from(FunnelError::NotFound {
+            project_id: 1,
+            funnel_id: 9,
+        });
+        assert_eq!(missing.status_code, StatusCode::NOT_FOUND);
+        assert_eq!(missing.body["title"], "Funnel Not Found");
+        assert_eq!(missing.body["detail"], "Funnel 9 not found in project 1");
+
+        let broken = Problem::from(FunnelError::Database(sea_orm::DbErr::Custom(
+            "connection lost".to_string(),
+        )));
+        assert_eq!(broken.status_code, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(broken.body["title"], "Funnel Operation Failed");
+    }
+
+    #[tokio::test]
+    async fn every_funnel_endpoint_requires_authentication() {
+        let router = configure_routes().with_state(empty_state());
+        for (method, uri) in [
+            ("GET", "/projects/1/funnels"),
+            ("POST", "/projects/1/funnels"),
+            ("GET", "/projects/1/funnels/2"),
+            ("PUT", "/projects/1/funnels/2"),
+            ("DELETE", "/projects/1/funnels/2"),
+        ] {
+            let response = router
+                .clone()
+                .oneshot(request(method, uri, None))
+                .await
+                .expect("the router answers");
+            assert_eq!(
+                response.status(),
+                StatusCode::UNAUTHORIZED,
+                "{method} {uri}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn get_funnel_returns_the_funnel_with_its_steps() {
+        let router = configure_routes().with_state(state(db_with_funnel()));
+        let response = router
+            .oneshot(request("GET", "/projects/1/funnels/2", Some(admin())))
+            .await
+            .expect("the router answers");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_json(response).await;
+        assert_eq!(body["id"], 2);
+        assert_eq!(body["project_id"], 1);
+        assert!(
+            body["created_at"]
+                .as_str()
+                .is_some_and(|t| t.ends_with('Z')),
+            "timestamps are ISO 8601 in UTC: {body}"
+        );
+        assert_eq!(
+            body["steps"],
+            serde_json::json!([
+                {"id": 11, "order": 1, "event_name": "step_1", "event_filter": []},
+                {"id": 12, "order": 2, "event_name": "step_2",
+                 "event_filter": [{"type": "page_path", "value": "/thanks"}]}
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn get_funnel_is_a_404_problem_naming_the_funnel() {
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([Vec::<funnels::Model>::new()]);
+        let router = configure_routes().with_state(state(db));
+        let response = router
+            .oneshot(request("GET", "/projects/1/funnels/99", Some(admin())))
+            .await
+            .expect("the router answers");
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let body = body_json(response).await;
+        assert_eq!(body["title"], "Funnel Not Found");
+        assert_eq!(body["detail"], "Funnel 99 not found in project 1", "{body}");
+    }
+
+    #[tokio::test]
+    async fn reading_a_funnel_takes_funnel_read() {
+        let denied = get_funnel(
+            RequireAuth(api_key(vec![Permission::FunnelWrite])),
+            State(empty_state()),
+            Path((1, 2)),
+        )
+        .await
+        .expect_err("the key lacks funnel:read");
+        assert_eq!(denied.status_code, StatusCode::FORBIDDEN);
+
+        let allowed = get_funnel(
+            RequireAuth(api_key(vec![Permission::FunnelRead])),
+            State(state(db_with_funnel())),
+            Path((1, 2)),
+        )
+        .await
+        .expect("funnel:read is enough");
+        assert_eq!(allowed.0.steps.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_deployment_token_cannot_read_another_projects_funnel() {
+        let token = AuthContext::new_deployment_token(
+            5,
+            None,
+            None,
+            1,
+            "deploy".to_string(),
+            vec![temps_entities::deployment_tokens::DeploymentTokenPermission::FullAccess],
+        );
+        let denied = get_funnel(RequireAuth(token), State(empty_state()), Path((1, 2)))
+            .await
+            .expect_err("the token belongs to project 5");
+        assert_eq!(denied.status_code, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn create_funnel_returns_201_with_the_created_funnel() {
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([[funnel()]]) // INSERT funnel RETURNING
+            .append_query_results([[step(1, None)]]) // INSERT step RETURNING
+            .append_query_results([[funnel()]])
+            .append_query_results([[step(1, None)]]);
+        let router = configure_routes().with_state(state(db));
+        let response = router
+            .oneshot(request("POST", "/projects/1/funnels", Some(admin())))
+            .await
+            .expect("the router answers");
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let body = body_json(response).await;
+        assert_eq!(body["id"], 2);
+        assert_eq!(body["steps"][0]["event_name"], "step_1");
+    }
+
+    #[tokio::test]
+    async fn update_funnel_returns_the_updated_funnel() {
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([[funnel()], [funnel()]]) // find, UPDATE RETURNING
+            .append_exec_results([MockExecResult {
+                last_insert_id: 0,
+                rows_affected: 2,
+            }]) // delete the old steps
+            .append_query_results([[step(1, None)]]) // INSERT step RETURNING
+            .append_query_results([[funnel()]])
+            .append_query_results([[step(1, None)]]);
+        let response = update_funnel(
+            RequireAuth(admin()),
+            State(state(db)),
+            Path((1, 2)),
+            Json(CreateFunnelRequest {
+                name: "Checkout".to_string(),
+                description: None,
+                steps: vec![CreateFunnelStep {
+                    event_name: "step_1".to_string(),
+                    event_filter: Vec::new(),
+                }],
+            }),
+        )
+        .await
+        .expect("the funnel exists");
+        assert_eq!(response.0.id, 2);
+        assert_eq!(response.0.steps.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn writes_take_funnel_write() {
+        let reader = api_key(vec![Permission::FunnelRead]);
+        let denied = update_funnel(
+            RequireAuth(reader.clone()),
+            State(empty_state()),
+            Path((1, 2)),
+            Json(CreateFunnelRequest {
+                name: "Checkout".to_string(),
+                description: None,
+                steps: Vec::new(),
+            }),
+        )
+        .await
+        .expect_err("the key lacks funnel:write");
+        assert_eq!(denied.status_code, StatusCode::FORBIDDEN);
+        let denied = create_funnel(
+            RequireAuth(reader),
+            State(empty_state()),
+            Path(1),
+            Json(CreateFunnelRequest {
+                name: "Checkout".to_string(),
+                description: None,
+                steps: Vec::new(),
+            }),
+        )
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("the key lacks funnel:write"));
+        assert_eq!(denied.status_code, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn the_list_is_a_page_envelope() {
+        let count = std::collections::BTreeMap::from([(
+            "num_items".to_string(),
+            sea_orm::Value::BigInt(Some(41)),
+        )]);
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![count]])
+            .append_query_results([[funnel()]])
+            .append_query_results([[step(1, None)]]);
+        let router = configure_routes().with_state(state(db));
+        let response = router
+            .oneshot(request(
+                "GET",
+                "/projects/1/funnels?page=3&page_size=500",
+                Some(admin()),
+            ))
+            .await
+            .expect("the router answers");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_json(response).await;
+        assert_eq!(body["total"], 41);
+        assert_eq!(body["page"], 3);
+        assert_eq!(body["page_size"], 100, "page_size is clamped to 100");
+        assert_eq!(body["items"][0]["steps"][0]["order"], 1);
+    }
+
+    #[tokio::test]
+    async fn delete_funnel_keeps_its_json_on_the_wire() {
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([[funnel()], [funnel()]]);
+        let response = delete_funnel(RequireAuth(admin()), State(state(db)), Path((1, 2)))
+            .await
+            .expect("the funnel exists");
+        assert_eq!(
+            body_json(response.into_response()).await,
+            serde_json::json!({"message": "Funnel deleted successfully"})
+        );
+    }
+
+    #[test]
+    fn the_spec_documents_the_funnel_bodies() {
+        let doc = serde_json::to_value(FunnelApiDoc::openapi()).expect("the spec serializes");
+        let funnel_ref = "#/components/schemas/FunnelResponse";
+        let item = &doc["paths"]["/projects/{project_id}/funnels/{funnel_id}"];
+        for (method, status) in [("get", "200"), ("put", "200")] {
+            assert_eq!(
+                item[method]["responses"][status]["content"]["application/json"]["schema"]["$ref"],
+                funnel_ref,
+                "{method} returns the funnel"
+            );
+            assert!(
+                item[method]["responses"]["404"].is_object(),
+                "{method} documents 404"
+            );
+        }
+        let collection = &doc["paths"]["/projects/{project_id}/funnels"];
+        assert_eq!(
+            collection["post"]["responses"]["201"]["content"]["application/json"]["schema"]["$ref"],
+            funnel_ref
+        );
+        assert_eq!(
+            collection["get"]["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/FunnelList"
+        );
+        let params: Vec<&str> = collection["get"]["parameters"]
+            .as_array()
+            .expect("the list takes parameters")
+            .iter()
+            .filter_map(|p| p["name"].as_str())
+            .collect();
+        assert!(
+            params.contains(&"page") && params.contains(&"page_size"),
+            "{params:?}"
+        );
+        let created_at =
+            &doc["components"]["schemas"]["FunnelResponse"]["properties"]["created_at"];
+        assert_eq!(created_at["format"], "date-time");
+    }
 }

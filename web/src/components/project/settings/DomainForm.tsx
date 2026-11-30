@@ -31,6 +31,7 @@ import {
 } from '@/components/ui/select'
 import { useSettings } from '@/hooks/useSettings'
 import { reservedHostnameReason } from '@/lib/reservedHostnames'
+import { buildDomainUpdateBody } from './domainUpdateBody'
 import { zodResolver } from '@hookform/resolvers/zod'
 import { useMutation, useQuery } from '@tanstack/react-query'
 import { X } from 'lucide-react'
@@ -178,7 +179,7 @@ export function DomainForm({
           project_id,
           domain_id: initialData.id,
         },
-        body: payload,
+        body: buildDomainUpdateBody(data),
       })
     } else {
       createDomain.mutate({
@@ -318,7 +319,7 @@ export function DomainForm({
             name="serviceName"
             render={({ field }) => (
               <FormItem>
-                <FormLabel>Compose Service</FormLabel>
+                <FormLabel>Compose service</FormLabel>
                 <Select
                   onValueChange={(val) =>
                     field.onChange(val === '_all_' ? '' : val)
@@ -412,8 +413,8 @@ export function DomainForm({
                 )}
               </div>
               <FormDescription>
-                Visitors keep the page they asked for: /pricing?plan=pro on
-                this domain goes to /pricing?plan=pro on the target.
+                Visitors keep the page they asked for: /pricing?plan=pro on this
+                domain goes to /pricing?plan=pro on the target.
               </FormDescription>
             </FormItem>
           )}
@@ -425,7 +426,7 @@ export function DomainForm({
             name="statusCode"
             render={({ field }) => (
               <FormItem>
-                <FormLabel>Redirect Status Code</FormLabel>
+                <FormLabel>Redirect status code</FormLabel>
                 <Select
                   onValueChange={(value) => field.onChange(parseInt(value))}
                   defaultValue={field.value?.toString()}

@@ -31,6 +31,7 @@ import { Input } from '@/components/ui/input'
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
 import { useBreadcrumbs } from '@/contexts/BreadcrumbContext'
+import { PageHeader } from '@/components/layout/PageContainer'
 import { usePageTitle } from '@/hooks/usePageTitle'
 import { cn } from '@/lib/utils'
 import { zodResolver } from '@hookform/resolvers/zod'
@@ -51,7 +52,7 @@ import {
   type SVGProps,
 } from 'react'
 import { useForm } from 'react-hook-form'
-import { useNavigate, useSearchParams } from 'react-router'
+import { Link, useNavigate, useSearchParams } from 'react-router'
 import { toast } from 'sonner'
 import { useUrlSearchText } from '@temps-sdk/ds'
 import { z } from 'zod'
@@ -64,6 +65,7 @@ import {
   DigitalOceanIcon,
   GoogleCloudIcon,
   NamecheapIcon,
+  PowerDnsIcon,
 } from '@/components/icons/DnsProviderIcons'
 
 type DnsProviderType = Exclude<ApiDnsProviderType, 'manual' | 'pebble'>
@@ -151,6 +153,21 @@ const azureFormSchema = z.object({
 
 type AzureFormData = z.infer<typeof azureFormSchema>
 
+// PowerDNS form schema
+const powerdnsFormSchema = z.object({
+  name: z.string().trim().min(1, 'Name is required'),
+  description: z.string().optional(),
+  api_url: z
+    .string()
+    .trim()
+    .min(1, 'API URL is required')
+    .regex(/^https?:\/\/[^\s/]+/i, 'Use an http:// or https:// URL'),
+  api_key: z.string().trim().min(1, 'API key is required'),
+  server_id: z.string().trim().optional(),
+})
+
+type PowerDnsFormData = z.infer<typeof powerdnsFormSchema>
+
 // Provider data
 const PROVIDERS: ProviderInfo[] = [
   {
@@ -196,6 +213,21 @@ const PROVIDERS: ProviderInfo[] = [
     keywords: ['digitalocean', 'digital ocean', 'do'],
   },
   {
+    type: 'powerdns',
+    name: 'PowerDNS',
+    description: 'Self-hosted PowerDNS Authoritative Server',
+    icon: PowerDnsIcon,
+    keywords: [
+      'powerdns',
+      'pdns',
+      'self-hosted',
+      'selfhosted',
+      'authoritative',
+      'on-premise',
+      'private',
+    ],
+  },
+  {
     type: 'namecheap',
     name: 'Namecheap',
     description: 'Domain registrar & DNS',
@@ -208,8 +240,8 @@ const PROVIDERS: ProviderInfo[] = [
 type WizardStep = 'provider' | 'info' | 'credentials'
 
 const STEPS: { id: WizardStep; label: string }[] = [
-  { id: 'provider', label: 'Select Provider' },
-  { id: 'info', label: 'Basic Information' },
+  { id: 'provider', label: 'Select provider' },
+  { id: 'info', label: 'Basic information' },
   { id: 'credentials', label: 'Credentials' },
 ]
 
@@ -422,6 +454,17 @@ export function AddDnsProvider() {
     },
   })
 
+  const powerdnsForm = useForm<PowerDnsFormData>({
+    resolver: zodResolver(powerdnsFormSchema),
+    defaultValues: {
+      name: '',
+      description: '',
+      api_url: '',
+      api_key: '',
+      server_id: '',
+    },
+  })
+
   const createProviderMut = useMutation({
     mutationFn: async (request: CreateDnsProviderRequest) => {
       return requireDeliveryData(await createProvider({ body: request }))
@@ -450,12 +493,12 @@ export function AddDnsProvider() {
 
   useEffect(() => {
     setBreadcrumbs([
-      { label: 'DNS Providers', href: '/dns-providers' },
-      { label: 'Add Provider' },
+      { label: 'DNS providers', href: '/dns-providers' },
+      { label: 'Add provider' },
     ])
   }, [setBreadcrumbs])
 
-  usePageTitle('Add DNS Provider')
+  usePageTitle('Add DNS provider')
 
   const handleProviderSelect = (type: DnsProviderType) => {
     setProviderType(type)
@@ -493,6 +536,9 @@ export function AddDnsProvider() {
           break
         case 'azure':
           nameValid = await azureForm.trigger('name')
+          break
+        case 'powerdns':
+          nameValid = await powerdnsForm.trigger('name')
           break
       }
       if (nameValid) {
@@ -622,6 +668,23 @@ export function AddDnsProvider() {
     createProviderMut.mutate(request)
   }
 
+  const onPowerDnsSubmit = (data: PowerDnsFormData) => {
+    setError(null)
+    const credentials: DnsProviderCredentials = {
+      type: 'powerdns',
+      api_url: data.api_url,
+      api_key: data.api_key,
+      server_id: data.server_id || null,
+    }
+    const request: CreateDnsProviderRequest = {
+      name: data.name,
+      provider_type: 'powerdns',
+      description: data.description || null,
+      credentials,
+    }
+    createProviderMut.mutate(request)
+  }
+
   const handleSubmit = () => {
     switch (providerType) {
       case 'cloudflare':
@@ -644,6 +707,9 @@ export function AddDnsProvider() {
         break
       case 'azure':
         azureForm.handleSubmit(onAzureSubmit)()
+        break
+      case 'powerdns':
+        powerdnsForm.handleSubmit(onPowerDnsSubmit)()
         break
     }
   }
@@ -921,6 +987,46 @@ export function AddDnsProvider() {
           </Form>
         )
 
+      case 'powerdns':
+        return (
+          <Form {...powerdnsForm}>
+            <div className="space-y-4">
+              <FormField
+                control={powerdnsForm.control}
+                name="name"
+                render={({ field }) => (
+                  <FormItem>
+                    <FormLabel>Name</FormLabel>
+                    <FormControl>
+                      <Input placeholder="My PowerDNS server" {...field} />
+                    </FormControl>
+                    <FormDescription>
+                      A friendly name to identify this provider
+                    </FormDescription>
+                    <FormMessage />
+                  </FormItem>
+                )}
+              />
+              <FormField
+                control={powerdnsForm.control}
+                name="description"
+                render={({ field }) => (
+                  <FormItem>
+                    <FormLabel>Description (optional)</FormLabel>
+                    <FormControl>
+                      <Textarea
+                        placeholder="Authoritative DNS for internal zones"
+                        {...field}
+                      />
+                    </FormControl>
+                    <FormMessage />
+                  </FormItem>
+                )}
+              />
+            </div>
+          </Form>
+        )
+
       case 'namecheap':
         return (
           <Form {...namecheapForm}>
@@ -981,7 +1087,7 @@ export function AddDnsProvider() {
                 name="api_token"
                 render={({ field }) => (
                   <FormItem>
-                    <FormLabel>API Token</FormLabel>
+                    <FormLabel>API token</FormLabel>
                     <FormControl>
                       <Input
                         type="password"
@@ -1027,7 +1133,7 @@ export function AddDnsProvider() {
                 name="access_key_id"
                 render={({ field }) => (
                   <FormItem>
-                    <FormLabel>Access Key ID</FormLabel>
+                    <FormLabel>Access key ID</FormLabel>
                     <FormControl>
                       <Input placeholder="AKIAIOSFODNN7EXAMPLE" {...field} />
                     </FormControl>
@@ -1041,7 +1147,7 @@ export function AddDnsProvider() {
                 name="secret_access_key"
                 render={({ field }) => (
                   <FormItem>
-                    <FormLabel>Secret Access Key</FormLabel>
+                    <FormLabel>Secret access key</FormLabel>
                     <FormControl>
                       <Input
                         type="password"
@@ -1059,7 +1165,7 @@ export function AddDnsProvider() {
                 name="session_token"
                 render={({ field }) => (
                   <FormItem>
-                    <FormLabel>Session Token (optional)</FormLabel>
+                    <FormLabel>Session token (optional)</FormLabel>
                     <FormControl>
                       <Input
                         type="password"
@@ -1119,7 +1225,7 @@ export function AddDnsProvider() {
                 name="service_account_email"
                 render={({ field }) => (
                   <FormItem>
-                    <FormLabel>Service Account Email</FormLabel>
+                    <FormLabel>Service account email</FormLabel>
                     <FormControl>
                       <Input
                         type="email"
@@ -1137,7 +1243,7 @@ export function AddDnsProvider() {
                 name="private_key"
                 render={({ field }) => (
                   <FormItem>
-                    <FormLabel>Private Key</FormLabel>
+                    <FormLabel>Private key</FormLabel>
                     <FormControl>
                       <Textarea
                         placeholder="-----BEGIN PRIVATE KEY-----&#10;...&#10;-----END PRIVATE KEY-----"
@@ -1186,7 +1292,7 @@ export function AddDnsProvider() {
                 name="client_id"
                 render={({ field }) => (
                   <FormItem>
-                    <FormLabel>Client ID (Application ID)</FormLabel>
+                    <FormLabel>Client ID (application ID)</FormLabel>
                     <FormControl>
                       <Input
                         placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
@@ -1203,7 +1309,7 @@ export function AddDnsProvider() {
                 name="client_secret"
                 render={({ field }) => (
                   <FormItem>
-                    <FormLabel>Client Secret</FormLabel>
+                    <FormLabel>Client secret</FormLabel>
                     <FormControl>
                       <Input
                         type="password"
@@ -1238,7 +1344,7 @@ export function AddDnsProvider() {
                 name="resource_group"
                 render={({ field }) => (
                   <FormItem>
-                    <FormLabel>Resource Group</FormLabel>
+                    <FormLabel>Resource group</FormLabel>
                     <FormControl>
                       <Input placeholder="my-dns-resource-group" {...field} />
                     </FormControl>
@@ -1302,7 +1408,7 @@ export function AddDnsProvider() {
                 name="api_token"
                 render={({ field }) => (
                   <FormItem>
-                    <FormLabel>API Token</FormLabel>
+                    <FormLabel>API token</FormLabel>
                     <FormControl>
                       <Input
                         type="password"
@@ -1322,6 +1428,87 @@ export function AddDnsProvider() {
           </Form>
         )
 
+      case 'powerdns':
+        return (
+          <Form {...powerdnsForm}>
+            <div className="space-y-4">
+              <FormField
+                control={powerdnsForm.control}
+                name="api_url"
+                render={({ field }) => (
+                  <FormItem>
+                    <FormLabel>API URL</FormLabel>
+                    <FormControl>
+                      <Input
+                        placeholder="http://10.0.0.5:8081"
+                        autoComplete="off"
+                        {...field}
+                      />
+                    </FormControl>
+                    <FormDescription>
+                      The PowerDNS webserver address (default port 8081), with
+                      or without <code>/api/v1</code>. The server needs{' '}
+                      <code>api=yes</code>, <code>webserver=yes</code> and{' '}
+                      <code>webserver-allow-from</code> including this
+                      server&apos;s address. A private or loopback address must
+                      first be added to{' '}
+                      <Link
+                        to="/settings/security"
+                        className="underline hover:text-foreground"
+                      >
+                        Trusted private networks
+                      </Link>
+                      .
+                    </FormDescription>
+                    <FormMessage />
+                  </FormItem>
+                )}
+              />
+
+              <FormField
+                control={powerdnsForm.control}
+                name="api_key"
+                render={({ field }) => (
+                  <FormItem>
+                    <FormLabel>API Key</FormLabel>
+                    <FormControl>
+                      <Input
+                        type="password"
+                        autoComplete="off"
+                        placeholder="Value of the api-key setting"
+                        {...field}
+                      />
+                    </FormControl>
+                    <FormDescription>
+                      The <code>api-key</code> from your PowerDNS configuration.
+                      Temps checks access and encrypts the key before saving.
+                    </FormDescription>
+                    <FormMessage />
+                  </FormItem>
+                )}
+              />
+
+              <FormField
+                control={powerdnsForm.control}
+                name="server_id"
+                render={({ field }) => (
+                  <FormItem>
+                    <FormLabel>Server ID (optional)</FormLabel>
+                    <FormControl>
+                      <Input placeholder="localhost" {...field} />
+                    </FormControl>
+                    <FormDescription>
+                      Defaults to <code>localhost</code>, the only server ID a
+                      standard PowerDNS install exposes
+                    </FormDescription>
+                    <FormMessage />
+                  </FormItem>
+                )}
+              />
+            </div>
+          </Form>
+        )
+
       case 'namecheap':
         return (
           <Form {...namecheapForm}>
@@ -1331,7 +1518,7 @@ export function AddDnsProvider() {
                 name="api_user"
                 render={({ field }) => (
                   <FormItem>
-                    <FormLabel>API User</FormLabel>
+                    <FormLabel>API user</FormLabel>
                     <FormControl>
                       <Input placeholder="Your Namecheap username" {...field} />
                     </FormControl>
@@ -1345,7 +1532,7 @@ export function AddDnsProvider() {
                 name="api_key"
                 render={({ field }) => (
                   <FormItem>
-                    <FormLabel>API Key</FormLabel>
+                    <FormLabel>API key</FormLabel>
                     <FormControl>
                       <Input
                         type="password"
@@ -1387,7 +1574,7 @@ export function AddDnsProvider() {
                 render={({ field }) => (
                   <FormItem className="flex flex-row items-center justify-between rounded-lg border p-4">
                     <div className="space-y-0.5">
-                      <FormLabel className="text-base">Sandbox Mode</FormLabel>
+                      <FormLabel className="text-base">Sandbox mode</FormLabel>
                       <FormDescription>
                         Use Namecheap sandbox environment for testing
                       </FormDescription>
@@ -1412,15 +1599,9 @@ export function AddDnsProvider() {
 
   return (
     <div className="flex-1 overflow-auto">
-      <div
-        className={cn(
-          'mx-auto space-y-6 p-4 sm:p-6',
-          currentStep === 'provider' ? 'max-w-5xl' : 'max-w-3xl'
-        )}
-        onKeyDown={handleEnterSubmit}
-      >
+      <div className="space-y-6 p-4 sm:p-6" onKeyDown={handleEnterSubmit}>
         {/* Header */}
-        <div className="flex items-center gap-4">
+        <div className="flex items-start gap-4">
           <Button
             aria-label="Back"
             variant="ghost"
@@ -1429,12 +1610,11 @@ export function AddDnsProvider() {
           >
             <ArrowLeft className="h-4 w-4" />
           </Button>
-          <div>
-            <h1 className="text-2xl font-bold">Add DNS Provider</h1>
-            <p className="text-muted-foreground">
-              Connect a DNS provider for automatic DNS record management
-            </p>
-          </div>
+          <PageHeader
+            className="min-w-0 flex-1"
+            title="Add DNS provider"
+            description="Connect a DNS provider for automatic DNS record management"
+          />
         </div>
 
         {/* Step Indicator */}
@@ -1444,7 +1624,7 @@ export function AddDnsProvider() {
         {currentStep === 'provider' && (
           <Card>
             <CardHeader>
-              <CardTitle>Select Provider</CardTitle>
+              <CardTitle>Select provider</CardTitle>
               <CardDescription>
                 Choose your DNS provider to get started
               </CardDescription>
@@ -1490,7 +1670,7 @@ export function AddDnsProvider() {
                   <selectedProvider.icon className="h-5 w-5" />
                 </div>
                 <div>
-                  <CardTitle>Basic Information</CardTitle>
+                  <CardTitle>Basic information</CardTitle>
                   <CardDescription>
                     Give your {selectedProvider.name} provider a name to
                     identify it
@@ -1559,7 +1739,7 @@ export function AddDnsProvider() {
               {createProviderMut.isPending && (
                 <Loader2 className="mr-2 h-4 w-4 animate-spin" />
               )}
-              Create Provider
+              Create provider
             </Button>
           ) : (
             <Button

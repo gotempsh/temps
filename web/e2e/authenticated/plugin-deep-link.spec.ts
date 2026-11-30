@@ -12,11 +12,23 @@ import { expect, test } from '../fixtures'
  * "look at this app" meant sharing a screenshot and directions.
  *
  * These specs test the console's half of the contract, not any one plugin's
- * router. They drive the iframe's `location.hash` directly rather than
+ * router. They post the route messages a plugin's page sends rather than
  * clicking plugin UI, so they stay meaningful when the installed plugin
  * changes — and they skip cleanly on an instance with no plugins at all,
  * which is the default and must not read as a failure.
+ *
+ * A plugin's page runs with an origin of its own: the console frames it
+ * below a ticket (`/api/x/<name>/~<ticket>/ui/`) and cannot read its address,
+ * so the page reports its route with `temps:route` messages. Its origin is
+ * opaque, which is why the messages here are posted to `'*'`; the console
+ * accepts them by their source, the frame it opened.
  */
+
+/** The address the console frames a plugin's page at, below its ticket. */
+function framedAt(name: string, hash = ''): RegExp {
+  const escaped = hash.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  return new RegExp(`^/api/x/${name}/~[^/]+/ui/${escaped}$`)
+}
 
 interface PluginManifest {
   name: string
@@ -85,8 +97,46 @@ test.describe('external plugin deep linking', () => {
     // live hash instead would race the plugin's own boot-time redirects.
     await expect(iframe).toHaveAttribute(
       'src',
-      `/api/x/${name}/ui/#/deep/link/probe`
+      framedAt(name!, '#/deep/link/probe')
     )
+  })
+
+  test("a plugin's page cannot reach the console that frames it", async ({
+    page,
+    request,
+  }) => {
+    const name = await platformPlugin(request)
+    test.skip(
+      !name,
+      'no external plugin with a platform nav entry is installed'
+    )
+
+    await page.goto(`/plugins/${name}`)
+    const frame = await pluginFrame(page, name!)
+
+    // An origin of its own: no window of the console, no cookie of its
+    // session, no storage shared with it.
+    const reach = await frame.evaluate(() => {
+      const tried = (read: () => unknown) => {
+        try {
+          return String(read())
+        } catch {
+          return 'refused'
+        }
+      }
+      return {
+        origin: window.origin,
+        parent: tried(() => window.parent.location.href),
+        cookie: tried(() => document.cookie),
+        storage: tried(() => window.localStorage.length),
+      }
+    })
+    expect(reach).toEqual({
+      origin: 'null',
+      parent: 'refused',
+      cookie: 'refused',
+      storage: 'refused',
+    })
   })
 
   test("the plugin's own route is mirrored into the console URL", async ({
@@ -102,30 +152,19 @@ test.describe('external plugin deep linking', () => {
     await page.goto(`/plugins/${name}`)
     const frame = await pluginFrame(page, name!)
 
+    // What a page does when its route changes: the console cannot read the
+    // frame's address, so the page says where it is.
     await frame.evaluate(() => {
-      window.location.hash = '#/mirrored/route'
+      window.parent.postMessage(
+        { type: 'temps:route', path: 'mirrored/route' },
+        '*'
+      )
     })
 
-    // The invariant is that the two agree — polled against whatever hash the
-    // plugin settles on, since a plugin is entitled to redirect on arrival and
-    // pinning the literal route would flake on that.
-    await expect
-      .poll(
-        async () => {
-          const hash = await frame.evaluate(() => window.location.hash)
-          const subPath = hash.replace(/^#\/?/, '')
-          return `${new URL(page.url()).pathname}|${subPath}`
-        },
-        {
-          timeout: 15_000,
-          message: 'the console URL should mirror the plugin route',
-        }
-      )
-      .toMatch(new RegExp(`^/plugins/${name}/(.+)\\|\\1$`))
-
-    // ...and it must have actually moved off the bare plugin route, or the
-    // regex above would be satisfied by nothing having happened.
-    expect(new URL(page.url()).pathname).not.toBe(`/plugins/${name}`)
+    await page.waitForURL(
+      new RegExp(`/plugins/${name}/mirrored/route(?:[?#]|$)`),
+      { timeout: 15_000 }
+    )
   })
 
   test('mirroring a route never reloads the plugin', async ({
@@ -148,26 +187,26 @@ test.describe('external plugin deep linking', () => {
       ;(window as unknown as Record<string, unknown>).__e2eSurvives = 'yes'
     })
 
-    for (const route of ['#/one', '#/two', '#/three']) {
+    for (const route of ['one', 'two', 'three']) {
       await frame.evaluate((target) => {
-        window.location.hash = target
+        window.parent.postMessage({ type: 'temps:route', path: target }, '*')
       }, route)
       await page.waitForTimeout(250)
     }
+    await page.waitForURL(new RegExp(`/plugins/${name}/three(?:[?#]|$)`), {
+      timeout: 15_000,
+    })
 
     const survived = await frame.evaluate(
       () => (window as unknown as Record<string, unknown>).__e2eSurvives
     )
     expect(
       survived,
-      'the iframe was reloaded — mirroring must write location.hash, never src'
+      'the iframe was reloaded — mirroring a route must never write src'
     ).toBe('yes')
 
     // The same guarantee stated structurally: `src` is written once.
-    await expect(page.locator('iframe')).toHaveAttribute(
-      'src',
-      `/api/x/${name}/ui/`
-    )
+    await expect(page.locator('iframe')).toHaveAttribute('src', framedAt(name!))
   })
 
   test('a plugin can drive the console URL over postMessage', async ({
@@ -183,11 +222,12 @@ test.describe('external plugin deep linking', () => {
     await page.goto(`/plugins/${name}`)
     const frame = await pluginFrame(page, name!)
 
-    // The escape hatch for plugins that route without a hash.
+    // How a page that routes without a hash says where it is. Its origin is
+    // opaque, so it cannot name the console's as the target.
     await frame.evaluate(() => {
       window.parent.postMessage(
         { type: 'temps:route', path: 'posted/route' },
-        window.location.origin
+        '*'
       )
     })
 
@@ -196,11 +236,8 @@ test.describe('external plugin deep linking', () => {
       { timeout: 15_000 }
     )
 
-    // ...and it has to *stay*. A plugin routing by message leaves its hash
-    // permanently empty, and the hash listener re-snapshots that empty value
-    // whenever it re-attaches — which silently reset the URL to the bare
-    // plugin route a beat after the message landed. Caught only because this
-    // spec ran alongside others; alone, the re-attach never happened.
+    // ...and it has to *stay*: nothing may reset the URL to the bare plugin
+    // route a beat after the message landed.
     await page.waitForTimeout(2_000)
     expect(new URL(page.url()).pathname).toBe(`/plugins/${name}/posted/route`)
   })

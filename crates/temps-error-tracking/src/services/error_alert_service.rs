@@ -3,12 +3,14 @@
 
 use chrono::{Duration, Utc};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, FromQueryResult,
-    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait,
+    FromQueryResult, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-use temps_entities::{error_alert_fires, error_alert_rules, error_events, error_groups};
+use temps_entities::{
+    environments, error_alert_fires, error_alert_rules, error_events, error_groups,
+};
 use tracing::{error, info, warn};
 
 use super::types::ErrorTrackingError;
@@ -17,6 +19,11 @@ use super::types::ErrorTrackingError;
 /// every ingested error, so an unbounded rule set is an unbounded per-event
 /// cost an API caller controls.
 pub const MAX_ERROR_ALERT_RULES_PER_PROJECT: u64 = 100;
+
+/// Status-change notifications one bulk triage request may send. A bulk
+/// resolve can select up to 1,000 groups; delivering one notification per
+/// group per rule would turn a single click into an unbounded fan-out.
+pub const BULK_STATUS_CHANGE_NOTIFICATION_LIMIT: usize = 50;
 
 /// Trigger types that can fire an error alert
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -62,6 +69,268 @@ impl AlertTriggerType {
     }
 }
 
+/// Longest alert rule name, in characters.
+pub const MAX_ALERT_RULE_NAME_CHARS: usize = 255;
+
+/// Longest error type a rule can filter on, in characters.
+pub const MAX_ERROR_TYPE_FILTER_CHARS: usize = 255;
+
+/// Notification priorities a rule may use.
+const VALID_PRIORITIES: [&str; 4] = ["Low", "Normal", "High", "Critical"];
+
+fn invalid_rule(field: &'static str, reason: impl Into<String>) -> ErrorTrackingError {
+    ErrorTrackingError::InvalidAlertRule {
+        field,
+        reason: reason.into(),
+    }
+}
+
+/// A rule name, trimmed: required and at most [`MAX_ALERT_RULE_NAME_CHARS`].
+fn normalize_rule_name(name: &str) -> Result<String, ErrorTrackingError> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(invalid_rule("name", "must not be empty"));
+    }
+    let chars = name.chars().count();
+    if chars > MAX_ALERT_RULE_NAME_CHARS {
+        return Err(invalid_rule(
+            "name",
+            format!("must be at most {MAX_ALERT_RULE_NAME_CHARS} characters, got {chars}"),
+        ));
+    }
+    Ok(name.to_string())
+}
+
+/// The error type a rule filters on (`error_level_filter`), trimmed. An empty
+/// one means "no filter": stored as an empty string it matched no error, so
+/// a rule cleared that way never fired again.
+fn normalize_error_type_filter(
+    filter: Option<String>,
+) -> Result<Option<String>, ErrorTrackingError> {
+    let Some(filter) = filter else {
+        return Ok(None);
+    };
+    let filter = filter.trim();
+    if filter.is_empty() {
+        return Ok(None);
+    }
+    let chars = filter.chars().count();
+    if chars > MAX_ERROR_TYPE_FILTER_CHARS {
+        return Err(invalid_rule(
+            "error_level_filter",
+            format!("must be at most {MAX_ERROR_TYPE_FILTER_CHARS} characters, got {chars}"),
+        ));
+    }
+    Ok(Some(filter.to_string()))
+}
+
+fn validate_priority(priority: &str) -> Result<(), ErrorTrackingError> {
+    if VALID_PRIORITIES.contains(&priority) {
+        return Ok(());
+    }
+    Err(invalid_rule(
+        "notification_priority",
+        format!("'{priority}' is not one of {}", VALID_PRIORITIES.join(", ")),
+    ))
+}
+
+fn validate_cooldown(cooldown_minutes: i32) -> Result<(), ErrorTrackingError> {
+    if cooldown_minutes < 0 {
+        return Err(invalid_rule(
+            "cooldown_minutes",
+            format!("must be zero or more, got {cooldown_minutes}"),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_trigger_type(trigger_type: &str) -> Result<(), ErrorTrackingError> {
+    if AlertTriggerType::from_str(trigger_type).is_some() {
+        return Ok(());
+    }
+    Err(invalid_rule(
+        "trigger_type",
+        format!(
+            "'{trigger_type}' is not one of new_issue, regression, frequency, new_user, \
+             user_count, status_change"
+        ),
+    ))
+}
+
+/// Keys a trigger type reads from its config. A key outside these is a typo
+/// or a field meant for another type, and silently has no effect.
+fn trigger_config_keys(trigger_type: &str) -> &'static [&'static str] {
+    match AlertTriggerType::from_str(trigger_type) {
+        Some(AlertTriggerType::Frequency) => &["count", "window_minutes"],
+        // `threshold` is what consoles before #1749 saved.
+        Some(AlertTriggerType::UserCount) => &["count", "threshold"],
+        Some(AlertTriggerType::StatusChange) => &["statuses"],
+        _ => &[],
+    }
+}
+
+/// Refuses a supplied trigger config that is not an object or names a key
+/// its trigger type does not read.
+fn check_trigger_config_keys(
+    trigger_type: &str,
+    trigger_config: &serde_json::Value,
+) -> Result<(), ErrorTrackingError> {
+    let Some(object) = trigger_config.as_object() else {
+        return Err(invalid_rule("trigger_config", "must be a JSON object"));
+    };
+    let allowed = trigger_config_keys(trigger_type);
+    let mut unknown: Vec<&str> = object
+        .keys()
+        .map(String::as_str)
+        .filter(|key| !allowed.contains(key))
+        .collect();
+    if unknown.is_empty() {
+        return Ok(());
+    }
+    unknown.sort_unstable();
+    let accepted = if allowed.is_empty() {
+        "it takes no settings ({})".to_string()
+    } else {
+        format!("it accepts {}", allowed.join(", "))
+    };
+    Err(invalid_rule(
+        "trigger_config",
+        format!(
+            "unknown key(s) {} for trigger type '{trigger_type}'; {accepted}",
+            unknown.join(", ")
+        ),
+    ))
+}
+
+/// Longest window a frequency rule can count over (30 days).
+pub const MAX_FREQUENCY_WINDOW_MINUTES: i64 = 30 * 24 * 60;
+
+/// Refuse a trigger config that could never evaluate. A window that overflows
+/// date arithmetic used to panic ingest for every later event in a group, so
+/// one saved rule lost events until someone found and deleted it.
+fn validate_trigger_config(
+    trigger_type: &str,
+    trigger_config: &serde_json::Value,
+) -> Result<(), ErrorTrackingError> {
+    match AlertTriggerType::from_str(trigger_type) {
+        Some(AlertTriggerType::Frequency) => {}
+        Some(AlertTriggerType::UserCount) => return validate_user_count_config(trigger_config),
+        Some(AlertTriggerType::StatusChange) => {
+            return validate_status_change_config(trigger_config)
+        }
+        _ => return Ok(()),
+    }
+    let config: FrequencyConfig =
+        serde_json::from_value(trigger_config.clone()).map_err(|error| {
+            invalid_rule(
+                "trigger_config",
+                format!("'{trigger_type}' expects count and window_minutes: {error}"),
+            )
+        })?;
+    if config.count < 1 {
+        return Err(invalid_rule(
+            "trigger_config",
+            format!(
+                "frequency rule count must be at least 1, got {}",
+                config.count
+            ),
+        ));
+    }
+    if !(1..=MAX_FREQUENCY_WINDOW_MINUTES).contains(&config.window_minutes) {
+        return Err(invalid_rule(
+            "trigger_config",
+            format!(
+                "frequency rule window_minutes must be between 1 and \
+                 {MAX_FREQUENCY_WINDOW_MINUTES}, got {}",
+                config.window_minutes
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Status changes a `status_change` rule can name: the group statuses, plus
+/// `assigned`, which an assignment reports as its change.
+const STATUS_CHANGE_STATUSES: [&str; 4] = ["unresolved", "resolved", "ignored", "assigned"];
+
+/// `{}` fires on any status change. A `statuses` that is not a list of known
+/// status names would fail to decode at evaluation, and an undecodable config
+/// is treated as "any status", so the rule would silently ignore the
+/// restriction it was saved with. An empty list could never fire.
+fn validate_status_change_config(
+    trigger_config: &serde_json::Value,
+) -> Result<(), ErrorTrackingError> {
+    let Some(statuses) = trigger_config.get("statuses") else {
+        return Ok(());
+    };
+    let accepted = STATUS_CHANGE_STATUSES.join(", ");
+    let Some(statuses) = statuses.as_array() else {
+        return Err(invalid_rule(
+            "trigger_config",
+            format!(
+                "'status_change' statuses must be a list of status names ({accepted}), \
+                 got {statuses}; omit it to fire on any status change"
+            ),
+        ));
+    };
+    if statuses.is_empty() {
+        return Err(invalid_rule(
+            "trigger_config",
+            "'status_change' statuses is empty, so the rule could never fire; omit it to \
+             fire on any status change"
+                .to_string(),
+        ));
+    }
+    for status in statuses {
+        if !status
+            .as_str()
+            .is_some_and(|name| STATUS_CHANGE_STATUSES.contains(&name))
+        {
+            return Err(invalid_rule(
+                "trigger_config",
+                format!("'status_change' status {status} is not one of {accepted}"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// A user count rule without a count of at least 1 could never fire, and
+/// nothing would say so.
+fn validate_user_count_config(
+    trigger_config: &serde_json::Value,
+) -> Result<(), ErrorTrackingError> {
+    let config: UserCountConfig =
+        serde_json::from_value(trigger_config.clone()).map_err(|error| {
+            invalid_rule(
+                "trigger_config",
+                format!("'user_count' expects a user threshold in count: {error}"),
+            )
+        })?;
+    if config.count < 1 {
+        // The console calls this value the threshold; older clients sent it
+        // as `threshold`.
+        return Err(invalid_rule(
+            "trigger_config",
+            format!(
+                "user count rule threshold (count) must be at least 1, got {}",
+                config.count
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Start of a frequency rule's window, or `None` when `window_minutes` can't be
+/// represented. Saves refuse such a value, but a rule stored before that check
+/// existed still reaches here on the ingest path, which must not panic.
+fn frequency_window_start(
+    now: chrono::DateTime<Utc>,
+    window_minutes: i64,
+) -> Option<chrono::DateTime<Utc>> {
+    now.checked_sub_signed(Duration::try_minutes(window_minutes)?)
+}
+
 /// Configuration for frequency-based triggers
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FrequencyConfig {
@@ -71,8 +340,33 @@ pub struct FrequencyConfig {
 
 /// Configuration for user count triggers
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(try_from = "StoredUserCountConfig")]
 pub struct UserCountConfig {
     pub count: i64,
+}
+
+/// A user count config as stored. Consoles before #1749 saved the value as
+/// `threshold`, which the server never read, and could also carry a `count`
+/// left over from a frequency rule. `count` wins when both are present (as the
+/// console reads it back); `threshold` alone is read as the count. A serde
+/// alias would refuse the both-present shape as a duplicate field, silencing
+/// rules that worked before.
+#[derive(Deserialize)]
+struct StoredUserCountConfig {
+    count: Option<i64>,
+    threshold: Option<i64>,
+}
+
+impl TryFrom<StoredUserCountConfig> for UserCountConfig {
+    type Error = &'static str;
+
+    fn try_from(stored: StoredUserCountConfig) -> Result<Self, Self::Error> {
+        stored
+            .count
+            .or(stored.threshold)
+            .map(|count| Self { count })
+            .ok_or("missing field `count`")
+    }
 }
 
 /// Configuration for status change triggers
@@ -264,12 +558,173 @@ impl ErrorAlertService {
         notifications
     }
 
+    /// Evaluate `status_change` rules for many groups changed by one bulk
+    /// triage request (ADR 111, D1).
+    ///
+    /// Same rules, filters and cooldown as [`Self::evaluate_status_change`],
+    /// but the work is bounded by the number of rules rather than by the
+    /// number of groups: one cooldown query and one fire insert per rule, not
+    /// per group. Notifications are capped at
+    /// [`BULK_STATUS_CHANGE_NOTIFICATION_LIMIT`], because one triage click
+    /// must not fan out into a thousand deliveries; a fire is recorded only
+    /// for a group that is actually notified, so the rest stay eligible for
+    /// the next request.
+    pub async fn evaluate_status_change_many(
+        &self,
+        project_id: i32,
+        groups: &[error_groups::Model],
+        new_status: &str,
+    ) -> Vec<AlertNotification> {
+        if groups.is_empty() {
+            return Vec::new();
+        }
+        let rules = match self.get_enabled_rules(project_id).await {
+            Ok(rules) => rules,
+            Err(e) => {
+                error!("Failed to load alert rules for project {project_id}: {e}");
+                return Vec::new();
+            }
+        };
+        let mut notifications = Vec::new();
+        let mut budget = BULK_STATUS_CHANGE_NOTIFICATION_LIMIT;
+        let mut suppressed = 0_usize;
+        for rule in &rules {
+            if AlertTriggerType::from_str(&rule.trigger_type)
+                != Some(AlertTriggerType::StatusChange)
+            {
+                continue;
+            }
+            let fires_on_this_status =
+                match serde_json::from_value::<StatusChangeConfig>(rule.trigger_config.clone()) {
+                    Ok(config) => config.statuses.iter().any(|s| s == new_status),
+                    // No config means "any status change", as for one group.
+                    Err(_) => true,
+                };
+            if !fires_on_this_status {
+                continue;
+            }
+            let candidates: Vec<&error_groups::Model> = groups
+                .iter()
+                .filter(|group| self.matches_filters(rule, group))
+                .collect();
+            if candidates.is_empty() {
+                continue;
+            }
+            let cooling_down = self
+                .groups_in_cooldown(rule, &candidates.iter().map(|g| g.id).collect::<Vec<_>>())
+                .await;
+            let eligible: Vec<&error_groups::Model> = candidates
+                .into_iter()
+                .filter(|group| !cooling_down.contains(&group.id))
+                .collect();
+            let (notify, over_budget) = eligible.split_at(eligible.len().min(budget));
+            suppressed += over_budget.len();
+            if notify.is_empty() {
+                continue;
+            }
+            budget -= notify.len();
+            self.record_fires(rule.id, &notify.iter().map(|g| g.id).collect::<Vec<_>>())
+                .await;
+            for group in notify {
+                info!(
+                    "Alert rule '{}' (type: status_change) fired for error group {} in project {}",
+                    rule.name, group.id, group.project_id
+                );
+                notifications.push(AlertNotification {
+                    rule_name: rule.name.clone(),
+                    trigger_type: AlertTriggerType::StatusChange.as_str().to_string(),
+                    group_title: group.title.clone(),
+                    group_id: group.id,
+                    project_id: group.project_id,
+                    environment_id: group.environment_id,
+                    priority: rule.notification_priority.clone(),
+                    message: format!("Error group status changed to '{new_status}'."),
+                    project_name: None,
+                    project_slug: None,
+                    environment_name: None,
+                    error_type: group.error_type.clone(),
+                    total_count: group.total_count,
+                    first_seen: group.first_seen.to_rfc3339(),
+                    last_seen: group.last_seen.to_rfc3339(),
+                });
+            }
+        }
+        if suppressed > 0 {
+            warn!(
+                project_id,
+                suppressed,
+                "Bulk status change produced more alert notifications than the per-request limit of {}; the rest were not sent and not recorded as fired",
+                BULK_STATUS_CHANGE_NOTIFICATION_LIMIT
+            );
+        }
+        notifications
+    }
+
+    /// Which of `group_ids` have fired `rule` inside its cooldown window.
+    /// One query for the whole set.
+    async fn groups_in_cooldown(
+        &self,
+        rule: &error_alert_rules::Model,
+        group_ids: &[i32],
+    ) -> std::collections::HashSet<i32> {
+        let threshold = Utc::now() - Duration::minutes(i64::from(rule.cooldown_minutes));
+        match error_alert_fires::Entity::find()
+            .filter(error_alert_fires::Column::RuleId.eq(rule.id))
+            .filter(error_alert_fires::Column::ErrorGroupId.is_in(group_ids.to_vec()))
+            .filter(error_alert_fires::Column::FiredAt.gte(threshold))
+            .all(self.db.as_ref())
+            .await
+        {
+            Ok(fires) => fires.into_iter().map(|fire| fire.error_group_id).collect(),
+            Err(e) => {
+                error!(
+                    "Failed to read alert fires for rule {}: {}; treating every group as cooling down",
+                    rule.id, e
+                );
+                group_ids.iter().copied().collect()
+            }
+        }
+    }
+
+    /// Record one fire per group in a single insert.
+    async fn record_fires(&self, rule_id: i32, group_ids: &[i32]) {
+        if group_ids.is_empty() {
+            return;
+        }
+        let now = Utc::now();
+        let fires = group_ids
+            .iter()
+            .map(|group_id| error_alert_fires::ActiveModel {
+                rule_id: Set(rule_id),
+                error_group_id: Set(*group_id),
+                fired_at: Set(now),
+                notification_sent: Set(true),
+                ..Default::default()
+            })
+            .collect::<Vec<_>>();
+        if let Err(e) = error_alert_fires::Entity::insert_many(fires)
+            .exec(self.db.as_ref())
+            .await
+        {
+            error!(
+                "Failed to record {} alert fires for rule {}: {}",
+                group_ids.len(),
+                rule_id,
+                e
+            );
+        }
+    }
+
     // === CRUD operations for alert rules ===
 
     pub async fn list_rules(
         &self,
         project_id: i32,
     ) -> Result<Vec<error_alert_rules::Model>, ErrorTrackingError> {
+        // A missing project is a 404, not an empty list of rules.
+        if !temps_entities::projects::live_project_exists(self.db.as_ref(), project_id).await? {
+            return Err(ErrorTrackingError::ProjectNotFound { project_id });
+        }
         let rules = error_alert_rules::Entity::find()
             .filter(error_alert_rules::Column::ProjectId.eq(project_id))
             .order_by_desc(error_alert_rules::Column::CreatedAt)
@@ -287,10 +742,77 @@ impl ErrorAlertService {
             .filter(error_alert_rules::Column::ProjectId.eq(project_id))
             .one(self.db.as_ref())
             .await?
-            .ok_or(ErrorTrackingError::Validation(format!(
-                "Alert rule {} not found in project {}",
-                rule_id, project_id
-            )))
+            .ok_or(ErrorTrackingError::AlertRuleNotFound {
+                project_id,
+                rule_id,
+            })
+    }
+
+    /// Refuses an environment filter naming an environment the project does
+    /// not have (another project's, a deleted one, or none at all).
+    async fn ensure_environment_in_project<C: ConnectionTrait>(
+        conn: &C,
+        project_id: i32,
+        environment_id: i32,
+    ) -> Result<(), ErrorTrackingError> {
+        let found = environments::Entity::find_by_id(environment_id)
+            .filter(environments::Column::ProjectId.eq(project_id))
+            .filter(environments::Column::DeletedAt.is_null())
+            .count(conn)
+            .await?;
+        if found == 0 {
+            return Err(ErrorTrackingError::AlertRuleEnvironmentNotFound {
+                project_id,
+                environment_id,
+            });
+        }
+        Ok(())
+    }
+
+    /// Refuses a name another rule of the project already has (compared
+    /// case-insensitively). A project holds at most
+    /// [`MAX_ERROR_ALERT_RULES_PER_PROJECT`] rules, so this reads a bounded set.
+    async fn ensure_name_free<C: ConnectionTrait>(
+        conn: &C,
+        project_id: i32,
+        name: &str,
+        except_rule_id: Option<i32>,
+    ) -> Result<(), ErrorTrackingError> {
+        let names: Vec<(i32, String)> = error_alert_rules::Entity::find()
+            .select_only()
+            .column(error_alert_rules::Column::Id)
+            .column(error_alert_rules::Column::Name)
+            .filter(error_alert_rules::Column::ProjectId.eq(project_id))
+            .into_tuple()
+            .all(conn)
+            .await?;
+        let wanted = name.to_lowercase();
+        if let Some((rule_id, existing)) = names
+            .into_iter()
+            .find(|(id, existing)| Some(*id) != except_rule_id && existing.to_lowercase() == wanted)
+        {
+            return Err(ErrorTrackingError::AlertRuleNameTaken {
+                project_id,
+                name: existing,
+                rule_id,
+            });
+        }
+        Ok(())
+    }
+
+    /// Locks the project row so concurrent writes to one project's rules
+    /// serialize (limit and name checks), or reports it missing.
+    async fn lock_project<C: ConnectionTrait>(
+        conn: &C,
+        project_id: i32,
+    ) -> Result<(), ErrorTrackingError> {
+        temps_entities::projects::Entity::find_by_id(project_id)
+            .filter(temps_entities::projects::Column::DeletedAt.is_null())
+            .lock_exclusive()
+            .one(conn)
+            .await?
+            .map(|_| ())
+            .ok_or(ErrorTrackingError::ProjectNotFound { project_id })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -306,33 +828,18 @@ impl ErrorAlertService {
         cooldown_minutes: i32,
         enabled: bool,
     ) -> Result<error_alert_rules::Model, ErrorTrackingError> {
-        // Validate trigger type
-        if AlertTriggerType::from_str(&trigger_type).is_none() {
-            return Err(ErrorTrackingError::Validation(format!(
-                "Invalid trigger type '{}'. Valid types: new_issue, regression, frequency, new_user, user_count, status_change",
-                trigger_type
-            )));
-        }
-
-        // Validate priority
-        let valid_priorities = ["Low", "Normal", "High", "Critical"];
-        if !valid_priorities.contains(&notification_priority.as_str()) {
-            return Err(ErrorTrackingError::Validation(format!(
-                "Invalid notification priority '{}'. Valid: Low, Normal, High, Critical",
-                notification_priority
-            )));
-        }
-
-        if cooldown_minutes < 0 {
-            return Err(ErrorTrackingError::Validation(
-                "Cooldown minutes must be non-negative".to_string(),
-            ));
-        }
+        let name = normalize_rule_name(&name)?;
+        validate_trigger_type(&trigger_type)?;
+        validate_priority(&notification_priority)?;
+        validate_cooldown(cooldown_minutes)?;
+        check_trigger_config_keys(&trigger_type, &trigger_config)?;
+        validate_trigger_config(&trigger_type, &trigger_config)?;
+        let error_level_filter = normalize_error_type_filter(error_level_filter)?;
 
         let now = Utc::now();
         let rule = error_alert_rules::ActiveModel {
             project_id: Set(project_id),
-            name: Set(name),
+            name: Set(name.clone()),
             trigger_type: Set(trigger_type),
             trigger_config: Set(trigger_config),
             environment_filter: Set(environment_filter),
@@ -347,16 +854,13 @@ impl ErrorAlertService {
 
         // Count and insert under a lock on the project row so concurrent
         // creations for one project serialize and cannot overshoot the limit.
+        // Dropping the transaction on an early return rolls it back.
         let txn = self.db.begin().await?;
-        if temps_entities::projects::Entity::find_by_id(project_id)
-            .lock_exclusive()
-            .one(&txn)
-            .await?
-            .is_none()
-        {
-            txn.rollback().await?;
-            return Err(ErrorTrackingError::ProjectNotFound);
+        Self::lock_project(&txn, project_id).await?;
+        if let Some(environment_id) = environment_filter {
+            Self::ensure_environment_in_project(&txn, project_id, environment_id).await?;
         }
+        Self::ensure_name_free(&txn, project_id, &name, None).await?;
         let existing = error_alert_rules::Entity::find()
             .filter(error_alert_rules::Column::ProjectId.eq(project_id))
             .count(&txn)
@@ -388,24 +892,65 @@ impl ErrorAlertService {
         cooldown_minutes: Option<i32>,
         enabled: Option<bool>,
     ) -> Result<error_alert_rules::Model, ErrorTrackingError> {
-        let existing = self.get_rule(rule_id, project_id).await?;
+        let name = name.as_deref().map(normalize_rule_name).transpose()?;
+        if let Some(trigger_type) = trigger_type.as_deref() {
+            validate_trigger_type(trigger_type)?;
+        }
+        if let Some(priority) = notification_priority.as_deref() {
+            validate_priority(priority)?;
+        }
+        if let Some(cooldown) = cooldown_minutes {
+            validate_cooldown(cooldown)?;
+        }
+        let error_level_filter = error_level_filter
+            .map(normalize_error_type_filter)
+            .transpose()?;
+
+        // Dropping the transaction on an early return rolls it back.
+        let txn = self.db.begin().await?;
+        Self::lock_project(&txn, project_id).await?;
+        let existing = error_alert_rules::Entity::find_by_id(rule_id)
+            .filter(error_alert_rules::Column::ProjectId.eq(project_id))
+            .one(&txn)
+            .await?
+            .ok_or(ErrorTrackingError::AlertRuleNotFound {
+                project_id,
+                rule_id,
+            })?;
+        // Judged on what the rule will hold after this update, so changing only
+        // the type or only the config can't leave an invalid pair behind.
+        let next_type = trigger_type.as_deref().unwrap_or(&existing.trigger_type);
+        if let Some(config) = trigger_config.as_ref() {
+            check_trigger_config_keys(next_type, config)?;
+        }
+        if trigger_type.is_some() || trigger_config.is_some() {
+            validate_trigger_config(
+                next_type,
+                trigger_config.as_ref().unwrap_or(&existing.trigger_config),
+            )?;
+        }
+        // Only an environment the update changes the filter to is checked, so
+        // a rule whose environment was deleted can still be edited (#2111).
+        if let Some(Some(environment_id)) = environment_filter {
+            if existing.environment_filter != Some(environment_id) {
+                Self::ensure_environment_in_project(&txn, project_id, environment_id).await?;
+            }
+        }
+        if let Some(name) = name.as_deref() {
+            Self::ensure_name_free(&txn, project_id, name, Some(rule_id)).await?;
+        }
         let mut rule: error_alert_rules::ActiveModel = existing.into();
 
         if let Some(name) = name {
             rule.name = Set(name);
         }
         if let Some(trigger_type) = trigger_type {
-            if AlertTriggerType::from_str(&trigger_type).is_none() {
-                return Err(ErrorTrackingError::Validation(format!(
-                    "Invalid trigger type '{}'",
-                    trigger_type
-                )));
-            }
             rule.trigger_type = Set(trigger_type);
         }
         if let Some(trigger_config) = trigger_config {
             rule.trigger_config = Set(trigger_config);
         }
+        // `Some(None)` (an explicit null) clears a filter; absent keeps it.
         if let Some(environment_filter) = environment_filter {
             rule.environment_filter = Set(environment_filter);
         }
@@ -413,21 +958,9 @@ impl ErrorAlertService {
             rule.error_level_filter = Set(error_level_filter);
         }
         if let Some(priority) = notification_priority {
-            let valid_priorities = ["Low", "Normal", "High", "Critical"];
-            if !valid_priorities.contains(&priority.as_str()) {
-                return Err(ErrorTrackingError::Validation(format!(
-                    "Invalid notification priority '{}'",
-                    priority
-                )));
-            }
             rule.notification_priority = Set(priority);
         }
         if let Some(cooldown) = cooldown_minutes {
-            if cooldown < 0 {
-                return Err(ErrorTrackingError::Validation(
-                    "Cooldown minutes must be non-negative".to_string(),
-                ));
-            }
             rule.cooldown_minutes = Set(cooldown);
         }
         if let Some(enabled) = enabled {
@@ -435,7 +968,8 @@ impl ErrorAlertService {
         }
 
         rule.updated_at = Set(Utc::now());
-        let result = rule.update(self.db.as_ref()).await?;
+        let result = rule.update(&txn).await?;
+        txn.commit().await?;
         Ok(result)
     }
 
@@ -451,16 +985,19 @@ impl ErrorAlertService {
             .await?;
 
         if result.rows_affected == 0 {
-            return Err(ErrorTrackingError::Validation(format!(
-                "Alert rule {} not found in project {}",
-                rule_id, project_id
-            )));
+            return Err(ErrorTrackingError::AlertRuleNotFound {
+                project_id,
+                rule_id,
+            });
         }
 
         Ok(())
     }
 
-    /// Create default alert rules for a project
+    /// Creates the two rules every new project starts with: "New issue
+    /// detected" (`new_issue`) and "Regression detected" (`regression`), both
+    /// High priority with a 30-minute cooldown. They are ordinary rules that
+    /// can be changed or deleted.
     pub async fn create_default_rules(
         &self,
         project_id: i32,
@@ -689,7 +1226,15 @@ impl ErrorAlertService {
             Err(_) => return false,
         };
 
-        let window_start = Utc::now() - Duration::minutes(config.window_minutes);
+        let Some(window_start) = frequency_window_start(Utc::now(), config.window_minutes) else {
+            warn!(
+                rule_id = rule.id,
+                project_id = rule.project_id,
+                window_minutes = config.window_minutes,
+                "Skipping frequency alert rule: window_minutes is out of range"
+            );
+            return false;
+        };
 
         let count = error_events::Entity::find()
             .filter(error_events::Column::ErrorGroupId.eq(group.id))
@@ -774,6 +1319,50 @@ mod tests {
     }
 
     #[test]
+    fn frequency_rule_config_is_refused_outside_its_range() {
+        let config = |count: i64, window_minutes: i64| serde_json::json!({"count": count, "window_minutes": window_minutes});
+        assert!(validate_trigger_config("frequency", &config(1, 1)).is_ok());
+        assert!(
+            validate_trigger_config("frequency", &config(10, MAX_FREQUENCY_WINDOW_MINUTES)).is_ok()
+        );
+
+        for bad in [
+            config(0, 60),
+            config(-1, 60),
+            config(10, 0),
+            config(10, -1),
+            config(10, MAX_FREQUENCY_WINDOW_MINUTES + 1),
+            config(10, i64::MAX),
+            serde_json::json!({"count": 10}),
+        ] {
+            assert!(
+                matches!(
+                    validate_trigger_config("frequency", &bad),
+                    Err(ErrorTrackingError::InvalidAlertRule {
+                        field: "trigger_config",
+                        ..
+                    })
+                ),
+                "{bad}"
+            );
+        }
+
+        // Other trigger types don't read these fields.
+        assert!(validate_trigger_config("new_issue", &config(0, 0)).is_ok());
+    }
+
+    #[test]
+    fn frequency_window_for_a_rule_saved_out_of_range_does_not_panic() {
+        let now = Utc::now();
+        assert_eq!(
+            frequency_window_start(now, 60),
+            Some(now - Duration::minutes(60))
+        );
+        assert_eq!(frequency_window_start(now, i64::MAX), None);
+        assert_eq!(frequency_window_start(now, i64::MIN), None);
+    }
+
+    #[test]
     fn test_frequency_config_deserialization() {
         let json = serde_json::json!({"count": 100, "window_minutes": 60});
         let config: FrequencyConfig = serde_json::from_value(json).unwrap();
@@ -786,6 +1375,86 @@ mod tests {
         let json = serde_json::json!({"count": 10});
         let config: UserCountConfig = serde_json::from_value(json).unwrap();
         assert_eq!(config.count, 10);
+    }
+
+    /// #1749: rules the console saved under `threshold` never fired, because
+    /// the server only read `count`. They now read the same.
+    #[test]
+    fn user_count_rule_saved_as_threshold_reads_its_count() {
+        let config: UserCountConfig =
+            serde_json::from_value(serde_json::json!({"threshold": 3})).unwrap();
+        assert_eq!(config.count, 3);
+        assert!(
+            validate_trigger_config("user_count", &serde_json::json!({"threshold": 3})).is_ok()
+        );
+    }
+
+    /// A rule saved by an older console can hold both keys (a `count` left
+    /// from a frequency rule plus the `threshold` it showed). It must still
+    /// load, reading `count` first, rather than fail as a duplicate field.
+    #[test]
+    fn user_count_rule_with_both_count_and_threshold_reads_the_count() {
+        let both = serde_json::json!({"count": 5, "threshold": 9, "window_minutes": 60});
+        let config: UserCountConfig = serde_json::from_value(both.clone()).unwrap();
+        assert_eq!(config.count, 5);
+        assert!(validate_trigger_config("user_count", &both).is_ok());
+        assert_eq!(
+            serde_json::to_value(&config).unwrap(),
+            serde_json::json!({"count": 5})
+        );
+    }
+
+    /// #1749: a user count rule saved with no count never fired, silently.
+    #[test]
+    fn user_count_rule_config_is_refused_without_a_positive_count() {
+        assert!(validate_trigger_config("user_count", &serde_json::json!({"count": 1})).is_ok());
+        for bad in [
+            serde_json::json!({}),
+            serde_json::json!({"count": 0}),
+            serde_json::json!({"count": -2}),
+            serde_json::json!({"count": "ten"}),
+        ] {
+            match validate_trigger_config("user_count", &bad) {
+                Err(ErrorTrackingError::InvalidAlertRule {
+                    field: "trigger_config",
+                    reason,
+                }) => {
+                    assert!(
+                        reason.contains("user_count") || reason.contains("user count"),
+                        "{reason}"
+                    );
+                }
+                other => panic!("{bad} must be refused, got {other:?}"),
+            }
+        }
+    }
+
+    /// A `status_change` config the evaluator could not decode used to be
+    /// saved and then fire on every status change, ignoring its restriction.
+    #[test]
+    fn status_change_statuses_must_be_known_status_names() {
+        let check = |config: serde_json::Value| validate_trigger_config("status_change", &config);
+        assert!(check(serde_json::json!({})).is_ok());
+        assert!(check(serde_json::json!({"statuses": ["resolved", "assigned"]})).is_ok());
+        for bad in [
+            serde_json::json!({"statuses": "resolved"}),
+            serde_json::json!({"statuses": []}),
+            serde_json::json!({"statuses": ["resolved", "closed"]}),
+            serde_json::json!({"statuses": [1]}),
+            serde_json::json!({"statuses": null}),
+        ] {
+            let error = check(bad.clone()).expect_err(&format!("{bad} must be refused"));
+            assert!(
+                matches!(
+                    &error,
+                    ErrorTrackingError::InvalidAlertRule {
+                        field: "trigger_config",
+                        ..
+                    }
+                ),
+                "{bad}: {error}"
+            );
+        }
     }
 
     #[test]
@@ -819,7 +1488,7 @@ mod tests {
     /// project's own rules, and reports a missing project as not found.
     #[tokio::test]
     async fn create_rule_stops_at_the_per_project_limit() {
-        use temps_database::test_utils::{is_container_runtime_unavailable, TestDatabase};
+        use temps_test_utils::{is_container_runtime_unavailable, TestDatabase};
         let test_db = match TestDatabase::with_migrations().await {
             Ok(db) => db,
             Err(error) if is_container_runtime_unavailable(&error.to_string()) => {
@@ -877,10 +1546,18 @@ mod tests {
             .await
             .expect("another project is not affected");
 
-        let missing = create_numbered_rule(&service, project.id + 100_000, 0).await;
+        let missing_id = project.id + 100_000;
+        let missing = create_numbered_rule(&service, missing_id, 0).await;
         assert!(
-            matches!(missing, Err(ErrorTrackingError::ProjectNotFound)),
+            matches!(missing, Err(ErrorTrackingError::ProjectNotFound { project_id }) if project_id == missing_id),
             "{missing:?}"
+        );
+
+        // Listing a missing project is the same 404, not an empty list.
+        let listed = service.list_rules(missing_id).await;
+        assert!(
+            matches!(listed, Err(ErrorTrackingError::ProjectNotFound { project_id }) if project_id == missing_id),
+            "{listed:?}"
         );
     }
 }

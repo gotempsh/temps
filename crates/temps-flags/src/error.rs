@@ -13,6 +13,27 @@ pub enum FlagError {
     #[error("Feature flag '{key}' already exists in project {project_id}")]
     DuplicateKey { project_id: i32, key: String },
 
+    /// The key belongs to an archived flag: archiving keeps the key (and its
+    /// immutable `value_type`) reserved, so a create with it is refused. The
+    /// message says how to get it back or free it.
+    #[error(
+        "Feature flag '{key}' is archived in project {project_id}; restore it with \
+         POST /projects/{project_id}/flags/{key}/restore, free the key with \
+         DELETE /projects/{project_id}/flags/{key}?purge=true, or use another key"
+    )]
+    ArchivedKey { project_id: i32, key: String },
+
+    /// Purging deletes a flag for good, so only an archived flag (already
+    /// evaluating as not found everywhere) can be purged.
+    #[error(
+        "Feature flag '{key}' in project {project_id} is not archived; archive it with \
+         DELETE /projects/{project_id}/flags/{key} before purging it"
+    )]
+    PurgeRequiresArchive { project_id: i32, key: String },
+
+    #[error("Project {project_id} not found")]
+    ProjectNotFound { project_id: i32 },
+
     #[error("Environment {environment_id} does not belong to project {project_id}")]
     EnvironmentNotInProject {
         project_id: i32,
@@ -43,6 +64,13 @@ pub enum FlagError {
 
     #[error("Deployment token for project {project_id} is not scoped to a single environment; feature-flag snapshots require an environment-scoped token")]
     TokenNotEnvironmentScoped { project_id: i32 },
+
+    #[error("Feature flag '{key}' in project {project_id}{} changed since it was read; reload it and apply the change again", .environment_id.map(|id| format!(" (environment {id})")).unwrap_or_default())]
+    StaleWrite {
+        project_id: i32,
+        key: String,
+        environment_id: Option<i32>,
+    },
 
     #[error("Database error: {0}")]
     Database(sea_orm::DbErr),

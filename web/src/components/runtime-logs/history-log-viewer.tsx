@@ -45,6 +45,7 @@ import {
   useLogHistory,
 } from '@/hooks/useLogHistory'
 import { useQuery } from '@tanstack/react-query'
+import { usePageSubject } from '@/components/agent-handoff/page-subject'
 import { useVirtualizer } from '@tanstack/react-virtual'
 import AnsiToHtml from 'ansi-to-html'
 import { RuntimeLogRowLayout } from './runtime-log-row-layout'
@@ -56,7 +57,14 @@ import {
   Loader2,
   Search,
 } from 'lucide-react'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import {
+  type ReactNode,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react'
 
 const ansiConverter = new AnsiToHtml({
   fg: 'var(--foreground)',
@@ -113,9 +121,10 @@ interface DeploymentLike {
   commit_hash?: string | null
   commit_message?: string | null
   tag?: string | null
-  created_at: number
-  started_at?: number | null
-  finished_at?: number | null
+  /** ISO 8601, UTC. */
+  created_at: string
+  started_at?: string | null
+  finished_at?: string | null
 }
 
 // Compact one-line label for a deployment, e.g. "#171 · feat/ovh-version · a1b2c3d".
@@ -357,8 +366,11 @@ function HistoryLogRow({
 
 export default function HistoryLogViewer({
   project,
+  modeSwitch,
 }: {
   project: ProjectResponse
+  /** Live/History switch, shown first in the scope row. */
+  modeSwitch?: ReactNode
 }) {
   'use no memo'
   // One URL-state instance for `q` and `deploy_id`, so writes to either compose
@@ -561,12 +573,10 @@ export default function HistoryLogViewer({
     if (selectedDeploy == null) return
     const d = deployments.find((x) => x.id === selectedDeploy)
     if (!d) return
-    // Deployment timestamps come from the API as epoch MILLISECONDS (e.g.
-    // created_at = 1777651454430), so they feed straight into new Date(ms) — do
-    // NOT multiply by 1000.
-    const startMs = d.started_at ?? d.created_at
-    if (!startMs) return
-    const from = new Date(startMs)
+    // Deployment timestamps come from the API as ISO 8601 strings.
+    const startedAt = d.started_at ?? d.created_at
+    if (!startedAt) return
+    const from = new Date(startedAt)
     const to = d.finished_at ? new Date(d.finished_at) : new Date()
     setCustomRange({ from, to })
     setTimeRange(CUSTOM_RANGE_VALUE)
@@ -633,6 +643,26 @@ export default function HistoryLogViewer({
     },
     !!project.id
   )
+
+  // What this search is showing, for the header's "Hand off to agent" and
+  // the built-in assistant: the same window and filters the query above
+  // sends, so the agent's command returns these lines and not a nearby list.
+  usePageSubject({
+    kind: 'runtime_logs',
+    mode: 'history',
+    project: { id: project.id, slug: project.slug, name: project.name },
+    startTime: start,
+    endTime: end,
+    environment: selectedEnv,
+    environmentName: environments?.find((e) => String(e.id) === selectedEnv)
+      ?.name,
+    service: selectedService,
+    containerId: selectedContainer,
+    nodeId: selectedNode,
+    deploymentId: selectedDeploy,
+    levels: selectedLevels.length > 0 ? selectedLevels : undefined,
+    text: !fulltextDisabled && debouncedText ? debouncedText : undefined,
+  })
 
   // Filter options come from `available_sources` — the FULL set of
   // containers/nodes/services for the scope (project + env + deployment + time),
@@ -914,6 +944,7 @@ export default function HistoryLogViewer({
           {/* Row 1 — scope selectors: environment, service, time range. These
             answer where/what/when, so they live together on the first row. */}
           <div className="flex flex-wrap items-center gap-2">
+            {modeSwitch}
             <Select value={selectedEnv} onValueChange={setSelectedEnv}>
               <SelectTrigger className="w-full sm:w-[200px]">
                 <SelectValue placeholder="All environments" />

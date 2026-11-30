@@ -2,21 +2,24 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use chrono::Utc;
-use futures::future::BoxFuture;
 use sea_orm::sea_query::Expr;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseConnection, DbErr, EntityTrait, FromQueryResult,
-    QueryFilter, QueryOrder, QuerySelect, Set,
+    QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait,
 };
 use std::collections::BTreeMap;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, OnceLock};
 use temps_config::ConfigService;
+use temps_core::uptime_monitor_ip_access::{
+    monitor_source_addresses, UptimeMonitorIpAccess, UptimeMonitorIpAccessError,
+    UptimeMonitorIpAccessSlot, UptimeMonitorIpBlock,
+};
 use temps_core::{Job, JobQueue, MonitorCreatedJob, UtcDateTime};
 use temps_entities::{environments, status_checks, status_monitors};
-use tokio::time::sleep;
-use tracing::{debug, error, warn};
+use tracing::{debug, warn};
 
+use super::db_retry::with_db_retry;
+use super::interval_history::record_interval_change;
 use super::types::{
     normalize_check_interval_seconds, validate_check_path, CreateMonitorRequest, MonitorResponse,
     MonitorStatus, StatusBucket, StatusCheckResponse, StatusPageError, UpdateMonitorRequest,
@@ -41,6 +44,33 @@ fn monitor_url(public_url: &str, monitor_type: &str, check_path: Option<&str>) -
 /// range/interval pair -- not the number of stored checks -- sets the
 /// response size. 2 000 covers a week of 5-minute buckets.
 const MAX_STATUS_BUCKETS: i64 = 2_000;
+
+/// Widest uptime history a caller can ask for.
+const MAX_UPTIME_HISTORY_DAYS: i32 = 366;
+
+/// Most checks one uptime history read loads into memory. Enough for 60 days
+/// at one check a minute.
+const MAX_UPTIME_HISTORY_POINTS: u64 = 100_000;
+
+/// Refuse a backwards or over-wide uptime range before querying it.
+fn validate_uptime_range(
+    monitor_id: i32,
+    start_time: UtcDateTime,
+    end_time: UtcDateTime,
+) -> Result<(), StatusPageError> {
+    if start_time > end_time {
+        return Err(StatusPageError::Validation(format!(
+            "start_time {start_time} is after end_time {end_time} for monitor {monitor_id}"
+        )));
+    }
+    if end_time - start_time > chrono::Duration::days(i64::from(MAX_UPTIME_HISTORY_DAYS)) {
+        return Err(StatusPageError::Validation(format!(
+            "The uptime range for monitor {monitor_id} can't span more than \
+             {MAX_UPTIME_HISTORY_DAYS} days"
+        )));
+    }
+    Ok(())
+}
 
 /// Bucket width in seconds for a bucketed-status `interval`, or `None` for an
 /// unsupported one. All widths divide a day, so they align with
@@ -205,6 +235,36 @@ fn project_monitor_status(
     }
 }
 
+// External failures retain precedence. A private worker is never declared
+// healthy from deployment readiness or an expired observation.
+fn runtime_monitor_status(
+    external: &str,
+    count: i64,
+    healthy: i64,
+    unhealthy: i64,
+) -> Option<&'static str> {
+    if external != "no_address" || count == 0 {
+        return None;
+    }
+    Some(if unhealthy > 0 {
+        "unhealthy"
+    } else if healthy == count {
+        "healthy"
+    } else {
+        "unknown"
+    })
+}
+
+fn worker_failure_detail(reason: &str) -> &'static str {
+    match reason {
+        "http_status_mismatch" => "The worker received an unexpected HTTP status.",
+        "connection_failed" => "The worker could not connect to the container's declared port.",
+        "probe_timeout" => "The worker's container health check timed out.",
+        "not_running" => "The worker reports that the container is not running.",
+        _ => "The worker's container health check failed.",
+    }
+}
+
 fn is_managed_monitor_unique_violation(error: &DbErr) -> bool {
     let rendered = error.to_string();
     rendered.contains("idx_status_monitors_managed_environment")
@@ -216,6 +276,42 @@ pub struct MonitorService {
     db: Arc<DatabaseConnection>,
     config_service: Arc<ConfigService>,
     job_queue: Option<Arc<dyn JobQueue>>,
+    /// Tells whether the project's own IP access policy refuses the managed
+    /// monitor. Attached by the plugin; filled by the proxy plugin.
+    monitor_ip_access: OnceLock<Arc<UptimeMonitorIpAccessSlot>>,
+}
+
+/// Cut newest-first rows down to `limit`, saying whether any were left out.
+fn keep_newest_points<T>(rows: &mut Vec<T>, limit: u64) -> bool {
+    let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+    let truncated = rows.len() > limit;
+    rows.truncate(limit);
+    truncated
+}
+
+/// The block that explains a check which recorded `last_check_error`.
+///
+/// A refused check records the block's message for the one address it
+/// connected from, so each address is evaluated on its own and the block
+/// whose message is the recorded one is it. Any other failure (the app's own
+/// 404 or 500, a probe that went straight to the public address, a policy
+/// that has changed since) matches none and is left unexplained.
+async fn block_behind_check(
+    access: &dyn UptimeMonitorIpAccess,
+    project_id: i32,
+    environment_id: i32,
+    addresses: &[std::net::IpAddr],
+    last_check_error: &str,
+) -> Result<Option<UptimeMonitorIpBlock>, UptimeMonitorIpAccessError> {
+    for address in addresses {
+        let block = access
+            .monitor_block(project_id, environment_id, std::slice::from_ref(address))
+            .await?;
+        if let Some(block) = block.filter(|block| block.message == last_check_error) {
+            return Ok(Some(block));
+        }
+    }
+    Ok(None)
 }
 
 impl MonitorService {
@@ -224,6 +320,7 @@ impl MonitorService {
             db,
             config_service,
             job_queue: None,
+            monitor_ip_access: OnceLock::new(),
         }
     }
 
@@ -237,6 +334,55 @@ impl MonitorService {
             db,
             config_service,
             job_queue: Some(job_queue),
+            monitor_ip_access: OnceLock::new(),
+        }
+    }
+
+    /// Let the status say when the project's IP access policy refuses the
+    /// managed monitor. Later calls are ignored.
+    pub fn attach_monitor_ip_access(&self, slot: Arc<UptimeMonitorIpAccessSlot>) {
+        let _ = self.monitor_ip_access.set(slot);
+    }
+
+    /// The IP access block behind `monitor`'s latest check, when that check
+    /// was refused by the policy governing its environment. Only a managed
+    /// environment monitor goes through the local proxy, so only it can be
+    /// refused this way. A policy that cannot be read is logged and reported
+    /// as no block: the status itself still loads.
+    async fn ip_access_block(
+        &self,
+        monitor: &status_monitors::Model,
+        last_check_error: Option<&str>,
+    ) -> Option<UptimeMonitorIpBlock> {
+        let last_check_error = last_check_error?;
+        if !monitor.is_managed
+            || super::checks::MonitorCheckKind::from_stored(&monitor.check_kind)
+                != super::checks::MonitorCheckKind::Environment
+        {
+            return None;
+        }
+        let environment_id = monitor.environment_id?;
+        let access = self.monitor_ip_access.get()?.get()?;
+        let server = self.config_service.get_server_config();
+        let addresses = monitor_source_addresses(&server.address, server.tls_address.as_deref());
+        match block_behind_check(
+            access.as_ref(),
+            monitor.project_id,
+            environment_id,
+            &addresses,
+            last_check_error,
+        )
+        .await
+        {
+            Ok(block) => block,
+            Err(error) => {
+                warn!(
+                    monitor_id = monitor.id,
+                    %error,
+                    "Could not tell whether the IP access policy refuses the monitor"
+                );
+                None
+            }
         }
     }
 
@@ -290,88 +436,6 @@ impl MonitorService {
             }
         }
         response
-    }
-
-    /// Execute a database operation with retry logic
-    async fn with_retry<F, T, E>(
-        operation_name: &str,
-        mut operation: F,
-    ) -> Result<T, StatusPageError>
-    where
-        F: FnMut() -> BoxFuture<'static, Result<T, E>>,
-        E: Into<sea_orm::DbErr> + std::fmt::Debug,
-    {
-        const MAX_RETRIES: u32 = 3;
-        const INITIAL_DELAY_MS: u64 = 50;
-
-        let mut last_error = None;
-
-        for attempt in 0..=MAX_RETRIES {
-            if attempt > 0 {
-                let delay = INITIAL_DELAY_MS * (2_u64.pow(attempt - 1));
-                debug!(
-                    "Retrying {} (attempt {}/{}), waiting {}ms",
-                    operation_name, attempt, MAX_RETRIES, delay
-                );
-                sleep(Duration::from_millis(delay)).await;
-            }
-
-            match operation().await {
-                Ok(result) => {
-                    if attempt > 0 {
-                        debug!(
-                            "{} succeeded after {} attempts",
-                            operation_name,
-                            attempt + 1
-                        );
-                    }
-                    return Ok(result);
-                }
-                Err(e) => {
-                    let db_err: sea_orm::DbErr = e.into();
-
-                    // Check if it's a transient error that we should retry
-                    let should_retry = match &db_err {
-                        sea_orm::DbErr::ConnectionAcquire(_) | sea_orm::DbErr::Conn(_) => true,
-                        sea_orm::DbErr::Query(runtime_err) => {
-                            let err_str = runtime_err.to_string();
-                            err_str.contains("deadlock")
-                                || err_str.contains("timeout")
-                                || err_str.contains("connection")
-                        }
-                        _ => false,
-                    };
-
-                    if should_retry && attempt < MAX_RETRIES {
-                        warn!(
-                            "{} failed (attempt {}), will retry: {:?}",
-                            operation_name,
-                            attempt + 1,
-                            db_err
-                        );
-                        last_error = Some(db_err);
-                        continue;
-                    }
-
-                    // Non-retryable error or final attempt
-                    error!(
-                        "{} failed after {} attempts: {:?}",
-                        operation_name,
-                        attempt + 1,
-                        db_err
-                    );
-                    return Err(StatusPageError::Database(db_err));
-                }
-            }
-        }
-
-        // Should not reach here
-        Err(StatusPageError::Database(last_error.unwrap_or_else(|| {
-            sea_orm::DbErr::Custom(format!(
-                "{} failed after all retry attempts",
-                operation_name
-            ))
-        })))
     }
 
     /// Create a default monitor for an environment if it doesn't exist
@@ -661,23 +725,80 @@ impl MonitorService {
         monitor_id: i32,
         request: UpdateMonitorRequest,
     ) -> Result<MonitorResponse, StatusPageError> {
-        validate_check_path(&request.check_path)?;
+        if request.name.is_none()
+            && request.check_interval_seconds.is_none()
+            && request.check_path.is_none()
+        {
+            return Err(StatusPageError::Validation(format!(
+                "nothing to update on monitor {monitor_id}: send at least one of \
+                 name, check_interval_seconds or check_path"
+            )));
+        }
+        let name = request
+            .name
+            .as_deref()
+            .map(super::types::validate_monitor_name)
+            .transpose()?;
+        if let Some(path) = request.check_path.as_deref() {
+            validate_check_path(path)?;
+        }
 
-        let result = status_monitors::Entity::update_many()
-            .col_expr(
-                status_monitors::Column::CheckPath,
-                Expr::value(Some(request.check_path)),
-            )
-            .col_expr(
-                status_monitors::Column::CheckPathRevision,
-                Expr::col(status_monitors::Column::CheckPathRevision).add(1_i64),
-            )
-            .col_expr(status_monitors::Column::UpdatedAt, Expr::value(Utc::now()))
-            .filter(status_monitors::Column::Id.eq(monitor_id))
-            .exec(self.db.as_ref())
-            .await?;
-        if result.rows_affected == 0 {
-            return Err(StatusPageError::NotFound);
+        let mut update = status_monitors::Entity::update_many()
+            .col_expr(status_monitors::Column::UpdatedAt, Expr::value(Utc::now()));
+        if let Some(name) = name {
+            update = update.col_expr(status_monitors::Column::Name, Expr::value(name));
+        }
+        if let Some(interval) = request.check_interval_seconds {
+            // The pending due time was computed from the old interval: moving
+            // from 1 hour to 30 seconds would otherwise wait out the hour.
+            // NULL makes the monitor due on the next sweep, which then
+            // schedules it from the new interval.
+            update = update
+                .col_expr(
+                    status_monitors::Column::CheckIntervalSeconds,
+                    Expr::value(normalize_check_interval_seconds(interval)),
+                )
+                .col_expr(
+                    status_monitors::Column::NextCheckAt,
+                    Expr::value(Option::<temps_core::UtcDateTime>::None),
+                );
+        }
+        if let Some(path) = request.check_path {
+            // Only a path change invalidates in-flight probe results; a rename
+            // or a new interval must not discard them.
+            update = update
+                .col_expr(status_monitors::Column::CheckPath, Expr::value(Some(path)))
+                .col_expr(
+                    status_monitors::Column::CheckPathRevision,
+                    Expr::col(status_monitors::Column::CheckPathRevision).add(1_i64),
+                );
+        }
+
+        let update = update.filter(status_monitors::Column::Id.eq(monitor_id));
+
+        match request.check_interval_seconds {
+            // Past checks keep the interval they ran under (see
+            // `interval_history`), so the interval being replaced is recorded
+            // with the update, under a lock that stops a concurrent change
+            // from recording the wrong one.
+            Some(interval) => {
+                let txn = self.db.begin().await?;
+                let current = status_monitors::Entity::find_by_id(monitor_id)
+                    .lock_exclusive()
+                    .one(&txn)
+                    .await?
+                    .ok_or(StatusPageError::NotFound)?;
+                record_interval_change(&txn, monitor_id, current.check_interval_seconds, interval)
+                    .await?;
+                update.exec(&txn).await?;
+                txn.commit().await?;
+            }
+            None => {
+                let result = update.exec(self.db.as_ref()).await?;
+                if result.rows_affected == 0 {
+                    return Err(StatusPageError::NotFound);
+                }
+            }
         }
 
         self.get_monitor(monitor_id).await
@@ -728,6 +849,15 @@ impl MonitorService {
         &self,
         project_ids: &[i32],
     ) -> Result<Vec<super::types::ProjectMonitorHealth>, StatusPageError> {
+        self.get_projects_monitor_health_for_environment(project_ids, None)
+            .await
+    }
+
+    pub async fn get_projects_monitor_health_for_environment(
+        &self,
+        project_ids: &[i32],
+        environment_id: Option<i32>,
+    ) -> Result<Vec<super::types::ProjectMonitorHealth>, StatusPageError> {
         use sea_orm::FromQueryResult;
 
         if project_ids.is_empty() {
@@ -755,6 +885,11 @@ impl MonitorService {
             .map(|(i, _)| format!("${}", i + 1))
             .collect();
         let placeholders_str = placeholders.join(", ");
+        let environment_filter = if environment_id.is_some() {
+            format!("e.id = ${}", project_ids.len() + 1)
+        } else {
+            "e.name = 'production'".to_string()
+        };
 
         #[derive(FromQueryResult)]
         struct ProjectHealth {
@@ -764,6 +899,10 @@ impl MonitorService {
             operational_count: i64,
             major_outage_count: i64,
             no_address_count: i64,
+            runtime_count: i64,
+            runtime_healthy: i64,
+            runtime_unhealthy: i64,
+            runtime_reason: Option<String>,
         }
 
         // Single query: for each project, get latest check status of production monitors.
@@ -799,10 +938,15 @@ impl MonitorService {
                 ) as major_outage_count,
                 COUNT(lc.status) FILTER (
                     WHERE e.current_deployment_id IS NOT NULL AND lc.status = 'no_address'
-                ) as no_address_count
+                ) as no_address_count,
+                COUNT(*) FILTER (WHERE lc.status = 'no_address' AND rh.has_worker) AS runtime_count,
+                COUNT(*) FILTER (WHERE lc.status = 'no_address' AND rh.has_worker AND rh.state = 'healthy') AS runtime_healthy,
+                COUNT(*) FILTER (WHERE lc.status = 'no_address' AND rh.has_worker AND rh.state = 'unhealthy') AS runtime_unhealthy,
+                MIN(rh.reason) FILTER (WHERE lc.status = 'no_address' AND rh.has_worker AND rh.state = 'unhealthy') AS runtime_reason
             FROM status_monitors sm
             JOIN environments e ON e.id = sm.environment_id
-                AND e.name = 'production'
+                AND e.project_id = sm.project_id
+                AND {environment_filter}
                 AND e.deleted_at IS NULL
             LEFT JOIN LATERAL (
                 SELECT sc.status
@@ -812,6 +956,40 @@ impl MonitorService {
                 ORDER BY sc.checked_at DESC
                 LIMIT 1
             ) lc ON true
+            LEFT JOIN LATERAL (
+                SELECT
+                    EXISTS (SELECT 1 FROM deployment_containers c
+                        WHERE c.deployment_id = e.current_deployment_id
+                          AND c.deleted_at IS NULL AND c.node_id IS NOT NULL) AS has_worker,
+                    CASE WHEN h.enabled AND NOT h.paused AND NOT e.sleeping
+                        AND h.valid_until > NOW() AND h.revision_id = r.id
+                        AND r.configuration->>'unavailable_reason' IS NULL
+                        AND EXISTS (SELECT 1 FROM runtime_health_assignments a
+                            WHERE a.revision_id = r.id AND a.retired_at IS NULL)
+                        AND NOT EXISTS (SELECT 1 FROM deployment_containers c
+                            WHERE c.deployment_id = d.id AND c.deleted_at IS NULL
+                              AND NOT EXISTS (SELECT 1 FROM runtime_health_assignments a
+                                WHERE a.container_record_id = c.id AND a.revision_id = r.id AND a.retired_at IS NULL))
+                        AND NOT EXISTS (
+                            SELECT 1 FROM runtime_health_assignments a
+                            JOIN deployment_containers c ON c.id = a.container_record_id
+                            WHERE a.revision_id = r.id AND a.retired_at IS NULL
+                              AND (a.valid_until IS NULL OR a.valid_until <= NOW()
+                                OR a.lease_until IS NULL OR a.lease_until <= NOW()
+                                OR a.observed_at > h.accounted_at
+                                OR c.deleted_at IS NOT NULL OR c.status = 'stopped'
+                                OR c.node_id IS DISTINCT FROM a.node_id))
+                        THEN h.state ELSE 'unknown' END AS state,
+                    (SELECT MIN(a.reason) FROM runtime_health_assignments a
+                        WHERE a.revision_id = r.id AND a.retired_at IS NULL
+                          AND a.state = 'unhealthy' AND a.valid_until > NOW()
+                          AND a.lease_until > NOW()) AS reason
+                FROM deployments d
+                LEFT JOIN runtime_health_revisions r ON r.deployment_id = d.id
+                    AND r.environment_id = e.id AND r.project_id = e.project_id
+                LEFT JOIN runtime_health_environments h ON h.environment_id = e.id
+                WHERE d.id = e.current_deployment_id AND d.state IN ('completed', 'deployed')
+            ) rh ON lc.status = 'no_address'
             WHERE sm.project_id IN ({placeholders})
               AND sm.is_active = true
             GROUP BY sm.project_id
@@ -820,7 +998,10 @@ impl MonitorService {
         );
 
         let db_backend = sea_orm::DatabaseBackend::Postgres;
-        let values: Vec<sea_orm::Value> = project_ids.iter().map(|&id| id.into()).collect();
+        let mut values: Vec<sea_orm::Value> = project_ids.iter().map(|&id| id.into()).collect();
+        if let Some(id) = environment_id {
+            values.push(id.into());
+        }
         let stmt = sea_orm::Statement::from_sql_and_values(db_backend, &sql, values);
 
         let results = status_monitors::Entity::find()
@@ -846,6 +1027,18 @@ impl MonitorService {
                 super::types::ProjectMonitorHealth {
                     project_id: r.project_id,
                     status: status.to_string(),
+                    runtime_status: runtime_monitor_status(
+                        status,
+                        r.runtime_count,
+                        r.runtime_healthy,
+                        r.runtime_unhealthy,
+                    )
+                    .map(str::to_string),
+                    runtime_reason: r
+                        .runtime_reason
+                        .as_deref()
+                        .map(worker_failure_detail)
+                        .map(str::to_string),
                 },
             );
         }
@@ -859,6 +1052,8 @@ impl MonitorService {
                     .unwrap_or(super::types::ProjectMonitorHealth {
                         project_id: id,
                         status: "no_monitors".to_string(),
+                        runtime_status: None,
+                        runtime_reason: None,
                     })
             })
             .collect();
@@ -948,7 +1143,7 @@ impl MonitorService {
 
         let db = self.db.clone();
 
-        let result = Self::with_retry(&format!("record_check for monitor {}", monitor_id), || {
+        let result = with_db_retry(&format!("record_check for monitor {}", monitor_id), || {
             let check = check.clone();
             let db = db.clone();
             Box::pin(async move { check.insert(db.as_ref()).await })
@@ -979,45 +1174,42 @@ impl MonitorService {
         days: Option<i32>,
     ) -> Result<UptimeHistoryResponse, StatusPageError> {
         let days = days.unwrap_or(60);
-        let start_date = Utc::now() - chrono::Duration::days(days as i64);
-
-        let checks = status_checks::Entity::find()
-            .filter(status_checks::Column::MonitorId.eq(monitor_id))
-            .filter(status_checks::Column::CheckedAt.gte(start_date))
-            .order_by_asc(status_checks::Column::CheckedAt)
-            .all(self.db.as_ref())
-            .await?;
-
-        let uptime_data = checks
-            .into_iter()
-            .map(|check| UptimeDataPoint {
-                timestamp: check.checked_at,
-                status: check.status,
-                response_time_ms: check.response_time_ms,
-                error_message: check.error_message,
-            })
-            .collect();
-
-        Ok(UptimeHistoryResponse {
-            monitor_id,
-            uptime_data,
-        })
+        if !(1..=MAX_UPTIME_HISTORY_DAYS).contains(&days) {
+            return Err(StatusPageError::Validation(format!(
+                "days must be between 1 and {MAX_UPTIME_HISTORY_DAYS} for monitor {monitor_id}, \
+                 got {days}"
+            )));
+        }
+        let end_time = Utc::now();
+        let start_time = end_time - chrono::Duration::days(i64::from(days));
+        self.get_uptime_history_range(monitor_id, start_time, end_time)
+            .await
     }
 
     /// Get uptime history for a monitor within a specific time range
+    ///
+    /// Bounded twice, because this loads rows into memory: the range can't span
+    /// more than [`MAX_UPTIME_HISTORY_DAYS`], and at most
+    /// [`MAX_UPTIME_HISTORY_POINTS`] of the newest checks in it are returned, with
+    /// `truncated` set when that left older ones out.
     pub async fn get_uptime_history_range(
         &self,
         monitor_id: i32,
         start_time: UtcDateTime,
         end_time: UtcDateTime,
     ) -> Result<UptimeHistoryResponse, StatusPageError> {
-        let checks = status_checks::Entity::find()
+        validate_uptime_range(monitor_id, start_time, end_time)?;
+
+        let mut checks = status_checks::Entity::find()
             .filter(status_checks::Column::MonitorId.eq(monitor_id))
             .filter(status_checks::Column::CheckedAt.gte(start_time))
             .filter(status_checks::Column::CheckedAt.lte(end_time))
-            .order_by_asc(status_checks::Column::CheckedAt)
+            .order_by_desc(status_checks::Column::CheckedAt)
+            .limit(MAX_UPTIME_HISTORY_POINTS + 1)
             .all(self.db.as_ref())
             .await?;
+        let truncated = keep_newest_points(&mut checks, MAX_UPTIME_HISTORY_POINTS);
+        checks.reverse();
 
         let uptime_data = checks
             .into_iter()
@@ -1032,6 +1224,7 @@ impl MonitorService {
         Ok(UptimeHistoryResponse {
             monitor_id,
             uptime_data,
+            truncated,
         })
     }
 
@@ -1039,7 +1232,11 @@ impl MonitorService {
     ///
     /// Each check result vouches for the endpoint from the moment it was
     /// taken until the next check, but never for longer than
-    /// [`coverage_grace_secs`]. Time no check vouches for -- the Temps server
+    /// [`coverage_grace_secs`] of the interval the check ran under: the one
+    /// recorded as replaced by the first interval change after it, or the
+    /// monitor's current interval when it has not changed since. Using the
+    /// current interval for every check let an interval change rewrite the
+    /// coverage of windows that had already ended. Time no check vouches for -- the Temps server
     /// or its scheduler was down, the deployment was paused, the monitor did
     /// not exist yet -- is *unknown*, and is reported separately instead of
     /// being silently folded into "up". Counting check rows instead (the old
@@ -1072,33 +1269,68 @@ impl MonitorService {
             monitored_secs: f64,
         }
 
+        // The lower bound reaches back the longest grace period of an
+        // interval whose checks can still cover `start`, so the check taken
+        // just before `start` covers the start of the window.
+        let lookback_secs = super::interval_history::coverage_lookback_secs(
+            self.db.as_ref(),
+            monitor.id,
+            start,
+            grace_secs,
+        )
+        .await?;
+
         // `status != 'unknown'` excludes create_monitor's synthetic bootstrap
         // row (and a retired background-worker marker), which say nothing
-        // about whether the endpoint answered. The lower bound reaches back one
-        // grace period so the check taken just before `start` covers the start
-        // of the window.
+        // about whether the endpoint answered.
+        //
+        // `intervals` turns the recorded changes into disjoint spans
+        // `[valid_from, valid_until)`, each with the interval that ran
+        // during it; the first span is open at the start. Changes are taken
+        // in `id` order, the order their transactions held the monitor's row
+        // lock (see `interval_history`). A span starts at the latest earlier
+        // `changed_at`, not the previous one, so a timestamp that stepped
+        // back (a clock correction, or nodes whose clocks disagree) leaves
+        // that span empty instead of overlapping an earlier one and giving a
+        // check two grace periods. A check after the last change matches no
+        // span and uses the current interval ($4). Previous intervals are
+        // stored normalised, like the current one.
         let row = CoverageRow::find_by_statement(sea_orm::Statement::from_sql_and_values(
             sea_orm::DatabaseBackend::Postgres,
             r#"
-            WITH checks AS (
+            WITH intervals AS (
                 SELECT
-                    status,
-                    checked_at,
-                    LEAD(checked_at) OVER (ORDER BY checked_at) AS next_at
-                FROM status_checks
+                    previous_interval_seconds::float8 * 2 + 60 AS grace_secs,
+                    MAX(changed_at) OVER (
+                        ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+                    ) AS valid_from,
+                    changed_at AS valid_until
+                FROM status_monitor_interval_changes
                 WHERE monitor_id = $1
-                  AND checked_at >= $2 - make_interval(secs => $4)
-                  AND checked_at < $3
-                  AND status != 'unknown'
+            ),
+            checks AS (
+                SELECT
+                    c.status,
+                    c.checked_at,
+                    LEAD(c.checked_at) OVER (ORDER BY c.checked_at) AS next_at,
+                    COALESCE(i.grace_secs, $4) AS grace_secs
+                FROM status_checks c
+                LEFT JOIN intervals i
+                  ON c.checked_at < i.valid_until
+                 AND (i.valid_from IS NULL OR c.checked_at >= i.valid_from)
+                WHERE c.monitor_id = $1
+                  AND c.checked_at >= $2 - make_interval(secs => $5)
+                  AND c.checked_at < $3
+                  AND c.status != 'unknown'
                   -- ADR 068: nobody could reach the environment, so nothing
                   -- was monitored; neither up nor down.
-                  AND status != 'no_address'
+                  AND c.status != 'no_address'
             ),
             spans AS (
                 SELECT
                     status,
                     EXTRACT(EPOCH FROM (
-                        LEAST(COALESCE(next_at, $3), checked_at + make_interval(secs => $4), $3)
+                        LEAST(COALESCE(next_at, $3), checked_at + make_interval(secs => grace_secs), $3)
                         - GREATEST(checked_at, $2)
                     ))::float8 AS secs
                 FROM checks
@@ -1113,6 +1345,7 @@ impl MonitorService {
                 start.into(),
                 end.into(),
                 grace_secs.into(),
+                lookback_secs.into(),
             ],
         ))
         .one(self.db.as_ref())
@@ -1372,6 +1605,7 @@ impl MonitorService {
             avg_response_time: Option<Decimal>,
             last_check_status: Option<String>,
             last_check_at: Option<UtcDateTime>,
+            last_check_error: Option<String>,
         }
 
         let monitor = self.find_monitor_model(monitor_id).await?;
@@ -1384,6 +1618,7 @@ impl MonitorService {
                     status,
                     response_time_ms,
                     checked_at,
+                    error_message,
                     ROW_NUMBER() OVER (ORDER BY checked_at DESC) as rn
                 FROM status_checks
                 WHERE monitor_id = $1
@@ -1396,14 +1631,15 @@ impl MonitorService {
                 FROM recent_checks
             ),
             latest AS (
-                SELECT status, checked_at
+                SELECT status, checked_at, error_message
                 FROM recent_checks
                 WHERE rn = 1
             )
             SELECT
                 s.avg_response_time,
                 l.status as last_check_status,
-                l.checked_at as last_check_at
+                l.checked_at as last_check_at,
+                l.error_message as last_check_error
             FROM stats s
             CROSS JOIN latest l
         "#;
@@ -1419,6 +1655,7 @@ impl MonitorService {
             avg_response_time: None,
             last_check_status: None,
             last_check_at: None,
+            last_check_error: None,
         });
 
         let coverage = self.uptime_coverage(&monitor, start_time, end_time).await?;
@@ -1426,6 +1663,14 @@ impl MonitorService {
         let current_status = stats
             .last_check_status
             .unwrap_or_else(|| "unknown".to_string());
+        // Asked only while the monitor is not operational: a refused
+        // monitor never is, and a healthy one costs no lookup.
+        let ip_access_block = if current_status == "operational" {
+            None
+        } else {
+            self.ip_access_block(&monitor, stats.last_check_error.as_deref())
+                .await
+        };
 
         let decimal_to_f64 = |d: Decimal| -> Option<f64> { d.to_string().parse::<f64>().ok() };
 
@@ -1438,6 +1683,7 @@ impl MonitorService {
             monitored_seconds: coverage.monitored_secs.round() as i64,
             downtime_seconds: coverage.downtime_secs().round() as i64,
             unknown_seconds: coverage.unknown_secs().round() as i64,
+            ip_access_block,
         })
     }
 }
@@ -1445,9 +1691,153 @@ impl MonitorService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_range_with_more_checks_than_fit_says_so_and_keeps_the_newest() {
+        let mut rows = vec![3, 2, 1];
+        assert!(keep_newest_points(&mut rows, 2));
+        assert_eq!(rows, vec![3, 2]);
+        assert!(!keep_newest_points(&mut rows, 2));
+        assert_eq!(rows, vec![3, 2]);
+    }
+
+    #[test]
+    fn uptime_range_refuses_backwards_and_over_wide_ranges() {
+        let end = Utc::now();
+        let widest = chrono::Duration::days(i64::from(MAX_UPTIME_HISTORY_DAYS));
+
+        assert!(validate_uptime_range(7, end - widest, end).is_ok());
+        assert!(validate_uptime_range(7, end, end).is_ok());
+
+        let backwards = validate_uptime_range(7, end, end - chrono::Duration::seconds(1));
+        assert!(
+            matches!(backwards, Err(StatusPageError::Validation(m)) if m.contains("monitor 7"))
+        );
+        let too_wide = validate_uptime_range(7, end - widest - chrono::Duration::days(1), end);
+        assert!(matches!(too_wide, Err(StatusPageError::Validation(m)) if m.contains("monitor 7")));
+    }
+
+    /// A policy that refuses exactly `blocked` and admits every other
+    /// address.
+    struct Refuses {
+        blocked: Vec<std::net::IpAddr>,
+    }
+
+    #[async_trait::async_trait]
+    impl UptimeMonitorIpAccess for Refuses {
+        async fn monitor_block(
+            &self,
+            project_id: i32,
+            environment_id: i32,
+            monitor_addresses: &[std::net::IpAddr],
+        ) -> Result<Option<UptimeMonitorIpBlock>, UptimeMonitorIpAccessError> {
+            use temps_core::uptime_monitor_ip_access::*;
+            let blocked: Vec<std::net::IpAddr> = monitor_addresses
+                .iter()
+                .copied()
+                .filter(|address| self.blocked.contains(address))
+                .collect();
+            Ok((!blocked.is_empty()).then(|| {
+                UptimeMonitorIpBlock::new(
+                    project_id,
+                    Some(environment_id),
+                    IpAccessPolicyScope::Project,
+                    IpAccessMode::Allow,
+                    UptimeMonitorBlockReason::NotAllowListed,
+                    monitor_addresses,
+                    &blocked,
+                    Vec::new(),
+                )
+            }))
+        }
+    }
+
+    fn ip(value: &str) -> std::net::IpAddr {
+        value.parse().expect("test IP is valid")
+    }
+
+    /// HTTP on IPv4 loopback, HTTPS on IPv6 loopback.
+    fn listeners() -> Vec<std::net::IpAddr> {
+        vec![ip("127.0.0.1"), ip("::1")]
+    }
+
+    /// The message a check refused while connecting from `address` records.
+    async fn refused_from(access: &Refuses, address: &str) -> String {
+        access
+            .monitor_block(5, 9, &[ip(address)])
+            .await
+            .expect("readable")
+            .expect("refused")
+            .message
+    }
+
+    #[tokio::test]
+    async fn the_block_shown_is_the_one_for_the_address_the_check_came_from() {
+        let access = Refuses {
+            blocked: vec![ip("::1")],
+        };
+        let recorded = refused_from(&access, "::1").await;
+        let block = block_behind_check(&access, 5, 9, &listeners(), &recorded)
+            .await
+            .expect("readable")
+            .expect("the latest check was refused");
+        assert_eq!(block.blocked_addresses, vec!["::1"]);
+        assert_eq!(block.suggested_cidrs, vec!["::1/128"]);
+    }
+
+    #[tokio::test]
+    async fn an_app_failure_is_not_blamed_on_a_listener_the_check_did_not_use() {
+        // The policy refuses the HTTPS listener's address, but the latest
+        // check went over HTTP and the app answered 404.
+        let access = Refuses {
+            blocked: vec![ip("::1")],
+        };
+        let block = block_behind_check(
+            &access,
+            5,
+            9,
+            &listeners(),
+            "HTTP 404 Not Found (after 1 attempts)",
+        )
+        .await
+        .expect("readable");
+        assert!(block.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_list_fixed_since_the_check_shows_no_block() {
+        let before = Refuses {
+            blocked: vec![ip("127.0.0.1")],
+        };
+        let recorded = refused_from(&before, "127.0.0.1").await;
+        let after = Refuses {
+            blocked: Vec::new(),
+        };
+        let block = block_behind_check(&after, 5, 9, &listeners(), &recorded)
+            .await
+            .expect("readable");
+        assert!(block.is_none());
+    }
+
+    #[tokio::test]
+    async fn uptime_history_refuses_days_out_of_range_without_panicking() {
+        let db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection(),
+        );
+        // No query results are configured: these must be refused before any
+        // date arithmetic or database call.
+        let service = MonitorService::new(db.clone(), create_mock_config_service(&db));
+        for days in [i32::MAX, i32::MIN, -1, 0, MAX_UPTIME_HISTORY_DAYS + 1] {
+            let result = service.get_uptime_history(7, Some(days)).await;
+            assert!(
+                matches!(result, Err(StatusPageError::Validation(ref m)) if m.contains(&days.to_string())),
+                "days={days}"
+            );
+        }
+    }
     use sea_orm::{ActiveModelTrait, PaginatorTrait, Set};
-    use temps_database::test_utils::TestDatabase;
     use temps_entities::{environments, projects, upstream_config::UpstreamList};
+    use temps_test_utils::TestDatabase;
 
     async fn create_test_project(db: &Arc<DatabaseConnection>) -> projects::Model {
         // Use nanoseconds for better uniqueness in parallel tests
@@ -1513,6 +1903,12 @@ mod tests {
             is_active: true,
             is_managed: true,
             next_check_at: None,
+            check_kind: "environment".to_string(),
+            target: None,
+            check_spec: None,
+            request_encrypted: None,
+            probe_from_nodes: false,
+            location_results: None,
             created_at: now,
             updated_at: now,
         }
@@ -1550,7 +1946,8 @@ mod tests {
             .update_monitor(
                 11,
                 UpdateMonitorRequest {
-                    check_path: "/ready".to_string(),
+                    check_path: Some("/ready".to_string()),
+                    ..Default::default()
                 },
             )
             .await
@@ -1574,6 +1971,176 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn update_monitor_renames_and_reschedules_without_touching_the_path() {
+        let mut after = mock_monitor(11, Some("/old"));
+        after.name = "API health".to_string();
+        after.check_interval_seconds = 30;
+        let db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                // The locked read, then the monitor returned after the update.
+                .append_query_results([vec![mock_monitor(11, Some("/old"))], vec![after]])
+                // The interval history row, then the update.
+                .append_exec_results([
+                    sea_orm::MockExecResult {
+                        last_insert_id: 0,
+                        rows_affected: 1,
+                    },
+                    sea_orm::MockExecResult {
+                        last_insert_id: 0,
+                        rows_affected: 1,
+                    },
+                ])
+                .into_connection(),
+        );
+        let service = MonitorService::new(db.clone(), create_mock_config_service(&db));
+
+        let updated = service
+            .update_monitor(
+                11,
+                UpdateMonitorRequest {
+                    name: Some("  API health ".to_string()),
+                    check_interval_seconds: Some(10),
+                    check_path: None,
+                },
+            )
+            .await
+            .expect("rename and interval change should update");
+
+        assert_eq!(updated.name, "API health");
+        drop(service);
+        let db = Arc::try_unwrap(db).unwrap_or_else(|_| panic!("mock database still has owners"));
+        let log = db.into_transaction_log();
+        // The replaced interval is recorded in the transaction that locks the
+        // row and writes the new one, so past windows keep their coverage:
+        // the lock, the history row and the monitor UPDATE are statements of
+        // one transaction, in that order.
+        let statements: Vec<String> = log
+            .iter()
+            .find(|transaction| format!("{transaction:?}").contains("FOR UPDATE"))
+            .expect("the monitor row is locked before the interval changes")
+            .statements()
+            .iter()
+            .map(|statement| format!("{statement:?}"))
+            .collect();
+        let position = |needle: &str| {
+            statements
+                .iter()
+                .position(|statement| statement.contains(needle))
+                .unwrap_or_else(|| {
+                    panic!("no `{needle}` in the locked transaction: {statements:?}")
+                })
+        };
+        let lock = position("FOR UPDATE");
+        let history = position("INSERT INTO \\\"status_monitor_interval_changes\\\"");
+        let update_at = position("UPDATE \\\"status_monitors\\\"");
+        assert!(lock < history && history < update_at, "{statements:?}");
+        let update = statements[update_at].clone();
+        assert!(update.contains(r#"\"name\" = $"#), "{update}");
+        assert!(
+            update.contains(r#"String(Some("API health"))"#),
+            "name is trimmed: {update}"
+        );
+        assert!(
+            update.contains(r#"\"check_interval_seconds\" = $"#),
+            "{update}"
+        );
+        // 10 seconds is below the floor, so the stored interval is 30.
+        assert!(update.contains("Int(Some(30))"), "{update}");
+        assert!(!update.contains("check_path"), "{update}");
+        // The due time from the old interval is cleared in the same UPDATE.
+        assert!(update.contains(r#"\"next_check_at\" = $"#), "{update}");
+        assert!(update.contains("ChronoDateTimeUtc(None)"), "{update}");
+    }
+
+    /// A rename alone keeps the monitor's schedule.
+    #[tokio::test]
+    async fn update_monitor_rename_keeps_the_next_check() {
+        let db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_exec_results([sea_orm::MockExecResult {
+                    last_insert_id: 0,
+                    rows_affected: 1,
+                }])
+                .append_query_results([vec![mock_monitor(11, Some("/old"))]])
+                .into_connection(),
+        );
+        let service = MonitorService::new(db.clone(), create_mock_config_service(&db));
+        service
+            .update_monitor(
+                11,
+                UpdateMonitorRequest {
+                    name: Some("API health".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("rename should update");
+
+        drop(service);
+        let db = Arc::try_unwrap(db).unwrap_or_else(|_| panic!("mock database still has owners"));
+        let update = db
+            .into_transaction_log()
+            .iter()
+            .flat_map(|transaction| transaction.statements())
+            .map(|statement| format!("{statement:?}"))
+            .find(|statement| statement.contains("UPDATE"))
+            .expect("an UPDATE statement was issued");
+        assert!(!update.contains("next_check_at"), "{update}");
+    }
+
+    #[tokio::test]
+    async fn update_monitor_rejects_an_empty_body_or_a_blank_or_long_name() {
+        let db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection(),
+        );
+        let service = MonitorService::new(db.clone(), create_mock_config_service(&db));
+
+        let empty = service
+            .update_monitor(11, UpdateMonitorRequest::default())
+            .await;
+        match empty {
+            Err(StatusPageError::Validation(message)) => {
+                assert!(message.contains("monitor 11"), "{message}");
+                assert!(message.contains("check_interval_seconds"), "{message}");
+            }
+            other => panic!("expected a validation error, got {other:?}"),
+        }
+
+        for name in ["   ".to_string(), "x".repeat(256)] {
+            let result = service
+                .update_monitor(
+                    11,
+                    UpdateMonitorRequest {
+                        name: Some(name),
+                        ..Default::default()
+                    },
+                )
+                .await;
+            assert!(matches!(result, Err(StatusPageError::Validation(_))));
+        }
+
+        drop(service);
+        let db = Arc::try_unwrap(db).unwrap_or_else(|_| panic!("mock database still has owners"));
+        assert!(db.into_transaction_log().is_empty());
+    }
+
+    #[tokio::test]
+    async fn update_monitor_body_with_only_unknown_fields_is_rejected_not_ignored() {
+        // A misspelt field (`check_interval`) used to be accepted and silently
+        // change nothing; with no recognised field the request is now a 400.
+        let request: UpdateMonitorRequest =
+            serde_json::from_str(r#"{"check_interval": 60}"#).expect("body parses");
+        let db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection(),
+        );
+        let service = MonitorService::new(db.clone(), create_mock_config_service(&db));
+
+        let result = service.update_monitor(11, request).await;
+
+        assert!(matches!(result, Err(StatusPageError::Validation(_))));
+    }
+
+    #[tokio::test]
     async fn update_monitor_returns_not_found_for_missing_id() {
         let db = Arc::new(
             sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
@@ -1589,12 +2156,40 @@ mod tests {
             .update_monitor(
                 404,
                 UpdateMonitorRequest {
-                    check_path: "/ready".to_string(),
+                    check_path: Some("/ready".to_string()),
+                    ..Default::default()
                 },
             )
             .await;
 
         assert!(matches!(result, Err(StatusPageError::NotFound)));
+    }
+
+    #[tokio::test]
+    async fn update_monitor_interval_on_a_missing_monitor_records_nothing() {
+        let db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results([Vec::<status_monitors::Model>::new()])
+                .into_connection(),
+        );
+        let service = MonitorService::new(db.clone(), create_mock_config_service(&db));
+
+        let result = service
+            .update_monitor(
+                404,
+                UpdateMonitorRequest {
+                    check_interval_seconds: Some(300),
+                    ..Default::default()
+                },
+            )
+            .await;
+
+        assert!(matches!(result, Err(StatusPageError::NotFound)));
+        drop(service);
+        let db = Arc::try_unwrap(db).unwrap_or_else(|_| panic!("mock database still has owners"));
+        let log = format!("{:?}", db.into_transaction_log());
+        assert!(!log.contains("status_monitor_interval_changes"), "{log}");
+        assert!(!log.contains("UPDATE \\\"status_monitors\\\""), "{log}");
     }
 
     #[tokio::test]
@@ -1608,7 +2203,8 @@ mod tests {
             .update_monitor(
                 11,
                 UpdateMonitorRequest {
-                    check_path: "https://example.test/ready".to_string(),
+                    check_path: Some("https://example.test/ready".to_string()),
+                    ..Default::default()
                 },
             )
             .await;
@@ -1632,7 +2228,8 @@ mod tests {
             .update_monitor(
                 11,
                 UpdateMonitorRequest {
-                    check_path: "/ready".to_string(),
+                    check_path: Some("/ready".to_string()),
+                    ..Default::default()
                 },
             )
             .await;
@@ -2581,6 +3178,336 @@ mod tests {
         assert_eq!(buckets[9].status, "operational");
     }
 
+    /// An hour-aligned one-hour window that ended before now.
+    fn past_hour_window() -> (UtcDateTime, UtcDateTime) {
+        let now = Utc::now().timestamp();
+        let end = ts(now.div_euclid(3_600) * 3_600 - 3_600);
+        (end - chrono::Duration::hours(1), end)
+    }
+
+    async fn insert_check(
+        db: &Arc<DatabaseConnection>,
+        monitor_id: i32,
+        status: &str,
+        checked_at: UtcDateTime,
+    ) {
+        status_checks::ActiveModel {
+            monitor_id: Set(monitor_id),
+            status: Set(status.to_string()),
+            response_time_ms: Set(Some(42)),
+            checked_at: Set(checked_at),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .unwrap();
+    }
+
+    /// A migrated database, or `None` (with a message) when no container
+    /// runtime is available. Any other setup failure, a failed migration
+    /// included, fails the test instead of skipping its assertions.
+    async fn migrated_test_db() -> Option<TestDatabase> {
+        match TestDatabase::with_migrations().await {
+            Ok(test_db) => Some(test_db),
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                println!("Skipping: no container runtime for TestDatabase: {error}");
+                None
+            }
+            Err(error) => panic!("test database setup failed: {error}"),
+        }
+    }
+
+    /// An interval edit that waited for the monitor's row lock behind another
+    /// edit is recorded after it, even though its request arrived first: the
+    /// change is stamped under the lock, and changes are read in lock order.
+    /// Stamped at request time, the waiting edit's row sorted first and gave
+    /// checks before both edits the grace of the middle interval.
+    #[tokio::test]
+    async fn an_edit_that_waited_for_the_lock_is_recorded_after_the_one_holding_it() {
+        use temps_entities::status_monitor_interval_changes as changes;
+        let Some(test_db) = migrated_test_db().await else {
+            return;
+        };
+        let db = test_db.connection_arc();
+        let service = Arc::new(MonitorService::new(
+            db.clone(),
+            create_mock_config_service(&db),
+        ));
+        let (start, end) = past_hour_window();
+        let monitor_id = create_backdated_monitor(&db, start - chrono::Duration::hours(1)).await;
+        insert_check(&db, monitor_id, "operational", start).await;
+
+        // Another edit holds the row lock.
+        let holder = db.begin().await.unwrap();
+        let locked = status_monitors::Entity::find_by_id(monitor_id)
+            .lock_exclusive()
+            .one(&holder)
+            .await
+            .unwrap()
+            .expect("monitor exists");
+
+        // This request arrives now and waits for the lock.
+        let waiting = {
+            let service = service.clone();
+            tokio::spawn(async move {
+                service
+                    .update_monitor(
+                        monitor_id,
+                        UpdateMonitorRequest {
+                            check_interval_seconds: Some(3_600),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(!waiting.is_finished(), "the edit waits for the row lock");
+
+        // The holder changes 60 s to 300 s and commits first.
+        record_interval_change(&holder, monitor_id, locked.check_interval_seconds, 300)
+            .await
+            .unwrap();
+        status_monitors::Entity::update_many()
+            .col_expr(
+                status_monitors::Column::CheckIntervalSeconds,
+                Expr::value(300),
+            )
+            .filter(status_monitors::Column::Id.eq(monitor_id))
+            .exec(&holder)
+            .await
+            .unwrap();
+        holder.commit().await.unwrap();
+        waiting.await.unwrap().unwrap();
+
+        let recorded = changes::Entity::find()
+            .filter(changes::Column::MonitorId.eq(monitor_id))
+            .order_by_asc(changes::Column::ChangedAt)
+            .order_by_asc(changes::Column::Id)
+            .all(db.as_ref())
+            .await
+            .unwrap();
+        assert_eq!(
+            recorded
+                .iter()
+                .map(|change| change.previous_interval_seconds)
+                .collect::<Vec<_>>(),
+            vec![60, 300],
+            "changes in the order they held the lock"
+        );
+        // The check before both edits still ran under 60 s.
+        let status = service
+            .get_current_status_with_timeframes(monitor_id, start, end)
+            .await
+            .unwrap();
+        assert_eq!(
+            (status.monitored_seconds, status.unknown_seconds),
+            (180, 3_420)
+        );
+    }
+
+    /// Issue #2039: the coverage of a window that has ended must not move
+    /// when the monitor's check interval changes afterwards, in either
+    /// direction.
+    #[tokio::test]
+    async fn interval_change_does_not_rewrite_coverage_of_a_completed_window() {
+        let Some(test_db) = migrated_test_db().await else {
+            return;
+        };
+        let db = test_db.connection_arc();
+        let service = MonitorService::new(db.clone(), create_mock_config_service(&db));
+        let (start, end) = past_hour_window();
+        let monitor_id = create_backdated_monitor(&db, start - chrono::Duration::hours(1)).await;
+        // One operational check, every 60 s: it vouches for 180 s.
+        insert_check(&db, monitor_id, "operational", start).await;
+
+        let before = service
+            .get_current_status_with_timeframes(monitor_id, start, end)
+            .await
+            .unwrap();
+        assert_eq!(before.monitored_seconds, 180);
+        assert_eq!(before.unknown_seconds, 3_420);
+
+        for interval in [3_600, 30] {
+            service
+                .update_monitor(
+                    monitor_id,
+                    UpdateMonitorRequest {
+                        check_interval_seconds: Some(interval),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            let after = service
+                .get_current_status_with_timeframes(monitor_id, start, end)
+                .await
+                .unwrap();
+            assert_eq!(
+                (after.monitored_seconds, after.unknown_seconds),
+                (before.monitored_seconds, before.unknown_seconds),
+                "coverage changed after the interval became {interval}s"
+            );
+            assert_eq!(after.uptime_percentage, before.uptime_percentage);
+        }
+
+        let recorded = temps_entities::status_monitor_interval_changes::Entity::find()
+            .filter(
+                temps_entities::status_monitor_interval_changes::Column::MonitorId.eq(monitor_id),
+            )
+            .order_by_asc(temps_entities::status_monitor_interval_changes::Column::ChangedAt)
+            .all(db.as_ref())
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|change| change.previous_interval_seconds)
+            .collect::<Vec<_>>();
+        assert_eq!(recorded, vec![60, 3_600]);
+    }
+
+    /// Each check is credited with the interval in effect when it ran; the
+    /// current interval applies only from the last change on.
+    #[tokio::test]
+    async fn each_check_vouches_for_the_interval_it_ran_under() {
+        let Some(test_db) = migrated_test_db().await else {
+            return;
+        };
+        let db = test_db.connection_arc();
+        let service = MonitorService::new(db.clone(), create_mock_config_service(&db));
+        let (start, end) = past_hour_window();
+        let monitor_id = create_backdated_monitor(&db, start - chrono::Duration::hours(1)).await;
+        let at = |minutes: i64| start + chrono::Duration::minutes(minutes);
+        // 60 s until minute 10, 300 s until minute 30, 120 s (current) after.
+        for (previous, changed_at) in [(60, at(10)), (300, at(30))] {
+            temps_entities::status_monitor_interval_changes::ActiveModel {
+                monitor_id: Set(monitor_id),
+                previous_interval_seconds: Set(previous),
+                changed_at: Set(changed_at),
+                ..Default::default()
+            }
+            .insert(db.as_ref())
+            .await
+            .unwrap();
+        }
+        status_monitors::Entity::update_many()
+            .col_expr(
+                status_monitors::Column::CheckIntervalSeconds,
+                Expr::value(120),
+            )
+            .filter(status_monitors::Column::Id.eq(monitor_id))
+            .exec(db.as_ref())
+            .await
+            .unwrap();
+        insert_check(&db, monitor_id, "operational", at(0)).await; // 60 s: 180
+        insert_check(&db, monitor_id, "major_outage", at(10)).await; // 300 s: 660
+        insert_check(&db, monitor_id, "operational", at(40)).await; // 120 s: 300
+
+        let status = service
+            .get_current_status_with_timeframes(monitor_id, start, end)
+            .await
+            .unwrap();
+        assert_eq!(status.monitored_seconds, 180 + 660 + 300);
+        assert_eq!(status.downtime_seconds, 660);
+        assert_eq!(status.unknown_seconds, 3_600 - (180 + 660 + 300));
+    }
+
+    /// A recorded timestamp that steps back (a clock correction, or nodes
+    /// whose clocks disagree) must not make two interval spans overlap: each
+    /// check gets exactly one grace period, the one in effect when it ran.
+    /// Starting each span at the previous `changed_at` put a check at minute
+    /// 15 in both the first span and the third, which then started at 10.
+    #[tokio::test]
+    async fn a_timestamp_that_steps_back_gives_each_check_one_grace_period() {
+        let Some(test_db) = migrated_test_db().await else {
+            return;
+        };
+        let db = test_db.connection_arc();
+        let service = MonitorService::new(db.clone(), create_mock_config_service(&db));
+        let (start, end) = past_hour_window();
+        let monitor_id = create_backdated_monitor(&db, start - chrono::Duration::hours(1)).await;
+        let at = |minutes: i64| start + chrono::Duration::minutes(minutes);
+        // In lock (id) order: 300 s until minute 20, 120 s until a time
+        // stamped minute 10, 600 s until minute 40, 60 s (current) after.
+        for (previous, changed_at) in [(300, at(20)), (120, at(10)), (600, at(40))] {
+            temps_entities::status_monitor_interval_changes::ActiveModel {
+                monitor_id: Set(monitor_id),
+                previous_interval_seconds: Set(previous),
+                changed_at: Set(changed_at),
+                ..Default::default()
+            }
+            .insert(db.as_ref())
+            .await
+            .unwrap();
+        }
+        insert_check(&db, monitor_id, "operational", at(15)).await; // 300 s: 660
+        insert_check(&db, monitor_id, "major_outage", at(30)).await; // 600 s: 1,260
+
+        let status = service
+            .get_current_status_with_timeframes(monitor_id, start, end)
+            .await
+            .unwrap();
+        assert_eq!(status.monitored_seconds, 660 + 1_260);
+        assert_eq!(status.downtime_seconds, 1_260);
+        assert_eq!(status.unknown_seconds, 3_600 - (660 + 1_260));
+    }
+
+    /// The coverage scan reaches back only for intervals whose checks can
+    /// still cover the window. Taking the longest interval ever recorded let
+    /// a daily interval, set once and reverted, widen every later scan back
+    /// to the check retention limit.
+    #[tokio::test]
+    async fn an_interval_that_ended_long_ago_does_not_widen_the_coverage_scan() {
+        use super::super::interval_history::coverage_lookback_secs;
+        let Some(test_db) = migrated_test_db().await else {
+            return;
+        };
+        let db = test_db.connection_arc();
+        let service = MonitorService::new(db.clone(), create_mock_config_service(&db));
+        let (start, end) = past_hour_window();
+        let monitor_id = create_backdated_monitor(&db, start - chrono::Duration::days(30)).await;
+        let secs = chrono::Duration::seconds;
+        // The current interval is 60 s: a grace of 180 s.
+        let lookback = || coverage_lookback_secs(db.as_ref(), monitor_id, start, 180.0);
+        // (previous interval, when it ended, expected lookback afterwards)
+        let changes = [
+            // A daily interval that ended ten days ago.
+            (86_400, start - chrono::Duration::days(10), 180.0),
+            // An hourly one that ended exactly one grace (7,260 s) before
+            // `start`: its last check vouches for nothing past `start`.
+            (3_600, start - secs(7_260), 180.0),
+            // A 300 s one (grace 660 s) that ended ten minutes before `start`.
+            (300, start - secs(600), 660.0),
+        ];
+        for (previous, changed_at, expected) in changes {
+            temps_entities::status_monitor_interval_changes::ActiveModel {
+                monitor_id: Set(monitor_id),
+                previous_interval_seconds: Set(previous),
+                changed_at: Set(changed_at),
+                ..Default::default()
+            }
+            .insert(db.as_ref())
+            .await
+            .unwrap();
+            assert_eq!(
+                lookback().await.unwrap(),
+                expected,
+                "after recording the end of a {previous}s interval"
+            );
+        }
+
+        // A check under the 300 s interval, 620 s before `start`, still
+        // vouches for the first 40 s of the window.
+        insert_check(&db, monitor_id, "operational", start - secs(620)).await;
+        let status = service
+            .get_current_status_with_timeframes(monitor_id, start, end)
+            .await
+            .unwrap();
+        assert_eq!(status.monitored_seconds, 40);
+        assert_eq!(status.unknown_seconds, 3_560);
+    }
+
     #[tokio::test]
     async fn monitor_with_no_checks_reports_no_uptime_and_unknown_buckets() {
         let test_db = TestDatabase::with_migrations().await.unwrap();
@@ -2874,5 +3801,27 @@ mod tests {
         assert_eq!(project_monitor_status(2, 1, 0, 0, 1), "no_address");
         assert_eq!(project_monitor_status(2, 0, 1, 0, 1), "operational");
         assert_eq!(project_monitor_status(2, 0, 0, 1, 1), "down");
+    }
+}
+
+#[cfg(test)]
+mod worker_runtime_status_tests {
+    use super::runtime_monitor_status;
+    #[test]
+    fn only_fresh_worker_health_answers_when_external_uptime_has_no_address() {
+        assert_eq!(
+            runtime_monitor_status("no_address", 1, 1, 0),
+            Some("healthy")
+        );
+        assert_eq!(
+            runtime_monitor_status("no_address", 2, 1, 1),
+            Some("unhealthy")
+        );
+        assert_eq!(
+            runtime_monitor_status("no_address", 2, 1, 0),
+            Some("unknown")
+        );
+        assert_eq!(runtime_monitor_status("down", 1, 1, 0), None);
+        assert_eq!(runtime_monitor_status("no_address", 0, 0, 0), None);
     }
 }

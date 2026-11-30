@@ -17,6 +17,10 @@ Apply [the CLI runtime and safety contract](../cli-runtime.md) before executing 
 - [`cloud billing`](#cloud-billing)
 - [`cloud console-access`](#cloud-console-access)
 - [`cloud telemetry`](#cloud-telemetry)
+- [`cloud get-ai-capability`](#cloud-get-ai-capability)
+- [`cloud reconcile-backup-source`](#cloud-reconcile-backup-source)
+- [`cloud features`](#cloud-features)
+- [`cloud get-capability`](#cloud-get-capability)
 
 ## `cloud`
 
@@ -35,6 +39,10 @@ Temps Cloud
 - `billing` - Manage Temps Cloud billing and subscription
 - `console-access` - Console access through Temps Cloud (ADR-045) -- Cloud members with the owner/admin role can open this console with no inbound port
 - `telemetry` - Where a project’s spans are written — this instance, or Temps Cloud (ADR-041)
+- `get-ai-capability` - Get cloud ai capability
+- `reconcile-backup-source` - Reconcile cloud backup source
+- `features` - Turn the Temps Cloud features this instance uses on or off; omitted ones keep their setting
+- `get-capability` - Get cloud capability
 
 ### `cloud login`
 
@@ -140,6 +148,8 @@ Provision a new VPS instance
 
 Show VPS instance details and provisioning logs
 
+**Usage:** `cloud vps show <id> [options]`
+
 **Options:**
 
 | Flag | Description | Default | Required |
@@ -150,13 +160,19 @@ Show VPS instance details and provisioning logs
 
 Destroy a VPS instance
 
+**Usage:** `cloud vps destroy <id>`
+
 #### `cloud vps retry`
 
 Retry failed VPS provisioning
 
+**Usage:** `cloud vps retry <id>`
+
 #### `cloud vps credentials`
 
 Show VPS panel credentials
+
+**Usage:** `cloud vps credentials <id> [options]`
 
 **Options:**
 
@@ -312,12 +328,15 @@ Show where a project’s spans are written, what is queued, and any gaps
 
 Set the write mode to "local" (stored on this instance) or "cloud" (written to Temps Cloud, not stored here)
 
+**Usage:** `cloud telemetry write-mode set <mode> [options]`
+
 **Options:**
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <slug>` | Project slug | - | No |
 | `--fidelity <tier>` | Also set Cloud telemetry fidelity: metered or queryable. "cloud" requires "queryable". | - | No |
+| `--analytics <mode>` | Also set where analytics and metrics are written: local or cloud | - | No |
 | `-f, --force` | Skip confirmation | - | No |
 | `-y, --yes` | Skip confirmation prompts (alias for --force) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -352,6 +371,8 @@ Switch many projects to Temps Cloud and ship their history in one job — estima
 
 Show the Temps Cloud activation running on this instance — progress, ETA, skips and failures
 
+**Usage:** `cloud telemetry bulk-status [batch_id] [options]`
+
 **Options:**
 
 | Flag | Description | Default | Required |
@@ -363,9 +384,61 @@ Show the Temps Cloud activation running on this instance — progress, ETA, skip
 
 Stop a Temps Cloud activation at its next chunk boundary
 
+**Usage:** `cloud telemetry bulk-cancel <batch_id> [options]`
+
 **Options:**
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-y, --yes` | Skip confirmation | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `cloud get-ai-capability`
+
+Get cloud ai capability
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+### `cloud reconcile-backup-source`
+
+Reconcile cloud backup source
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+### `cloud features`
+
+Turn the Temps Cloud features this instance uses on or off; omitted ones keep their setting
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--backups-enabled` | Off-site backups through Temps Cloud | - | No |
+| `--no-backups-enabled` | Set backups_enabled to false | - | No |
+| `--console-access-enabled` | Let Temps Cloud open this console (see `temps cloud console-access`) | - | No |
+| `--no-console-access-enabled` | Set console_access_enabled to false | - | No |
+| `--notifications-enabled` | Notifications delivered through Temps Cloud | - | No |
+| `--no-notifications-enabled` | Set notifications_enabled to false | - | No |
+| `--telemetry-enabled` | Cloud telemetry for spans, analytics and metrics | - | No |
+| `--no-telemetry-enabled` | Set telemetry_enabled to false | - | No |
+| `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
+| `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `cloud get-capability`
+
+Get cloud capability
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
 | `--json` | Output in JSON format | - | No |

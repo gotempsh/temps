@@ -11,7 +11,8 @@ import {
   getApiKeyPermissions,
   listApiKeys
 } from '../../api/sdk.gen.js'
-import type { ApiKeyResponse } from '../../api/types.gen.js'
+import type { ApiKeyResponse, ListApiKeysData } from '../../api/types.gen.js'
+import { fieldFlags } from '../../lib/endpoint.js'
 import { requireAuth } from '../../config/store.js'
 import { client, getErrorMessage, setupClient } from '../../lib/api-client.js'
 import { colors, header, icons, info, json, keyValue, newline, success, warning } from '../../ui/output.js'
@@ -36,6 +37,46 @@ export function computeExpiryIso(daysInput: string, from: Date = new Date()): st
   return expiry.toISOString()
 }
 
+/**
+ * The role type to send for a key with `permissions`. An explicit permission
+ * list makes a custom key: a predefined role carries its own permissions, and
+ * the server refuses a list sent with one instead of dropping it.
+ */
+export function roleTypeForPermissions(roleType: string, permissions: string[] | null): string {
+  return permissions && permissions.length > 0 ? 'custom' : roleType
+}
+
+export type Parsed<T> = { ok: true; value: T } | { ok: false; error: string }
+
+/** The permissions named by `--permissions`: every entry non-blank. */
+export function parsePermissionsFlag(value: string): Parsed<string[]> {
+  const permissions = value.split(',').map(p => p.trim())
+  if (permissions.some(p => p === '')) {
+    return { ok: false, error: '--permissions has an empty entry; list permission names separated by commas' }
+  }
+  return { ok: true, value: permissions }
+}
+
+/**
+ * The permissions picked by number from `available` (1-based). Every entry
+ * must be one of the listed numbers: a key is never created from part of a
+ * selection, nor with the role's own permissions when the user asked to choose.
+ */
+export function parsePermissionSelection(input: string, available: string[]): Parsed<string[]> {
+  const entries = input.split(',').map(s => s.trim())
+  if (entries.every(e => e === '')) {
+    return { ok: false, error: 'No permissions selected; enter at least one number from the list' }
+  }
+  const invalid = entries.filter(e => !/^\d+$/.test(e) || Number(e) < 1 || Number(e) > available.length)
+  if (invalid.length > 0) {
+    return {
+      ok: false,
+      error: `Not on the list: ${invalid.map(e => `"${e}"`).join(', ')}; enter numbers from 1 to ${available.length}`,
+    }
+  }
+  return { ok: true, value: [...new Set(entries.map(e => available[Number(e) - 1]!))] }
+}
+
 export function groupPermissionsByCategory<T extends { category?: string | null }>(
   permissions: T[],
 ): Map<string, T[]> {
@@ -50,7 +91,17 @@ export function groupPermissionsByCategory<T extends { category?: string | null 
   return categories
 }
 
+export function parseApiKeyScope(project?: string, environment?: string): { project_id: number | null, environment_id: number | null } | null {
+  const parse = (value: string) => /^\d+$/.test(value) && Number.isSafeInteger(Number(value)) && Number(value) > 0 && Number(value) <= 2147483647 ? Number(value) : null
+  const projectId = project === undefined ? null : parse(project)
+  const environmentId = environment === undefined ? null : parse(environment)
+  if ((project !== undefined && projectId === null) || (environment !== undefined && (environmentId === null || projectId === null))) return null
+  return {project_id: projectId, environment_id: environmentId}
+}
+
 interface CreateOptions {
+  projectId?: string
+  environmentId?: string
   name?: string
   role?: string
   expiresIn?: string
@@ -79,12 +130,12 @@ export function registerApiKeysCommands(program: Command): void {
     .alias('keys')
     .description('Manage API keys for programmatic access')
 
-  apikeys
+  const list = apikeys
     .command('list')
     .alias('ls')
     .description('List all API keys')
     .option('--json', 'Output in JSON format')
-    .action(listApiKeysAction)
+  LIST_QUERY.addTo(list).action(listApiKeysAction)
 
   apikeys
     .command('create')
@@ -93,7 +144,9 @@ export function registerApiKeysCommands(program: Command): void {
     .option('-n, --name <name>', 'API key name')
     .option('-r, --role <role>', 'Role type (admin, platform_admin, user, reader, api_reader, custom, metrics_ingest)')
     .option('-e, --expires-in <days>', 'Expires in N days (7, 30, 90, 365)')
-    .option('-p, --permissions <permissions>', 'Comma-separated list of permissions')
+    .option('-p, --permissions <permissions>', 'Comma-separated list of the key\'s exact permissions (the key uses the custom role)')
+    .option('--project-id <id>', 'Confine to one project’s deployment and environment APIs')
+    .option('--environment-id <id>', 'Confine to one environment (requires --project-id)')
     .option('-y, --yes', 'Skip confirmation prompts (for automation)')
     .action(createApiKeyAction)
 
@@ -132,12 +185,15 @@ export function registerApiKeysCommands(program: Command): void {
     .action(listPermissions)
 }
 
+const LIST_QUERY = fieldFlags<NonNullable<ListApiKeysData['query']>>({ page: 'int', page_size: { kind: 'int', help: 'Keys per page (max 100)' } }, 'query')
+
 async function listApiKeysAction(options: { json?: boolean }): Promise<void> {
+  const query = await LIST_QUERY.read(options)
   await requireAuth()
   await setupClient()
 
   const keysData = await withSpinner('Fetching API keys...', async () => {
-    const { data, error } = await listApiKeys({ client })
+    const { data, error } = await listApiKeys({ client, query })
     if (error) {
       throw new Error(getErrorMessage(error))
     }
@@ -176,6 +232,12 @@ async function listApiKeysAction(options: { json?: boolean }): Promise<void> {
 }
 
 async function createApiKeyAction(options: CreateOptions): Promise<void> {
+  const scope = parseApiKeyScope(options.projectId, options.environmentId)
+  if (!scope) {
+    warning('Use positive project/environment IDs; --environment-id requires --project-id')
+    process.exitCode = 1
+    return
+  }
   await requireAuth()
   await setupClient()
 
@@ -183,6 +245,17 @@ async function createApiKeyAction(options: CreateOptions): Promise<void> {
   let roleType: string
   let expiresAt: string | null = null
   let selectedPermissions: string[] | null = null
+
+  // An explicit --permissions list is the key's permissions in either mode.
+  if (options.permissions !== undefined) {
+    const parsed = parsePermissionsFlag(options.permissions)
+    if (!parsed.ok) {
+      warning(parsed.error)
+      process.exitCode = 1
+      return
+    }
+    selectedPermissions = parsed.value
+  }
 
   // Check if automation mode (all required params provided)
   const isAutomation = options.yes && options.name && options.role
@@ -205,11 +278,6 @@ async function createApiKeyAction(options: CreateOptions): Promise<void> {
         return
       }
       expiresAt = iso
-    }
-
-    // Handle permissions
-    if (options.permissions) {
-      selectedPermissions = options.permissions.split(',').map(p => p.trim())
     }
   } else {
     // Interactive mode
@@ -246,11 +314,13 @@ async function createApiKeyAction(options: CreateOptions): Promise<void> {
       expiresAt = expiry.toISOString()
     }
 
-    // Get available permissions
-    const { data: permissionsData } = await getApiKeyPermissions({ client })
+    // Get available permissions, unless --permissions already named them.
+    const { data: permissionsData } = selectedPermissions
+      ? { data: undefined }
+      : await getApiKeyPermissions({ client })
     const permissionsList = permissionsData?.permissions ?? []
 
-    if (permissionsList.length > 0) {
+    if (!selectedPermissions && permissionsList.length > 0) {
       const useCustomPermissions = await promptConfirm({
         message: 'Customize permissions? (otherwise all permissions for role will be granted)',
         default: false,
@@ -266,20 +336,31 @@ async function createApiKeyAction(options: CreateOptions): Promise<void> {
           default: '',
         })
 
-        if (permInput) {
-          const indices = permInput.split(',').map(s => parseInt(s.trim(), 10) - 1)
-          selectedPermissions = indices
-            .filter(i => i >= 0 && i < permissionsList.length)
-            .map(i => permissionsList[i]!.name)
+        const picked = parsePermissionSelection(permInput, permissionsList.map(p => p.name))
+        if (!picked.ok) {
+          warning(`${picked.error}. No API key was created.`)
+          process.exitCode = 1
+          return
         }
+        selectedPermissions = picked.value
       }
     }
+  }
+
+  // An explicit permission list is the key's exact permissions, which only
+  // the custom role carries; a predefined role brings its own and the server
+  // refuses both together. Applies to --permissions and to the prompt alike.
+  const pickedRole = roleType
+  roleType = roleTypeForPermissions(roleType, selectedPermissions)
+  if (roleType !== pickedRole) {
+    info(`Using the custom role: the key gets exactly the permissions listed, not those of the ${pickedRole} role`)
   }
 
   const result = await withSpinner('Creating API key...', async () => {
     const { data, error } = await createApiKey({
       client,
       body: {
+        ...scope,
         name,
         role_type: roleType,
         expires_at: expiresAt,
@@ -304,6 +385,7 @@ async function createApiKeyAction(options: CreateOptions): Promise<void> {
     keyValue('ID', result.id)
     keyValue('Name', result.name)
     keyValue('Role', result.role_type)
+    keyValue('Scope', result.project_id ? `Project #${result.project_id}${result.environment_id ? ` / Environment #${result.environment_id}` : ''}` : 'Account-wide')
     keyValue('Prefix', result.key_prefix)
     if (result.expires_at) {
       keyValue('Expires', new Date(result.expires_at).toLocaleString())

@@ -6,14 +6,11 @@ import { isInternalConsolePath } from '@/lib/cloud-telemetry-activation'
 /** `context_type` of conversations started from the Temps assistant. */
 export const ASSISTANT_CONTEXT_TYPE = 'assistant'
 
-/**
- * Where an operator pastes the one key the assistant needs. The query opens the
- * add-key dialog on the AI Gateway page with OpenRouter preselected.
- */
-export const OPENROUTER_SETUP_PATH = '/ai-gateway?add=openrouter'
+/** The AI providers page, where every supported provider can be added. */
+export const PROVIDER_SETUP_PATH = '/ai-gateway'
 
 export const NO_PROVIDER_REASON =
-  'No AI provider is configured. Add an OpenRouter API key to start managing Temps by chat.'
+  'No AI provider is configured. Add a provider key to start managing Temps by chat.'
 
 /** Gateway permission mode that has every change wait for the user's approval. */
 export const ASK_BEFORE_CHANGES_MODE = 'confirm-actions'
@@ -24,13 +21,15 @@ export const ASK_BEFORE_CHANGES_MODE = 'confirm-actions'
  */
 export const RUN_CHANGES_AUTOMATICALLY_MODE = 'auto'
 
+/** The two permission modes the assistant offers, in the order they are listed. */
+export const ASSISTANT_PERMISSION_CHOICES = [
+  { id: ASK_BEFORE_CHANGES_MODE, label: 'Ask' },
+  { id: RUN_CHANGES_AUTOMATICALLY_MODE, label: 'Full permission' },
+] as const
+
 /** Whether a conversation's permission mode makes changes wait for approval. */
 export function asksBeforeChanges(permissionModeId: string | null): boolean {
   return permissionModeId === ASK_BEFORE_CHANGES_MODE
-}
-
-export function permissionModeForAsk(ask: boolean): string {
-  return ask ? ASK_BEFORE_CHANGES_MODE : RUN_CHANGES_AUTOMATICALLY_MODE
 }
 
 /**
@@ -46,6 +45,44 @@ export const ASSISTANT_EXAMPLE_PROMPTS: readonly string[] = [
   'Build a page with a visit counter stored in Redis and deploy it',
   'Deploy a public Git repository and give me its URL',
 ]
+
+/**
+ * Things to ask once the user has services running: questions the assistant
+ * answers from what Temps already records (deployments, errors, traffic), so
+ * the chat starts from the user's own platform rather than a demo app.
+ */
+export const ASSISTANT_OPERATE_PROMPTS: readonly string[] = [
+  'Check my services for failed deployments and explain why they failed',
+  'Which services had the most errors in the last 24 hours?',
+  'Summarize what changed across my services this week',
+]
+
+/** The same questions, about one project the new chat is scoped to. */
+export function projectExamplePrompts(projectName: string): string[] {
+  return [
+    `Why did the latest deployment of ${projectName} fail, if it did?`,
+    `What are the most frequent errors in ${projectName} this week?`,
+    `How is traffic to ${projectName} trending compared to last week?`,
+  ]
+}
+
+/**
+ * The suggestions under the composer. A new instance gets complete goals that
+ * need nothing yet; once services exist the suggestions turn to them, keeping
+ * one build goal so the assistant's other half stays visible; a chat scoped to
+ * one project asks about that project.
+ */
+export function assistantExamplePrompts({
+  hasProjects,
+  projectName,
+}: {
+  hasProjects: boolean
+  projectName?: string | null
+}): readonly string[] {
+  if (projectName) return projectExamplePrompts(projectName)
+  if (!hasProjects) return ASSISTANT_EXAMPLE_PROMPTS
+  return [...ASSISTANT_OPERATE_PROMPTS, ASSISTANT_EXAMPLE_PROMPTS[1]]
+}
 
 const LAST_MODEL_KEY = 'temps.assistant.last-model'
 
@@ -100,6 +137,21 @@ export function isAssistantConversation(conversation: {
   return conversation.context_type === ASSISTANT_CONTEXT_TYPE
 }
 
+/**
+ * Whether a chat belongs to the user rather than to a project: the assistant,
+ * and the application and global chats started on the retired AI workspace
+ * page. They all open through the user-rooted routes.
+ */
+export function isUserRootedConversation(conversation: {
+  context_type: string
+}): boolean {
+  return (
+    isAssistantConversation(conversation) ||
+    conversation.context_type === 'application' ||
+    conversation.context_type === 'global'
+  )
+}
+
 /** The fields of the provider-status capability response the assistant reads. */
 export interface AssistantCapabilityInput {
   gateway_available: boolean
@@ -134,7 +186,7 @@ export function unconfiguredAssistant(
     reason: status?.reason?.trim() || NO_PROVIDER_REASON,
     setupPath: isInternalConsolePath(status?.setup_path)
       ? status.setup_path
-      : OPENROUTER_SETUP_PATH,
+      : PROVIDER_SETUP_PATH,
   }
 }
 

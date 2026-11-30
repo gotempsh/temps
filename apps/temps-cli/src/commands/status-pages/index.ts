@@ -25,23 +25,29 @@ import type {
   StatusPageResponse,
 } from '../../api/types.gen.js'
 import { withSpinner } from '../../ui/spinner.js'
+import { ValidationError } from '../../utils/errors.js'
 import { printTable, type TableColumn } from '../../ui/table.js'
 import { promptConfirm } from '../../ui/prompts.js'
 import {
   newline, header, icons, json, colors, success, info, warning,
   keyValue, formatDate,
 } from '../../ui/output.js'
+import { registerSubscriberCommands } from './subscribers.js'
+import { registerMaintenanceCommands } from './maintenance.js'
+import { registerWebhookCommands } from './webhooks.js'
+import { fieldFlags } from '../../lib/endpoint.js'
+import type { StatusPageAppearanceInput } from '../../api/types.gen.js'
 
 interface ListOptions {
-  projectId: string
+  projectId?: string
   json?: boolean
 }
 
 interface CreateOptions {
-  projectId: string
   title: string
   description?: string
   monitor?: string[]
+  group?: string[]
   json?: boolean
 }
 
@@ -55,7 +61,7 @@ interface UpdateOptions extends IdOptions {
   title?: string
   description?: string
   monitor?: string[]
-  clearMonitors?: boolean
+  group?: string[]
 }
 
 function collect(value: string, previous: string[] = []): string[] {
@@ -67,6 +73,16 @@ function collect(value: string, previous: string[] = []): string[] {
  * error message. The public name is what visitors see; it is required so an
  * internal monitor name is never published by default.
  */
+/** How the public page looks; on update, omitted settings keep their value. */
+const APPEARANCE = fieldFlags<StatusPageAppearanceInput>({
+  theme: { kind: 'string', help: 'Color scheme of the public page', values: ['auto', 'light', 'dark'] },
+  accent_color: { kind: 'string', help: 'Accent color, e.g. #2563eb' },
+  logo_url: { kind: 'string', help: 'HTTPS URL of the logo shown in the header' },
+  website_url: { kind: 'string', help: 'Where the logo links to' },
+  show_response_times: { kind: 'bool', help: 'Show monitor response times' },
+  show_uptime_percentage: { kind: 'bool', help: 'Show uptime percentages' },
+})
+
 export function parseMonitorSpec(spec: string): StatusPageMonitorInput | string {
   const separator = spec.indexOf('=')
   if (separator <= 0) {
@@ -112,6 +128,52 @@ export function publicUrlNote(page: PublicUrlFields): string | null {
   return `${status.reason}${fix}`
 }
 
+/**
+ * Apply `--group "<group name>=<monitor-id>,<monitor-id>"` specs to a
+ * selection, or return an error message. Components sharing a group are shown
+ * together under its name on the public page.
+ */
+export function applyGroupSpecs(
+  selection: StatusPageMonitorInput[],
+  specs: string[] | undefined,
+): StatusPageMonitorInput[] | string {
+  const groups = new Map<number, string>()
+  for (const spec of specs ?? []) {
+    // The ids come last, so a group name may itself contain "=".
+    const separator = spec.lastIndexOf('=')
+    const name = separator > 0 ? spec.slice(0, separator).trim() : ''
+    if (!name) {
+      return `Invalid --group "${spec}": use <group name>=<monitor-id>,..., e.g. "Cloud=12,13"`
+    }
+    for (const raw of spec.slice(separator + 1).split(',')) {
+      const id = Number(raw.trim())
+      if (!Number.isInteger(id) || id <= 0) {
+        return `Invalid monitor id "${raw.trim()}" in --group "${spec}"`
+      }
+      if (!selection.some((m) => m.monitor_id === id)) {
+        return `--group "${spec}" names monitor ${id}, which is not selected with --monitor`
+      }
+      const previous = groups.get(id)
+      if (previous !== undefined && previous !== name) {
+        return `Monitor ${id} is in two groups: "${previous}" and "${name}"`
+      }
+      groups.set(id, name)
+    }
+  }
+  return selection.map((m) =>
+    groups.has(m.monitor_id) ? { ...m, group_name: groups.get(m.monitor_id) } : m)
+}
+
+/** `--monitor` and `--group` specs as a selection, or an error message. */
+export function parseSelection(
+  monitorSpecs: string[] | undefined,
+  groupSpecs: string[] | undefined,
+): StatusPageMonitorInput[] | string {
+  const selection = parseMonitorSpecs(monitorSpecs)
+  if (typeof selection === 'string') return selection
+  return applyGroupSpecs(selection, groupSpecs)
+}
+
 export function parseMonitorSpecs(
   specs: string[] | undefined,
 ): StatusPageMonitorInput[] | string {
@@ -142,6 +204,12 @@ function printPage(page: StatusPageResponse): void {
   if (page.public_json_url) {
     keyValue('JSON', page.public_json_url)
   }
+  if (page.public_feed_url) {
+    keyValue('Atom feed', page.public_feed_url)
+  }
+  if (page.has_password) {
+    keyValue('Access', 'password required (no feed)')
+  }
   const urlNote = publicUrlNote(page)
   if (urlNote) {
     warning(urlNote)
@@ -159,7 +227,9 @@ function printPage(page: StatusPageResponse): void {
   } else {
     printTable(page.monitors, [
       { header: 'Monitor ID', key: 'monitor_id', width: 10 },
+      { header: 'Project', key: 'project_name' },
       { header: 'Internal name (private)', key: 'monitor_name', color: (v) => colors.muted(v) },
+      { header: 'Group', accessor: (m) => m.group_name ?? '-' },
       { header: 'Public name', key: 'display_name', color: (v) => colors.bold(v) },
     ], { style: 'minimal' })
   }
@@ -408,29 +478,35 @@ export function registerStatusPagesCommands(program: Command): void {
   const pages = program
     .command('status-pages')
     .alias('status-page')
-    .description('Publish public status pages for selected monitors')
+    .description('Publish public status pages showing monitors from any of your projects')
 
   pages
     .command('list')
     .alias('ls')
-    .description('List a project\'s status pages')
-    .requiredOption('--project-id <id>', 'Project ID')
+    .description('List status pages, optionally only those showing one project')
+    .option('--project-id <id>', 'Only pages with a component from this project')
     .option('--json', 'Output in JSON format')
     .action(async (options: ListOptions) => {
       await requireAuth()
       await setupClient()
-      const projectId = parseId(options.projectId, 'project ID')
-      if (projectId === null) return
+      let projectId: number | undefined
+      if (options.projectId !== undefined) {
+        const parsed = parseId(options.projectId, 'project ID')
+        if (parsed === null) return
+        projectId = parsed
+      }
       const result = await run('Fetching status pages...', () =>
-        listStatusPages({ client, path: { project_id: projectId }, query: { page_size: 100 } }))
+        listStatusPages({ client, query: { page_size: 100, project_id: projectId } }))
       if (options.json) {
         json(result)
         return
       }
       newline()
-      header(`${icons.info} Status pages for project ${projectId} (${result.total})`)
+      header(projectId === undefined
+        ? `${icons.info} Status pages (${result.total})`
+        : `${icons.info} Status pages showing project ${projectId} (${result.total})`)
       if (result.items.length === 0) {
-        info(`Create one with: temps status-pages create --project-id ${projectId} --title "Status" --monitor <monitor-id>=API`)
+        info('Create one with: temps status-pages create --title "Status" --monitor <monitor-id>=API')
         newline()
         return
       }
@@ -438,6 +514,7 @@ export function registerStatusPagesCommands(program: Command): void {
         { header: 'ID', key: 'id', width: 6 },
         { header: 'Title', key: 'title', color: (v) => colors.bold(v) },
         { header: 'State', accessor: (p) => (p.is_published ? 'published' : 'draft') },
+        { header: 'Projects', accessor: (p) => p.projects.map((x) => x.name).join(', ') || '-' },
         { header: 'Monitors', accessor: (p) => String(p.monitors.length) },
         { header: 'Public URL', accessor: (p) => (p.is_published ? publicUrlLabel(p) : '-') },
       ]
@@ -450,29 +527,30 @@ export function registerStatusPagesCommands(program: Command): void {
       newline()
     })
 
-  pages
-    .command('create')
-    .description('Create a draft status page')
-    .requiredOption('--project-id <id>', 'Project ID')
-    .requiredOption('-t, --title <title>', 'Public page title')
-    .option('-d, --description <text>', 'Public description')
-    .option('-m, --monitor <id=name>', 'Monitor to show and its public name (repeatable)', collect)
-    .option('--json', 'Output in JSON format')
-    .action(async (options: CreateOptions) => {
+  APPEARANCE.addTo(
+    pages
+      .command('create')
+      .description('Create a draft status page; monitors may come from any project')
+      .requiredOption('-t, --title <title>', 'Public page title')
+      .requiredOption('-m, --monitor <id=name>', 'Monitor to show and its public name (repeatable)', collect)
+      .option('-g, --group <name=ids>', 'Show monitors together under a group, e.g. "Cloud=12,13" (repeatable)', collect)
+      .option('-d, --description <text>', 'Public description')
+      .option('--json', 'Output in JSON format'),
+  ).action(async (options: CreateOptions) => {
+      const appearance = await APPEARANCE.read(options)
       await requireAuth()
       await setupClient()
-      const projectId = parseId(options.projectId, 'project ID')
-      if (projectId === null) return
-      const monitors = parseMonitorSpecs(options.monitor)
-      if (typeof monitors === 'string') {
-        warning(monitors)
-        return
-      }
+      const monitors = parseSelection(options.monitor, options.group)
+      if (typeof monitors === 'string') throw new ValidationError(monitors)
       const page = await run('Creating status page...', () =>
         createStatusPage({
           client,
-          path: { project_id: projectId },
-          body: { title: options.title, description: options.description ?? null, monitors },
+          body: {
+            title: options.title,
+            description: options.description ?? null,
+            monitors,
+            ...(Object.keys(appearance).length > 0 && { appearance }),
+          },
         }))
       if (options.json) {
         json(page)
@@ -501,29 +579,29 @@ export function registerStatusPagesCommands(program: Command): void {
       printPage(page)
     })
 
-  pages
-    .command('update')
-    .description('Change the title, description or monitor selection')
-    .requiredOption('--id <id>', 'Status page ID')
-    .option('-t, --title <title>', 'Public page title')
-    .option('-d, --description <text>', 'Public description ("" clears it)')
-    .option('-m, --monitor <id=name>', 'Replace the selection; repeat for each monitor', collect)
-    .option('--clear-monitors', 'Remove every monitor (drafts only)')
-    .option('--json', 'Output in JSON format')
-    .action(async (options: UpdateOptions) => {
+  APPEARANCE.addTo(
+    pages
+      .command('update')
+      .description('Change the title, description or monitor selection')
+      .requiredOption('--id <id>', 'Status page ID')
+      .option('-t, --title <title>', 'Public page title')
+      .option('-d, --description <text>', 'Public description ("" clears it)')
+      .option('-m, --monitor <id=name>', 'Replace the selection; repeat for each monitor', collect)
+      .option('-g, --group <name=ids>', 'With --monitor: group monitors, e.g. "Cloud=12,13" (repeatable)', collect)
+      .option('--json', 'Output in JSON format'),
+  ).action(async (options: UpdateOptions) => {
+      const appearance = await APPEARANCE.read(options)
       await requireAuth()
       await setupClient()
       const id = parseId(options.id, 'status page ID')
       if (id === null) return
       let monitors: StatusPageMonitorInput[] | undefined
-      if (options.clearMonitors) {
-        monitors = []
-      } else if (options.monitor) {
-        const parsed = parseMonitorSpecs(options.monitor)
-        if (typeof parsed === 'string') {
-          warning(parsed)
-          return
-        }
+      if (options.group && !options.monitor) {
+        throw new ValidationError('--group needs the full selection: pass every --monitor as well')
+      }
+      if (options.monitor) {
+        const parsed = parseSelection(options.monitor, options.group)
+        if (typeof parsed === 'string') throw new ValidationError(parsed)
         monitors = parsed
       }
       const page = await run('Updating status page...', () =>
@@ -534,6 +612,7 @@ export function registerStatusPagesCommands(program: Command): void {
             ...(options.title !== undefined && { title: options.title }),
             ...(options.description !== undefined && { description: options.description }),
             ...(monitors !== undefined && { monitors }),
+            ...(Object.keys(appearance).length > 0 && { appearance }),
           },
         }))
       if (options.json) {
@@ -545,9 +624,9 @@ export function registerStatusPagesCommands(program: Command): void {
     })
 
   for (const [name, description, label, call, done] of [
-    ['publish', 'Publish the page at its public URL', 'Publishing...', publishStatusPage, 'Published'],
-    ['unpublish', 'Unpublish; the public URL returns 404 immediately', 'Unpublishing...', unpublishStatusPage, 'Unpublished'],
-    ['rotate-url', 'Replace the public URL; the old one stops working', 'Replacing URL...', rotateStatusPageUrl, 'Public URL replaced'],
+    ['publish', 'Publish the page at its public URL', 'Publishing...', (id: number) => publishStatusPage({ client, path: { status_page_id: id } }), 'Published'],
+    ['unpublish', 'Unpublish; the public URL returns 404 immediately', 'Unpublishing...', (id: number) => unpublishStatusPage({ client, path: { status_page_id: id } }), 'Unpublished'],
+    ['rotate-url', 'Replace the public URL; the old one stops working', 'Replacing URL...', (id: number) => rotateStatusPageUrl({ client, path: { status_page_id: id } }), 'Public URL replaced'],
   ] as const) {
     pages
       .command(name)
@@ -559,7 +638,7 @@ export function registerStatusPagesCommands(program: Command): void {
         await setupClient()
         const id = parseId(options.id, 'status page ID')
         if (id === null) return
-        const page = await run(label, () => call({ client, path: { status_page_id: id } }))
+        const page = await run(label, () => call(id))
         if (options.json) {
           json(page)
           return
@@ -600,4 +679,7 @@ export function registerStatusPagesCommands(program: Command): void {
     })
 
   registerDomainCommands(pages)
+  registerSubscriberCommands(pages)
+  registerMaintenanceCommands(pages)
+  registerWebhookCommands(pages)
 }

@@ -45,7 +45,6 @@ describe('toPreviewLinkBody', () => {
 describe('previewLinkBlockedReason', () => {
   const ok = {
     configured: true,
-    onWorkerNode: false,
     hasPassword: true,
     destroyed: false,
     running: true,
@@ -66,15 +65,11 @@ describe('previewLinkBlockedReason', () => {
     expect(previewLinkBlockedReason({ ...ok, configured: false })).toContain(
       'not configured'
     )
-    expect(previewLinkBlockedReason({ ...ok, onWorkerNode: true })).toContain(
-      'worker nodes'
-    )
   })
 })
 
 describe('previewLinkExpiry', () => {
-  // 2026-01-01T12:30:00Z
-  const expiresAt = Date.UTC(2026, 0, 1, 12, 30) / 1000
+  const expiresAt = '2026-01-01T12:30:00Z'
 
   test('is an absolute wall-clock time that does not change as time passes', () => {
     const options = { locale: 'en-US', timeZone: 'UTC' }

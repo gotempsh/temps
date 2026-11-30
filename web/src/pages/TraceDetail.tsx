@@ -44,7 +44,7 @@ import {
   TooltipTrigger,
 } from '@/components/ui/tooltip'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
-import { useAssistantPageContext } from '@/components/ai/AiAssistantContext'
+import { usePageSubject } from '@/components/agent-handoff/page-subject'
 import { usePageTitle } from '@/hooks/usePageTitle'
 import {
   SpanWaterfall,
@@ -62,17 +62,19 @@ import type { SpanTreeNode } from '@/utils/spanTree'
 import { cn } from '@/lib/utils'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
+  AlertCircle,
   ArrowLeft,
+  Bot,
   ChevronRight,
   Clock,
-  AlertCircle,
   Info,
   Layers,
-  RefreshCw,
-  Bot,
+  ListTree,
+  Loader2,
   Pin,
   PinOff,
-  Loader2,
+  RefreshCw,
+  ScrollText,
 } from 'lucide-react'
 import { useCallback, useMemo, useState, type ReactNode } from 'react'
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router'
@@ -796,20 +798,38 @@ export default function TraceDetail({ project }: TraceDetailProps) {
     [spans]
   )
 
-  // Tell the assistant what the user is looking at, so "this trace"/"these
-  // logs" resolve without restating. Ephemeral framing — see the chat dock.
-  const assistantContext = useMemo(() => {
-    if (!traceId || spans.length === 0) return null
-    const rootName = tree[0]?.span?.name ?? '(root span)'
-    return [
-      'The user is viewing a distributed trace (OpenTelemetry) in the Temps console.',
-      `Service: "${project.name}" (project slug: ${project.slug}, project id: ${project.id}).`,
-      `Trace id: ${traceId}.`,
-      `Root span: ${rootName}. Duration: ${formatDuration(traceDuration)}. ${spans.length} span(s) across service(s): ${services.join(', ') || 'unknown'}. Status: ${hasError ? 'ERROR' : 'OK'}.`,
-      'If they say "this trace"/"this span"/"these logs", they mean this one. You can pull details with the temps CLI: `traces get_trace --trace_id <id>` and `telemetry-logs query_logs --trace_id <id>`.',
-    ].join('\n')
-  }, [traceId, project, tree, traceDuration, spans.length, services, hasError])
-  useAssistantPageContext(assistantContext, 'this trace')
+  // Declare what is on the page once: the header's "Hand off to agent" and
+  // the built-in assistant both describe it from this. Only once the trace
+  // has loaded, so neither points at a trace this page could not show.
+  const rootSpanName = tree[0]?.span?.name ?? '(root span)'
+  // Across projects, the other projects whose spans are on screen come too:
+  // a read covers one project, so the prompt reads each of them.
+  const otherProjects = usingUnified
+    ? (unifiedData?.projects ?? [])
+        .filter((p) => p.project_id !== project.id)
+        .map((p) => ({
+          id: p.project_id,
+          slug: p.project_slug,
+          name: p.project_name,
+        }))
+    : []
+  usePageSubject(
+    traceId && spans.length > 0
+      ? {
+          kind: 'trace',
+          project: { id: project.id, slug: project.slug, name: project.name },
+          traceId,
+          startTime: timeBounds.start_time,
+          endTime: timeBounds.end_time,
+          ...(otherProjects.length > 0 ? { otherProjects } : {}),
+        }
+      : null,
+    {
+      assistantDetails: [
+        `Root span: ${rootSpanName}. Duration: ${formatDuration(traceDuration)}. ${spans.length} span(s) across service(s): ${services.join(', ') || 'unknown'}. Status: ${hasError ? 'ERROR' : 'OK'}.`,
+      ],
+    }
+  )
 
   if (isLoading) {
     return (
@@ -838,7 +858,7 @@ export default function TraceDetail({ project }: TraceDetailProps) {
           className="gap-2"
         >
           <ArrowLeft className="h-4 w-4" />
-          Back to Traces
+          Back to traces
         </Button>
         <Card>
           <CardContent className="flex items-center gap-3 p-6 text-destructive">
@@ -959,19 +979,21 @@ export default function TraceDetail({ project }: TraceDetailProps) {
       {/* Spans / Logs tabs */}
       <Tabs defaultValue="spans" className="w-full">
         <TabsList>
-          <TabsTrigger value="spans" className="gap-1.5">
+          <TabsTrigger
+            value="spans"
+            icon={ListTree}
+            count={displaySpans.length}
+          >
             Spans
-            <span className="text-xs text-muted-foreground">
-              {displaySpans.length}
-            </span>
           </TabsTrigger>
-          <TabsTrigger value="logs" className="gap-1.5">
+          <TabsTrigger
+            value="logs"
+            icon={ScrollText}
+            count={
+              correlatedLogs.length > 0 ? correlatedLogs.length : undefined
+            }
+          >
             Logs
-            {correlatedLogs.length > 0 && (
-              <span className="text-xs text-muted-foreground">
-                {correlatedLogs.length}
-              </span>
-            )}
           </TabsTrigger>
         </TabsList>
 

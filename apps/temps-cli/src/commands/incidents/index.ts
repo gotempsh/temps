@@ -4,6 +4,7 @@
 import type { Command } from 'commander'
 import { requireAuth } from '../../config/store.js'
 import { setupClient, client, getErrorMessage } from '../../lib/api-client.js'
+import { nextPageHint, pageQuery, type PageFlags } from '../../lib/page-options.js'
 import {
   listIncidents,
   createIncident,
@@ -15,6 +16,7 @@ import {
 } from '../../api/sdk.gen.js'
 import type { IncidentResponse, IncidentUpdateResponse } from '../../api/types.gen.js'
 import { withSpinner } from '../../ui/spinner.js'
+import { ValidationError } from '../../utils/errors.js'
 import { printTable, statusBadge, type TableColumn } from '../../ui/table.js'
 import { promptText, promptSelect } from '../../ui/prompts.js'
 import {
@@ -49,6 +51,10 @@ interface CreateOptions {
   title?: string
   description?: string
   severity?: string
+  publicTitle?: string
+  message?: string
+  public?: boolean
+  monitorId?: string
   yes?: boolean
 }
 
@@ -71,7 +77,7 @@ interface VisibilityOptions {
   private?: boolean
 }
 
-interface UpdatesOptions {
+interface UpdatesOptions extends PageFlags {
   id: string
   json?: boolean
 }
@@ -111,6 +117,10 @@ export function registerIncidentsCommands(program: Command): void {
     .option('-t, --title <title>', 'Incident title')
     .option('-d, --description <description>', 'Incident description')
     .option('-s, --severity <severity>', 'Severity level (critical, major, minor)')
+    .option('--public-title <title>', 'Headline shown on published status pages (the title stays internal)')
+    .option('-m, --message <message>', 'First update, written by you instead of the automatic one')
+    .option('--public', 'Post the first update to published status pages (needs --message)')
+    .option('--monitor-id <id>', 'Monitor (status page component) the incident affects; omit for the whole project')
     .option('-y, --yes', 'Skip confirmation prompts (for automation)')
     .action(createIncidentAction)
 
@@ -143,6 +153,8 @@ export function registerIncidentsCommands(program: Command): void {
     .command('updates')
     .description('List status updates for an incident')
     .requiredOption('--id <id>', 'Incident ID')
+    .option('--page <n>', 'Page number (default: 1)')
+    .option('--page-size <n>', 'Items per page (default: 20, max: 100)')
     .option('--json', 'Output in JSON format')
     .action(listUpdatesAction)
 
@@ -208,6 +220,24 @@ export function extractIncidentsList(data: unknown): IncidentResponse[] {
 }
 
 /** `--public` / `--private` to a visibility, or an error message. */
+/** A `--monitor-id` value, or undefined when none was given. Rejects anything
+ * that is not a whole positive number, so `12abc` never becomes monitor 12. */
+export function parseMonitorId(raw?: string): number | undefined {
+  if (raw === undefined) return undefined
+  if (!/^[1-9]\d*$/.test(raw.trim())) {
+    throw new ValidationError(`Invalid monitor ID "${raw}": expected a positive whole number`)
+  }
+  return Number(raw.trim())
+}
+
+/** `--public` publishes the update you wrote, so it needs a non-blank
+ * `--message`; the server would otherwise record a private system update. */
+export function requirePublicMessage(isPublic?: boolean, message?: string): void {
+  if (isPublic && !message?.trim()) {
+    throw new ValidationError('--public needs --message: only an update you wrote can be published')
+  }
+}
+
 export function resolveVisibility(options: {
   public?: boolean
   private?: boolean
@@ -350,6 +380,9 @@ async function createIncidentAction(options: CreateOptions): Promise<void> {
     })
   }
 
+  const monitorId = parseMonitorId(options.monitorId)
+  requirePublicMessage(options.public, options.message)
+
   const incident = await withSpinner('Creating incident...', async () => {
     const { data, error } = await createIncident({
       client,
@@ -358,6 +391,10 @@ async function createIncidentAction(options: CreateOptions): Promise<void> {
         title,
         severity,
         ...(description && { description }),
+        ...(options.publicTitle && { public_title: options.publicTitle }),
+        ...(options.message && { message: options.message }),
+        ...(monitorId !== undefined && { monitor_id: monitorId }),
+        is_public: Boolean(options.public),
       },
     })
     if (error) {
@@ -427,7 +464,12 @@ async function showIncidentAction(options: ShowOptions): Promise<void> {
   newline()
 }
 
-async function updateStatusAction(options: UpdateStatusOptions): Promise<void> {
+export async function updateStatusAction(options: UpdateStatusOptions): Promise<void> {
+  // An explicit `--message ""` is a mistake to report, not a cue to prompt:
+  // check it before signing in or asking anything.
+  if (options.message !== undefined && !options.message.trim()) {
+    throw new ValidationError('--message cannot be blank')
+  }
   await requireAuth()
   await setupClient()
 
@@ -461,6 +503,7 @@ async function updateStatusAction(options: UpdateStatusOptions): Promise<void> {
     warning(`Invalid status: ${status}. Available: ${validStatuses.join(', ')}`)
     return
   }
+  requirePublicMessage(options.public, message)
 
   const incident = await withSpinner('Updating incident status...', async () => {
     const { data, error } = await updateIncidentStatus({
@@ -540,24 +583,28 @@ async function listUpdatesAction(options: UpdatesOptions): Promise<void> {
     return
   }
 
-  const updates = await withSpinner('Fetching incident updates...', async () => {
+  const query = pageQuery(options)
+  const result = await withSpinner('Fetching incident updates...', async () => {
     const { data, error } = await getIncidentUpdates({
       client,
       path: { incident_id: id },
+      query,
     })
     if (error) {
       throw new Error(getErrorMessage(error))
     }
-    return data ?? []
+    if (!data) throw new Error(`Failed to list updates of incident ${id}: empty response`)
+    return data
   })
 
   if (options.json) {
-    json(updates)
+    json(result)
     return
   }
 
+  const updates = result.items
   newline()
-  header(`${icons.info} Incident Updates (${updates.length})`)
+  header(`${icons.info} Incident Updates (${updates.length} of ${result.total}, newest first)`)
 
   if (updates.length === 0) {
     info('No status updates for this incident')
@@ -574,6 +621,8 @@ async function listUpdatesAction(options: UpdatesOptions): Promise<void> {
   ]
 
   printTable(updates, columns, { style: 'minimal' })
+  const more = nextPageHint(result)
+  if (more) info(more)
   newline()
 }
 

@@ -1,45 +1,63 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { PluginAiTools } from '@/components/plugins/PluginAiTools'
+import { PluginUnavailable } from '@/components/plugins/PluginUnavailable'
 import { usePluginsContext } from '@/contexts/PluginsContext'
+import { usePluginPagePath } from '@/hooks/usePlugins'
+import { pluginPageProblem } from '@/lib/plugin-frame'
 import { resolvePluginIcon } from '@/lib/pluginIcons'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
-import { Loader2, Puzzle, RefreshCw } from 'lucide-react'
+import { Loader2, Puzzle } from 'lucide-react'
 import { createElement, useCallback, useEffect, useRef, useState } from 'react'
 import { useLocation, useNavigate, useParams } from 'react-router'
 
 /**
  * Renders an external plugin's UI inside an iframe.
  *
- * The plugin serves its own HTML/JS/CSS at `/api/x/{pluginName}/ui/`.
+ * ## A page that is not the console
+ *
+ * A plugin's page is code its author wrote, served through this origin at
+ * `/api/x/{pluginName}/ui/`. The frame has no `allow-same-origin`, so the
+ * page gets an origin of its own: it cannot read the console, and no request
+ * it makes carries the reader's session cookie. Whatever the plugin was or
+ * was not allowed, its page cannot act as the person who opened it anywhere
+ * but in the plugin itself.
+ *
+ * A page without the cookie still has to load from its plugin as that
+ * person, so the console first asks Temps for the page's address
+ * (`usePluginPagePath`). The address carries a ticket that works below this
+ * plugin only. When the plugin cannot serve its page (it is disabled, waits
+ * for an update, cannot be reached) that request says why, and the reason is
+ * shown in place of the frame: the console cannot look into the frame to
+ * find out afterwards.
  *
  * ## Deep linking
  *
  * A plugin's own route is mirrored into the console's address bar, so
  * `/plugins/builder/app/21` is a real, copyable link that reopens the
- * plugin exactly where it was. Without this every plugin URL collapsed to
- * `/plugins/builder`, and sharing "look at this app" meant sharing a
- * screenshot and a sentence of directions.
+ * plugin exactly where it was.
  *
- * Two mechanisms, because plugins route in two different ways:
+ * The page is opened at `#/{route}`, which a hash router picks up when it
+ * starts. From then on the two sides talk over `postMessage`, the only
+ * channel between origins: the plugin posts
+ * `{ type: 'temps:route', path: 'app/21' }` when its route changes and
+ * receives `{ type: 'temps:navigate', path }` when the user goes back or
+ * forward.
  *
- * 1. **Hash routers, zero configuration.** The iframe is same-origin (it is
- *    served from `/api/x/...` on this origin), so the console can read and
- *    write `contentWindow.location.hash` directly and listen for
- *    `hashchange`. A plugin using a hash router — the common choice for
- *    something mounted under an arbitrary prefix — gets deep linking without
- *    knowing this exists.
- *
- * 2. **`postMessage`, for everything else.** A plugin using history routing
- *    (or one that simply wants control) posts
- *    `{ type: 'temps:route', path: 'app/21' }` and receives
- *    `{ type: 'temps:navigate', path }` when the user goes back or forward.
- *
- * Both are guarded against feedback loops by `syncedPathRef`: whichever side
- * moved last records the path, and the opposite direction ignores it.
+ * Both directions are guarded against feedback loops by `syncedPathRef`:
+ * whichever side moved last records the path, and the opposite direction
+ * ignores it.
  */
 export function PluginPage() {
+  const { pluginName } = useParams<{ pluginName: string }>()
+  // Another plugin is another page: what the previous one answered, and
+  // where it was, are not carried over to the next.
+  return <PluginFrame key={pluginName} />
+}
+
+function PluginFrame() {
   const { pluginName, '*': pluginPath } = useParams<{
     pluginName: string
     '*': string
@@ -50,8 +68,9 @@ export function PluginPage() {
   const iframeRef = useRef<HTMLIFrameElement>(null)
   const [isLoading, setIsLoading] = useState(true)
   const [hasError, setHasError] = useState(false)
-
   const plugin = pluginName ? getPlugin(pluginName) : undefined
+  // Asked only for a plugin that is listed: anything else is "not loaded".
+  const pagePath = usePluginPagePath(plugin?.name)
 
   /**
    * The path last propagated in either direction.
@@ -63,29 +82,26 @@ export function PluginPage() {
   const syncedPathRef = useRef<string | undefined>(pluginPath)
 
   /**
-   * Whether this plugin has declared its route over `postMessage`.
-   *
-   * Latches on the first `temps:route` and never clears: a plugin does not
-   * switch routing strategy mid-session, and treating it as a one-way door is
-   * what keeps the hash listener from clobbering an explicitly-sent path.
-   */
-  const routesByMessageRef = useRef(false)
-
-  /**
-   * The sub-route this page was opened at, frozen at mount.
+   * The address the page is framed at, and the sub-route the console was at
+   * when Temps gave that address.
    *
    * The iframe `src` is derived from it and must never be recomputed as the
    * route changes: assigning `src` reloads the document, so mirroring a
    * navigation back into it would restart the plugin — losing an in-flight
    * chat, a half-filled form, a running build — on every click. Later
-   * navigation goes through `location.hash` or `postMessage`, neither of
-   * which reloads.
+   * navigation goes through `postMessage`, which does not reload.
    *
-   * State rather than a ref because the manifest list is still loading on the
-   * first render, so the value has to survive until `plugin` resolves, and
-   * reading a ref during render is what actually renders the `src`.
+   * The route is taken again only with a new address, which reloads the
+   * page anyway: a renewed ticket opens the plugin where the reader was,
+   * not where they first came in.
+   *
+   * State rather than a ref because reading a ref during render is what
+   * actually renders the `src`; set while rendering, when the address
+   * changes, so no render frames the new address at the old route.
    */
-  const [initialPath] = useState(() => pluginPath ?? '')
+  const [opened, setOpened] = useState<{ address: string; path: string }>()
+  if (pagePath.data && opened?.address !== pagePath.data)
+    setOpened({ address: pagePath.data, path: pluginPath ?? '' })
 
   /** The console URL for a path inside this plugin. */
   const consoleUrlFor = useCallback(
@@ -110,65 +126,18 @@ export function PluginPage() {
     [consoleUrlFor, navigate]
   )
 
-  // ---- 1. Hash routers: read the iframe's own location -------------------
-  useEffect(() => {
-    const win = iframeRef.current?.contentWindow
-    if (!win) return
-
-    const readHash = () => {
-      try {
-        return win.location.hash.replace(/^#\/?/, '')
-      } catch {
-        // Cross-origin: a plugin served from somewhere other than this
-        // origin. Not an error — it simply has to use `postMessage`.
-        return undefined
-      }
-    }
-
-    const onHashChange = () => {
-      // A plugin that has spoken `temps:route` owns its routing; its hash is
-      // not where its route lives, and reading it would fight the messages.
-      if (routesByMessageRef.current) return
-      const path = readHash()
-      if (path !== undefined) adoptPluginPath(path)
-    }
-
-    // Snapshot on attach, because the plugin may have redirected during boot
-    // (a bare `/ui/` landing on `#/apps`) and that destination is what belongs
-    // in the address bar.
-    //
-    // Only a non-empty hash, though. This effect re-runs whenever it is
-    // re-attached, and an empty hash carries no routing information — so
-    // snapshotting one would reset the URL to the bare plugin route every
-    // time, silently undoing a path that arrived over `postMessage`. A
-    // *hashchange event* to empty is different: that is a hash router
-    // genuinely navigating to its root, and `onHashChange` still honours it.
-    const settled = readHash()
-    if (!routesByMessageRef.current && settled) adoptPluginPath(settled)
-
-    win.addEventListener('hashchange', onHashChange)
-    return () => win.removeEventListener('hashchange', onHashChange)
-    // Re-attached after every load: navigating the iframe replaces its
-    // window, and listeners do not survive that.
-  }, [adoptPluginPath, isLoading])
-
-  // ---- 2. postMessage: for plugins that route without a hash -------------
+  // ---- Plugin → console ---------------------------------------------------
   useEffect(() => {
     const onMessage = (event: MessageEvent) => {
-      // Same-origin only. The iframe is served from this origin, so anything
-      // from elsewhere is not our plugin and must not be able to steer the
-      // console's address bar.
-      if (event.origin !== window.location.origin) return
+      // Only this page's frame may steer the console's address bar. The
+      // sender is told apart by its window, not by `event.origin`: a page
+      // with an origin of its own reports the origin `null`, which is what
+      // every other sandboxed page reports too.
       if (event.source !== iframeRef.current?.contentWindow) return
 
       const data = event.data as { type?: string; path?: string } | null
       if (data?.type !== 'temps:route' || typeof data.path !== 'string') return
 
-      // From here on this plugin routes explicitly, so the hash listener
-      // stands down. The two channels are alternatives, not a fallback chain:
-      // a history-router plugin leaves its hash permanently empty, and letting
-      // that empty value keep mirroring would erase every route it sends.
-      routesByMessageRef.current = true
       adoptPluginPath(data.path.replace(/^\/+/, ''))
     }
 
@@ -176,32 +145,18 @@ export function PluginPage() {
     return () => window.removeEventListener('message', onMessage)
   }, [adoptPluginPath])
 
-  // ---- 3. Console → plugin: back, forward, and pasted links --------------
+  // ---- Console → plugin: back, forward, and pasted links ------------------
   useEffect(() => {
     const path = pluginPath ?? ''
     if (path === (syncedPathRef.current ?? '')) return
     syncedPathRef.current = path
 
-    const win = iframeRef.current?.contentWindow
-    if (!win) return
-
-    // Tell a postMessage-based plugin either way; it is a no-op for one that
-    // does not listen, and the fragment navigation below is a no-op for one
-    // that does not use hashes.
-    win.postMessage({ type: 'temps:navigate', path }, window.location.origin)
-    try {
-      // `location.replace` rather than assigning `location.hash`. A URL that
-      // differs only in its fragment is a same-document navigation either
-      // way — no reload — but `replace` overwrites the iframe's current
-      // history entry instead of pushing a new one. That matches the
-      // `replace: true` used on the console side, so one user-visible move
-      // stays one press of the back button rather than two.
-      const target = new URL(win.location.href)
-      target.hash = path ? `#/${path}` : ''
-      if (target.href !== win.location.href) win.location.replace(target.href)
-    } catch {
-      // Cross-origin plugin: the postMessage above was the only channel.
-    }
+    // `*`: the page's origin has no name to address it by. What is sent is
+    // a route inside the plugin, to the one window the console framed.
+    iframeRef.current?.contentWindow?.postMessage(
+      { type: 'temps:navigate', path },
+      '*'
+    )
   }, [pluginPath, location.key])
 
   // Declared here, not inline in the JSX below: everything after this point is
@@ -210,6 +165,11 @@ export function PluginPage() {
   // positionally, so the first render that finds one blows up the whole tree —
   // which shows up as a blank page, not an error boundary.
   const handleLoad = useCallback(() => setIsLoading(false), [])
+  const refetchPagePath = pagePath.refetch
+  const handleRetry = useCallback(() => {
+    setIsLoading(true)
+    void refetchPagePath()
+  }, [refetchPagePath])
   const handleError = useCallback(() => {
     setIsLoading(false)
     setHasError(true)
@@ -233,17 +193,15 @@ export function PluginPage() {
             </div>
             <h1 className="text-lg font-semibold">Plugin isn&apos;t loaded</h1>
             <p className="mt-2 max-w-sm text-sm text-muted-foreground">
-              Reload installed plugins, then return here. If it still does not
-              appear, check that its binary is in the configured plugins
-              directory.
+              No plugin with this name is added. Add it, or check the state of
+              its service, in Settings &gt; Plugins.
             </p>
             <div className="mt-6 flex flex-col gap-2 sm:flex-row">
               <Button onClick={() => navigate('/settings/plugins')}>
-                <RefreshCw className="mr-2 size-4" />
                 Manage plugins
               </Button>
-              <Button variant="outline" onClick={() => navigate('/tools')}>
-                Back to tools
+              <Button variant="outline" onClick={() => navigate('/projects')}>
+                All projects
               </Button>
             </div>
           </CardContent>
@@ -253,8 +211,13 @@ export function PluginPage() {
   }
 
   const displayName = plugin.display_name ?? plugin.name
-  const base = `/api/x/${plugin.name}/ui/`
-  const iframeSrc = initialPath ? `${base}#/${initialPath}` : base
+  const iframeSrc =
+    opened && opened.path
+      ? `${opened.address}#/${opened.path}`
+      : opened?.address
+  // Shown while the address is asked for, again on a retry, and until the
+  // page it leads to has loaded.
+  const opening = pagePath.isFetching || (Boolean(iframeSrc) && isLoading)
 
   return (
     // `h-full`, not `h-[calc(100vh-4rem)]`. The old value assumed exactly
@@ -276,19 +239,33 @@ export function PluginPage() {
           <span className="text-xs text-muted-foreground font-mono">
             v{plugin.version}
           </span>
-          {isLoading && (
+          {opening && (
             <Loader2 className="h-3.5 w-3.5 animate-spin text-muted-foreground ml-auto" />
           )}
         </div>
       )}
 
+      <div className="px-4 py-3 border-b shrink-0">
+        <PluginAiTools key={plugin.name} name={plugin.name} />
+      </div>
+
       {/* iframe container */}
-      {hasError ? (
+      {pagePath.isError && !pagePath.isFetching ? (
+        <PluginUnavailable
+          name={plugin.name}
+          problem={pluginPageProblem(pagePath.error)}
+          onRetry={handleRetry}
+        />
+      ) : !iframeSrc || pagePath.isFetching ? (
+        <div className="flex flex-1 items-center justify-center">
+          <Loader2 className="h-6 w-6 animate-spin text-muted-foreground" />
+        </div>
+      ) : hasError ? (
         <div className="flex flex-col items-center justify-center flex-1 text-muted-foreground gap-2">
           <p className="text-sm">
-            Failed to load plugin UI from{' '}
+            Failed to load the page of plugin{' '}
             <code className="rounded bg-muted px-1.5 py-0.5 text-xs font-mono">
-              {iframeSrc}
+              {plugin.name}
             </code>
           </p>
           <p className="text-xs">
@@ -303,16 +280,18 @@ export function PluginPage() {
           className="flex-1 min-h-0 w-full border-0"
           onLoad={handleLoad}
           onError={handleError}
+          // No `allow-same-origin`: the page is not the console. It gets an
+          // origin of its own, cannot reach into this window and sends no
+          // session cookie. Temps repeats the same policy as a header on
+          // everything a plugin answers, for a page opened outside a frame.
+          //
           // `allow-top-navigation-by-user-activation` lets a plugin link the
           // user back into the console — a plugin whose feature depends on
           // operator configuration has to be able to say "set it up here"
-          // and have the link work. Without it such links silently do
-          // nothing, which reads as a broken button.
-          //
-          // The `-by-user-activation` form, not the blanket one: navigation
-          // is only permitted as the direct result of a click, so a plugin
-          // cannot redirect the console on its own.
-          sandbox="allow-scripts allow-forms allow-same-origin allow-popups allow-top-navigation-by-user-activation"
+          // and have the link work. The `-by-user-activation` form, not the
+          // blanket one: navigation is only permitted as the direct result
+          // of a click, so a plugin cannot redirect the console on its own.
+          sandbox="allow-scripts allow-forms allow-popups allow-top-navigation-by-user-activation"
         />
       )}
     </div>

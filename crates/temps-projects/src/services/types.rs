@@ -2,9 +2,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use temps_core::problemdetails::Problem;
 use temps_core::UtcDateTime;
 use temps_entities::source_type::SourceType;
+use temps_environments::services::generated_value::{resolve_create_value, GenerateValueRequest};
 use thiserror::Error;
 
 #[derive(Debug, Clone, Serialize)]
@@ -89,6 +91,10 @@ pub struct Project {
     /// instance can live on any domain and a project may have no clone URL at
     /// all.
     pub git_provider_type: Option<String>,
+    /// Whether this service runs a plugin, or was created to run one and has
+    /// not been deployed yet. Such a service is added, updated and removed
+    /// from the plugin settings, and its address is not one people open.
+    pub is_plugin: bool,
     pub is_on_demand: bool,
     pub deployment_config: Option<temps_entities::prelude::DeploymentConfig>,
     pub attack_mode: bool,
@@ -342,6 +348,8 @@ pub struct ProjectSettingsUpdate {
 /// existed keep working unchanged:
 ///
 /// * object — `{"key": "API_KEY", "value": "sk-...", "is_secret": true}`
+/// * object asking the server for a value —
+///   `{"key": "SESSION_SECRET", "generate": {"kind": "secret"}}`
 /// * legacy tuple — `["API_KEY", "sk-..."]` (implies `is_secret: false`)
 #[derive(Debug, Clone, Serialize)]
 pub struct CreateProjectEnvVar {
@@ -362,9 +370,12 @@ impl<'de> Deserialize<'de> for CreateProjectEnvVar {
         enum Repr {
             Object {
                 key: String,
-                value: String,
+                #[serde(default)]
+                value: Option<String>,
                 #[serde(default)]
                 is_secret: bool,
+                #[serde(default)]
+                generate: Option<GenerateValueRequest>,
             },
             Tuple(String, String),
         }
@@ -374,11 +385,24 @@ impl<'de> Deserialize<'de> for CreateProjectEnvVar {
                 key,
                 value,
                 is_secret,
-            } => CreateProjectEnvVar {
-                key,
-                value,
-                is_secret,
-            },
+                generate,
+            } => {
+                // A value is required unless the server is asked to make one.
+                if value.is_none() && generate.is_none() {
+                    return Err(serde::de::Error::custom(format!(
+                        "environment variable '{key}' needs a value or 'generate'"
+                    )));
+                }
+                // A generated secret is made here, on the server, so it never
+                // passes through the client; it is always stored as a secret.
+                let (value, is_secret) = resolve_create_value(&key, value, is_secret, generate)
+                    .map_err(serde::de::Error::custom)?;
+                CreateProjectEnvVar {
+                    key,
+                    value,
+                    is_secret,
+                }
+            }
             Repr::Tuple(key, value) => CreateProjectEnvVar {
                 key,
                 value,
@@ -415,6 +439,11 @@ pub struct CreateProjectRequest {
     pub environment_variables: Option<Vec<CreateProjectEnvVar>>,
     pub automatic_deploy: bool,
     pub storage_service_ids: Vec<i32>,
+    /// Variable aliases to set on each storage link, by service id: app name
+    /// → injected name (`{"DATABASE_URL": "POSTGRES_URL"}`). Set before the
+    /// first deployment is queued.
+    #[serde(default)]
+    pub storage_service_env_aliases: BTreeMap<i32, BTreeMap<String, String>>,
     /// Services whose authorization relied on their one-time creator claim.
     /// Internal only: handlers populate this after access checks.
     #[serde(default)]
@@ -458,6 +487,20 @@ pub(crate) fn describe_delivery_bindings(hostnames: &[String], binding_ids: &[i3
 
 #[derive(Error, Debug)]
 pub enum ProjectError {
+    #[error("Active environment {environment_id} in project {project_id} was not found")]
+    PipelineEnvironmentNotFound {
+        project_id: i32,
+        environment_id: i32,
+    },
+    #[error(
+        "Failed to load pipeline environment {environment_id} in project {project_id}: {source}"
+    )]
+    PipelineEnvironmentLookup {
+        project_id: i32,
+        environment_id: i32,
+        source: sea_orm::DbErr,
+    },
+
     #[error("Database connection error: {0}")]
     DatabaseConnectionError(String),
 
@@ -499,6 +542,17 @@ pub enum ProjectError {
         project_id: i32,
         service_ids: Vec<i32>,
         reason: String,
+    },
+
+    /// A project update does not change its storage links, so it cannot
+    /// change their variable aliases either. Refused instead of answering
+    /// success and dropping them; a link's aliases are set on the link.
+    #[error(
+        "Updating project {project_id} does not change its storage links, so it cannot set variable aliases for storage services {service_ids:?}. Set them on the link instead: `temps services link --id <service> --project <project> --env-alias APP_NAME=INJECTED_NAME`."
+    )]
+    StorageAliasesOnUpdate {
+        project_id: i32,
+        service_ids: Vec<i32>,
     },
 
     #[error("Invalid input: {0}")]
@@ -549,6 +603,27 @@ pub enum ProjectError {
         /// Hostnames still delivered, in the same order as `binding_ids`.
         hostnames: Vec<String>,
         binding_ids: Vec<i32>,
+    },
+
+    /// Post-migration maintenance has not yet dropped the foreign keys from
+    /// the telemetry tables into the project delete cascade. Deleting now
+    /// would cascade through every chunk of those tables in one transaction,
+    /// which is slow and can run PostgreSQL out of lock slots, so the delete
+    /// is refused before anything is torn down.
+    #[error(
+        "Project {project_id} cannot be deleted yet: post-migration maintenance has not finished \
+         detaching the telemetry tables from projects ({} foreign key(s) left: {}). Deleting now \
+         would cascade through every chunk of those tables in one transaction, which can run \
+         PostgreSQL out of lock slots. Maintenance runs in the background after the server \
+         starts; run `temps migrate` to finish it now, or `temps doctor` to see why it has not \
+         finished, then retry the delete",
+        foreign_keys.len(),
+        foreign_keys.join(", ")
+    )]
+    TelemetryDetachPending {
+        project_id: i32,
+        /// `table.constraint` of each foreign key still in place.
+        foreign_keys: Vec<String>,
     },
 
     #[error("Other error: {0}")]
@@ -728,6 +803,34 @@ mod tests {
 
         assert!(!parsed[0].is_secret);
         assert!(parsed[1].is_secret);
+    }
+
+    #[test]
+    fn create_project_env_var_generates_a_secret_on_request() {
+        let parsed: Vec<CreateProjectEnvVar> = serde_json::from_str(
+            r#"[{"key":"SESSION_SECRET","generate":{"kind":"secret"}},
+                {"key":"SHORT","generate":{"kind":"secret","bytes":16}}]"#,
+        )
+        .expect("generate is accepted without a value");
+        assert_eq!(parsed[0].key, "SESSION_SECRET");
+        assert_eq!(parsed[0].value.len(), 64);
+        assert!(parsed[0].value.bytes().all(|c| c.is_ascii_hexdigit()));
+        assert!(parsed[0].is_secret, "a generated value is always secret");
+        assert_eq!(parsed[1].value.len(), 32);
+    }
+
+    #[test]
+    fn create_project_env_var_refuses_a_value_with_generate_or_a_bad_size() {
+        let both = serde_json::from_str::<CreateProjectEnvVar>(
+            r#"{"key":"K","value":"typed","generate":{"kind":"secret"}}"#,
+        )
+        .unwrap_err();
+        assert!(both.to_string().contains("not both"), "{both}");
+        let size = serde_json::from_str::<CreateProjectEnvVar>(
+            r#"{"key":"K","generate":{"kind":"secret","bytes":8}}"#,
+        )
+        .unwrap_err();
+        assert!(size.to_string().contains("not 8"), "{size}");
     }
 
     #[test]

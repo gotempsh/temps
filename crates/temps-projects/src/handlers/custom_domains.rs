@@ -57,6 +57,10 @@ use utoipa::OpenApi;
 pub struct CustomDomainsApiDoc;
 
 /// Create a custom domain for a project
+///
+/// Requires `projects:write` on the project. A project's custom domains are
+/// governed by the `projects:*` permissions, not `domains:*` (which governs
+/// the instance's domains and certificates).
 #[utoipa::path(
     post,
     path = "/{project_id}/custom-domains",
@@ -127,7 +131,7 @@ pub async fn create_custom_domain(
     ))
 }
 
-/// Get a custom domain by ID
+/// Get a custom domain by ID. Requires `projects:read`.
 #[utoipa::path(
     get,
     path = "/{project_id}/custom-domains/{domain_id}",
@@ -173,7 +177,9 @@ pub async fn get_custom_domain(
     if custom_domain.project_id != project_id {
         return Err(problemdetails::new(StatusCode::NOT_FOUND)
             .with_title("Custom domain not found")
-            .with_detail("Domain does not belong to the specified project"));
+            .with_detail(format!(
+                "Custom domain {domain_id} not found in project {project_id}"
+            )));
     }
 
     let domain_with_info = state
@@ -189,7 +195,7 @@ pub async fn get_custom_domain(
     ))
 }
 
-/// List all custom domains for a project
+/// List all custom domains for a project. Requires `projects:read`.
 #[utoipa::path(
     get,
     path = "/{project_id}/custom-domains",
@@ -223,16 +229,14 @@ pub async fn list_custom_domains_for_project(
 
     let total = custom_domains.len();
 
-    let mut domain_responses = Vec::new();
-    for domain in custom_domains {
-        let domain_with_info = state
-            .custom_domain_service
-            .get_domain_with_info(domain)
-            .await?;
-        domain_responses.push(CustomDomainResponse::from(CustomDomainWithInfo::from(
-            domain_with_info,
-        )));
-    }
+    let domain_responses = state
+        .custom_domain_service
+        .domains_with_info(custom_domains)
+        .await?
+        .into_iter()
+        .map(CustomDomainWithInfo::from)
+        .map(CustomDomainResponse::from)
+        .collect();
 
     Ok((
         StatusCode::OK,
@@ -434,7 +438,10 @@ async fn execute_reassignment(
     Ok(updated_domain)
 }
 
-/// Update a custom domain
+/// Update a custom domain. Omitted fields are kept; to clear one, send it
+/// empty (`redirect_to: ""` also clears its status code, `status_code: null`,
+/// `branch: ""`, `service_name: ""`). Unknown fields are refused. Requires
+/// `projects:write`.
 #[utoipa::path(
     put,
     path = "/{project_id}/custom-domains/{domain_id}",
@@ -487,51 +494,12 @@ pub async fn update_custom_domain(
     if existing_domain.project_id != project_id {
         return Err(problemdetails::new(StatusCode::NOT_FOUND)
             .with_title("Custom domain not found")
-            .with_detail("Domain does not belong to the specified project"));
+            .with_detail(format!(
+                "Custom domain {domain_id} not found in project {project_id}"
+            )));
     }
 
-    // If only domain and/or environment_id are sent (no redirect fields), clear redirect settings
-    let should_clear_redirect = request.redirect_to.is_none()
-        && request.status_code.is_none()
-        && request.branch.is_none()
-        && (request.domain.is_some() || request.environment_id.is_some());
-
-    let updated_domain = state
-        .custom_domain_service
-        .update_custom_domain(
-            domain_id,
-            request.domain,
-            request.environment_id,
-            request.redirect_to,
-            request.status_code,
-            request.branch,
-            None,
-            None,
-            None,
-            request.service_name,
-        )
-        .await?;
-
-    // If we need to clear redirect settings, do a second update
-    let updated_domain = if should_clear_redirect {
-        state
-            .custom_domain_service
-            .update_custom_domain(
-                domain_id,
-                None,
-                None,
-                Some("".to_string()), // Empty string to clear
-                Some(0),              // 0 to clear status code
-                Some("".to_string()), // Empty string to clear branch
-                None,
-                None,
-                None,
-                None,
-            )
-            .await?
-    } else {
-        updated_domain
-    };
+    let updated_domain = apply_update(&state.custom_domain_service, domain_id, request).await?;
 
     let domain_with_info = state
         .custom_domain_service
@@ -546,7 +514,30 @@ pub async fn update_custom_domain(
     ))
 }
 
-/// Delete a custom domain
+/// Apply an update request as sent: each field it carries is changed and
+/// every field it leaves out is kept.
+async fn apply_update(
+    service: &crate::services::custom_domains::CustomDomainService,
+    domain_id: i32,
+    request: UpdateCustomDomainRequest,
+) -> Result<project_custom_domains::Model, CustomDomainError> {
+    service
+        .update_custom_domain(
+            domain_id,
+            request.domain,
+            request.environment_id,
+            request.redirect_to,
+            request.status_code,
+            request.branch,
+            None,
+            None,
+            None,
+            request.service_name,
+        )
+        .await
+}
+
+/// Delete a custom domain. Requires `projects:delete`.
 #[utoipa::path(
     delete,
     path = "/{project_id}/custom-domains/{domain_id}",
@@ -596,7 +587,9 @@ pub async fn delete_custom_domain(
     if existing_domain.project_id != project_id {
         return Err(problemdetails::new(StatusCode::NOT_FOUND)
             .with_title("Custom domain not found")
-            .with_detail("Domain does not belong to the specified project"));
+            .with_detail(format!(
+                "Custom domain {domain_id} not found in project {project_id}"
+            )));
     }
 
     state
@@ -607,7 +600,7 @@ pub async fn delete_custom_domain(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Link a custom domain to a certificate
+/// Link a custom domain to a certificate. Requires `projects:write`.
 #[utoipa::path(
     post,
     path = "/{project_id}/custom-domains/{domain_id}/link-certificate/{certificate_id}",
@@ -658,7 +651,9 @@ pub async fn link_custom_domain_to_certificate(
     if existing_domain.project_id != project_id {
         return Err(problemdetails::new(StatusCode::NOT_FOUND)
             .with_title("Custom domain not found")
-            .with_detail("Domain does not belong to the specified project"));
+            .with_detail(format!(
+                "Custom domain {domain_id} not found in project {project_id}"
+            )));
     }
 
     let updated_domain = state
@@ -744,9 +739,12 @@ mod tests {
         async fn create_audit_log(
             &self,
             operation: &dyn AuditOperation,
-        ) -> Result<(), temps_core::anyhow::Error> {
+        ) -> temps_core::AuditResult<()> {
             if self.fail_requested && operation.operation_type().ends_with("REQUESTED") {
-                return Err(temps_core::anyhow::anyhow!("audit unavailable"));
+                return Err(temps_core::AuditError::write(
+                    operation.operation_type(),
+                    "audit unavailable",
+                ));
             }
             self.operations
                 .lock()
@@ -756,13 +754,11 @@ mod tests {
         }
     }
 
-    async fn test_database() -> Option<temps_database::test_utils::TestDatabase> {
-        match temps_database::test_utils::TestDatabase::with_migrations().await {
+    async fn test_database() -> Option<temps_test_utils::TestDatabase> {
+        match temps_test_utils::TestDatabase::with_migrations().await {
             Ok(database) => Some(database),
             Err(error)
-                if temps_database::test_utils::is_container_runtime_unavailable(
-                    &error.to_string(),
-                ) =>
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
             {
                 println!("Docker not available, skipping");
                 None
@@ -821,6 +817,64 @@ mod tests {
             target_project_id,
             target_environment_id,
         }
+    }
+
+    /// An update that names only the domain and environment changes those
+    /// and keeps the redirect, its status code and the branch; clearing them
+    /// takes an explicit empty value.
+    #[tokio::test]
+    async fn an_update_keeps_every_field_it_omits() {
+        let Some(test_db) = test_database().await else {
+            return;
+        };
+        let service = crate::services::custom_domains::CustomDomainService::new(test_db.db.clone());
+        let (project, environment) =
+            insert_project_environment(test_db.db.as_ref(), "Omitted Fields").await;
+        let domain = service
+            .create_custom_domain(
+                project.id,
+                environment.id,
+                "old-name.example.com".to_string(),
+                Some("https://new-name.example.com".to_string()),
+                Some(308),
+                Some("release".to_string()),
+                None,
+            )
+            .await
+            .expect("test domain must be created");
+        let request = |body: serde_json::Value| -> UpdateCustomDomainRequest {
+            serde_json::from_value(body).expect("test request must deserialize")
+        };
+
+        let renamed = apply_update(
+            &service,
+            domain.id,
+            request(serde_json::json!({
+                "domain": "renamed.example.com",
+                "environment_id": environment.id,
+            })),
+        )
+        .await
+        .expect("a rename must succeed");
+        assert_eq!(renamed.domain, "renamed.example.com");
+        assert_eq!(
+            renamed.redirect_to.as_deref(),
+            Some("https://new-name.example.com")
+        );
+        assert_eq!(renamed.status_code, Some(308));
+        assert_eq!(renamed.branch.as_deref(), Some("release"));
+
+        let cleared = apply_update(
+            &service,
+            domain.id,
+            request(serde_json::json!({ "redirect_to": "", "branch": "" })),
+        )
+        .await
+        .expect("clearing must succeed");
+        assert_eq!(cleared.redirect_to, None);
+        assert_eq!(cleared.status_code, None);
+        assert_eq!(cleared.branch, None);
+        assert_eq!(cleared.domain, "renamed.example.com");
     }
 
     #[tokio::test]
@@ -911,10 +965,18 @@ mod tests {
             ),
         )
         .await;
-        assert!(matches!(
-            result,
-            Err(CustomDomainError::AuditIntentFailed { .. })
-        ));
+        let error = result.expect_err("a failed audit intent must stop the reassignment");
+        assert!(matches!(error, CustomDomainError::AuditIntentFailed { .. }));
+        let problem = Problem::from(error);
+        assert_eq!(problem.status_code, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(problem.body["title"], "Domain Reassignment Audit Failed");
+        assert_eq!(
+            problem.body["detail"],
+            format!(
+                "Custom domain {} could not be reassigned from project {} to project {} because the required audit record could not be persisted; no ownership change was made",
+                domain.id, source_project.id, target_project.id
+            )
+        );
         let persisted = service
             .get_custom_domain(domain.id)
             .await

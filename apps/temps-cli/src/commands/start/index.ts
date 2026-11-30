@@ -22,7 +22,7 @@ import {
 } from '../../config/contexts.js'
 import { config, credentials } from '../../config/store.js'
 import { colors, icons } from '../../ui/output.js'
-import { promptConfirm } from '../../ui/prompts.js'
+import { promptConfirm, promptText } from '../../ui/prompts.js'
 import { isQuietMode, startSpinner } from '../../ui/spinner.js'
 import {
   BUNDLED_SKILL,
@@ -40,6 +40,7 @@ import {
   generateDbPassword,
   localPaths,
   localUrls,
+  parseAdminEmail,
   parseChannel,
   parsePort,
   proxyPortCandidates,
@@ -74,14 +75,18 @@ import {
   waitForServer,
   withLock,
   writeState,
+  originWarning,
+  type OriginCheck,
   type RemovedWorkloads,
 } from './steps.js'
 
 interface StartOptions {
   channel?: string
   runtimeVersion?: string
+  allowUnsigned?: boolean
   skills?: string
   port?: string
+  email?: string
   makeDefault?: boolean
   json?: boolean
 }
@@ -137,6 +142,24 @@ class Steps {
     const text = `${[...this.pending].join(', ')}…`
     if (this.spinner) this.spinner.text = text
     else this.spinner = startSpinner(text)
+  }
+}
+
+/** How the downloaded binary's origin was checked, for the progress line. */
+function originText(origin: OriginCheck | undefined): string {
+  switch (origin?.kind) {
+    case 'cosign':
+      return 'signature verified with cosign'
+    case 'gh':
+      return 'build provenance verified with gh'
+    case 'unsigned':
+      return colors.warning('UNSIGNED release, checksum only (--allow-unsigned)')
+    case 'unverified':
+      return colors.warning(
+        'checksum verified; origin NOT verified: install cosign or sign in to gh to check the signature',
+      )
+    default:
+      return 'checksum verified'
   }
 }
 
@@ -246,7 +269,30 @@ async function signInCli(
   return { minted, active: activate, previous }
 }
 
-async function freshState(options: StartOptions, target: string): Promise<LocalState> {
+/**
+ * Email for the administrator of a fresh install: `--email`, else asked in an
+ * interactive terminal, else `admin@localhost`. Agents and scripts pass
+ * `--email`; they get no prompt.
+ */
+async function adminEmailFor(options: StartOptions): Promise<string> {
+  if (options.email !== undefined) return parseAdminEmail(options.email)
+  if (options.json || isQuietMode() || !process.stdin.isTTY) return LOCAL_ADMIN_EMAIL
+  const answer = await promptText({
+    message: 'Email for your Temps admin account',
+    default: LOCAL_ADMIN_EMAIL,
+    validate: (value) => {
+      try {
+        parseAdminEmail(value)
+        return true
+      } catch (error) {
+        return error instanceof Error ? error.message.replace('--email', 'The email') : 'Enter an email address'
+      }
+    },
+  })
+  return parseAdminEmail(answer)
+}
+
+async function freshState(options: StartOptions, target: string, adminEmail: string): Promise<LocalState> {
   const preferred = options.port === undefined ? undefined : parsePort(options.port)
   const isRoot = typeof process.getuid === 'function' && process.getuid() === 0
   const proxyPort = await pickPort(proxyPortCandidates(preferred, process.platform, isRoot), [], 'apps and console')
@@ -259,7 +305,7 @@ async function freshState(options: StartOptions, target: string): Promise<LocalS
     dbPassword: generateDbPassword(),
     proxyPort,
     consolePort,
-    adminEmail: LOCAL_ADMIN_EMAIL,
+    adminEmail,
     adminPassword: generateAdminPassword(),
     setupComplete: false,
   }
@@ -277,6 +323,7 @@ async function startLocked(options: StartOptions, paths: LocalPaths): Promise<vo
   const target = releaseTarget(process.platform, process.arch)
   parseChannel(options.channel)
   if (options.port !== undefined) parsePort(options.port)
+  if (options.email !== undefined) parseAdminEmail(options.email)
   const cwd = process.cwd()
   const scope: SkillsScope = resolveSkillsScope(options.skills, await readdir(cwd))
 
@@ -285,6 +332,13 @@ async function startLocked(options: StartOptions, paths: LocalPaths): Promise<vo
 
     let state = await readState(paths)
     const running = Boolean(state && (await isLocalServer(state.pid, paths)) && (await serverHealthy(state.consolePort)))
+    if (state && options.email !== undefined && parseAdminEmail(options.email) !== state.adminEmail) {
+      console.error(
+        colors.warning(
+          `Temps is already set up here with the admin ${state.adminEmail}; --email only applies to a fresh install.`,
+        ),
+      )
+    }
 
     if (!state) {
       if ((await containerState(DB_CONTAINER)) !== 'missing') {
@@ -295,7 +349,8 @@ async function startLocked(options: StartOptions, paths: LocalPaths): Promise<vo
             'Run `temps stop --delete-data` to remove it, then `temps start` again.',
         )
       }
-      state = await steps.time('Resolving version', () => freshState(options, target), (s) => `Using Temps ${s.version}`)
+      const adminEmail = await adminEmailFor(options)
+      state = await steps.time('Resolving version', () => freshState(options, target, adminEmail), (s) => `Using Temps ${s.version}`)
       await writeState(paths, state)
     } else if (options.runtimeVersion && options.runtimeVersion !== state.version) {
       if (running) {
@@ -315,8 +370,8 @@ async function startLocked(options: StartOptions, paths: LocalPaths): Promise<vo
     const [binary, , skills] = await Promise.all([
       steps.time(
         'Downloading Temps',
-        () => ensureBinary(paths, current.version, target),
-        (b) => (b.downloaded ? `Downloaded Temps ${current.version} (${Math.round(b.bytes / 1048576)} MB)` : `Temps ${current.version} ready`),
+        () => ensureBinary(paths, current.version, target, options.allowUnsigned === true),
+        (b) => (b.downloaded ? `Downloaded Temps ${current.version} (${Math.round(b.bytes / 1048576)} MB, ${originText(b.origin)})` : `Temps ${current.version} ready`),
       ),
       running
         ? Promise.resolve(null)
@@ -333,6 +388,9 @@ async function startLocked(options: StartOptions, paths: LocalPaths): Promise<vo
           )
         : Promise.resolve(null),
     ])
+
+    const warning = originWarning(current.version, target, binary.origin, binary.sha256)
+    if (warning) console.error(colors.warning(warning))
 
     const setupRan = !current.setupComplete
     if (setupRan) {
@@ -389,6 +447,12 @@ async function startLocked(options: StartOptions, paths: LocalPaths): Promise<vo
             api_key_created: cli.minted,
             admin_email: current.adminEmail,
             credentials_file: paths.state,
+            binary: {
+              path: binary.path,
+              downloaded: binary.downloaded,
+              sha256: binary.sha256 ?? null,
+              origin: binary.origin ?? null,
+            },
             skill: skills ? { scope, name: BUNDLED_SKILL, directories: skills } : { scope, name: null, directories: [] },
             elapsed_ms: elapsed,
           },
@@ -544,8 +608,10 @@ export function registerStartCommands(program: Command): void {
     .description('Run Temps on this computer, sign in the CLI and add the Temps skill for your coding agent')
     .option('--channel <channel>', 'Release channel for a fresh install: stable, beta or nightly', 'beta')
     .option('--runtime-version <tag>', 'Run this exact Temps release')
+    .option('--allow-unsigned', 'Run a release that publishes no Sigstore signature (only releases from before signing), trusting its checksum alone')
     .option('--skills <scope>', 'Where to add the Temps agent skill: project, global or none (default: project inside a project, otherwise global)')
     .option('--port <port>', 'Port for your apps and the console on a fresh install (default: 8080 or the next free port)')
+    .option('--email <email>', 'Email for the admin account of a fresh install (asked in a terminal; default: admin@localhost)')
     .option('--make-default', 'Make "local" the default CLI context even if another one is active')
     .option('--json', 'Print the result as JSON, for scripts and agents')
     .addHelpText(

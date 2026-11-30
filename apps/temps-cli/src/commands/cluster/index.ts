@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import type { Command } from 'commander'
+import { registerClusterAdminCommands } from './admin.js'
 import { requireAuth } from '../../config/store.js'
 import { setupClient, client, getErrorMessage } from '../../lib/api-client.js'
 import type { ProblemDetails } from '../../api/types.gen.js'
@@ -18,7 +19,7 @@ import { newline, header, icons, json, colors, keyValue, formatRelativeTime } fr
 // Generating requires `bun run spec:update` against a live server, which
 // wasn't available when this command was added — see root CLAUDE.md's
 // "Regenerating the OpenAPI clients". These interfaces are hand-maintained
-// to mirror `crates/temps-deployments/src/handlers/nodes.rs`'s
+// to mirror `crates/temps-nodes/src/handlers/nodes.rs`'s
 // `ClusterDnsStatusResponse` / `NodeDnsStatusEntry` exactly. Once the spec is
 // regenerated against a running server, switch this command to the
 // generated types/functions and delete these.
@@ -95,6 +96,8 @@ export function registerClusterCommands(program: Command): void {
     )
     .option('--json', 'Output in JSON format')
     .action(dnsStatusAction)
+
+  registerClusterAdminCommands(cluster, dns)
 }
 
 // ============================================================================

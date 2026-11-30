@@ -12,7 +12,7 @@ import { FirstProjectOnboarding } from '@/components/dashboard/FirstProjectOnboa
 import { SIMULATE_EMPTY_INSTALL } from '@/lib/devSimulate'
 import { markReadFailureHandled } from '@/lib/route-query-failures'
 import { ProjectCard } from '@/components/dashboard/ProjectCard'
-import { OnboardingNextStepCard } from '@/components/dashboard/OnboardingNextStepCard'
+import { PROJECT_GRID_CLASS } from '@/components/dashboard/project-grid'
 import { WorkerNodeRequiredBanner } from '@/components/nodes/WorkerNodeRequiredBanner'
 import { ProjectCardSkeleton } from '@/components/skeletons/ProjectCardSkeleton'
 import { Button } from '@/components/ui/button'
@@ -22,16 +22,14 @@ import { Alert, AlertTitle, AlertDescription } from '@/components/ui/alert'
 import { ResponsivePagination } from '@/components/ui/responsive-pagination'
 import { PageContainer, PageHeader } from '@/components/layout/PageContainer'
 import { getProjectsOptions } from '@/api/client/@tanstack/react-query.gen'
-import { useQuery } from '@tanstack/react-query'
+import { useQueries, type UseQueryResult } from '@tanstack/react-query'
 import { subDays } from 'date-fns'
 import {
   AlertTriangle,
   ArrowRight,
   Boxes,
   Download,
-  ExternalLink,
   RefreshCw,
-  X,
 } from 'lucide-react'
 import { Link } from 'react-router'
 import { useComposedSearchParams } from '@temps-sdk/ds'
@@ -42,22 +40,29 @@ import {
 } from '@/components/imports/migration-sources'
 import { CreateProjectGroupDialog } from '@/components/project-groups/CreateProjectGroupDialog'
 import { ProjectGroupCard } from '@/components/project-groups/ProjectGroupCard'
-import { projectListItems } from '@/components/project-groups/project-list-items'
+import { projectListItemsPage } from '@/components/project-groups/project-list-items'
 import { useProjectGroups } from '@/components/project-groups/useProjectGroups'
-import type { ProjectGroupResponse, ProjectResponse } from '@/api/client'
+import { groupServiceLive } from '@/components/project-groups/group-service-live'
+import type {
+  PaginatedProjectList,
+  ProjectGroupResponse,
+  ProjectResponse,
+} from '@/api/client'
 import {
   PROJECT_PAGE_SIZE_OPTIONS,
   projectPageCount,
   readProjectPagination,
+  showsProjectPagination,
   withProjectPagination,
   withProjectSearch,
 } from '@/lib/project-list-pagination'
+import { serviceWindow } from '@/lib/project-list-page'
 import { serviceCount } from '@/lib/terminology'
+import { welcomeProjectCount } from '@/components/welcome/onboarding'
+import { useWelcomeRedirect } from '@/components/welcome/useWelcomeRedirect'
 
 /** `/projects?new=project` opens the new-project dialog (command palette). */
 const CREATE_PARAM = 'new'
-const RENAME_NOTICE_KEY = 'temps.servicesRenameNoticeDismissed'
-const PROJECTS_DOCS_URL = 'https://temps.sh/docs/concepts/projects'
 
 function groupMatches(group: ProjectGroupResponse, needle: string): boolean {
   return (
@@ -81,17 +86,6 @@ export function Projects() {
   }
   const normalizedProjectSearch = projectSearch.trim().toLowerCase()
   const [creatingGroup, setCreatingGroup] = useState(false)
-  const [renameNoticeDismissed, setRenameNoticeDismissed] = useState(
-    readRenameNoticeDismissed
-  )
-  const dismissRenameNotice = () => {
-    setRenameNoticeDismissed(true)
-    try {
-      window.localStorage.setItem(RENAME_NOTICE_KEY, '1')
-    } catch {
-      // Private mode: hidden for this page only.
-    }
-  }
 
   // Opened from elsewhere (the command palette's "New project"): the request
   // lives in the URL, so the dialog is open while it is there and the
@@ -119,9 +113,27 @@ export function Projects() {
     [groups]
   )
   // With at least one project (group), its services show inside its card
-  // and only the rest are listed (and paged) on their own.
+  // and only the rest are listed on their own.
   const grouped = groupsLoaded && groups.length > 0
 
+  // The server filters services; projects are filtered here by their own
+  // name or any of their services' names.
+  const visibleGroups = useMemo(
+    () =>
+      visibleAllGroups.filter(
+        (group) =>
+          !normalizedProjectSearch ||
+          groupMatches(group, normalizedProjectSearch)
+      ),
+    [normalizedProjectSearch, visibleAllGroups]
+  )
+  // Projects and services are paged together, `pageSize` cards a page: the
+  // services that can land on this page are read (see serviceWindow).
+  const pageGroups = useMemo(
+    () => (grouped ? visibleGroups : []),
+    [grouped, visibleGroups]
+  )
+  const servicesWindow = serviceWindow(page, pageSize, pageGroups.length)
   const {
     data: rawProjectsData,
     isLoading: servicesLoading,
@@ -129,22 +141,25 @@ export function Projects() {
     error: servicesError,
     isFetching,
     refetch,
-  } = useQuery({
-    ...getProjectsOptions({
-      query: {
-        page,
-        per_page: pageSize,
-        search: normalizedProjectSearch || undefined,
-        ungrouped: grouped ? true : undefined,
-      },
-    }),
-    // Which list to ask for depends on the groups: wait for them rather than
-    // render one layout and swap it for another. If they fail, every
-    // service is listed, with the failure said above it. Once they have
-    // failed a first time they are being retried, so the list is asked for
-    // alongside the retries instead of after them: the two outages are one
-    // wait, not two.
-    enabled: !groupsQuery.isLoading || groupsQuery.failureCount > 0,
+  } = useQueries({
+    queries: servicesWindow.pages.map((servicePage) => ({
+      ...getProjectsOptions({
+        query: {
+          page: servicePage,
+          per_page: servicesWindow.perPage,
+          search: normalizedProjectSearch || undefined,
+          ungrouped: grouped ? true : undefined,
+        },
+      }),
+      // Which list to ask for depends on the groups: wait for them rather
+      // than render one layout and swap it for another. If they fail, every
+      // service is listed, with the failure said above it. Once they have
+      // failed a first time they are being retried, so the list is asked
+      // for alongside the retries instead of after them: the two outages
+      // are one wait, not two.
+      enabled: !groupsQuery.isLoading || groupsQuery.failureCount > 0,
+    })),
+    combine: combineServicePages,
   })
 
   // TEMP: force an empty (brand-new install) dashboard while iterating on the
@@ -153,8 +168,26 @@ export function Projects() {
     ? ({ ...rawProjectsData, projects: [], total: 0 } as typeof rawProjectsData)
     : rawProjectsData
   const standaloneTotal = projectsData?.total ?? 0
-  const totalPages = projectPageCount(standaloneTotal, pageSize)
-  const isPageOutOfRange = Boolean(standaloneTotal) && page > totalPages
+  // A fresh console opens the welcome flow, unless this page was opened to
+  // create a project (see welcomeProjectCount).
+  useWelcomeRedirect(
+    welcomeProjectCount(
+      groupsLoaded && rawProjectsData
+        ? visibleAllGroups.length + standaloneTotal
+        : undefined,
+      {
+        searching: Boolean(normalizedProjectSearch),
+        creating: createDialogOpen,
+      }
+    )
+  )
+  // Every card: the projects shown and the services in none.
+  const itemTotal = pageGroups.length + standaloneTotal
+  const totalPages = projectPageCount(itemTotal, pageSize)
+  // Only known once the services have answered: before, the projects alone
+  // would put a later page out of range. With nothing listed, any page past
+  // the first is out of range too.
+  const isPageOutOfRange = projectsData !== undefined && page > totalPages
 
   const setPagination = useCallback(
     (nextPage: number, nextPageSize = pageSize, replace = false) => {
@@ -195,29 +228,23 @@ export function Projects() {
     markReadFailureHandled(servicesFailure)
   }, [servicesFailure])
 
-  // The server filters services; projects are filtered here by their own
-  // name or any of their services' names.
-  const visibleGroups = useMemo(
-    () =>
-      visibleAllGroups.filter(
-        (group) =>
-          !normalizedProjectSearch ||
-          groupMatches(group, normalizedProjectSearch)
-      ),
-    [normalizedProjectSearch, visibleAllGroups]
-  )
-  const standaloneProjects = useMemo(
-    () => projectsData?.projects ?? [],
-    [projectsData?.projects]
-  )
-  // Projects sit on the first page, ordered among its services.
+  const windowOffset = servicesWindow.offset
   const listItems = useMemo(
     () =>
-      projectListItems(
-        grouped && page === 1 ? visibleGroups : [],
-        standaloneProjects
+      projectListItemsPage(pageGroups, projectsData?.projects ?? [], {
+        offset: windowOffset,
+        page,
+        pageSize,
+      }),
+    [pageGroups, projectsData?.projects, windowOffset, page, pageSize]
+  )
+  // The services on this page with a card of their own.
+  const standaloneProjects = useMemo(
+    () =>
+      listItems.flatMap((item) =>
+        item.kind === 'service' ? [item.project] : []
       ),
-    [grouped, page, standaloneProjects, visibleGroups]
+    [listItems]
   )
 
   const memberTotal = useMemo(
@@ -249,9 +276,22 @@ export function Projects() {
     }
   }, [])
 
+  // Services inside the projects on this page are read in the same batches,
+  // so a project card shows each service's health and traffic too.
+  const shownGroupMembers = useMemo(
+    () =>
+      listItems.flatMap((item) =>
+        item.kind === 'group' ? item.group.projects : []
+      ),
+    [listItems]
+  )
+
   const projectIds = useMemo(
-    () => standaloneProjects.map((project) => project.id),
-    [standaloneProjects]
+    () => [
+      ...standaloneProjects.map((project) => project.id),
+      ...shownGroupMembers.map((service) => service.id),
+    ],
+    [standaloneProjects, shownGroupMembers]
   )
 
   const dashboardAnalytics = useDashboardAnalytics(
@@ -262,11 +302,15 @@ export function Projects() {
 
   // External (telemetry-only) projects have no deployments to report on.
   const hostedProjectIds = useMemo(
-    () =>
-      standaloneProjects
+    () => [
+      ...standaloneProjects
         .filter((project) => project.source_type !== 'external')
         .map((project) => project.id),
-    [standaloneProjects]
+      ...shownGroupMembers
+        .filter((service) => service.source_type !== 'external')
+        .map((service) => service.id),
+    ],
+    [standaloneProjects, shownGroupMembers]
   )
   const dashboardHealth = useDashboardHealth(
     hostedProjectIds,
@@ -277,6 +321,29 @@ export function Projects() {
   // traffic-derived health cannot. See project-card-health.ts.
   const monitorHealth = useProjectsMonitorHealth(projectIds)
   const latestDeploymentMedia = useLatestDeploymentMedia(hostedProjectIds)
+
+  const groupLive = useMemo(() => {
+    const sources = {
+      analytics: dashboardAnalytics.data?.projects,
+      health: dashboardHealth.data?.projects,
+      monitors: monitorHealth.data?.projects,
+      healthLoading: dashboardHealth.isLoading,
+      healthError: dashboardHealth.isError,
+    }
+    return Object.fromEntries(
+      shownGroupMembers.map((service) => [
+        service.id,
+        groupServiceLive(service.id, sources),
+      ])
+    )
+  }, [
+    shownGroupMembers,
+    dashboardAnalytics.data?.projects,
+    dashboardHealth.data?.projects,
+    dashboardHealth.isLoading,
+    dashboardHealth.isError,
+    monitorHealth.data?.projects,
+  ])
 
   const renderProjectCard = (project: ProjectResponse) => (
     <ProjectCard
@@ -311,52 +378,32 @@ export function Projects() {
   })
 
   const isLoading = groupsQuery.isLoading || servicesLoading || isPageOutOfRange
-
-  // Announcements and the onboarding checklist are secondary to the list.
-  // On a phone each one is a full card of its own, so stacked above the list
-  // they push every project off the first screen: below `md` they follow the
-  // list (and its pagination) instead. That reorder is CSS-only (`order` in
-  // the flex column below), so each card mounts exactly once and keeps its
-  // state (e.g. the selected onboarding step) across a rotate or resize.
-  const groupingHint = !grouped &&
-    groupsLoaded &&
-    renameNoticeDismissed &&
-    !normalizedProjectSearch &&
-    standaloneTotal >= 2 && (
-      <GroupingHint onCreate={() => setCreatingGroup(true)} />
-    )
-  const notices = serviceTotal > 0 && (
-    <div className="flex flex-col gap-4 sm:gap-6 max-md:order-last">
-      {!renameNoticeDismissed && (
-        <ServicesRenameNotice
-          onCreateProject={() => setCreatingGroup(true)}
-          onDismiss={dismissRenameNotice}
-        />
-      )}
-
-      <OnboardingNextStepCard />
-    </div>
-  )
+  const firstProject = !isLoading && !isError && isEmptyInstall
 
   return (
     <PageContainer
       className="max-sm:py-4"
-      innerClassName="flex flex-col gap-4 space-y-0 sm:gap-6"
+      innerClassName="@container flex flex-col gap-4 space-y-0 sm:gap-6"
     >
       {/* Header */}
       <ProjectsHeader
-        firstProject={!isLoading && !isError && isEmptyInstall}
+        firstProject={firstProject}
         actions={
           <>
             {serviceTotal > 0 && <PlatformStrip />}
-            <Button
-              variant="outline"
-              className="max-sm:flex-1"
-              onClick={() => setCreatingGroup(true)}
-            >
-              <Boxes className="size-4" />
-              New project
-            </Button>
+            {/* A project groups services, so on an install with none there
+                is nothing to put in one yet; the page below is about the
+                first service. */}
+            {!firstProject && (
+              <Button
+                variant="outline"
+                className="max-sm:flex-1"
+                onClick={() => setCreatingGroup(true)}
+              >
+                <Boxes className="size-4" />
+                New project
+              </Button>
+            )}
             <CreateActionButton
               to="/projects/new"
               label="Create service"
@@ -373,8 +420,6 @@ export function Projects() {
 
       {/* Nothing here can be built or deployed until something can run it. */}
       <WorkerNodeRequiredBanner />
-
-      {notices}
 
       {groupsQuery.isError && (
         <div
@@ -447,7 +492,7 @@ export function Projects() {
       {isLoading ? (
         <div
           role="status"
-          className="grid gap-3 sm:grid-cols-2 sm:gap-4 xl:grid-cols-3"
+          className={PROJECT_GRID_CLASS}
           aria-label="Loading projects and services"
           aria-busy="true"
         >
@@ -479,13 +524,14 @@ export function Projects() {
         ) : null
       ) : (
         <>
-          {groupingHint && (
-            <div className="max-md:order-[9998]">{groupingHint}</div>
-          )}
-          <div className="grid gap-3 sm:grid-cols-2 sm:gap-4 xl:grid-cols-3">
+          <div className={PROJECT_GRID_CLASS}>
             {listItems.map((item) =>
               item.kind === 'group' ? (
-                <ProjectGroupCard key={item.key} group={item.group} />
+                <ProjectGroupCard
+                  key={item.key}
+                  group={item.group}
+                  live={groupLive}
+                />
               ) : (
                 renderProjectCard(item.project)
               )
@@ -494,23 +540,47 @@ export function Projects() {
         </>
       )}
 
-      {/* Pagination of the services listed on their own. */}
-      {projectsData && standaloneTotal > 0 && !isPageOutOfRange && (
-        <ResponsivePagination
-          page={page}
-          pageSize={pageSize}
-          total={standaloneTotal}
-          totalPages={totalPages}
-          pageSizeOptions={PROJECT_PAGE_SIZE_OPTIONS}
-          ariaLabel="Service list pagination"
-          pageSizeAriaLabel="Services per page"
-          className="pt-2"
-          onPageChange={(nextPage) => setPagination(nextPage)}
-          onPageSizeChange={(nextPageSize) => setPagination(1, nextPageSize)}
-        />
-      )}
+      {/* Projects and services are paged together. */}
+      {projectsData &&
+        showsProjectPagination(itemTotal, page) &&
+        !isPageOutOfRange && (
+          <ResponsivePagination
+            page={page}
+            pageSize={pageSize}
+            total={itemTotal}
+            totalPages={totalPages}
+            pageSizeOptions={PROJECT_PAGE_SIZE_OPTIONS}
+            ariaLabel="Projects and services pagination"
+            pageSizeAriaLabel="Projects and services per page"
+            className="pt-2"
+            onPageChange={(nextPage) => setPagination(nextPage)}
+            onPageSizeChange={(nextPageSize) => setPagination(1, nextPageSize)}
+          />
+        )}
     </PageContainer>
   )
+}
+
+/**
+ * The pages of services one page of the list read, as one answer: their
+ * services in order and the server's total, once every page has answered.
+ */
+function combineServicePages(results: UseQueryResult<PaginatedProjectList>[]) {
+  const pages = results.map((result) => result.data)
+  const data = pages.every((page) => page !== undefined)
+    ? {
+        projects: pages.flatMap((page) => page?.projects ?? []),
+        total: pages[0]?.total ?? 0,
+      }
+    : undefined
+  return {
+    data,
+    isLoading: results.some((result) => result.isLoading),
+    isError: results.some((result) => result.isError),
+    error: results.find((result) => result.error)?.error ?? null,
+    isFetching: results.some((result) => result.isFetching),
+    refetch: () => Promise.all(results.map((result) => result.refetch())),
+  }
 }
 
 function listSummary({
@@ -543,61 +613,6 @@ function listSummary({
   return serviceCount(standaloneTotal)
 }
 
-function readRenameNoticeDismissed(): boolean {
-  try {
-    return window.localStorage.getItem(RENAME_NOTICE_KEY) === '1'
-  } catch {
-    return false
-  }
-}
-
-/**
- * Shown once to installs that had apps before the rename: they are Services
- * now, and a Project is a new, optional grouping of them.
- */
-function ServicesRenameNotice({
-  onCreateProject,
-  onDismiss,
-}: {
-  onCreateProject: () => void
-  onDismiss: () => void
-}) {
-  return (
-    <div className="flex flex-col gap-3 rounded-lg border px-4 py-3 lg:flex-row lg:items-center">
-      <div className="flex size-8 shrink-0 items-center justify-center rounded-md bg-muted text-muted-foreground">
-        <Boxes className="size-4" />
-      </div>
-      <p className="flex-1 text-sm text-muted-foreground">
-        <span className="font-medium text-foreground">
-          Your apps are now called Services.
-        </span>{' '}
-        A Project groups the services that ship together (frontend, API,
-        workers) so they share a repository, variables and routes.
-      </p>
-      <div className="flex flex-wrap items-center gap-2">
-        <Button variant="outline" size="sm" onClick={onCreateProject}>
-          Create a project
-        </Button>
-        <Button variant="ghost" size="sm" asChild>
-          <a href={PROJECTS_DOCS_URL} target="_blank" rel="noopener noreferrer">
-            Learn more
-            <ExternalLink className="size-3.5" />
-          </a>
-        </Button>
-        <Button
-          variant="ghost"
-          size="icon"
-          className="size-8"
-          aria-label="Dismiss this notice"
-          onClick={onDismiss}
-        >
-          <X className="size-4" />
-        </Button>
-      </div>
-    </div>
-  )
-}
-
 /**
  * Projects page header. The title block is fixed; `actions` is what the
  * migration-entry-point variants swap out.
@@ -611,6 +626,8 @@ function ProjectsHeader({
 }) {
   return (
     <PageHeader
+      // The description can wrap; the actions stay on one row beside it.
+      className="sm:[&>:last-child]:shrink-0"
       title={firstProject ? 'Deploy your first application' : 'Projects'}
       description={
         firstProject
@@ -630,7 +647,7 @@ function ProjectsHeader({
  */
 function PlatformStrip() {
   return (
-    <div className="hidden items-center gap-1 rounded-md border p-1 sm:flex">
+    <div className="hidden items-center gap-1 rounded-md border p-1 @4xl:flex">
       <span className="px-1.5 text-xs text-muted-foreground">Migrate from</span>
       {TOP_MIGRATION_SOURCES.map((p) => (
         <Link
@@ -656,17 +673,17 @@ function PlatformStrip() {
 }
 
 /**
- * Phone form of {@link PlatformStrip}: five brand marks plus a label would
- * take a row of the header on their own, so below `sm` the migration entry
- * point is one icon button on the same row as the create actions. It opens the
- * import wizard, which lists every platform.
+ * Narrow form of {@link PlatformStrip}: five brand marks plus a label would
+ * take a row of the header on their own, so on a narrow page the migration
+ * entry point is one icon button on the same row as the create actions. It
+ * opens the import wizard, which lists every platform.
  */
 function PlatformMenuLink() {
   return (
     <Button
       variant="outline"
       size="icon"
-      className="sm:hidden"
+      className="@4xl:hidden"
       asChild
       title="Migrate from another platform"
     >
@@ -677,29 +694,5 @@ function PlatformMenuLink() {
         <Download className="size-4" />
       </Link>
     </Button>
-  )
-}
-
-/**
- * Introduces grouping where the services are, before any project exists.
- * Shown only with two or more services, where grouping can do something.
- */
-function GroupingHint({ onCreate }: { onCreate: () => void }) {
-  return (
-    <div className="flex flex-col gap-3 rounded-lg border px-4 py-3 lg:flex-row lg:items-center">
-      <div className="flex size-8 shrink-0 items-center justify-center rounded-md bg-muted text-muted-foreground">
-        <Boxes className="size-4" />
-      </div>
-      <p className="flex-1 text-sm text-muted-foreground">
-        <span className="font-medium text-foreground">
-          Services that ship together?
-        </span>{' '}
-        Group a frontend, API and worker into one project to see them side by
-        side and share environment variables between them.
-      </p>
-      <Button variant="outline" size="sm" onClick={onCreate}>
-        Create a project
-      </Button>
-    </div>
   )
 }

@@ -23,7 +23,7 @@ use axum::{
 use serde::Serialize;
 use std::net::IpAddr;
 use std::sync::Arc;
-use temps_auth::{project_permission_guard, project_scope_guard, RequireAuth};
+use temps_authz::{project_permission_guard, project_scope_guard, RequireAuth};
 use temps_core::problemdetails::{self, Problem, ProblemDetails};
 use temps_core::{AuditLogger, AuditOperation, RequestMetadata};
 use temps_entities::project_ip_access_rules::IpAccessCidrEntry;
@@ -72,6 +72,11 @@ impl From<ProjectIpAccessError> for Problem {
             ProjectIpAccessError::ConcurrentUpdate { .. } => {
                 problemdetails::new(StatusCode::CONFLICT)
                     .with_title("IP Access Policy Changed")
+                    .with_detail(error.to_string())
+            }
+            ProjectIpAccessError::RevisionMismatch { .. } => {
+                problemdetails::new(StatusCode::CONFLICT)
+                    .with_title("Policy Changed Since Read")
                     .with_detail(error.to_string())
             }
             ProjectIpAccessError::WouldLockOutCaller { .. } => {
@@ -160,10 +165,9 @@ macro_rules! impl_audit_operation {
                 &self.context.user_agent
             }
 
-            fn serialize(&self) -> anyhow::Result<String> {
-                serde_json::to_string(self).map_err(|e| {
-                    anyhow::anyhow!("Failed to serialize audit operation {}: {}", $name, e)
-                })
+            fn serialize(&self) -> temps_core::AuditResult<String> {
+                serde_json::to_string(self)
+                    .map_err(|source| temps_core::AuditError::serialize($name, source))
             }
         }
     };
@@ -195,7 +199,7 @@ async fn write_audit(state: &ProjectIpAccessState, audit: &dyn AuditOperation) {
 
 async fn get_policy(
     state: &ProjectIpAccessState,
-    auth: &temps_auth::AuthContext,
+    auth: &temps_authz::AuthContext,
     metadata: &RequestMetadata,
     project_id: i32,
     environment_id: Option<i32>,
@@ -209,7 +213,7 @@ async fn get_policy(
 
 async fn put_policy(
     state: &ProjectIpAccessState,
-    auth: &temps_auth::AuthContext,
+    auth: &temps_authz::AuthContext,
     metadata: &RequestMetadata,
     project_id: i32,
     environment_id: Option<i32>,
@@ -255,7 +259,7 @@ async fn put_policy(
 
 async fn delete_policy(
     state: &ProjectIpAccessState,
-    auth: &temps_auth::AuthContext,
+    auth: &temps_authz::AuthContext,
     metadata: &RequestMetadata,
     project_id: i32,
     environment_id: Option<i32>,
@@ -284,7 +288,7 @@ async fn delete_policy(
 
 async fn test_policy(
     state: &ProjectIpAccessState,
-    auth: &temps_auth::AuthContext,
+    auth: &temps_authz::AuthContext,
     project_id: i32,
     environment_id: Option<i32>,
     request: TestProjectIpAccessRequest,
@@ -345,7 +349,7 @@ pub async fn get_project_ip_access(
         (status = 401, description = "Unauthorized", body = ProblemDetails),
         (status = 403, description = "Insufficient permissions", body = ProblemDetails),
         (status = 404, description = "Project not found", body = ProblemDetails),
-        (status = 409, description = "Policy would lock out the caller", body = ProblemDetails),
+        (status = 409, description = "Policy would lock out the caller, or the stored policy is no longer at `expected_revision`", body = ProblemDetails),
         (status = 500, description = "Internal server error", body = ProblemDetails)
     ),
     security(("bearer_auth" = []))
@@ -473,7 +477,7 @@ pub async fn get_environment_ip_access(
         (status = 401, description = "Unauthorized", body = ProblemDetails),
         (status = 403, description = "Insufficient permissions", body = ProblemDetails),
         (status = 404, description = "Project or environment not found", body = ProblemDetails),
-        (status = 409, description = "Policy would lock out the caller", body = ProblemDetails),
+        (status = 409, description = "Policy would lock out the caller, or the stored policy is no longer at `expected_revision`", body = ProblemDetails),
         (status = 500, description = "Internal server error", body = ProblemDetails)
     ),
     security(("bearer_auth" = []))
@@ -612,6 +616,9 @@ pub fn openapi() -> utoipa::openapi::OpenApi {
             IpAccessCidrEntry,
             IpAccessMode,
             PolicySource,
+            temps_core::uptime_monitor_ip_access::UptimeMonitorIpBlock,
+            temps_core::uptime_monitor_ip_access::IpAccessPolicyScope,
+            temps_core::uptime_monitor_ip_access::UptimeMonitorBlockReason,
         )),
         tags(
             (name = "Project IP Access", description = "Per-project and per-environment client IP allow/deny lists")
@@ -678,6 +685,24 @@ mod tests {
         assert!(body.contains('3') && body.contains('4'), "body: {body}");
     }
 
+    #[test]
+    fn a_stale_save_is_a_conflict_the_console_can_tell_from_a_lockout() {
+        let problem = Problem::from(ProjectIpAccessError::RevisionMismatch {
+            scope: "project 3".into(),
+            expected: 41,
+            stored: 42,
+        });
+        assert_eq!(problem.status_code, StatusCode::CONFLICT);
+        let body = serde_json::to_string(&problem.body).unwrap_or_default();
+        // The console offers "Save anyway" for the lockout title only.
+        assert!(body.contains("Policy Changed Since Read"), "body: {body}");
+        assert!(!body.contains("Lock You Out"), "body: {body}");
+        assert!(
+            body.contains("project 3") && body.contains("41") && body.contains("42"),
+            "body: {body}"
+        );
+    }
+
     // ---- routes -------------------------------------------------------
     //
     // These drive the real router: extractors, permission guards, the
@@ -687,7 +712,7 @@ mod tests {
     use axum::http::{header, Method, Request};
     use sea_orm::{DatabaseBackend, MockDatabase, MockExecResult};
     use std::collections::BTreeMap;
-    use temps_auth::{AuthContext, Permission, Role};
+    use temps_authz::{AuthContext, Permission, Role};
     use temps_entities::project_ip_access_rules::IpAccessCidrs;
     use tower::ServiceExt;
 
@@ -709,7 +734,10 @@ mod tests {
 
     #[async_trait::async_trait]
     impl AuditLogger for RecordingAudit {
-        async fn create_audit_log(&self, operation: &dyn AuditOperation) -> anyhow::Result<()> {
+        async fn create_audit_log(
+            &self,
+            operation: &dyn AuditOperation,
+        ) -> temps_core::AuditResult<()> {
             let payload = operation.serialize()?;
             if let Ok(mut entries) = self.entries.lock() {
                 entries.push((operation.operation_type(), payload));

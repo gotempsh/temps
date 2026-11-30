@@ -7,7 +7,7 @@
 //! `JobTracker`, and exposes HTTP routes under `/v1/sandbox/*`.
 //!
 //! Dependencies:
-//! - `temps-agents` plugin must run first to register the shared
+//! - `temps-ai-agents` plugin must run first to register the shared
 //!   `Arc<dyn SandboxProvider>` we consume here.
 //! - `temps-config` plugin for the `ConfigService` used to compute
 //!   preview URL parts.
@@ -17,12 +17,12 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use temps_agents::sandbox::SandboxProvider;
 use temps_config::ConfigService;
 use temps_core::plugin::{
     PluginContext, PluginError, PluginRoutes, ServiceRegistrationContext, TempsPlugin,
 };
 use temps_git::GitProviderManager;
+use temps_sandbox_providers::SandboxProvider;
 use tracing::{debug, info, warn};
 use utoipa::OpenApi;
 
@@ -33,7 +33,7 @@ use crate::services::placement::{NodeProbe, ResolverNodeProbe};
 use crate::services::registry::{SandboxNodeLookup, StandaloneSandboxRegistry};
 use crate::services::sandbox_service::SandboxService;
 use crate::services::snapshot_service::SnapshotService;
-use temps_agents::sandbox::node_routing::DbRemoteNodeResolver;
+use temps_sandbox_providers::node_routing::DbRemoteNodeResolver;
 
 pub struct SandboxPlugin;
 
@@ -50,8 +50,12 @@ impl Default for SandboxPlugin {
 }
 
 /// Root directory on the host where per-sandbox working directories live.
-/// Mirrors the `agent-sessions` pattern used by `temps-agents::executor`.
+/// Mirrors the `agent-sessions` pattern used by `temps-ai-agents::executor`.
 fn data_root() -> PathBuf {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "bootstrap: TEMPS_DATA_DIR (with host lookup of HOME as fallback) locates the data directory and is fixed before the database exists"
+    )]
     let root = std::env::var("TEMPS_DATA_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| {
@@ -131,8 +135,11 @@ impl TempsPlugin for SandboxPlugin {
             // SnapshotService (ADR-037): wired with the same provider and
             // registry the sandbox service uses. Created first so it can be
             // injected into SandboxService for the destroy→nullify path.
-            let snapshot_service =
-                Arc::new(SnapshotService::new(db.clone(), registry.clone(), provider));
+            let snapshot_service = Arc::new(SnapshotService::new(
+                db.clone(),
+                registry.clone(),
+                provider.clone(),
+            ));
             context.register_service(snapshot_service.clone());
 
             // ADR 063: on a control plane that runs no workloads, sandboxes
@@ -159,6 +166,19 @@ impl TempsPlugin for SandboxPlugin {
             let network_reconciler: Arc<dyn temps_core::ApplicationDataNetworkReconciler> =
                 service.clone();
             context.register_service(network_reconciler);
+
+            // Pre-pulling the default sandbox image on the hosts that run
+            // sandboxes, under the policy stored per host. Through the same
+            // provider every create goes through, so a create joins a pull
+            // this service started instead of starting a second one.
+            let image_preparation = Arc::new(
+                crate::services::image_preparation::ImagePreparationService::new(
+                    db.clone(),
+                    provider,
+                    service.clone(),
+                ),
+            );
+            context.register_service(image_preparation);
             context.register_service(service);
 
             debug!("Sandbox plugin services registered");
@@ -166,11 +186,27 @@ impl TempsPlugin for SandboxPlugin {
         })
     }
 
+    /// The recording service and recorder every workload kind shares
+    /// (`WorkloadEgressPlugin`, registered after this plugin): sandboxes
+    /// register with them in phase two and serve their recording routes
+    /// through them.
+    fn required_services(&self) -> Vec<temps_core::plugin::RequiredService> {
+        vec![
+            temps_core::plugin::RequiredService::of::<temps_workload_egress::EgressRecordingService>(
+            ),
+            temps_core::plugin::RequiredService::of::<
+                temps_workload_egress::local::LocalEgressRecorder,
+            >(),
+        ]
+    }
+
     fn initialize_plugin_services<'a>(
         &'a self,
         context: &'a PluginContext,
     ) -> Pin<Box<dyn Future<Output = Result<(), PluginError>> + Send + 'a>> {
         Box::pin(async move {
+            wire_egress_recording(context).await;
+
             // Recover live handles for any sandbox row still marked running.
             // Without this, a server restart leaves zombie DB rows whose
             // containers we can no longer reach until the user stops them,
@@ -200,7 +236,7 @@ impl TempsPlugin for SandboxPlugin {
             // them down. Say so while the operator is looking at the logs, in
             // the background: it shells out to `systemctl`.
             {
-                use temps_agents::sandbox::SandboxBackend;
+                use temps_sandbox_providers::SandboxBackend;
                 let provider = registry.provider();
                 if provider.supports_backend(SandboxBackend::Firecracker)
                     || provider.supports_backend(SandboxBackend::Microsandbox)
@@ -213,7 +249,7 @@ impl TempsPlugin for SandboxPlugin {
             // so agent runs (autofixer, workflow agents) create first-class
             // `sandboxes` rows instead of untracked containers.
             match (
-                context.get_service::<temps_agents::services::sandbox_registry::SandboxRegistry>(),
+                context.get_service::<temps_sandbox_providers::sandbox_registry::SandboxRegistry>(),
                 sandbox_service.clone(),
             ) {
                 (Some(agent_registry), Some(service)) => {
@@ -370,6 +406,31 @@ impl TempsPlugin for SandboxPlugin {
                 sweeper.run().await;
             });
 
+            // Keep the hosts an operator asked to keep prepared on the
+            // current default image: re-pull after an upgrade changes it and
+            // remove the image it replaced. Only hosts with the policy on.
+            if let Some(image_preparation) =
+                context.get_service::<crate::services::image_preparation::ImagePreparationService>()
+            {
+                tokio::spawn(image_preparation.run_reconciler());
+            }
+
+            // Preview URLs of sandboxes on worker nodes: the proxy hands them
+            // to this relay, which reaches the sandbox through its worker.
+            let relay = Arc::new(
+                crate::services::worker_preview_relay::WorkerPreviewRelayServer::new(
+                    db.clone(),
+                    registry.clone(),
+                ),
+            );
+            if let Err(error) = relay.start().await {
+                tracing::error!(
+                    %error,
+                    "Could not start the worker sandbox preview relay; previews of sandboxes on \
+                     worker nodes will answer 502 until the server restarts"
+                );
+            }
+
             Ok(())
         })
     }
@@ -401,25 +462,112 @@ impl TempsPlugin for SandboxPlugin {
         let sensitive_action_authorizer =
             context.require_service::<dyn temps_core::SensitiveActionAuthorizer>();
 
+        // Registered next to `SandboxService`, so present whenever it is:
+        // its absence is a wiring bug, reported at startup.
+        let image_preparation = context
+            .require_service::<crate::services::image_preparation::ImagePreparationService>();
+
         let app_state = Arc::new(SandboxAppState {
             sandbox_service,
             snapshot_service,
             project_access_checker,
             audit_service,
             sensitive_action_authorizer,
+            image_preparation,
         });
+        // The sandbox's own URLs and authorization over the recording
+        // service every workload kind shares.
+        let recording_state =
+            Arc::new(crate::handlers::egress_recording::EgressRecordingAppState {
+                service: Arc::new(crate::services::egress_recording::SandboxEgress::new(
+                    context.require_service::<sea_orm::DatabaseConnection>(),
+                    context.require_service::<temps_workload_egress::EgressRecordingService>(),
+                )),
+                audit_service: app_state.audit_service.clone(),
+            });
+        let recording_router = crate::handlers::egress_recording::routes()
+            .route_layer(axum::middleware::from_fn_with_state(
+                app_state.clone(),
+                crate::handlers::hide_managed_application_workspaces,
+            ))
+            .with_state(recording_state);
         let router = configure_routes()
             .route_layer(axum::middleware::from_fn_with_state(
                 app_state.clone(),
                 crate::handlers::hide_managed_application_workspaces,
             ))
-            .with_state(app_state);
+            .with_state(app_state)
+            .merge(recording_router);
         Some(PluginRoutes::new(router))
     }
 
     fn openapi_schema(&self) -> Option<utoipa::openapi::OpenApi> {
         Some(SandboxApiDoc::openapi())
     }
+}
+
+/// Makes sandboxes a recordable workload kind: registers the sandbox
+/// adapter with the shared recording service and, when this host runs
+/// sandboxes on its own Docker, tells the shared recorder how their
+/// traffic reaches it.
+async fn wire_egress_recording(context: &PluginContext) {
+    use crate::services::egress_recording::local::{SandboxTraffic, SidecarRefresh};
+    use crate::services::egress_recording::{LocalSteering, SandboxEgressAdapter};
+    use temps_sandbox_providers::docker::publish_egress_recording;
+
+    let db = context.require_service::<sea_orm::DatabaseConnection>();
+    let recording = context.require_service::<temps_workload_egress::EgressRecordingService>();
+    let adapter = Arc::new(SandboxEgressAdapter::new(db.clone()));
+    recording.register(adapter.clone());
+
+    let runs_local_sandboxes = context
+        .get_service::<SandboxService>()
+        .is_some_and(|service| service.runs_local_sandboxes());
+    if !runs_local_sandboxes {
+        // Sidecars hand nothing to a recorder this host does not run.
+        publish_egress_recording(None);
+        return;
+    }
+    let docker = match context
+        .get_service::<temps_core::DockerHandle>()
+        .map(|handle| handle.require())
+    {
+        Some(Ok(docker)) => (*docker).clone(),
+        Some(Err(error)) => {
+            info!(%error, "egress recording: no local Docker, so this host records no sandbox");
+            publish_egress_recording(None);
+            return;
+        }
+        None => {
+            publish_egress_recording(None);
+            return;
+        }
+    };
+    let sidecars: Option<Arc<dyn SidecarRefresh>> = context
+        .get_service::<StandaloneSandboxRegistry>()
+        .map(|registry| registry as Arc<dyn SidecarRefresh>);
+    let recorder = context.require_service::<temps_workload_egress::local::LocalEgressRecorder>();
+    let traffic = Arc::new(SandboxTraffic::new(
+        db,
+        docker,
+        recorder.installation(),
+        sidecars,
+    ));
+    adapter.set_local(LocalSteering {
+        recorder: Arc::downgrade(&recorder),
+        traffic: traffic.clone(),
+    });
+    // A recorded sandbox's new policy reaches the recorder before the
+    // policy update answers.
+    if let Some(service) = context.get_service::<SandboxService>() {
+        service.set_egress_observer(Arc::new(
+            crate::services::egress_recording::RecorderPolicyRefresh {
+                recorder: Arc::downgrade(&recorder),
+                traffic: Arc::downgrade(&traffic),
+            },
+        ));
+    }
+    recorder.add_source(traffic).await;
 }
 
 #[cfg(test)]

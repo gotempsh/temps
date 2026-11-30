@@ -22,6 +22,7 @@ use temps_ai::{
     RefreshPolicy, TokenStream, ToolCall,
 };
 
+use crate::error::AiGatewayError;
 use crate::handlers::gateway::wrap_stream_with_usage_tracking;
 use crate::handlers::sse_usage::UsageKind;
 use crate::self_hosted::{is_self_hosted, SelfHostedCapabilities};
@@ -169,61 +170,16 @@ impl GatewayAiService {
             .ok()
             .flatten();
         if let Some(key) = key {
-            if let Some(m) = key
-                .default_model
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                let catalog_is_empty = temps_entities::ai_provider_models::Entity::find()
-                    .filter(temps_entities::ai_provider_models::Column::ProviderKeyId.eq(key.id))
-                    .one(self.db.as_ref())
-                    .await
-                    .ok()?
-                    .is_none();
-                if catalog_is_empty {
-                    return Some(m.to_string());
-                }
-                let pinned_is_enabled = temps_entities::ai_provider_models::Entity::find()
-                    .filter(temps_entities::ai_provider_models::Column::ProviderKeyId.eq(key.id))
-                    .filter(temps_entities::ai_provider_models::Column::ModelId.eq(m))
-                    .filter(temps_entities::ai_provider_models::Column::IsEnabled.eq(true))
-                    .filter(temps_entities::ai_provider_models::Column::IsAvailable.eq(true))
-                    .one(self.db.as_ref())
-                    .await
-                    .ok()?
-                    .is_some();
-                if pinned_is_enabled {
-                    return Some(m.to_string());
-                }
-            }
-            let catalog_models = temps_entities::ai_provider_models::Entity::find()
-                .filter(temps_entities::ai_provider_models::Column::ProviderKeyId.eq(key.id))
-                .filter(temps_entities::ai_provider_models::Column::IsEnabled.eq(true))
-                .filter(temps_entities::ai_provider_models::Column::IsAvailable.eq(true))
-                .filter(
-                    temps_entities::ai_provider_models::Column::ModelId
-                        .not_like("text-embedding-%"),
-                )
-                .order_by_asc(temps_entities::ai_provider_models::Column::ModelId)
-                .all(self.db.as_ref())
-                .await
-                .ok()?;
-            if catalog_models.is_empty() {
-                if let Some(model) = default_model_for_provider(&key.provider) {
-                    return Some(model);
-                }
-            }
-            if let Some(preferred) = default_model_for_provider(&key.provider) {
-                if catalog_models
-                    .iter()
-                    .any(|model| model.model_id == preferred)
-                {
-                    return Some(preferred);
-                }
-            }
-            if let Some(model) = catalog_models.into_iter().next() {
-                return Some(model.model_id);
+            let routed = key_routed_model(
+                self.db.as_ref(),
+                key.id,
+                &key.provider,
+                key.default_model.as_deref(),
+            )
+            .await
+            .ok()?;
+            if routed.is_some() {
+                return routed;
             }
         }
         self.gateway
@@ -233,19 +189,170 @@ impl GatewayAiService {
     }
 }
 
+/// Classify a failed completion and log it. The log gets the classified
+/// error, never the gateway's: an upstream reply body can echo the prompt or
+/// a credential, and [`completion_error`] is what drops it.
+fn failed_completion(purpose: &str, model: &str, error: AiGatewayError) -> AiError {
+    let failure = completion_error(purpose, model, error);
+    debug!(error = %failure, purpose, model, "AI completion failed");
+    failure
+}
+
+/// Classify a gateway failure so callers can show what to fix. Failures that
+/// say nothing actionable about the provider (database, encryption, request
+/// translation) stay unclassified [`AiError::Provider`] errors.
+fn completion_error(purpose: &str, model: &str, error: AiGatewayError) -> AiError {
+    use temps_ai::ProviderFailureKind as Kind;
+    let (kind, status, retry_after_secs) = match &error {
+        AiGatewayError::ProviderNotConfigured { .. }
+        | AiGatewayError::ProviderKeyNotFound { .. }
+        | AiGatewayError::AmbiguousModel { .. }
+        | AiGatewayError::SelfHostedModelUnavailable { .. }
+        | AiGatewayError::CapabilityNotDeclared { .. }
+        | AiGatewayError::UnsupportedEndpoint { .. } => (Kind::Misconfigured, None, None),
+        AiGatewayError::ModelNotFound { .. } => (Kind::ModelNotFound, None, None),
+        AiGatewayError::ModelNotAllowed { .. } => (Kind::ModelNotAllowed, None, None),
+        AiGatewayError::UpstreamError { status, .. } => {
+            let kind = match status {
+                401 | 403 => Kind::Authentication,
+                404 => Kind::ModelNotFound,
+                408 | 504 => Kind::Timeout,
+                429 => Kind::RateLimited,
+                400..=499 => Kind::Rejected,
+                _ => Kind::ProviderError,
+            };
+            (kind, Some(*status), None)
+        }
+        AiGatewayError::UpstreamMalformedResponse { .. } | AiGatewayError::StreamError { .. } => {
+            (Kind::MalformedResponse, None, None)
+        }
+        AiGatewayError::UpstreamTimeout { .. } => (Kind::Timeout, None, None),
+        AiGatewayError::HttpClient(_) | AiGatewayError::InvalidProviderUrl { .. } => {
+            (Kind::Unreachable, None, None)
+        }
+        AiGatewayError::RateLimited {
+            retry_after_secs, ..
+        } => (Kind::RateLimited, None, Some(*retry_after_secs)),
+        AiGatewayError::BudgetExceeded {
+            retry_after_secs, ..
+        } => (Kind::BudgetExceeded, None, Some(*retry_after_secs)),
+        AiGatewayError::TranslationError { .. }
+        | AiGatewayError::Validation { .. }
+        | AiGatewayError::Encryption(_)
+        | AiGatewayError::Internal { .. }
+        | AiGatewayError::Database(_)
+        | AiGatewayError::UploadTooLarge { .. }
+        | AiGatewayError::UploadCapacity
+        | AiGatewayError::ProjectNotFound { .. }
+        | AiGatewayError::ObjectNotFound { .. } => {
+            return AiError::Provider {
+                purpose: purpose.to_string(),
+                reason: error.to_string(),
+            };
+        }
+    };
+    // An upstream reply body can echo the request (prompts, page content) or,
+    // for a credential failure, the key; `reason` is logged, so keep only the
+    // status. The gateway's own errors carry no provider text.
+    let reason = match &error {
+        AiGatewayError::UpstreamError { status, .. } if kind == Kind::Authentication => {
+            format!("the provider refused its credentials (upstream status {status})")
+        }
+        AiGatewayError::UpstreamError { status, .. } => {
+            format!("the provider answered upstream status {status} for model '{model}'")
+        }
+        AiGatewayError::UpstreamMalformedResponse { .. } | AiGatewayError::StreamError { .. } => {
+            format!("the provider's reply for model '{model}' could not be read")
+        }
+        _ => error.to_string(),
+    };
+    AiError::ProviderFailed {
+        purpose: purpose.to_string(),
+        model: model.to_string(),
+        kind,
+        status,
+        retry_after_secs,
+        reason,
+    }
+}
+
 /// A safe, low-cost default chat model per provider, used when no allow-list
 /// names one. Self-hosted keys have none: their default is the model the
 /// administrator picked from the server's own listing.
 fn default_model_for_provider(provider: &str) -> Option<String> {
-    let model = match provider {
-        "openai" => "gpt-5-nano",
-        "anthropic" => "claude-haiku-4-5",
-        "gemini" => "gemini-3.5-flash-lite",
-        "xai" => "grok-4.5",
-        "openrouter" => "openai/gpt-4o-mini",
-        _ => return None,
-    };
-    Some(model.to_string())
+    crate::providers::low_cost_default_model(provider).map(str::to_string)
+}
+
+/// The model internal calls go to through provider key `key_id` when it is
+/// the key routing picks and `pin` is its default model: the pin, when the
+/// key's catalog is empty (never refreshed) or has the pin enabled and
+/// available; otherwise the catalog's default ([`catalog_default_model`]).
+/// `None` when nothing names a model (a self-hosted key with no pin and an
+/// empty catalog). Key rotation verifies a replacement on this same model.
+pub(crate) async fn key_routed_model(
+    db: &DatabaseConnection,
+    key_id: i32,
+    provider: &str,
+    pin: Option<&str>,
+) -> Result<Option<String>, sea_orm::DbErr> {
+    use temps_entities::ai_provider_models::{Column, Entity};
+
+    if let Some(pin) = pin.map(str::trim).filter(|pin| !pin.is_empty()) {
+        let catalog_is_empty = Entity::find()
+            .filter(Column::ProviderKeyId.eq(key_id))
+            .one(db)
+            .await?
+            .is_none();
+        if catalog_is_empty {
+            return Ok(Some(pin.to_string()));
+        }
+        let pin_is_enabled = Entity::find()
+            .filter(Column::ProviderKeyId.eq(key_id))
+            .filter(Column::ModelId.eq(pin))
+            .filter(Column::IsEnabled.eq(true))
+            .filter(Column::IsAvailable.eq(true))
+            .one(db)
+            .await?
+            .is_some();
+        if pin_is_enabled {
+            return Ok(Some(pin.to_string()));
+        }
+    }
+    let catalog_ids: Vec<String> = Entity::find()
+        .filter(Column::ProviderKeyId.eq(key_id))
+        .filter(Column::IsEnabled.eq(true))
+        .filter(Column::IsAvailable.eq(true))
+        .filter(Column::ModelId.not_like("text-embedding-%"))
+        .order_by_asc(Column::ModelId)
+        .all(db)
+        .await?
+        .into_iter()
+        .map(|model| model.model_id)
+        .collect();
+    Ok(catalog_default_model(provider, &catalog_ids))
+}
+
+/// The internal-call model for a key with no pin, given its enabled and
+/// available catalog sorted by id: the first low-cost model the key serves,
+/// else its first chat model, else its first model at all (the id heuristic
+/// must never leave a key that serves something with no model). An empty
+/// catalog (never refreshed) falls back to the provider's current low-cost
+/// model.
+fn catalog_default_model(provider: &str, catalog_ids: &[String]) -> Option<String> {
+    if catalog_ids.is_empty() {
+        return default_model_for_provider(provider);
+    }
+    crate::providers::low_cost_models(provider)
+        .iter()
+        .find(|preferred| catalog_ids.iter().any(|id| id == *preferred))
+        .map(|preferred| (*preferred).to_string())
+        .or_else(|| {
+            catalog_ids
+                .iter()
+                .find(|id| crate::providers::is_chat_model_id(id))
+                .cloned()
+        })
+        .or_else(|| catalog_ids.first().cloned())
 }
 
 /// First model id from an `allowed_models` JSON array (`["a","b"]` -> "a").
@@ -711,13 +818,7 @@ impl AiService for GatewayAiService {
             .gateway
             .chat_completion(&chat_req, &route)
             .await
-            .map_err(|e| {
-                debug!(error = %e, purpose = request.purpose, model, "AI completion failed");
-                AiError::Provider {
-                    purpose: request.purpose.clone(),
-                    reason: e.to_string(),
-                }
-            })?;
+            .map_err(|e| failed_completion(&request.purpose, &model, e))?;
 
         let text = first_text(&resp).unwrap_or_default();
         let json = if wants_json {
@@ -867,31 +968,7 @@ impl AiService for GatewayAiService {
                 reason: e.to_string(),
             })?;
 
-        let choice = resp.choices.into_iter().next();
-        let (content, tool_calls) = match choice {
-            Some(c) => {
-                let content = c
-                    .message
-                    .content
-                    .as_ref()
-                    .and_then(|mc| mc.as_text())
-                    .map(str::to_string)
-                    .filter(|s| !s.is_empty());
-                let tool_calls = c
-                    .message
-                    .tool_calls
-                    .unwrap_or_default()
-                    .iter()
-                    .filter_map(parse_tool_call)
-                    .collect();
-                (content, tool_calls)
-            }
-            None => (None, Vec::new()),
-        };
-        Ok(ChatTurnResponse {
-            content,
-            tool_calls,
-        })
+        Ok(turn_response(resp))
     }
 
     async fn chat_stream(&self, request: ChatTurnRequest) -> Result<TokenStream, AiError> {
@@ -1174,6 +1251,46 @@ where
     })
 }
 
+/// One gateway reply as a chat turn: its first choice's text and tool calls,
+/// the tokens it used, and whether the provider cut it off at its
+/// output-token limit (`finish_reason: length`).
+fn turn_response(resp: ChatCompletionResponse) -> ChatTurnResponse {
+    let usage = resp.usage.as_ref().map(|u| temps_ai::ChatTurnUsage {
+        input_tokens: u64::try_from(u.prompt_tokens).unwrap_or(0),
+        output_tokens: u64::try_from(u.completion_tokens).unwrap_or(0),
+    });
+    let choice = resp.choices.into_iter().next();
+    let truncated = choice
+        .as_ref()
+        .is_some_and(|c| c.finish_reason.as_deref() == Some("length"));
+    let (content, tool_calls) = match choice {
+        Some(c) => {
+            let content = c
+                .message
+                .content
+                .as_ref()
+                .and_then(|mc| mc.as_text())
+                .map(str::to_string)
+                .filter(|s| !s.is_empty());
+            let tool_calls = c
+                .message
+                .tool_calls
+                .unwrap_or_default()
+                .iter()
+                .filter_map(parse_tool_call)
+                .collect();
+            (content, tool_calls)
+        }
+        None => (None, Vec::new()),
+    };
+    ChatTurnResponse {
+        content,
+        tool_calls,
+        usage,
+        truncated,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1181,6 +1298,156 @@ mod tests {
     use temps_core::EncryptionService;
 
     use crate::services::ProviderKeyService;
+
+    fn classified(error: AiGatewayError) -> (temps_ai::ProviderFailureKind, Option<u64>, String) {
+        match completion_error("analytics.test", "mock-flash", error) {
+            AiError::ProviderFailed {
+                kind,
+                retry_after_secs,
+                reason,
+                model,
+                ..
+            } => {
+                assert_eq!(model, "mock-flash");
+                (kind, retry_after_secs, reason)
+            }
+            other => panic!("expected a classified provider failure, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn completion_errors_are_classified_without_leaking_credential_replies() {
+        use temps_ai::ProviderFailureKind as Kind;
+        let upstream = |status: u16| AiGatewayError::UpstreamError {
+            model: "mock-flash".into(),
+            status,
+            message: "{\"error\":{\"message\":\"Incorrect API key provided: sk-test-1234\"}}"
+                .into(),
+        };
+        let (kind, _, reason) = classified(upstream(401));
+        assert_eq!(kind, Kind::Authentication);
+        assert!(!reason.contains("sk-test"), "{reason}");
+        assert_eq!(classified(upstream(403)).0, Kind::Authentication);
+        assert_eq!(classified(upstream(404)).0, Kind::ModelNotFound);
+        assert_eq!(classified(upstream(429)).0, Kind::RateLimited);
+        assert_eq!(classified(upstream(504)).0, Kind::Timeout);
+        assert_eq!(classified(upstream(422)).0, Kind::Rejected);
+        assert_eq!(classified(upstream(500)).0, Kind::ProviderError);
+        // No upstream reply body reaches `reason`, which is logged: it can
+        // echo the request as well as credentials.
+        for status in [400, 404, 422, 429, 500, 503] {
+            let (_, _, reason) = classified(upstream(status));
+            assert!(!reason.contains("sk-test"), "{status}: {reason}");
+            assert!(reason.contains(&status.to_string()), "{status}: {reason}");
+        }
+        let (kind, _, reason) = classified(AiGatewayError::UpstreamMalformedResponse {
+            provider: "openai_compatible".into(),
+            reason: "expected JSON, got: summarise these pages: secret-page-text".into(),
+        });
+        assert_eq!(kind, Kind::MalformedResponse);
+        assert!(!reason.contains("secret-page-text"), "{reason}");
+        assert_eq!(
+            classified(AiGatewayError::ModelNotFound {
+                model: "mock-flash".into()
+            })
+            .0,
+            Kind::ModelNotFound
+        );
+        assert_eq!(
+            classified(AiGatewayError::UpstreamTimeout {
+                reason: "deadline".into()
+            })
+            .0,
+            Kind::Timeout
+        );
+        assert_eq!(
+            classified(AiGatewayError::HttpClient("connection refused".into())).0,
+            Kind::Unreachable
+        );
+        assert_eq!(
+            classified(AiGatewayError::UpstreamMalformedResponse {
+                provider: "mock".into(),
+                reason: "not json".into()
+            })
+            .0,
+            Kind::MalformedResponse
+        );
+        assert_eq!(
+            classified(AiGatewayError::RateLimited {
+                project_id: 7,
+                limit: 10,
+                retry_after_secs: 12
+            })
+            .1,
+            Some(12)
+        );
+        assert_eq!(
+            classified(AiGatewayError::BudgetExceeded {
+                project_id: 7,
+                limit_microcents: 1,
+                used_microcents: 2,
+                retry_after_secs: 3600
+            })
+            .0,
+            Kind::BudgetExceeded
+        );
+        assert!(matches!(
+            completion_error(
+                "analytics.test",
+                "mock-flash",
+                AiGatewayError::Internal {
+                    message: "pool closed".into()
+                }
+            ),
+            AiError::Provider { .. }
+        ));
+    }
+
+    /// Collects what a `fmt` subscriber writes, so a test can read the log.
+    #[derive(Clone, Default)]
+    struct CapturedLog(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CapturedLog {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn the_completion_failure_log_omits_the_upstream_reply() {
+        let log = CapturedLog::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let failure = tracing::subscriber::with_default(subscriber, || {
+            failed_completion(
+                "analytics.test",
+                "mock-flash",
+                AiGatewayError::UpstreamError {
+                    model: "mock-flash".into(),
+                    status: 401,
+                    message: "Incorrect API key provided: sk-test-1234 for page /private-path"
+                        .into(),
+                },
+            )
+        });
+        assert!(
+            matches!(failure, AiError::ProviderFailed { .. }),
+            "{failure:?}"
+        );
+        let logged = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        assert!(logged.contains("AI completion failed"), "{logged}");
+        assert!(logged.contains("upstream status 401"), "{logged}");
+        assert!(!logged.contains("sk-test"), "{logged}");
+        assert!(!logged.contains("/private-path"), "{logged}");
+    }
 
     #[test]
     fn sse_lines_keep_a_character_split_across_chunks() {
@@ -1318,6 +1585,21 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_reply_stopped_at_the_token_limit_is_marked_truncated() {
+        let finished = turn_response(chat_response(Some(MessageContent::Text(
+            "done".to_string(),
+        ))));
+        assert!(!finished.truncated);
+        assert_eq!(finished.content.as_deref(), Some("done"));
+
+        let mut cut = chat_response(Some(MessageContent::Text("## Find".to_string())));
+        cut.choices[0].finish_reason = Some("length".to_string());
+        let cut = turn_response(cut);
+        assert!(cut.truncated);
+        assert_eq!(cut.content.as_deref(), Some("## Find"));
+    }
+
     #[tokio::test]
     async fn test_resolve_model_explicit_allowed_without_scope_policy() {
         let db = MockDatabase::new(DatabaseBackend::Postgres)
@@ -1353,7 +1635,7 @@ mod tests {
             .into_connection();
         let svc = service_over(db);
         let model = svc.resolve_model(None, Some("")).await;
-        assert_eq!(model, Some("claude-haiku-4-5".to_string()));
+        assert_eq!(model, Some("claude-haiku-5-5".to_string()));
     }
 
     #[tokio::test]
@@ -1414,11 +1696,11 @@ mod tests {
     async fn test_resolve_model_default_for_first_active_key() {
         // No allow-list -> default model for the first active provider key.
         for (provider, expected) in [
-            ("openai", "gpt-5-nano"),
-            ("anthropic", "claude-haiku-4-5"),
+            ("openai", "gpt-6-luna"),
+            ("anthropic", "claude-haiku-5-5"),
             ("gemini", "gemini-3.5-flash-lite"),
-            ("xai", "grok-4.5"),
-            ("openrouter", "openai/gpt-4o-mini"),
+            ("xai", "grok-4.7"),
+            ("openrouter", "openai/gpt-6-luna"),
         ] {
             let db = MockDatabase::new(DatabaseBackend::Postgres)
                 .append_query_results(vec![Vec::<temps_entities::ai_gateway_config::Model>::new()])
@@ -1476,7 +1758,7 @@ mod tests {
         let svc = service_over(db);
         assert_eq!(
             svc.resolve_model(None, None).await,
-            Some("gpt-5-nano".to_string())
+            Some("gpt-6-luna".to_string())
         );
     }
 
@@ -1528,18 +1810,18 @@ mod tests {
             .into_connection();
         let svc = service_over(db);
         let model = svc.resolve_model(None, None).await;
-        assert_eq!(model, Some("gpt-5-nano".to_string()));
+        assert_eq!(model, Some("gpt-6-luna".to_string()));
     }
 
     #[test]
     fn test_default_model_for_provider_mapping() {
         assert_eq!(
             default_model_for_provider("openai"),
-            Some("gpt-5-nano".to_string())
+            Some("gpt-6-luna".to_string())
         );
         assert_eq!(
             default_model_for_provider("anthropic"),
-            Some("claude-haiku-4-5".to_string())
+            Some("claude-haiku-5-5".to_string())
         );
         assert_eq!(
             default_model_for_provider("gemini"),
@@ -1547,15 +1829,66 @@ mod tests {
         );
         assert_eq!(
             default_model_for_provider("xai"),
-            Some("grok-4.5".to_string())
+            Some("grok-4.7".to_string())
         );
         assert_eq!(
             default_model_for_provider("openrouter"),
-            Some("openai/gpt-4o-mini".to_string())
+            Some("openai/gpt-6-luna".to_string())
         );
         // Unknown / custom providers have no built-in default.
         assert_eq!(default_model_for_provider("custom"), None);
         assert_eq!(default_model_for_provider(""), None);
+    }
+
+    #[test]
+    fn catalog_default_keeps_an_earlier_low_cost_model_and_never_picks_a_non_chat_one() {
+        let ids = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect::<Vec<_>>();
+        // A key that cannot serve the current low-cost model keeps the one it
+        // used before, not the alphabetically first id (an image model).
+        assert_eq!(
+            catalog_default_model("openai", &ids(&["dall-e-3", "gpt-5-nano"])),
+            Some("gpt-5-nano".to_string())
+        );
+        // The current low-cost model wins when the key serves it.
+        assert_eq!(
+            catalog_default_model("openai", &ids(&["dall-e-3", "gpt-5-nano", "gpt-6-luna"])),
+            Some("gpt-6-luna".to_string())
+        );
+        // No low-cost model at all: the first chat model, skipping image,
+        // speech and embedding ids.
+        assert_eq!(
+            catalog_default_model(
+                "openai",
+                &ids(&[
+                    "dall-e-3",
+                    "gpt-image-2",
+                    "tts-1",
+                    "whisper-1",
+                    "gpt-6.2-sol"
+                ])
+            ),
+            Some("gpt-6.2-sol".to_string())
+        );
+        assert_eq!(
+            catalog_default_model("anthropic", &ids(&["claude-haiku-4-5", "claude-opus-5"])),
+            Some("claude-haiku-4-5".to_string())
+        );
+        // Never refreshed: the provider's current low-cost model.
+        assert_eq!(
+            catalog_default_model("openai", &[]),
+            Some("gpt-6-luna".to_string())
+        );
+        // An audio-capable chat model is a chat model.
+        assert_eq!(
+            catalog_default_model("openai", &ids(&["dall-e-3", "gpt-audio", "tts-1"])),
+            Some("gpt-audio".to_string())
+        );
+        // A key whose ids all look non-chat still gets its first model, as
+        // before, rather than none.
+        assert_eq!(
+            catalog_default_model("openai", &ids(&["dall-e-3"])),
+            Some("dall-e-3".to_string())
+        );
     }
 
     #[test]

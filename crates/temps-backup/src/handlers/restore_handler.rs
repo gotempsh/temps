@@ -29,8 +29,10 @@ use utoipa::{OpenApi, ToSchema};
 use crate::handlers::audit::{AuditContext, RestoreRunAudit, RestoreRunCancelledAudit};
 use crate::handlers::types::BackupAppState;
 use crate::services::{
-    PlanSourceBackup, PlanTarget, RestoreError, RestorePlan, RestoreRequestMode,
-    RestoreRunSourceBackup, RestoreRunView, RestoreService,
+    MissingLinkedDatabase, PlanSourceBackup, PlanTarget, RestoreError, RestorePlan,
+    RestoreRequestMode, RestoreRunSourceBackup, RestoreRunView, RestoreService, RestoredDatabase,
+    RestoredDatabaseKind, RestoredDatabaseUse, RestoredDatabasesReport, RestoredDatabasesResponse,
+    RestoredRole,
 };
 use temps_providers::externalsvc::{RecoveryTarget, RestoreCapabilities};
 
@@ -101,19 +103,63 @@ impl From<RestoreError> for Problem {
             | RestoreError::UnsupportedMode { .. } => problemdetails::new(StatusCode::BAD_REQUEST)
                 .with_title("Validation Error")
                 .with_detail(error.to_string()),
-            internal_error @ (RestoreError::Database(_)
-            | RestoreError::Encryption { .. }
-            | RestoreError::ExternalService { .. }
-            | RestoreError::WorkerCrashed { .. }
-            | RestoreError::StagedRestoreStillRunning { .. }
-            | RestoreError::Internal { .. }) => {
-                error!(error = %internal_error, "restore request failed internally");
-                problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
-                    .with_title("Internal Server Error")
-                    .with_detail("The restore operation could not be completed")
+            RestoreError::CapabilitiesUnavailable { .. } => {
+                problemdetails::new(StatusCode::SERVICE_UNAVAILABLE)
+                    .with_type("https://temps.sh/probs/restore-capabilities-unavailable")
+                    .with_title("Restore Options Unavailable")
+                    .with_detail(error.to_string())
             }
+            RestoreError::RecordRunFailed {
+                service_id,
+                ref backup,
+                s3_source_id,
+                ref source,
+            } => {
+                error!(service_id, s3_source_id, error = %source, "failed to record restore run");
+                problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
+                    .with_title("Could not record restore run")
+                    .with_detail(format!("The database rejected the restore run for service {service_id} and backup {backup} on S3 source {s3_source_id}. Check server logs for the database error."))
+            }
+            RestoreError::Database(_) => {
+                error!(error = %error, "restore database operation failed");
+                problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
+                    .with_title("Restore database operation failed")
+                    .with_detail(
+                        "The database could not complete the restore operation; check server logs.",
+                    )
+            }
+            RestoreError::SnapshotLookupFailed { ref backup_id, s3_source_id, ref source } => {
+                error!(backup_id, s3_source_id, error = %source, "WAL-G snapshot lookup failed");
+                problemdetails::new(StatusCode::BAD_GATEWAY)
+                    .with_title("Could not locate the selected WAL-G backup")
+                    .with_detail(error.to_string())
+            }
+            RestoreError::WalgRepositoryUnavailable { .. } => problemdetails::new(StatusCode::BAD_REQUEST)
+                .with_title("WAL-G repository unavailable")
+                .with_detail(error.to_string()),
+            RestoreError::RestoreSourceCredentials { .. } => problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
+                .with_title("S3 credentials unavailable")
+                .with_detail(error.to_string()),
+            RestoreError::WorkerCrashed { restore_run_id, ref phase, .. } => problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
+                .with_title("Restore worker stopped")
+                .with_detail(format!("Restore worker for run {restore_run_id} stopped during {phase}.")),
+            RestoreError::StagedRestoreStillRunning { restore_run_id, .. } => problemdetails::new(StatusCode::CONFLICT)
+                .with_title("Restore download still active")
+                .with_detail(format!("The staged download for restore run {restore_run_id} could not be confirmed stopped.")),
+            RestoreError::Encryption { .. } => restore_internal_problem("Could not read or protect restore settings", &error),
+            RestoreError::ExternalService { .. } => restore_internal_problem("Database service restore failed", &error),
+            RestoreError::Internal { .. } => restore_internal_problem("Restore worker state is inconsistent", &error),
         }
     }
+}
+
+fn restore_internal_problem(title: &'static str, error: &RestoreError) -> Problem {
+    error!(error = %error, "restore request failed internally");
+    problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
+        .with_title(title)
+        .with_detail(format!(
+            "{title}. Check the restore run and server logs for details."
+        ))
 }
 
 #[derive(OpenApi)]
@@ -121,6 +167,7 @@ impl From<RestoreError> for Problem {
     paths(
         get_restore_capabilities,
         list_restore_runs_for_service,
+        get_restored_databases,
         start_restore,
         get_restore_run,
         cancel_restore_run,
@@ -138,6 +185,14 @@ impl From<RestoreError> for Problem {
             RestorePlan,
             PlanTarget,
             PlanSourceBackup,
+            RestoredDatabasesResponse,
+            RestoredDatabasesReport,
+            RestoredDatabase,
+            RestoredDatabaseKind,
+            RestoredDatabaseUse,
+            RestoredRole,
+            MissingLinkedDatabase,
+            temps_providers::DatabaseProvisioningMode,
         )
     ),
     info(
@@ -208,6 +263,7 @@ pub struct RestoreCapabilitiesResponse {
         (status = 401, description = "Unauthorized", body = ProblemDetails),
         (status = 403, description = "Insufficient permissions", body = ProblemDetails),
         (status = 404, description = "Service not found", body = ProblemDetails),
+        (status = 503, description = "The service's engine cannot be reached to read its restore options", body = ProblemDetails),
     ),
     security(("bearer_auth" = []))
 )]
@@ -247,7 +303,7 @@ async fn get_restore_capabilities(
     path = "/external-services/{id}/restore-runs",
     params(("id" = i32, Path, description = "External service id")),
     responses(
-        (status = 200, description = "Recent restore runs for the service", body = Vec<RestoreRunView>),
+        (status = 200, description = "The service's 50 most recent restore runs, newest first. Not paginated: bounded by design to recent history; older runs are not returned", body = Vec<RestoreRunView>),
         (status = 401, description = "Unauthorized", body = ProblemDetails),
         (status = 403, description = "Insufficient permissions", body = ProblemDetails),
         (status = 404, description = "Service not found", body = ProblemDetails),
@@ -280,6 +336,57 @@ async fn list_restore_runs_for_service(
     Ok(Json(runs))
 }
 
+/// What the latest restore of a PostgreSQL service brought back
+///
+/// The databases and login roles the restore recorded, each restored database
+/// with the linked projects that read it, and each linked database the backup
+/// does not have while restored data sits unused, with a restored database the
+/// link could read instead.
+#[utoipa::path(
+    tag = "Restore",
+    get,
+    path = "/external-services/{id}/restored-databases",
+    params(("id" = i32, Path, description = "External service id")),
+    responses(
+        (status = 200, description = "What the latest restore brought back; `report` is null when it recorded nothing", body = RestoredDatabasesResponse),
+        (status = 401, description = "Unauthorized", body = ProblemDetails),
+        (status = 403, description = "Insufficient permissions", body = ProblemDetails),
+        (status = 404, description = "Service not found", body = ProblemDetails),
+    ),
+    security(("bearer_auth" = []))
+)]
+async fn get_restored_databases(
+    RequireAuth(auth): RequireAuth,
+    State(app_state): State<Arc<BackupAppState>>,
+    Path(id): Path<i32>,
+) -> Result<impl IntoResponse, Problem> {
+    permission_guard!(auth, BackupsRead);
+    require_service_access(
+        &app_state,
+        &auth,
+        id,
+        Permission::BackupsRead,
+        "external service",
+        "restored database lookup",
+    )
+    .await?;
+    let visible = visible_linked_projects(
+        &app_state,
+        &auth,
+        id,
+        Permission::BackupsRead,
+        "restored database lookup",
+    )
+    .await?;
+
+    let report = app_state
+        .restore_service
+        .restored_databases(id, visible.as_ref())
+        .await
+        .map_err(Problem::from)?;
+    Ok(Json(RestoredDatabasesResponse { report }))
+}
+
 /// Filter restore history without disclosing runs whose backup producer or
 /// completed clone target is outside the caller's project permission scope.
 /// Database/checker failures abort the full request rather than returning a
@@ -293,13 +400,10 @@ async fn filter_accessible_restore_runs(
         return Ok(runs);
     }
 
-    let positive_backup_ids: Vec<i32> = runs
-        .iter()
-        .filter_map(|run| (run.source_backup_id > 0).then_some(run.source_backup_id))
-        .collect();
+    let tracked_backup_ids: Vec<i32> = runs.iter().filter_map(|run| run.source_backup_id).collect();
     let producer_mappings = app_state
         .restore_service
-        .backup_source_services_for_backups(&positive_backup_ids)
+        .backup_source_services_for_backups(&tracked_backup_ids)
         .await
         .map_err(Problem::from)?;
     let producers_by_backup: BTreeMap<i32, Vec<i32>> = producer_mappings
@@ -335,18 +439,13 @@ async fn filter_accessible_restore_runs(
     Ok(runs
         .into_iter()
         .filter(|run| {
-            let source_allowed = if run.source_backup_id > 0 {
-                match producers_by_backup.get(&run.source_backup_id) {
-                    Some(producer_service_ids) if !producer_service_ids.is_empty() => {
-                        producer_service_ids
-                            .iter()
-                            .all(|service_id| accessible_services.contains(service_id))
-                    }
-                    Some(_) | None => caller_is_admin,
-                }
-            } else {
-                caller_is_admin || !project_aware
-            };
+            let source_allowed = restore_source_visible(
+                run.source_backup_id,
+                &producers_by_backup,
+                &accessible_services,
+                caller_is_admin,
+                project_aware,
+            );
             let target_allowed = run.target_service_id.is_none_or(|target_service_id| {
                 target_service_id == run.source_service_id
                     || accessible_services.contains(&target_service_id)
@@ -354,6 +453,22 @@ async fn filter_accessible_restore_runs(
             source_allowed && target_allowed
         })
         .collect())
+}
+
+fn restore_source_visible(
+    backup_id: Option<i32>,
+    producers: &BTreeMap<i32, Vec<i32>>,
+    accessible_services: &BTreeSet<i32>,
+    caller_is_admin: bool,
+    project_aware: bool,
+) -> bool {
+    let Some(id) = backup_id else {
+        return caller_is_admin || !project_aware;
+    };
+    match producers.get(&id) {
+        Some(ids) if !ids.is_empty() => ids.iter().all(|id| accessible_services.contains(id)),
+        _ => caller_is_admin,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -374,6 +489,7 @@ async fn filter_accessible_restore_runs(
 // `service_id`, no project scoping" gap.
 use crate::handlers::authz::{
     accessible_service_ids, require_service_access, require_services_access,
+    visible_linked_projects,
 };
 
 #[utoipa::path(
@@ -564,7 +680,7 @@ async fn start_restore(
         source_service_id: id,
         source_service_name: target_service.name,
         service_type: target_service.service_type,
-        source_backup_id: request.backup_id.unwrap_or(0),
+        source_backup_id: request.backup_id,
         mode: mode_str,
         target_service_name: target_name,
         backup_origin_service_ids: origin_binding.origin_service_ids.clone(),
@@ -622,7 +738,7 @@ async fn require_restore_run_read_access(
     run: &RestoreRunView,
     operation: &str,
 ) -> Result<(), Problem> {
-    if run.source_backup_id <= 0 {
+    if run.source_backup_id.is_none() {
         require_ownerless_restore_admin(
             app_state,
             auth,
@@ -636,10 +752,10 @@ async fn require_restore_run_read_access(
             related_service_ids.push(target_service_id);
         }
     }
-    if run.source_backup_id > 0 {
+    if let Some(backup_id) = run.source_backup_id {
         let producer_service_ids = app_state
             .restore_service
-            .backup_source_service_ids(run.source_backup_id)
+            .backup_source_service_ids(backup_id)
             .await
             .map_err(Problem::from)?;
         if producer_service_ids.is_empty()
@@ -694,9 +810,6 @@ async fn cancel_restore_run(
         .get_restore_run(id)
         .await
         .map_err(Problem::from)?;
-    if run.source_backup_id <= 0 {
-        require_ownerless_restore_admin(&app_state, &auth, "cancel a raw-location restore run")?;
-    }
     require_restore_run_read_access(&app_state, &auth, &run, "cancel a restore run").await?;
 
     // Stopping a restore takes the same entitlement as starting one onto the
@@ -934,6 +1047,10 @@ pub fn configure_routes() -> Router<Arc<BackupAppState>> {
             get(list_restore_runs_for_service),
         )
         .route("/external-services/{id}/restore-plan", post(plan_restore))
+        .route(
+            "/external-services/{id}/restored-databases",
+            get(get_restored_databases),
+        )
         .route("/external-services/{id}/restore", post(start_restore))
         .route("/restore-runs/{id}", get(get_restore_run))
         .route("/restore-runs/{id}/cancel", post(cancel_restore_run))
@@ -944,6 +1061,42 @@ mod tests {
     use super::*;
     use crate::handlers::authz::deployment_token_may_access;
     use axum::http::StatusCode;
+
+    #[test]
+    fn restore_history_checks_nullable_source_and_all_producers() {
+        let producers = BTreeMap::from([(7, vec![2, 3])]);
+        let services = BTreeSet::from([2, 3]);
+        assert!(!restore_source_visible(
+            None, &producers, &services, false, true
+        ));
+        assert!(restore_source_visible(
+            None, &producers, &services, true, true
+        ));
+        assert!(restore_source_visible(
+            None, &producers, &services, false, false
+        ));
+        assert!(restore_source_visible(
+            Some(7),
+            &producers,
+            &services,
+            false,
+            true
+        ));
+        assert!(!restore_source_visible(
+            Some(7),
+            &producers,
+            &BTreeSet::from([2]),
+            false,
+            true
+        ));
+        assert!(!restore_source_visible(
+            Some(8),
+            &producers,
+            &services,
+            false,
+            true
+        ));
+    }
 
     /// A deployment token is minted for one project; a restore that touches a
     /// service outside it must be refused even before any plugin-provided
@@ -959,6 +1112,208 @@ mod tests {
     #[test]
     fn deployment_token_denied_for_unlinked_service() {
         assert!(!deployment_token_may_access(7, &[]));
+    }
+
+    mod restored_databases {
+        use super::super::*;
+        use crate::handlers::test_support::test_state;
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use sea_orm::{DatabaseBackend, MockDatabase};
+        use temps_entities::{external_services, project_services, projects, restore_runs};
+        use tower::ServiceExt;
+
+        #[derive(Default)]
+        struct NoAudit;
+
+        #[async_trait::async_trait]
+        impl temps_core::AuditLogger for NoAudit {
+            async fn create_audit_log(
+                &self,
+                _operation: &dyn temps_core::AuditOperation,
+            ) -> temps_core::AuditResult<()> {
+                Ok(())
+            }
+        }
+
+        fn admin() -> temps_auth::AuthContext {
+            let now = chrono::Utc::now();
+            temps_auth::AuthContext::new_session(
+                temps_entities::users::Model {
+                    id: 1,
+                    name: "Restore Admin".to_string(),
+                    email: "restore-admin@example.test".to_string(),
+                    password_hash: None,
+                    email_verified: true,
+                    email_verification_token: None,
+                    email_verification_expires: None,
+                    password_reset_token: None,
+                    password_reset_expires: None,
+                    must_change_password: false,
+                    deleted_at: None,
+                    mfa_secret: None,
+                    mfa_enabled: false,
+                    mfa_recovery_codes: None,
+                    oidc_subject: None,
+                    oidc_provider_id: None,
+                    created_at: now,
+                    updated_at: now,
+                },
+                temps_auth::Role::Admin,
+            )
+        }
+
+        fn service(service_type: &str) -> external_services::Model {
+            let config =
+                temps_core::EncryptionService::new_from_password("pg-upgrade-handler-tests")
+                    .encrypt_string(r#"{"database":"app","username":"app","password":"pw"}"#)
+                    .expect("encrypt");
+            external_services::Model {
+                id: 5,
+                name: "orders".to_string(),
+                service_type: service_type.to_string(),
+                topology: "standalone".to_string(),
+                status: "running".to_string(),
+                created_at: chrono::Utc::now(),
+                updated_at: chrono::Utc::now(),
+                node_id: None,
+                version: None,
+                slug: None,
+                config: Some(config),
+                error_message: None,
+                health_status: None,
+                last_health_check_at: None,
+                last_health_error: None,
+                consecutive_health_failures: 0,
+                health_metadata: None,
+                metrics_enabled: false,
+                default_backup_provisioned: false,
+                container_name: None,
+                created_by_user_id: None,
+                continuous_archive_s3_source_id: None,
+                continuous_archive_pinned_at: None,
+                workload_mode: Default::default(),
+                log_ingest_lines_per_sec: None,
+                log_ingest_kib_per_sec: None,
+                healthcheck_interval_secs: None,
+                healthcheck_start_interval_secs: None,
+                healthcheck_start_period_secs: None,
+                healthcheck_timeout_secs: None,
+                healthcheck_retries: None,
+            }
+        }
+
+        fn completed_run() -> restore_runs::Model {
+            restore_runs::Model {
+                id: 21,
+                source_backup_id: None,
+                source_service_id: 5,
+                target_service_id: None,
+                target_service_name: None,
+                mode: "in_place".into(),
+                status: "completed".into(),
+                phase: "completed".into(),
+                recovery_target: None,
+                parameter_overrides: serde_json::json!({}),
+                resume_token: None,
+                log_id: "log".into(),
+                error_message: None,
+                attempt: 1,
+                started_at: None,
+                finished_at: Some(chrono::Utc::now()),
+                created_by: 1,
+                created_at: chrono::Utc::now(),
+                updated_at: chrono::Utc::now(),
+                cancel_requested_at: None,
+                cancel_requested_by: None,
+                restored_login_encrypted: None,
+                restored_inventory: Some(serde_json::json!({
+                    "databases": ["app", "postgres", "shop_prod"],
+                    "roles": [{"name": "origin-admin", "superuser": true}],
+                })),
+            }
+        }
+
+        fn get(auth: Option<temps_auth::AuthContext>) -> Request<Body> {
+            let mut request = Request::builder()
+                .uri("/external-services/5/restored-databases")
+                .body(Body::empty())
+                .expect("request");
+            if let Some(auth) = auth {
+                request.extensions_mut().insert(auth);
+            }
+            request
+        }
+
+        async fn send(db: MockDatabase, request: Request<Body>) -> (StatusCode, serde_json::Value) {
+            let state = test_state(
+                std::sync::Arc::new(db.into_connection()),
+                std::sync::Arc::new(NoAudit),
+                None,
+            );
+            let response = configure_routes()
+                .with_state(state)
+                .oneshot(request)
+                .await
+                .expect("response");
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .expect("body");
+            (status, serde_json::from_slice(&bytes).unwrap_or_default())
+        }
+
+        #[tokio::test]
+        async fn without_a_token_it_is_401() {
+            let (status, _) = send(MockDatabase::new(DatabaseBackend::Postgres), get(None)).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+        }
+
+        #[tokio::test]
+        async fn the_latest_restore_lists_its_databases_and_users() {
+            let db = MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![service("postgres")]])
+                .append_query_results([vec![completed_run()]])
+                .append_query_results([vec![service("postgres")]])
+                .append_query_results([
+                    Vec::<(project_services::Model, Option<projects::Model>)>::new(),
+                ]);
+            let (status, body) = send(db, get(Some(admin()))).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let report = &body["report"];
+            assert_eq!(report["restore_run_id"], 21);
+            let kinds: Vec<_> = report["databases"]
+                .as_array()
+                .expect("databases")
+                .iter()
+                .map(|d| {
+                    (
+                        d["name"].as_str().unwrap_or_default(),
+                        d["kind"].as_str().unwrap_or_default(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                kinds,
+                vec![
+                    ("app", "service"),
+                    ("postgres", "system"),
+                    ("shop_prod", "unused")
+                ]
+            );
+            assert_eq!(report["roles"][0]["name"], "origin-admin");
+            assert_eq!(report["roles"][0]["superuser"], true);
+            assert_eq!(report["missing"], serde_json::json!([]));
+        }
+
+        #[tokio::test]
+        async fn another_engine_has_no_report() {
+            let db = MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![service("redis")]]);
+            let (status, body) = send(db, get(Some(admin()))).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body, serde_json::json!({ "report": null }));
+        }
     }
 
     fn status_for(err: RestoreError) -> StatusCode {
@@ -1102,6 +1457,74 @@ mod tests {
             .unwrap_or_default();
         assert!(detail.contains("run 42"), "{detail}");
         assert!(detail.contains("Service 7"), "{detail}");
+    }
+
+    #[test]
+    fn record_run_failure_names_the_target_without_exposing_database_details() {
+        let problem: Problem = RestoreError::RecordRunFailed {
+            service_id: 7,
+            backup: "service-a/backup.sql.gz".into(),
+            s3_source_id: 4,
+            source: sea_orm::DbErr::Custom("private database detail".into()),
+        }
+        .into();
+        assert_eq!(problem.status_code, StatusCode::INTERNAL_SERVER_ERROR);
+        let detail = problem
+            .body
+            .get("detail")
+            .and_then(|value| value.as_str())
+            .unwrap_or_default();
+        assert!(detail.contains("service 7"));
+        assert!(!detail.contains("private database detail"));
+    }
+
+    #[test]
+    fn snapshot_lookup_failure_identifies_backup_and_source_without_exposing_provider_details() {
+        let problem: Problem = RestoreError::SnapshotLookupFailed {
+            backup_id: "backup-a".into(),
+            s3_source_id: 4,
+            source: crate::execution::engine_v2::BackupError::Failed {
+                reason: "provider diagnostic".into(),
+            },
+        }
+        .into();
+        assert_eq!(problem.status_code, StatusCode::BAD_GATEWAY);
+        let message = problem.body["detail"].as_str().unwrap_or_default();
+        assert!(message.contains("backup-a") && message.contains("S3 source 4"));
+        assert!(!message.contains("provider diagnostic"));
+    }
+
+    #[test]
+    fn source_settings_and_repository_problems_identify_the_restore() {
+        for (error, status, detail) in [
+            (
+                RestoreError::RestoreSourceCredentials {
+                    field: "access key",
+                    s3_source_id: 4,
+                    run_id: 3,
+                    service_id: 7,
+                },
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "access key",
+            ),
+            (
+                RestoreError::WalgRepositoryUnavailable {
+                    location: "service-a/walg".into(),
+                    s3_source_id: 4,
+                    run_id: 3,
+                    service_id: 7,
+                },
+                StatusCode::BAD_REQUEST,
+                "service-a/walg",
+            ),
+        ] {
+            let problem = Problem::from(error);
+            assert_eq!(problem.status_code, status);
+            let message = problem.body["detail"].as_str().unwrap_or_default();
+            for expected in ["S3 source 4", "restore run 3", "service 7", detail] {
+                assert!(message.contains(expected), "{message}");
+            }
+        }
     }
 
     #[test]

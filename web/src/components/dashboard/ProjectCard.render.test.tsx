@@ -122,3 +122,52 @@ describe('ProjectCard deployment state', () => {
     expect(markup).toContain('src="/templates/keycloak.svg"')
   })
 })
+
+describe('ProjectCard in a dense list', () => {
+  const render = (overrides: Partial<ProjectResponse>) =>
+    renderToStaticMarkup(
+      <MemoryRouter>
+        <ProjectCard project={{ ...project, ...overrides }} layout="dense" />
+      </MemoryRouter>
+    )
+
+  test('a monitored service is one row like the others, not a card', () => {
+    const markup = render({
+      source_type: 'external',
+      hosting: 'external',
+      last_deployment: null,
+    } as Partial<ProjectResponse>)
+    expect(markup).toContain('href="/projects/example"')
+    expect(markup).not.toContain('rounded-xl border bg-card')
+    expect(markup).toContain('Monitored')
+    expect(markup).toContain('Runs outside Temps')
+    expect(markup).not.toContain('Source upload')
+  })
+
+  test('a service that runs a plugin says so and asks its address for nothing', () => {
+    const plugin = renderToStaticMarkup(
+      <MemoryRouter>
+        <ProjectCard
+          project={{ ...project, is_plugin: true }}
+          layout="dense"
+          latestDeploymentMedia={{
+            latest_attempt_status: 'deployed',
+            url: 'https://plugin.example.test',
+            screenshot_location: 'screenshots/plugin.png',
+          }}
+        />
+      </MemoryRouter>
+    )
+    expect(plugin).toContain('>Plugin</')
+    expect(plugin).toContain('data-plugin-mark')
+    expect(plugin).not.toContain('<img')
+
+    const ordinary = render({ is_plugin: false })
+    expect(ordinary).not.toContain('>Plugin</')
+    expect(ordinary).not.toContain('data-plugin-mark')
+  })
+
+  test('every row shows it opens its service', () => {
+    expect(render({})).toContain('lucide-chevron-right')
+  })
+})

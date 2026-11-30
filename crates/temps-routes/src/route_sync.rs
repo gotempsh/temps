@@ -37,6 +37,8 @@
 
 use std::sync::Arc;
 use std::time::Duration;
+use temps_core::crypto::constant_time_eq;
+use temps_core::crypto::sha256_hex;
 
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -109,6 +111,18 @@ pub struct RouteEntryDto {
     /// an agent that declared `shield-v1`; an older one never reads it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shield: Option<temps_core::worker_shield::ShieldRoutePolicy>,
+    /// Callers from other projects this internal route admits (ADR 101 D5).
+    /// Set only on routes in `RouteSnapshot::routes`. An agent that predates
+    /// grants ignores it and admits its route's own project only, which is
+    /// the default; an empty list means the same, so it is not sent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_callers: Vec<temps_core::internal_access::InternalAccessCaller>,
+    /// Sandboxes on this snapshot's node this internal route admits (ADR
+    /// 105). A separate list so an agent that predates sandbox grants, which
+    /// reads `allowed_callers` as project callers, parses the snapshot and
+    /// ignores this one: it then admits no sandbox, which fails closed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_sandboxes: Vec<temps_core::internal_access::InternalAccessSandboxCaller>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -174,6 +188,18 @@ pub struct PublicIngressSnapshot {
     /// `shield-v1`: it fetches the body when this differs from its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shield: Option<temps_core::worker_shield::ShieldRef>,
+    /// How long the node may keep serving this snapshot, routes and
+    /// certificates, without reaching the control plane again (ADR-119 D4):
+    /// the node's own `public_ingress_lease_secs`, or seven days.
+    /// An agent that predates it ignores the field and keeps its five
+    /// minutes. A refusal (401, 403, 404) still drops everything at once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_secs: Option<u64>,
+    /// The node keeps a shared HTTP cache in front of these routes and
+    /// pre-warms each new deployment (ADR-119 D3): set for an edge node
+    /// that takes direct traffic.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub edge_cache: bool,
 }
 
 /// Where a `tailnet_users` Serve socket sends requests, and who it admits
@@ -281,30 +307,62 @@ pub struct AcmeChallengeResponse {
     pub key_authorization: String,
 }
 
-/// Projects and environments that store a rate-limit policy. Only the
-/// control-plane proxy enforces rate limits (#1288), so any such policy keeps
-/// public ingress on the control plane. Counts stored policies regardless of
-/// the security switch: over-counting only forgoes direct worker ingress,
-/// while under-counting would serve a limited project unlimited.
-async fn count_project_rate_limit_policies(db: &DatabaseConnection) -> Result<i64, sea_orm::DbErr> {
+/// Why a project's routes stay on the control plane, most restrictive
+/// first: the order a project with several is reported under.
+const PROJECT_POLICY_REASONS: [&str; 3] = [
+    "project IP access rules are configured",
+    "project rate limits are configured",
+    "project edge rules are enabled",
+];
+
+/// Projects with a policy of their own that only the control-plane proxy
+/// enforces, each with the reason (ADR-119 D5). Their routes stay on the
+/// control plane; no other project's do.
+///
+/// - IP access rules, per project or per environment, unless `disabled`:
+///   an ingress node has no copy of the list.
+/// - A stored rate-limit policy (#1288), on the project or one of its
+///   environments, whatever the security switch says: over-counting only
+///   forgoes direct ingress, under-counting would serve it unlimited.
+/// - Enabled edge rules (ADR-089 §8), log-only ones too: a request an
+///   ingress node answers is never evaluated or counted.
+async fn projects_with_control_plane_policies(
+    db: &DatabaseConnection,
+) -> Result<std::collections::HashMap<i32, &'static str>, sea_orm::DbErr> {
     use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
-    let row = db
-        .query_one(Statement::from_string(
+    let rows = db
+        .query_all(Statement::from_string(
             DatabaseBackend::Postgres,
-            "SELECT \
-               (SELECT COUNT(*) FROM projects \
+            "SELECT project_id, MIN(reason) AS reason FROM ( \
+               SELECT project_id, 0 AS reason FROM project_ip_access_rules \
+                 WHERE mode <> 'disabled' \
+               UNION ALL \
+               SELECT id AS project_id, 1 AS reason FROM projects \
                  WHERE deleted_at IS NULL \
-                   AND jsonb_typeof(deployment_config -> 'security' -> 'rateLimiting') = 'object') \
-             + (SELECT COUNT(*) FROM environments \
+                   AND jsonb_typeof(deployment_config -> 'security' -> 'rateLimiting') = 'object' \
+               UNION ALL \
+               SELECT project_id, 1 AS reason FROM environments \
                  WHERE deleted_at IS NULL \
-                   AND jsonb_typeof(deployment_config -> 'security' -> 'rateLimiting') = 'object') \
-             AS policies",
+                   AND jsonb_typeof(deployment_config -> 'security' -> 'rateLimiting') = 'object' \
+               UNION ALL \
+               SELECT r.project_id, 2 AS reason FROM project_edge_rules r \
+                 JOIN projects p ON p.id = r.project_id \
+                 WHERE r.enabled AND p.deleted_at IS NULL \
+             ) policies GROUP BY project_id",
         ))
         .await?;
-    match row {
-        Some(row) => row.try_get::<i64>("", "policies"),
-        None => Ok(0),
+    let mut projects = std::collections::HashMap::with_capacity(rows.len());
+    for row in rows {
+        let project_id = row.try_get::<i32>("", "project_id")?;
+        let reason = row.try_get::<i32>("", "reason")?;
+        let reason = usize::try_from(reason)
+            .ok()
+            .and_then(|index| PROJECT_POLICY_REASONS.get(index))
+            // A reason this build does not know still holds the project back.
+            .unwrap_or(&PROJECT_POLICY_REASONS[0]);
+        projects.insert(project_id, *reason);
     }
+    Ok(projects)
 }
 
 #[derive(Debug, Error)]
@@ -407,10 +465,9 @@ pub async fn get_routes_snapshot(
     // `load_routes()` reload that lands in that window is invisible to
     // this request: `notify_waiters()` only wakes waiters already armed
     // when it's called, so we'd then wait out the full
-    // `LONG_POLL_TIMEOUT` (25s) instead of returning almost immediately.
-    // `mark_deployment_complete`'s worker-apply gate only allows 10s, so
-    // any occurrence of this race causes a spurious deployment revert even
-    // though the worker is perfectly healthy.
+    // `LONG_POLL_TIMEOUT` (25s) instead of returning almost immediately,
+    // and `mark_deployment_complete`'s worker-apply gate would wait all that
+    // time on a perfectly healthy worker.
     let notifier = app_state.peer_table.generation_notifier();
     let armed = notifier.notified();
     tokio::pin!(armed);
@@ -609,6 +666,10 @@ pub fn configure_routes() -> axum::Router<Arc<RouteSyncAppState>> {
             post(crate::public_ingress_sync::post_listener_report),
         )
         .route(
+            "/internal/nodes/{node_id}/ingress/prewarm/{deployment_id}",
+            get(crate::prewarm_manifest::get_prewarm_manifest),
+        )
+        .route(
             "/internal/nodes/{node_id}/gate/redeem",
             post(crate::gate_sync::post_gate_redeem),
         )
@@ -655,11 +716,30 @@ pub struct WorkerPublicRoutes {
 }
 
 /// What keeps routes off workers: cluster-wide policies only the
-/// control-plane proxy enforces, and the addresses of registered workers a
-/// worker-served backend must be on.
+/// control-plane proxy enforces, the projects with such a policy of their
+/// own, and the addresses of registered workers a worker-served backend
+/// must be on.
 pub struct WorkerRoutePolicy {
+    /// Cluster-wide: every route stays on the control plane.
     pub blocking_policies: Vec<String>,
+    /// Per project (ADR-119 D5): only that project's routes stay there.
+    pub project_policies: std::collections::HashMap<i32, &'static str>,
     pub registered_worker_addresses: std::collections::HashSet<std::net::IpAddr>,
+}
+
+impl WorkerRoutePolicy {
+    /// Why a route of `project_id` stays on the control plane, if it does.
+    pub fn holds_back(&self, project_id: Option<i32>) -> Option<&str> {
+        if let Some(policy) = self.blocking_policies.first() {
+            return Some(policy.as_str());
+        }
+        match project_id {
+            Some(project_id) => self.project_policies.get(&project_id).copied(),
+            // A route no project owns cannot be told from one that has a
+            // policy, so it is held back while any project has one.
+            None => self.project_policies.values().min().copied(),
+        }
+    }
 }
 
 pub async fn worker_route_policy(
@@ -667,28 +747,20 @@ pub async fn worker_route_policy(
     custom_request_policy: bool,
 ) -> Result<WorkerRoutePolicy, (&'static str, sea_orm::DbErr)> {
     use sea_orm::{ColumnTrait, PaginatorTrait, QueryFilter};
-    use temps_entities::{ip_access_control, project_ip_access_rules, settings};
+    use temps_entities::{ip_access_control, settings};
     let app_settings = settings::Entity::find()
         .one(db)
         .await
         .map_err(|source| ("load public-ingress request policy", source))?
-        .map(|row| temps_core::AppSettings::from_json(row.data))
+        .map(|row| temps_config::AppSettings::from_json(row.data))
         .unwrap_or_default();
     let ip_policy_count = ip_access_control::Entity::find()
         .count(db)
         .await
         .map_err(|source| ("inspect public-ingress IP policy", source))?;
-    // Per-project / per-environment allow and deny lists are enforced by
-    // the control-plane proxy only; a worker ingress node has no copy of
-    // them, so serving those hosts there would bypass the list.
-    let project_ip_rule_count = project_ip_access_rules::Entity::find()
-        .filter(project_ip_access_rules::Column::Mode.ne("disabled"))
-        .count(db)
+    let project_policies = projects_with_control_plane_policies(db)
         .await
-        .map_err(|source| ("inspect public-ingress project IP access rules", source))?;
-    let project_rate_limit_count = count_project_rate_limit_policies(db)
-        .await
-        .map_err(|source| ("inspect project rate-limit policies", source))?;
+        .map_err(|source| ("inspect per-project request policies", source))?;
     let registered_worker_addresses: std::collections::HashSet<std::net::IpAddr> =
         nodes::Entity::find()
             .filter(nodes::Column::Role.eq("worker"))
@@ -706,14 +778,8 @@ pub async fn worker_route_policy(
     if app_settings.security_headers.enabled {
         blocking_policies.push("global security headers are enabled".to_string());
     }
-    if project_rate_limit_count > 0 {
-        blocking_policies.push("project rate limits are configured".to_string());
-    }
     if ip_policy_count > 0 {
         blocking_policies.push("IP access-control rules are configured".to_string());
-    }
-    if project_ip_rule_count > 0 {
-        blocking_policies.push("project IP access rules are configured".to_string());
     }
     if custom_request_policy {
         blocking_policies
@@ -721,6 +787,7 @@ pub async fn worker_route_policy(
     }
     Ok(WorkerRoutePolicy {
         blocking_policies,
+        project_policies,
         registered_worker_addresses,
     })
 }
@@ -735,10 +802,9 @@ pub async fn worker_public_routes(
     custom_request_policy: bool,
     shield: bool,
 ) -> Result<WorkerPublicRoutes, (&'static str, sea_orm::DbErr)> {
-    let WorkerRoutePolicy {
-        blocking_policies,
-        registered_worker_addresses,
-    } = worker_route_policy(db, custom_request_policy).await?;
+    let policy = worker_route_policy(db, custom_request_policy).await?;
+    let blocking_policies = policy.blocking_policies.clone();
+    let registered_worker_addresses = &policy.registered_worker_addresses;
     let public_route_count = peer_table.worker_public_route_count();
     let pinning = if shield {
         ShieldPinning::None
@@ -757,6 +823,9 @@ pub async fn worker_public_routes(
     } else {
         crate::shield_sync::BypassTokens::default()
     };
+    // ADR-119 D5: a project's own policy holds back that project's routes
+    // and nobody else's. Each reason is reported once.
+    let mut project_reasons: Vec<&str> = Vec::new();
     let routes: Vec<RouteEntryDto> = raw_public_routes
         .into_iter()
         .filter_map(|(host, route)| {
@@ -766,9 +835,18 @@ pub async fn worker_public_routes(
             }
             Some(entry)
         })
+        .filter(|route| match policy.holds_back(route.project_id) {
+            Some(reason) => {
+                if !project_reasons.contains(&reason) {
+                    project_reasons.push(reason);
+                }
+                false
+            }
+            None => true,
+        })
         .filter(|route| {
             route.backends.iter().all(|backend| {
-                public_backend_is_registered_worker(&backend.address, &registered_worker_addresses)
+                public_backend_is_registered_worker(&backend.address, registered_worker_addresses)
             })
         })
         .map(|mut route| {
@@ -779,11 +857,13 @@ pub async fn worker_public_routes(
         })
         .collect();
     let mut unsupported_reasons = blocking_policies.clone();
+    project_reasons.sort_unstable();
+    unsupported_reasons.extend(project_reasons.iter().map(|reason| (*reason).to_string()));
     if public_route_count > routes.len() && unsupported_reasons.is_empty() {
         unsupported_reasons.push(if shield {
-            "some routes require redirects, static-file serving, wake-up, project security policy, project-group path routing, or a remotely reachable backend".to_string()
+            "some routes require redirects, static-file serving, wake-up, project security policy, project-group path routing, replica routing policies, or a remotely reachable backend".to_string()
         } else {
-            "some routes require redirects, static-file serving, wake-up, a Shield mode that acts on verdicts (selective or attack), project security policy, project-group path routing, or a remotely reachable backend; update the agent to serve Shield routes on workers".to_string()
+            "some routes require redirects, static-file serving, wake-up, a Shield mode that acts on verdicts (selective or attack), project security policy, project-group path routing, replica routing policies, or a remotely reachable backend; update the agent to serve Shield routes on workers".to_string()
         });
     }
     Ok(WorkerPublicRoutes {
@@ -809,6 +889,34 @@ pub fn private_listener_of(
     let ip = temps_core::worker_ingress::parse_reported_ip(https)?;
     temps_core::worker_ingress::check_private_listen(ip).ok()?;
     Some(ip)
+}
+
+/// The range a private route is sent with, or `None` to hold it back. It may
+/// be a list (`100.64.0.0/10,fd7a:115c:a1e0::/48`, what a Tailscale listener
+/// admits by default), which the worker matches range by range. A list
+/// with any entry that does not parse, or that reaches past a private block,
+/// admits nobody rather than everybody.
+fn servable_private_range(range: Option<String>) -> Option<String> {
+    range.filter(|range| temps_core::ways_in::range_list_is_private(range))
+}
+
+/// The ranges a worker's private listener admits, as it reported them
+/// (ADR-115 D8): `10.8.0.0/24,fd00:1::/64`. `None` when it reports none
+/// (an agent that predates it) or any it reports is not a private range,
+/// so the caller falls back to the listener's private block.
+pub fn private_admit_of(
+    row: Option<&temps_entities::node_public_ingress::Model>,
+) -> Option<String> {
+    let ranges: Vec<String> = row?
+        .listening
+        .as_ref()?
+        .get("admit")?
+        .as_array()?
+        .iter()
+        .map(|v| v.as_str().map(str::to_string))
+        .collect::<Option<_>>()?;
+    let parsed = temps_core::private_network::parse_admits(&ranges).ok()?;
+    (!parsed.is_empty()).then(|| temps_core::private_network::admit_text(&parsed))
 }
 
 /// Whether the worker's last listener report names `capability` (ADR 065
@@ -887,20 +995,15 @@ pub fn worker_private_routes(
     let mut routes = Vec::new();
     let mut held_back = Vec::new();
     for (host, private, servable) in peer_table.snapshot_worker_private_routes(node_id) {
-        let why = if let Some(policy) = policy.blocking_policies.first() {
+        let project_id = private.route.project.as_ref().map(|project| project.id);
+        let why = if let Some(policy) = policy.holds_back(project_id) {
             Some(format!("{policy}, which only the control plane enforces"))
         } else if !servable {
             Some("it needs a redirect, static files, wake-up, attack mode, security settings or path routing, which only the control plane serves".to_string())
         } else {
             None
         };
-        let range = private
-            .address
-            .range
-            .clone()
-            // A range that does not parse, or reaches past one private
-            // block, admits nobody rather than everybody.
-            .filter(|range| temps_core::ways_in::cidr_is_private(range) == Some(true));
+        let range = servable_private_range(private.address.range.clone());
         let listener = private.address.listener.clone();
         let entry = entry_from_route(host.clone(), &private.route).filter(|entry| {
             entry.backends.iter().all(|backend| {
@@ -970,7 +1073,8 @@ pub fn worker_serve_entries(
                     None
                 }
                 Some((private, servable)) => {
-                    let why = if let Some(policy) = policy.blocking_policies.first() {
+                    let project_id = private.route.project.as_ref().map(|project| project.id);
+                    let why = if let Some(policy) = policy.holds_back(project_id) {
                         Some(format!("{policy}, which only the control plane enforces"))
                     } else if !servable {
                         Some("it needs a redirect, static files, wake-up, attack mode, security settings or path routing, which only the control plane serves".to_string())
@@ -1045,13 +1149,17 @@ pub(crate) async fn build_snapshot(
         tailnet_identity,
         runs_shield,
     } = capabilities;
-    let raw = state.peer_table.snapshot_internal_routes();
-    let mut routes = Vec::with_capacity(raw.len());
-    for (host, info) in raw {
-        if let Some(entry) = entry_from_route(host, &info) {
-            routes.push(entry);
-        }
-    }
+    let routes = internal_route_entries(
+        &state.peer_table,
+        state.db.as_ref(),
+        crate::internal_access_grants::SnapshotNode::Worker(node.id),
+    )
+    .await
+    .map_err(|source| SnapshotBuildError::Database {
+        node_id: node.id,
+        operation: "load internal access grants",
+        source,
+    })?;
     // A node running an ingress connector (ADR 058) serves public routes on
     // its loopback tunnel origin even without a public listener.
     let runs_connector = {
@@ -1157,6 +1265,8 @@ pub(crate) async fn build_snapshot(
                 identity_serve_routes: Vec::new(),
                 shield_routes: Vec::new(),
                 shield: None,
+                lease_secs: None,
+                edge_cache: false,
             }
         } else if node.public_ingress_enabled || runs_connector {
             let WorkerPublicRoutes {
@@ -1239,6 +1349,10 @@ pub(crate) async fn build_snapshot(
                 identity_serve_routes: Vec::new(),
                 shield_routes,
                 shield,
+                lease_secs: None,
+                // Direct traffic only: a connector's provider caches already.
+                edge_cache: node.public_ingress_enabled
+                    && temps_core::node_labels::is_edge_node(&node.role, &node.labels),
             }
         } else {
             PublicIngressSnapshot::default()
@@ -1251,6 +1365,12 @@ pub(crate) async fn build_snapshot(
         public_ingress.unsupported_reasons.extend(serve_held_back);
         public_ingress.serve_entries = serve_entries;
         public_ingress.identity_serve_routes = identity_serve_routes;
+    }
+    if public_ingress.enabled {
+        // The node's own lease when the operator set one, else seven days.
+        public_ingress.lease_secs = Some(temps_core::worker_ingress::granted_ingress_lease_secs(
+            node.public_ingress_lease_secs,
+        ));
     }
     Ok(RouteSnapshot {
         generation,
@@ -1498,6 +1618,33 @@ fn certificate_has_single_exact_dns_identity(certificate_pem: &str, expected: &s
         })
 }
 
+/// The internal routes an internal proxy serves: every `*.temps.local` route
+/// of `peer_table`, each with the callers from other projects its grants
+/// admit (ADR 101 D5).
+///
+/// One function for both consumers, so they cannot drift: the worker
+/// snapshot (`build_snapshot`) and the control plane's own internal proxy on
+/// a single-server install (ADR-104 D2), which applies the result to the same
+/// `RouteStore` a worker does.
+pub async fn internal_route_entries<C: sea_orm::ConnectionTrait>(
+    peer_table: &CachedPeerTable,
+    db: &C,
+    node: crate::internal_access_grants::SnapshotNode,
+) -> Result<Vec<RouteEntryDto>, sea_orm::DbErr> {
+    let raw = peer_table.snapshot_internal_routes();
+    let mut routes = Vec::with_capacity(raw.len());
+    for (host, info) in raw {
+        if let Some(entry) = entry_from_route(host, &info) {
+            routes.push(entry);
+        }
+    }
+    let grants = crate::internal_access_grants::load_live_grants(db).await?;
+    crate::internal_access_grants::attach_allowed_callers(&mut routes, &grants);
+    let sandbox_grants = crate::internal_access_grants::load_live_sandbox_grants(db, node).await?;
+    crate::internal_access_grants::attach_allowed_sandboxes(&mut routes, &sandbox_grants);
+    Ok(routes)
+}
+
 fn entry_from_route(host: String, info: &RouteInfo) -> Option<RouteEntryDto> {
     // Internal zone is always proxied to live containers; static-dir
     // routes don't make sense here and are skipped.
@@ -1520,6 +1667,8 @@ fn entry_from_route(host: String, info: &RouteInfo) -> Option<RouteEntryDto> {
         environment_id: info.environment.as_ref().map(|e| e.id),
         gate: None,
         shield: None,
+        allowed_callers: Vec::new(),
+        allowed_sandboxes: Vec::new(),
     })
 }
 
@@ -1549,7 +1698,7 @@ pub async fn authenticate_node(
                 format!("Node {} does not exist", node_id),
             )
         })?;
-    let token_hash = sha256_hash(&token);
+    let token_hash = sha256_hex(&token);
     if !constant_time_eq(node.token_hash.as_bytes(), token_hash.as_bytes()) {
         warn!(node_id, "Invalid route sync token");
         return Err((
@@ -1581,34 +1730,14 @@ fn extract_bearer_token(headers: &HeaderMap) -> Result<String, (StatusCode, Stri
     Ok(token.to_string())
 }
 
-fn sha256_hash(input: &str) -> String {
-    use sha2::{Digest, Sha256};
-    let mut hasher = Sha256::new();
-    hasher.update(input.as_bytes());
-    hex::encode(hasher.finalize())
-}
-
-/// Constant-time equality for the SHA-256 token hash check.
-///
-/// Delegates to `subtle::ConstantTimeEq`, which is the same primitive used
-/// by Stripe webhook signature verification in `temps-revenue`. The hand-
-/// rolled XOR loop this replaced returned early on length mismatch — for
-/// fixed-length hashes (always 64 hex chars in our case) the practical
-/// risk was minimal, but the new impl removes the timing channel entirely
-/// and is also auditor-friendly (no DIY crypto).
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    use subtle::ConstantTimeEq;
-    a.ct_eq(b).into()
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use std::collections::HashSet;
     use std::sync::atomic::AtomicUsize;
 
     use sea_orm::{ActiveModelTrait, DatabaseBackend, DbErr, MockDatabase};
-    use temps_database::test_utils::TestDatabase;
     use temps_entities::domains;
+    use temps_test_utils::TestDatabase;
 
     use super::*;
     use crate::route_table::BackendEntry;
@@ -1661,6 +1790,61 @@ pub(crate) mod tests {
         ));
     }
 
+    #[test]
+    fn a_listener_admits_what_it_reported_and_never_more() {
+        let row = |admit: serde_json::Value| {
+            ingress_row(Some(
+                serde_json::json!({"https": "10.8.0.1:443", "admit": admit}),
+            ))
+        };
+        assert_eq!(
+            private_admit_of(Some(&row(serde_json::json!([
+                "10.8.0.0/24",
+                "fd00:1::/64"
+            ])))),
+            Some("10.8.0.0/24,fd00:1::/64".to_string())
+        );
+        // An agent that predates it reports none.
+        assert_eq!(
+            private_admit_of(Some(&ingress_row(Some(
+                serde_json::json!({"https": "10.8.0.1:443"})
+            )))),
+            None
+        );
+        // A public range is never taken from a report.
+        assert_eq!(
+            private_admit_of(Some(&row(serde_json::json!(["0.0.0.0/0"])))),
+            None
+        );
+        assert_eq!(private_admit_of(Some(&row(serde_json::json!([])))), None);
+    }
+
+    #[test]
+    fn what_a_tailscale_listener_admits_by_default_is_sent_to_the_worker() {
+        // An agent started with `--listen tailscale` and no `--admit`
+        // reports both Tailscale ranges; the run stores them as the
+        // address's range, and route sync must send that address.
+        let reported = private_admit_of(Some(&ingress_row(Some(serde_json::json!({
+            "https": "100.64.0.3:443",
+            "admit": ["100.64.0.0/10", "fd7a:115c:a1e0::/48"]
+        })))));
+        assert_eq!(
+            reported.as_deref(),
+            Some("100.64.0.0/10,fd7a:115c:a1e0::/48")
+        );
+        assert_eq!(servable_private_range(reported.clone()), reported);
+        assert_eq!(
+            servable_private_range(Some("100.64.0.0/10".to_string())).as_deref(),
+            Some("100.64.0.0/10")
+        );
+        // Anything public or unreadable in the list holds the route back.
+        assert_eq!(
+            servable_private_range(Some("100.64.0.0/10,0.0.0.0/0".to_string())),
+            None
+        );
+        assert_eq!(servable_private_range(None), None);
+    }
+
     fn held_route(host: &str) -> RouteEntryDto {
         RouteEntryDto {
             host: host.to_string(),
@@ -1670,6 +1854,8 @@ pub(crate) mod tests {
             environment_id: None,
             gate: None,
             shield: None,
+            allowed_callers: Vec::new(),
+            allowed_sandboxes: Vec::new(),
         }
     }
 
@@ -1851,6 +2037,62 @@ pub(crate) mod tests {
             .is_none());
     }
 
+    #[test]
+    fn a_project_policy_holds_back_only_that_projects_routes() {
+        let policy = WorkerRoutePolicy {
+            blocking_policies: Vec::new(),
+            project_policies: std::collections::HashMap::from([
+                (4, "project rate limits are configured"),
+                (9, "project edge rules are enabled"),
+            ]),
+            registered_worker_addresses: std::collections::HashSet::new(),
+        };
+        assert_eq!(
+            policy.holds_back(Some(4)),
+            Some("project rate limits are configured")
+        );
+        assert_eq!(
+            policy.holds_back(Some(9)),
+            Some("project edge rules are enabled")
+        );
+        assert_eq!(policy.holds_back(Some(5)), None);
+        // A route no project owns cannot be cleared while any project has a
+        // policy; the reason is the same on every call.
+        assert_eq!(
+            policy.holds_back(None),
+            Some("project edge rules are enabled")
+        );
+    }
+
+    #[test]
+    fn nothing_is_held_back_without_a_policy() {
+        let policy = WorkerRoutePolicy {
+            blocking_policies: Vec::new(),
+            project_policies: std::collections::HashMap::new(),
+            registered_worker_addresses: std::collections::HashSet::new(),
+        };
+        assert_eq!(policy.holds_back(Some(4)), None);
+        assert_eq!(policy.holds_back(None), None);
+    }
+
+    #[test]
+    fn a_cluster_wide_policy_holds_back_every_route() {
+        let policy = WorkerRoutePolicy {
+            blocking_policies: vec!["global rate limiting is enabled".to_string()],
+            project_policies: std::collections::HashMap::from([(
+                4,
+                "project rate limits are configured",
+            )]),
+            registered_worker_addresses: std::collections::HashSet::new(),
+        };
+        for project in [Some(4), Some(5), None] {
+            assert_eq!(
+                policy.holds_back(project),
+                Some("global rate limiting is enabled")
+            );
+        }
+    }
+
     pub(crate) fn test_node(public_ingress_enabled: bool) -> nodes::Model {
         let now = chrono::Utc::now();
         nodes::Model {
@@ -1880,8 +2122,10 @@ pub(crate) mod tests {
             dns_resolver_consecutive_failures: 0,
             dns_resolver_last_error: None,
             dns_resolver_record_count: None,
+            deployments_without_resolver: None,
             build_limits: None,
             failover_at: None,
+            drain_requested_at: None,
             public_ingress_enabled,
             public_ingress_running: None,
             public_ingress_last_error: None,
@@ -1889,12 +2133,14 @@ pub(crate) mod tests {
             public_ingress_route_count: None,
             public_ingress_unsupported_route_count: None,
             public_ingress_unsupported_reasons: serde_json::json!([]),
+            public_ingress_lease_secs: None,
             occupied_ranges: None,
             overlay_status: None,
             overlay_last_error: None,
             overlay_ready_cidr: None,
             overlay_remediation: None,
             overlay_network_name: None,
+            overlay_vxlan_vni: None,
             created_at: now,
             updated_at: now,
         }
@@ -1922,9 +2168,7 @@ pub(crate) mod tests {
             Ok(database) => database,
             Err(error)
                 if std::env::var_os("TEMPS_TEST_DATABASE_URL").is_none()
-                    && temps_database::test_utils::is_container_runtime_unavailable(
-                        &error.to_string(),
-                    ) =>
+                    && temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
             {
                 eprintln!("skipping worker snapshot test: test database unavailable: {error}");
                 return Ok(());
@@ -1947,6 +2191,13 @@ pub(crate) mod tests {
             RouteInfo {
                 backend: BackendType::Upstream {
                     backends: vec![BackendEntry {
+                        compose_service: None,
+                        node_id: None,
+                        state: Default::default(),
+                        tier: 0,
+                        capacity: None,
+                        check_health: false,
+                        pinned: None,
                         address: "192.0.2.7:32000".to_string(),
                         container_id: Some("worker-container".to_string()),
                         container_name: Some("worker-app".to_string()),
@@ -2047,10 +2298,9 @@ pub(crate) mod tests {
 
         // A project-level rate limit is only enforced by the control-plane
         // proxy (#1288), so it must also keep public ingress there.
-        assert_eq!(
-            count_project_rate_limit_policies(test_db.db.as_ref()).await?,
-            0
-        );
+        assert!(projects_with_control_plane_policies(test_db.db.as_ref())
+            .await?
+            .is_empty());
         {
             use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
             test_db
@@ -2066,8 +2316,8 @@ pub(crate) mod tests {
                 .await?;
         }
         assert_eq!(
-            count_project_rate_limit_policies(test_db.db.as_ref()).await?,
-            1
+            projects_with_control_plane_policies(test_db.db.as_ref()).await?,
+            std::collections::HashMap::from([(project_id, "project rate limits are configured")])
         );
         let open_gate = Arc::new(temps_core::RequestPolicyGateSlot::new_default());
         assert!(open_gate.set(Arc::new(temps_core::OpenRequestPolicyGate)));
@@ -2176,6 +2426,150 @@ pub(crate) mod tests {
             .iter()
             .any(|reason| reason == "project IP access rules are configured"));
 
+        // Edge rules (ADR-089 §8) are evaluated on the control plane only. A
+        // disabled rule leaves the worker shortcut alone; an enabled one, even
+        // log-only, takes it away so the rule sees every request.
+        let set_edge_rule = |sql: &'static str| {
+            let db = test_db.db.clone();
+            async move {
+                use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+                db.execute(Statement::from_sql_and_values(
+                    DatabaseBackend::Postgres,
+                    sql,
+                    [project_id.into()],
+                ))
+                .await
+            }
+        };
+        set_edge_rule("UPDATE project_ip_access_rules SET mode = 'disabled' WHERE project_id = $1")
+            .await?;
+        set_edge_rule(
+            "INSERT INTO project_edge_rules \
+               (project_id, position, name, enabled, mode, expression, action) \
+             VALUES ($1, 0, 'Log admin', false, 'log_only', \
+               '{\"combinator\":\"all\",\"children\":[]}'::jsonb, \
+               '{\"type\":\"log\"}'::jsonb)",
+        )
+        .await?;
+        assert_eq!(build_with_open_gate().await?.public_ingress.routes.len(), 1);
+        set_edge_rule("UPDATE project_edge_rules SET enabled = true WHERE project_id = $1").await?;
+        let edge_rule_snapshot = build_with_open_gate().await?;
+        assert!(edge_rule_snapshot.public_ingress.routes.is_empty());
+        assert!(edge_rule_snapshot
+            .public_ingress
+            .unsupported_reasons
+            .iter()
+            .any(|reason| reason == "project edge rules are enabled"));
+
+        // ADR-119 D5: that policy belongs to one project. Another project's
+        // route is served by the worker all the same, and the reason is
+        // reported once however many routes it holds back.
+        let (other_project, other_environment, other_deployment) = test_db
+            .create_test_project_with_domain("other-public.example.test")
+            .await?;
+        let mut other_route = peer_table
+            .snapshot_worker_public_routes(ShieldPinning::Enforcing)
+            .into_iter()
+            .find(|(host, _)| host == "worker-public.example.test")
+            .map(|(_, route)| route)
+            .ok_or("the first project's route is in the table")?;
+        other_route.project = Some(Arc::new(other_project));
+        other_route.environment = Some(Arc::new(other_environment));
+        other_route.deployment = Some(Arc::new(other_deployment));
+        peer_table.insert_route_for_test("other-public.example.test", other_route);
+
+        let narrowed = build_with_open_gate().await?.public_ingress;
+        assert_eq!(
+            narrowed
+                .routes
+                .iter()
+                .map(|route| route.host.as_str())
+                .collect::<Vec<_>>(),
+            ["other-public.example.test"]
+        );
+        assert_eq!(narrowed.unsupported_route_count, 1);
+        assert_eq!(
+            narrowed.unsupported_reasons,
+            ["project edge rules are enabled"]
+        );
+
+        // ADR-119 D4 and D3: every node that takes ingress and has no lease
+        // of its own gets seven days; only an edge is told to cache.
+        assert_eq!(node.public_ingress_lease_secs, None);
+        assert_eq!(narrowed.lease_secs, Some(7 * 24 * 60 * 60));
+        assert!(!narrowed.edge_cache);
+        let build_for = |node: nodes::Model| {
+            let db = test_db.db.clone();
+            let peer_table = Arc::clone(&peer_table);
+            let encryption_service = Arc::clone(&encryption_service);
+            async move {
+                let open_gate = Arc::new(temps_core::RequestPolicyGateSlot::new_default());
+                assert!(open_gate.set(Arc::new(temps_core::OpenRequestPolicyGate)));
+                build_snapshot(
+                    &RouteSyncAppState {
+                        db: db.clone(),
+                        peer_table,
+                        encryption_service: Arc::clone(&encryption_service),
+                        request_policy_gate: open_gate,
+                        gate: Arc::new(crate::gate::GateService::new(
+                            db.clone(),
+                            Arc::clone(&encryption_service),
+                        )),
+                        access_keys: Arc::new(crate::access_keys::AccessKeyService::new(
+                            db.clone(),
+                        )),
+                        shield_events: Arc::new(crate::shield_sync::ShieldEventSinkSlot::fixed(
+                            Arc::new(temps_shield::NoEvents),
+                        )),
+                    },
+                    &node,
+                    1,
+                    AgentCapabilities::default(),
+                )
+                .await
+            }
+        };
+        let edge = nodes::Model {
+            labels: serde_json::json!({ temps_core::node_labels::NODE_ROLE_LABEL: "edge" }),
+            ..node.clone()
+        };
+        let edge_snapshot = build_for(edge.clone()).await?.public_ingress;
+        assert!(edge_snapshot.edge_cache);
+        assert_eq!(edge_snapshot.routes.len(), 1);
+        // An edge whose ingress is off serves nothing, so caches nothing and
+        // keeps the short lease.
+        let idle_edge = build_for(nodes::Model {
+            public_ingress_enabled: false,
+            ..edge.clone()
+        })
+        .await?
+        .public_ingress;
+        assert!(!idle_edge.edge_cache);
+        assert!(idle_edge.routes.is_empty());
+        assert_eq!(idle_edge.lease_secs, None);
+
+        // A node's own lease is the one its snapshot carries, on a worker
+        // and on an edge, at either bound.
+        for (own, of) in [(300, node.clone()), (30 * 24 * 60 * 60, edge.clone())] {
+            let leased = build_for(nodes::Model {
+                public_ingress_lease_secs: Some(own),
+                ..of
+            })
+            .await?
+            .public_ingress;
+            assert_eq!(leased.lease_secs, Some(own as u64));
+            assert_eq!(leased.routes.len(), 1);
+        }
+        // And with ingress off there is no lease to grant, whatever is set.
+        let idle_leased = build_for(nodes::Model {
+            public_ingress_enabled: false,
+            public_ingress_lease_secs: Some(300),
+            ..node.clone()
+        })
+        .await?
+        .public_ingress;
+        assert_eq!(idle_leased.lease_secs, None);
+
         test_db.cleanup().await?;
         Ok(())
     }
@@ -2203,6 +2597,9 @@ pub(crate) mod tests {
             is_wildcard: false,
             verification_method: "http-01".to_string(),
             on_demand_backoff_until: None,
+            on_demand_failure_streak: 0,
+            on_demand_last_failure_at: None,
+            failure_cause: None,
             created_at: now,
             updated_at: now,
         }
@@ -2393,6 +2790,8 @@ mod gate_hold_back_tests {
                 access: None,
             }),
             shield: None,
+            allowed_callers: Vec::new(),
+            allowed_sandboxes: Vec::new(),
         }
     }
 

@@ -158,7 +158,7 @@ export async function login(
   await page.goto('/login')
   await page.getByLabel('Email').fill(email)
   await page.getByLabel('Password').fill(password)
-  await page.getByRole('button', { name: 'Sign in' }).click()
+  await page.getByRole('button', { name: 'Sign in', exact: true }).click()
 }
 
 /**
@@ -330,4 +330,34 @@ export function servicesListBody(
     page,
     per_page: perPage,
   }
+}
+
+/**
+ * An empty, well-formed answer to what the console's shell asks on every
+ * page: the sidebar's projects and groups, the health and icon it shows
+ * beside the open service, and the header's operations.
+ *
+ * A spec that stubs every request with one default body asks this first, so
+ * the shell renders as it does on an install with nothing in it. A body of
+ * the wrong shape makes the sidebar or the header fail, and their error
+ * panels then cover or push down the page under test.
+ */
+export function emptyShellBody(url: URL): unknown {
+  const path = url.pathname.replace(/^\/api/, '')
+  if (path === '/project-groups') return projectGroupsListBody([])
+  if (path === '/projects') return servicesListBody(url, [])
+  if (path === '/operations')
+    return {
+      operations: [],
+      total: 0,
+      running_count: 0,
+      page: 1,
+      page_size: 20,
+    }
+  if (
+    path === '/monitors-health/projects' ||
+    path === '/deployments/latest-media'
+  )
+    return { projects: {} }
+  return undefined
 }

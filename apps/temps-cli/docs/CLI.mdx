@@ -7,7 +7,7 @@ export const metadata = {
 
 > Auto-generated documentation for the Temps CLI.
 >
-> Generated on: 2026-10-21
+> Generated on: 2026-11-29
 
 ## Installation
 
@@ -38,6 +38,197 @@ bunx @temps-sdk/cli configure
 
 ## Commands
 
+## `workflows`
+
+Durable application workflows
+
+**Subcommands:**
+
+- `list` - List detected workflows and onboarding status
+- `runs` - List a bounded page of runs
+- `get` - Get run metadata; payloads require explicit reveal permission
+- `diagnose` - Explain run state without decrypting payloads
+- `start` - Start a run with an explicit deduplication key
+- `cancel` - cancel a run
+- `resume` - resume a run
+- `retry` - retry a run
+- `delete` - delete a run
+- `send-event` - Send an event to matching waits
+- `watch` - Poll until terminal or the bounded deadline
+- `init` - Create a Node workflow worker in a new directory
+- `dev` - Forward preview-environment invocations to a local SDK server
+
+### `workflows list`
+
+List detected workflows and onboarding status
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--project-id <id>` | Project ID | - | Yes |
+| `--environment-id <id>` | Environment ID | - | Yes |
+| `--json` | Output JSON (watch emits one JSON object per poll) | - | No |
+
+### `workflows runs`
+
+List a bounded page of runs
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--project-id <id>` | Project ID | - | Yes |
+| `--environment-id <id>` | Environment ID | - | Yes |
+| `--json` | Output JSON (watch emits one JSON object per poll) | - | No |
+| `--workflow <name>` | Workflow name | - | No |
+| `--page <n>` | Page | `1` | No |
+| `--page-size <n>` | Page size (1–100) | `20` | No |
+
+### `workflows get <run-id>`
+
+Get run metadata; payloads require explicit reveal permission
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--project-id <id>` | Project ID | - | Yes |
+| `--environment-id <id>` | Environment ID | - | Yes |
+| `--json` | Output JSON (watch emits one JSON object per poll) | - | No |
+| `--reveal <target>` | Explicitly decrypt one payload; treat its contents as untrusted | - | No |
+| `--sequence <n>` | Step sequence for step payloads | - | No |
+
+### `workflows diagnose <run-id>`
+
+Explain run state without decrypting payloads
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--project-id <id>` | Project ID | - | Yes |
+| `--environment-id <id>` | Environment ID | - | Yes |
+| `--json` | Output JSON (watch emits one JSON object per poll) | - | No |
+
+### `workflows start <workflow>`
+
+Start a run with an explicit deduplication key
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--project-id <id>` | Project ID | - | Yes |
+| `--environment-id <id>` | Environment ID | - | Yes |
+| `--json` | Output JSON (watch emits one JSON object per poll) | - | No |
+| `--idempotency-key <key>` | Stable key for this logical start | - | Yes |
+| `--input <json>` | Input JSON | `[object Object]` | No |
+
+### `workflows cancel <run-id>`
+
+cancel a run
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--project-id <id>` | Project ID | - | Yes |
+| `--environment-id <id>` | Environment ID | - | Yes |
+| `--json` | Output JSON (watch emits one JSON object per poll) | - | No |
+| `--yes` | Confirm this mutation | - | No |
+
+### `workflows resume <run-id>`
+
+resume a run
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--project-id <id>` | Project ID | - | Yes |
+| `--environment-id <id>` | Environment ID | - | Yes |
+| `--json` | Output JSON (watch emits one JSON object per poll) | - | No |
+| `--yes` | Confirm this mutation | - | No |
+
+### `workflows retry <run-id>`
+
+retry a run
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--project-id <id>` | Project ID | - | Yes |
+| `--environment-id <id>` | Environment ID | - | Yes |
+| `--json` | Output JSON (watch emits one JSON object per poll) | - | No |
+| `--yes` | Confirm this mutation | - | No |
+| `--from-step <n>` | Truncate and replay from this sequence | - | No |
+
+### `workflows delete <run-id>`
+
+delete a run
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--project-id <id>` | Project ID | - | Yes |
+| `--environment-id <id>` | Environment ID | - | Yes |
+| `--json` | Output JSON (watch emits one JSON object per poll) | - | No |
+| `--yes` | Confirm this mutation | - | No |
+
+### `workflows send-event <name>`
+
+Send an event to matching waits
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--project-id <id>` | Project ID | - | Yes |
+| `--environment-id <id>` | Environment ID | - | Yes |
+| `--json` | Output JSON (watch emits one JSON object per poll) | - | No |
+| `--key <key>` | Wait correlation key | - | No |
+| `--payload <json>` | Event JSON | `[object Object]` | No |
+
+### `workflows watch <run-id>`
+
+Poll until terminal or the bounded deadline
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--project-id <id>` | Project ID | - | Yes |
+| `--environment-id <id>` | Environment ID | - | Yes |
+| `--json` | Output JSON (watch emits one JSON object per poll) | - | No |
+| `--timeout <seconds>` | Overall timeout (max 3600 seconds) | `300` | No |
+
+### `workflows init <directory>`
+
+Create a Node workflow worker in a new directory
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--sdk-package <tarball>` | Use a locally built npm pack tarball before SDK publication | - | No |
+| `--json` | Output the created path and next steps as JSON | - | No |
+
+### `workflows dev`
+
+Forward preview-environment invocations to a local SDK server
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--project-id <id>` | Project ID | - | Yes |
+| `--environment-id <id>` | Undeployed, unprotected preview environment ID | - | Yes |
+| `--port <port>` | Local SDK server port | `3000` | No |
+| `--json` | Output tunnel readiness as JSON | - | No |
+
 ## `projects` (alias: `project`, `p`)
 
 Manage services: each one deployable app (the console calls these Services). To group services that ship together into a Project, as the console calls it, use `project-groups`.
@@ -55,6 +246,8 @@ Manage services: each one deployable app (the console calls these Services). To 
 - `git` - Update git repository settings
 - `source` - Show or change how a service is deployed (primary source, and whether it also accepts `drop` uploads)
 - `hosting` - Show or set whether Temps runs the app (hosted) or it runs elsewhere (external, labelled External and never deployed)
+- `container-security` - Show or change which Linux capabilities the project's deployment containers get back (only NET_BIND_SERVICE can be allowed; Compose services and microVMs are not affected)
+- `identical-builds` - Show or change what the project's builds do when an identical build (same repository, commit, build path and build-time values) is already running: build in parallel, queue, or build once and share the image
 - `config` - Update deployment configuration (resources, replicas)
 - `delete` (`rm`) - Delete a service
 
@@ -64,10 +257,22 @@ Manage project secrets — mounted into the deployed container as files at /run/
 
 **Subcommands:**
 
+- `get` - Show one project secret's metadata (the value is never returned)
 - `list` (`ls`) - List secrets for a project (values are never returned)
-- `create` (`add`) - Create a project secret (mounted at /run/secrets/<KEY> on the next deployment)
+- `create` (`add`) - Create a project secret (mounted at /run/secrets/<KEY> on the next deployment). Read the value with --value-file or --value-stdin to keep it out of shell history
 - `update` - Update a project secret (a redeploy is required for running containers to pick it up)
 - `delete` (`rm`) - Delete a project secret
+
+#### `projects secrets get <secret-id>`
+
+Show one project secret's metadata (the value is never returned)
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
+| `--json` | Output in JSON format | - | No |
 
 #### `projects secrets list` (alias: `ls`)
 
@@ -79,11 +284,13 @@ List secrets for a project (values are never returned)
 |------|-------------|---------|----------|
 | `-p, --project <project>` | Project slug or ID | - | No |
 | `-e, --environment <name>` | Filter to one environment | - | No |
+| `--page <n>` | Page number (default: 1) | - | No |
+| `--page-size <n>` | Items per page (default: 20, max: 100) | - | No |
 | `--json` | Output in JSON format | - | No |
 
 #### `projects secrets create` (alias: `add`)
 
-Create a project secret (mounted at /run/secrets/<KEY> on the next deployment)
+Create a project secret (mounted at /run/secrets/<KEY> on the next deployment). Read the value with --value-file or --value-stdin to keep it out of shell history
 
 **Options:**
 
@@ -91,10 +298,14 @@ Create a project secret (mounted at /run/secrets/<KEY> on the next deployment)
 |------|-------------|---------|----------|
 | `-p, --project <project>` | Project slug or ID | - | No |
 | `-k, --key <key>` | Secret key — becomes the filename at /run/secrets/<KEY>. Letters, digits, underscore; must start with a letter or underscore. | - | Yes |
-| `-v, --value <value>` | Secret value (<=1 MiB). Prefix with @ to read from a local file, e.g. @./auth.json — never touches shell history. | - | Yes |
+| `-v, --value <value>` | Secret value on the command line (<=1 MiB; visible in shell history and `ps`). `-v @path` reading a file is deprecated: use --value-file | - | No |
 | `-e, --environment <name>` | Scope to one environment (repeatable; default: all) | `` | No |
 | `-s, --service <name>` | Docker Compose service allowed to read this secret (repeatable; default: every service). Ignored for non-Compose projects, which deploy a single container. | `` | No |
 | `--include-in-preview` | Also mount this secret in preview environments | - | No |
+| `--value-file <path>` | Read the secret value (<=1 MiB) from a file, byte-for-byte (- reads stdin). Keeps it out of shell history | - | No |
+| `--value-stdin` | Read the secret value (<=1 MiB) from stdin, e.g. piped from a secret manager | - | No |
+| `--literal` | Send a -v value that starts with @ as is, instead of reading it as a file path (deprecated form) | - | No |
+| `--trim-trailing-newline` | Drop exactly one trailing newline (\n or \r\n) from a value read from a file or stdin (kept byte-for-byte by default) | - | No |
 
 #### `projects secrets update`
 
@@ -106,14 +317,18 @@ Update a project secret (a redeploy is required for running containers to pick i
 |------|-------------|---------|----------|
 | `-p, --project <project>` | Project slug or ID | - | No |
 | `-k, --key <key>` | Key of the secret to update | - | Yes |
-| `-v, --value <value>` | New value (<=1 MiB). Prefix with @ to read from a local file. Omit to keep the existing value. | - | No |
+| `-v, --value <value>` | New value on the command line (<=1 MiB; visible in shell history). `-v @path` is deprecated: use --value-file. Give no value source to keep the existing value. | - | No |
 | `-e, --environment <name>` | Replace environment scoping (repeatable) | `` | No |
 | `-s, --service <name>` | Replace the Docker Compose service scope (repeatable). Pass none to keep the current scope; use --all-services to widen it back to every service. | `` | No |
 | `--all-services` | Deliver to every Compose service, clearing any per-service scope | - | No |
 | `--include-in-preview` | Include in preview environments | - | No |
 | `--no-include-in-preview` | Exclude from preview environments | - | No |
+| `--value-file <path>` | Read the new secret value (<=1 MiB) from a file, byte-for-byte (- reads stdin). Keeps it out of shell history | - | No |
+| `--value-stdin` | Read the new secret value (<=1 MiB) from stdin, e.g. piped from a secret manager | - | No |
+| `--literal` | Send a -v value that starts with @ as is, instead of reading it as a file path (deprecated form) | - | No |
+| `--trim-trailing-newline` | Drop exactly one trailing newline (\n or \r\n) from a value read from a file or stdin (kept byte-for-byte by default) | - | No |
 
-#### `projects secrets delete` (alias: `rm`)
+#### `projects secrets delete <key>` (alias: `rm`)
 
 Delete a project secret
 
@@ -136,6 +351,8 @@ List all services
 | `--json` | Output in JSON format | - | No |
 | `--page <n>` | Page number | - | No |
 | `--per-page <n>` | Items per page | - | No |
+| `--group <id>` | Only services in this project group (its numeric ID) | - | No |
+| `--ungrouped` | Only services in no project group | - | No |
 
 ### `projects create` (alias: `new`)
 
@@ -159,6 +376,21 @@ Create a new service (git-based or manual deployment); add it to a project with 
 | `--external` | The app runs elsewhere (Vercel, Netlify, a VPS): Temps only receives its telemetry and never deploys it (needs --name with --yes) | - | No |
 | `--delivery-provider <provider>` | Delivery provider for the new service: none, cloudflare or bunny (default: instance setting; see `projects cloudflare-capability`) | - | No |
 | `-y, --yes` | Skip optional prompts (services, env vars, set-default) | - | No |
+| `--cloudflare-enabled` | Serve through Cloudflare (overrides the instance default) | - | No |
+| `--no-cloudflare-enabled` | Set cloudflare_enabled to false | - | No |
+| `--custom-domain <value>` | Custom domain to attach to the production environment | - | No |
+| `--expected-slug <value>` | Fail unless the project gets exactly this URL slug | - | No |
+| `--is-on-demand` | Start containers on the first request and stop them when idle | - | No |
+| `--no-is-on-demand` | Set is_on_demand to false | - | No |
+| `--is-public-repo` | The repository is public (cloned without a git connection) | - | No |
+| `--no-is-public-repo` | Set is_public_repo to false | - | No |
+| `--is-web-app` | The app serves HTTP (false for a worker with no port) | - | No |
+| `--no-is-web-app` | Set is_web_app to false | - | No |
+| `--performance-metrics-enabled` | Collect web performance metrics | - | No |
+| `--no-performance-metrics-enabled` | Set performance_metrics_enabled to false | - | No |
+| `--storage-service-env-aliases <json>` | Variable aliases per linked storage service, keyed by service id: app name to injected name, e.g. {"12":{"DATABASE_URL":"POSTGRES_URL"}} (JSON) | - | No |
+| `--use-default-wildcard` | Give environments a hostname under the instance's wildcard domain | - | No |
+| `--no-use-default-wildcard` | Set use_default_wildcard to false | - | No |
 
 ### `projects cloudflare-capability` (alias: `delivery-capability`)
 
@@ -205,6 +437,24 @@ Update service name and description
 | `-d, --description <description>` | New project description | - | No |
 | `--json` | Output in JSON format | - | No |
 | `-y, --yes` | Skip prompts, use provided values (for automation) | - | No |
+| `--build-command <value>` | Build command (overrides the preset) | - | No |
+| `--install-command <value>` | Install command (overrides the preset) | - | No |
+| `--output-dir <value>` | Build output directory (static sites) | - | No |
+| `--cloudflare-enabled` | Serve through Cloudflare | - | No |
+| `--no-cloudflare-enabled` | Set cloudflare_enabled to false | - | No |
+| `--custom-domain <value>` | Custom domain of the production environment | - | No |
+| `--expected-slug <value>` | Fail unless the project keeps exactly this URL slug | - | No |
+| `--is-on-demand` | Start containers on the first request and stop them when idle | - | No |
+| `--no-is-on-demand` | Set is_on_demand to false | - | No |
+| `--is-public-repo` | The repository is public (cloned without a git connection) | - | No |
+| `--no-is-public-repo` | Set is_public_repo to false | - | No |
+| `--is-web-app` | The app serves HTTP (false for a worker with no port) | - | No |
+| `--no-is-web-app` | Set is_web_app to false | - | No |
+| `--performance-metrics-enabled` | Collect web performance metrics | - | No |
+| `--no-performance-metrics-enabled` | Set performance_metrics_enabled to false | - | No |
+| `--preset-config <json>` | Preset-specific build settings as JSON, e.g. {"buildCommand":"bun run build"} (JSON) | - | No |
+| `--use-default-wildcard` | Give environments a hostname under the instance's wildcard domain | - | No |
+| `--no-use-default-wildcard` | Set use_default_wildcard to false | - | No |
 
 ### `projects settings`
 
@@ -227,6 +477,24 @@ Update service settings (name, slug, attack mode, preview environments, vulnerab
 | `--reset-image-retention` | Clear the per-project image retention override and use the system default | - | No |
 | `--json` | Output in JSON format | - | No |
 | `-y, --yes` | Skip prompts (for automation) | - | No |
+| `--ai-alert-summaries-enabled` | Summarize metric alert notifications with AI | - | No |
+| `--no-ai-alert-summaries-enabled` | Set ai_alert_summaries_enabled to false | - | No |
+| `--ai-api-traffic-summary-enabled` | Summarize API traffic analytics with AI | - | No |
+| `--no-ai-api-traffic-summary-enabled` | Set ai_api_traffic_summary_enabled to false | - | No |
+| `--cross-project-trace-sharing` | Show this project's spans in other projects' traces | - | No |
+| `--no-cross-project-trace-sharing` | Set cross_project_trace_sharing to false | - | No |
+| `--error-source-context-enabled` | Show source code in error stack traces (uploads source files) | - | No |
+| `--no-error-source-context-enabled` | Set error_source_context_enabled to false | - | No |
+| `--error-source-root <value>` | Source root for error source context, relative to the checkout | - | No |
+| `--log-ingest-lines-per-sec <n>` | Log ingestion budget for the project's containers, lines per second (0 lifts it) | - | No |
+| `--log-ingest-kib-per-sec <n>` | Log ingestion budget in KiB per second (0 lifts it) | - | No |
+| `--preview-envs-on-demand` | New preview environments start on demand and stop when idle | - | No |
+| `--no-preview-envs-on-demand` | Set preview_envs_on_demand to false | - | No |
+| `--preview-envs-idle-timeout-seconds <n>` | Idle seconds (60-86400) before an on-demand preview stops | - | No |
+| `--preview-envs-wake-timeout-seconds <n>` | Seconds (5-120) to wait for an on-demand preview to wake | - | No |
+| `--serves-own-temps-api` | Send /api/_temps* and /api/otel* on the project's domains to the app instead of Temps | - | No |
+| `--no-serves-own-temps-api` | Set serves_own_temps_api to false | - | No |
+| `--shield-mode <value>` | How Shield acts on its verdicts (one of: off, log, selective, attack) | - | No |
 
 ### `projects git`
 
@@ -245,6 +513,12 @@ Update git repository settings
 | `--connection <id>` | Git connection ID (links the project to an actual clone-access connection; omit to leave the existing connection unchanged) | - | No |
 | `--json` | Output in JSON format | - | No |
 | `-y, --yes` | Skip prompts, use provided/existing values (for automation) | - | No |
+| `--is-public-repo` | The repository is public: clone it without a git connection | - | No |
+| `--no-is-public-repo` | Set is_public_repo to false | - | No |
+| `--git-url <value>` | Clone URL of a public repository | - | No |
+| `--preset-config <json>` | Preset-specific build settings as JSON, e.g. {"buildCommand":"bun run build"} (JSON) | - | No |
+| `--pull-only-root-directory` | Clone only --directory instead of the whole repository | - | No |
+| `--no-pull-only-root-directory` | Set pull_only_root_directory to false | - | No |
 
 ### `projects source`
 
@@ -260,7 +534,7 @@ Show or change how a service is deployed (primary source, and whether it also ac
 | `--no-allow-alternate` | Only deploy from the configured source | - | No |
 | `--json` | Output in JSON format | - | No |
 
-### `projects hosting`
+### `projects hosting [hosting]`
 
 Show or set whether Temps runs the app (hosted) or it runs elsewhere (external, labelled External and never deployed)
 
@@ -269,6 +543,33 @@ Show or set whether Temps runs the app (hosted) or it runs elsewhere (external, 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <project>` | Project slug or ID | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `projects container-security`
+
+Show or change which Linux capabilities the project's deployment containers get back (only NET_BIND_SERVICE can be allowed; Compose services and microVMs are not affected)
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug or ID | - | No |
+| `--allow <capabilities...>` | Allow these capabilities, e.g. NET_BIND_SERVICE (asks for confirmation) | - | No |
+| `--remove <capabilities...>` | Stop allowing these capabilities | - | No |
+| `--json` | Output in JSON format | - | No |
+| `-y, --yes` | Skip the confirmation (for automation) | - | No |
+
+### `projects identical-builds`
+
+Show or change what the project's builds do when an identical build (same repository, commit, build path and build-time values) is already running: build in parallel, queue, or build once and share the image
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug or ID | - | No |
+| `--mode <mode>` | parallel (default), queue or share | - | No |
+| `--scope <scope>` | Which builds wait for each other: source (same repository and path, the default) or fingerprint (only identical builds) | - | No |
 | `--json` | Output in JSON format | - | No |
 
 ### `projects config`
@@ -290,6 +591,21 @@ Update deployment configuration (resources, replicas)
 | `--websocket-idle-timeout <seconds>` | Default idle timeout for WebSocket connections, in seconds | - | No |
 | `--json` | Output in JSON format | - | No |
 | `-y, --yes` | Skip prompts (for automation) | - | No |
+| `--build-location <value>` | Where a source deployment's image is built (one of: control_plane, node, ci) | - | No |
+| `--cross-architecture-builds` | Build one image per architecture the eligible nodes run | - | No |
+| `--no-cross-architecture-builds` | Set crossArchitectureBuilds to false | - | No |
+| `--cpu-request <n>` | CPU reserved per container, in microcores | - | No |
+| `--memory-request <n>` | Memory reserved per container, in MB | - | No |
+| `--exposed-port <n>` | Port the container listens on | - | No |
+| `--health <json>` | Health check settings as JSON, e.g. {"path":"/healthz"} (JSON) | - | No |
+| `--health-check-timeout-seconds <n>` | Seconds (30-3600) a new deployment's containers get to become ready | - | No |
+| `--stop-timeout-seconds <n>` | Seconds (1-3600) the previous deployment gets to finish in-flight requests | - | No |
+| `--load-balancing <json>` | Load balancing settings as JSON (JSON) | - | No |
+| `--max-concurrent-connections <n>` | Default cap on concurrent requests to an environment's upstream (0 = unlimited) | - | No |
+| `--performance-metrics-enabled` | Collect web performance metrics | - | No |
+| `--no-performance-metrics-enabled` | Set performanceMetricsEnabled to false | - | No |
+| `--session-recording-enabled` | Record visitor sessions | - | No |
+| `--no-session-recording-enabled` | Set sessionRecordingEnabled to false | - | No |
 
 ### `projects delete` (alias: `rm`)
 
@@ -303,7 +619,7 @@ Delete a service
 | `-f, --force` | Skip confirmation | - | No |
 | `-y, --yes` | Skip confirmation (alias for --force) | - | No |
 
-## `drop`
+## `drop <path>`
 
 Detect and deploy a local source directory or ZIP without Git
 
@@ -319,7 +635,7 @@ Detect and deploy a local source directory or ZIP without Git
 | `--no-wait` | Do not wait for deployment to complete | - | No |
 | `--timeout <seconds>` | Deployment timeout | `600` | No |
 
-## `deploy`
+## `deploy [project]`
 
 Deploy a project from git
 
@@ -361,7 +677,9 @@ Deploy a pre-built Docker image
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--image <image>` | Docker image reference (e.g., ghcr.io/org/app:v1.0) | - | Yes |
+| `--image <image>` | Docker image reference (e.g., ghcr.io/org/app:v1.0) | - | No |
+| `--external-image-id <id>` | Deploy an image already registered with Temps instead of --image | - | No |
+| `--claim-local` | --image is on the platform host's Docker daemon, not in a registry: claim it | - | No |
 | `-p, --project <project>` | Project slug or ID | - | No |
 | `-e, --environment <env>` | Target environment name | `production` | No |
 | `--environment-id <id>` | Target environment ID | - | No |
@@ -383,6 +701,9 @@ Build and deploy a local Docker image (or deploy existing image with --image)
 | `-f, --dockerfile <path>` | Path to Dockerfile | `Dockerfile` | No |
 | `-c, --context <path>` | Build context directory | `.` | No |
 | `--build-arg <arg...>` | Build arguments (can be specified multiple times) | - | No |
+| `--build-command <cmd>` | With no Dockerfile: the build command in the one generated from the project's preset | - | No |
+| `--install-command <cmd>` | With no Dockerfile: the install command in the generated one | - | No |
+| `--output-dir <dir>` | With no Dockerfile: the static output directory in the generated one | - | No |
 | `--no-build` | Skip building, requires --image | - | No |
 | `-p, --project <project>` | Project slug or ID | - | No |
 | `-e, --environment <env>` | Target environment name | `production` | No |
@@ -450,6 +771,7 @@ Rollback to previous deployment
 | `-p, --project <project>` | Project slug or ID (defaults to the linked project) | - | No |
 | `-e, --environment <env>` | Target environment | `production` | No |
 | `--to <deployment>` | Rollback to specific deployment ID | - | No |
+| `-y, --yes` | Skip confirmation | - | No |
 
 ### `deployments cancel`
 
@@ -587,6 +909,9 @@ List domains
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `--json` | Output in JSON format | - | No |
+| `--search <value>` | Only domains whose name contains this | - | No |
+| `--sort-by <value>` | Sort column (default created_at) (one of: created_at, domain, status, expiration) | - | No |
+| `--sort-order <value>` | Sort direction (one of: asc, desc) | - | No |
 
 ### `domains add`
 
@@ -598,6 +923,7 @@ Add a custom domain
 |------|-------------|---------|----------|
 | `-d, --domain <domain>` | Domain name | - | Yes |
 | `-c, --challenge <type>` | Challenge type (http-01 or dns-01) | `http-01` | No |
+| `--manual-dns` | With dns-01, print the TXT record to add by hand even when a DNS provider in Temps manages the zone | - | No |
 | `-y, --yes` | Skip confirmation prompts | - | No |
 
 ### `domains verify`
@@ -677,6 +1003,8 @@ List all ACME orders
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `--json` | Output in JSON format | - | No |
+| `--sort-by <value>` | Sort column (default created_at) | - | No |
+| `--sort-order <value>` | Sort direction (one of: asc, desc) | - | No |
 
 #### `domains orders show`
 
@@ -757,6 +1085,12 @@ Manage environments and environment variables
 - `timeouts` - View or set upstream request/idle timeouts for an environment
 - `force-https` - View or set the HTTP to HTTPS redirect override for an environment
 - `scale` - View or set the number of replicas for an environment
+- `placement` - Where the scheduler would run an environment's replicas, and why
+- `isolation` - How an environment's replicas are isolated: a container (process) or a Firecracker microVM (micro_vm). Honoured only for environments whose deployments run on the workload plane
+- `volumes` - Persistent volumes mounted into an environment's replicas; a replica that mounts one is pinned to its node
+- `ingress` - Whether visitors must sign in to Temps to open an environment
+- `recording` - Show or set whether the environment's deployments record their outbound connections (destination, outcome, bytes; never headers or bodies). Takes effect on the next deployment
+- `outbound` - List the outbound connections a recording environment's deployments made, newest first
 - `crons` - Manage cron jobs
 
 ### `environments list` (alias: `ls`)
@@ -783,7 +1117,7 @@ Create a new environment
 | `-b, --branch <branch>` | Git branch | - | No |
 | `--preview` | Set as preview environment | - | No |
 
-### `environments delete` (alias: `rm`)
+### `environments delete <environment>` (alias: `rm`)
 
 Delete an environment
 
@@ -808,7 +1142,7 @@ Manage environment variables
 
 - `list` (`ls`) - List environment variables
 - `get` - Get a specific environment variable
-- `set` - Set an environment variable
+- `set` - Set an environment variable. For a secret, read the value from a file or stdin (--value-file, --value-stdin) so it stays out of shell history and `ps`; the CLI never prints it
 - `delete` (`rm`, `unset`) - Delete an environment variable
 - `import` - Import environment variables from a .env file
 - `export` - Export environment variables to .env format
@@ -825,7 +1159,7 @@ List environment variables
 | `--show-values` | Show actual values (hidden by default) | - | No |
 | `--json` | Output in JSON format | - | No |
 
-#### `environments vars get`
+#### `environments vars get <key>`
 
 Get a specific environment variable
 
@@ -835,9 +1169,9 @@ Get a specific environment variable
 |------|-------------|---------|----------|
 | `-e, --environment <name>` | Specify environment (if variable exists in multiple) | - | No |
 
-#### `environments vars set`
+#### `environments vars set <key> [value]`
 
-Set an environment variable
+Set an environment variable. For a secret, read the value from a file or stdin (--value-file, --value-stdin) so it stays out of shell history and `ps`; the CLI never prints it
 
 **Options:**
 
@@ -848,8 +1182,12 @@ Set an environment variable
 | `--no-preview` | Exclude from preview environments | - | No |
 | `--update` | Update existing variable instead of creating new | - | No |
 | `--secret` | Store as a secret: the value is masked in the UI and never returned by the API. One-way — to make a secret readable again you must delete the variable and create it anew | - | No |
+| `--generate-secret [bytes\|laravel]` | Have the server generate a random secret of this many bytes (16 to 64, 32 by default, hex), stored as a secret and never shown; for a new variable, instead of a value. `laravel`, the default for APP_KEY, makes a Laravel application key (base64:, 32 bytes) | - | No |
+| `--value-file <path>` | Read the value from a file, byte-for-byte (- reads stdin). Keeps it out of shell history | - | No |
+| `--value-stdin` | Read the value from stdin, e.g. piped from a secret manager | - | No |
+| `--trim-trailing-newline` | Drop exactly one trailing newline (\n or \r\n) from a value read from a file or stdin (kept byte-for-byte by default) | - | No |
 
-#### `environments vars delete` (alias: `rm`, `unset`)
+#### `environments vars delete <key>` (alias: `rm`, `unset`)
 
 Delete an environment variable
 
@@ -860,7 +1198,7 @@ Delete an environment variable
 | `-e, --environment <name>` | Delete only from specific environment | - | No |
 | `-f, --force` | Skip confirmation | - | No |
 
-#### `environments vars import`
+#### `environments vars import [file]`
 
 Import environment variables from a .env file
 
@@ -882,7 +1220,7 @@ Export environment variables to .env format
 | `-e, --environment <name>` | Export from specific environment | - | No |
 | `-o, --output <file>` | Write to file instead of stdout | - | No |
 
-### `environments resources`
+### `environments resources <environment>`
 
 View or set CPU/memory resources for an environment
 
@@ -897,7 +1235,7 @@ View or set CPU/memory resources for an environment
 | `--memory-request <mb>` | Memory request in MB (recorded; not currently enforced) | - | No |
 | `--json` | Output in JSON format | - | No |
 
-### `environments timeouts`
+### `environments timeouts <environment>`
 
 View or set upstream request/idle timeouts for an environment
 
@@ -912,7 +1250,7 @@ View or set upstream request/idle timeouts for an environment
 | `--inherit` | Clear all three overrides (inherit the project/global defaults) | - | No |
 | `--json` | Output in JSON format | - | No |
 
-### `environments force-https`
+### `environments force-https <environment>`
 
 View or set the HTTP to HTTPS redirect override for an environment
 
@@ -937,6 +1275,218 @@ View or set the number of replicas for an environment
 | `-p, --project <project>` | Project slug or ID | - | No |
 | `-e, --environment <env>` | Environment name or slug | `production` | No |
 | `-r, --replicas <count>` | Number of replicas to set | - | No |
+| `--load-balancing <json>` | Replica routing policy as JSON; null restores project inheritance | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `environments placement`
+
+Where the scheduler would run an environment's replicas, and why
+
+**Subcommands:**
+
+- `explain` - Show the nodes each replica would run on now, the eligible nodes ranked, and the ones excluded with the reason
+- `recommend` - Recommend target nodes from where the environment actually ran (recommended, never applied)
+
+#### `environments placement explain <environment>`
+
+Show the nodes each replica would run on now, the eligible nodes ranked, and the ones excluded with the reason
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug | - | No |
+| `--json` | Output in JSON format | - | No |
+
+#### `environments placement recommend <environment>`
+
+Recommend target nodes from where the environment actually ran (recommended, never applied)
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug | - | No |
+| `--window-days <days>` | How many days of history to consider (1-90, default 7) | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `environments isolation`
+
+How an environment's replicas are isolated: a container (process) or a Firecracker microVM (micro_vm). Honoured only for environments whose deployments run on the workload plane
+
+**Subcommands:**
+
+- `show` - Show the isolation and whether it takes effect
+- `set` - Set the isolation: process or micro_vm (a microVM replica only runs on a node that provides one)
+
+#### `environments isolation show <environment>`
+
+Show the isolation and whether it takes effect
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug | - | No |
+| `--json` | Output in JSON format | - | No |
+
+#### `environments isolation set <environment> <isolation>`
+
+Set the isolation: process or micro_vm (a microVM replica only runs on a node that provides one)
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `environments volumes`
+
+Persistent volumes mounted into an environment's replicas; a replica that mounts one is pinned to its node
+
+**Subcommands:**
+
+- `list` (`ls`) - List the environment's volumes, newest first
+- `create` - Create a volume (attach it to mount it)
+- `status` - Show whether the next deploy mounts the attached volumes, and what to fix if not
+- `attach` - Mount a volume (id or name) into every replica at --mount-path
+- `detach` - Stop mounting a volume (id or name); its data is kept
+- `rm` (`delete`) - Delete a volume (id or name), and its data unless it was created with --retain
+
+#### `environments volumes list <environment>` (alias: `ls`)
+
+List the environment's volumes, newest first
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug | - | No |
+| `--page <page>` | Page number (default 1) | - | No |
+| `--page-size <size>` | Results per page (default 20, max 100) | - | No |
+| `--json` | Output in JSON format | - | No |
+
+#### `environments volumes create <environment>`
+
+Create a volume (attach it to mount it)
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug | - | No |
+| `-n, --name <name>` | Volume name: 2-64 characters of a-z, 0-9, "_", "." or "-" | - | Yes |
+| `--size-mb <mb>` | Size in MB, when the backend supports a size | - | No |
+| `--retain` | Keep the data when the volume is deleted | - | No |
+| `--json` | Output in JSON format | - | No |
+
+#### `environments volumes status <environment>`
+
+Show whether the next deploy mounts the attached volumes, and what to fix if not
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug | - | No |
+| `--json` | Output in JSON format | - | No |
+
+#### `environments volumes attach <environment> <volume>`
+
+Mount a volume (id or name) into every replica at --mount-path
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug | - | No |
+| `--mount-path <path>` | Absolute path inside each replica | - | Yes |
+| `--read-only` | Mount it read-only | - | No |
+| `--json` | Output in JSON format | - | No |
+
+#### `environments volumes detach <environment> <volume>`
+
+Stop mounting a volume (id or name); its data is kept
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug | - | No |
+| `--json` | Output in JSON format | - | No |
+
+#### `environments volumes rm <environment> <volume>` (alias: `delete`)
+
+Delete a volume (id or name), and its data unless it was created with --retain
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug | - | No |
+| `-f, --force` | Skip confirmation | - | No |
+| `-y, --yes` | Skip confirmation (alias for --force) | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `environments ingress`
+
+Whether visitors must sign in to Temps to open an environment
+
+**Subcommands:**
+
+- `show` - Show the login requirement and whether the proxy enforces it now
+- `set` - Require visitors to sign in to Temps, or stop requiring it
+
+#### `environments ingress show <environment>`
+
+Show the login requirement and whether the proxy enforces it now
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug | - | No |
+| `--json` | Output in JSON format | - | No |
+
+#### `environments ingress set <environment>`
+
+Require visitors to sign in to Temps, or stop requiring it
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug | - | No |
+| `--require-login` | Require sign-in only when ingress mode is enforce. Check login_enforced in JSON output or Enforced now in text output | - | No |
+| `--no-require-login` | Visitors do not need to sign in | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `environments recording <environment>`
+
+Show or set whether the environment's deployments record their outbound connections (destination, outcome, bytes; never headers or bodies). Takes effect on the next deployment
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug | - | No |
+| `--on` | Record outbound connections | - | No |
+| `--off` | Stop recording | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `environments outbound <environment>`
+
+List the outbound connections a recording environment's deployments made, newest first
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug | - | No |
+| `--page <n>` | Page number (default 1) | - | No |
+| `--per-page <n>` | Records per page (default 20, max 100) | - | No |
+| `--outcome <outcome>` | Only allowed, refused or failed connections | - | No |
 | `--json` | Output in JSON format | - | No |
 
 ### `environments crons`
@@ -1034,6 +1584,11 @@ Add a new Git provider
 | `--clone-url <url>` | HTTPS clone URL (generic provider) | - | No |
 | `--token-username <username>` | HTTP Basic username for the token (generic; default x-access-token) | - | No |
 | `-y, --yes` | Skip confirmation prompts (for automation) | - | No |
+| `--token-file <path>` | Read the access token from a file (- reads stdin) instead of --token | - | No |
+| `--token-stdin` | Read the access token from stdin instead of --token | - | No |
+| `--password-file <path>` | Read the Bitbucket app password from a file (- reads stdin) instead of --password | - | No |
+| `--password-stdin` | Read the Bitbucket app password from stdin instead of --password | - | No |
+| `--trim-trailing-newline` | Drop exactly one trailing newline (\n or \r\n) from a value read from a file or stdin (kept byte-for-byte by default) | - | No |
 
 ### `providers remove` (alias: `rm`)
 
@@ -1127,6 +1682,11 @@ Connect a Git provider (github, gitlab, bitbucket, gitea, generic)
 | `--clone-url <url>` | HTTPS clone URL (generic provider) | - | No |
 | `--token-username <username>` | HTTP Basic username for the token (generic; default x-access-token) | - | No |
 | `-y, --yes` | Skip confirmation prompts (for automation) | - | No |
+| `--token-file <path>` | Read the access token from a file (- reads stdin) instead of --token | - | No |
+| `--token-stdin` | Read the access token from stdin instead of --token | - | No |
+| `--password-file <path>` | Read the Bitbucket app password from a file (- reads stdin) instead of --password | - | No |
+| `--password-stdin` | Read the Bitbucket app password from stdin instead of --password | - | No |
+| `--trim-trailing-newline` | Drop exactly one trailing newline (\n or \r\n) from a value read from a file or stdin (kept byte-for-byte by default) | - | No |
 
 #### `providers git repos`
 
@@ -1145,6 +1705,9 @@ List available repositories
 | `--direction <dir>` | Sort direction: asc or desc | - | No |
 | `--language <lang>` | Filter by programming language | - | No |
 | `--owner <owner>` | Filter by repository owner | - | No |
+| `--updated-after <value>` | Only repositories updated on or after this time (RFC 3339) | - | No |
+| `--preset <value>` | Only repositories detected as this preset (e.g. nextjs); not with --id | - | No |
+| `--git-provider-connection-id <n>` | Only repositories of this connection; not with --id | - | No |
 
 ### `providers connections` (alias: `conn`)
 
@@ -1249,7 +1812,13 @@ Update access token for a Git connection
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `--id <id>` | Connection ID | - | Yes |
-| `-t, --token <token>` | New access token | - | Yes |
+| `-t, --token <token>` | New access token (prefer --token-file or --token-stdin, which keep it out of shell history) | - | No |
+| `--refresh-token <token>` | New refresh token, for providers whose access tokens expire (prefer --refresh-token-file or --refresh-token-stdin) | - | No |
+| `--token-file <path>` | Read the new access token from a file (- reads stdin) instead of --token | - | No |
+| `--token-stdin` | Read the new access token from stdin instead of --token | - | No |
+| `--refresh-token-file <path>` | Read the new refresh token from a file (- reads stdin) instead of --refresh-token | - | No |
+| `--refresh-token-stdin` | Read the new refresh token from stdin instead of --refresh-token | - | No |
+| `--trim-trailing-newline` | Drop exactly one trailing newline (\n or \r\n) from a value read from a file or stdin (kept byte-for-byte by default) | - | No |
 
 #### `providers connections validate`
 
@@ -1314,6 +1883,12 @@ Create a backup schedule
 | `-d, --description <desc>` | Description | - | No |
 | `--s3-source-id <id>` | S3 Source ID | - | No |
 | `-y, --yes` | Skip confirmation prompts (for automation) | - | No |
+| `--target-all-services` | Back up every external service (the default when no --service-ids) | - | No |
+| `--no-target-all-services` | Set target_all_services to false | - | No |
+| `--service-ids <n>` | Back up only these external services (repeatable) (repeatable) | - | No |
+| `--include-control-plane` | Also back up Temps' own database | - | No |
+| `--no-include-control-plane` | Set include_control_plane to false | - | No |
+| `--max-runtime-secs <n>` | Cancel a run that takes longer than this | - | No |
 
 #### `backups schedules show`
 
@@ -1398,6 +1973,15 @@ Create an S3 source
 | `--secret-key <key>` | Secret access key | - | No |
 | `--prefix <prefix>` | Bucket path/prefix | - | No |
 | `-y, --yes` | Skip confirmation prompts (for automation) | - | No |
+| `--use-tls` | Connect to the endpoint over TLS (default true) | - | No |
+| `--no-use-tls` | Set use_tls to false | - | No |
+| `--worker-credentials <json>` | Separate credentials the backup workers use, as JSON (JSON) | - | No |
+| `--backing-service-id <n>` | The external service (S3/MinIO) that hosts this bucket | - | No |
+| `--is-default` | Make this the default backup destination | - | No |
+| `--no-is-default` | Set is_default to false | - | No |
+| `--secret-key-file <path>` | Read the S3 secret access key from a file (- reads stdin) instead of --secret-key | - | No |
+| `--secret-key-stdin` | Read the S3 secret access key from stdin instead of --secret-key | - | No |
+| `--trim-trailing-newline` | Drop exactly one trailing newline (\n or \r\n) from a value read from a file or stdin (kept byte-for-byte by default) | - | No |
 
 #### `backups sources show`
 
@@ -1426,6 +2010,12 @@ Update an S3 source
 | `--access-key <key>` | New access key ID | - | No |
 | `--secret-key <key>` | New secret access key | - | No |
 | `--prefix <prefix>` | New bucket path/prefix | - | No |
+| `--use-tls` | Connect to the endpoint over TLS (default true) | - | No |
+| `--no-use-tls` | Set use_tls to false | - | No |
+| `--worker-credentials <json>` | Separate credentials the backup workers use, as JSON (JSON) | - | No |
+| `--secret-key-file <path>` | Read the S3 secret access key from a file (- reads stdin) instead of --secret-key | - | No |
+| `--secret-key-stdin` | Read the S3 secret access key from stdin instead of --secret-key | - | No |
+| `--trim-trailing-newline` | Drop exactly one trailing newline (\n or \r\n) from a value read from a file or stdin (kept byte-for-byte by default) | - | No |
 
 #### `backups sources remove` (alias: `rm`)
 
@@ -1449,6 +2039,8 @@ List backups for an S3 source
 |------|-------------|---------|----------|
 | `--id <id>` | S3 source ID | - | Yes |
 | `--json` | Output in JSON format | - | No |
+| `--include-s3-scan` | Also list backups found in the bucket that this server has no record of | - | No |
+| `--no-include-s3-scan` | Set include_s3_scan to false | - | No |
 
 #### `backups sources run`
 
@@ -1469,6 +2061,8 @@ List backups for a schedule
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `--schedule-id <id>` | Schedule ID | - | Yes |
+| `--page <n>` | Page number (default: 1) | - | No |
+| `--page-size <n>` | Items per page (default: 20, max: 100) | - | No |
 | `--json` | Output in JSON format | - | No |
 
 ### `backups show`
@@ -1538,7 +2132,7 @@ View runtime container logs (use -f to follow in real-time)
 
 ## `notifications` (alias: `notify`)
 
-Manage notification providers (Slack, Email, Webhook, etc.)
+Manage notification providers (Slack, Email, Webhook, Telegram, etc.)
 
 **Subcommands:**
 
@@ -1561,6 +2155,8 @@ List configured notification providers
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `--json` | Output in JSON format | - | No |
+| `--sort-by <value>` | Sort column (default created_at) | - | No |
+| `--sort-order <value>` | Sort direction (one of: asc, desc) | - | No |
 
 ### `notifications add`
 
@@ -1570,7 +2166,7 @@ Add a new notification provider
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `-t, --type <type>` | Provider type (slack, email, webhook) | - | No |
+| `-t, --type <type>` | Provider type (slack, email, webhook, telegram) | - | No |
 | `-n, --name <name>` | Provider name | - | No |
 | `-w, --webhook-url <url>` | Webhook URL (for slack) | - | No |
 | `-c, --channel <channel>` | Channel name (for slack, optional) | - | No |
@@ -1583,7 +2179,18 @@ Add a new notification provider
 | `--to-addresses <addresses>` | Comma-separated recipient addresses (for email) | - | No |
 | `--url <url>` | Webhook URL (for webhook) | - | No |
 | `--method <method>` | HTTP method: POST, PUT, PATCH (for webhook, default: POST) | - | No |
+| `--header <header>` | Request header "Name: value" (for webhook, repeatable) | - | No |
+| `--bot-token <token>` | Bot token from @BotFather (for telegram) | - | No |
+| `--chat-id <id>` | Chat ID, e.g. -1001234567890 or @channelname (for telegram) | - | No |
+| `--topic-id <id>` | Forum topic ID (for telegram, optional) | - | No |
 | `-y, --yes` | Skip confirmation prompts (for automation) | - | No |
+| `--webhook-url-file <path>` | Read the Slack webhook URL from a file (- reads stdin) instead of --webhook-url | - | No |
+| `--webhook-url-stdin` | Read the Slack webhook URL from stdin instead of --webhook-url | - | No |
+| `--password-file <path>` | Read the SMTP password from a file (- reads stdin) instead of --password | - | No |
+| `--password-stdin` | Read the SMTP password from stdin instead of --password | - | No |
+| `--bot-token-file <path>` | Read the Telegram bot token from a file (- reads stdin) instead of --bot-token | - | No |
+| `--bot-token-stdin` | Read the Telegram bot token from stdin instead of --bot-token | - | No |
+| `--trim-trailing-newline` | Drop exactly one trailing newline (\n or \r\n) from a value read from a file or stdin (kept byte-for-byte by default) | - | No |
 
 ### `notifications update`
 
@@ -1607,8 +2214,19 @@ Update a notification provider
 | `--to-addresses <addresses>` | Comma-separated recipient addresses (for email) | - | No |
 | `--url <url>` | Webhook URL (for webhook) | - | No |
 | `--method <method>` | HTTP method: POST, PUT, PATCH (for webhook) | - | No |
+| `--header <header>` | Request header "Name: value" (for webhook, repeatable; replaces the stored headers) | - | No |
+| `--bot-token <token>` | Bot token from @BotFather (for telegram) | - | No |
+| `--chat-id <id>` | Chat ID, e.g. -1001234567890 or @channelname (for telegram) | - | No |
+| `--topic-id <id>` | Forum topic ID (for telegram; empty string clears it) | - | No |
 | `--json` | Output in JSON format | - | No |
 | `-y, --yes` | Skip confirmation prompts | - | No |
+| `--webhook-url-file <path>` | Read the Slack webhook URL from a file (- reads stdin) instead of --webhook-url | - | No |
+| `--webhook-url-stdin` | Read the Slack webhook URL from stdin instead of --webhook-url | - | No |
+| `--password-file <path>` | Read the SMTP password from a file (- reads stdin) instead of --password | - | No |
+| `--password-stdin` | Read the SMTP password from stdin instead of --password | - | No |
+| `--bot-token-file <path>` | Read the Telegram bot token from a file (- reads stdin) instead of --bot-token | - | No |
+| `--bot-token-stdin` | Read the Telegram bot token from stdin instead of --bot-token | - | No |
+| `--trim-trailing-newline` | Drop exactly one trailing newline (\n or \r\n) from a value read from a file or stdin (kept byte-for-byte by default) | - | No |
 
 ### `notifications enable`
 
@@ -1686,6 +2304,8 @@ List notification routes
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `--json` | Output in JSON format | - | No |
+| `--sort-by <value>` | Sort column (default created_at) | - | No |
+| `--sort-order <value>` | Sort direction (one of: asc, desc) | - | No |
 
 #### `notifications routes show`
 
@@ -1981,6 +2601,9 @@ Create a new external service
 | `-s, --set <key=value>` | Set a parameter (repeatable) | `` | No |
 | `--backend <backend>` | S3 storage engine: rustfs (default) or garage (s3/blob only) | - | No |
 | `--bucket <name>` | Bucket to create (repeatable, s3/blob only; the first is S3_BUCKET) | `` | No |
+| `--node <id>` | Worker node to run the service on (default: the control plane) | - | No |
+| `--topology <topology>` | standalone (default) or cluster (highly available, several members) | - | No |
+| `--member <role[@node]>` | With --topology cluster: a member, monitor, primary or replica, optionally on a node id (repeatable; exactly one monitor) | `` | No |
 | `-y, --yes` | Skip confirmation prompts (for automation) | - | No |
 
 ### `services show`
@@ -2040,7 +2663,7 @@ List available service types
 
 - `info` - Show parameters schema for a service type (useful for automation)
 
-#### `services types info`
+#### `services types info <type>`
 
 Show parameters schema for a service type (useful for automation)
 
@@ -2120,6 +2743,9 @@ Link a service to a project
 |------|-------------|---------|----------|
 | `--id <id>` | Service ID | - | Yes |
 | `-p, --project <slug>` | Project slug (auto-detected from .temps/config.json) | - | No |
+| `--database-mode <mode>` | Which database deployments get: project (one per project), project_environment (one per environment) or custom | - | No |
+| `--database-name <name>` | With --database-mode custom: the exact database name | - | No |
+| `--env-alias <APP_NAME=INJECTED_NAME>` | Also inject a variable under the name the app reads, e.g. DATABASE_URL=POSTGRES_URL (repeatable) | - | No |
 
 ### `services unlink`
 
@@ -2134,7 +2760,7 @@ Unlink a service from a project
 | `-f, --force` | Skip confirmation | - | No |
 | `-y, --yes` | Skip confirmation prompts (alias for --force) | - | No |
 
-### `services connect`
+### `services connect <name>`
 
 Get connection info for a service by name or slug
 
@@ -2248,7 +2874,6 @@ Show a time-series range for a single metric
 | `--id <id>` | Service ID | - | Yes |
 | `-m, --metric <name>` | Metric name, e.g. "pg.connections_active" | - | Yes |
 | `-r, --range <window>` | Time window: 1h, 6h, 24h, 7d (default: 24h) | - | No |
-| `-p, --percentile <n>` | Histogram percentile (0-100) instead of a plain average | - | No |
 | `--json` | Output raw JSON instead of a formatted table | - | No |
 
 #### `services metrics status`
@@ -2396,7 +3021,10 @@ Restore a service from a backup (in-place, new service, or PITR)
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `--id <id>` | Source service ID (the service the backup came from) | - | Yes |
-| `--backup-id <id>` | Backup ID to restore from (see `list-backups`) | - | Yes |
+| `--backup-id <id>` | Backup ID to restore from (see `list-backups`) | - | No |
+| `--backup-location <s3-key>` | Instead of --backup-id: the S3 key of a backup this instance did not record (one found by an S3 scan, made by another Temps instance) | - | No |
+| `--backup-engine <engine>` | With --backup-location: postgres, redis, mongodb or s3 | - | No |
+| `--s3-source <id>` | With --backup-location: the S3 source the backup is in | - | No |
 | `--new-service [name]` | Clone into a new service. Omit the value or pass "auto" to accept the auto-suggested name. | - | No |
 | `--pitr <iso>` | Point-in-time recovery target, ISO 8601 timestamp (requires a PITR-capable backup). Combine with --new-service to route PITR into a new service. | - | No |
 | `--confirm-cross-service` | Confirm an in-place (or PITR in-place) restore of a backup produced by a different service. Required by the server for such restores; recorded in the audit log. | - | No |
@@ -2526,6 +3154,15 @@ Manage platform settings
 - `geo-status` - Show the freshness of the geolocation (GeoLite2) database
 - `set-external-url` - Set the external URL for the platform
 - `set-preview-domain` - Set the preview domain pattern
+- `fields` - List every instance setting, or print the value at a field path (e.g. shield, otel_ingest.max_spans_per_second)
+- `apply` - Change any instance setting by field path: field=value (JSON or text), field:=text, or a bare field with --value-stdin
+- `admin-gate` - Show, or change with flags, which hosts and source IPs may reach the console and API listener
+- `telemetry` - Show anonymous telemetry status, or turn it on/off with --enable/--disable
+- `ci-builder` - Configure the external CI builder that runs builds off the control plane
+- `disk-status` - Show the control plane's disk usage and alert threshold
+- `public-ingress` - Show where third parties (webhooks, email tracking) call back into Temps, and whether it is reachable
+- `refresh-routes` - Rebuild the proxy route table now instead of waiting for the next change
+- `weekly-digest` - Generate and send the weekly digest now
 
 ### `settings show` (alias: `get`)
 
@@ -2594,19 +3231,214 @@ Set the preview domain pattern
 |------|-------------|---------|----------|
 | `--domain <domain>` | Preview domain pattern | - | Yes |
 
+### `settings fields [path]`
+
+List every instance setting, or print the value at a field path (e.g. shield, otel_ingest.max_spans_per_second)
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+### `settings apply [assignments...]`
+
+Change any instance setting by field path: field=value (JSON or text), field:=text, or a bare field with --value-stdin
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--from-file <path>` | Merge a JSON object of settings from a file (- for stdin) | - | No |
+| `--value-stdin` | Read the value of the one bare field from stdin (for secrets) | - | No |
+| `-y, --yes` | Do not ask before changing a setting that can lock you out | - | No |
+| `--json` | Print the saved settings response as JSON | - | No |
+
+### `settings admin-gate`
+
+Show, or change with flags, which hosts and source IPs may reach the console and API listener
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--allowed-host <host>` | Host header to allow (repeatable; replaces the list) | - | No |
+| `--allowed-ip <ip-or-cidr>` | Source IP or CIDR to allow (repeatable; replaces the list) | - | No |
+| `--clear-hosts` | Allow any Host header | - | No |
+| `--clear-ips` | Allow any source address | - | No |
+| `--trust-forwarded-for` | Trust X-Forwarded-For from loopback peers | - | No |
+| `--no-trust-forwarded-for` | Ignore X-Forwarded-For | - | No |
+| `-y, --yes` | Do not ask before saving a gate that may lock you out | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `settings telemetry`
+
+Show anonymous telemetry status, or turn it on/off with --enable/--disable
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--enable` | Send anonymous telemetry | - | No |
+| `--disable` | Stop sending anonymous telemetry | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `settings ci-builder`
+
+Configure the external CI builder that runs builds off the control plane
+
+**Subcommands:**
+
+- `show` - Show whether the CI builder is configured, and its settings (credentials are never returned)
+- `set` - Save CI builder settings from --from-file and/or field=value assignments (e.g. limits.concurrency=2)
+- `provision` - Create the builder repository and its pinned runner shim at the configured provider
+
+#### `settings ci-builder show`
+
+Show whether the CI builder is configured, and its settings (credentials are never returned)
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+#### `settings ci-builder set [assignments...]`
+
+Save CI builder settings from --from-file and/or field=value assignments (e.g. limits.concurrency=2)
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--from-file <path>` | JSON object of CI builder settings (- for stdin) | - | No |
+| `--dispatch-token-stdin` | Read the dispatch token from stdin | - | No |
+| `--json` | Output in JSON format | - | No |
+
+#### `settings ci-builder provision`
+
+Create the builder repository and its pinned runner shim at the configured provider
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-y, --yes` | Do not ask for confirmation | - | No |
+
+### `settings disk-status`
+
+Show the control plane's disk usage and alert threshold
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+### `settings public-ingress`
+
+Show where third parties (webhooks, email tracking) call back into Temps, and whether it is reachable
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+### `settings refresh-routes`
+
+Rebuild the proxy route table now instead of waiting for the next change
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+### `settings weekly-digest`
+
+Generate and send the weekly digest now
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
 ## `platform` (alias: `plat`)
 
 View platform and server information
 
 **Subcommands:**
 
+- `host-facts` - What Temps reads about the control plane's machine: processor, memory, swap, disk, Docker, ports 80 and 443, its addresses and Tailscale
+- `operations` (`ops`) - List recent and in-flight operations: deployments, rollbacks, promotions, restores, backups, autofixes
+- `maturity` - Show the compatibility promise (stable, beta, experimental) for every feature
+- `geo` - Look up the location of an IP address in the server's geolocation database
+- `file` - Print a file from the server's static directory (or save it with -o)
 - `info` - Get platform information
 - `features` - Show which capabilities the server process actually provides
 - `access` - Get access and networking information
+- `reach` - Check whether deployed apps can reach Temps at the address they are given (TEMPS_API_URL). The connection is tried from one container on the control-plane host; apps on worker nodes are not tried
 - `private-ip` - Get the server private IP address
 - `public-ip` - Get the server public IP address
 - `update` - Check for and apply temps releases on the server
 - `alert-rules` - Inspect and retune the control-plane's own monitoring alert rules
+
+### `platform host-facts`
+
+What Temps reads about the control plane's machine: processor, memory, swap, disk, Docker, ports 80 and 443, its addresses and Tailscale
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+### `platform operations` (alias: `ops`)
+
+List recent and in-flight operations: deployments, rollbacks, promotions, restores, backups, autofixes
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--status <status>` | Which ones: running, waiting, finished, all (default: the server's) | - | No |
+| `--kind <kind>` | Only one kind: deployment, rollback, promotion, restore, backup, autofix | - | No |
+| `--project <id>` | Only this project ID | - | No |
+| `--page <n>` | Page (default 1) | - | No |
+| `--page-size <n>` | Operations per page (max 100) | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `platform maturity`
+
+Show the compatibility promise (stable, beta, experimental) for every feature
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+### `platform geo <ip>`
+
+Look up the location of an IP address in the server's geolocation database
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+### `platform file <path>`
+
+Print a file from the server's static directory (or save it with -o)
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-o, --output <file>` | Write it to a file instead of stdout | - | No |
 
 ### `platform info`
 
@@ -2631,6 +3463,16 @@ Show which capabilities the server process actually provides
 ### `platform access`
 
 Get access and networking information
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+### `platform reach`
+
+Check whether deployed apps can reach Temps at the address they are given (TEMPS_API_URL). The connection is tried from one container on the control-plane host; apps on worker nodes are not tried
 
 **Options:**
 
@@ -2677,7 +3519,7 @@ Ask the release API for the newest version on this channel now
 |------|-------------|---------|----------|
 | `--json` | Output in JSON format | - | No |
 
-#### `platform update channel`
+#### `platform update channel [channel]`
 
 Show or set the release channel: stable, beta, nightly, or "auto" to follow the installed version
 
@@ -2719,7 +3561,7 @@ List the alert rules watching this node (proxy health, socket exhaustion)
 | `--node <id>` | Node ID (default: 0, the control plane) | - | No |
 | `--json` | Output in JSON format | - | No |
 
-#### `platform alert-rules set`
+#### `platform alert-rules set <rule-id>`
 
 Retune, enable, or disable an alert rule on this node
 
@@ -2742,13 +3584,25 @@ Manage platform users
 
 **Subcommands:**
 
+- `get` - Show one platform user
 - `list` (`ls`) - List all users
 - `create` (`add`) - Create a new user
 - `me` - Show current user info
 - `remove` (`rm`) - Remove a user
 - `restore` - Restore a deleted user
 - `reset-password` - Reset another user's password to a generated temporary one. The user is signed out of every browser session and must choose a new password at next sign-in
+- `reset-mfa` - Remove another user's MFA (authenticator and recovery codes) after they lost both. The user is signed out of every session. Password sign-in is blocked when require_mfa_for_admins applies; arrange SSO access or a temporary policy change before resetting MFA. Otherwise, sign in with a password to enroll again
 - `role` - Manage user roles
+
+### `users get <user-id>`
+
+Show one platform user
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
 
 ### `users list` (alias: `ls`)
 
@@ -2772,7 +3626,11 @@ Create a new user
 | `-e, --email <email>` | Email address | - | No |
 | `-p, --password <password>` | Password (if not provided, invite email will be sent) | - | No |
 | `-r, --roles <roles>` | Comma-separated roles (admin, user) | - | No |
+| `--must-change-password` | Make the user choose a new password at first sign-in | - | No |
 | `-y, --yes` | Skip confirmation prompts (for automation) | - | No |
+| `--password-file <path>` | Read the password from a file (- reads stdin) instead of --password | - | No |
+| `--password-stdin` | Read the password from stdin instead of --password | - | No |
+| `--trim-trailing-newline` | Drop exactly one trailing newline (\n or \r\n) from a value read from a file or stdin (kept byte-for-byte by default) | - | No |
 
 ### `users me`
 
@@ -2818,6 +3676,18 @@ Reset another user's password to a generated temporary one. The user is signed o
 | `--json` | Output in JSON format | - | No |
 | `-y, --yes` | Skip confirmation prompt (for automation) | - | No |
 
+### `users reset-mfa`
+
+Remove another user's MFA (authenticator and recovery codes) after they lost both. The user is signed out of every session. Password sign-in is blocked when require_mfa_for_admins applies; arrange SSO access or a temporary policy change before resetting MFA. Otherwise, sign in with a password to enroll again
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--id <id>` | User ID | - | Yes |
+| `--json` | Output in JSON format | - | No |
+| `-y, --yes` | Skip confirmation prompt (for automation) | - | No |
+
 ### `users role`
 
 Manage user roles
@@ -2853,6 +3723,8 @@ List all API keys
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `--json` | Output in JSON format | - | No |
+| `--page <n>` | Query parameter page | - | No |
+| `--page-size <n>` | Keys per page (max 100) | - | No |
 
 ### `apikeys create` (alias: `add`)
 
@@ -2865,7 +3737,9 @@ Create a new API key
 | `-n, --name <name>` | API key name | - | No |
 | `-r, --role <role>` | Role type (admin, platform_admin, user, reader, api_reader, custom, metrics_ingest) | - | No |
 | `-e, --expires-in <days>` | Expires in N days (7, 30, 90, 365) | - | No |
-| `-p, --permissions <permissions>` | Comma-separated list of permissions | - | No |
+| `-p, --permissions <permissions>` | Comma-separated list of the key's exact permissions (the key uses the custom role) | - | No |
+| `--project-id <id>` | Confine to one project’s deployment and environment APIs | - | No |
+| `--environment-id <id>` | Confine to one environment (requires --project-id) | - | No |
 | `-y, --yes` | Skip confirmation prompts (for automation) | - | No |
 
 ### `apikeys show`
@@ -2929,6 +3803,9 @@ Manage uptime monitors for status pages
 
 - `list` (`ls`) - List all monitors for a project
 - `create` (`add`) - Create a new monitor for a project
+- `add-target` - Monitor a URL, port, TLS certificate or DNS record outside Temps
+- `update-target` - Change a monitor of a target outside Temps; omitted flags keep their value
+- `locations` - List where monitors checked from worker nodes are checked from
 - `show` - Show monitor details and current status
 - `remove` (`rm`) - Delete a monitor
 - `status` - Get current status — all monitors for a project, or a single monitor by ID
@@ -2960,6 +3837,73 @@ Create a new monitor for a project
 | `--check-path <path>` | HTTP health-check path (must start with "/", e.g. /api/healthz). Defaults to "/" for HTTP monitors. | - | No |
 | `--environment-id <id>` | Environment ID (default: 0 for production) | - | No |
 | `-y, --yes` | Skip confirmation prompts (for automation) | - | No |
+
+### `monitors add-target`
+
+Monitor a URL, port, TLS certificate or DNS record outside Temps
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--project-id <id>` | Project ID | - | Yes |
+| `--kind <kind>` | http, tcp, tls or dns | - | Yes |
+| `--target <target>` | URL (http), host:port (tcp, tls) or host name (dns) | - | Yes |
+| `-n, --name <name>` | Monitor name | - | Yes |
+| `-i, --interval <seconds>` | Check interval in seconds (default 60, at least 30) | - | No |
+| `--keyword-absent` | Fail when --keyword is present instead of missing | - | No |
+| `--from-nodes` | Also check from online worker nodes; down only when most locations agree | - | No |
+| `--method <method>` | HTTP method (default GET) | - | No |
+| `--expect-status <codes>` | Codes or classes counted as up, e.g. 200,204 or 2xx (default 2xx or 3xx) | - | No |
+| `--keyword <text>` | Text the response body must contain (first 256 KiB; never stored) | - | No |
+| `--degraded-after-ms <ms>` | Slower than this is degraded (http, tcp) | - | No |
+| `--warn-days <days>` | Degraded when the certificate expires within this many days (tls, default 14) | - | No |
+| `--record <type>` | DNS record type: A, AAAA, CNAME, MX, TXT, NS (default A) | - | No |
+| `--expect <values>` | Comma-separated DNS values; any match is up (default: any answer) | - | No |
+| `--header-file <path>` | File of "Name: value" request headers; stored encrypted, never shown | - | No |
+| `--body-file <path>` | File with the request body; stored encrypted | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `monitors update-target`
+
+Change a monitor of a target outside Temps; omitted flags keep their value
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--project-id <id>` | Project ID | - | Yes |
+| `--monitor-id <id>` | Monitor ID | - | Yes |
+| `--kind <kind>` | Change the check kind (pass the check flags for it) | - | No |
+| `--target <target>` | New target | - | No |
+| `-n, --name <name>` | New name | - | No |
+| `-i, --interval <seconds>` | Check interval in seconds | - | No |
+| `--keyword-absent` | Fail when --keyword is present instead of missing | - | No |
+| `--pause` | Stop checking | - | No |
+| `--resume` | Start checking again | - | No |
+| `--from-nodes` | Also check from online worker nodes | - | No |
+| `--no-from-nodes` | Check from this server only | - | No |
+| `--method <method>` | HTTP method (default GET) | - | No |
+| `--expect-status <codes>` | Codes or classes counted as up, e.g. 200,204 or 2xx (default 2xx or 3xx) | - | No |
+| `--keyword <text>` | Text the response body must contain (first 256 KiB; never stored) | - | No |
+| `--degraded-after-ms <ms>` | Slower than this is degraded (http, tcp) | - | No |
+| `--warn-days <days>` | Degraded when the certificate expires within this many days (tls, default 14) | - | No |
+| `--record <type>` | DNS record type: A, AAAA, CNAME, MX, TXT, NS (default A) | - | No |
+| `--expect <values>` | Comma-separated DNS values; any match is up (default: any answer) | - | No |
+| `--header-file <path>` | File of "Name: value" request headers; stored encrypted, never shown | - | No |
+| `--body-file <path>` | File with the request body; stored encrypted | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `monitors locations`
+
+List where monitors checked from worker nodes are checked from
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--project-id <id>` | Project ID | - | Yes |
+| `--json` | Output in JSON format | - | No |
 
 ### `monitors show`
 
@@ -3034,6 +3978,10 @@ List all webhooks for a project
 |------|-------------|---------|----------|
 | `--project-id <id>` | Project ID | - | Yes |
 | `--json` | Output in JSON format | - | No |
+| `--page <n>` | Query parameter page | - | No |
+| `--page-size <n>` | Webhooks per page (max 100) | - | No |
+| `--sort-by <value>` | Sort column (default created_at) | - | No |
+| `--sort-order <value>` | Sort direction (one of: asc, desc) | - | No |
 
 ### `webhooks create` (alias: `add`)
 
@@ -3048,6 +3996,9 @@ Create a new webhook for a project
 | `-e, --events <events>` | Comma-separated event types (or "all" for all events) | - | No |
 | `-s, --secret <secret>` | Webhook secret for signature verification | - | No |
 | `-y, --yes` | Skip confirmation prompts (for automation) | - | No |
+| `--secret-file <path>` | Read the webhook signing secret from a file (- reads stdin) instead of --secret | - | No |
+| `--secret-stdin` | Read the webhook signing secret from stdin instead of --secret | - | No |
+| `--trim-trailing-newline` | Drop exactly one trailing newline (\n or \r\n) from a value read from a file or stdin (kept byte-for-byte by default) | - | No |
 
 ### `webhooks show`
 
@@ -3074,6 +4025,9 @@ Update a webhook
 | `-u, --url <url>` | New webhook URL | - | No |
 | `-e, --events <events>` | Comma-separated event types (or "all" for all events) | - | No |
 | `-s, --secret <secret>` | New webhook secret for signature verification | - | No |
+| `--secret-file <path>` | Read the webhook signing secret from a file (- reads stdin) instead of --secret | - | No |
+| `--secret-stdin` | Read the webhook signing secret from stdin instead of --secret | - | No |
+| `--trim-trailing-newline` | Drop exactly one trailing newline (\n or \r\n) from a value read from a file or stdin (kept byte-for-byte by default) | - | No |
 
 ### `webhooks remove` (alias: `rm`)
 
@@ -3283,6 +4237,9 @@ Manage feature flags (runtime config that changes without a redeploy)
 - `get` - Show a feature flag and its per-environment values
 - `create` - Create a feature flag
 - `update` - Update a flag definition (default value, description, visibility)
+- `rules` - Targeting rules: serve a different value to some users, or to a percentage of them
+- `evaluate` (`eval`) - Show what a user would get, and why, in one environment
+- `reshuffle` - Draw new rollout buckets for every rollout and split of this flag (never during an experiment)
 - `set` - Set a flag value in one environment
 - `clear` - Clear a flag override so the environment inherits the default
 - `disable` - Kill switch: serve the default in this environment, ignoring any override
@@ -3305,7 +4262,7 @@ List feature flags
 | `--page-size <n>` | Items per page (default: 20, max: 100) | - | No |
 | `--json` | Output in JSON format | - | No |
 
-### `flags get`
+### `flags get <key>`
 
 Show a feature flag and its per-environment values
 
@@ -3316,7 +4273,7 @@ Show a feature flag and its per-environment values
 | `-p, --project <project>` | Project slug or ID | - | No |
 | `--json` | Output in JSON format | - | No |
 
-### `flags create`
+### `flags create <key>`
 
 Create a feature flag
 
@@ -3331,7 +4288,7 @@ Create a feature flag
 | `--client-visible` | Allow this flag to be exposed to browsers (default: server-only) | - | No |
 | `--json` | Output in JSON format | - | No |
 
-### `flags update`
+### `flags update <key>`
 
 Update a flag definition (default value, description, visibility)
 
@@ -3344,9 +4301,81 @@ Update a flag definition (default value, description, visibility)
 | `--description <text>` | New description | - | No |
 | `--client-visible` | Expose this flag to browsers | - | No |
 | `--no-client-visible` | Make this flag server-only | - | No |
+| `--variants <json\|@file>` | Replace the variants, as a JSON array of {key, value, description?} (or @path to a file) | - | No |
+| `--exposure-rate <percent>` | Share of visitors (0-100) whose browser records a flag_exposure event; 0 turns it off | - | No |
 | `--json` | Output in JSON format | - | No |
 
-### `flags set`
+### `flags rules`
+
+Targeting rules: serve a different value to some users, or to a percentage of them
+
+**Subcommands:**
+
+- `list` (`ls`) - Show the ordered rules of a flag in one environment
+- `set` - Replace the rules of a flag in one environment, from a JSON array (or @path to a file, or - for stdin)
+- `clear` - Remove every rule of a flag in one environment
+
+#### `flags rules list <key>` (alias: `ls`)
+
+Show the ordered rules of a flag in one environment
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug or ID | - | No |
+| `-e, --environment <name>` | Environment name or slug | - | Yes |
+| `--json` | Output the rules as JSON (the format `rules set` reads) | - | No |
+
+#### `flags rules set <key> <rules>`
+
+Replace the rules of a flag in one environment, from a JSON array (or @path to a file, or - for stdin)
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug or ID | - | No |
+| `-e, --environment <name>` | Environment name or slug | - | Yes |
+| `--json` | Output in JSON format | - | No |
+
+#### `flags rules clear <key>`
+
+Remove every rule of a flag in one environment
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug or ID | - | No |
+| `-e, --environment <name>` | Environment name or slug | - | Yes |
+
+### `flags evaluate <key>` (alias: `eval`)
+
+Show what a user would get, and why, in one environment
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug or ID | - | No |
+| `-e, --environment <name>` | Environment name or slug | - | Yes |
+| `-s, --subject <key>` | Bucketing subject, e.g. a user id | - | No |
+| `-a, --attr <name=value>` | Targeting attribute (repeatable) | `` | No |
+| `--json` | Output in JSON format | - | No |
+
+### `flags reshuffle <key>`
+
+Draw new rollout buckets for every rollout and split of this flag (never during an experiment)
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug or ID | - | No |
+| `-y, --yes` | Skip the confirmation | - | No |
+
+### `flags set <key> <value>`
 
 Set a flag value in one environment
 
@@ -3358,7 +4387,7 @@ Set a flag value in one environment
 | `-e, --environment <name>` | Environment name or slug | - | Yes |
 | `--json` | Output in JSON format | - | No |
 
-### `flags clear`
+### `flags clear <key>`
 
 Clear a flag override so the environment inherits the default
 
@@ -3369,7 +4398,7 @@ Clear a flag override so the environment inherits the default
 | `-p, --project <project>` | Project slug or ID | - | No |
 | `-e, --environment <name>` | Environment name or slug | - | Yes |
 
-### `flags disable`
+### `flags disable <key>`
 
 Kill switch: serve the default in this environment, ignoring any override
 
@@ -3380,7 +4409,7 @@ Kill switch: serve the default in this environment, ignoring any override
 | `-p, --project <project>` | Project slug or ID | - | No |
 | `-e, --environment <name>` | Environment name or slug | - | Yes |
 
-### `flags enable`
+### `flags enable <key>`
 
 Re-enable a flag in this environment after a kill switch
 
@@ -3391,7 +4420,7 @@ Re-enable a flag in this environment after a kill switch
 | `-p, --project <project>` | Project slug or ID | - | No |
 | `-e, --environment <name>` | Environment name or slug | - | Yes |
 
-### `flags restore`
+### `flags restore <key>`
 
 Restore an archived flag
 
@@ -3401,7 +4430,7 @@ Restore an archived flag
 |------|-------------|---------|----------|
 | `-p, --project <project>` | Project slug or ID | - | No |
 
-### `flags archive`
+### `flags archive <key>`
 
 Archive a flag (callers fall back to their own default)
 
@@ -3410,6 +4439,8 @@ Archive a flag (callers fall back to their own default)
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <project>` | Project slug or ID | - | No |
+| `--purge` | Delete an already archived flag for good, freeing its key | - | No |
+| `-y, --yes` | Skip the confirmation for --purge | - | No |
 
 ## `data`
 
@@ -3422,9 +4453,8 @@ Browse the data inside a service (tables, collections, keys, objects) — read-o
 - `tables` (`entities`) - List tables, collections, keys or objects in a container
 - `schema` (`columns`) - Show an entity's columns, types and row count
 - `rows` (`select`) - Read rows from an entity
-- `ai-access` - Show or set whether the built-in AI assistant may read this service's rows
 
-### `data info`
+### `data info <service>`
 
 Show what a service supports and how its containers nest
 
@@ -3434,7 +4464,7 @@ Show what a service supports and how its containers nest
 |------|-------------|---------|----------|
 | `--json` | Output in JSON format | - | No |
 
-### `data containers` (alias: `databases`)
+### `data containers <service>` (alias: `databases`)
 
 List top-level containers (databases, or buckets for S3)
 
@@ -3445,7 +4475,7 @@ List top-level containers (databases, or buckets for S3)
 | `--path <path>` | List containers nested under this path instead of the root | - | No |
 | `--json` | Output in JSON format | - | No |
 
-### `data tables` (alias: `entities`)
+### `data tables <service>` (alias: `entities`)
 
 List tables, collections, keys or objects in a container
 
@@ -3455,9 +4485,10 @@ List tables, collections, keys or objects in a container
 |------|-------------|---------|----------|
 | `--path <path>` | Container path, slash-separated (e.g. mydb/public) | - | Yes |
 | `--limit <n>` | Maximum entities to return (default: 100) | - | No |
+| `--next-token <token>` | Continue from the next_token of a previous page | - | No |
 | `--json` | Output in JSON format | - | No |
 
-### `data schema` (alias: `columns`)
+### `data schema <service> <entity>` (alias: `columns`)
 
 Show an entity's columns, types and row count
 
@@ -3468,7 +4499,7 @@ Show an entity's columns, types and row count
 | `--path <path>` | Container path, slash-separated (e.g. mydb/public) | - | Yes |
 | `--json` | Output in JSON format | - | No |
 
-### `data rows` (alias: `select`)
+### `data rows <service> <entity>` (alias: `select`)
 
 Read rows from an entity
 
@@ -3484,18 +4515,6 @@ Read rows from an entity
 | `--sort-order <order>` | asc or desc (default: asc) | - | No |
 | `--json` | Output in JSON format | - | No |
 
-### `data ai-access`
-
-Show or set whether the built-in AI assistant may read this service's rows
-
-**Options:**
-
-| Flag | Description | Default | Required |
-|------|-------------|---------|----------|
-| `--enable` | Allow the built-in assistant to read row data | - | No |
-| `--disable` | Stop the built-in assistant reading row data | - | No |
-| `--json` | Output in JSON format | - | No |
-
 ## `analytics` (alias: `stats`)
 
 View project analytics
@@ -3503,8 +4522,13 @@ View project analytics
 **Subcommands:**
 
 - `keys` - Manage analytics ingest keys (pa_...) for apps Temps does not deploy
+- `conversions` (`goals`) - Conversion goals: events or pages that count as success
+- `identity` - Whether visitors are recognised by a stored id or tracked cookieless, and who may identify them
 - `overview` (`o`) - Show analytics dashboard overview
 - `top` - Show breakdown by dimension: pages, referrers, browsers, os, devices, countries, regions, cities, channels, events, languages, utm_source, utm_medium, utm_campaign
+- `outbound` - Show the outbound links visitors clicked (outbound_click events)
+- `downloads` - Show the files visitors downloaded (file_download events)
+- `not-found` - Show pages visitors could not find: 404s Temps answered and not_found events
 - `funnels` - Show funnel conversion metrics for all funnels
 - `performance` (`speed`) - Show real-user Web Vitals and optional dimension breakdowns
 - `ai-agents` - Show AI crawler / provider breakdown (web /analytics/ai-agents)
@@ -3518,6 +4542,7 @@ View project analytics
 - `api-query` - Run a typed multi-dimensional API traffic aggregation
 - `api-summary` - Show an AI-generated summary of API traffic from /api-analytics/summary (requires AI Assistance to be configured and enabled on the project)
 - `enrich` - Attach identity or attributes to a visitor (merges into custom_data; a null value removes a key)
+- `identify` - Label a visitor with your app's user id, as your backend would (browser identify cannot replace it)
 
 ### `analytics keys`
 
@@ -3525,11 +4550,23 @@ Manage analytics ingest keys (pa_...) for apps Temps does not deploy
 
 **Subcommands:**
 
+- `get` - Show one analytics ingest key
 - `list` (`ls`) - List analytics ingest keys for a project
 - `create` (`add`) - Mint a new analytics ingest key
 - `update` - Update an ingest key's label, origin allowlist, or rate limit
 - `rotate` - Replace an ingest key value, keeping the same row and scope
 - `revoke` - Revoke (deactivate) an analytics ingest key
+
+#### `analytics keys get <key-id>`
+
+Show one analytics ingest key
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
+| `--json` | Output in JSON format | - | No |
 
 #### `analytics keys list` (alias: `ls`)
 
@@ -3540,6 +4577,8 @@ List analytics ingest keys for a project
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <project>` | Project slug or ID | - | No |
+| `--page <n>` | Page number (default: 1) | - | No |
+| `--page-size <n>` | Items per page (default: 20, max: 100) | - | No |
 | `--json` | Output in JSON format | - | No |
 
 #### `analytics keys create` (alias: `add`)
@@ -3602,6 +4641,129 @@ Revoke (deactivate) an analytics ingest key
 | `-f, --force` | Skip confirmation | - | No |
 | `-y, --yes` | Skip confirmation (alias for --force) | - | No |
 
+### `analytics conversions` (alias: `goals`)
+
+Conversion goals: events or pages that count as success
+
+**Subcommands:**
+
+- `list` - List conversions with visitors, rate and revenue in a period
+- `create` - Define a conversion
+- `update` - Replace a conversion's definition
+- `delete` - Delete a conversion (recorded events are kept)
+- `breakdown` - Where the visitors who converted came from
+
+#### `analytics conversions list`
+
+List conversions with visitors, rate and revenue in a period
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug or ID | - | No |
+| `--period <period>` | Time period: today, <n>h, <n>d, <n>m (e.g. 7d, 30d, 3m) | `30d` | No |
+| `--json` | Output in JSON format | - | No |
+| `--environment-id <n>` | Only this environment of the project (an ID) | - | No |
+
+#### `analytics conversions create`
+
+Define a conversion
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug or ID | - | No |
+| `-n, --name <name>` | Name shown in reports, e.g. Signup | - | No |
+| `--event <name>` | Count this event, e.g. signup | - | No |
+| `--page <path>` | Count visits to this path; * matches anything, e.g. /docs/* | - | No |
+| `--property <key=value>` | Only events whose property has this value, e.g. plan=pro | - | No |
+| `--revenue-property <key>` | Event property holding the amount, e.g. amount | - | No |
+| `--currency <code>` | ISO 4217 currency of the amount, e.g. EUR | - | No |
+| `--json` | Output in JSON format | - | No |
+
+#### `analytics conversions update`
+
+Replace a conversion's definition
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug or ID | - | No |
+| `--goal-id <id>` | Conversion ID (see list) | - | Yes |
+| `-n, --name <name>` | Name shown in reports, e.g. Signup | - | No |
+| `--event <name>` | Count this event, e.g. signup | - | No |
+| `--page <path>` | Count visits to this path; * matches anything, e.g. /docs/* | - | No |
+| `--property <key=value>` | Only events whose property has this value, e.g. plan=pro | - | No |
+| `--revenue-property <key>` | Event property holding the amount, e.g. amount | - | No |
+| `--currency <code>` | ISO 4217 currency of the amount, e.g. EUR | - | No |
+| `--json` | Output in JSON format | - | No |
+
+#### `analytics conversions delete`
+
+Delete a conversion (recorded events are kept)
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug or ID | - | No |
+| `--goal-id <id>` | Conversion ID (see list) | - | Yes |
+| `-f, --force` | Skip confirmation | - | No |
+| `-y, --yes` | Skip confirmation (alias for --force) | - | No |
+
+#### `analytics conversions breakdown`
+
+Where the visitors who converted came from
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug or ID | - | No |
+| `--goal-id <id>` | Conversion ID (see list) | - | Yes |
+| `--by <dimension>` | One of channel, referrer, utm_source, utm_medium, utm_campaign, page, country, device_type, browser, operating_system | `channel` | No |
+| `--period <period>` | Time period: today, <n>h, <n>d, <n>m (e.g. 7d, 30d, 3m) | `30d` | No |
+| `--limit <n>` | Rows (default: 10, max: 100) | - | No |
+| `--json` | Output in JSON format | - | No |
+| `--environment-id <n>` | Only this environment of the project (an ID) | - | No |
+
+### `analytics identity`
+
+Whether visitors are recognised by a stored id or tracked cookieless, and who may identify them
+
+**Subcommands:**
+
+- `show` - Show the identity mode, whether browser identify is accepted, and what they change
+- `set` - Switch between persistent and cookieless tracking, or accept/refuse browser identify
+
+#### `analytics identity show`
+
+Show the identity mode, whether browser identify is accepted, and what they change
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug or ID | - | No |
+| `--json` | Output in JSON format | - | No |
+
+#### `analytics identity set`
+
+Switch between persistent and cookieless tracking, or accept/refuse browser identify
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug or ID | - | No |
+| `--mode <mode>` | One of persistent, cookieless | - | No |
+| `--browser-identify <accept\|refuse>` | Whether identify() from the browser is applied; refuse leaves identify to the app's backend | - | No |
+| `-y, --yes` | Skip confirmation | - | No |
+| `--json` | Output in JSON format | - | No |
+
 ### `analytics overview` (alias: `o`)
 
 Show analytics dashboard overview
@@ -3613,8 +4775,10 @@ Show analytics dashboard overview
 | `-p, --project <project>` | Project slug or ID | - | No |
 | `--period <period>` | Time period: today, <n>h, <n>d, <n>m (e.g. 1h, 6h, 48h, 7d, 30d, 3m) | `24h` | No |
 | `--json` | Output in JSON format | - | No |
+| `--environment-id <n>` | Only this environment of the project (an ID) | - | No |
+| `--deployment-id <n>` | Only this deployment (an ID) | - | No |
 
-### `analytics top`
+### `analytics top <dimension>`
 
 Show breakdown by dimension: pages, referrers, browsers, os, devices, countries, regions, cities, channels, events, languages, utm_source, utm_medium, utm_campaign
 
@@ -3626,6 +4790,58 @@ Show breakdown by dimension: pages, referrers, browsers, os, devices, countries,
 | `--period <period>` | Time period: today, <n>h, <n>d, <n>m (e.g. 1h, 6h, 48h, 7d, 30d, 3m) | `24h` | No |
 | `--limit <n>` | Number of results (default: 20, max: 100) | - | No |
 | `--json` | Output in JSON format | - | No |
+| `--environment-id <n>` | Only this environment of the project (an ID) | - | No |
+| `--deployment-id <n>` | Only this deployment (an ID) | - | No |
+| `--filter-browser <value>` | Only visitors on this browser | - | No |
+| `--filter-channel <value>` | Only visitors from this channel (e.g. Organic Search) | - | No |
+| `--filter-country <value>` | Only visitors from this country | - | No |
+| `--filter-os <value>` | Only visitors on this operating system | - | No |
+| `--filter-referrer <value>` | Only visitors from this referrer | - | No |
+| `--filter-region <value>` | Only visitors from this region | - | No |
+| `--include-crawlers` | Count crawler traffic too | - | No |
+| `--no-include-crawlers` | Set include_crawlers to false | - | No |
+
+### `analytics outbound`
+
+Show the outbound links visitors clicked (outbound_click events)
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug or ID | - | No |
+| `--period <period>` | Time period: today, <n>h, <n>d, <n>m (e.g. 1h, 6h, 48h, 7d, 30d, 3m) | `7d` | No |
+| `--limit <n>` | Number of results (default: 20, max: 100) | - | No |
+| `--json` | Output in JSON format | - | No |
+| `--environment-id <n>` | Only this environment of the project (an ID) | - | No |
+
+### `analytics downloads`
+
+Show the files visitors downloaded (file_download events)
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug or ID | - | No |
+| `--period <period>` | Time period: today, <n>h, <n>d, <n>m (e.g. 1h, 6h, 48h, 7d, 30d, 3m) | `7d` | No |
+| `--limit <n>` | Number of results (default: 20, max: 100) | - | No |
+| `--json` | Output in JSON format | - | No |
+| `--environment-id <n>` | Only this environment of the project (an ID) | - | No |
+
+### `analytics not-found`
+
+Show pages visitors could not find: 404s Temps answered and not_found events
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug or ID | - | No |
+| `--period <period>` | Time period: today, <n>h, <n>d, <n>m (e.g. 1h, 6h, 48h, 7d, 30d, 3m) | `7d` | No |
+| `--limit <n>` | Number of results (default: 20, max: 100) | - | No |
+| `--json` | Output in JSON format | - | No |
+| `--environment-id <n>` | Only this environment of the project (an ID) | - | No |
 
 ### `analytics funnels`
 
@@ -3638,6 +4854,8 @@ Show funnel conversion metrics for all funnels
 | `-p, --project <project>` | Project slug or ID | - | No |
 | `--period <period>` | Time period: today, <n>h, <n>d, <n>m (e.g. 1h, 6h, 48h, 7d, 30d, 3m) | `7d` | No |
 | `--json` | Output in JSON format | - | No |
+| `--environment-id <n>` | Only this environment of the project (an ID) | - | No |
+| `--country-code <value>` | Only visitors from this country (ISO code, e.g. DE) | - | No |
 
 ### `analytics performance` (alias: `speed`)
 
@@ -3678,6 +4896,7 @@ Show AI crawler / provider breakdown (web /analytics/ai-agents)
 | `--group-by <mode>` | Group rows by "agent" (default) or "provider" | `agent` | No |
 | `--path <path>` | Restrict to one URL path (e.g. /docs) | - | No |
 | `--json` | Output in JSON format | - | No |
+| `--environment-id <n>` | Only this environment of the project (an ID) | - | No |
 
 ### `analytics ai-pages`
 
@@ -3693,8 +4912,9 @@ Show pages crawled by AI agents, with distinct-agent counts
 | `--path <path>` | Restrict to one URL path (returns just that row) | - | No |
 | `--with-agents` | Also fetch and render the per-agent split for each page (slower) | - | No |
 | `--json` | Output in JSON format | - | No |
+| `--environment-id <n>` | Only this environment of the project (an ID) | - | No |
 
-### `analytics ai-page`
+### `analytics ai-page <path>`
 
 Show which agents/providers crawled a single page (e.g. /docs)
 
@@ -3707,6 +4927,7 @@ Show which agents/providers crawled a single page (e.g. /docs)
 | `--limit <n>` | Number of rows to fetch (default: 50, max: 100) | - | No |
 | `--group-by <mode>` | Group rows by "agent" (default) or "provider" | `agent` | No |
 | `--json` | Output in JSON format | - | No |
+| `--environment-id <n>` | Only this environment of the project (an ID) | - | No |
 
 ### `analytics api-overview`
 
@@ -3757,7 +4978,7 @@ Show top API callers by client IP from /api-analytics/callers
 | `--include-synthetic` | Include Temps status-monitor checks | - | No |
 | `--json` | Output in JSON format | - | No |
 
-### `analytics api-ip`
+### `analytics api-ip <ip>`
 
 Show routes called by one client IP with latency and error analytics
 
@@ -3775,7 +4996,7 @@ Show routes called by one client IP with latency and error analytics
 | `--include-synthetic` | Include Temps status-monitor checks | - | No |
 | `--json` | Output in JSON format | - | No |
 
-### `analytics api-path`
+### `analytics api-path <path>`
 
 Show client IPs calling one path with latency and error analytics
 
@@ -3825,9 +5046,10 @@ Show an AI-generated summary of API traffic from /api-analytics/summary (require
 | `-p, --project <project>` | Project slug or ID | - | No |
 | `--environment-id <id>` | Restrict traffic to one environment ID | - | No |
 | `--period <period>` | Time period: today, <n>h, <n>d, <n>m (e.g. 1h, 6h, 48h, 7d, 30d, 3m) | `24h` | No |
+| `--refresh` | Generate a fresh summary instead of the cached one | - | No |
 | `--json` | Output in JSON format | - | No |
 
-### `analytics enrich`
+### `analytics enrich <visitor-id>`
 
 Attach identity or attributes to a visitor (merges into custom_data; a null value removes a key)
 
@@ -3841,46 +5063,63 @@ Attach identity or attributes to a visitor (merges into custom_data; a null valu
 | `--unset <key>` | Remove one top-level key (repeatable; sends null) | `` | No |
 | `--json` | Output in JSON format | - | No |
 
+### `analytics identify <visitor-id>`
+
+Label a visitor with your app's user id, as your backend would (browser identify cannot replace it)
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug or ID | - | No |
+| `--user-id <id>` | Your app's id for this person (at most 256 characters) | - | Yes |
+| `-d, --data <json>` | Traits as a JSON object, e.g. `'{"plan":"pro"}'` | - | No |
+| `--set <key=value>` | Set one trait to a string value (repeatable) | `` | No |
+| `--unset <key>` | Remove one trait (repeatable; sends null) | `` | No |
+| `--json` | Output in JSON format | - | No |
+
 ## `plugin`
 
-Create, install, update and build TypeScript plugins
+Add a plugin from its image, approve its updates and manage its permissions; create TypeScript plugins
 
 **Subcommands:**
 
-- `install` - Install a GitHub TypeScript plugin on the configured Temps server; the server uses its host Git credentials and Docker
-- `update` - Rebuild an installed GitHub plugin from its stored source; keep the current plugin if the update fails
+- `add` - Deploy a plugin's image as a service and add it as a plugin, in one step; for a plugin that is already added, deploy the image as an update that waits for approval. The image comes from a registry (--image), from your Docker (--local-image) or from a Dockerfile built here (--build)
 - `grants` - Inspect or replace a plugin's host API permissions and AI limits
+- `services` - List the plugins, the service each runs as and whether it is running; also lists plugins that no longer run, with the reason
+- `reserve-service` - Set a service aside for a plugin before its image is first deployed, so the service's deployment token opens nothing from the plugin's first start on; temps plugin add does this itself
+- `release-service` - Give back a service that was set aside for a plugin and did not become one, for example after its image failed to deploy; its deployment tokens work again. A service that runs a plugin is given back with temps plugin remove
+- `add-service` - Make a deployed service a plugin; it starts with no permissions
+- `remove` - Remove a plugin and revoke its permissions; its service and the files it stored are kept
+- `update` - Show the build a plugin is pinned to and the update that waits for approval, with what it asks for
+- `approve-update` - Approve the update of a plugin that waits; an update is never applied without this, and it allows no new permissions
+- `disable` - Cut a plugin off from Temps at once: no requests, no events, no calls from it; its service, permissions and approved build are kept
+- `enable` - Let a disabled plugin connect again, with the permissions it had
+- `limits` - Show the memory and CPU a plugin's container is limited to: the limits of its service
 - `dev` - Run a plugin with a local simulated host, UI preview, and events (no Temps server)
 - `init` - Create a TypeScript plugin project
 - `build` - Build every platform selected in package.json; --all selects all six supported targets
 - `publish` - Build, publish native npm packages, verify ownership and submit for review; resumes interrupted releases
 
-### `plugin install`
+### `plugin add`
 
-Install a GitHub TypeScript plugin on the configured Temps server; the server uses its host Git credentials and Docker
-
-**Options:**
-
-| Flag | Description | Default | Required |
-|------|-------------|---------|----------|
-| `--path <path>` | Plugin subdirectory containing package.json and bun.lock (default: repository root) | - | No |
-| `--name <name>` | Advanced: require this plugin name (otherwise auto-detected) | - | No |
-| `--ref <ref>` | Advanced: branch, tag, or commit (otherwise repository default branch) | - | No |
-| `-y, --yes` | Trust the repository and allow installation without prompting | - | No |
-| `--grant <permissions...>` | Explicitly approve declared host permissions (default: none); e.g. ai_generate projects_read | - | No |
-| `--ai-daily-calls <count>` | Maximum AI attempts per day (0 pauses usage; default: 100) | - | No |
-| `--ai-max-tokens <count>` | Maximum output tokens per AI call (1–4096; default: 1024) | - | No |
-
-### `plugin update`
-
-Rebuild an installed GitHub plugin from its stored source; keep the current plugin if the update fails
+Deploy a plugin's image as a service and add it as a plugin, in one step; for a plugin that is already added, deploy the image as an update that waits for approval. The image comes from a registry (--image), from your Docker (--local-image) or from a Dockerfile built here (--build)
 
 **Options:**
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--ref <ref>` | Use a different branch, tag, or commit | - | No |
-| `-y, --yes` | Trust the update without prompting | - | No |
+| `--image <image>` | Image of the plugin in a registry the server pulls from, by digest or tag (e.g. registry.example.com/acme/reports:1.2.0) | - | No |
+| `--local-image <image>` | Image of the plugin in your Docker; it is uploaded to the server, no registry needed | - | No |
+| `--build` | Build the plugin's Dockerfile here, then upload the image to the server | - | No |
+| `--dockerfile <path>` | Dockerfile that --build builds (default: Dockerfile in the context) | - | No |
+| `--context <path>` | Directory that --build builds from (default: the current directory) | - | No |
+| `-p, --project <project>` | Slug or id of an existing service to deploy the image to; without it a new service is created | - | No |
+| `--name <name>` | Name of the service to create (default: taken from the image, or from the directory that is built) | - | No |
+| `-e, --environment <env>` | Environment name | `production` | No |
+| `--port <port>` | Port the plugin listens on, for a service that is created | `8080` | No |
+| `--health-check-path <path>` | Path the deployment is checked on; a plugin answers /health unless its manifest says otherwise | `/health` | No |
+| `--timeout <seconds>` | Seconds to wait for the deployment to be live | `300` | No |
 
 ### `plugin grants`
 
@@ -3888,14 +5127,14 @@ Inspect or replace a plugin's host API permissions and AI limits
 
 **Subcommands:**
 
-- `get` - Show current grants, actor identity, and AI availability
+- `get` - Show what a plugin asks for, what it is allowed, and what it can reach
 - `set` - Replace all host grants; --clear revokes all permissions immediately
 
-#### `plugin grants get`
+#### `plugin grants get <name>`
 
-Show current grants, actor identity, and AI availability
+Show what a plugin asks for, what it is allowed, and what it can reach
 
-#### `plugin grants set`
+#### `plugin grants set <name>`
 
 Replace all host grants; --clear revokes all permissions immediately
 
@@ -3906,9 +5145,91 @@ Replace all host grants; --clear revokes all permissions immediately
 | `--grant <permissions...>` | Complete list of permissions to grant | - | No |
 | `--ai-daily-calls <count>` | Daily AI call limit (0–10000) | - | No |
 | `--ai-max-tokens <count>` | Maximum AI output tokens per call (1–4096) | - | No |
+| `--write <areas...>` | With api_write: what may change (projects, environments, deployments). Omitted: nothing | - | No |
+| `--write-project <ids...>` | With api_write: the only services that may change. Omitted: every service | - | No |
 | `--clear` | Revoke all host permissions | - | No |
 
-### `plugin dev`
+### `plugin services`
+
+List the plugins, the service each runs as and whether it is running; also lists plugins that no longer run, with the reason
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--page <page>` | Page of the list to show (default: 1) | - | No |
+| `--page-size <size>` | Plugins per page, at most 100 (default: 20) | - | No |
+| `--name <name>` | Only the plugin with this name | - | No |
+
+### `plugin reserve-service`
+
+Set a service aside for a plugin before its image is first deployed, so the service's deployment token opens nothing from the plugin's first start on; temps plugin add does this itself
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--project <id>` | Id of the service the plugin will run as | - | Yes |
+
+### `plugin release-service`
+
+Give back a service that was set aside for a plugin and did not become one, for example after its image failed to deploy; its deployment tokens work again. A service that runs a plugin is given back with temps plugin remove
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--project <id>` | Id of the service to give back | - | Yes |
+
+### `plugin add-service`
+
+Make a deployed service a plugin; it starts with no permissions
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--project <id>` | Id of the service the plugin runs as | - | Yes |
+| `--environment <id>` | Id of the environment whose deployment is the plugin | - | Yes |
+
+### `plugin remove <name>`
+
+Remove a plugin and revoke its permissions; its service and the files it stored are kept
+
+### `plugin update <name>`
+
+Show the build a plugin is pinned to and the update that waits for approval, with what it asks for
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output as JSON | - | No |
+
+### `plugin approve-update <name>`
+
+Approve the update of a plugin that waits; an update is never applied without this, and it allows no new permissions
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--deployment <id>` | Id of the deployment you reviewed, as shown by temps plugin update | - | Yes |
+| `--review <review>` | The review you were shown by temps plugin update: it names the build and what it asks for | - | Yes |
+
+### `plugin disable <name>`
+
+Cut a plugin off from Temps at once: no requests, no events, no calls from it; its service, permissions and approved build are kept
+
+### `plugin enable <name>`
+
+Let a disabled plugin connect again, with the permissions it had
+
+### `plugin limits <name>`
+
+Show the memory and CPU a plugin's container is limited to: the limits of its service
+
+### `plugin dev [binary] [args...]`
 
 Run a plugin with a local simulated host, UI preview, and events (no Temps server)
 
@@ -3959,7 +5280,7 @@ Show the last 200 redacted simulator records
 | `--session <name>` | Running session | - | No |
 | `--json` | Machine-readable output | - | No |
 
-#### `plugin dev emit`
+#### `plugin dev emit [type]`
 
 Deliver an event; sent does not mean handler completed
 
@@ -3999,7 +5320,7 @@ Replace all grants or revoke all with --clear
 | `--grant <permission...>` | Complete replacement grant set | - | No |
 | `--clear` | Revoke every grant | - | No |
 
-### `plugin init`
+### `plugin init <directory>`
 
 Create a TypeScript plugin project
 

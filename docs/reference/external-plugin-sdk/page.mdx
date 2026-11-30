@@ -27,7 +27,7 @@ Use `temps-plugin-sdk` to authenticate external plugin routes and call the Temps
 
 ## Security model {{ anchor: true, id: 'security-model' }}
 
-An external plugin runs as a separate process. Temps reaches it through a private Unix socket and mounts its routes at:
+An external plugin runs as an ordinary Temps service. The preferred way to add one is from its image: `temps plugin add --image <image>` creates the service, deploys the image the way `temps deploy:image` does and adds it as a plugin, and the same command with a new image deploys an update that waits for approval. `temps plugin add --build` and `temps plugin add --local-image <image>` do the same with an image built or kept on your machine, without a registry. In the console, **Settings → Plugins → Add plugin** takes an image and does it in one step, or adds a service that is already deployed, from an image or from a repository. Temps records the content each image resolved to and shows it with the image, so a tag moved to other content is visible, and it never changes a plugin that is already running. Temps never runs plugin code itself. It connects to the service's running deployment over the network and mounts its routes at:
 
 ```text
 /api/x/{plugin-name}/*
@@ -38,23 +38,49 @@ For every proxied request, Temps:
 1. Authenticates the browser session, API key, or CLI token.
 2. Resolves the caller's effective permissions.
 3. Removes the original `Cookie`, `Authorization`, `Proxy-Authorization`, and caller-supplied `x-temps-*` headers.
-4. Adds a signed caller assertion for the target plugin process.
+4. Adds a signed caller assertion for the target plugin.
 5. Lets the SDK verify that assertion before the plugin router runs.
 
-Temps also authenticates the internal WebSocket channel and event-delivery
-endpoint with the process-specific secret. Socket permissions limit access to
-the host process user, and an unauthenticated connection cannot consume the
-single accepted channel slot.
+Temps and the plugin recognise each other with a secret that belongs to one
+deployment. Temps gives it to that deployment's containers as
+`TEMPS_PLUGIN_SECRET` and derives it again, from its own encryption key and
+the deployment's id, when it attaches. Nothing is exchanged, and another
+deployment of the same service, such as an update that waits for approval,
+holds a different one. Temps reads the manifest with an authenticated
+`GET /_temps/plugin/hello`, then opens the platform channel to the same
+address; the internal channel and event-delivery endpoint require the same
+secret.
 
 The result is an important request boundary: plugin handlers consume a
 verified caller object instead of parsing identity headers themselves.
 
-Installed plugins are nevertheless fully trusted host code. They currently
-run as the Temps operating-system user and are not sandboxed from the instance
-filesystem or sibling processes. Per-process secrets and manifest capabilities
-prevent accidental request-authority widening; they do not contain a malicious
-plugin binary. Untrusted plugins require a separate UID, container, or
-equivalent sandbox with plugin-scoped storage and credentials.
+What contains the plugin is the deployment it runs as: a hardened container
+with its own storage and limits, like any other service. A plugin is never
+given the control-plane database or the instance data directory. Its own files
+go in the service's volume (`TEMPS_PLUGIN_DATA_DIR`, `/data` by default) or a
+database linked to the service. Everything else goes through the platform API
+with the permissions an administrator granted; a newly added plugin has none.
+
+The deployment token every service receives in `TEMPS_API_TOKEN` is not a way
+around that. While a service is a plugin, the API refuses its deployment
+tokens: a plugin has no platform key-value or blob storage through that token
+and cannot call the API as its deployment. The token works again when the
+plugin is removed and the service is an ordinary one.
+
+That holds from the plugin's first start. `temps plugin add` and **Add plugin**
+in the console set the service aside for a plugin before they deploy the image
+to it, and the API refuses the tokens of a service that is set aside. When you
+deploy a service yourself and add it afterwards, set it aside first with
+`temps plugin reserve-service --project <id>`; otherwise its token works until
+the service is added. A service stays set aside until its plugin is removed,
+the service is deleted, or you give it back with
+`temps plugin release-service --project <id>`, which is what to do when the
+plugin was not added in the end.
+
+A plugin that an earlier version of Temps installed as an executable no longer
+runs. **Settings → Plugins** lists it with the reason until an administrator
+removes the entry; its files are kept. Deploy it as a service and add that
+service instead.
 
 ```mermaid
 sequenceDiagram
@@ -67,7 +93,7 @@ sequenceDiagram
     Client->>Temps: Request with session or API key
     Temps->>Temps: Authenticate and resolve permissions
     Temps->>SDK: Sanitized request + signed caller assertion
-    SDK->>SDK: Verify target process secret
+    SDK->>SDK: Verify the plugin's secret
     SDK->>Handler: AuthenticatedCaller
     Handler->>API: PlatformApi bound to caller
     API->>API: Run normal permission guard
@@ -90,9 +116,9 @@ After this boundary, Temps authenticates once and the SDK exposes the verified r
 | A role name could be mistaken for the caller's full authority | The resolved permission set preserves API-key narrowing |
 | Background work could look up a credential by user ID | Background work owns the exact initiating `PlatformApi` |
 | Platform mutations needed parallel integration code | Typed calls reuse existing platform HTTP handlers and permission guards |
-| One shared proxy secret covered every plugin process | Every plugin process has its own secret delivered outside argv and environment variables |
-| Plugins received database and host values by default | Privileged launch values are declared independently and disabled by default |
-| An old binary failed after partial startup | A versioned staged handshake returns an actionable incompatibility error |
+| One shared proxy secret covered every plugin | Every deployment of a plugin has its own secret, which only Temps can compute |
+| Plugins received database and host values by default | A plugin is never given the control-plane database or the instance data directory |
+| An old binary failed after partial startup | A versioned hello returns an actionable incompatibility error |
 | Plugins could guess public scheme, host, or port | `mount_url()` uses the host's configured public origin |
 
 ---
@@ -229,23 +255,69 @@ Capabilities describe the maximum class of calls a plugin intends to make. They 
 
 Declare only what the plugin needs. A plugin that only lists projects should request `ApiRead`, not `ApiWrite`.
 
-Database and host-data access are separate privileged launch disclosures, not
-ordinary API capabilities:
+A plugin is pinned to the build an administrator approved. Deploying a new build of the plugin's service does not update the plugin: Temps stays disconnected from the new build, shows the administrator what it asks for beyond the approved one, and attaches only after they approve exactly that deployment. Approving allows nothing new; permissions a new version asks for stay off until they are chosen. Plan releases accordingly: a new version reaches users when an administrator approves it, and a version that needs a new permission must work, or explain itself, without it.
 
-```rust
-let manifest = PluginManifest::builder("trusted-maintenance-plugin", "1.0.0")
-    .requires_db(true)
-    .requires_host_data_access(true)
-    .build();
+An administrator can disable a plugin at any moment. Temps then closes the plugin's channel and sends it no request and no event until it is enabled again; the service keeps running, so the plugin sees its calls to Temps fail and should keep working on its own data, or wait, instead of exiting. The plugin's container runs with the memory and CPU limits of its service, which the administrator sets and sees next to the plugin. Every change a plugin makes through the platform API is recorded in the audit log with the plugin and the user it acted for.
+
+An administrator who allows a plugin to change things also chooses how far that reaches: which areas (services, environments, deployments) and, optionally, which services. Until an area is chosen, every change is refused. A call outside the chosen areas or services fails with a permission error that says what was outside; handle it as you handle a denied permission. A plugin limited to some services cannot create a service, and a call on a collection must name `project_id` in its body.
+
+A plugin cannot ask for the control-plane database or the instance data
+directory. A manifest that sets `requires_db(true)` or
+`requires_host_data_access(true)` is refused, by the SDK when the plugin
+starts and by Temps when the service is added, with an explanation. Keep the
+plugin's own data in the service's volume or in a database linked to the
+service, and use caller-scoped API operations for everything else.
+
+---
+
+## Publish events for chat watches {{ anchor: true, id: 'agent-watches' }}
+
+A plugin advertises watchable events in the startup manifest with `PluginManifestBuilder::published_event`. Each declaration names an event, describes its scalar attributes, and lists the fields an agent can match. The first filterable field identifies the resource whose access the plugin checks.
+
+```json
+{
+  "type": "build.finished.v1",
+  "title": "Build finished",
+  "attributes_schema": {
+    "type": "object",
+    "properties": {
+      "project_id": { "type": "integer", "title": "Project ID" },
+      "success": { "type": "boolean", "title": "Successful" },
+      "build_id": { "type": "integer" }
+    },
+    "required": ["project_id", "success", "build_id"]
+  },
+  "filterable": ["project_id", "success"]
+}
 ```
 
-`requires_db(true)` exposes the control-plane database URL.
-`requires_host_data_access(true)` exposes the instance data root, which may
-contain encryption and authentication keys. The flags minimize supplied data
-and disclose intent; they are not sandbox enforcement under the current
-shared-UID runtime. Use caller-scoped API operations for normal plugins, and
-enable these settings only for audited binaries that cannot function through
-the SDK boundary.
+On this declaration, `{"project_id":42,"success":false}` watches failed builds in one project. Temps validates identifiers, types and allowed filter fields. The authenticated console proxy calls the plugin's `GET /watch-subjects?source=build.finished.v1&subject=42` at creation and again on delivery. Look up the resource with the verified caller's current permissions and return `{"allowed":true,"label":"Project 42"}` for an allowed scope. Return a denial for a missing or inaccessible scope.
+
+Record an outbox row with the original Unix timestamp in milliseconds and a stable event ID in the same transaction as the underlying change. Call `ctx.temps().publish_watch_event(...)` with the declaration's type in `source`, the resource key in `subject`, and the typed `attributes`. Carry the host-asserted `x-temps-chat-id` from an authenticated originating tool call in `origin_chat_id` so an agent's own writes do not wake it. Remove the outbox row after the host acknowledges it. Matching, deduplication, active installation consent, conversation permissions and the notify/wake choice are enforced by Temps.
+
+On a confirmed Chat write, the host supplies the originating conversation’s display title in `x-temps-agent-name`, or `Temps Chat <id>` for an untitled conversation. Read the header bytes as UTF-8. Use `x-temps-chat-id` as the stable conversation ID across title changes. The proxy strips caller-supplied copies of both headers.
+
+Ask the agent in the conversation to watch a named resource and describe what it should do when that resource changes. The agent discovers the available sources and resolves the resource with its authorized read tools. A new watch wakes the chat by default and follows the original request using the chat’s model and permissions. Ask for notification only to record the event without a model turn. Open **Watches** in the chat header to inspect, pause, resume or remove a watch. Watches use the approving session and plugin revision. When a local file update replaces the plugin identity, approve AI access for the new revision and recreate the watches you need.
+
+## The plugin's page {{ anchor: true, id: 'plugin-page' }}
+
+The console shows what a plugin serves at `/ui/` in a frame. The page is the plugin's, not the console's: it runs with an origin of its own, so it cannot reach the console's window or storage and its requests carry no session cookie. It can act as the person who opened it only in the plugin itself.
+
+The console opens the page below a ticket that stands in for that person's session, for this plugin only:
+
+```text
+/api/x/{plugin-name}/~{ticket}/ui/
+```
+
+Temps takes the ticket out before the request reaches the plugin, so the plugin is asked for `/ui/` and receives the same verified caller as for any other request. For the page this means:
+
+- **Use relative URLs** for assets and for calls to the plugin's own routes (`./assets/app.js`, `../api/items` from `/ui/`). They stay below the ticket. An absolute path such as `/api/x/example-plugin/api/items` leaves it and is answered `401`.
+- **Keep state in the plugin, not in the browser.** A page with an origin of its own has no cookies, `localStorage`, `sessionStorage` or `IndexedDB`.
+- **Report the route to the console.** Post `{ type: 'temps:route', path: 'app/21' }` to `window.parent` when the route changes, and listen for `{ type: 'temps:navigate', path }` for back and forward. The page is first opened at `#/{path}`, which a hash router picks up when it starts. The console cannot read the frame's address, so a page that posts nothing keeps the console's address at the plugin's root.
+- **Do not serve a route whose first segment starts with `~`.** That segment is the ticket's place.
+- **Opening the page's address in a tab of its own** is isolated the same way (Temps sends `Content-Security-Policy: sandbox` with everything a plugin answers) and gets no ticket, so its calls are not signed in. Open plugin pages from the console.
+
+A ticket lasts twelve hours and ends when the session it was opened from does; opening the page again gives a new one. The console also asks for a new one an hour before it runs out, which loads the page again: a page left open is reloaded about every eleven hours, so keep what must survive that in the plugin, not in the page.
 
 ---
 
@@ -262,6 +334,8 @@ let manifest = PluginManifest::builder("example-plugin", "1.0.0")
 The path is relative to the plugin mount and matches by prefix. A public path bypasses Temps user authentication and is reachable by anyone who can reach the instance. The handler must validate its own credential before doing work.
 
 Public requests have no platform user to delegate. `api_as_caller` is therefore unavailable for them.
+
+An HTML page served on a public path is isolated like the plugin's own page and has no ticket. To call the plugin's public routes from it, the plugin answers those routes with its own `Access-Control-Allow-Origin` header.
 
 ---
 
@@ -295,14 +369,12 @@ Treat these errors separately when presenting them to an operator:
 
 SDK response types are projections of the platform's public OpenAPI models. Required fields are verified by the conformance test, while optional fields allow compatible additions across releases.
 
-External plugins are separate binaries and must be rebuilt when adopting a breaking SDK protocol change. Keep the plugin SDK revision aligned with the Temps version used to build and test the plugin.
+External plugins are separate services and must be rebuilt and redeployed when adopting a breaking SDK protocol change. Keep the plugin SDK revision aligned with the Temps version used to build and test the plugin.
 
-Temps uses a versioned, staged startup handshake. A single plugin process first
-publishes its manifest, then Temps sends typed launch configuration over the
-process's protected stdin. Database credentials and the request-assertion
-secret never appear in command-line arguments, and there is no second binary
-execution between inspection and startup. A legacy binary or protocol mismatch
-is rejected with an explicit rebuild instruction.
+The hello response carries a protocol version. A service that does not answer
+the hello is not a plugin and is refused with that reason; a protocol mismatch
+is rejected with an explicit rebuild instruction. A service that was not given
+its secret by this instance refuses Temps, and the refusal says to redeploy.
 
 For a host-local image built by an explicitly trusted plugin, set
 `claim_local: true` through the typed deploy-image operation. Temps inspects the

@@ -5,21 +5,24 @@ import type { Command } from 'commander'
 import { requireAuth } from '../../config/store.js'
 import { setupClient, client, getErrorMessage } from '../../lib/api-client.js'
 import {
-  listUsers,
+  assignRole,
   createUser,
   deleteUser,
-  restoreUser,
-  resetUserPassword,
-  resetUserMfa,
-  assignRole,
-  removeRole,
   getCurrentUser,
+  getUser,
+  listUsers,
+  removeRole,
+  resetUserMfa,
+  resetUserPassword,
+  restoreUser,
 } from '../../api/sdk.gen.js'
+import { endpoint } from '../../lib/endpoint.js'
 import type { RouteUserWithRoles } from '../../api/types.gen.js'
 import { withSpinner } from '../../ui/spinner.js'
 import { printTable, statusBadge, type TableColumn } from '../../ui/table.js'
 import { promptText, promptPassword, promptConfirm, promptSelect } from '../../ui/prompts.js'
 import { newline, header, icons, json, colors, success, info, warning, keyValue } from '../../ui/output.js'
+import { addCredentialSources } from '../../lib/value-source.js'
 
 // Matches crates/temps-entities/src/types.rs's RoleType enum exactly --
 // the backend's FromStr only ever accepts "admin"/"user" and 400s
@@ -33,6 +36,7 @@ interface CreateOptions {
   email?: string
   password?: string
   roles?: string
+  mustChangePassword?: boolean
   yes?: boolean
 }
 
@@ -102,6 +106,12 @@ export function registerUsersCommands(program: Command): void {
     .command('users')
     .description('Manage platform users')
 
+  endpoint(users, getUser, {
+    name: 'get',
+    description: 'Show one platform user',
+    path: { user_id: 'int' },
+  })
+
   users
     .command('list')
     .alias('ls')
@@ -109,7 +119,7 @@ export function registerUsersCommands(program: Command): void {
     .option('--json', 'Output in JSON format')
     .action(listUsersAction)
 
-  users
+  const createCommand = users
     .command('create')
     .alias('add')
     .description('Create a new user')
@@ -117,8 +127,10 @@ export function registerUsersCommands(program: Command): void {
     .option('-e, --email <email>', 'Email address')
     .option('-p, --password <password>', 'Password (if not provided, invite email will be sent)')
     .option('-r, --roles <roles>', 'Comma-separated roles (admin, user)')
+    .option('--must-change-password', 'Make the user choose a new password at first sign-in')
     .option('-y, --yes', 'Skip confirmation prompts (for automation)')
     .action(createUserAction)
+  addCredentialSources(createCommand, [{ flag: 'password', what: 'the password' }])
 
   users
     .command('me')
@@ -154,7 +166,7 @@ export function registerUsersCommands(program: Command): void {
   users
     .command('reset-mfa')
     .description(
-      "Remove another user's MFA (authenticator and recovery codes) after they lost both. The user is signed out of every session and signs in with their password to enroll again",
+      "Remove another user's MFA (authenticator and recovery codes) after they lost both. The user is signed out of every session. Password sign-in is blocked when require_mfa_for_admins applies; arrange SSO access or a temporary policy change before resetting MFA. Otherwise, sign in with a password to enroll again",
     )
     .requiredOption('--id <id>', 'User ID')
     .option('--json', 'Output in JSON format')
@@ -284,6 +296,7 @@ async function createUserAction(options: CreateOptions): Promise<void> {
         email,
         password,
         roles: selectedRoles,
+        ...(options.mustChangePassword && { must_change_password: true }),
       },
     })
     if (error) {
@@ -515,7 +528,6 @@ async function manageRoles(options: RoleOptions): Promise<void> {
         path: { user_id: id },
         body: {
           role_type: options.add!,
-          user_id: id,
         },
       })
       if (error) {

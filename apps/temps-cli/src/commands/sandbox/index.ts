@@ -26,6 +26,18 @@ import {
   resolveProjectIdBySlug,
 } from './workspace-source.js'
 import { shellAction } from './shell.js'
+import { registerSandboxRecordingCommands } from './recording.js'
+import {
+  buildEgressPolicy,
+  buildPreviewAccessBody,
+  describeEgressPolicy,
+  describeEgressRule,
+  describePreviewAccess,
+  wantsEgressChange,
+  wantsPreviewAccessChange,
+  type EgressFlags,
+  type PreviewAccessFlags,
+} from './access.js'
 // Placement shapes (ADR-048) come from the generated client so they cannot
 // drift from the server's schema.
 import type {
@@ -33,9 +45,15 @@ import type {
   NodeEvictionResponse,
   NodeSandboxesResponse,
   PlacementNode,
+  PreviewAccessResponse,
+  SandboxEgressPolicy,
+  SandboxPreviewAccess,
   SandboxPlacementResponse,
   UpdateSandboxPlacementBody,
 } from '../../api/types.gen.js'
+import { addCredentialSources } from '../../lib/value-source.js'
+import { parseIntegerFlag } from '../../lib/command-kit.js'
+import { ValidationError } from '../../utils/errors.js'
 
 // ── Types mirroring /v1/sandbox/* responses ─────────────────────────────────
 
@@ -75,6 +93,12 @@ interface SandboxInner {
   node_id?: number | null
   /** Hosting node name; `control-plane` for control-plane sandboxes. */
   node_name?: string
+  /** Who may open preview URLs (ADR-055 §11). Absent on older servers. */
+  preview_access?: SandboxPreviewAccess
+  /** Client CIDRs allowed to open previews; empty = any. */
+  preview_allowed_cidrs?: string[]
+  /** Outbound network policy. Absent on older servers. */
+  egress_policy?: SandboxEgressPolicy
 }
 
 /** Single-sandbox responses are wrapped: `{ sandbox, routes }`. */
@@ -349,7 +373,7 @@ export function registerSandboxCommands(program: Command): void {
     .command('sandbox')
     .description('Manage standalone sandboxes (/v1/sandbox API)')
 
-  sandbox
+  const createCommand = sandbox
     .command('create')
     .description('Create a new sandbox')
     .option('--image <image>', 'Docker image override (uses platform default when omitted)')
@@ -362,6 +386,11 @@ export function registerSandboxCommands(program: Command): void {
     )
     .option('--cpu-limit <cpu>', 'CPU limit (e.g., 0.5 for half a core)')
     .option('--memory-mb <mb>', 'Memory limit in megabytes')
+    .option('--pids-limit <n>', 'Maximum number of processes (default 512)')
+    .option(
+      '--creation-id <id>',
+      'Your own id for this create (8-64 letters, digits, - or _), to follow its steps with `sandbox get-creation`',
+    )
     .option('--git-url <url>', 'Git repo URL to clone into the work dir')
     .option('--git-rev <revision>', 'Git revision to check out (requires --git-url)')
     .option('--git-depth <n>', 'Shallow clone depth (requires --git-url)')
@@ -398,6 +427,12 @@ export function registerSandboxCommands(program: Command): void {
       'Length of the generated preview password (8..=256, default 24)',
     )
     .option(
+      '--egress-allow <host|cidr[:ports]>',
+      'Restrict outbound traffic to this destination (repeatable; no ports = 80 and 443). IPv6 with ports: [addr/prefix]:port',
+      (val: string, prev: string[]) => (prev ? [...prev, val] : [val]),
+    )
+    .option('--egress-deny-all', 'Allow no outbound traffic at all')
+    .option(
       '--from-snapshot <snap-id>',
       'Create sandbox from a snapshot (mutually exclusive with --image)',
     )
@@ -415,6 +450,7 @@ export function registerSandboxCommands(program: Command): void {
     )
     .option('--json', 'Output as JSON')
     .action(createAction)
+  addCredentialSources(createCommand, [{ flag: 'git-password', what: 'the Git HTTP password or token' }])
 
   sandbox
     .command('list')
@@ -496,7 +532,7 @@ export function registerSandboxCommands(program: Command): void {
 
   sandbox
     .command('show <id>')
-    .description('Show details for a sandbox')
+    .description('Show a sandbox: status, image, node, expiry, preview access and outbound policy')
     .option('--json', 'Output as JSON')
     .action(showAction)
 
@@ -522,7 +558,7 @@ export function registerSandboxCommands(program: Command): void {
     .description('Restart a running sandbox (preserves filesystem)')
     .action(restartAction)
 
-  sandbox
+  const cloneCommand = sandbox
     .command('clone <id>')
     .description('Clone a git repo or extract a tarball into a running sandbox')
     .option('--git-url <url>', 'Git repo URL to clone')
@@ -535,7 +571,9 @@ export function registerSandboxCommands(program: Command): void {
     .option('--git-username <user>', 'HTTP Basic username (pairs with --git-password)')
     .option('--git-password <token>', 'HTTP Basic password/token (injected via GIT_ASKPASS)')
     .option('--tarball-url <url>', 'Tarball URL to download and extract')
+    .option('--strip-git-metadata', 'Remove the .git directory after cloning')
     .action(cloneAction)
+  addCredentialSources(cloneCommand, [{ flag: 'git-password', what: 'the Git HTTP password or token' }])
 
   sandbox
     .command('shell <id>')
@@ -562,7 +600,9 @@ export function registerSandboxCommands(program: Command): void {
 
   sandbox
     .command('exec <id> [args...]')
-    .description('Run a command inside a sandbox. Use `--` to pass flags: `exec ID -- ls -la`')
+    .description(
+      'Run a command inside a sandbox, print its output and exit with its exit code. Put `--` before the command: `exec ID -- ls -la`',
+    )
     .option('--detach', 'Start in background and print a job ID instead of waiting')
     .option('--cwd <path>', 'Working directory inside the sandbox')
     .option(
@@ -574,7 +614,7 @@ export function registerSandboxCommands(program: Command): void {
 
   sandbox
     .command('logs <id> <jobId>')
-    .description('Stream logs from a detached job (SSE)')
+    .description('Print the output of a job started with `exec --detach`, following it until the job ends')
     .action(logsAction)
 
   sandbox
@@ -595,6 +635,41 @@ export function registerSandboxCommands(program: Command): void {
     .option('--length <n>', 'Length of the generated password (8..=256, default 24)')
     .option('--clear', 'Remove the preview password — preview URLs become open again')
     .action(passwordAction)
+
+  sandbox
+    .command('preview-access <id>')
+    .description(
+      'Show or set who may open the preview URLs: Temps login (default), the preview password, or anyone, optionally from listed networks only',
+    )
+    .option(
+      '--access <mode>',
+      "temps_login (alias 'login'), password, or public. 'password' needs a preview password first (`sandbox password`)",
+    )
+    .option(
+      '--allow-ip <ip|cidr>',
+      'Only these client networks may open previews, in every mode (repeatable; replaces the list)',
+      (val: string, prev: string[]) => (prev ? [...prev, val] : [val]),
+    )
+    .option('--any-ip', 'Clear the allow-list: any client address may open previews')
+    .option('--json', 'Output as JSON')
+    .action(previewAccessAction)
+
+  sandbox
+    .command('egress <id>')
+    .description(
+      'Show or set where the sandbox may connect to: the internet, nothing, or only listed hosts and CIDRs. Private, loopback and metadata addresses are always refused',
+    )
+    .option('--internet', 'Remove the restriction')
+    .option('--deny-all', 'Allow no outbound traffic at all')
+    .option(
+      '--allow <host|cidr[:ports]>',
+      'Allow only these destinations (repeatable; replaces the policy; no ports = 80 and 443). IPv6 with ports: [addr/prefix]:port',
+      (val: string, prev: string[]) => (prev ? [...prev, val] : [val]),
+    )
+    .option('--json', 'Output as JSON')
+    .action(egressAction)
+
+  registerSandboxRecordingCommands(sandbox)
 
   // ── Filesystem subgroup ──
   const fs = sandbox.command('fs').description('Filesystem operations inside a sandbox')
@@ -670,6 +745,8 @@ export function registerSandboxCommands(program: Command): void {
 
 interface CreateOptions {
   image?: string
+  pidsLimit?: string
+  creationId?: string
   name?: string
   timeout?: string
   env?: string[]
@@ -693,6 +770,8 @@ interface CreateOptions {
   node?: string
   backend?: string
   allowDocker?: boolean
+  egressAllow?: string[]
+  egressDenyAll?: boolean
   json?: boolean
 }
 
@@ -808,7 +887,16 @@ async function createAction(options: CreateOptions): Promise<void> {
   if (Object.keys(env).length > 0) body.env = env
   if (options.cpuLimit !== undefined) body.cpu_limit = Number(options.cpuLimit)
   if (options.memoryMb !== undefined) body.memory_limit_mb = Number(options.memoryMb)
+  if (options.pidsLimit !== undefined) body.pids_limit = parseIntegerFlag(options.pidsLimit, '--pids-limit', 1)
+  if (options.creationId !== undefined) {
+    if (!/^[A-Za-z0-9_-]{8,64}$/.test(options.creationId)) {
+      throw new ValidationError('--creation-id must be 8 to 64 letters, digits, - or _')
+    }
+    body.creation_id = options.creationId
+  }
   if (options.workspace) body.lifecycle = 'workspace'
+  const egress: EgressFlags = { allow: options.egressAllow, denyAll: options.egressDenyAll }
+  if (wantsEgressChange(egress)) body.egress_policy = buildEgressPolicy(egress)
 
   // A workspace always needs code, so resolve one even when no source flag
   // was passed — that's the whole point of `sandbox create --workspace` in
@@ -852,6 +940,7 @@ async function createAction(options: CreateOptions): Promise<void> {
   const envelope = await withSpinner(
     options.workspace ? 'Creating workspace...' : 'Creating sandbox...',
     () =>
+      // api-coverage: POST /v1/sandboxes
       apiRequest<SandboxResponse>(api, '', {
         method: 'POST',
         body: JSON.stringify(body),
@@ -866,6 +955,7 @@ async function createAction(options: CreateOptions): Promise<void> {
   let newBranchError: string | undefined
   if (options.newBranch) {
     try {
+      // api-coverage: POST /v1/sandboxes/{id}/exec
       const res = await apiRequest<ExecResponse>(
         api,
         `/${encodeURIComponent(sbx.id)}/exec`,
@@ -975,6 +1065,7 @@ async function passwordAction(
 
   if (options.clear) {
     await withSpinner('Clearing preview password...', () =>
+      // api-coverage: DELETE /v1/sandboxes/{id}/preview-password
       apiRequest<void>(
         api,
         `/${encodeURIComponent(id)}/preview-password`,
@@ -995,6 +1086,7 @@ async function passwordAction(
   const password = generatePassword(len)
 
   const res = await withSpinner('Setting preview password...', () =>
+    // api-coverage: PUT /v1/sandboxes/{id}/preview-password
     apiRequest<SetPreviewPasswordResponse>(
       api,
       `/${encodeURIComponent(id)}/preview-password`,
@@ -1010,6 +1102,133 @@ async function passwordAction(
   warning('Preview password (shown once — copy it now):')
   console.log(`  ${colors.primary(password)}`)
   keyValue('Hint', `ends in …${res.preview_password_hint}`)
+  newline()
+}
+
+interface PreviewAccessOptions extends PreviewAccessFlags {
+  json?: boolean
+}
+
+async function previewAccessAction(id: string, options: PreviewAccessOptions): Promise<void> {
+  const api = await auth()
+  const envelope = await withSpinner('Fetching sandbox...', () =>
+    // api-coverage: GET /v1/sandboxes/{id}
+    apiRequest<SandboxResponse>(api, `/${encodeURIComponent(id)}`),
+  )
+  const inner = envelope.sandbox
+  if (inner.preview_access === undefined) {
+    throw new Error(
+      `Sandbox ${id}: this server does not report preview access; upgrade Temps to manage it`,
+    )
+  }
+
+  if (!wantsPreviewAccessChange(options)) {
+    if (options.json) {
+      json({
+        id: inner.id,
+        preview_access: inner.preview_access,
+        preview_allowed_cidrs: inner.preview_allowed_cidrs ?? [],
+        preview_password_hint: inner.preview_password_hint ?? null,
+      })
+      return
+    }
+    printPreviewAccess(inner.id, inner.preview_access, inner.preview_allowed_cidrs ?? [], inner.preview_password_hint)
+    return
+  }
+
+  const body = buildPreviewAccessBody(options, {
+    access: inner.preview_access,
+    allowedCidrs: inner.preview_allowed_cidrs ?? [],
+  })
+  // The server refuses password mode without a password, but names an API
+  // path; point at the command that sets one instead.
+  if (body.access === 'password' && !inner.preview_password_hint) {
+    throw new Error(
+      `Sandbox ${id} has no preview password yet; set one first with \`temps sandbox password ${id}\``,
+    )
+  }
+  const res = await withSpinner('Updating preview access...', () =>
+    // api-coverage: PUT /v1/sandboxes/{id}/preview-access
+    apiRequest<PreviewAccessResponse>(api, `/${encodeURIComponent(id)}/preview-access`, {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    }),
+  )
+  if (options.json) {
+    json(res)
+    return
+  }
+  success(`Preview access updated for ${colors.primary(res.id)}`)
+  printPreviewAccess(res.id, res.preview_access, res.preview_allowed_cidrs, res.preview_password_hint)
+}
+
+function printPreviewAccess(
+  id: string,
+  access: SandboxPreviewAccess,
+  allowedCidrs: string[],
+  passwordHint: string | null | undefined,
+): void {
+  newline()
+  header(`${icons.info} ${id}`)
+  keyValue('Access', access)
+  keyValue('Allowed networks', allowedCidrs.length === 0 ? 'any' : allowedCidrs.join(', '))
+  if (passwordHint) keyValue('Preview password', `ends in …${passwordHint}`)
+  keyValue('Who can open previews', describePreviewAccess(access, allowedCidrs))
+  newline()
+}
+
+interface EgressOptions extends EgressFlags {
+  json?: boolean
+}
+
+async function egressAction(id: string, options: EgressOptions): Promise<void> {
+  const api = await auth()
+
+  if (!wantsEgressChange(options)) {
+    const envelope = await withSpinner('Fetching sandbox...', () =>
+      apiRequest<SandboxResponse>(api, `/${encodeURIComponent(id)}`),
+    )
+    const inner = envelope.sandbox
+    if (inner.egress_policy === undefined) {
+      throw new Error(
+        `Sandbox ${id}: this server does not report an egress policy; upgrade Temps to manage it`,
+      )
+    }
+    if (options.json) {
+      json({ id: inner.id, egress_policy: inner.egress_policy })
+      return
+    }
+    printEgressPolicy(inner.id, inner.egress_policy)
+    return
+  }
+
+  // Validate before any request, so a typo never reaches the server.
+  const policy = buildEgressPolicy(options)
+  const envelope = await withSpinner('Updating egress policy...', () =>
+    // api-coverage: PUT /v1/sandboxes/{id}/egress-policy
+    apiRequest<SandboxResponse>(api, `/${encodeURIComponent(id)}/egress-policy`, {
+      method: 'PUT',
+      body: JSON.stringify(policy),
+    }),
+  )
+  if (options.json) {
+    json(envelope)
+    return
+  }
+  success(`Egress policy updated for ${colors.primary(envelope.sandbox.id)}`)
+  printEgressPolicy(envelope.sandbox.id, envelope.sandbox.egress_policy ?? policy)
+}
+
+function printEgressPolicy(id: string, policy: SandboxEgressPolicy): void {
+  newline()
+  header(`${icons.info} ${id}`)
+  keyValue('Outbound', describeEgressPolicy(policy))
+  for (const rule of policy.mode === 'restricted' ? (policy.rules ?? []) : []) {
+    console.log(`  ${colors.muted('allow')} ${describeEgressRule(rule)}`)
+  }
+  if (policy.mode === 'restricted') {
+    info('Private, loopback and cloud metadata addresses are always refused.')
+  }
   newline()
 }
 
@@ -1042,6 +1261,7 @@ async function listAction(options: ListOptions): Promise<void> {
   const path = qs.length ? `?${qs.join('&')}` : ''
 
   const data = await withSpinner('Fetching sandboxes...', () =>
+    // api-coverage: GET /v1/sandboxes
     apiRequest<ListSandboxesResponse>(api, path),
   )
 
@@ -1138,6 +1358,7 @@ function printPlacement(data: SandboxPlacementResponse): void {
 async function nodesListAction(options: { json?: boolean }): Promise<void> {
   const api = await auth()
   const data = await withSpinner('Fetching sandbox nodes...', () =>
+    // api-coverage: GET /v1/sandboxes/placement
     apiRequest<SandboxPlacementResponse>(api, '/placement'),
   )
   if (options.json) {
@@ -1196,8 +1417,8 @@ export function controlPlaneExclusionWarning(
   }
   return (
     'The control plane will no longer take new sandboxes: sandboxes created without --node go to ' +
-    'the allowed worker with the fewest sandboxes. On worker nodes the terminal, the agent runtime ' +
-    '(Fleet), snapshots, preview URLs, disk resize and volumes are not available yet. ' +
+    'the allowed worker with the fewest sandboxes. On worker nodes the agent runtime (Fleet), ' +
+    'snapshots, disk resize and volumes are not available yet. ' +
     'Managed AI application workspaces still always run on the control plane.'
   )
 }
@@ -1217,6 +1438,7 @@ async function applyPlacement(
   if (warn) warning(warn)
   const body: UpdateSandboxPlacementBody = { allowed_node_ids: allowed }
   const data = await withSpinner('Updating sandbox placement...', () =>
+    // api-coverage: PUT /v1/sandboxes/placement
     apiRequest<SandboxPlacementResponse>(api, '/placement', {
       method: 'PUT',
       body: JSON.stringify(body),
@@ -1327,6 +1549,7 @@ async function nodesEvictAction(
   let data: NodeEvictionResponse
   try {
     data = await withSpinner(`Destroying sandboxes on ${node}...`, () =>
+      // api-coverage: POST /v1/sandboxes/placement/nodes/{node}/evict
       apiRequest<NodeEvictionResponse>(api, `/placement/nodes/${encodeURIComponent(node)}/evict`, {
         method: 'POST',
       }),
@@ -1477,6 +1700,7 @@ async function nodesShowAction(
   if (pageSize) query.set('page_size', String(pageSize))
   const qs = query.toString() ? `?${query}` : ''
   const data = await withSpinner('Fetching node sandboxes...', () =>
+    // api-coverage: GET /v1/sandboxes/placement/nodes/{node}
     apiRequest<NodeSandboxesResponse>(api, `/placement/nodes/${encodeURIComponent(node)}${qs}`),
   )
   if (options.json) {
@@ -1575,6 +1799,13 @@ async function showAction(id: string, options: { json?: boolean }): Promise<void
   if (sbx.preview_password_hint) {
     keyValue('Preview password', `ends in …${sbx.preview_password_hint}`)
   }
+  const inner = envelope.sandbox
+  if (inner.preview_access !== undefined) {
+    keyValue('Previews', describePreviewAccess(inner.preview_access, inner.preview_allowed_cidrs))
+  }
+  if (inner.egress_policy !== undefined) {
+    keyValue('Outbound', describeEgressPolicy(inner.egress_policy))
+  }
   if (isWorkspace) {
     newline()
     info(
@@ -1600,6 +1831,7 @@ async function rmAction(id: string, options: { force?: boolean }): Promise<void>
   }
 
   await withSpinner('Removing sandbox...', () =>
+    // api-coverage: POST /v1/sandboxes/{id}/stop
     apiRequest<void>(api, `/${encodeURIComponent(id)}/stop`, { method: 'POST' }),
   )
   success(`Sandbox ${colors.primary(id)} removed`)
@@ -1608,6 +1840,7 @@ async function rmAction(id: string, options: { force?: boolean }): Promise<void>
 async function pauseAction(id: string): Promise<void> {
   const api = await auth()
   const envelope = await withSpinner('Pausing sandbox...', () =>
+    // api-coverage: POST /v1/sandboxes/{id}/pause
     apiRequest<SandboxResponse>(api, `/${encodeURIComponent(id)}/pause`, { method: 'POST' }),
   )
   const sbx = toSandboxView(envelope.sandbox)
@@ -1618,6 +1851,7 @@ async function pauseAction(id: string): Promise<void> {
 async function resumeAction(id: string): Promise<void> {
   const api = await auth()
   const envelope = await withSpinner('Resuming sandbox...', () =>
+    // api-coverage: POST /v1/sandboxes/{id}/resume
     apiRequest<SandboxResponse>(api, `/${encodeURIComponent(id)}/resume`, { method: 'POST' }),
   )
   const sbx = toSandboxView(envelope.sandbox)
@@ -1627,6 +1861,7 @@ async function resumeAction(id: string): Promise<void> {
 async function restartAction(id: string): Promise<void> {
   const api = await auth()
   const envelope = await withSpinner('Restarting sandbox...', () =>
+    // api-coverage: POST /v1/sandboxes/{id}/restart
     apiRequest<SandboxResponse>(api, `/${encodeURIComponent(id)}/restart`, { method: 'POST' }),
   )
   const sbx = toSandboxView(envelope.sandbox)
@@ -1641,6 +1876,7 @@ interface CloneOptions {
   gitUsername?: string
   gitPassword?: string
   tarballUrl?: string
+  stripGitMetadata?: boolean
 }
 
 async function cloneAction(id: string, options: CloneOptions): Promise<void> {
@@ -1650,9 +1886,10 @@ async function cloneAction(id: string, options: CloneOptions): Promise<void> {
   }
   const api = await auth()
   const sbx = await withSpinner('Seeding source...', () =>
+    // api-coverage: POST /v1/sandboxes/{id}/source
     apiRequest<SandboxResponse>(api, `/${encodeURIComponent(id)}/source`, {
       method: 'POST',
-      body: JSON.stringify(source),
+      body: JSON.stringify(options.stripGitMetadata ? { ...source, strip_git_metadata: true } : source),
     }),
   )
   const view = toSandboxView(sbx.sandbox)
@@ -1668,6 +1905,7 @@ async function extendAction(id: string, options: { secs: string }): Promise<void
   }
 
   const sbx = await withSpinner('Extending timeout...', () =>
+    // api-coverage: POST /v1/sandboxes/{id}/extend-timeout
     apiRequest<SandboxResponse>(api, `/${encodeURIComponent(id)}/extend-timeout`, {
       method: 'POST',
       body: JSON.stringify({ extra_secs: extra }),
@@ -1706,6 +1944,7 @@ async function execAction(
 
   if (options.detach) {
     const res = await withSpinner('Starting detached job...', () =>
+      // api-coverage: POST /v1/sandboxes/{id}/exec-detached
       apiRequest<ExecDetachedResponse>(api, path, {
         method: 'POST',
         body: JSON.stringify(body),
@@ -1716,6 +1955,7 @@ async function execAction(
     return
   }
 
+  // api-coverage: POST /v1/sandboxes/{id}/exec
   const res = await apiRequest<ExecResponse>(api, path, {
     method: 'POST',
     body: JSON.stringify(body),
@@ -1724,8 +1964,10 @@ async function execAction(
   if (res.stdout) process.stdout.write(res.stdout)
   if (res.stderr) process.stderr.write(res.stderr)
 
+  // Set, not `process.exit()`: exiting at once can cut off output still being
+  // written to a pipe, which is exactly when the output matters.
   if (res.exit_code !== 0) {
-    process.exit(res.exit_code)
+    process.exitCode = res.exit_code
   }
 }
 
@@ -1739,6 +1981,7 @@ async function logsAction(id: string, jobId: string): Promise<void> {
   const api = await auth()
 
   const response = await fetch(
+    // api-coverage: GET /v1/sandboxes/{id}/jobs/{job_id}/logs
     sandboxUrl(api.baseUrl, `/${encodeURIComponent(id)}/jobs/${encodeURIComponent(jobId)}/logs`),
     {
       headers: {
@@ -1807,6 +2050,18 @@ async function logsAction(id: string, jobId: string): Promise<void> {
   } finally {
     reader.releaseLock()
   }
+  // The server ends every stream with `done` once the job has exited, so a
+  // stream that closes without it was cut (a proxy timeout, a restart): the
+  // job may still be running and its output above may be incomplete. Report
+  // it and set the status rather than throwing: the error handler calls
+  // `process.exit`, which can drop log lines still queued for a pipe.
+  console.error(
+    `${icons.error} ${colors.error(
+      `The log stream of job ${jobId} closed before the job ended, so the output above may be incomplete. ` +
+        `Run the same command again to keep following it; lines written while disconnected are not shown again.`,
+    )}`,
+  )
+  process.exitCode = 1
 }
 
 async function domainAction(id: string, options: { port: string }): Promise<void> {
@@ -1816,6 +2071,7 @@ async function domainAction(id: string, options: { port: string }): Promise<void
     throw new Error('--port must be an integer in 1..=65535')
   }
 
+  // api-coverage: GET /v1/sandboxes/{id}/domain
   const res = await apiRequest<DomainResponse>(
     api,
     `/${encodeURIComponent(id)}/domain?port=${port}`,
@@ -1829,6 +2085,7 @@ async function fsReadAction(
 ): Promise<void> {
   const api = await auth()
   const res = await withSpinner('Reading file...', () =>
+    // api-coverage: GET /v1/sandboxes/{id}/fs/read
     apiRequest<ReadFileResponse>(
       api,
       `/${encodeURIComponent(id)}/fs/read?path=${encodeURIComponent(options.path)}`,
@@ -1881,6 +2138,7 @@ async function fsWriteAction(
 
   const api = await auth()
   await withSpinner(`Writing ${bytes.length} bytes to ${options.path}...`, () =>
+    // api-coverage: POST /v1/sandboxes/{id}/fs/write
     apiRequest<void>(api, `/${encodeURIComponent(id)}/fs/write`, {
       method: 'POST',
       body: JSON.stringify(body),
@@ -1894,6 +2152,7 @@ async function fsStatAction(
   options: { path: string; json?: boolean },
 ): Promise<void> {
   const api = await auth()
+  // api-coverage: GET /v1/sandboxes/{id}/fs/stat
   const res = await apiRequest<StatResponse>(
     api,
     `/${encodeURIComponent(id)}/fs/stat?path=${encodeURIComponent(options.path)}`,
@@ -1918,6 +2177,7 @@ async function fsStatAction(
 async function fsMkdirAction(id: string, options: { path: string }): Promise<void> {
   const api = await auth()
   await withSpinner(`Creating ${options.path}...`, () =>
+    // api-coverage: POST /v1/sandboxes/{id}/fs/mkdir
     apiRequest<void>(api, `/${encodeURIComponent(id)}/fs/mkdir`, {
       method: 'POST',
       body: JSON.stringify({ path: options.path }),
@@ -2016,6 +2276,7 @@ async function snapshotCreateAction(
   if (options.label) body.label = options.label
 
   const snap = await withSpinner('Creating snapshot…', () =>
+    // api-coverage: POST /v1/sandboxes/{id}/snapshots
     apiRequest<SnapshotResponse>(
       api,
       `/${encodeURIComponent(sandboxId)}/snapshots`,
@@ -2032,6 +2293,7 @@ async function snapshotCreateAction(
       const maxAttempts = 120 // 120 × 5s = 10 min
       while (current.status === 'creating' && attempts < maxAttempts) {
         await new Promise((r) => setTimeout(r, 5000))
+        // api-coverage: GET /v1/sandbox-snapshots/{snap_id}
         current = await snapshotApiRequest<SnapshotResponse>(api, `/${encodeURIComponent(current.id)}`)
         attempts++
       }
@@ -2078,6 +2340,7 @@ async function snapshotListAction(options: {
   const qs = params.toString() ? `?${params.toString()}` : ''
 
   const res = await withSpinner('Fetching snapshots…', () =>
+    // api-coverage: GET /v1/sandbox-snapshots
     snapshotApiRequest<ListSnapshotsResponse>(api, `${qs}`),
   )
 
@@ -2147,6 +2410,7 @@ async function snapshotDeleteAction(snapId: string, options: { force?: boolean }
 
   const api = await auth()
   await withSpinner('Deleting snapshot…', () =>
+    // api-coverage: DELETE /v1/sandbox-snapshots/{snap_id}
     snapshotApiRequest<void>(api, `/${encodeURIComponent(snapId)}`, { method: 'DELETE' }),
   )
   success(`Snapshot ${colors.primary(snapId)} deleted`)
@@ -2155,6 +2419,7 @@ async function snapshotDeleteAction(snapId: string, options: { force?: boolean }
 async function snapshotStorageAction(options: { json?: boolean }): Promise<void> {
   const api = await auth()
   const summary = await withSpinner('Fetching storage summary…', () =>
+    // api-coverage: GET /v1/sandbox-snapshots/storage-summary
     snapshotApiRequest<StorageSummaryResponse>(api, '/storage-summary'),
   )
 

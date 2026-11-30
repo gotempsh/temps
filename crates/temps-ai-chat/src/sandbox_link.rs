@@ -254,7 +254,17 @@ pub(crate) async fn revoked_link_projects(
     linked: &[LinkedService],
     checker: Option<&Arc<dyn temps_core::ProjectAccessChecker>>,
 ) -> Result<Vec<i32>, String> {
-    let projects = connected_project_ids(linked);
+    unreachable_projects(auth, connected_project_ids(linked), checker).await
+}
+
+/// The projects among `projects` that `auth` cannot reach, by the rules of
+/// `project_scope_guard!` and `project_access_guard!` (see
+/// [`revoked_link_projects`]). A failed check is an `Err`.
+pub(crate) async fn unreachable_projects(
+    auth: &AuthContext,
+    projects: Vec<i32>,
+    checker: Option<&Arc<dyn temps_core::ProjectAccessChecker>>,
+) -> Result<Vec<i32>, String> {
     let mut revoked: Vec<i32> = projects
         .iter()
         .copied()
@@ -1080,6 +1090,41 @@ impl SandboxLinkService {
         Ok(())
     }
 
+    /// [`Self::merge_metadata_key`] for the link, applied only where the
+    /// stored link still names `expected` (`None`: no link). Returns whether
+    /// it was written.
+    async fn merge_link_if_unchanged(
+        &self,
+        conversation: &ai_conversations::Model,
+        value: &Value,
+        expected: Option<&str>,
+    ) -> Result<bool, SandboxLinkError> {
+        let result = self
+            .db
+            .execute(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                format!(
+                    "UPDATE ai_conversations \
+                     SET metadata = (CASE WHEN jsonb_typeof(metadata) = 'object' THEN metadata ELSE '{{}}'::jsonb END) \
+                         || jsonb_build_object($1::text, $2::jsonb) \
+                     WHERE {} \
+                       AND (CASE WHEN jsonb_typeof(metadata) = 'object' \
+                                 THEN metadata -> $1::text ->> 'sandbox_id' END) \
+                           IS NOT DISTINCT FROM $4",
+                    metadata_scope("$3", is_workspace_shared_key(SANDBOX_LINK_KEY))
+                ),
+                [
+                    SANDBOX_LINK_KEY.into(),
+                    value.clone().into(),
+                    conversation.id.into(),
+                    expected.map(str::to_string).into(),
+                ],
+            ))
+            .await
+            .map_err(|source| Self::db_err(conversation, source))?;
+        Ok(result.rows_affected() > 0)
+    }
+
     async fn remove_metadata_key(
         &self,
         conversation: &ai_conversations::Model,
@@ -1162,16 +1207,53 @@ impl SandboxLinkService {
         };
         let service = self.clone();
         let target = conversation.clone();
+        // The link the chat has now. A slow create must not replace a sandbox
+        // the user links by hand while it runs.
+        let linked_before =
+            link_from_metadata(conversation.metadata.as_ref()).map(|l| l.sandbox_id);
         let task = tokio::spawn(async move {
-            let row = service
-                .sandboxes
-                .create_sandbox(user_id, request)
-                .await
-                .map_err(|error| SandboxLinkError::Sandbox {
+            let row = match service.sandboxes.create_sandbox(user_id, request).await {
+                Ok(row) => row,
+                Err(error) => {
+                    // The chat may have stopped waiting already; this log is
+                    // then the only record of why no sandbox was linked.
+                    warn!(
+                        conversation_id = %target.public_id,
+                        user_id,
+                        error = %error,
+                        "creating a sandbox for the chat failed; nothing was linked"
+                    );
+                    return Err(SandboxLinkError::Sandbox {
+                        conversation_id: target.public_id.clone(),
+                        // `caller_detail` keeps a provider's error about a
+                        // connection the user may not own in the log above.
+                        reason: format!("could not create a sandbox: {}", error.caller_detail()),
+                    });
+                }
+            };
+            let Some(link) = service
+                .store_link_if_unchanged(
+                    &target,
+                    row.public_id.clone(),
+                    row.name,
+                    linked_before.as_deref(),
+                )
+                .await?
+            else {
+                info!(
+                    conversation_id = %target.public_id,
+                    sandbox_id = %row.public_id,
+                    "the chat was linked to another sandbox while this one was created; leaving it unlinked"
+                );
+                return Err(SandboxLinkError::Sandbox {
                     conversation_id: target.public_id.clone(),
-                    reason: format!("could not create a sandbox: {error}"),
-                })?;
-            let link = service.store_link(&target, row.public_id, row.name).await?;
+                    reason: format!(
+                        "sandbox {} was created, but the chat was linked to another sandbox in \
+                         the meantime, so it was left unlinked",
+                        row.public_id
+                    ),
+                });
+            };
             if let Some(reason) = assistant_reason {
                 service
                     .audit_created(&target, user_id, &link.sandbox_id, &reason)
@@ -1203,6 +1285,35 @@ impl SandboxLinkService {
         sandbox_id: String,
         name: String,
     ) -> Result<SandboxLink, SandboxLinkError> {
+        let sandbox = sandbox_id.clone();
+        self.write_link(conversation, sandbox_id, name, None)
+            .await?
+            .ok_or_else(|| SandboxLinkError::Validation {
+                conversation_id: conversation.public_id.clone(),
+                message: format!("the link to sandbox {sandbox} was not stored"),
+            })
+    }
+
+    /// Store the link only while the chat is still linked to `expected`
+    /// (`None`: not linked). `Ok(None)` when the link changed in between.
+    async fn store_link_if_unchanged(
+        &self,
+        conversation: &ai_conversations::Model,
+        sandbox_id: String,
+        name: String,
+        expected: Option<&str>,
+    ) -> Result<Option<SandboxLink>, SandboxLinkError> {
+        self.write_link(conversation, sandbox_id, name, Some(expected))
+            .await
+    }
+
+    async fn write_link(
+        &self,
+        conversation: &ai_conversations::Model,
+        sandbox_id: String,
+        name: String,
+        expected: Option<Option<&str>>,
+    ) -> Result<Option<SandboxLink>, SandboxLinkError> {
         let link = SandboxLink {
             sandbox_id,
             name,
@@ -1212,8 +1323,20 @@ impl SandboxLinkService {
             conversation_id: conversation.public_id.clone(),
             message: format!("could not encode the link: {error}"),
         })?;
-        self.merge_metadata_key(conversation, SANDBOX_LINK_KEY, &value)
-            .await?;
+        match expected {
+            None => {
+                self.merge_metadata_key(conversation, SANDBOX_LINK_KEY, &value)
+                    .await?
+            }
+            Some(expected) => {
+                if !self
+                    .merge_link_if_unchanged(conversation, &value, expected)
+                    .await?
+                {
+                    return Ok(None);
+                }
+            }
+        }
         // A port confirmed on the previous sandbox says nothing about this one,
         // and neither do the services that sandbox was connected to.
         self.remove_metadata_key(conversation, SANDBOX_PREVIEW_KEY)
@@ -1227,7 +1350,7 @@ impl SandboxLinkService {
             sandbox_id = %link.sandbox_id,
             "sandbox linked to chat"
         );
-        Ok(link)
+        Ok(Some(link))
     }
 
     /// Remove the link. The sandbox itself is left running and untouched.
@@ -2161,14 +2284,10 @@ impl SandboxLinkService {
             );
             return refusal;
         }
-        if project_for_new_sandbox(&conversation).is_some()
-            && !auth.has_permission(&Permission::GitRepositoriesRead)
+        if let Some(refusal) =
+            project_seed_refusal(auth, &conversation, self.project_access.as_ref()).await
         {
-            return format!(
-                "`{SANDBOX_CREATE_TOOL}` is not available: cloning the project's repository \
-                 needs the {} permission.",
-                Permission::GitRepositoriesRead
-            );
+            return refusal;
         }
         if let Some(link) = link_from_metadata(conversation.metadata.as_ref()) {
             return format!(
@@ -2672,6 +2791,53 @@ impl SandboxLinkService {
             }
         }
         placed
+    }
+}
+
+/// Why the assistant may not create a sandbox seeded from this chat's
+/// project, if it may not.
+///
+/// The seed clones the project's repository with the project's git
+/// connection, which need not belong to the user. So the tool path applies the
+/// gates the HTTP path does (`sandbox_link_handlers.rs`): `GitRepositoriesRead`,
+/// then the project scope and project access checks. A chat that is not about a
+/// project seeds nothing and passes.
+pub(crate) async fn project_seed_refusal(
+    auth: &AuthContext,
+    conversation: &ai_conversations::Model,
+    checker: Option<&Arc<dyn temps_core::ProjectAccessChecker>>,
+) -> Option<String> {
+    let project_id = project_for_new_sandbox(conversation)?;
+    if !auth.has_permission(&Permission::GitRepositoriesRead) {
+        return Some(format!(
+            "`{SANDBOX_CREATE_TOOL}` is not available: cloning the project's repository \
+             needs the {} permission.",
+            Permission::GitRepositoriesRead
+        ));
+    }
+    match unreachable_projects(auth, vec![project_id], checker).await {
+        Ok(denied) if denied.is_empty() => None,
+        Ok(_) => {
+            info!(
+                conversation_id = conversation.id,
+                project_id, "refused a project sandbox to a user who cannot reach the project"
+            );
+            Some(format!(
+                "`{SANDBOX_CREATE_TOOL}` is not available: you do not have access to project \
+                 {project_id}, so its repository cannot be cloned. Tell the user, and carry on \
+                 without a shell."
+            ))
+        }
+        Err(error) => {
+            warn!(
+                conversation_id = conversation.id,
+                project_id, "could not check access to the chat's project: {error}"
+            );
+            Some(format!(
+                "`{SANDBOX_CREATE_TOOL}` failed: access to project {project_id} could not be \
+                 checked: {error}"
+            ))
+        }
     }
 }
 
@@ -3292,6 +3458,89 @@ mod tests {
             turn_started_at: None,
             next_step_suggestions: None,
         }
+    }
+
+    #[tokio::test]
+    async fn a_project_chat_seed_needs_access_to_the_project() {
+        let project_chat = conversation(PROJECT_CONTEXT_TYPE, Some(3));
+        let member = member_session(temps_auth::permissions::Role::User);
+
+        assert_eq!(
+            project_seed_refusal(&member, &project_chat, Some(&membership(&[3]))).await,
+            None
+        );
+
+        let refusal = project_seed_refusal(&member, &project_chat, Some(&membership(&[5])))
+            .await
+            .expect("a user outside the project may not clone its repository");
+        assert!(refusal.contains("access to project 3"), "{refusal}");
+
+        let failing: Arc<dyn temps_core::ProjectAccessChecker> = Arc::new(Membership {
+            allowed: vec![3],
+            fail: true,
+        });
+        let refusal = project_seed_refusal(&member, &project_chat, Some(&failing))
+            .await
+            .expect("an unanswered access check clones nothing");
+        assert!(refusal.contains("could not be checked"), "{refusal}");
+    }
+
+    #[tokio::test]
+    async fn a_project_chat_seed_respects_the_credentials_project_scope() {
+        let project_chat = conversation(PROJECT_CONTEXT_TYPE, Some(3));
+        let scoped_elsewhere = AuthContext::new_api_key(
+            member_session(temps_auth::permissions::Role::User)
+                .user
+                .expect("a session has a user"),
+            Some(temps_auth::permissions::Role::User),
+            None,
+            "scoped".to_string(),
+            1,
+        )
+        .with_api_key_scope(Some(temps_auth::context::ApiKeyScope {
+            project_id: 5,
+            environment_id: None,
+        }));
+
+        let refusal = project_seed_refusal(&scoped_elsewhere, &project_chat, None)
+            .await
+            .expect("a key scoped to another project may not clone this one");
+        assert!(refusal.contains("access to project 3"), "{refusal}");
+    }
+
+    #[tokio::test]
+    async fn a_project_chat_seed_needs_repository_read_and_other_chats_seed_nothing() {
+        let reader = member_session(temps_auth::permissions::Role::User);
+        assert!(reader.has_permission(&Permission::GitRepositoriesRead));
+        let no_repository_read = AuthContext::new_api_key(
+            reader.user.clone().expect("a session has a user"),
+            None,
+            Some(vec![Permission::SandboxesExec, Permission::SandboxesWrite]),
+            "sandboxes only".to_string(),
+            2,
+        );
+
+        let refusal = project_seed_refusal(
+            &no_repository_read,
+            &conversation(PROJECT_CONTEXT_TYPE, Some(3)),
+            None,
+        )
+        .await
+        .expect("cloning the repository needs repository read");
+        assert!(
+            refusal.contains(&Permission::GitRepositoriesRead.to_string()),
+            "{refusal}"
+        );
+
+        assert_eq!(
+            project_seed_refusal(
+                &no_repository_read,
+                &conversation("assistant", None),
+                Some(&membership(&[]))
+            )
+            .await,
+            None
+        );
     }
 
     #[test]

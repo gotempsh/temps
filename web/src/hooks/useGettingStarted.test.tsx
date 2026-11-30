@@ -51,7 +51,8 @@ function renderAs(role: string, probe = <Probe />) {
 
 test('an administrator is checked against every step', () => {
   const html = renderAs('admin')
-  expect(html).toContain('9:')
+  expect(html).toContain('10:')
+  expect(html).toContain('temps-address')
   expect(html).toContain('dns')
   expect(html).toContain('team')
 })
@@ -59,6 +60,8 @@ test('an administrator is checked against every step', () => {
 test('steps a role cannot read are left out instead of counted as not done', () => {
   const html = renderAs('user')
   expect(html).toContain('7:')
+  // Setting the address apps call Temps at is an administrator's step.
+  expect(html).not.toContain('temps-address')
   expect(html).not.toContain('dns')
   expect(html).not.toContain('team')
 })
@@ -77,5 +80,40 @@ test('the reachability step asks for an address, not a wildcard domain', () => {
   // Nothing has answered yet, so it is not done.
   expect(html).toContain(
     'Make your apps reachable|/settings#preview-domain|false'
+  )
+})
+
+function DeployStep() {
+  const step = useGettingStarted().items.find((item) => item.key === 'deploy')
+  return (
+    <p>
+      {step?.href}|{step?.description}
+    </p>
+  )
+}
+
+test('the deployment checklist reuses template project creation', () => {
+  const html = renderAs('admin', <DeployStep />)
+  expect(html).toContain('/projects/new?source=templates')
+  expect(html).toContain('Choose a starter template')
+  expect(html).not.toContain('one click')
+})
+
+function TempsAddressStep() {
+  const step = useGettingStarted().items.find(
+    (item) => item.key === 'temps-address'
+  )
+  return (
+    <p>
+      {step?.label}|{step?.href}|{step?.cta}|{String(step?.done)}
+    </p>
+  )
+}
+
+test('the step for the address apps call Temps at links the field that sets it', () => {
+  const html = renderAs('admin', <TempsAddressStep />)
+  // Nothing has answered yet, so it is not done.
+  expect(html).toContain(
+    'Let your apps reach Temps|/settings#external-url|Set address|false'
   )
 })

@@ -115,11 +115,13 @@ abort "public release can precede required daemon images" unless
 %w[daemon-images build-and-push-sandbox-images build-and-push-preview-gateway].each do |name|
   abort "#{name} publishes before tests" unless Array(release.dig("jobs", name, "needs")).include?("require-tests")
 end
+# The only condition a server job may carry skips it for a libraries-only tag.
+server_gate = "needs.validate-release-ref.outputs.server == 'true'"
 database_call = release.dig("jobs", "database-images")
 abort "a release can publish without its managed-database images being pullable" unless
   database_call && database_call["uses"] == "./.github/workflows/database-images.yml" &&
   database_call["needs"].sort == %w[validate-release-ref require-tests].sort &&
-  database_call.dig("with", "ensure") == true && !database_call.key?("if") &&
+  database_call.dig("with", "ensure") == true && database_call["if"] == server_gate &&
   !database_call.key?("continue-on-error") && publish.fetch("needs").include?("database-images")
 daemon_call = release.dig("jobs", "daemon-images")
 abort "daemon staging must follow ref validation without moving channel tags" unless
@@ -158,6 +160,64 @@ abort "the test gate bypass must be an explicit, default-off dispatch input" unl
 end
 abort "the server image can be pushed before the test gate passes" unless
   Array(release.dig("jobs", "build-and-push-docker", "needs")).include?("create-release")
+
+# crates.io trusted publishing: the token the auth step mints must reach
+# Cargo under the only name it reads for crates.io (`registry.token`).
+# CARGO_REGISTRIES_CRATES_IO_TOKEN is the alternate-registry form and is
+# ignored, which left `cargo publish` with "no token found".
+publish_steps = release.dig("jobs", "publish-sdks", "steps")
+crates_auth = publish_steps.find { |step| step.fetch("uses", "").start_with?("rust-lang/crates-io-auth-action@") }
+crate_publish = publish_steps.find { |step| step["name"] == "Publish verified Rust packages" }
+abort "crates.io publication must take its token from the trusted-publishing step" unless
+  crates_auth && crate_publish && crates_auth["id"] == "crates-auth" &&
+  publish_steps.index(crates_auth) < publish_steps.index(crate_publish) &&
+  crate_publish["env"] == {"CARGO_REGISTRY_TOKEN" => "${{ steps.crates-auth.outputs.token }}"} &&
+  crate_publish.fetch("run").include?("sdk_release.py publish --tag \"$RELEASE_TAG\" --kind crate")
+Dir.glob(File.join(repository_root, ".github/workflows/*.{yml,yaml}")).each do |path|
+  abort "#{File.basename(path)} sets CARGO_REGISTRIES_CRATES_IO_TOKEN, which Cargo ignores; use CARGO_REGISTRY_TOKEN" if
+    File.read(path).match?(/^\s*(?:-\s+)?(?:export\s+)?CARGO_REGISTRIES_CRATES[_-]IO_TOKEN\s*[:=]/i)
+end
+
+# Libraries-only tags (libraries/v*) publish SDKs and nothing of the server.
+release_on = release["on"] || release[true]
+abort "release.yml must run for libraries-only tags next to the server tags" unless
+  release_on.dig("push", "tags") == ["v*.*.*", "v*.*.*-*", "libraries/v*.*.*-beta.*"]
+abort "libraries-only mode must come from the validated ref, not an input" unless
+  release.dig("jobs", "validate-release-ref", "outputs", "server") == "${{ steps.ref.outputs.server }}" &&
+  release.dig("jobs", "validate-release-ref", "steps").any? { |step| step["id"] == "ref" && step.fetch("run", "").include?("validate-release-ref.sh") } &&
+  !release_on.dig("workflow_dispatch", "inputs").keys.any? { |name| name.include?("librar") }
+number_check = release.dig("jobs", "validate-release-ref", "steps").find { |step| step["name"] == "Refuse a release number another release already took" }
+abort "a server and a libraries release can share a number" unless
+  number_check && number_check["run"].include?("sdk_release.py check-release-tag --tag \"$RELEASE_TAG\" --at-tag") &&
+  !number_check.key?("continue-on-error")
+sdk_jobs = %w[validate-release-ref require-tests build-web-assets publish-sdks]
+jobs = release.fetch("jobs")
+gated = %w[daemon-images database-images prepare-sandbox-context build-and-push-sandbox-images build-and-push-preview-gateway]
+gated.each { |name| abort "#{name} runs for libraries-only tags" unless jobs.dig(name, "if") == server_gate }
+# Every other server job must be skipped through a gated dependency: no
+# status function (always(), !cancelled()) may let it run past a skipped one.
+skipped = lambda do |name, seen = []|
+  job = jobs.fetch(name)
+  next true if job["if"] == server_gate
+  next false if seen.include?(name) || job["if"].to_s.match?(/always\(\)|cancelled\(\)|failure\(\)/)
+  Array(job["needs"]).any? { |need| skipped.call(need, seen + [name]) }
+end
+(jobs.keys - sdk_jobs).each { |name| abort "#{name} can run for a libraries-only tag" unless skipped.call(name) }
+sdk_jobs.each { |name| abort "#{name} would be skipped for a libraries-only tag" if skipped.call(name) }
+web = jobs.fetch("build-web-assets").fetch("steps")
+first_sdk_step = web.index { |step| step["name"] == "Install pinned SDK Bun" }
+web[0...first_sdk_step].each do |step|
+  next if step["uses"].to_s.start_with?("actions/checkout@", "dtolnay/rust-toolchain@")
+  abort "web build step '#{step["name"]}' runs for libraries-only tags" unless step["if"] == server_gate
+end
+abort "SDK packaging must run in both modes" if web[first_sdk_step..].any? { |step| step["if"].to_s.include?("outputs.server") }
+publish_if = jobs.dig("publish-sdks", "if")
+["!cancelled()", "inputs.dry_run != true", "needs.validate-release-ref.result == 'success'",
+ "needs.require-tests.result == 'success'", "needs.build-web-assets.result == 'success'",
+ "needs.validate-release-ref.outputs.sdk_selected == 'true'", "needs.create-release.result == 'success' ||",
+ "(needs.validate-release-ref.outputs.server == 'false' && needs.create-release.result == 'skipped')"].each do |clause|
+  abort "publish-sdks does not require: #{clause}" unless publish_if.include?(clause)
+end
 
 # Mutable package repositories must be refreshed even if the pinned base and
 # Dockerfile haven't changed. Scan each published candidate by digest before
@@ -267,6 +327,33 @@ Dir.mktmpdir("scanned-server-test-") do |directory|
   end
 end
 dependency_scan = YAML.safe_load(File.read(File.join(repository_root, ".github/workflows/dependency-scan.yml")), aliases: true)
+audit_job = dependency_scan.fetch("jobs").fetch("cargo-audit")
+audit_steps = audit_job.fetch("steps")
+pr_audit = audit_steps.find { |step| step["name"] == "Audit pull request dependencies" }
+abort "PR audit must run without Check API reporting" unless pr_audit &&
+  pr_audit["if"] == "github.event_name == 'pull_request'" && !pr_audit["continue-on-error"]
+report_audit = audit_steps.find { |step| step.fetch("uses", "").start_with?("rustsec/audit-check@") }
+abort "scheduled audit reporting must retain the shared advisory policy" unless report_audit &&
+  report_audit["if"] == "github.event_name != 'pull_request'" &&
+  report_audit.dig("with", "ignore") == '${{ env.AUDIT_IGNORE }}'
+Dir.mktmpdir do |directory|
+  File.write(File.join(directory, "cargo"), <<~SH)
+    #!/bin/bash
+    printf '%s\\n' "$@" > "$AUDIT_ARGS"
+    exit "$AUDIT_EXIT"
+  SH
+  File.chmod(0700, File.join(directory, "cargo"))
+  environment = {"PATH" => directory + File::PATH_SEPARATOR + ENV.fetch("PATH"),
+    "AUDIT_IGNORE" => audit_job.fetch("env").fetch("AUDIT_IGNORE"),
+    "AUDIT_ARGS" => File.join(directory, "args")}
+  [0, 1, 2].each do |exit_code|
+    _, error, status = Open3.capture3(environment.merge("AUDIT_EXIT" => exit_code.to_s),
+      "bash", "-euo", "pipefail", "-c", pr_audit.fetch("run"), chdir: directory)
+    abort "audit exit status was masked: #{error}" unless status.exitstatus == exit_code
+    expected = ["audit", "--file", "Cargo.lock"] + environment["AUDIT_IGNORE"].split(",").flat_map { |id| ["--ignore", id] }
+    abort "audit changed advisory policy" unless File.readlines(environment["AUDIT_ARGS"], chomp: true) == expected
+  end
+end
 channels = dependency_scan.dig("jobs", "container-scan", "strategy", "matrix", "include")
 abort "published channel scans must retain existing SARIF categories and cover nightly" unless
   channels == [
@@ -410,6 +497,8 @@ expected_release_permissions = {
   "runtime-image-manifest" => {"contents" => "read", "packages" => "read"},
   "promote-runtime-images" => publish_packages,
   "build-web-assets" => read_contents,
+  # OIDC uploads plus immutable package tags, isolated from SDK builds.
+  "publish-sdks" => {"contents" => "write", "id-token" => "write"},
   "build-linux-amd64" => read_contents,
   "build-linux-arm64" => read_contents,
   "build-darwin-amd64" => read_contents,
@@ -429,6 +518,41 @@ unless actual_release_permissions == expected_release_permissions
     "expected #{expected_release_permissions.inspect}\nactual #{actual_release_permissions.inspect}"
 end
 
+# A full disk in this job must leave evidence of what filled it.
+unit_test_steps = rust_tests.fetch("jobs").fetch("unit-tests").fetch("steps").map { |step| step["name"] }
+["Free up disk space", "Start disk usage samples", "Run unit tests", "Report disk usage"].each_cons(2) do |first, second|
+  abort "unit tests must run #{first} before #{second}" unless
+    unit_test_steps.index(first) && unit_test_steps.index(second) &&
+    unit_test_steps.index(first) < unit_test_steps.index(second)
+end
+unit_test_report = rust_tests.fetch("jobs").fetch("unit-tests").fetch("steps").find { |step| step["name"] == "Report disk usage" }
+abort "the unit test disk report must still run after failed tests" unless
+  unit_test_report["if"].to_s.include?("!cancelled()")
+abort "the unit test disk report must not fail the job" unless unit_test_report["continue-on-error"] == true
+abort "the unit test disk report must keep going after a failed command" unless
+  unit_test_report.fetch("run").lines.first.strip == "set +e"
+
+arm64_build = release.fetch("jobs").fetch("build-linux-arm64").fetch("steps").find do |step|
+  step["name"] == "Build release binary"
+end
+abort "the Linux ARM64 release build must exist" unless arm64_build
+# Unrestricted parallelism stopped this runner mid-build on every attempt.
+abort "the Linux ARM64 release build must limit parallel crates to 2" unless
+  arm64_build.fetch("env", {})["CARGO_BUILD_JOBS"] == 2
+arm64_run = arm64_build.fetch("run", "")
+arm64_probes = %w[MemAvailable SwapFree df]
+abort "the Linux ARM64 release build must log memory and disk while it compiles" unless
+  arm64_probes.all? { |probe| arm64_run.include?(probe) }
+arm64_first_sleep = arm64_run.index("sleep 60")
+abort "the Linux ARM64 release build must log resources before its first sleep" unless
+  arm64_first_sleep && arm64_probes.all? { |probe| arm64_run.index(probe) < arm64_first_sleep }
+abort "the Linux ARM64 release build must link with lld (GNU ld overflows AArch64 call range)" unless
+  arm64_build.fetch("env", {})["CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS"].to_s.include?("-fuse-ld=lld") &&
+  arm64_run.match?(/readelf -p \.comment target\/release\/temps \| grep -q 'LLD' \\\n\s*\|\| \{ echo "::error::target\/release\/temps was not linked with lld"; exit 1; \}/) &&
+  release.fetch("jobs").fetch("build-linux-arm64").fetch("steps").any? { |step|
+    step["name"] == "Install build dependencies" && step.fetch("run", "").split.include?("lld")
+  }
+
 otel_protobuf_compat = rust_tests.fetch("jobs").fetch("otel-protobuf-compat")
 abort "OTEL protobuf compatibility must use the release runner image" unless
   otel_protobuf_compat["runs-on"] == "ubuntu-22.04"
@@ -443,7 +567,7 @@ abort "OTEL protobuf compatibility must compile temps-otel" unless
 release_steps = release.fetch("jobs").values.flat_map { |job| job.fetch("steps", []) }
 bun_versions = release_steps.map { |step| step.dig("with", "bun-version") }.compact
 abort "release workflow uses an unpinned Bun version" unless
-  bun_versions == ["1.3.14"]
+  bun_versions == ["1.3.14", "1.4.2"]
 wasm_pack_installs = release_steps.flat_map do |step|
   step.fetch("run", "").lines.map(&:strip).select { |line| line.include?("cargo install wasm-pack") }
 end
@@ -542,6 +666,31 @@ grep -Fq '.github/scripts/release-channel.sh "$DRY_RUN" "$RELEASE_TAG"' "$releas
 "$validation_script" false tag v0.1.0 >/dev/null
 "$validation_script" false tag v0.1.0-beta.55 >/dev/null
 "$validation_script" false tag v0.1.0-nightly.20260729.abc12345 >/dev/null
+"$validation_script" false tag libraries/v0.1.0-beta.64 >/dev/null
+
+expect_server_output() {
+  local expected="$1" output
+  shift
+  output="$(mktemp)"
+  GITHUB_OUTPUT="$output" "$validation_script" "$@" >/dev/null
+  if [[ "$(cat "$output")" != "server=$expected" ]]; then
+    rm -f "$output"
+    fail "ref '$*' must set server=$expected"
+  fi
+  rm -f "$output"
+}
+expect_server_output true false tag v0.1.0-beta.64
+expect_server_output false false tag libraries/v0.1.0-beta.64
+expect_server_output false true tag libraries/v0.1.0-beta.64
+expect_server_output true true branch libraries/v0.1.0-beta.64
+
+for malformed in libraries/v0.1.0 libraries/v0.1.0-rc.1 libraries/v0.1.0-beta.01 libraries/0.1.0-beta.1 libraries/v0.1.0-beta.1/x; do
+  for dry_run in true false; do
+    if "$validation_script" "$dry_run" tag "$malformed" >/dev/null 2>&1; then
+      fail "a malformed libraries-only tag was accepted: $malformed (dry run: $dry_run)"
+    fi
+  done
+done
 
 if "$validation_script" false branch main >/dev/null 2>&1; then
   fail "a non-dry branch dispatch was accepted for publishing"

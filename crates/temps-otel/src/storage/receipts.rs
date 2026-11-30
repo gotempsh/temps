@@ -94,7 +94,7 @@ mod tests {
     // rather than reporting a skipped storage test as evidence of success.
     #[tokio::test]
     async fn adapter_receipts_atomic_concurrent_rollback_capacity_expiry_and_anonymous() {
-        let test_db = temps_database::test_utils::TestDatabase::with_migrations()
+        let test_db = temps_test_utils::TestDatabase::with_migrations()
             .await
             .unwrap();
         let db = test_db.connection_arc();
@@ -137,8 +137,9 @@ mod tests {
             events: vec![],
         };
         let log = LogRecord {
+            workload: None,
             ingest_identity: Some(IngestIdentity::from_digest([0x11; 32])),
-            project_id: project.id,
+            project_id: Some(project.id),
             deployment_id: None,
             resource: resource.clone(),
             timestamp: now,
@@ -250,7 +251,7 @@ mod tests {
         .await
         .unwrap();
         let mut isolated = log.clone();
-        isolated.project_id = other.id;
+        isolated.project_id = Some(other.id);
         assert_eq!(storage.store_logs(vec![isolated]).await.unwrap(), 1);
 
         // Saturation rolls back the entire native batch. Known retries still ACK.

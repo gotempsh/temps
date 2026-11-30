@@ -3,6 +3,7 @@
 
 import * as React from 'react'
 import * as TabsPrimitive from '@radix-ui/react-tabs'
+import type { LucideIcon } from 'lucide-react'
 
 import { cn } from '@/lib/utils'
 
@@ -40,8 +41,15 @@ const TabsTrigger = React.forwardRef<
   React.ElementRef<typeof TabsPrimitive.Trigger>,
   React.ComponentPropsWithoutRef<typeof TabsPrimitive.Trigger> & {
     count?: number
+    /**
+     * Shown before the label, never instead of it, and hidden from
+     * assistive technology. Give every tab in a strip one, or none.
+     * Dropped below `sm`: on a phone the label alone names the tab, and the
+     * icons' width would push the strip's last tabs out of view.
+     */
+    icon?: LucideIcon
   }
->(({ className, children, count, ...props }, forwardedRef) => {
+>(({ className, children, count, icon: Icon, ...props }, forwardedRef) => {
   const triggerRef = React.useRef<HTMLButtonElement | null>(null)
   const controlsRef = React.useRef<string | null>(null)
 
@@ -78,11 +86,14 @@ const TabsTrigger = React.forwardRef<
     <TabsPrimitive.Trigger
       ref={setRef}
       className={cn(
-        'inline-flex min-h-10 shrink-0 items-center justify-center gap-2 whitespace-nowrap border-b-2 border-transparent px-0 py-3 text-sm font-medium hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50 data-[state=active]:border-foreground data-[state=active]:text-foreground',
+        'inline-flex min-h-10 shrink-0 items-center justify-center gap-2 whitespace-nowrap border-b-2 border-transparent px-0 py-3 text-sm font-medium hover:text-foreground focus-visible:border-muted-foreground focus-visible:text-foreground focus-visible:outline-none disabled:pointer-events-none disabled:opacity-50 data-[state=active]:border-foreground data-[state=active]:text-foreground',
         className
       )}
       {...props}
     >
+      {Icon && (
+        <Icon className="size-4 shrink-0 max-sm:hidden" aria-hidden="true" />
+      )}
       {children}
       {count !== undefined && (
         <span className="rounded bg-muted px-1.5 text-xs tabular-nums text-muted-foreground">

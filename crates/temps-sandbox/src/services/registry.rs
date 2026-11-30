@@ -4,7 +4,7 @@
 //! In-memory map from sandbox internal ID → `SandboxHandle`. Keeps live
 //! container handles for the lifetime of the server process.
 //!
-//! Separate from `temps-agents::SandboxRegistry` because (a) we own
+//! Separate from `temps_sandbox_providers::sandbox_registry::SandboxRegistry` because (a) we own
 //! lifecycle differently (standalone sandboxes don't tie to agent runs)
 //! and (b) `release` here marks the DB row "destroyed" rather than
 //! deleting per-run data.
@@ -28,8 +28,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, RwLock};
 
-use temps_agents::error::AgentError;
-use temps_agents::sandbox::{
+use temps_agent_core::error::AgentError;
+use temps_sandbox_providers::{
     user::SANDBOX_CHOWN, RuntimeCompatibility, SandboxCreateConfig, SandboxHandle, SandboxProvider,
 };
 
@@ -51,8 +51,8 @@ pub enum VmProbe {
 /// the service's whole control group (systemd's default) or a host reboot takes
 /// them down; Docker containers and local processes are not, so that guess
 /// would be wrong for them.
-fn not_running_reason(backend: temps_agents::sandbox::SandboxBackend) -> String {
-    use temps_agents::sandbox::SandboxBackend;
+fn not_running_reason(backend: temps_sandbox_providers::SandboxBackend) -> String {
+    use temps_sandbox_providers::SandboxBackend;
     match backend {
         SandboxBackend::Firecracker | SandboxBackend::Microsandbox => format!(
             "its {backend} VM process exited or was stopped (for example when the Temps service \
@@ -94,7 +94,7 @@ impl PlannedDowntime {
 }
 
 /// The lock guards are held only for their `Drop`.
-#[allow(dead_code)]
+#[allow(dead_code)] // variants hold their guard only for its Drop
 enum Claim {
     Planned(tokio::sync::OwnedRwLockWriteGuard<()>),
     Observing(tokio::sync::OwnedRwLockReadGuard<()>),
@@ -147,6 +147,22 @@ pub struct StandaloneSandboxRegistry {
     /// recovered by name. Required: without it a worker sandbox would be
     /// looked for on the control plane and silently reported missing.
     nodes: Arc<dyn SandboxNodeLookup>,
+}
+
+/// The handle of agent run `run_id`'s Docker container on `node_id`, by its
+/// name (`temps-sandbox-<run>`), which Docker resolves to the container
+/// holding it now.
+fn agent_run_handle(node_id: Option<i32>, run_id: i32) -> SandboxHandle {
+    let name = format!("temps-sandbox-{run_id}");
+    SandboxHandle {
+        node_id,
+        sandbox_id: name.clone(),
+        sandbox_name: name,
+        work_dir: std::path::PathBuf::from("/home/temps/workspace"),
+        backend: temps_sandbox_providers::SandboxBackend::Docker,
+        image: String::new(),
+        conditions: Vec::new(),
+    }
 }
 
 /// Which node hosts a sandbox, by its internal id (ADR-048).
@@ -255,7 +271,7 @@ impl StandaloneSandboxRegistry {
     /// provider level (image is loaded from the tarball if not present).
     pub async fn create_from_snapshot(
         &self,
-        artifact: &temps_agents::sandbox::SnapshotArtifact,
+        artifact: &temps_sandbox_providers::SnapshotArtifact,
         config: SandboxCreateConfig,
     ) -> Result<SandboxHandle, AgentError> {
         let id = config.run_id;
@@ -339,7 +355,7 @@ impl StandaloneSandboxRegistry {
         &self,
         id: i32,
         public_id: &str,
-        artifact: &temps_agents::sandbox::SnapshotArtifact,
+        artifact: &temps_sandbox_providers::SnapshotArtifact,
         config: SandboxCreateConfig,
     ) -> Result<SandboxHandle, AgentError> {
         if let Ok(handle) = self.get_or_recover(id, public_id).await {
@@ -406,7 +422,11 @@ impl StandaloneSandboxRegistry {
     /// provider side returns handles for stopped sandboxes too, so lifecycle
     /// ops like `start` can act on them. Callers that need the container
     /// to be running (e.g. `exec`) must check separately.
-    async fn get_or_recover(&self, id: i32, public_id: &str) -> Result<SandboxHandle, AgentError> {
+    pub(crate) async fn get_or_recover(
+        &self,
+        id: i32,
+        public_id: &str,
+    ) -> Result<SandboxHandle, AgentError> {
         if let Some(h) = self.handles.read().await.get(&id).cloned() {
             return Ok(h);
         }
@@ -682,6 +702,39 @@ impl StandaloneSandboxRegistry {
         }
     }
 
+    /// Apply an egress policy to the sandbox's compute. Same recovery as
+    /// [`Self::start`]. Callers serialize it with other compute changes
+    /// through [`Self::begin_planned_downtime`].
+    pub async fn set_egress_policy(
+        &self,
+        id: i32,
+        public_id: &str,
+        policy: &temps_sandbox_providers::SandboxEgressPolicy,
+    ) -> Result<(), AgentError> {
+        let handle = self.get_or_recover(id, public_id).await?;
+        self.provider.set_egress_policy(&handle, policy).await
+    }
+
+    /// [`Self::set_egress_policy`] for sandbox `id` that agent run `run_id`
+    /// started on the Docker backend. Its container is named after the run,
+    /// not the public id, and its handle lives with the run rather than in
+    /// this registry, so the container is reached by that name: Docker
+    /// resolves a name to whatever container holds it now, so a replaced
+    /// container is never mistaken for the old one. Nothing is recovered
+    /// (recovery walks the workspace) and nothing is kept here, so this
+    /// registry's own lifecycle calls never take it for a standalone
+    /// sandbox. Callers serialize it as for [`Self::set_egress_policy`].
+    pub async fn set_agent_run_egress_policy(
+        &self,
+        id: i32,
+        run_id: i32,
+        policy: &temps_sandbox_providers::SandboxEgressPolicy,
+    ) -> Result<(), AgentError> {
+        let node_id = self.node_of(id).await?;
+        let handle = agent_run_handle(node_id, run_id);
+        self.provider.set_egress_policy(&handle, policy).await
+    }
+
     /// Grow the sandbox's root disk (Firecracker only). Same recovery.
     pub async fn resize_disk(
         &self,
@@ -819,8 +872,8 @@ mod tests {
     use std::collections::HashMap;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use temps_agents::ai_cli::OnEventCallback;
-    use temps_agents::sandbox::{SandboxExecResult, SandboxHandle};
+    use temps_agent_core::OnEventCallback;
+    use temps_sandbox_providers::{SandboxExecResult, SandboxHandle};
 
     /// What [`FakeProvider::is_alive`] answers.
     #[derive(Clone, Copy)]
@@ -861,6 +914,10 @@ mod tests {
         released: std::sync::Mutex<Vec<(Option<i32>, String)>>,
         /// Whether releasing leftovers fails, like a daemon that is down.
         release_fails: bool,
+        /// `(node, sandbox id)` of every egress policy applied.
+        egress_applied: std::sync::Mutex<Vec<(Option<i32>, String)>>,
+        /// How many egress policy changes fail before they succeed.
+        egress_failures_remaining: AtomicUsize,
     }
 
     impl FakeProvider {
@@ -881,6 +938,8 @@ mod tests {
                 recovered_on: std::sync::Mutex::new(Vec::new()),
                 released: std::sync::Mutex::new(Vec::new()),
                 release_fails: false,
+                egress_applied: std::sync::Mutex::new(Vec::new()),
+                egress_failures_remaining: AtomicUsize::new(0),
             }
         }
 
@@ -939,8 +998,9 @@ mod tests {
                 sandbox_id: format!("docker-id-{}", config.run_id),
                 sandbox_name: format!("temps-sandbox-{}", config.run_id),
                 work_dir: PathBuf::from("/workspace"),
-                backend: temps_agents::sandbox::SandboxBackend::Docker,
+                backend: temps_sandbox_providers::SandboxBackend::Docker,
                 image: String::new(),
+                conditions: Vec::new(),
             })
         }
 
@@ -1011,7 +1071,7 @@ mod tests {
             &self,
             _handle: &SandboxHandle,
             pattern: &str,
-            _signal: temps_agents::sandbox::KillSignal,
+            _signal: temps_sandbox_providers::KillSignal,
         ) -> Result<(), AgentError> {
             let _ = pattern;
             Ok(())
@@ -1094,8 +1154,9 @@ mod tests {
                 sandbox_id: id.clone(),
                 sandbox_name: format!("temps-sandbox-{}", container_name),
                 work_dir: PathBuf::from("/workspace"),
-                backend: temps_agents::sandbox::SandboxBackend::Docker,
+                backend: temps_sandbox_providers::SandboxBackend::Docker,
                 image: String::new(),
+                conditions: Vec::new(),
             }))
         }
 
@@ -1128,6 +1189,28 @@ mod tests {
                 .push(node_id);
             let recovered = self.recover_by_name(container_name).await?;
             Ok(recovered.map(|h| SandboxHandle { node_id, ..h }))
+        }
+
+        async fn set_egress_policy(
+            &self,
+            handle: &SandboxHandle,
+            _policy: &temps_sandbox_providers::SandboxEgressPolicy,
+        ) -> Result<(), AgentError> {
+            if self
+                .egress_failures_remaining
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+            {
+                return Err(AgentError::SandboxProviderUnavailable {
+                    provider: "fake".into(),
+                    reason: "container replaced".into(),
+                });
+            }
+            self.egress_applied
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((handle.node_id, handle.sandbox_id.clone()));
+            Ok(())
         }
 
         fn name(&self) -> &str {
@@ -1177,6 +1260,53 @@ mod tests {
             vec![Some(7)]
         );
         assert_eq!(provider.stops.load(Ordering::SeqCst), 1);
+    }
+
+    /// An agent run's sandbox is reached by its run's container name, on
+    /// the node its row names, without a recovery (which walks the
+    /// workspace) and without keeping a handle here: each change names the
+    /// container afresh, so a replaced one is never confused with the old.
+    #[tokio::test]
+    async fn an_agent_run_sandbox_is_reached_by_its_runs_container_name() {
+        let provider = Arc::new(FakeProvider::new());
+        let reg =
+            StandaloneSandboxRegistry::new(provider.clone(), Arc::new(FixedNode(Ok(Some(7)))));
+        let policy = temps_sandbox_providers::SandboxEgressPolicy::internet();
+
+        for _ in 0..2 {
+            reg.set_agent_run_egress_policy(42, 17, &policy)
+                .await
+                .expect("applied");
+        }
+        assert_eq!(
+            *provider.egress_applied.lock().expect("egress_applied"),
+            vec![
+                (Some(7), "temps-sandbox-17".to_string()),
+                (Some(7), "temps-sandbox-17".to_string())
+            ],
+            "applied to the run's container on its node, each time by name"
+        );
+        assert!(
+            provider
+                .recovered_on
+                .lock()
+                .expect("recovered_on")
+                .is_empty(),
+            "nothing recovered"
+        );
+        assert!(
+            reg.handles.read().await.get(&42).is_none(),
+            "not taken for a standalone sandbox"
+        );
+
+        // A failure is the provider's, returned as it is.
+        provider
+            .egress_failures_remaining
+            .store(1, Ordering::SeqCst);
+        assert!(matches!(
+            reg.set_agent_run_egress_policy(42, 17, &policy).await,
+            Err(AgentError::SandboxProviderUnavailable { .. })
+        ));
     }
 
     /// Requests that reach a sandbox together after a restart share one
@@ -1613,8 +1743,9 @@ mod tests {
                 sandbox_id: "stale-docker-id".to_string(),
                 sandbox_name: "temps-sandbox-abc123".to_string(),
                 work_dir: PathBuf::from("/workspace"),
-                backend: temps_agents::sandbox::SandboxBackend::Docker,
+                backend: temps_sandbox_providers::SandboxBackend::Docker,
                 image: String::new(),
+                conditions: Vec::new(),
             },
         );
 
@@ -1642,8 +1773,9 @@ mod tests {
                 sandbox_id: "docker-id-42".to_string(),
                 sandbox_name: "temps-sandbox-abc123".to_string(),
                 work_dir: PathBuf::from("/workspace"),
-                backend: temps_agents::sandbox::SandboxBackend::Docker,
+                backend: temps_sandbox_providers::SandboxBackend::Docker,
                 image: String::new(),
+                conditions: Vec::new(),
             },
         );
 
@@ -1818,6 +1950,7 @@ mod tests {
             pids_limit: None,
             disk_size_mb: None,
             allow_docker: false,
+            egress_policy: Default::default(),
             network_mode: None,
             env_vars: HashMap::new(),
             idle_timeout: Duration::from_secs(60),
@@ -1851,6 +1984,7 @@ mod tests {
             pids_limit: None,
             disk_size_mb: None,
             allow_docker: false,
+            egress_policy: Default::default(),
             network_mode: None,
             env_vars: HashMap::new(),
             idle_timeout: Duration::from_secs(60),

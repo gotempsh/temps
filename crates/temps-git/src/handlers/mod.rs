@@ -10,6 +10,8 @@ pub mod gitea;
 pub mod github;
 pub mod gitlab;
 pub mod public;
+mod pull_request;
+pub mod reauthorize;
 pub mod repositories;
 pub mod types;
 pub mod update_token;
@@ -27,6 +29,23 @@ pub use public::PublicRepositoriesApiDoc;
 /// so no delivery that worked is refused; the other providers set their own.
 pub(crate) const PROVIDER_EVENT_BODY_LIMIT: usize = 2 * 1024 * 1024;
 
+/// Whether `name` cannot name any branch, so a lookup for it is rejected
+/// before the provider is asked: it is empty, or holds nothing but ASCII
+/// spaces and control characters, which `git check-ref-format` forbids in
+/// every ref. Unicode whitespace such as U+00A0 or U+2003 is allowed in a
+/// ref, so a name made only of it is a real, if unusual, branch.
+pub(crate) fn is_impossible_branch_name(name: &str) -> bool {
+    name.bytes().all(|byte| byte <= b' ' || byte == 0x7f)
+}
+
+/// Extract a branch without changing occurrences of the prefix inside its name.
+fn branch_from_ref(git_ref: &str, allow_bare: bool) -> Option<String> {
+    git_ref
+        .strip_prefix("refs/heads/")
+        .or_else(|| (allow_bare && !git_ref.starts_with("refs/")).then_some(git_ref))
+        .map(str::to_owned)
+}
+
 /// Configure the session-authenticated routes for git providers: provider and
 /// connection management, repository browsing, and the OAuth/installation
 /// callbacks a provider redirects the operator's browser to.
@@ -36,6 +55,7 @@ pub fn configure_routes() -> Router<Arc<AppState>> {
         .merge(github::configure_routes())
         .merge(gitlab::configure_routes())
         .merge(public::configure_routes())
+        .merge(reauthorize::configure_routes())
 }
 
 /// Configure the webhook receivers git providers deliver events to (ADR-051
@@ -56,7 +76,7 @@ pub fn configure_public_routes() -> Router<Arc<AppState>> {
 }
 
 #[cfg(test)]
-mod public_route_tests {
+pub(crate) mod public_route_tests {
     //! ADR-051 D3: provider webhook receivers live on the public router, the
     //! browser-driven callbacks stay on the admin router, and every receiver
     //! bounds its request body.
@@ -79,7 +99,7 @@ mod public_route_tests {
         async fn create_audit_log(
             &self,
             _operation: &dyn AuditOperation,
-        ) -> temps_core::anyhow::Result<()> {
+        ) -> temps_core::AuditResult<()> {
             Ok(())
         }
     }
@@ -113,8 +133,16 @@ mod public_route_tests {
     /// Handler state over a database that has nothing queued: any query a
     /// handler issues fails, so a response that needed no data proves the
     /// request was turned away before any database work.
-    fn state() -> Arc<AppState> {
-        let db = Arc::new(MockDatabase::new(DatabaseBackend::Postgres).into_connection());
+    pub(crate) fn state() -> Arc<AppState> {
+        state_over(MockDatabase::new(DatabaseBackend::Postgres))
+    }
+
+    /// Like [`state`], over a database the test has queued results on.
+    pub(crate) fn state_over(database: MockDatabase) -> Arc<AppState> {
+        state_with_db(Arc::new(database.into_connection()))
+    }
+
+    pub(crate) fn state_with_db(db: Arc<temps_database::DbConnection>) -> Arc<AppState> {
         let config_service = Arc::new(temps_config::ConfigService::new(
             Arc::new(
                 temps_config::ServerConfig::new(
@@ -139,6 +167,7 @@ mod public_route_tests {
                 ),
                 queue.clone(),
                 config_service.clone(),
+                Arc::new(temps_core::NoopAuditLogger),
             ),
         );
         let github_service = Arc::new(crate::services::github::GithubAppService::new(
@@ -229,6 +258,7 @@ mod public_route_tests {
     #[tokio::test]
     async fn browser_callbacks_and_management_routes_stay_off_the_public_router() {
         for path in [
+            "/git-providers/github/manifest/start",
             "/webhook/git/github/auth",
             "/webhook/git/github/callback",
             "/webhook/git/github/install",
@@ -304,6 +334,32 @@ mod public_route_tests {
                 status(configure_public_routes(), post(path, oversized.clone())).await,
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "{path} must bound its request body"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod branch_name_tests {
+    use super::is_impossible_branch_name;
+
+    #[test]
+    fn only_names_no_ref_can_have_are_impossible() {
+        for impossible in ["", " ", "  ", "\t", "\n", " \u{7f} "] {
+            assert!(
+                is_impossible_branch_name(impossible),
+                "{impossible:?} cannot be a branch"
+            );
+        }
+    }
+
+    #[test]
+    fn unicode_whitespace_is_a_branch_name_git_accepts() {
+        // `git check-ref-format refs/heads/<name>` accepts each of these.
+        for possible in ["\u{a0}", "\u{2003}", "\u{a0}\u{2003}", "main", " main"] {
+            assert!(
+                !is_impossible_branch_name(possible),
+                "{possible:?} can name a branch"
             );
         }
     }

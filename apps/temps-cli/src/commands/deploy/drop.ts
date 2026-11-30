@@ -403,6 +403,7 @@ export async function drop(path: string, options: DropOptions): Promise<void> {
         deploymentId: deployment.id,
         timeoutSecs: Number(options.timeout || '600'),
         projectName: target.slug,
+        staticFiles: candidate.isStatic,
       })
       if (!result.success) process.exitCode = 1
     } else {

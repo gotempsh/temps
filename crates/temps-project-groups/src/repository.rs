@@ -400,14 +400,19 @@ async fn ref_exists(
 /// messages can carry upstream API detail, so they are logged, not returned.
 fn public_error_reason(error: PublicRepoError) -> String {
     let reason = match &error {
-        PublicRepoError::NotFound(_)
-        | PublicRepoError::RepositoryNotPublic(_)
+        PublicRepoError::NotFound { .. }
+        | PublicRepoError::RepositoryNotPublic { .. }
         | PublicRepoError::PermissionDenied { .. } => "it does not exist or is not public",
         PublicRepoError::RateLimitExceeded => {
             "the provider's rate limit for anonymous requests was reached; try again later"
         }
-        PublicRepoError::BranchNotFound(_) => "the branch does not exist",
-        PublicRepoError::ProviderNotSupported(_) => "this provider is not supported",
+        PublicRepoError::BranchNotFound { .. } => "the branch does not exist",
+        // The branch was neither confirmed nor ruled out, so this must not
+        // read as "the branch does not exist".
+        PublicRepoError::BranchLookupUnavailable { .. } => {
+            "the provider's branch listing was capped before this branch, so it could not be verified; deploy by commit or try again later"
+        }
+        PublicRepoError::ProviderNotSupported { .. } => "this provider is not supported",
         PublicRepoError::ResponseTooLarge { .. } => "the provider's response was too large",
         PublicRepoError::ApiError(_) | PublicRepoError::Internal(_) => {
             "the provider could not be reached or returned an error; try again later"
@@ -1314,7 +1319,7 @@ pub(crate) mod tests {
     }
 
     use temps_git::services::git_provider::FileContent;
-    use temps_git::services::public_repo::{PublicBranch, PublicRepoInfo};
+    use temps_git::services::public_repo::{PublicBranch, PublicBranchList, PublicRepoInfo};
 
     /// A public provider whose branches, and the tags and commits its lookups
     /// resolve, are fixed, counting the tag lookups made.
@@ -1357,8 +1362,8 @@ pub(crate) mod tests {
             &self,
             _owner: &str,
             _repo: &str,
-        ) -> Result<Vec<PublicBranch>, PublicRepoError> {
-            Ok(Vec::new())
+        ) -> Result<PublicBranchList, PublicRepoError> {
+            Ok(PublicBranchList::complete(Vec::new()))
         }
 
         async fn get_branch(
@@ -1491,7 +1496,7 @@ pub(crate) mod tests {
 
     use crate::service::{CreateProjectGroupRequest, ProjectGroupService};
     use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
-    use temps_database::test_utils::TestDatabase;
+    use temps_test_utils::TestDatabase;
 
     struct NoQueue;
 
@@ -1544,6 +1549,7 @@ pub(crate) mod tests {
             encryption.clone(),
             queue.clone(),
             config.clone(),
+            Arc::new(temps_core::NoopAuditLogger),
         ));
         let environments = Arc::new(temps_environments::EnvironmentService::new(
             db.clone(),

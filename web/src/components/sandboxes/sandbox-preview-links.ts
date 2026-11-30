@@ -56,16 +56,11 @@ export function toPreviewLinkBody(values: PreviewLinkFormValues): {
 export function previewLinkBlockedReason(options: {
   /** Preview URLs are configured on this install. */
   configured: boolean
-  /** The sandbox runs on a worker node, which has no preview URLs yet. */
-  onWorkerNode: boolean
   hasPassword: boolean
   destroyed: boolean
   running: boolean
 }): string | null {
   if (options.destroyed) return 'This sandbox has been destroyed.'
-  if (options.onWorkerNode) {
-    return 'Preview URLs are not available yet for sandboxes on worker nodes. Create the sandbox on the control plane to share a preview.'
-  }
   if (!options.configured) {
     return 'Preview URLs are not configured on this install, so there is nothing to link to. Configure a preview domain in the platform settings first.'
   }
@@ -80,17 +75,18 @@ export function previewLinkBlockedReason(options: {
 
 /**
  * When a link stops working, as a wall-clock time. `expires_at` from the API
- * is Unix seconds. An absolute time never goes stale on screen the way a
+ * is an ISO 8601 timestamp. An absolute time never goes stale on screen the way a
  * "in 1 h" label computed once would.
  */
 export function previewLinkExpiry(
-  expiresAt: number,
+  /** ISO 8601, as the API returns it. */
+  expiresAt: string,
   options: { locale?: string; timeZone?: string } = {}
 ): string {
   // Date and time are formatted separately and joined here: a combined
   // `toLocaleString` uses a locale-data-version-dependent connector
   // ("Jan 1, 12:30 PM" in one ICU release, "Jan 1 at 12:30 PM" in another).
-  const at = new Date(expiresAt * 1000)
+  const at = new Date(expiresAt)
   const day = at.toLocaleDateString(options.locale, {
     month: 'short',
     day: 'numeric',

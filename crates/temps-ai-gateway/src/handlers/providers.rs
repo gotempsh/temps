@@ -10,9 +10,9 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-use temps_auth::permission_guard;
-use temps_auth::permissions::Permission;
-use temps_auth::{AuthContext, RequireAuth};
+use temps_authz::permission_guard;
+use temps_authz::permissions::Permission;
+use temps_authz::{AuthContext, RequireAuth};
 use temps_core::problemdetails;
 use temps_core::problemdetails::{Problem, ProblemDetails};
 use temps_core::secret_string::SecretString;
@@ -28,7 +28,9 @@ use crate::handlers::provider_audit::{
 use crate::handlers::types::AiGatewayAppState;
 use crate::provider_url::KeyTrust;
 use crate::self_hosted::{is_self_hosted, SelfHostedCapabilities};
-use crate::services::{NewProviderKey, ProviderKeyUpdate, TrustChange, TrustRequest};
+use crate::services::{
+    NewProviderKey, ProviderKeyService, ProviderKeyUpdate, TrustChange, TrustRequest,
+};
 use crate::types::DiscoveredModel;
 
 // ============================================================================
@@ -51,9 +53,21 @@ impl From<AiGatewayError> for Problem {
                     .with_title("Internal Server Error")
                     .with_detail(error.to_string())
             }
+            AiGatewayError::UpstreamTimeout { .. } => {
+                problemdetails::new(StatusCode::GATEWAY_TIMEOUT)
+                    .with_title("AI Provider Timed Out")
+                    .with_detail(error.to_string())
+            }
             AiGatewayError::HttpClient(_) => problemdetails::new(StatusCode::BAD_GATEWAY)
                 .with_title("AI Provider Unavailable")
                 .with_detail(error.to_string()),
+            AiGatewayError::UpstreamMalformedResponse { ref provider, .. } => {
+                problemdetails::new(StatusCode::BAD_GATEWAY)
+                    .with_title("AI Provider Returned An Unreadable Response")
+                    .with_detail(format!(
+                        "Provider '{provider}' returned a response Temps could not read"
+                    ))
+            }
             AiGatewayError::ProviderNotConfigured { .. } => {
                 problemdetails::new(StatusCode::NOT_FOUND)
                     .with_title("Provider Not Configured")
@@ -65,11 +79,19 @@ impl From<AiGatewayError> for Problem {
             AiGatewayError::ModelNotAllowed { .. } => problemdetails::new(StatusCode::FORBIDDEN)
                 .with_title("Model Not Allowed")
                 .with_detail(error.to_string()),
-            AiGatewayError::UpstreamError { status, .. } => {
-                let http_status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
+            AiGatewayError::UpstreamError {
+                ref model,
+                status,
+                ref message,
+            } => {
+                let http_status =
+                    StatusCode::from_u16(crate::error::upstream_failure_status(status))
+                        .unwrap_or(StatusCode::BAD_GATEWAY);
                 problemdetails::new(http_status)
                     .with_title("Upstream Provider Error")
-                    .with_detail(error.to_string())
+                    .with_detail(crate::error::upstream_failure_message(
+                        model, status, message,
+                    ))
             }
             AiGatewayError::TranslationError { .. } => problemdetails::new(StatusCode::BAD_GATEWAY)
                 .with_title("Translation Error")
@@ -322,7 +344,7 @@ pub struct CreateProviderKeyRequest {
     pub api_key: SecretString,
     /// Required for "openai_compatible", e.g. "http://10.0.0.5:8000/v1".
     pub base_url: Option<String>,
-    /// Model id to pin for this provider (e.g. "gpt-4o-mini"). Required for
+    /// Model id to pin for this provider (e.g. "gpt-6.2-sol"). Required for
     /// "openai_compatible": it must be one of the models the server lists
     /// (see `POST /ai/providers/discover`), and is used to verify the key.
     pub default_model: Option<String>,
@@ -375,22 +397,18 @@ pub struct UpdateProviderKeyRequest {
     pub capabilities: Option<SelfHostedCapabilities>,
 }
 
-/// The endpoint and model a replacement key is checked against: those the same
-/// request sets, otherwise the ones already on the key. A field the request
-/// clears is checked as cleared, which is how the key will then be used.
-fn replacement_check_target<'a>(
+/// The endpoint a replacement key is checked against: the one the same
+/// request sets, otherwise the key's own. An endpoint the request clears is
+/// checked as cleared, which is how the key will then be used. The model is
+/// chosen by `ProviderKeyService::replacement_check`.
+fn replacement_check_base_url<'a>(
     current: &'a temps_entities::ai_provider_keys::Model,
     request: &'a UpdateProviderKeyRequest,
-) -> (Option<&'a str>, Option<&'a str>) {
-    let base_url = match request.base_url.as_ref() {
+) -> Option<&'a str> {
+    match request.base_url.as_ref() {
         Some(requested) => requested.as_deref(),
         None => current.base_url.as_deref(),
-    };
-    let default_model = match request.default_model.as_ref() {
-        Some(requested) => requested.as_deref(),
-        None => current.default_model.as_deref(),
-    };
-    (base_url, default_model)
+    }
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -640,7 +658,7 @@ async fn create_provider_key(
     // Verify the key works before persisting it. Fails fast with a 400 so
     // the UI doesn't end up with a stored-but-broken credential. The base
     // URL is validated (with DNS) before anything is sent.
-    app_state
+    let verified_model = app_state
         .gateway_service
         .test_provider(
             &request.provider,
@@ -658,6 +676,12 @@ async fn create_provider_key(
                     .map(|_| request.provider.as_str()),
             )
         })?;
+    // A key with no chosen model that only verified on an earlier low-cost
+    // model (the current one was refused) defaults to the model that
+    // answered, shown on the key like any default, instead of internal calls
+    // starting from the refused one.
+    let default_model =
+        default_after_verification(&request.provider, default_model, verified_model);
 
     let mut key = app_state
         .provider_key_service
@@ -980,32 +1004,38 @@ async fn update_provider_key(
     let before = app_state.provider_key_service.get_by_id(id).await?;
 
     // A replacement key is verified like a new one, against the endpoint and
-    // model it will be used with, before it overwrites a working key.
+    // the model internal calls will use through it, before it overwrites a
+    // working key.
     if let Some(api_key) = request.api_key.as_ref() {
-        let (base_url, default_model) = replacement_check_target(&before, &request);
+        let base_url = replacement_check_base_url(&before, &request);
         let check_trust = match request.trust_private_address {
             Some(trust) => requested_key_trust(&auth, trust, base_url)?,
             None => KeyTrust::from_stored(before.trusted_private_address.as_deref()),
         };
+        let check = app_state
+            .provider_key_service
+            .replacement_check(
+                &before,
+                request.default_model.as_ref().map(|model| model.as_deref()),
+            )
+            .await?;
         app_state
             .gateway_service
             .test_provider(
                 &before.provider,
                 api_key.expose(),
                 base_url,
-                default_model,
+                check.model.as_deref(),
                 check_trust,
             )
             .await
             .map_err(|error| match error {
                 AiGatewayError::InvalidProviderUrl { .. } => error,
-                other => AiGatewayError::Validation {
-                    message: format!(
-                        "API key verification failed for provider key {id} ('{}'); the current key was kept: {}",
-                        before.display_name,
-                        other.summary()
-                    ),
-                },
+                other => ProviderKeyService::replacement_verification_failed(
+                    &before,
+                    &check,
+                    &other.summary(),
+                ),
             })?;
     }
 
@@ -1134,7 +1164,7 @@ async fn test_provider_key_inline(
     let latency_ms = start.elapsed().as_millis() as u64;
 
     let response = match result {
-        Ok(()) => TestProviderKeyResponse {
+        Ok(_) => TestProviderKeyResponse {
             success: true,
             provider: request.provider,
             error: None,
@@ -1196,7 +1226,7 @@ async fn test_provider_key_by_id(
     let latency_ms = start.elapsed().as_millis() as u64;
 
     let response = match result {
-        Ok(()) => TestProviderKeyResponse {
+        Ok(_) => TestProviderKeyResponse {
             success: true,
             provider: provider_name,
             error: None,
@@ -1257,7 +1287,7 @@ mod patch_deser_tests {
 
 #[cfg(test)]
 mod replacement_check_tests {
-    use super::{replacement_check_target, UpdateProviderKeyRequest};
+    use super::{replacement_check_base_url, UpdateProviderKeyRequest};
     use chrono::Utc;
     use temps_entities::ai_provider_keys;
 
@@ -1288,9 +1318,11 @@ mod replacement_check_tests {
         let current = key(Some("https://llm.example.test/v1"), Some("small-model"));
         let update = request(r#"{"api_key":"sk-new"}"#);
         assert_eq!(
-            replacement_check_target(&current, &update),
-            (Some("https://llm.example.test/v1"), Some("small-model"))
+            replacement_check_base_url(&current, &update),
+            Some("https://llm.example.test/v1")
         );
+        // An absent default model leaves the key's routing to decide.
+        assert_eq!(update.default_model, None);
     }
 
     #[test]
@@ -1300,16 +1332,20 @@ mod replacement_check_tests {
             r#"{"api_key":"sk-new","base_url":"https://new.example.test/v1","default_model":"new-model"}"#,
         );
         assert_eq!(
-            replacement_check_target(&current, &update),
-            (Some("https://new.example.test/v1"), Some("new-model"))
+            replacement_check_base_url(&current, &update),
+            Some("https://new.example.test/v1")
         );
+        assert_eq!(update.default_model, Some(Some("new-model".to_string())));
     }
 
     #[test]
     fn a_cleared_endpoint_or_model_is_checked_as_cleared() {
         let current = key(Some("https://old.example.test/v1"), Some("old-model"));
         let update = request(r#"{"api_key":"sk-new","base_url":null,"default_model":null}"#);
-        assert_eq!(replacement_check_target(&current, &update), (None, None));
+        assert_eq!(replacement_check_base_url(&current, &update), None);
+        // A cleared default model is not an absent one: the key will route
+        // without its pin, and that is what is checked.
+        assert_eq!(update.default_model, Some(None));
     }
 
     #[test]
@@ -1320,8 +1356,45 @@ mod replacement_check_tests {
     }
 }
 
+/// The default model a new key is created with: the one requested, else the
+/// model verification succeeded on when that was a fallback (the provider
+/// refused the current low-cost model), else none.
+fn default_after_verification(
+    provider: &str,
+    requested: Option<String>,
+    verified: String,
+) -> Option<String> {
+    requested.or_else(|| {
+        (crate::providers::low_cost_default_model(provider) != Some(verified.as_str()))
+            .then_some(verified)
+    })
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_key_verified_on_a_fallback_model_defaults_to_it() {
+        // Verified on the current low-cost model: no default is pinned.
+        assert_eq!(
+            super::default_after_verification("openai", None, "gpt-6-luna".into()),
+            None
+        );
+        // The current one was refused and gpt-5-nano answered.
+        assert_eq!(
+            super::default_after_verification("openai", None, "gpt-5-nano".into()),
+            Some("gpt-5-nano".to_string())
+        );
+        // A model the administrator chose always wins.
+        assert_eq!(
+            super::default_after_verification(
+                "openai",
+                Some("gpt-6.2-sol".into()),
+                "gpt-6.2-sol".into()
+            ),
+            Some("gpt-6.2-sol".to_string())
+        );
+    }
+
     use super::*;
 
     fn upstream_error() -> AiGatewayError {

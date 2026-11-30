@@ -2,20 +2,36 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import type { Command } from 'commander'
-import { createApiKey, getSettings, updateSettings } from '../../api/sdk.gen.js'
+import { createApiKey, deleteApiKey, getApiKey, getSettings, updateSettings } from '../../api/sdk.gen.js'
 import type { AppSettings } from '../../api/types.gen.js'
 import { loginWithDevice } from '../auth/login.js'
 import { getActiveContext, getContext, listContexts } from '../../config/contexts.js'
 import { credentials, getApiUrl, requireAuth } from '../../config/store.js'
 import { client, getErrorMessage, getWebUrl, setupClient } from '../../lib/api-client.js'
+import { settingsWriteBody, settingsWriteError } from '../../lib/settings-revision.js'
 import { header, icons, info, keyValue, newline, success, warning } from '../../ui/output.js'
-import { promptCheckbox, promptConfirm, promptSearch, promptSelect, promptText } from '../../ui/prompts.js'
+import { promptConfirm, promptSearch, promptSelect, promptText } from '../../ui/prompts.js'
 import { withSpinner } from '../../ui/spinner.js'
 import { printTable, type TableColumn } from '../../ui/table.js'
 import { CLIENT_ADAPTERS, getClientAdapter, listClientIds } from './clients/index.js'
 import { TOKEN_ENV_VAR as CODEX_TOKEN_ENV_VAR } from './clients/codex.js'
 import { buildMcpUrl, isValidGroupKey, parseMcpUrl, TOOL_GROUPS } from './groups.js'
 import { probeMcpEndpoint } from './probe.js'
+import { bridgeAction, bridgePackageSpec, checkBridgeAddress, resolveFolder } from './bridge.js'
+import * as fs from 'node:fs'
+import { randomBytes } from 'node:crypto'
+import { addCredentialSources } from '../../lib/value-source.js'
+import {
+  forgetMintedKey,
+  installScope,
+  isRecordedKey,
+  keyDigest,
+  mintedKeyFor,
+  mintedKeysFor,
+  recordedDigests,
+  recordMintedKey,
+  type MintedKey,
+} from './minted-keys.js'
 
 /**
  * The scheme+host+port a URL resolves to, for comparing whether two URLs
@@ -184,7 +200,11 @@ async function selectMcpTarget(options: { url?: string; yes?: boolean }): Promis
         value: c.name,
         description: c.url,
       })),
-      { name: 'Enter a different URL...', value: CUSTOM_TARGET, alwaysShow: true },
+      {
+        name: 'Enter a different URL...',
+        value: CUSTOM_TARGET,
+        alwaysShow: true,
+      },
     ],
   })
 
@@ -210,12 +230,24 @@ interface AddOptions {
   yes?: boolean
   apiKey?: string
   url?: string
+  deployFolder?: string[]
 }
 
+/** Collects a repeatable option's values. */
+function collect(value: string, previous: string[] = []): string[] {
+  return [...previous, value]
+}
+
+/** The version `mcp add` pins the bridge to: this CLI's own. */
+let cliVersion = 'latest'
+
 export function registerMcpCommands(program: Command): void {
+  cliVersion = program.version() ?? 'latest'
   const mcp = program
     .command('mcp')
-    .description('Configure this Temps instance as an MCP server for AI clients (Claude Code, Claude Desktop, Codex, Cursor, VS Code, Windsurf, Zed)')
+    .description(
+      'Configure this Temps instance as an MCP server for AI clients (Claude Code, Claude Desktop, Codex, Cursor, VS Code, Windsurf, Zed)',
+    )
 
   mcp
     .command('enable')
@@ -229,20 +261,40 @@ export function registerMcpCommands(program: Command): void {
     .option('-u, --url <url>', URL_OPTION_DESCRIPTION)
     .action(disableAction)
 
-  mcp
+  const addCommand = mcp
     .command('add [client]')
-    .description(`Configure an AI client to connect to this Temps instance over MCP. Clients: ${listClientIds().join(', ')}`)
-    .option('-g, --groups <groups>', 'Comma-separated tool groups to enable (default: all)')
+    .description(
+      `Configure an AI client to connect to this Temps instance over MCP. Clients: ${listClientIds().join(', ')}`,
+    )
+    .option(
+      '-g, --groups <groups>',
+      'Legacy tool-group filter (optional; does not restrict temps/temps_write permissions)',
+    )
     .option('-w, --write', 'Enable write tools (deploy, delete, restart, etc). Default: read-only')
     .option('-k, --api-key <key>', 'Use this API key instead of creating or prompting for one')
     .option('-u, --url <url>', URL_OPTION_DESCRIPTION)
-    .option('-y, --yes', 'Skip prompts and confirmation (uses defaults; requires --api-key or an existing login)')
+    .option(
+      '-y, --yes',
+      'Skip prompts and confirmation (uses defaults; requires --api-key or an existing login; creates a key for the app: read-only, or with --write one that can make changes)',
+    )
+    .option(
+      '-d, --deploy-folder <dir>',
+      'Let the agent deploy project folders from this computer, from inside this folder (repeatable). The app then runs the Temps bridge locally (temps mcp bridge) instead of connecting over HTTP. Implies --write',
+      collect,
+    )
     .action(addAction)
+  addCredentialSources(addCommand, [{ flag: 'api-key', what: 'the API key' }])
 
   mcp
-    .command('remove [client]')
-    .description('Remove the Temps MCP server from an AI client')
-    .action(removeAction)
+    .command('bridge')
+    .description(
+      'Run the Temps MCP server on this computer over stdio, adding a tool that deploys local folders. AI apps start this themselves (see mcp add --deploy-folder); the API key comes from TEMPS_API_KEY',
+    )
+    .option('-u, --url <url>', 'The address of your Temps console (default: TEMPS_URL)')
+    .option('-f, --folder <dir>', 'A folder the agent may deploy from, with everything inside it (repeatable)', collect)
+    .action(bridgeAction)
+
+  mcp.command('remove [client]').description('Remove the Temps MCP server from an AI client').action(removeAction)
 
   mcp
     .command('status')
@@ -262,21 +314,27 @@ async function setMcpServerEnabled(enabled: boolean, urlOverride?: string): Prom
     // PUT /settings replaces every field not present in the body with its
     // Rust default, so this must send the full current settings with only
     // mcp_server changed -- same rule as apps/temps-cli/src/commands/settings/index.ts.
-    const { data: currentSettings, error: getError } = await getSettings({ client })
+    const { data: currentSettings, error: getError } = await getSettings({
+      client,
+    })
     if (getError) throw new Error(getErrorMessage(getError))
 
     const { error } = await updateSettings({
       client,
-      body: { ...currentSettings, mcp_server: { enabled } } as AppSettings,
+      body: settingsWriteBody(currentSettings, {
+        mcp_server: { enabled },
+      }) as AppSettings,
     })
-    if (error) throw new Error(getErrorMessage(error))
+    if (error) throw new Error(settingsWriteError(error))
   })
 }
 
 async function enableAction(options: { url?: string }): Promise<void> {
   await setMcpServerEnabled(true, options.url)
   success('MCP server enabled.')
-  info('Run `bunx @temps-sdk/cli mcp add <client>` to connect an AI client (Claude Code, Claude Desktop, Codex, Cursor, VS Code, Windsurf, Zed).')
+  info(
+    'Run `bunx @temps-sdk/cli mcp add <client>` to connect an AI client (Claude Code, Claude Desktop, Codex, Cursor, VS Code, Windsurf, Zed).',
+  )
 }
 
 async function disableAction(options: { url?: string }): Promise<void> {
@@ -290,7 +348,10 @@ async function addAction(clientArg: string | undefined, options: AddOptions): Pr
   // The credential ensureMcpAuth resolves here is guaranteed bound to
   // target.url (or the process exits) -- never an ambient key for a
   // different server. Reused below instead of re-deriving via requireAuth().
-  const authenticatedApiKey = await ensureMcpAuth({ yes: options.yes, urlOverride: target.url })
+  const authenticatedApiKey = await ensureMcpAuth({
+    yes: options.yes,
+    urlOverride: target.url,
+  })
   await setupClient(target.url, target.apiKey ?? authenticatedApiKey)
 
   const clientId =
@@ -333,36 +394,82 @@ async function addAction(clientArg: string | undefined, options: AddOptions): Pr
     const invalid = groups.filter((g) => !isValidGroupKey(g))
     if (invalid.length > 0) {
       warning(`Unknown tool group(s): ${invalid.join(', ')}. Available: ${TOOL_GROUPS.map((g) => g.key).join(', ')}`)
+      process.exitCode = 1
       return
     }
-  } else if (options.yes) {
-    groups = TOOL_GROUPS.map((g) => g.key)
   } else {
-    groups = await promptCheckbox({
-      message: 'Which tool groups should be available?',
-      choices: TOOL_GROUPS.map((g) => ({
-        name: `${g.label} (${g.categories.length} categories)`,
-        value: g.key,
-      })),
-    })
-    if (groups.length === 0) groups = TOOL_GROUPS.map((g) => g.key)
+    // The virtual CLI discovers operations through --help; no group selection
+    // is needed. Keep explicit --groups for older clients and servers.
+    groups = []
   }
 
+  let deployFolders: string[]
+  try {
+    deployFolders = (options.deployFolder ?? []).map(resolveFolder)
+  } catch (error) {
+    warning(error instanceof Error ? error.message : String(error))
+    process.exitCode = 1
+    return
+  }
+  if (deployFolders.length > 0 && groups.length > 0) {
+    // The bridge connects with write access and no group filter; installing
+    // it would silently drop the groups asked for.
+    warning(
+      '--groups cannot be combined with --deploy-folder: the local bridge serves every tool group. Run it again without --groups.',
+    )
+    process.exitCode = 1
+    return
+  }
+  for (const folder of deployFolders) {
+    if (!fs.existsSync(folder) || !fs.statSync(folder).isDirectory()) {
+      warning(
+        `${folder} is not a folder on this computer. Pass the folder that holds your projects to --deploy-folder.`,
+      )
+      // Nothing was installed: a script must not carry on as if it were.
+      process.exitCode = 1
+      return
+    }
+  }
+  if (deployFolders.length > 0) {
+    // The bridge refuses some addresses (plain HTTP beyond this computer or
+    // a tailnet); say so now, before a key exists, rather than in the app.
+    try {
+      checkBridgeAddress(mcpBaseUrl)
+    } catch (error) {
+      warning(error instanceof Error ? error.message : String(error))
+      process.exitCode = 1
+      return
+    }
+  }
+
+  // Deploying is a change, so a bridge always gets the write tools; the
+  // key's role still decides what runs.
   const write =
+    (deployFolders.length > 0 ? true : undefined) ??
     options.write ??
     (options.yes
       ? false
       : await promptConfirm({
-          message:
-            'Allow write tools (deploy, delete, restart, etc)? A Temps instance controls real infrastructure -- ' +
-            'even with this on, every write requires an explicit confirmation in the AI client before it executes.',
+          message: 'Enable temps_write? Writes are proposed first and require confirm_action before execution.',
           default: false,
         }))
 
   let apiKey = options.apiKey
+  // Whether this command minted the key: only then may it be shown, once.
+  let mintedKey = false
+  // The key this command minted, deleted again if the app is not configured
+  // with it, so a failed or retried install leaves no unused credential.
+  let mintedKeyId: number | undefined
+  let mintedKeyNameUsed = ''
   if (!apiKey) {
+    // -y always mints a key for the app, as the prompt's default does: a
+    // reader key without --write, which must not install this login's
+    // credential (it may be able to write), and a user key with it. The
+    // login never lands in an app's settings file, the key can be revoked
+    // for that app alone, and its name (mcp-<app>-...) is how the console
+    // tells that the app connected.
     const wantsNewKey = options.yes
-      ? false
+      ? true
       : await promptConfirm({
           message: 'Create a new dedicated API key scoped for MCP access? (recommended over reusing an existing key)',
           default: true,
@@ -373,7 +480,7 @@ async function addAction(clientArg: string | undefined, options: AddOptions): Pr
         const { data, error } = await createApiKey({
           client,
           body: {
-            name: `mcp-${adapter.id}-${new Date().toISOString().slice(0, 10)}`,
+            name: mintedKeyName(adapter.id),
             role_type: write ? 'user' : 'reader',
             expires_at: null,
             permissions: null,
@@ -384,6 +491,9 @@ async function addAction(clientArg: string | undefined, options: AddOptions): Pr
         return data
       })
       apiKey = created.api_key
+      mintedKey = true
+      mintedKeyId = created.id
+      mintedKeyNameUsed = created.name
       newline()
       success(`Created API key "${created.name}" (${created.key_prefix}...)`)
     } else {
@@ -397,45 +507,313 @@ async function addAction(clientArg: string | undefined, options: AddOptions): Pr
   }
 
   const url = buildMcpUrl(mcpBaseUrl, groups, write)
+  const bridge =
+    deployFolders.length > 0 ? { folders: deployFolders, packageSpec: bridgePackageSpec(cliVersion) } : undefined
 
   newline()
   header(`Configure ${adapter.label}`)
-  keyValue('Target', await adapter.describeTarget())
+  const installTarget = await adapter.describeTarget()
+  keyValue('Target', installTarget)
   keyValue('URL', url)
-  keyValue('Groups', groups.length === TOOL_GROUPS.length ? 'all' : groups.join(', '))
-  keyValue('Write tools', write ? 'enabled' : 'disabled (read-only)')
+  if (bridge) {
+    keyValue('Runs locally', `npx ${bridge.packageSpec} mcp bridge`)
+    keyValue('Deploys from', bridge.folders.join(', '))
+  }
+  keyValue(
+    'Primary tools',
+    bridge
+      ? 'temps, temps_write, confirm_action, temps_deploy_folder'
+      : write
+        ? 'temps, temps_write, confirm_action'
+        : 'temps (read-only)',
+  )
+  if (options.groups) keyValue('Legacy groups', groups.join(', '))
+  info('Start with temps --help. Available operations follow the API key permissions.')
   newline()
 
   if (!options.yes) {
-    const proceed = await promptConfirm({ message: 'Apply this configuration?', default: true })
+    const proceed = await promptConfirm({
+      message: 'Apply this configuration?',
+      default: true,
+    })
     if (!proceed) {
       info('Cancelled -- no changes made.')
       return
     }
   }
 
-  const result = await adapter.addServer({ url, apiKey })
+  // The key the entry sends now, and its record when `mcp add` minted it
+  // for this very install: read before the entry is replaced.
+  const scope = installScope(adapter.id, installTarget)
+  // The keys recorded already: any recorded from now on is another install
+  // running at the same time.
+  // `null` when the ledger cannot be listed: then no key recorded by
+  // another install is deleted, as none can be told from an older one.
+  const earlier = await recordedDigests(scope).catch(() => null)
+  const before = await adapter.installedApiKey().catch(() => undefined)
+  const recorded = await mintedKeyFor(scope, before)
+
+  const result = await adapter.addServer({ url, apiKey, bridge })
   if (!result.success) {
     warning(`Failed to configure ${adapter.label}: ${result.reason}`)
+    if (mintedKeyId !== undefined) await deleteMintedKey(mintedKeyId)
+    // The app was not configured as asked: a script must not carry on as
+    // if it were.
+    process.exitCode = 1
     return
   }
 
   if (result.alreadyInstalled) {
     info(`${adapter.label} is already configured with this exact setup.`)
+    // The existing entry kept its own key, so the one minted above is unused
+    // and goes: it is never shown below as the one to use.
+    if (mintedKeyId !== undefined) await deleteMintedKey(mintedKeyId)
+    mintedKey = false
   } else {
     success(`${adapter.label} configured.`)
+    const origin = originOf(mcpBaseUrl)
+    // The login this command works with, for keys on this same instance.
+    const current: Login = { url: target.url, apiKey: target.apiKey ?? authenticatedApiKey, origin }
+    const sent = apiKey ? keyDigest(apiKey) : undefined
+    const minted =
+      mintedKeyId !== undefined && origin && sent
+        ? { origin, id: mintedKeyId, name: mintedKeyNameUsed, sha256: sent }
+        : undefined
+    // Recorded before anything else, so a removal finds it whatever happens next.
+    if (minted) await rememberMintedKey(scope, minted)
+    // Another mcp add for the same settings may have written its entry
+    // since this one did: only the key the entry sends now is in use. Read
+    // once before the record is settled and once after, so an install that
+    // replaces this entry later sees it settled and deletes its key.
+    // An entry that cannot be read back (Codex keeps an HTTP entry's key in
+    // the user's shell) leaves the record unsettled: no other install takes
+    // its key for one replaced.
+    let entry = await entrySends(adapter, sent)
+    if (minted && entry === 'sent') {
+      await rememberMintedKey(scope, { ...minted, settled: true })
+      entry = await entrySends(adapter, sent)
+    }
+    if (minted && entry === 'replaced') {
+      warning(
+        `Another temps mcp add changed ${adapter.label} at the same time and its setup is the one kept; the API key created here is unused.`,
+      )
+      await deleteMintedKey(minted.id)
+      await forgetRecordedKey(scope, minted.sha256)
+      mintedKey = false
+    } else if (recorded) {
+      // The entry sent a key `mcp add` minted for it. The new entry still
+      // sends it (passed again with --api-key) to the same instance: kept
+      // and recorded. To another instance: kept, and forgotten here, so
+      // removing this entry never deletes it on the first one. Otherwise
+      // nothing sends it any more: deleted on its own instance.
+      const stillSent = recorded.sha256 === sent
+      if (!stillSent && isRecordedKey(recorded, before, recorded.origin)) {
+        await retireOnItsInstance(recorded, before, current)
+        await forgetRecordedKey(scope, recorded.sha256)
+      } else if (stillSent && recorded.origin !== origin) {
+        await forgetRecordedKey(scope, recorded.sha256)
+      }
+    } else if (before && before !== apiKey) {
+      // Another profile's, another computer's, one the user supplied or
+      // named by hand: never touched.
+      info(
+        `The API key ${adapter.label} used before was not created for it by mcp add on this computer, so it was kept. Delete it under Settings > API keys if nothing else uses it.`,
+      )
+    }
+    if (entry === 'sent' && earlier) await retireReplaced(adapter, scope, earlier, current)
   }
   info(`Restart ${adapter.label} to pick up the change.`)
+  if (!bridge) {
+    // Claude Code refuses a second entry under the same name, so its entry
+    // is removed first; the other apps replace theirs.
+    const first = adapter.id === 'claude-code' ? `run temps mcp remove ${adapter.id}, then ` : ''
+    info(
+      `To let ${adapter.label} deploy project folders from this computer, ${first}run this again with --deploy-folder <folder that holds your projects>.`,
+    )
+  }
 
   // Codex resolves its bearer token from its OWN process environment at
   // connect time -- config.toml only stores the env var's name, never the
   // value (see codex.ts's TOKEN_ENV_VAR doc comment). Without this export,
   // `codex mcp add` reports success but real codex sessions will silently
   // fail to authenticate.
-  if (adapter.id === 'codex') {
+  if (adapter.id === 'codex' && !bridge) {
     newline()
-    warning(`Codex reads its bearer token from the ${CODEX_TOKEN_ENV_VAR} environment variable at connect time -- export it in your shell profile, or every codex session will fail to authenticate to Temps:`)
-    info(`  export ${CODEX_TOKEN_ENV_VAR}='Bearer ${apiKey}'`)
+    warning(
+      `Codex reads its bearer token from the ${CODEX_TOKEN_ENV_VAR} environment variable at connect time -- export it in your shell profile, or every codex session will fail to authenticate to Temps:`,
+    )
+    info(codexTokenExportLine(apiKey, mintedKey))
+    // The key an earlier install exported is in the user's shell, not in
+    // Codex's config, so it is never deleted here: sessions still running
+    // with it keep working until the user replaces it.
+    if (mintedKey) {
+      info(
+        'A key an earlier install of Codex exported stays valid: once your shell exports this one, delete the old one under Settings > API keys.',
+      )
+    }
+  }
+}
+
+/**
+ * The shell line that exports Codex's bearer token. A key this command just
+ * minted is shown, exactly once, because there is no other way to get it; a
+ * key the user supplied (e.g. with --api-key-file) or one reused from a saved
+ * context is never printed, so it cannot end up in captured output or CI logs.
+ */
+export function codexTokenExportLine(apiKey: string, minted: boolean): string {
+  return minted
+    ? `  export ${CODEX_TOKEN_ENV_VAR}='Bearer ${apiKey}'`
+    : `  export ${CODEX_TOKEN_ENV_VAR}='Bearer <your Temps API key>'`
+}
+
+/**
+ * The name of a key `mcp add` creates: the app and the day, plus a random
+ * suffix, because names are unique per user and a second install on the same
+ * day (a retry after a failure, or after `mcp remove`) must not be refused.
+ */
+export function mintedKeyName(clientId: string, now: Date = new Date()): string {
+  return `mcp-${clientId}-${now.toISOString().slice(0, 10)}-${randomBytes(3).toString('hex')}`
+}
+
+/** Record a key `mcp add` minted for an install; says so if it cannot. */
+async function rememberMintedKey(scope: string, key: MintedKey): Promise<void> {
+  try {
+    await recordMintedKey(scope, key)
+  } catch (error) {
+    warning(
+      `Could not record the API key this install uses: ${error instanceof Error ? error.message : String(error)}. A later mcp add or mcp remove will not delete it; delete it under Settings > API keys once it is unused.`,
+    )
+  }
+}
+
+/** Forget a recorded key; a record left behind only names a key that is gone. */
+async function forgetRecordedKey(scope: string, sha256: string): Promise<void> {
+  await forgetMintedKey(scope, sha256).catch(() => undefined)
+}
+
+/** The login `mcp add` works with: `setupClient`'s arguments, and its instance's origin. */
+interface Login {
+  url?: string
+  apiKey: string
+  origin: string | null
+}
+
+/**
+ * Delete `recorded` on the instance it belongs to: with `current` when that
+ * is the instance, or else the login saved there, then point the API client
+ * back at `current`. Without a login for it, the user is told which key to
+ * delete.
+ */
+
+async function retireOnItsInstance(
+  recorded: MintedKey,
+  installed: string | undefined,
+  current: Login | null,
+): Promise<void> {
+  // A key on the instance this command already works with is deleted with
+  // its login, saved or not (TEMPS_API_KEY in CI).
+  if (current?.origin && current.origin === recorded.origin) {
+    await retireRecordedKey(recorded, installed)
+    return
+  }
+  const context = await findContextByUrl(recorded.origin)
+  if (!context) {
+    warning(
+      `The API key ${recorded.name} on ${recorded.origin} is unused now. Delete it under Settings > API keys (no login for that instance is saved here).`,
+    )
+    return
+  }
+  await setupClient(context.url, context.apiKey)
+  try {
+    await retireRecordedKey(recorded, installed)
+  } finally {
+    if (current) await setupClient(current.url, current.apiKey)
+  }
+}
+
+/**
+ * What the entry sends now: the key with digest `sent`, another one (an
+ * install that replaced it), or nothing that can be read.
+ */
+async function entrySends(
+  adapter: { installedApiKey(): Promise<string | undefined> },
+  sent: string | undefined,
+): Promise<'sent' | 'replaced' | 'unknown'> {
+  const now = await adapter.installedApiKey().catch(() => undefined)
+  if (sent === undefined || now === undefined) return 'unknown'
+  return keyDigest(now) === sent ? 'sent' : 'replaced'
+}
+
+/**
+ * Delete the keys of installs into the same settings that ran at the same
+ * time as this one and whose entries this one replaced: recorded since this
+ * command started (`earlier` are the ones it found), and settled, so their
+ * install had written its entry and will not write it again. The entry is
+ * read again before each, so a key it sends is never taken for unused; one
+ * that cannot be read stops this. An install still writing its entry has
+ * not settled its record yet, and finds out itself that it lost.
+ */
+async function retireReplaced(
+  adapter: { installedApiKey(): Promise<string | undefined> },
+  scope: string,
+  earlier: Set<string>,
+  current: Login,
+): Promise<void> {
+  for (const other of await mintedKeysFor(scope).catch(() => [])) {
+    if (earlier.has(other.sha256) || !other.settled) continue
+    const sending = await adapter.installedApiKey().catch(() => undefined)
+    if (sending === undefined) return
+    if (keyDigest(sending) === other.sha256) continue
+    await retireOnItsInstance(other, undefined, current)
+    await forgetRecordedKey(scope, other.sha256)
+  }
+}
+
+/**
+ * Delete the key `mcp add` recorded for an install whose entry sent it
+ * (`installed`) and no longer does. It is first read back by its ID: a key
+ * with another name, or whose prefix `installed` does not start with, is
+ * another one (an instance set up again under the same address) and is kept.
+ * Best effort: when it cannot be deleted, the user is told which to delete.
+ */
+export async function retireRecordedKey(recorded: MintedKey, installed: string | undefined): Promise<void> {
+  try {
+    const { data, error, response } = await getApiKey({
+      client,
+      path: { id: recorded.id },
+    })
+    // Already deleted, by hand or by another install: nothing left to do.
+    if (response?.status === 404) return
+    if (error) throw new Error(getErrorMessage(error))
+    // Without the key itself (one only recorded), its name, unique to it,
+    // is what tells it is still the same key.
+    const prefixDiffers = installed !== undefined && (!data?.key_prefix || !installed.startsWith(data.key_prefix))
+    if (!data || data.name !== recorded.name || prefixDiffers) {
+      warning(
+        `The API key with ID ${recorded.id} is not the ${recorded.name} this computer recorded, so it was kept. Delete ${recorded.name} under Settings > API keys if it still exists.`,
+      )
+      return
+    }
+    const deleted = await deleteApiKey({ client, path: { id: recorded.id } })
+    if (deleted.error) throw new Error(getErrorMessage(deleted.error))
+    info(`Deleted the API key ${recorded.name}, which nothing uses any more.`)
+  } catch (error) {
+    warning(
+      `The API key ${recorded.name} (ID ${recorded.id}) was not deleted: ${error instanceof Error ? error.message : String(error)}. Delete it under Settings > API keys.`,
+    )
+  }
+}
+
+/** Delete a key this command created for an install that did not happen; says so if it cannot. */
+async function deleteMintedKey(id: number): Promise<void> {
+  try {
+    const { error } = await deleteApiKey({ client, path: { id } })
+    if (error) throw new Error(getErrorMessage(error))
+    info('Deleted the API key created for this install.')
+  } catch (error) {
+    warning(
+      `The API key created for this install (ID ${id}) was not deleted: ${error instanceof Error ? error.message : String(error)}. Delete it under Settings > API keys.`,
+    )
   }
 }
 
@@ -453,16 +831,33 @@ async function removeAction(clientArg: string | undefined): Promise<void> {
     return
   }
 
+  // Read before the entry goes: the key it sends, and the one `mcp add`
+  // minted for this install.
+  const scope = installScope(adapter.id, await adapter.describeTarget())
+  const before = await adapter.installedApiKey().catch(() => undefined)
+  const recorded = await mintedKeyFor(scope, before)
+
   const result = await adapter.removeServer()
   if (!result.success) {
     warning(`Failed to remove from ${adapter.label}: ${result.reason}`)
+    process.exitCode = 1
     return
   }
 
   if (result.alreadyInstalled) {
     info(`${adapter.label} had no Temps MCP server configured.`)
-  } else {
-    success(`Removed the Temps MCP server from ${adapter.label}.`)
+    return
+  }
+  success(`Removed the Temps MCP server from ${adapter.label}.`)
+  if (recorded && isRecordedKey(recorded, before, recorded.origin)) {
+    // The key was minted for this entry alone and nothing sends it now: it
+    // is deleted with the login saved for its instance.
+    await retireOnItsInstance(recorded, before, null)
+    await forgetRecordedKey(scope, recorded.sha256)
+  } else if (before) {
+    info(
+      `The API key ${adapter.label} used was not created for it by mcp add on this computer, so it was kept. Delete it under Settings > API keys if nothing else uses it.`,
+    )
   }
 }
 
@@ -470,22 +865,17 @@ interface StatusRow {
   label: string
   detected: string
   installed: string
-  groups: string
+  access: string
 }
 
-/**
- * Summarizes which tool groups + write mode a client's configured URL grants,
- * for the "Tool groups" status column. Returns "-" when the client isn't
- * configured, or when its URL wasn't built by this CLI (an entry hand-edited
- * or written by another tool -- e.g. the legacy @temps-sdk/mcp package --
- * doesn't carry the groups/write query params this parses).
- */
-function formatGroups(url: string | null): string {
+/** Shows connection access without presenting legacy groups as permissions. */
+export function formatMcpAccess(url: string | null): string {
   if (!url) return '-'
   const parsed = parseMcpUrl(url)
   if (!parsed) return '-'
-  const label = parsed.groups.length === TOOL_GROUPS.length ? 'All' : `${parsed.groups.length}/${TOOL_GROUPS.length}`
-  return parsed.write ? `${label} (write)` : label
+  const access = parsed.write ? 'Read/write (confirmation)' : 'Read-only'
+  const legacyGroups = new URL(url).searchParams.get('groups')
+  return legacyGroups ? `${access}; legacy groups: ${parsed.groups.join(', ')}` : access
 }
 
 async function statusAction(options: { url?: string }): Promise<void> {
@@ -494,7 +884,10 @@ async function statusAction(options: { url?: string }): Promise<void> {
 
   header('Temps MCP status')
   newline()
-  keyValue('This instance', probe.supported ? `${icons.success} enabled (${mcpBaseUrl})` : `${icons.bullet} disabled (${mcpBaseUrl})`)
+  keyValue(
+    'This instance',
+    probe.supported ? `${icons.success} enabled (${mcpBaseUrl})` : `${icons.bullet} disabled (${mcpBaseUrl})`,
+  )
   if (!probe.supported) {
     info('Run `bunx @temps-sdk/cli mcp enable` as an admin to turn it on.')
   }
@@ -508,7 +901,7 @@ async function statusAction(options: { url?: string }): Promise<void> {
         label: adapter.label,
         detected: detected ? `${icons.success} detected` : `${icons.bullet} not detected`,
         installed: installed ? `${icons.success} configured` : `${icons.bullet} not configured`,
-        groups: formatGroups(url),
+        access: formatMcpAccess(url),
       }
     }),
   )
@@ -517,7 +910,7 @@ async function statusAction(options: { url?: string }): Promise<void> {
     { header: 'Client', key: 'label' },
     { header: 'On this machine', key: 'detected' },
     { header: 'Temps MCP server', key: 'installed' },
-    { header: 'Tool groups', key: 'groups' },
+    { header: 'Access', key: 'access' },
   ]
 
   printTable(rows, columns)

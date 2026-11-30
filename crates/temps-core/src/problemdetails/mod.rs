@@ -7,7 +7,11 @@ use serde;
 use serde_json::Value;
 
 use axum::http::{HeaderValue, StatusCode};
-use axum::{http::header::CONTENT_TYPE, response::IntoResponse, Json};
+use axum::{
+    http::header::{CONTENT_TYPE, RETRY_AFTER},
+    response::IntoResponse,
+    Json,
+};
 use serde::Serialize;
 
 use utoipa::ToSchema;
@@ -42,12 +46,12 @@ pub struct ProblemDetails {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub instance: Option<String>,
     /// Additional properties of the problem
+    #[serde(flatten)]
     #[schema(additional_properties = true)]
     pub extensions: BTreeMap<String, Value>,
 }
 
 /// Representation of a Problem error to return to the client.
-#[allow(dead_code)] // These fields are used by the various features.
 #[derive(Debug, Clone)]
 pub struct Problem {
     /// The status code of the problem.
@@ -57,6 +61,9 @@ pub struct Problem {
     /// Internal-only metadata carried to response middleware. This is never
     /// serialized into the RFC 7807 response body.
     permission_denial: Option<PermissionDenialMarker>,
+    /// Seconds sent in the `Retry-After` response header, when the client
+    /// should wait before repeating the request.
+    retry_after_secs: Option<u64>,
 }
 
 /// Stable authorization guard denial categories used by security auditing.
@@ -68,6 +75,9 @@ pub enum PermissionDenialKind {
     ProjectAccess,
     ProjectPermission,
     MissingPrincipal,
+    /// A cookie-authenticated, state-changing request that did not come from
+    /// the console's own origin (see [`crate::same_origin`]).
+    CrossOriginRequest,
 }
 
 impl PermissionDenialKind {
@@ -79,6 +89,7 @@ impl PermissionDenialKind {
             Self::ProjectAccess => "project_access",
             Self::ProjectPermission => "project_permission",
             Self::MissingPrincipal => "missing_principal",
+            Self::CrossOriginRequest => "cross_origin_request",
         }
     }
 }
@@ -112,6 +123,7 @@ where
         status_code: status_code.into(),
         body: BTreeMap::new(),
         permission_denial: None,
+        retry_after_secs: None,
     }
 }
 
@@ -163,6 +175,19 @@ impl Problem {
         self.with_value("instance", value.into())
     }
 
+    /// Tell the client how many seconds to wait before retrying, as a
+    /// `Retry-After` header. The body is unchanged: add a typed field with
+    /// [`Problem::with_value`] when clients should read it from the body too.
+    pub fn with_retry_after(mut self, seconds: u64) -> Self {
+        self.retry_after_secs = Some(seconds);
+        self
+    }
+
+    /// The `Retry-After` seconds this problem will send, if any.
+    pub fn retry_after_secs(&self) -> Option<u64> {
+        self.retry_after_secs
+    }
+
     /// Specify an arbitrary value to include in the problem.
     ///
     /// # Parameters
@@ -189,11 +214,40 @@ where
 /// Result type where the error is always a `Problem`.
 pub type Result<T> = std::result::Result<T, Problem>;
 
+/// `type` of a problem that names none. RFC 7807 §4.2: `about:blank` says
+/// the problem has no semantics beyond its HTTP status.
+pub const ABOUT_BLANK_PROBLEM_TYPE: &str = "about:blank";
+
+/// Give a problem body the members RFC 7807 expects to be meaningful when
+/// present. `type` is a URI reference, so a missing or empty one becomes
+/// `about:blank` (the RFC's default) instead of `""`, which a client cannot
+/// dereference or match on. An empty `instance` says nothing and is left out.
+fn normalize_problem_body(body: &mut BTreeMap<String, Value>) {
+    let has_type = body
+        .get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|value| !value.is_empty());
+    if !has_type {
+        body.insert(
+            "type".to_string(),
+            Value::String(ABOUT_BLANK_PROBLEM_TYPE.to_string()),
+        );
+    }
+    if body
+        .get("instance")
+        .and_then(Value::as_str)
+        .is_some_and(str::is_empty)
+    {
+        body.remove("instance");
+    }
+}
+
 impl IntoResponse for Problem {
-    fn into_response(self) -> axum::response::Response {
+    fn into_response(mut self) -> axum::response::Response {
         let mut response = if self.body.is_empty() {
             self.status_code.into_response()
         } else {
+            normalize_problem_body(&mut self.body);
             let body = Json(self.body);
             let mut response = (self.status_code, body).into_response();
 
@@ -207,6 +261,11 @@ impl IntoResponse for Problem {
         if let Some(marker) = self.permission_denial {
             response.extensions_mut().insert(marker);
         }
+        if let Some(seconds) = self.retry_after_secs {
+            response
+                .headers_mut()
+                .insert(RETRY_AFTER, HeaderValue::from(seconds));
+        }
 
         response
     }
@@ -216,6 +275,65 @@ impl IntoResponse for Problem {
 mod tests {
     use super::*;
     use axum::body::to_bytes;
+
+    async fn body_of(problem: Problem) -> serde_json::Value {
+        let response = problem.into_response();
+        let bytes = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_problem_without_a_type_is_about_blank_never_an_empty_string() {
+        let untyped = body_of(new(StatusCode::NOT_FOUND).with_title("Not Found")).await;
+        assert_eq!(untyped["type"], ABOUT_BLANK_PROBLEM_TYPE);
+
+        // What `ErrorBuilder::build` produced for a builder that set no type
+        // or instance: `"type": ""` and `"instance": ""`.
+        let empty = body_of(
+            crate::error_builder::ErrorBuilder::new(StatusCode::NOT_FOUND)
+                .title("Provider not found")
+                .detail("Notification provider 9 not found")
+                .build(),
+        )
+        .await;
+        assert_eq!(empty["type"], ABOUT_BLANK_PROBLEM_TYPE);
+        assert!(empty.get("instance").is_none(), "{empty}");
+        assert_eq!(empty["detail"], "Notification provider 9 not found");
+    }
+
+    #[tokio::test]
+    async fn a_problem_type_and_instance_that_were_set_are_kept() {
+        let typed = body_of(
+            new(StatusCode::CONFLICT)
+                .with_type("https://temps.sh/probs/conflict")
+                .with_instance("/projects/7"),
+        )
+        .await;
+        assert_eq!(typed["type"], "https://temps.sh/probs/conflict");
+        assert_eq!(typed["instance"], "/projects/7");
+    }
+
+    #[test]
+    fn problem_schema_and_serialization_flatten_extension_members() {
+        let schema =
+            serde_json::to_value(<ProblemDetails as utoipa::PartialSchema>::schema()).unwrap();
+        assert!(schema["properties"].get("extensions").is_none());
+        assert!(!schema["required"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("extensions")));
+        let problem = ProblemDetails {
+            type_url: None,
+            title: "Conflict".into(),
+            status: Some(409),
+            detail: None,
+            instance: None,
+            extensions: BTreeMap::from([("code".into(), serde_json::json!("ACTOR_CHANGED"))]),
+        };
+        let value = serde_json::to_value(problem).unwrap();
+        assert_eq!(value["code"], "ACTOR_CHANGED");
+        assert!(value.get("extensions").is_none());
+    }
 
     #[tokio::test]
     async fn permission_denial_marker_is_internal_and_preserves_body() {
@@ -244,6 +362,29 @@ mod tests {
         assert_eq!(json["title"], "Forbidden");
         assert_eq!(json["required_permission"], "users:write");
         assert!(json.get("permission_denial").is_none());
+    }
+
+    #[test]
+    fn retry_after_is_sent_as_a_header_only_when_set() {
+        let response = new(StatusCode::TOO_MANY_REQUESTS)
+            .with_title("Cooling down")
+            .with_retry_after(17)
+            .into_response();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            response
+                .headers()
+                .get(RETRY_AFTER)
+                .and_then(|value| value.to_str().ok()),
+            Some("17")
+        );
+        let ordinary = new(StatusCode::CONFLICT).with_title("Conflict");
+        assert_eq!(ordinary.retry_after_secs(), None);
+        assert!(ordinary
+            .into_response()
+            .headers()
+            .get(RETRY_AFTER)
+            .is_none());
     }
 
     #[test]

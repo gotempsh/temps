@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use crate::engines::dispatch::{resolve_engine_key, ResolveEngineError};
+use crate::engines::dispatch::ResolveEngineError;
 use crate::handlers::audit::{
     AuditContext, BackupDeletedAudit, BackupRetentionCleanupAudit, BackupRunAudit,
     BackupScheduleStatusChangedAudit, BackupScheduleUpdatedAudit, ExternalServiceBackupRunAudit,
@@ -38,7 +38,7 @@ use temps_core::problemdetails::{Problem, ProblemDetails};
 use temps_core::secret_string::SecretString;
 use temps_core::RequestMetadata;
 use temps_core::SensitiveAction;
-use tracing::error;
+use tracing::{error, warn};
 use utoipa::{OpenApi, ToSchema};
 
 impl From<ResolveEngineError> for Problem {
@@ -50,6 +50,11 @@ impl From<ResolveEngineError> for Problem {
             ResolveEngineError::WalgProbeFailed { .. } => {
                 problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
                     .with_title("Engine Detection Failed")
+                    .with_detail(error.to_string())
+            }
+            ResolveEngineError::LocalDockerUnavailable { .. } => {
+                problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
+                    .with_title("Docker Unavailable")
                     .with_detail(error.to_string())
             }
         }
@@ -66,6 +71,17 @@ impl From<BackupError> for Problem {
             BackupError::Validation(ref msg) => problemdetails::new(StatusCode::BAD_REQUEST)
                 .with_title("Validation Error")
                 .with_detail(msg.clone()),
+
+            BackupError::InvalidS3Endpoint { .. } => problemdetails::new(StatusCode::BAD_REQUEST)
+                .with_title("Invalid S3 Endpoint")
+                .with_detail(error.to_string()),
+
+            BackupError::ScheduleHasNoTargets { .. } => {
+                problemdetails::new(StatusCode::BAD_REQUEST)
+                    .with_type(SCHEDULE_HAS_NO_TARGETS_PROBLEM_TYPE)
+                    .with_title("Backup Schedule Would Back Up Nothing")
+                    .with_detail(error.to_string())
+            }
 
             BackupError::Schedule(ref msg) => problemdetails::new(StatusCode::BAD_REQUEST)
                 .with_title("Schedule Error")
@@ -129,6 +145,49 @@ impl From<BackupError> for Problem {
                     .with_detail(error.to_string())
             }
 
+            BackupError::DefaultSourceConflict { .. } => problemdetails::new(StatusCode::CONFLICT)
+                .with_type(DEFAULT_SOURCE_CONFLICT_PROBLEM_TYPE)
+                .with_title("Default S3 Source Changed Concurrently")
+                .with_detail(error.to_string()),
+
+            BackupError::TemporarilyUnavailable {
+                retry_after_secs, ..
+            } => temporarily_unavailable_problem(error.to_string(), retry_after_secs),
+
+            // The runtime's message names containers and hosts: log it, and
+            // tell the client which service was busy and when to retry.
+            BackupError::ServiceContainerUnavailable {
+                ref service_name,
+                ref container,
+                ref reason,
+            } => {
+                warn!(
+                    service = %service_name,
+                    container = %container,
+                    reason = %reason,
+                    "managed service container could not run a backup command"
+                );
+                temporarily_unavailable_problem(
+                    format!(
+                        "Managed service '{service_name}' could not run the backup command in \
+                         its container; it may be restarting, stopping or being deleted. \
+                         Retry the request"
+                    ),
+                    SERVICE_CONTAINER_RETRY_AFTER_SECS,
+                )
+            }
+
+            // A pool that could not hand out a connection, or a connection
+            // that dropped, clears by itself: tell the client to retry
+            // instead of reporting a failure it cannot act on.
+            BackupError::Database(ref db_error) if error.is_transient_database_failure() => {
+                error!(error = %db_error, "backup request hit a transient database failure");
+                temporarily_unavailable_problem(
+                    "The backup database is temporarily unavailable; retry the request".to_string(),
+                    TRANSIENT_RETRY_AFTER_SECS,
+                )
+            }
+
             internal_error @ (BackupError::Database(_)
             | BackupError::S3(_)
             | BackupError::Configuration(_)
@@ -139,10 +198,101 @@ impl From<BackupError> for Problem {
             | BackupError::Serialization(_)
             | BackupError::Authorization { .. }) => {
                 error!(error = %internal_error, "backup request failed internally");
+                // The underlying message can name endpoints, containers or
+                // credentials' owners, so it stays in the server log. The
+                // client still learns which part failed, which is what it
+                // needs to decide between retrying and giving up.
+                let (failure, detail) = internal_failure_summary(&internal_error);
                 problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
                     .with_title("Internal Server Error")
-                    .with_detail("The backup operation could not be completed")
+                    .with_value("failure", failure)
+                    .with_detail(detail)
             }
+        }
+    }
+}
+
+/// Problem `type` for a create or set-default that lost a race for the
+/// default S3 source.
+pub const DEFAULT_SOURCE_CONFLICT_PROBLEM_TYPE: &str =
+    "https://temps.sh/probs/s3-source-default-conflict";
+
+/// Problem `type` for a schedule create, update or detach that would leave
+/// the schedule with no databases and without the control plane.
+pub const SCHEDULE_HAS_NO_TARGETS_PROBLEM_TYPE: &str =
+    "https://temps.sh/probs/backup-schedule-has-no-targets";
+
+/// Problem `type` for a backup request that failed for a transient reason.
+pub const TEMPORARILY_UNAVAILABLE_PROBLEM_TYPE: &str =
+    "https://temps.sh/probs/backup-temporarily-unavailable";
+
+/// Seconds a client should wait before retrying after a transient failure.
+const TRANSIENT_RETRY_AFTER_SECS: u64 = 5;
+
+/// Seconds to wait when a managed service's container was busy: long enough
+/// for a stop, restart or deletion to finish.
+const SERVICE_CONTAINER_RETRY_AFTER_SECS: u64 = 15;
+
+fn temporarily_unavailable_problem(detail: String, retry_after_secs: u64) -> Problem {
+    problemdetails::new(StatusCode::SERVICE_UNAVAILABLE)
+        .with_type(TEMPORARILY_UNAVAILABLE_PROBLEM_TYPE)
+        .with_title("Temporarily Unavailable")
+        .with_value("retry_after_seconds", retry_after_secs)
+        .with_detail(detail)
+        .with_retry_after(retry_after_secs)
+}
+
+/// What part of a backup request failed, as a stable slug and a sentence that
+/// carries no internal detail.
+fn internal_failure_summary(error: &BackupError) -> (&'static str, &'static str) {
+    match error {
+        BackupError::Database(_) => (
+            "database",
+            "A database operation failed while processing the backup request",
+        ),
+        BackupError::S3(_) => (
+            "object_storage",
+            "The request to the backup's object storage failed",
+        ),
+        BackupError::Configuration(_) => (
+            "configuration",
+            "The stored backup configuration could not be used",
+        ),
+        BackupError::ExternalService(_) => (
+            "managed_service",
+            "The managed service the backup belongs to could not run the operation",
+        ),
+        BackupError::NotificationError(_) => {
+            ("notification", "Sending the backup notification failed")
+        }
+        BackupError::Io(_) => ("io", "A local file operation failed"),
+        BackupError::Serialization(_) => (
+            "metadata",
+            "The backup's stored metadata could not be read or written",
+        ),
+        BackupError::Authorization { .. } => (
+            "authorization",
+            "Access to the backup could not be verified",
+        ),
+        BackupError::Internal { .. }
+        | BackupError::Validation(_)
+        | BackupError::InvalidS3Endpoint { .. }
+        | BackupError::ScheduleHasNoTargets { .. }
+        | BackupError::S3Unreachable { .. }
+        | BackupError::Schedule(_)
+        | BackupError::NotFound { .. }
+        | BackupError::Unsupported(_)
+        | BackupError::AlreadyInFlight { .. }
+        | BackupError::ScheduleRunAlreadyInFlight { .. }
+        | BackupError::BackupNotTerminal { .. }
+        | BackupError::BackupHasRestoreHistory { .. }
+        | BackupError::PartialDeletion { .. }
+        | BackupError::CleanupPreviewStale { .. }
+        | BackupError::DefaultSourceConflict { .. }
+        | BackupError::TemporarilyUnavailable { .. }
+        | BackupError::ServiceContainerUnavailable { .. }
+        | BackupError::Forbidden { .. } => {
+            ("internal", "The backup operation could not be completed")
         }
     }
 }
@@ -223,6 +373,7 @@ impl From<BackupCapabilityError> for Problem {
             S3ConnectionTestResponse,
             BackupScheduleResponse,
             BackupResponse,
+            BackupList,
             ExternalServiceSummary,
             ExternalServiceBackupCapabilityResponse,
             ExternalServiceBackupResponse,
@@ -272,10 +423,19 @@ pub struct CreateS3SourceRequest {
     /// provider; stored encrypted and never returned.
     pub secret_key: SecretString,
     pub region: String,
-    /// Optional endpoint URL for S3-compatible services like MinIO
+    /// Optional endpoint for S3-compatible services like MinIO or RustFS,
+    /// with or without a scheme. Stored with an explicit scheme: without
+    /// one, `use_tls` decides it (plain `http://` when that is unset too).
     #[schema(example = "http://minio.example.com:9000")]
     pub endpoint: Option<String>,
-    /// Whether to use path-style addressing (default: true)
+    /// Whether the endpoint is reached over TLS. Only needed for an endpoint
+    /// entered without a scheme; one that conflicts with the endpoint's
+    /// scheme is rejected.
+    #[serde(default)]
+    #[schema(example = false)]
+    pub use_tls: Option<bool>,
+    /// Whether to use path-style addressing (default: true). Forced on for
+    /// an IP-address endpoint and a Temps-managed object store.
     #[schema(example = true)]
     pub force_path_style: Option<bool>,
     /// When true, make this the default source (will swap out any existing default).
@@ -285,6 +445,41 @@ pub struct CreateS3SourceRequest {
     /// Managed RustFS/S3 service that supplies this destination. When set,
     /// schedules using this source can never target that service itself.
     pub backing_service_id: Option<i32>,
+    /// What a worker node receives when it backs up or restores one of its
+    /// services into this source. Default `scoped`.
+    #[serde(default)]
+    pub worker_credentials: Option<WorkerCredentialsPolicy>,
+}
+
+/// What a worker node may receive from an S3 source (ADR-102).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkerCredentialsPolicy {
+    /// Only a credential limited to the job's own backup and operations.
+    /// A source that cannot mint one (no STS) refuses worker jobs.
+    Scoped,
+    /// The source's own credential when it cannot mint a scoped one. The
+    /// worker can then read and delete every object in the bucket.
+    AllowFull,
+}
+
+impl WorkerCredentialsPolicy {
+    pub fn as_column(self) -> &'static str {
+        match self {
+            Self::Scoped => temps_entities::s3_sources::WORKER_CREDENTIALS_SCOPED,
+            Self::AllowFull => temps_entities::s3_sources::WORKER_CREDENTIALS_ALLOW_FULL,
+        }
+    }
+
+    /// The stored value; anything but `allow_full` reads as `scoped`, the
+    /// safe one.
+    pub fn from_column(value: &str) -> Self {
+        if value == temps_entities::s3_sources::WORKER_CREDENTIALS_ALLOW_FULL {
+            Self::AllowFull
+        } else {
+            Self::Scoped
+        }
+    }
 }
 
 #[derive(Deserialize, ToSchema, Clone)]
@@ -301,12 +496,21 @@ pub struct UpdateS3SourceRequest {
     pub secret_key: Option<SecretString>,
     /// Optional new region
     pub region: Option<String>,
-    /// Optional new endpoint URL for S3-compatible services
+    /// Optional new endpoint for S3-compatible services, with or without a
+    /// scheme. An empty string clears it (AWS S3 itself).
     #[schema(example = "http://minio.example.com:9000")]
     pub endpoint: Option<String>,
+    /// Whether the endpoint is reached over TLS; decides the scheme of an
+    /// endpoint entered without one, and must agree with one entered with it.
+    #[serde(default)]
+    #[schema(example = false)]
+    pub use_tls: Option<bool>,
     /// Optional new path-style addressing setting
     #[schema(example = true)]
     pub force_path_style: Option<bool>,
+    /// Optional new worker credentials policy.
+    #[serde(default)]
+    pub worker_credentials: Option<WorkerCredentialsPolicy>,
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -622,14 +826,26 @@ pub struct S3SourceResponse {
     pub region: String,
     #[schema(example = "http://minio.example.com:9000")]
     pub endpoint: Option<String>,
+    /// The endpoint every client (WAL-G, restore and worker jobs) receives,
+    /// always with an explicit scheme. `None` for AWS S3 itself.
+    #[schema(example = "http://10.0.0.5:9000")]
+    pub effective_endpoint: Option<String>,
     pub force_path_style: Option<bool>,
+    /// Whether clients actually use path-style addressing.
+    pub effective_force_path_style: bool,
+    /// Why `effective_force_path_style` has its value: the source's own
+    /// setting, or forced because the endpoint is an IP address or a
+    /// Temps-managed object store.
+    pub path_style_reason: temps_core::s3_endpoint::PathStyleReason,
     pub is_default: bool,
     /// True when this source was auto-provisioned by a Temps Cloud link
     /// rather than entered by an operator. Managed sources cannot be edited
     /// or deleted from this API; disconnect Temps Cloud to remove one.
     pub managed_by_cloud: bool,
-    pub created_at: i64,
-    pub updated_at: i64,
+    /// What a worker node receives from this source (ADR-102).
+    pub worker_credentials: WorkerCredentialsPolicy,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub updated_at: chrono::DateTime<chrono::Utc>,
 }
 
 /// Response body for an S3 connection test.
@@ -652,15 +868,14 @@ pub struct BackupScheduleResponse {
     #[schema(example = "0 0 3 * * *")]
     pub schedule_expression: String,
     pub enabled: bool,
-    pub created_at: i64,
-    pub updated_at: i64,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub updated_at: chrono::DateTime<chrono::Utc>,
     pub description: Option<String>,
     pub tags: Vec<String>,
-    pub next_run: Option<i64>,
-    pub last_run: Option<i64>,
+    pub next_run: Option<chrono::DateTime<chrono::Utc>>,
+    pub last_run: Option<chrono::DateTime<chrono::Utc>>,
     /// Per-schedule wall-clock timeout override for backup jobs (seconds).
-    /// `null` means the engine-family default is used. See
-    /// `temps_backup_core::timeouts::default_max_runtime_secs`.
+    /// `null` means the default of four hours (14400 seconds) is used.
     pub max_runtime_secs: Option<i64>,
     /// When `true`, the schedule auto-includes every external service on
     /// the host (and any future ones). When `false`, the schedule only
@@ -713,8 +928,8 @@ pub struct BackupResponse {
     pub schedule_id: Option<i32>,
     pub backup_type: String,
     pub state: String,
-    pub started_at: i64,
-    pub completed_at: Option<i64>,
+    pub started_at: chrono::DateTime<chrono::Utc>,
+    pub completed_at: Option<chrono::DateTime<chrono::Utc>>,
     /// Final size of the backup once completed. Null while running.
     pub size_bytes: Option<i64>,
     /// Best-effort partial size while a backup is still running, computed
@@ -729,7 +944,7 @@ pub struct BackupResponse {
     pub checksum: Option<String>,
     pub compression_type: String,
     pub created_by: i32,
-    pub expires_at: Option<i64>,
+    pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
     pub tags: Vec<String>,
     /// External service that owns this backup (Redis, Postgres, etc.).
     /// `null` for control-plane backups (the Temps server's own database).
@@ -751,9 +966,17 @@ pub struct BackupResponse {
     pub max_runtime_secs: Option<i64>,
 }
 
+temps_core::paginated_response!(
+    /// One page of a schedule's backups, newest first.
+    BackupList,
+    BackupResponse
+);
+
 /// Response type for source backup index
 #[derive(Serialize, ToSchema)]
 pub struct SourceBackupIndexResponse {
+    /// Errors encountered during the optional bucket scan.
+    pub scan_errors: Vec<String>,
     /// List of backups in the source
     pub backups: Vec<SourceBackupEntry>,
     /// When the index was last updated
@@ -825,6 +1048,10 @@ pub struct SourceBackupEntry {
 
 impl From<temps_entities::s3_sources::Model> for S3SourceResponse {
     fn from(source: temps_entities::s3_sources::Model) -> Self {
+        // `true` when unset: what every client building from this source
+        // assumes for a NULL `force_path_style`.
+        let path_style = source.effective_path_style(true);
+        let effective_endpoint = source.endpoint_url();
         Self {
             id: source.id,
             name: source.name,
@@ -834,12 +1061,16 @@ impl From<temps_entities::s3_sources::Model> for S3SourceResponse {
             access_key_id: "***".to_string(),
             secret_key: "***".to_string(),
             region: source.region,
+            effective_endpoint,
+            effective_force_path_style: path_style.force_path_style,
+            path_style_reason: path_style.reason,
             endpoint: source.endpoint,
             force_path_style: source.force_path_style,
             is_default: source.is_default,
             managed_by_cloud: source.managed_by_cloud,
-            created_at: source.created_at.timestamp_millis(),
-            updated_at: source.updated_at.timestamp_millis(),
+            worker_credentials: WorkerCredentialsPolicy::from_column(&source.worker_credentials),
+            created_at: source.created_at,
+            updated_at: source.updated_at,
         }
     }
 }
@@ -854,12 +1085,12 @@ impl From<temps_entities::backup_schedules::Model> for BackupScheduleResponse {
             s3_source_id: schedule.s3_source_id,
             schedule_expression: schedule.schedule_expression,
             enabled: schedule.enabled,
-            created_at: schedule.created_at.timestamp_millis(),
-            updated_at: schedule.updated_at.timestamp_millis(),
+            created_at: schedule.created_at,
+            updated_at: schedule.updated_at,
             description: schedule.description,
             tags: serde_json::from_str(&schedule.tags).unwrap_or_default(),
-            next_run: schedule.next_run.map(|dt| dt.timestamp_millis()),
-            last_run: schedule.last_run.map(|dt| dt.timestamp_millis()),
+            next_run: schedule.next_run,
+            last_run: schedule.last_run,
             max_runtime_secs: schedule.max_runtime_secs,
             target_all_services: schedule.target_all_services,
             include_control_plane: schedule.include_control_plane,
@@ -886,8 +1117,8 @@ impl From<temps_entities::backups::Model> for BackupResponse {
             schedule_id: backup.schedule_id,
             backup_type: backup.backup_type,
             state: backup.state,
-            started_at: backup.started_at.timestamp_millis(),
-            completed_at: backup.finished_at.map(|dt| dt.timestamp_millis()),
+            started_at: backup.started_at,
+            completed_at: backup.finished_at,
             size_bytes: backup.size_bytes,
             live_size_bytes: None,
             file_count: backup.file_count,
@@ -898,7 +1129,7 @@ impl From<temps_entities::backups::Model> for BackupResponse {
             checksum: backup.checksum,
             compression_type: backup.compression_type,
             created_by: backup.created_by,
-            expires_at: backup.expires_at.map(|dt| dt.timestamp_millis()),
+            expires_at: backup.expires_at,
             tags: serde_json::from_str(&backup.tags).unwrap_or_default(),
             // Populated by the handler when the linked external service is available.
             external_service: None,
@@ -909,48 +1140,6 @@ impl From<temps_entities::backups::Model> for BackupResponse {
             max_runtime_secs: None,
         }
     }
-}
-
-#[derive(Deserialize)]
-struct S3BackupIndex {
-    backups: Vec<S3BackupEntry>,
-    last_updated: String,
-}
-
-#[derive(Deserialize)]
-struct S3BackupEntry {
-    #[serde(default)]
-    id: i32,
-    #[serde(default)]
-    backup_id: String,
-    name: String,
-    #[serde(rename = "type")]
-    backup_type: String,
-    created_at: String,
-    #[serde(default)]
-    expires_at: Option<String>,
-    #[serde(default)]
-    size_bytes: Option<i64>,
-    #[serde(default)]
-    location: String,
-    #[serde(default)]
-    metadata_location: String,
-    // Newly surfaced fields — older cached JSON may not include them, so
-    // `#[serde(default)]` keeps backwards compat with any legacy index.json.
-    #[serde(default)]
-    engine: Option<String>,
-    #[serde(default)]
-    origin_service_name: Option<String>,
-    #[serde(default)]
-    format: Option<String>,
-    #[serde(default = "default_backup_source")]
-    source: String,
-    #[serde(default)]
-    state: String,
-}
-
-fn default_backup_source() -> String {
-    "db".to_string()
 }
 
 /// Query parameters for the S3-source backup listing.
@@ -995,13 +1184,8 @@ async fn list_source_backups(
         .await
         .map_err(Problem::from)?;
 
-    let s3_index: S3BackupIndex = serde_json::from_value(index).map_err(|e| {
-        error!("Failed to parse backup index: {}", e);
-        StatusCode::INTERNAL_SERVER_ERROR
-    })?;
-
     let response = SourceBackupIndexResponse {
-        backups: s3_index
+        backups: index
             .backups
             .into_iter()
             .map(|entry| SourceBackupEntry {
@@ -1009,7 +1193,10 @@ async fn list_source_backups(
                 backup_id: entry.backup_id,
                 name: entry.name,
                 backup_type: entry.backup_type,
-                created_at: entry.created_at,
+                created_at: entry
+                    .created_at
+                    .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true))
+                    .unwrap_or_default(),
                 expires_at: entry.expires_at,
                 size_bytes: entry.size_bytes,
                 location: entry.location,
@@ -1021,7 +1208,8 @@ async fn list_source_backups(
                 state: entry.state,
             })
             .collect(),
-        last_updated: s3_index.last_updated,
+        last_updated: index.last_updated,
+        scan_errors: index.scan_errors,
     };
     Ok(Json(response))
 }
@@ -1287,8 +1475,10 @@ async fn attach_schedule_services(
     }))
 }
 
-/// Detach a single external service from a backup schedule. Idempotent —
-/// returns `204` whether or not a row was actually removed.
+/// Detach a single external service from a backup schedule. Returns `204` when
+/// the service was detached, `404` when it wasn't attached to the schedule, and
+/// `400` when it is the last database of a schedule that does not include the
+/// control plane (the schedule would back up nothing).
 #[utoipa::path(
     tag = "Backups",
     delete,
@@ -1298,9 +1488,11 @@ async fn attach_schedule_services(
         ("service_id" = i32, Path, description = "External service ID"),
     ),
     responses(
-        (status = 204, description = "Service detached (or was not attached)"),
+        (status = 204, description = "Service detached"),
+        (status = 400, description = "Detaching would leave the schedule with nothing to back up", body = ProblemDetails),
         (status = 401, description = "Unauthorized", body = ProblemDetails),
         (status = 403, description = "Insufficient permissions", body = ProblemDetails),
+        (status = 404, description = "The service is not attached to this schedule", body = ProblemDetails),
         (status = 500, description = "Internal server error", body = ProblemDetails),
     ),
     security(("bearer_auth" = []))
@@ -1336,6 +1528,15 @@ async fn detach_schedule_service(
         .detach_service_from_schedule(id, service_id)
         .await
         .map_err(Problem::from)?;
+    // Nothing changed, so there is nothing to report as done or to audit.
+    if !removed {
+        return Err(temps_core::error_builder::not_found()
+            .title("Service Not Attached")
+            .detail(format!(
+                "External service {service_id} is not attached to backup schedule {id}"
+            ))
+            .build());
+    }
 
     let audit = ScheduleServiceDetachedAudit {
         context: AuditContext {
@@ -1612,6 +1813,7 @@ async fn list_s3_sources(
         (status = 400, description = "Invalid request", body = ProblemDetails),
         (status = 401, description = "Unauthorized", body = ProblemDetails),
         (status = 403, description = "Insufficient permissions", body = ProblemDetails),
+        (status = 409, description = "Another request changed the default source at the same time; nothing was saved, retry", body = ProblemDetails),
         (status = 500, description = "Internal server error", body = ProblemDetails)
     ),
     security(
@@ -1642,6 +1844,7 @@ async fn create_s3_source(
         source_id: source.id,
         name: source.name.clone(),
         bucket_name: source.bucket_name.clone(),
+        worker_credentials: source.worker_credentials.clone(),
     };
 
     if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
@@ -1711,7 +1914,31 @@ async fn update_s3_source(
         .await
         .map_err(Problem::from)?;
 
-    // Create audit log with changed fields
+    let updated_fields = s3_source_updated_fields(&request);
+
+    let audit = S3SourceUpdatedAudit {
+        context: AuditContext {
+            user_id: auth.user_id(),
+            ip_address: Some(metadata.ip_address.clone()),
+            user_agent: metadata.user_agent.clone(),
+        },
+        source_id: source.id,
+        name: source.name.clone(),
+        bucket_name: source.bucket_name.clone(),
+        updated_fields,
+    };
+
+    if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
+        error!("Failed to create audit log: {}", e);
+    }
+
+    Ok(Json(S3SourceResponse::from(source)))
+}
+
+/// What an S3 source update changed, for its audit entry. Credentials are
+/// only ever "updated"; the worker credentials policy is recorded with its
+/// new value, since allowing full credentials is the change to audit.
+fn s3_source_updated_fields(request: &UpdateS3SourceRequest) -> HashMap<String, String> {
     let mut updated_fields = HashMap::new();
     if request.name.is_some() {
         updated_fields.insert("name".to_string(), "updated".to_string());
@@ -1736,23 +1963,13 @@ async fn update_s3_source(
         updated_fields.insert("region".to_string(), "updated".to_string());
     }
 
-    let audit = S3SourceUpdatedAudit {
-        context: AuditContext {
-            user_id: auth.user_id(),
-            ip_address: Some(metadata.ip_address.clone()),
-            user_agent: metadata.user_agent.clone(),
-        },
-        source_id: source.id,
-        name: source.name.clone(),
-        bucket_name: source.bucket_name.clone(),
-        updated_fields,
-    };
-
-    if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
-        error!("Failed to create audit log: {}", e);
+    if let Some(policy) = request.worker_credentials {
+        updated_fields.insert(
+            "worker_credentials".to_string(),
+            policy.as_column().to_string(),
+        );
     }
-
-    Ok(Json(S3SourceResponse::from(source)))
+    updated_fields
 }
 
 /// Delete an S3 source
@@ -1760,6 +1977,7 @@ async fn update_s3_source(
     tag = "Backups",
     delete,
     path = "/backups/s3-sources/{id}",
+    description = "Delete an S3 source. A source still referenced by a backup schedule or by backup records is refused with 400 (delete those first). Deleting the default source while others exist makes the oldest remaining source the default, in the same transaction; the change is recorded in the audit log.",
     responses(
         (status = 204, description = "S3 source deleted"),
         (status = 401, description = "Unauthorized", body = ProblemDetails),
@@ -1782,7 +2000,7 @@ async fn delete_s3_source(
     // Get source details before deletion for audit log
     let source = app_state.backup_service.get_s3_source(id).await?;
 
-    app_state.backup_service.delete_s3_source(id).await?;
+    let deletion = app_state.backup_service.delete_s3_source(id).await?;
 
     let audit = S3SourceDeletedAudit {
         context: AuditContext {
@@ -1793,6 +2011,8 @@ async fn delete_s3_source(
         source_id: source.id,
         name: source.name,
         bucket_name: source.bucket_name,
+        promoted_default_source_id: deletion.promoted_default.as_ref().map(|next| next.id),
+        promoted_default_source_name: deletion.promoted_default.map(|next| next.name),
     };
 
     if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
@@ -2088,8 +2308,12 @@ async fn delete_backup_schedule(
     tag = "Backups",
     get,
     path = "/backups/schedules/{id}/backups",
+    params(
+        ("id" = i32, Path, description = "Backup schedule ID"),
+        temps_core::PageQuery
+    ),
     responses(
-        (status = 200, description = "List of backups for the schedule", body = Vec<BackupResponse>),
+        (status = 200, description = "One page of the schedule's backups, newest first", body = BackupList),
         (status = 401, description = "Unauthorized", body = ProblemDetails),
         (status = 403, description = "Insufficient permissions", body = ProblemDetails),
         (status = 404, description = "Backup schedule not found"),
@@ -2103,6 +2327,7 @@ async fn list_backups_for_schedule(
     RequireAuth(auth): RequireAuth,
     State(app_state): State<Arc<BackupAppState>>,
     Path(id): Path<i32>,
+    axum::extract::Query(page): axum::extract::Query<temps_core::PageQuery>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, BackupsRead);
     require_schedule_access(
@@ -2125,12 +2350,12 @@ async fn list_backups_for_schedule(
         "list historical backups for this schedule",
     )
     .await?;
-    let backups = app_state
+    let (backups, total) = app_state
         .backup_service
-        .list_backups_for_schedule(id)
+        .list_backups_for_schedule(id, page)
         .await?;
     let responses: Vec<BackupResponse> = backups.into_iter().map(Into::into).collect();
-    Ok(Json(responses))
+    Ok(Json(BackupList::new(responses, total, page)))
 }
 
 /// Query parameters for `GET /api/backups/schedules/{id}/runs`.
@@ -2562,7 +2787,7 @@ async fn run_backup_for_source(
     tag = "Backups",
     delete,
     path = "/backups/{id}",
-    params(("id" = String, Path, description = "Backup UUID")),
+    params(("id" = String, Path, description = "Backup UUID (`backup_id`), or its integer `id` as returned by the backup lists")),
     responses(
         (status = 204, description = "Backup deleted"),
         (status = 400, description = "Backup artifact cannot be safely attributed", body = ProblemDetails),
@@ -2570,7 +2795,8 @@ async fn run_backup_for_source(
         (status = 403, description = "Insufficient permissions", body = ProblemDetails),
         (status = 404, description = "Backup not found", body = ProblemDetails),
         (status = 409, description = "Backup is running, referenced, or lacks safe artifact identity", body = ProblemDetails),
-        (status = 500, description = "Object storage or database error", body = ProblemDetails),
+        (status = 500, description = "Object storage or database error; the `failure` field says which", body = ProblemDetails),
+        (status = 503, description = "Transient failure (the backup's service is restarting or being deleted, or the database is unavailable); retry after the `Retry-After` header", body = ProblemDetails),
     ),
     security(("bearer_auth" = []))
 )]
@@ -2578,13 +2804,17 @@ async fn delete_backup(
     RequireAuth(auth): RequireAuth,
     State(app_state): State<Arc<BackupAppState>>,
     Extension(metadata): Extension<RequestMetadata>,
-    Path(id): Path<String>,
+    Path(reference): Path<String>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, BackupsDelete);
+    // The UUID or the integer `id` the backup lists return, exactly as
+    // `GET /backups/{id}` accepts. Everything below (the sensitive-action
+    // binding, the audit entries, the deletion) uses the resolved UUID.
     let scoped_backup = app_state
         .backup_service
-        .backup_with_access_scope_by_uuid(&id)
+        .backup_with_access_scope_by_reference(&reference)
         .await?;
+    let id = scoped_backup.backup.backup_id.clone();
     require_backup_access(
         &app_state,
         &auth,
@@ -2883,9 +3113,11 @@ async fn get_backup(
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, BackupsRead);
+    // The UUID, or the number a run returned (`backup_id` of an external
+    // service's run): both name the same backup.
     let scoped_backup = app_state
         .backup_service
-        .backup_with_access_scope_by_uuid(&id)
+        .backup_with_access_scope_by_reference(&id)
         .await?;
     require_backup_access(
         &app_state,
@@ -3240,14 +3472,12 @@ async fn run_external_service_backup(
     // 3. Return 202 immediately — the runner executes the backup asynchronously.
     // All three inserts are atomic: if any fails, the entire operation is rolled
     // back and the handler returns an error. No orphan rows are created.
-    let docker = bollard::Docker::connect_with_local_defaults().map_err(|e| {
-        error!(service_id = id, error = %e, "run_external_service_backup: failed to connect to Docker for engine resolution");
-        problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
-            .with_title("Docker Unavailable")
-            .with_detail(format!("Could not connect to Docker to determine backup engine: {}", e))
-    })?;
-
-    let engine_key = resolve_engine_key(&service, &docker)
+    // Opens this host's Docker only when the choice inspects a local
+    // container: a database on a worker node is checked by its node's
+    // agent, and needs none.
+    let engine_key = app_state
+        .backup_service
+        .resolve_engine_key(&service)
         .await
         .map_err(|e| {
             error!(service_id = id, error = %e, "run_external_service_backup: engine resolution failed");
@@ -3383,15 +3613,9 @@ async fn external_service_backup_preflight(
         .get_external_service(id)
         .await
         .map_err(Problem::from)?;
-    let docker = bollard::Docker::connect_with_local_defaults().map_err(|e| {
-        problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
-            .with_title("Docker Unavailable")
-            .with_detail(format!(
-                "Could not connect to Docker to determine the backup engine of service {}: {}",
-                id, e
-            ))
-    })?;
-    let engine_key = resolve_engine_key(&service, &docker)
+    let engine_key = app_state
+        .backup_service
+        .resolve_engine_key(&service)
         .await
         .map_err(Problem::from)?;
     let reason = app_state
@@ -3504,6 +3728,191 @@ async fn list_backup_alerts(
 mod tests {
     use super::*;
 
+    /// ADR-102: the worker credentials policy is a snake_case enum on the
+    /// wire, absent means unchanged, the stored column reads back safely, and
+    /// allowing full credentials is audited with its value.
+    #[test]
+    fn the_worker_credentials_policy_round_trips_and_is_audited() {
+        let update: UpdateS3SourceRequest =
+            serde_json::from_value(serde_json::json!({ "worker_credentials": "allow_full" }))
+                .expect("a policy-only update decodes");
+        assert_eq!(
+            update.worker_credentials,
+            Some(WorkerCredentialsPolicy::AllowFull)
+        );
+        let fields = s3_source_updated_fields(&update);
+        assert_eq!(
+            fields.get("worker_credentials").map(String::as_str),
+            Some("allow_full")
+        );
+        assert_eq!(fields.len(), 1, "{fields:?}");
+
+        let unchanged: UpdateS3SourceRequest =
+            serde_json::from_value(serde_json::json!({ "name": "renamed" })).expect("decodes");
+        assert_eq!(unchanged.worker_credentials, None);
+        assert!(!s3_source_updated_fields(&unchanged).contains_key("worker_credentials"));
+        assert!(serde_json::from_value::<UpdateS3SourceRequest>(
+            serde_json::json!({ "worker_credentials": "full" })
+        )
+        .is_err());
+
+        for policy in [
+            WorkerCredentialsPolicy::Scoped,
+            WorkerCredentialsPolicy::AllowFull,
+        ] {
+            assert_eq!(
+                WorkerCredentialsPolicy::from_column(policy.as_column()),
+                policy
+            );
+        }
+        assert_eq!(
+            WorkerCredentialsPolicy::from_column("unexpected"),
+            WorkerCredentialsPolicy::Scoped
+        );
+    }
+
+    #[test]
+    fn refused_backup_delete_problem_hides_the_audit_failure_text() {
+        let audit_error =
+            temps_core::AuditError::write("BACKUP_DELETED", "connection to audit store refused");
+        let problem = Problem::from(BackupError::Internal {
+            message: format!(
+                "Refusing to delete backup 7 because the audit attempt could not be recorded: {audit_error}"
+            ),
+        });
+
+        assert_eq!(problem.status_code, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(problem.body["title"], "Internal Server Error");
+        assert_eq!(
+            problem.body["detail"],
+            "The backup operation could not be completed"
+        );
+    }
+
+    /// A container that vanished under a WAL-G command (its service being
+    /// stopped or deleted) is a retryable 503 naming the service, not a
+    /// generic 500; the runtime's message, which names the container, stays
+    /// in the log.
+    #[test]
+    fn busy_service_container_is_a_retryable_503() {
+        let problem = Problem::from(BackupError::ServiceContainerUnavailable {
+            service_name: "orders-db".to_string(),
+            container: "temps-postgres-orders-db-internal".to_string(),
+            reason: "No such container: temps-postgres-orders-db-internal".to_string(),
+        });
+
+        assert_eq!(problem.status_code, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(problem.retry_after_secs(), Some(15));
+        assert_eq!(problem.body["type"], TEMPORARILY_UNAVAILABLE_PROBLEM_TYPE);
+        assert_eq!(problem.body["retry_after_seconds"], 15);
+        let detail = problem.body["detail"].as_str().unwrap_or_default();
+        assert!(detail.contains("orders-db"), "{detail}");
+        assert!(!detail.contains("internal"), "{detail}");
+
+        let response = axum::response::IntoResponse::into_response(problem);
+        assert_eq!(
+            response
+                .headers()
+                .get(axum::http::header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok()),
+            Some("15")
+        );
+    }
+
+    #[test]
+    fn transient_database_failures_are_retryable_503s() {
+        let problem = Problem::from(BackupError::Database(sea_orm::DbErr::ConnectionAcquire(
+            sea_orm::error::ConnAcquireErr::Timeout,
+        )));
+        assert_eq!(problem.status_code, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(problem.retry_after_secs(), Some(5));
+
+        let problem = Problem::from(BackupError::TemporarilyUnavailable {
+            operation: "delete backup 7".to_string(),
+            reason: "the service is restarting".to_string(),
+            retry_after_secs: 30,
+        });
+        assert_eq!(problem.status_code, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(problem.retry_after_secs(), Some(30));
+
+        // A query that failed for another reason is not transient.
+        let problem = Problem::from(BackupError::Database(sea_orm::DbErr::Custom(
+            "relation does not exist".to_string(),
+        )));
+        assert_eq!(problem.status_code, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(problem.retry_after_secs(), None);
+    }
+
+    /// Different internal failures used to share one detail, so a client could
+    /// not tell an object-store failure from a database one.
+    #[test]
+    fn internal_failures_say_which_part_failed_without_leaking_it() {
+        let cases = [
+            (
+                BackupError::S3("put_object to s3://secret-bucket failed".to_string()),
+                "object_storage",
+            ),
+            (
+                BackupError::Database(sea_orm::DbErr::Custom("syntax error".to_string())),
+                "database",
+            ),
+            (
+                BackupError::ExternalService("docker exec failed on host-7".to_string()),
+                "managed_service",
+            ),
+            (
+                BackupError::Internal {
+                    message: "anything".to_string(),
+                },
+                "internal",
+            ),
+        ];
+        for (error, failure) in cases {
+            let problem = Problem::from(error);
+            assert_eq!(problem.status_code, StatusCode::INTERNAL_SERVER_ERROR);
+            assert_eq!(problem.body["failure"], failure);
+            let detail = problem.body["detail"].as_str().unwrap_or_default();
+            assert!(
+                !detail.contains("secret-bucket")
+                    && !detail.contains("host-7")
+                    && !detail.contains("syntax"),
+                "{detail}"
+            );
+        }
+    }
+
+    #[test]
+    fn default_source_conflict_is_a_409_with_a_stable_type() {
+        let problem = Problem::from(BackupError::DefaultSourceConflict {
+            name: "primary".to_string(),
+        });
+        assert_eq!(problem.status_code, StatusCode::CONFLICT);
+        assert_eq!(problem.body["type"], DEFAULT_SOURCE_CONFLICT_PROBLEM_TYPE);
+        assert!(problem.body["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.contains("'primary'")));
+    }
+
+    #[test]
+    fn schedule_with_no_targets_is_a_400_with_a_stable_type() {
+        let problem = Problem::from(BackupError::ScheduleHasNoTargets {
+            schedule: "id 12".to_string(),
+            operation: "detach service 7 from".to_string(),
+        });
+        assert_eq!(problem.status_code, StatusCode::BAD_REQUEST);
+        assert_eq!(problem.body["type"], SCHEDULE_HAS_NO_TARGETS_PROBLEM_TYPE);
+        assert_eq!(
+            problem.body["title"],
+            "Backup Schedule Would Back Up Nothing"
+        );
+        let detail = problem.body["detail"].as_str().unwrap_or_default();
+        assert!(
+            detail.contains("detach service 7 from backup schedule id 12"),
+            "{detail}"
+        );
+        assert!(detail.contains("Turn on the control plane"), "{detail}");
+    }
+
     /// The secret key an operator (or the assistant, through a secret slot)
     /// supplies is published as a flagged credential, so tooling in front of
     /// the API can tell it from an ordinary string without a hand-kept list.
@@ -3558,6 +3967,7 @@ mod tests {
             managed_by_cloud: false,
             lifecycle_reconcile_failed_at: None,
             lifecycle_reconcile_generation: 0,
+            worker_credentials: "scoped".to_string(),
             created_at: now,
             updated_at: now,
             backing_service_id: None,
@@ -3623,5 +4033,197 @@ mod tests {
         assert!(serde_json::to_string(&problem.body)
             .unwrap()
             .contains("External service 404"));
+    }
+
+    /// `DELETE /backups/{id}` through the router: the integer `id` the list
+    /// returns resolves to the backup, and the deletion runs on its UUID (a
+    /// running backup is refused with a 409 that names that UUID). An unknown
+    /// integer is a 404 problem, and no token is a 401.
+    mod delete_backup_route {
+        use super::*;
+        use crate::handlers::test_support::{test_state, RecordingAuditLogger};
+        use axum::body::Body;
+        use axum::http::{HeaderMap, Request};
+        use sea_orm::{ActiveModelTrait, Set};
+        use tower::ServiceExt;
+
+        fn admin() -> temps_auth::AuthContext {
+            let now = chrono::Utc::now();
+            // A persisted browser session: deleting a backup is a sensitive
+            // action, which an API key or an unpersisted session cannot do.
+            temps_auth::AuthContext::new_persisted_session(
+                temps_entities::users::Model {
+                    id: 1,
+                    name: "Backup admin".to_string(),
+                    email: "backup-admin@example.com".to_string(),
+                    password_hash: None,
+                    email_verified: true,
+                    email_verification_token: None,
+                    email_verification_expires: None,
+                    password_reset_token: None,
+                    password_reset_expires: None,
+                    must_change_password: false,
+                    deleted_at: None,
+                    mfa_secret: None,
+                    mfa_enabled: false,
+                    mfa_recovery_codes: None,
+                    oidc_subject: None,
+                    oidc_provider_id: None,
+                    created_at: now,
+                    updated_at: now,
+                },
+                temps_auth::Role::Admin,
+                99,
+            )
+        }
+
+        fn delete(path: &str, auth: Option<temps_auth::AuthContext>) -> Request<Body> {
+            let mut request = Request::builder()
+                .method("DELETE")
+                .uri(path)
+                .body(Body::empty())
+                .expect("request builds");
+            request.extensions_mut().insert(RequestMetadata {
+                ip_address: "203.0.113.10".to_string(),
+                user_agent: "backup-delete-route-test".to_string(),
+                headers: HeaderMap::new(),
+                visitor_id_cookie: None,
+                session_id_cookie: None,
+                base_url: "http://localhost".to_string(),
+                scheme: "http".to_string(),
+                host: "localhost".to_string(),
+                is_secure: false,
+            });
+            if let Some(auth) = auth {
+                request.extensions_mut().insert(auth);
+            }
+            request
+        }
+
+        async fn send(
+            app: axum::Router,
+            request: Request<Body>,
+        ) -> (StatusCode, serde_json::Value) {
+            let response = app.oneshot(request).await.expect("router answers");
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+                .await
+                .expect("body");
+            let body = if bytes.is_empty() {
+                serde_json::Value::Null
+            } else {
+                serde_json::from_slice(&bytes).expect("JSON body")
+            };
+            (status, body)
+        }
+
+        #[tokio::test]
+        async fn without_a_token_it_is_401() {
+            let db = Arc::new(
+                sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection(),
+            );
+            let app = configure_routes().with_state(test_state(
+                db,
+                Arc::new(RecordingAuditLogger::default()),
+                None,
+            ));
+            let (status, _) = send(app, delete("/backups/1", None)).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+        }
+
+        #[tokio::test]
+        async fn the_integer_id_resolves_to_the_backup_it_lists() {
+            let test_db = match temps_test_utils::TestDatabase::with_migrations().await {
+                Ok(test_db) => test_db,
+                Err(error) => {
+                    println!("TestDatabase unavailable, skipping: {error}");
+                    return;
+                }
+            };
+            let audit = Arc::new(RecordingAuditLogger::default());
+            let state = test_state(test_db.db.clone(), audit.clone(), None);
+            let source = state
+                .backup_service
+                .persist_verified_s3_source(CreateS3SourceRequest {
+                    name: "route-test".to_string(),
+                    bucket_name: "backups".to_string(),
+                    bucket_path: "route-test".to_string(),
+                    access_key_id: SecretString::new("access".to_string()),
+                    secret_key: SecretString::new("secret".to_string()),
+                    region: "us-east-1".to_string(),
+                    endpoint: Some("http://storage.example.test:9000".to_string()),
+                    use_tls: None,
+                    force_path_style: Some(true),
+                    is_default: None,
+                    backing_service_id: None,
+                    worker_credentials: None,
+                })
+                .await
+                .expect("source is stored");
+            let creator = temps_entities::users::ActiveModel {
+                name: Set("Backup admin".to_string()),
+                email: Set("backup-admin@example.com".to_string()),
+                email_verified: Set(true),
+                ..Default::default()
+            }
+            .insert(test_db.db.as_ref())
+            .await
+            .expect("user is stored");
+            let uuid = "0f9e3c4a-6b1d-4c2e-9a7f-5d8b2e1c3a40";
+            let backup = temps_entities::backups::ActiveModel {
+                name: Set("nightly".to_string()),
+                backup_id: Set(uuid.to_string()),
+                schedule_id: Set(None),
+                backup_type: Set("full".to_string()),
+                state: Set("running".to_string()),
+                started_at: Set(chrono::Utc::now()),
+                finished_at: Set(None),
+                size_bytes: Set(None),
+                file_count: Set(None),
+                s3_source_id: Set(source.id),
+                s3_location: Set(format!("s3://backups/route-test/{uuid}")),
+                error_message: Set(None),
+                metadata: Set("{}".to_string()),
+                checksum: Set(None),
+                compression_type: Set("gzip".to_string()),
+                created_by: Set(creator.id),
+                expires_at: Set(None),
+                tags: Set("[]".to_string()),
+                schedule_run_id: Set(None),
+                ..Default::default()
+            }
+            .insert(test_db.db.as_ref())
+            .await
+            .expect("backup is stored");
+            let app = configure_routes().with_state(state);
+
+            let (status, body) = send(
+                app.clone(),
+                delete(&format!("/backups/{}", backup.id), Some(admin())),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            let detail = body["detail"].as_str().expect("problem detail");
+            assert!(detail.contains(uuid), "{detail}");
+            assert!(detail.contains("running"), "{detail}");
+            let audited = audit
+                .operations
+                .lock()
+                .expect("audit mutex")
+                .iter()
+                .map(|(_, record)| record.clone())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(audited.contains(uuid), "audit names the UUID: {audited}");
+
+            let missing = backup.id + 1000;
+            let (status, body) =
+                send(app, delete(&format!("/backups/{missing}"), Some(admin()))).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+            assert!(body["detail"]
+                .as_str()
+                .expect("problem detail")
+                .contains(&missing.to_string()));
+        }
     }
 }

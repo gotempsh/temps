@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import type { Command } from 'commander'
+import { registerNodesAdminCommands } from './admin.js'
 import { requireAuth } from '../../config/store.js'
 import { setupClient, getErrorMessage } from '../../lib/api-client.js'
 import {
@@ -9,6 +10,7 @@ import {
   nodePairingCancel,
   nodePairingCreate,
   nodePairingList,
+  wireguardMeshDisable,
   wireguardMeshEnable,
   wireguardMeshHubSet,
   wireguardMeshStatusGet,
@@ -25,6 +27,7 @@ import type {
 } from '../../api/types.gen.js'
 import { withSpinner } from '../../ui/spinner.js'
 import { registerNodesSshCommands } from './ssh.js'
+import { registerNodesResourcesCommands } from './resources.js'
 import { parseId, parsePortOption, validPort } from './options.js'
 import { printTable } from '../../ui/table.js'
 import { promptConfirm } from '../../ui/prompts.js'
@@ -103,6 +106,19 @@ export function joinCommand(
   const url = mesh.join_url ?? '<control-plane-url>'
   const address = overInternet ? '<worker-public-ip>' : '<worker-private-ip>'
   return `temps join ${url} <join-token> --private-address ${address}`
+}
+
+/**
+ * `command` with every line indented by `indent`. A server command spans
+ * several lines joined with `\` continuations, so each line is indented
+ * rather than only the first; the leading space the pairing command starts
+ * with (it keeps the command out of the shell history) is kept.
+ */
+export function indentCommand(command: string, indent: string): string {
+  return command
+    .split('\n')
+    .map((line) => `${indent}${line}`)
+    .join('\n')
 }
 
 /** A pairing's progress in words an operator can act on. */
@@ -326,7 +342,7 @@ export function registerNodesCommands(program: Command): void {
     .command('enable')
     .description(
       'Turn the WireGuard mesh on. The control plane and every agent move onto it within a ' +
-        'minute; it cannot be turned off again'
+        'minute; it can be turned off again only while no node is on it'
     )
     .option('--cidr <cidr>', 'Mesh address pool (private IPv4, clear of the compute pool)')
     .option('--port <port>', 'UDP port every node must accept from the others', parsePortOption)
@@ -338,6 +354,17 @@ export function registerNodesCommands(program: Command): void {
     .option('-y, --yes', 'Skip the confirmation prompt (for automation)')
     .option('--json', 'Output in JSON format')
     .action(meshEnableAction)
+
+  mesh
+    .command('disable')
+    .description(
+      'Turn the WireGuard mesh off. Refused, with the reason, while a node is on it, a ' +
+        'pairing is in progress or the cluster network runs over it. The control plane stops ' +
+        'tending its end; the interface itself goes away when `temps serve` restarts'
+    )
+    .option('-y, --yes', 'Skip the confirmation prompt (for automation)')
+    .option('--json', 'Output in JSON format')
+    .action(meshDisableAction)
 
   const hub = mesh
     .command('hub')
@@ -403,6 +430,8 @@ export function registerNodesCommands(program: Command): void {
     .action(pairCancelAction)
 
   registerNodesSshCommands(nodes)
+  registerNodesResourcesCommands(nodes)
+  registerNodesAdminCommands(nodes)
 }
 
 // ============================================================================
@@ -652,7 +681,8 @@ async function meshEnableAction(options: {
     const confirmed = await promptConfirm({
       message:
         'Turn on the WireGuard mesh? Every node must accept its UDP port from the others, ' +
-        'cross-node traffic pauses while nodes switch, and it cannot be turned off again.',
+        'cross-node traffic pauses while nodes switch, and it can be turned off again only ' +
+        'while no node is on it.',
       default: false,
     })
     if (!confirmed) {
@@ -680,6 +710,39 @@ async function meshEnableAction(options: {
     return
   }
   success(`WireGuard mesh enabled (${result.cidr}, UDP ${result.listen_port})`)
+  printMesh(result)
+}
+
+async function meshDisableAction(options: { yes?: boolean; json?: boolean }): Promise<void> {
+  await requireAuth()
+  await setupClient()
+
+  if (!options.yes) {
+    const confirmed = await promptConfirm({
+      message:
+        'Turn off the WireGuard mesh? Nodes can no longer join over the internet until it is ' +
+        'turned on again.',
+      default: false,
+    })
+    if (!confirmed) {
+      info('Cancelled')
+      return
+    }
+  }
+
+  const result = await withSpinner('Turning the WireGuard mesh off...', async () => {
+    const { data, error } = await wireguardMeshDisable()
+    if (error || !data) {
+      throw new Error(getErrorMessage(error))
+    }
+    return data
+  })
+
+  if (options.json) {
+    json(result)
+    return
+  }
+  success('WireGuard mesh turned off')
   printMesh(result)
 }
 
@@ -749,12 +812,13 @@ async function pairCreateAction(options: {
   }
   success(`Pairing ${result.pairing.name} (${result.pairing.node_endpoint}) created`)
   newline()
-  console.log(`  ${colors.muted('On the node, as root (the command holds a secret; it is shown once):')}`)
-  console.log(`    ${result.join_command}`)
   console.log(
-    `  ${colors.muted('It pipes the code to `temps join --pair -`, keeping it out of the process list. Not in a root shell? Put sudo right before `temps join`.')}`
+    `  ${colors.muted('On the node (Linux), as a user who can use sudo. The command holds a secret; it is shown once:')}`
   )
-  console.log(`  ${colors.muted('Then:')} temps agent service install`)
+  console.log(indentCommand(result.join_command, '    '))
+  console.log(
+    `  ${colors.muted('It installs the release this control plane runs, pipes the code to `temps join --pair -` (out of the process list and sudo\'s log), then starts the agent service.')}`
+  )
   newline()
   console.log(
     `  ${colors.muted('The control plane dials')} ${result.pairing.node_endpoint} ` +

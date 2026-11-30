@@ -10,7 +10,7 @@
 
 use thiserror::Error;
 
-use temps_agents::error::AgentError;
+use temps_agent_core::error::AgentError;
 
 /// Typed errors for the snapshot sub-API (ADR-037).
 ///
@@ -170,6 +170,21 @@ pub enum SandboxError {
     #[error("Job {job_id} not found in sandbox {sandbox_id}")]
     JobNotFound { sandbox_id: String, job_id: String },
 
+    /// A create's progress was asked for by a `creation_id` this server is
+    /// not tracking for the caller: unknown, another user's, or finished
+    /// long enough ago to have been dropped.
+    #[error("No sandbox create with creation_id '{creation_id}' is tracked for user {user_id}")]
+    CreationNotFound { creation_id: String, user_id: i32 },
+
+    /// The client-chosen `creation_id` of a create is malformed.
+    #[error("creation_id '{creation_id}' is invalid: use 8 to 64 letters, digits, '-' or '_'")]
+    CreationIdInvalid { creation_id: String },
+
+    /// The client-chosen `creation_id` already names another create of the
+    /// same user.
+    #[error("creation_id '{creation_id}' is already used by another sandbox create of user {user_id}; generate a new one per create")]
+    CreationIdInUse { creation_id: String, user_id: i32 },
+
     /// The underlying provider failed to create the container.
     #[error("Failed to create sandbox for user {user_id}: {reason}")]
     CreateFailed { user_id: i32, reason: String },
@@ -194,6 +209,13 @@ pub enum SandboxError {
     /// path, etc.). Mapped to HTTP 400.
     #[error("Validation error: {message}")]
     Validation { message: String },
+    #[error("Sandbox {sandbox_id} requested {requested} CPU cores on a host with {host} cores (allowed range 0.01 to {max})")]
+    CpuLimit {
+        sandbox_id: String,
+        requested: f64,
+        host: f64,
+        max: f64,
+    },
 
     /// The container runtime could not pull the sandbox image: the tag is
     /// not published, the registry is unreachable or access was denied.
@@ -250,6 +272,21 @@ pub enum SandboxError {
     )]
     ProjectHasNoRepo { project_id: i32, name: String },
 
+    /// The project stores no clone URL, and asking its git connection for
+    /// the URL of the repository it names failed (the repository is gone,
+    /// the connection lost access or needs reauthorizing). Mapped to HTTP
+    /// 502: the provider, not the request, is what failed.
+    #[error(
+        "Project {project_id} ('{name}') stores no clone URL, and git connection {connection_id} could not look up its repository {repository}: {reason}"
+    )]
+    ProjectRepositoryUnresolved {
+        project_id: i32,
+        name: String,
+        connection_id: i32,
+        repository: String,
+        reason: String,
+    },
+
     /// An operation exceeded the per-sandbox timeout.
     #[error("Operation timed out in sandbox {sandbox_id} after {timeout_secs}s")]
     Timeout {
@@ -284,6 +321,14 @@ pub enum SandboxError {
         node_name: String,
         feature: String,
     },
+
+    /// The sandbox's backend cannot enforce a `restricted` egress policy
+    /// (only Docker sandboxes can). The request is well-formed; it just
+    /// cannot be honoured where the sandbox runs. Mapped to HTTP 422.
+    #[error(
+        "Sandbox {sandbox_id} runs on the {backend} backend, which cannot restrict egress to an allow-list of hosts and CIDR blocks. Use egress mode 'internet' for it, or create the sandbox on the docker backend."
+    )]
+    EgressPolicyUnsupported { sandbox_id: String, backend: String },
 
     /// The sandbox's worker node refused the operation because it would
     /// replace a live sandbox there (ADR-048). Mapped to HTTP 409.
@@ -422,6 +467,29 @@ pub enum SandboxError {
 }
 
 impl SandboxError {
+    /// What a caller is told about this error: the `Display` text, except for
+    /// [`Self::ProjectRepositoryUnresolved`], whose provider `reason` describes
+    /// a git connection the caller may not own (an organization's). That
+    /// reason belongs in the server log; the caller gets the project, the
+    /// connection, the repository and how to recover.
+    pub fn caller_detail(&self) -> String {
+        match self {
+            SandboxError::ProjectRepositoryUnresolved {
+                project_id,
+                name,
+                connection_id,
+                repository,
+                ..
+            } => format!(
+                "Project {project_id} ('{name}') stores no clone URL, and git connection \
+                 {connection_id} could not look up its repository {repository}. Check that the \
+                 repository still exists and that the connection still has access to it, or \
+                 set the project's repository URL."
+            ),
+            other => other.to_string(),
+        }
+    }
+
     /// An explicit request for the control plane on a server that runs no
     /// workloads (ADR 063).
     pub fn control_plane_requested_without_workloads() -> Self {
@@ -504,7 +572,7 @@ pub fn from_agent_error(sandbox_id: &str, err: AgentError) -> SandboxError {
         let reason = if reason.contains("default-address-pools") {
             reason.to_string()
         } else {
-            temps_agents::error::network_pool_exhausted_reason(sandbox_id, reason)
+            temps_agent_core::error::network_pool_exhausted_reason(sandbox_id, reason)
         };
         return SandboxError::NetworkCapacityExhausted {
             sandbox_id: sandbox_id.to_string(),
@@ -540,6 +608,14 @@ pub fn from_agent_error(sandbox_id: &str, err: AgentError) -> SandboxError {
         },
         // A request the provider (or a worker node, ADR-048) rejected as
         // invalid is the caller's error, not a failed exec.
+        AgentError::SandboxCpuLimit {
+            requested, host, ..
+        } => SandboxError::CpuLimit {
+            sandbox_id: sandbox_id.into(),
+            requested,
+            host,
+            max: crate::services::create_policy::max_cpu_limit(None, Some(host)),
+        },
         AgentError::Validation { message } => SandboxError::Validation { message },
         AgentError::Io(e) => SandboxError::Io(e),
         // ADR-048: a feature sandboxes on worker nodes cannot serve yet — a
@@ -551,6 +627,14 @@ pub fn from_agent_error(sandbox_id: &str, err: AgentError) -> SandboxError {
             node_name,
             feature,
         },
+        // A restricted egress policy on a backend that cannot enforce one: a
+        // 422 naming the backend, never a silently wider policy.
+        AgentError::SandboxEgressPolicyUnsupported { backend, .. } => {
+            SandboxError::EgressPolicyUnsupported {
+                sandbox_id: sandbox_id.to_string(),
+                backend,
+            }
+        }
         // ADR 063: this host runs nothing; a 409 with what is possible instead.
         no_host @ AgentError::NoLocalSandboxHost { .. } => SandboxError::NoLocalHost {
             message: no_host.to_string(),
@@ -579,6 +663,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_unenforceable_egress_policy_is_a_422_naming_the_backend() {
+        let err = from_agent_error(
+            "sbx_abc",
+            AgentError::SandboxEgressPolicyUnsupported {
+                sandbox: "temps-sandbox-abc".into(),
+                backend: "firecracker".into(),
+            },
+        );
+        assert!(
+            matches!(&err, SandboxError::EgressPolicyUnsupported { sandbox_id, backend }
+                if sandbox_id == "sbx_abc" && backend == "firecracker"),
+            "{err:?}"
+        );
+        let text = err.to_string();
+        assert!(
+            text.contains("sbx_abc") && text.contains("firecracker"),
+            "{text}"
+        );
+        let problem = temps_core::problemdetails::Problem::from(err);
+        assert_eq!(
+            problem.status_code,
+            axum::http::StatusCode::UNPROCESSABLE_ENTITY
+        );
+    }
+
+    #[test]
     fn worker_conflicts_are_409s_not_failures() {
         let err = from_agent_error(
             "sbx_abc",
@@ -604,7 +714,7 @@ mod tests {
             AgentError::SandboxCreationFailed {
                 run_id: 3,
                 provider: "docker".into(),
-                reason: temps_agents::error::image_pull_failure_reason(
+                reason: temps_agent_core::error::image_pull_failure_reason(
                     "registry.example.test/team/img:9.9.9",
                     "manifest unknown",
                 ),
@@ -890,7 +1000,7 @@ mod tests {
         assert_eq!(problem.status_code, axum::http::StatusCode::CONFLICT);
         assert_eq!(
             problem.body["error_code"],
-            temps_agents::error::NO_LOCAL_SANDBOX_HOST_ERROR_CODE
+            temps_agent_core::error::NO_LOCAL_SANDBOX_HOST_ERROR_CODE
         );
         assert!(!problem.body.contains_key("setup_path"));
 
@@ -955,7 +1065,7 @@ mod tests {
             SandboxError::NetworkCapacityExhausted { sandbox_id, reason } => {
                 assert_eq!(sandbox_id, "sbx_abc");
                 assert!(reason.contains("default-address-pools"), "{reason}");
-                assert!(reason.contains("Delete sandboxes"), "{reason}");
+                assert!(reason.contains("Stop sandboxes"), "{reason}");
             }
             other => panic!("expected NetworkCapacityExhausted, got {other:?}"),
         }
@@ -963,7 +1073,7 @@ mod tests {
 
     #[test]
     fn provider_reason_that_already_carries_guidance_is_not_wrapped_twice() {
-        let reason = temps_agents::error::network_pool_exhausted_reason(
+        let reason = temps_agent_core::error::network_pool_exhausted_reason(
             "temps-sandbox-abc",
             "all predefined address pools have been fully subnetted",
         );
@@ -991,5 +1101,34 @@ mod tests {
             },
         );
         assert!(matches!(err, SandboxError::Unavailable { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn a_caller_is_not_shown_the_providers_error_about_a_project_connection() {
+        let err = SandboxError::ProjectRepositoryUnresolved {
+            project_id: 3,
+            name: "example-project".into(),
+            connection_id: 11,
+            repository: "example-owner/example-repository".into(),
+            reason: "403 from https://git.example.test for installation 99".into(),
+        };
+        // The log keeps everything.
+        assert!(err.to_string().contains("installation 99"));
+        let detail = err.caller_detail();
+        assert!(detail.contains("Project 3 ('example-project')"), "{detail}");
+        assert!(detail.contains("git connection 11"), "{detail}");
+        assert!(
+            detail.contains("example-owner/example-repository"),
+            "{detail}"
+        );
+        assert!(!detail.contains("git.example.test"), "{detail}");
+        assert!(!detail.contains("installation 99"), "{detail}");
+
+        // Every other error is told as it is.
+        let other = SandboxError::ProjectHasNoRepo {
+            project_id: 3,
+            name: "example-project".into(),
+        };
+        assert_eq!(other.caller_detail(), other.to_string());
     }
 }

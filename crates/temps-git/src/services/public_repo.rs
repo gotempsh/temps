@@ -12,17 +12,23 @@ use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::sync::{Arc, OnceLock};
+use temps_presets::stored_preset::StoredPresetExt;
 use thiserror::Error;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+/// Memory bound on one public branch listing. A repository with more branches
+/// than this yields a truncated [`PublicBranchList`], never a list that looks
+/// exhaustive.
+const MAX_PUBLIC_BRANCHES: usize = 1_000;
 
 /// Errors that can occur when accessing public repositories
 #[derive(Error, Debug)]
 pub enum PublicRepoError {
-    #[error("Repository not found: {0}")]
-    NotFound(String),
+    #[error("Repository not found: {context}")]
+    NotFound { context: String },
 
-    #[error("Repository is not public: {0}")]
-    RepositoryNotPublic(String),
+    #[error("Repository is not public: {repository}")]
+    RepositoryNotPublic { repository: String },
 
     #[error("Rate limit exceeded")]
     RateLimitExceeded,
@@ -38,11 +44,23 @@ pub enum PublicRepoError {
     #[error("API error: {0}")]
     ApiError(String),
 
-    #[error("Branch not found: {0}")]
-    BranchNotFound(String),
+    #[error("Branch not found: {branch}")]
+    BranchNotFound { branch: String },
 
-    #[error("Provider not supported: {0}")]
-    ProviderNotSupported(String),
+    /// The provider cannot answer "does branch X exist?" exactly, and the
+    /// branch list it can produce was cut short by its safety cap, so the
+    /// branch is neither confirmed nor ruled out. Never report this as a
+    /// missing branch: it is an unverifiable lookup, not a negative answer.
+    #[error("Branch '{branch}' of repository '{repository}' could not be verified: it is absent from a branch list capped at {listed} branches, and this provider offers no single-branch lookup")]
+    BranchLookupUnavailable {
+        repository: String,
+        branch: String,
+        listed: usize,
+    },
+
+    /// `subject` is the provider's name, or a sentence saying what it cannot do.
+    #[error("Provider not supported: {subject}")]
+    ProviderNotSupported { subject: String },
 
     #[error("Internal error: {0}")]
     Internal(String),
@@ -74,6 +92,37 @@ pub struct PublicBranch {
     pub name: String,
     pub commit_sha: String,
     pub protected: bool,
+}
+
+/// Branches as a provider returned them, plus whether its safety cap stopped
+/// the walk before the repository ran out of branches.
+///
+/// The public counterpart of [`crate::services::git_provider::BranchList`],
+/// and the same rule holds: a branch absent from a truncated list is not a
+/// branch that does not exist. Use [`PublicRepoProvider::get_branch`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PublicBranchList {
+    pub branches: Vec<PublicBranch>,
+    /// `true` when the cap cut the list short.
+    pub truncated: bool,
+}
+
+impl PublicBranchList {
+    /// Every branch the repository has.
+    pub fn complete(branches: Vec<PublicBranch>) -> Self {
+        Self {
+            branches,
+            truncated: false,
+        }
+    }
+
+    /// Branches up to a provider's safety cap, with more left unread.
+    pub fn truncated(branches: Vec<PublicBranch>) -> Self {
+        Self {
+            branches,
+            truncated: true,
+        }
+    }
 }
 
 /// What a user-supplied ref name turned out to be.
@@ -156,29 +205,46 @@ pub trait PublicRepoProvider: Send + Sync {
         repo: &str,
     ) -> Result<PublicRepoInfo, PublicRepoError>;
 
-    /// List branches for a repository
+    /// List branches for a repository, up to the provider's safety cap.
+    ///
+    /// The result says whether that cap cut the list short, because a capped
+    /// list is not evidence that a branch missing from it does not exist.
     async fn list_branches(
         &self,
         owner: &str,
         repo: &str,
-    ) -> Result<Vec<PublicBranch>, PublicRepoError>;
+    ) -> Result<PublicBranchList, PublicRepoError>;
 
     /// Look up one branch by name; `Ok(None)` when the repository has no
     /// such branch. Providers answer this with a single request, so it works
     /// for repositories with thousands of branches, where
     /// [`Self::list_branches`] stops at its safety cap and would report an
     /// existing branch as missing.
+    ///
+    /// The default implementation scans that list and refuses to answer from
+    /// a truncated one, rather than turning "unread" into "absent".
     async fn get_branch(
         &self,
         owner: &str,
         repo: &str,
         branch: &str,
     ) -> Result<Option<PublicBranch>, PublicRepoError> {
-        Ok(self
-            .list_branches(owner, repo)
-            .await?
-            .into_iter()
-            .find(|b| b.name == branch))
+        let listed = self.list_branches(owner, repo).await?;
+        if let Some(found) = listed
+            .branches
+            .iter()
+            .find(|candidate| candidate.name == branch)
+        {
+            return Ok(Some(found.clone()));
+        }
+        if listed.truncated {
+            return Err(PublicRepoError::BranchLookupUnavailable {
+                repository: format!("{owner}/{repo}"),
+                branch: branch.to_string(),
+                listed: listed.branches.len(),
+            });
+        }
+        Ok(None)
     }
 
     /// The commit a tag points at, with annotated tags peeled; `Ok(None)`
@@ -189,10 +255,12 @@ pub trait PublicRepoProvider: Send + Sync {
         _repo: &str,
         _tag: &str,
     ) -> Result<Option<String>, PublicRepoError> {
-        Err(PublicRepoError::ProviderNotSupported(format!(
-            "{} public repositories cannot look up tags",
-            self.provider_name()
-        )))
+        Err(PublicRepoError::ProviderNotSupported {
+            subject: format!(
+                "{} public repositories cannot look up tags",
+                self.provider_name()
+            ),
+        })
     }
 
     /// The full object id of a commit given its full or abbreviated id;
@@ -203,10 +271,12 @@ pub trait PublicRepoProvider: Send + Sync {
         _repo: &str,
         _sha: &str,
     ) -> Result<Option<String>, PublicRepoError> {
-        Err(PublicRepoError::ProviderNotSupported(format!(
-            "{} public repositories cannot look up commits",
-            self.provider_name()
-        )))
+        Err(PublicRepoError::ProviderNotSupported {
+            subject: format!(
+                "{} public repositories cannot look up commits",
+                self.provider_name()
+            ),
+        })
     }
 
     /// Resolve a branch, tag or commit to the commit it points at.
@@ -285,10 +355,12 @@ pub trait PublicRepoProvider: Send + Sync {
         _reference: &str,
     ) -> Result<Vec<crate::services::repository_directory::DirectoryListingEntry>, PublicRepoError>
     {
-        Err(PublicRepoError::ProviderNotSupported(format!(
-            "{} public repositories cannot list directories",
-            self.provider_name()
-        )))
+        Err(PublicRepoError::ProviderNotSupported {
+            subject: format!(
+                "{} public repositories cannot list directories",
+                self.provider_name()
+            ),
+        })
     }
 }
 
@@ -345,15 +417,14 @@ fn ensure_repository_is_public(
     if is_public {
         Ok(())
     } else {
-        Err(PublicRepoError::RepositoryNotPublic(format!(
-            "{}/{}",
-            owner, repo
-        )))
+        Err(PublicRepoError::RepositoryNotPublic {
+            repository: format!("{}/{}", owner, repo),
+        })
     }
 }
 
 impl GitHubPublicProvider {
-    pub fn new() -> Self {
+    pub fn new() -> Result<Self, PublicRepoError> {
         let client = reqwest::Client::builder()
             .user_agent("Temps-Engine/1.0")
             .timeout(std::time::Duration::from_secs(30))
@@ -363,17 +434,21 @@ impl GitHubPublicProvider {
             // would follow the redirect too).
             .redirect(reqwest::redirect::Policy::none())
             .build()
-            .expect("Failed to create HTTP client");
+            .map_err(|error| {
+                PublicRepoError::Internal(format!(
+                    "Failed to create HTTP client for the GitHub public API: {error}"
+                ))
+            })?;
 
-        Self {
+        Ok(Self {
             client,
             api_url: "https://api.github.com".to_string(),
             token: None,
-        }
+        })
     }
 
     /// Create a provider with an authentication token (increases rate limit from 60 to 5000/hr)
-    pub fn with_token(token: String) -> Self {
+    pub fn with_token(token: String) -> Result<Self, PublicRepoError> {
         let client = reqwest::Client::builder()
             .user_agent("Temps-Engine/1.0")
             .timeout(std::time::Duration::from_secs(30))
@@ -381,18 +456,22 @@ impl GitHubPublicProvider {
             // request; never allow a redirect to carry it to a third party.
             .redirect(reqwest::redirect::Policy::none())
             .build()
-            .expect("Failed to create HTTP client");
+            .map_err(|error| {
+                PublicRepoError::Internal(format!(
+                    "Failed to create HTTP client for the GitHub public API: {error}"
+                ))
+            })?;
 
-        Self {
+        Ok(Self {
             client,
             api_url: "https://api.github.com".to_string(),
             token: Some(token),
-        }
+        })
     }
 
     #[cfg(test)]
     fn with_token_and_api_url(token: String, api_url: String) -> Self {
-        let mut provider = Self::with_token(token);
+        let mut provider = Self::with_token(token).expect("build test GitHub provider");
         provider.api_url = api_url;
         provider
     }
@@ -440,7 +519,7 @@ impl GitHubPublicProvider {
     fn map_error(e: reqwest::Error) -> PublicRepoError {
         let error_str = e.to_string();
         if error_str.contains("404") {
-            PublicRepoError::NotFound(error_str)
+            PublicRepoError::NotFound { context: error_str }
         } else if error_str.contains("403") || error_str.contains("rate limit") {
             PublicRepoError::RateLimitExceeded
         } else {
@@ -456,7 +535,9 @@ impl GitHubPublicProvider {
     ) -> Result<(), PublicRepoError> {
         match status.as_u16() {
             200..=299 => Ok(()),
-            404 => Err(PublicRepoError::NotFound(context.to_string())),
+            404 => Err(PublicRepoError::NotFound {
+                context: context.to_string(),
+            }),
             429 => Err(PublicRepoError::RateLimitExceeded),
             403 if rate_limit_remaining == Some(0) => Err(PublicRepoError::RateLimitExceeded),
             403 => Err(PublicRepoError::PermissionDenied {
@@ -571,12 +652,6 @@ impl GitHubPublicProvider {
     }
 }
 
-impl Default for GitHubPublicProvider {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 #[async_trait]
 impl PublicRepoProvider for GitHubPublicProvider {
     fn provider_name(&self) -> &'static str {
@@ -652,7 +727,7 @@ impl PublicRepoProvider for GitHubPublicProvider {
         &self,
         owner: &str,
         repo: &str,
-    ) -> Result<Vec<PublicBranch>, PublicRepoError> {
+    ) -> Result<PublicBranchList, PublicRepoError> {
         #[derive(Deserialize)]
         struct GitHubBranch {
             name: String,
@@ -691,20 +766,36 @@ impl PublicRepoProvider for GitHubPublicProvider {
             })?;
 
             let count = branches.len();
-            all_branches.extend(branches.into_iter().map(|b| PublicBranch {
+            // Keep the cap a real memory bound whatever the page size the
+            // provider actually answers with.
+            let remaining = MAX_PUBLIC_BRANCHES.saturating_sub(all_branches.len());
+            let dropped_by_cap = count > remaining;
+            all_branches.extend(branches.into_iter().take(remaining).map(|b| PublicBranch {
                 name: b.name,
                 commit_sha: b.commit.sha,
                 protected: b.protected,
             }));
 
-            // Last page if fewer results than requested, or safety cap at 1000
-            if count < per_page || all_branches.len() >= 1000 {
+            // The cap dropped part of this page, so the repository certainly
+            // has branches this listing never saw.
+            if dropped_by_cap {
+                return Ok(PublicBranchList::truncated(all_branches));
+            }
+            // Fewer results than requested means this was the last page, so
+            // the list is complete.
+            if count < per_page {
                 break;
+            }
+            // A full page with no budget left: more may follow, and saying so
+            // costs one exact lookup where claiming completeness would cost a
+            // false "branch not found".
+            if all_branches.len() >= MAX_PUBLIC_BRANCHES {
+                return Ok(PublicBranchList::truncated(all_branches));
             }
             page += 1;
         }
 
-        Ok(all_branches)
+        Ok(PublicBranchList::complete(all_branches))
     }
 
     async fn get_branch(
@@ -956,7 +1047,7 @@ impl GitLabPublicProvider {
     const MAX_TREE_TOTAL_PATH_BYTES: usize = 8 * 1024 * 1024;
     const MAX_TREE_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
-    pub fn new() -> Self {
+    pub fn new() -> Result<Self, PublicRepoError> {
         let client = reqwest::Client::builder()
             .user_agent("Temps-Engine/1.0")
             .timeout(std::time::Duration::from_secs(30))
@@ -965,18 +1056,22 @@ impl GitLabPublicProvider {
             // internal network.
             .redirect(reqwest::redirect::Policy::none())
             .build()
-            .expect("Failed to create HTTP client");
+            .map_err(|error| {
+                PublicRepoError::Internal(format!(
+                    "Failed to create HTTP client for gitlab.com: {error}"
+                ))
+            })?;
 
-        Self {
+        Ok(Self {
             client,
             base_url: "https://gitlab.com".to_string(),
             custom_egress_limiter: None,
-        }
+        })
     }
 
     #[cfg(test)]
     fn with_test_base_url(base_url: String) -> Self {
-        let mut provider = Self::new();
+        let mut provider = Self::new().expect("build test GitLab provider");
         provider.base_url = base_url;
         provider
     }
@@ -1044,7 +1139,7 @@ impl GitLabPublicProvider {
     fn map_error(e: reqwest::Error) -> PublicRepoError {
         let error_str = e.to_string();
         if error_str.contains("404") {
-            PublicRepoError::NotFound(error_str)
+            PublicRepoError::NotFound { context: error_str }
         } else if error_str.contains("403")
             || error_str.contains("429")
             || error_str.contains("rate limit")
@@ -1061,7 +1156,9 @@ impl GitLabPublicProvider {
     ) -> Result<(), PublicRepoError> {
         match status.as_u16() {
             200..=299 => Ok(()),
-            404 => Err(PublicRepoError::NotFound(context.to_string())),
+            404 => Err(PublicRepoError::NotFound {
+                context: context.to_string(),
+            }),
             403 => Err(PublicRepoError::PermissionDenied {
                 operation: context.to_string(),
                 required_permission: "read_api and read_repository".to_string(),
@@ -1194,12 +1291,6 @@ impl GitLabPublicProvider {
     }
 }
 
-impl Default for GitLabPublicProvider {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 #[async_trait]
 impl PublicRepoProvider for GitLabPublicProvider {
     fn provider_name(&self) -> &'static str {
@@ -1264,7 +1355,7 @@ impl PublicRepoProvider for GitLabPublicProvider {
         &self,
         owner: &str,
         repo: &str,
-    ) -> Result<Vec<PublicBranch>, PublicRepoError> {
+    ) -> Result<PublicBranchList, PublicRepoError> {
         let _egress_permit = self.acquire_custom_egress_permit().await?;
         #[derive(Deserialize)]
         struct GitLabBranch {
@@ -1301,19 +1392,36 @@ impl PublicRepoProvider for GitLabPublicProvider {
                     .await?;
 
             let count = branches.len();
-            all_branches.extend(branches.into_iter().map(|b| PublicBranch {
+            // Keep the cap a real memory bound whatever the page size the
+            // provider actually answers with.
+            let remaining = MAX_PUBLIC_BRANCHES.saturating_sub(all_branches.len());
+            let dropped_by_cap = count > remaining;
+            all_branches.extend(branches.into_iter().take(remaining).map(|b| PublicBranch {
                 name: b.name,
                 commit_sha: b.commit.id,
                 protected: b.protected,
             }));
 
-            if count < per_page || all_branches.len() >= 1000 {
+            // The cap dropped part of this page, so the repository certainly
+            // has branches this listing never saw.
+            if dropped_by_cap {
+                return Ok(PublicBranchList::truncated(all_branches));
+            }
+            // Fewer results than requested means this was the last page, so
+            // the list is complete.
+            if count < per_page {
                 break;
+            }
+            // A full page with no budget left: more may follow, and saying so
+            // costs one exact lookup where claiming completeness would cost a
+            // false "branch not found".
+            if all_branches.len() >= MAX_PUBLIC_BRANCHES {
+                return Ok(PublicBranchList::truncated(all_branches));
             }
             page += 1;
         }
 
-        Ok(all_branches)
+        Ok(PublicBranchList::complete(all_branches))
     }
 
     async fn get_branch(
@@ -1562,9 +1670,11 @@ impl PublicRepoProviderFactory {
     /// Create a provider for the given provider name
     pub fn create(provider: &str) -> Result<Box<dyn PublicRepoProvider>, PublicRepoError> {
         match provider.to_lowercase().as_str() {
-            "github" => Ok(Box::new(GitHubPublicProvider::new())),
-            "gitlab" => Ok(Box::new(GitLabPublicProvider::new())),
-            _ => Err(PublicRepoError::ProviderNotSupported(provider.to_string())),
+            "github" => Ok(Box::new(GitHubPublicProvider::new()?)),
+            "gitlab" => Ok(Box::new(GitLabPublicProvider::new()?)),
+            _ => Err(PublicRepoError::ProviderNotSupported {
+                subject: provider.to_string(),
+            }),
         }
     }
 
@@ -1575,11 +1685,13 @@ impl PublicRepoProviderFactory {
     ) -> Result<Box<dyn PublicRepoProvider>, PublicRepoError> {
         match provider.to_lowercase().as_str() {
             "github" => match token {
-                Some(t) => Ok(Box::new(GitHubPublicProvider::with_token(t))),
-                None => Ok(Box::new(GitHubPublicProvider::new())),
+                Some(t) => Ok(Box::new(GitHubPublicProvider::with_token(t)?)),
+                None => Ok(Box::new(GitHubPublicProvider::new()?)),
             },
-            "gitlab" => Ok(Box::new(GitLabPublicProvider::new())),
-            _ => Err(PublicRepoError::ProviderNotSupported(provider.to_string())),
+            "gitlab" => Ok(Box::new(GitLabPublicProvider::new()?)),
+            _ => Err(PublicRepoError::ProviderNotSupported {
+                subject: provider.to_string(),
+            }),
         }
     }
 
@@ -1593,22 +1705,24 @@ impl PublicRepoProviderFactory {
         match provider.to_lowercase().as_str() {
             "github" => {
                 if gitlab_instance.is_some() {
-                    return Err(PublicRepoError::ProviderNotSupported(
-                        "Custom base URLs are supported only for GitLab".to_string(),
-                    ));
+                    return Err(PublicRepoError::ProviderNotSupported {
+                        subject: "Custom base URLs are supported only for GitLab".to_string(),
+                    });
                 }
                 match token {
-                    Some(token) => Ok(Box::new(GitHubPublicProvider::with_token(token))),
-                    None => Ok(Box::new(GitHubPublicProvider::new())),
+                    Some(token) => Ok(Box::new(GitHubPublicProvider::with_token(token)?)),
+                    None => Ok(Box::new(GitHubPublicProvider::new()?)),
                 }
             }
             "gitlab" => match gitlab_instance {
                 Some((base_url, hostname, addresses)) => Ok(Box::new(
                     GitLabPublicProvider::with_resolved_base_url(base_url, &hostname, &addresses)?,
                 )),
-                None => Ok(Box::new(GitLabPublicProvider::new())),
+                None => Ok(Box::new(GitLabPublicProvider::new()?)),
             },
-            _ => Err(PublicRepoError::ProviderNotSupported(provider.to_string())),
+            _ => Err(PublicRepoError::ProviderNotSupported {
+                subject: provider.to_string(),
+            }),
         }
     }
 }
@@ -1664,6 +1778,9 @@ pub fn detect_presets_from_files(files: &[String]) -> Vec<DetectedPreset> {
 }
 
 #[cfg(test)]
+mod branch_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1673,7 +1790,7 @@ mod tests {
             .expect_err("private repositories must never pass through public endpoints");
         assert!(matches!(
             error,
-            PublicRepoError::RepositoryNotPublic(name) if name == "owner/private"
+            PublicRepoError::RepositoryNotPublic { repository: name } if name == "owner/private"
         ));
     }
 
@@ -1810,7 +1927,7 @@ mod tests {
         let result = PublicRepoProviderFactory::create("bitbucket");
         assert!(result.is_err());
         match result {
-            Err(PublicRepoError::ProviderNotSupported(name)) => {
+            Err(PublicRepoError::ProviderNotSupported { subject: name }) => {
                 assert_eq!(name, "bitbucket");
             }
             _ => panic!("Expected ProviderNotSupported error"),
@@ -1823,7 +1940,9 @@ mod tests {
 
     #[test]
     fn test_error_display() {
-        let not_found = PublicRepoError::NotFound("repo not found".to_string());
+        let not_found = PublicRepoError::NotFound {
+            context: "repo not found".to_string(),
+        };
         assert!(not_found.to_string().contains("not found"));
 
         let rate_limit = PublicRepoError::RateLimitExceeded;
@@ -1896,7 +2015,7 @@ mod tests {
 
         assert!(matches!(
             error,
-            PublicRepoError::RepositoryNotPublic(name)
+            PublicRepoError::RepositoryNotPublic { repository: name }
                 if name == "example/private-repository"
         ));
         repository.assert_async().await;
@@ -2159,8 +2278,8 @@ mod tests {
             &self,
             _owner: &str,
             _repo: &str,
-        ) -> Result<Vec<PublicBranch>, PublicRepoError> {
-            Ok(Vec::new())
+        ) -> Result<PublicBranchList, PublicRepoError> {
+            Ok(PublicBranchList::complete(Vec::new()))
         }
 
         async fn get_branch(
@@ -2378,8 +2497,8 @@ mod tests {
                 &self,
                 _: &str,
                 _: &str,
-            ) -> Result<Vec<PublicBranch>, PublicRepoError> {
-                Ok(Vec::new())
+            ) -> Result<PublicBranchList, PublicRepoError> {
+                Ok(PublicBranchList::complete(Vec::new()))
             }
             async fn get_file_tree(
                 &self,
@@ -2401,7 +2520,7 @@ mod tests {
         }
         assert!(matches!(
             BranchOnly.resolve_ref("o", "r", "v1").await,
-            Err(PublicRepoError::ProviderNotSupported(_))
+            Err(PublicRepoError::ProviderNotSupported { .. })
         ));
     }
 
@@ -2722,7 +2841,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_github_get_repository_real_api() {
-        let provider = GitHubPublicProvider::new();
+        let provider = GitHubPublicProvider::new().unwrap();
 
         match provider.get_repository("expressjs", "express").await {
             Ok(repo) => {
@@ -2739,12 +2858,12 @@ mod tests {
 
     #[tokio::test]
     async fn test_github_list_branches_real_api() {
-        let provider = GitHubPublicProvider::new();
+        let provider = GitHubPublicProvider::new().unwrap();
 
         match provider.list_branches("expressjs", "express").await {
             Ok(branches) => {
-                assert!(!branches.is_empty());
-                let has_master = branches.iter().any(|b| b.name == "master");
+                assert!(!branches.branches.is_empty());
+                let has_master = branches.branches.iter().any(|b| b.name == "master");
                 assert!(has_master, "Express should have a master branch");
             }
             Err(PublicRepoError::RateLimitExceeded) => {
@@ -2756,7 +2875,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_github_get_file_tree_real_api() {
-        let provider = GitHubPublicProvider::new();
+        let provider = GitHubPublicProvider::new().unwrap();
 
         match provider
             .get_file_tree("expressjs", "express", "master")
@@ -2776,14 +2895,14 @@ mod tests {
 
     #[tokio::test]
     async fn test_github_nonexistent_repo_real_api() {
-        let provider = GitHubPublicProvider::new();
+        let provider = GitHubPublicProvider::new().unwrap();
 
         let result = provider
             .get_repository("this-does-not-exist-12345", "fake-repo")
             .await;
 
         match result {
-            Err(PublicRepoError::NotFound(_)) => {
+            Err(PublicRepoError::NotFound { .. }) => {
                 // Expected
             }
             Err(PublicRepoError::RateLimitExceeded) => {
@@ -2800,7 +2919,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_gitlab_get_repository_real_api() {
-        let provider = GitLabPublicProvider::new();
+        let provider = GitLabPublicProvider::new().unwrap();
 
         // Using gitlab-org/gitlab as a well-known public repo
         match provider.get_repository("gitlab-org", "gitlab").await {
@@ -2818,14 +2937,17 @@ mod tests {
 
     #[tokio::test]
     async fn test_gitlab_list_branches_real_api() {
-        let provider = GitLabPublicProvider::new();
+        let provider = GitLabPublicProvider::new().unwrap();
 
         // Using a smaller public GitLab repo for faster testing
         match provider.list_branches("gitlab-org", "gitlab-runner").await {
             Ok(branches) => {
-                assert!(!branches.is_empty(), "GitLab Runner should have branches");
+                assert!(
+                    !branches.branches.is_empty(),
+                    "GitLab Runner should have branches"
+                );
                 // Verify branch structure - GitLab runner uses stable branches
-                let first_branch = &branches[0];
+                let first_branch = &branches.branches[0];
                 assert!(
                     !first_branch.name.is_empty(),
                     "Branch name should not be empty"
@@ -2844,7 +2966,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_gitlab_get_file_tree_real_api() {
-        let provider = GitLabPublicProvider::new();
+        let provider = GitLabPublicProvider::new().unwrap();
 
         // Using a smaller repo for file tree test
         match provider
@@ -2860,7 +2982,7 @@ mod tests {
             Err(PublicRepoError::RateLimitExceeded) => {
                 eprintln!("Skipping test due to rate limit");
             }
-            Err(PublicRepoError::BranchNotFound(_)) => {
+            Err(PublicRepoError::BranchNotFound { .. }) => {
                 // Try with master instead
                 eprintln!("main branch not found, this is expected if the default is master");
             }
@@ -2870,14 +2992,14 @@ mod tests {
 
     #[tokio::test]
     async fn test_gitlab_nonexistent_repo_real_api() {
-        let provider = GitLabPublicProvider::new();
+        let provider = GitLabPublicProvider::new().unwrap();
 
         let result = provider
             .get_repository("this-does-not-exist-12345", "fake-repo")
             .await;
 
         match result {
-            Err(PublicRepoError::NotFound(_)) => {
+            Err(PublicRepoError::NotFound { .. }) => {
                 // Expected
             }
             Err(PublicRepoError::RateLimitExceeded) => {
@@ -2894,7 +3016,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_preset_detection_with_github_real_api() {
-        let provider = GitHubPublicProvider::new();
+        let provider = GitHubPublicProvider::new().unwrap();
 
         match provider.get_file_tree("vercel", "next.js", "canary").await {
             Ok(files) => {

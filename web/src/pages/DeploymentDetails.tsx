@@ -7,9 +7,10 @@ import {
   deployFromImageMutation,
   deployFromStaticMutation,
   getDeploymentOptions,
+  getDeploymentQueryKey,
   getFailureReportPreviewOptions,
   getDeploymentJobsOptions,
-  getSettingsOptions,
+  getDeploymentJobsQueryKey,
   pauseDeploymentMutation,
   resumeDeploymentMutation,
   rollbackToDeploymentMutation,
@@ -25,6 +26,7 @@ import { RollbackToLastSuccessful } from '@/components/deployments/RollbackToLas
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
+import { RefreshButton } from '@/components/ui/refresh-button'
 import { CopyButton } from '@/components/ui/copy-button'
 import {
   Dialog,
@@ -52,25 +54,29 @@ import {
 import { ErrorAlert } from '@/components/utils/ErrorAlert'
 import {
   failedDeploymentImageRef,
+  containerSecurityHref,
   failureSettingsLink,
   failureStageLabel,
   failureTimeoutSummary,
 } from '@/lib/deployment-failure-guidance'
+import { EntrypointCapabilityFix } from '@/components/deployments/EntrypointCapabilityFix'
 import { deploymentFailureSummary } from '@/lib/deployment-failure-summary'
 import {
   canRollbackTo,
   deploymentMenuHasActions,
 } from '@/lib/deployment-rollback'
 import {
+  canRedeploySameSource,
   deploymentRedeployPlan,
   resolveDeploymentSourceType,
 } from '@/lib/deployment-source-summary'
 import { historicalImageRuntime } from '@/lib/template-runtime-defaults'
 import { ReloadableImage } from '@/components/utils/ReloadableImage'
 import GithubIcon from '@/icons/Github'
-import { useAssistantPageContext } from '@/components/ai/AiAssistantContext'
+import { usePageSubject } from '@/components/agent-handoff/page-subject'
 import { useBreadcrumbs } from '@/contexts/BreadcrumbContext'
 import { usePageTitle } from '@/hooks/usePageTitle'
+import { useScreenshotsEnabled } from '@/hooks/useScreenshotsEnabled'
 import { writeToClipboard } from '@/lib/clipboard'
 import { formatMicrocores } from '@/lib/cpu-format'
 import {
@@ -104,8 +110,8 @@ import { useEffect, useState, type ReactNode } from 'react'
 import { Link, useNavigate, useParams } from 'react-router'
 import { toast } from 'sonner'
 import { announceOperation } from '@/components/operations/operations-tray-store'
-import { ReachableAfterDeploy } from '@/components/reachability/ReachableAfterDeploy'
 import { ReachabilityWarningBanner } from '@/components/reachability/ReachabilityWarningBanner'
+import { RootUserBadge } from '@/components/deployments/RootUserBadge'
 
 type BadgeVariant =
   'default' | 'secondary' | 'destructive' | 'success' | 'warning' | 'outline'
@@ -131,8 +137,12 @@ function formatDurationMs(ms?: number | null): string | null {
   return minutes > 0 ? `${minutes}m ${seconds}s` : `${seconds}s`
 }
 
-function formatRange(startMs: number, endMs: number): string {
-  const totalSeconds = Math.max(0, Math.round((endMs - startMs) / 1000))
+/** The time between two ISO 8601 instants, as "Xm Ys". */
+function formatRange(start: string, end: string): string {
+  const totalSeconds = Math.max(
+    0,
+    Math.round((Date.parse(end) - Date.parse(start)) / 1000)
+  )
   const minutes = Math.floor(totalSeconds / 60)
   const seconds = totalSeconds % 60
   return `${minutes}m ${seconds}s`
@@ -385,6 +395,10 @@ function StatusBadges({
       {md?.deploymentSourceType === 'manual' && (
         <Badge variant="outline">Manual deploy</Badge>
       )}
+      <RootUserBadge
+        runsAsRoot={deployment.runs_as_root}
+        imageUser={deployment.image_user}
+      />
       {md?.labels?.map((label) => (
         <Badge key={label} variant="secondary">
           {label}
@@ -450,7 +464,7 @@ function SecondaryActions({
                 disabled={actions.cancelPending}
               >
                 <X className="mr-2 h-4 w-4" />
-                Cancel Deployment
+                Cancel deployment
               </DropdownMenuItem>
             )}
             {deployment.status === 'completed' && (
@@ -459,7 +473,7 @@ function SecondaryActions({
                 disabled={actions.pausePending}
               >
                 <Pause className="mr-2 h-4 w-4" />
-                Pause Deployment
+                Pause deployment
               </DropdownMenuItem>
             )}
             {canRollbackTo(deployment) && (
@@ -477,7 +491,7 @@ function SecondaryActions({
                 disabled={actions.resumePending}
               >
                 <Play className="mr-2 h-4 w-4" />
-                Resume Deployment
+                Resume deployment
               </DropdownMenuItem>
             )}
           </DropdownMenuContent>
@@ -491,17 +505,34 @@ function SecondaryActions({
 // deployments that didn't succeed. Failed deployments also carry a server-side
 // classification (stage, code, concrete fix and the settings page that fixes
 // it), which leads the banner; the raw error stays one click away.
-function CancelledReason({
+export function CancelledReason({
   deployment,
   projectSlug,
   onEditImage,
+  onRedeploySameSource,
 }: {
   deployment: DeploymentResponse
   projectSlug: string
   /** Opens the redeploy dialog, where a registry image can be edited. */
   onEditImage?: () => void
+  /** Redeploys this deployment's source unchanged, for a one-click fix. */
+  onRedeploySameSource?: () => Promise<void>
 }) {
-  const [isExpanded, setIsExpanded] = useState(false)
+  // The user's choice belongs to the deployment it was made on: opening a
+  // different deployment falls back to that failure's own default, while
+  // refreshes of the same deployment keep the choice.
+  const [expandedChoice, setExpandedChoice] = useState<{
+    deploymentId: number
+    expanded: boolean
+  }>()
+  const expandedByUser =
+    expandedChoice?.deploymentId === deployment.id
+      ? expandedChoice.expanded
+      : undefined
+  const isExpanded =
+    expandedByUser ??
+    (deployment.failure?.code === 'container_exited' ||
+      deployment.failure?.code === 'out_of_memory')
   if (!deployment.cancelled_reason) return null
   const isCancelled = deployment.status === 'cancelled'
   const failureReason = deploymentFailureSummary(deployment.cancelled_reason)
@@ -575,6 +606,15 @@ function CancelledReason({
                 </code>
               </p>
             )}
+            {failure.suggested_fix && (
+              <EntrypointCapabilityFix
+                key={deployment.id}
+                projectId={deployment.project_id}
+                fix={failure.suggested_fix}
+                settingsHref={containerSecurityHref(projectSlug)}
+                onRedeploy={onRedeploySameSource}
+              />
+            )}
             <div className="flex flex-wrap gap-2">
               {failedImageRef && onEditImage && (
                 <Button
@@ -618,7 +658,12 @@ function CancelledReason({
               size="sm"
               className="mt-1 h-auto p-0 text-xs text-destructive underline-offset-4"
               aria-expanded={isExpanded}
-              onClick={() => setIsExpanded((expanded) => !expanded)}
+              onClick={() =>
+                setExpandedChoice({
+                  deploymentId: deployment.id,
+                  expanded: !isExpanded,
+                })
+              }
             >
               {isExpanded ? 'Collapse error' : 'Show full error'}
             </Button>
@@ -851,9 +896,9 @@ function BrowserFrameScreenshot({
     <Card className="overflow-hidden">
       <div className="flex items-center gap-2 bg-muted/40 px-3 py-2">
         <div className="hidden shrink-0 items-center gap-1.5 sm:flex">
-          <span className="h-2.5 w-2.5 rounded-full bg-gray-950/15" />
-          <span className="h-2.5 w-2.5 rounded-full bg-gray-950/15" />
-          <span className="h-2.5 w-2.5 rounded-full bg-gray-950/15" />
+          <span className="h-2.5 w-2.5 rounded-full bg-foreground/20" />
+          <span className="h-2.5 w-2.5 rounded-full bg-foreground/20" />
+          <span className="h-2.5 w-2.5 rounded-full bg-foreground/20" />
         </div>
         {activeUrl && entries.length > 1 ? (
           <>
@@ -862,12 +907,12 @@ function BrowserFrameScreenshot({
                 <button
                   type="button"
                   aria-label={`Deployment URL: ${display}. ${entries.length} URLs available`}
-                  className="flex min-w-0 flex-1 items-center gap-2 rounded-md border border-gray-950/5 bg-background px-2.5 py-1 text-left text-xs text-muted-foreground transition-colors hover:text-foreground"
+                  className="flex min-w-0 flex-1 items-center gap-2 rounded-md border border-gray-950/5 dark:border-white/5 bg-background px-2.5 py-1 text-left text-xs text-muted-foreground transition-colors hover:text-foreground"
                 >
                   <Globe className="h-3.5 w-3.5 shrink-0" />
                   <span className="truncate">{display}</span>
                   {selected && (
-                    <span className="shrink-0 rounded border border-gray-950/10 px-1.5 font-mono text-[10px] leading-4 max-sm:hidden">
+                    <span className="shrink-0 rounded border border-gray-950/10 dark:border-white/10 px-1.5 font-mono text-[10px] leading-4 max-sm:hidden">
                       {urlEntryLabel(selected)}
                     </span>
                   )}
@@ -894,7 +939,7 @@ function BrowserFrameScreenshot({
                       )}
                     />
                     <span className="truncate">{entry.display}</span>
-                    <span className="ml-auto shrink-0 rounded border border-gray-950/10 px-1.5 font-mono text-[10px] leading-4 text-muted-foreground">
+                    <span className="ml-auto shrink-0 rounded border border-gray-950/10 dark:border-white/10 px-1.5 font-mono text-[10px] leading-4 text-muted-foreground">
                       {urlEntryLabel(entry)}
                     </span>
                   </DropdownMenuItem>
@@ -917,14 +962,14 @@ function BrowserFrameScreenshot({
             href={activeUrl}
             target="_blank"
             rel="noreferrer"
-            className="flex min-w-0 flex-1 items-center gap-2 rounded-md border border-gray-950/5 bg-background px-2.5 py-1 text-xs text-muted-foreground transition-colors hover:text-foreground"
+            className="flex min-w-0 flex-1 items-center gap-2 rounded-md border border-gray-950/5 dark:border-white/5 bg-background px-2.5 py-1 text-xs text-muted-foreground transition-colors hover:text-foreground"
           >
             <Globe className="h-3.5 w-3.5 shrink-0" />
             <span className="truncate">{display}</span>
             <ExternalLink className="ml-auto h-3 w-3 shrink-0" />
           </a>
         ) : (
-          <div className="flex min-w-0 flex-1 items-center gap-2 rounded-md border border-gray-950/5 bg-background px-2.5 py-1 text-xs text-muted-foreground">
+          <div className="flex min-w-0 flex-1 items-center gap-2 rounded-md border border-gray-950/5 dark:border-white/5 bg-background px-2.5 py-1 text-xs text-muted-foreground">
             <Globe className="h-3.5 w-3.5 shrink-0" />
             <span className="truncate">{display}</span>
           </div>
@@ -943,7 +988,7 @@ function BrowserFrameScreenshot({
             href={url}
             target="_blank"
             rel="noreferrer"
-            className="group relative block border-t border-gray-950/5"
+            className="group relative block border-t border-gray-950/5 dark:border-white/5"
           >
             {body}
             {showsOtherUrl && url && (
@@ -954,7 +999,9 @@ function BrowserFrameScreenshot({
             <span className="pointer-events-none absolute inset-0 bg-foreground/0 transition-colors group-hover:bg-foreground/5" />
           </a>
         ) : (
-          <div className="border-t border-gray-950/5">{body}</div>
+          <div className="border-t border-gray-950/5 dark:border-white/5">
+            {body}
+          </div>
         ))}
     </Card>
   )
@@ -987,8 +1034,12 @@ function DeploymentHeader({
   const shortHash = deployment.commit_hash?.slice(0, 7)
   const firstLine = deployment.commit_message?.split('\n')[0]
   const hasCommit = Boolean(shortHash || firstLine || deployment.branch)
+  const deploymentPath = {
+    project_id: project.id,
+    deployment_id: deployment.id,
+  }
   return (
-    <div className="flex flex-col gap-3 border-b border-gray-950/10 pb-5 sm:flex-row sm:items-center sm:justify-between">
+    <div className="flex flex-col gap-3 border-b border-gray-950/10 dark:border-white/10 pb-5 sm:flex-row sm:items-center sm:justify-between">
       <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-3 gap-y-2 sm:flex-nowrap">
         <Button
           variant="ghost"
@@ -1002,7 +1053,7 @@ function DeploymentHeader({
           </Link>
         </Button>
         <span
-          className="hidden h-5 w-px shrink-0 bg-gray-950/10 sm:block"
+          className="hidden h-5 w-px shrink-0 bg-gray-950/10 dark:bg-white/10 sm:block"
           aria-hidden="true"
         />
         <div className="min-w-0 sm:shrink-0">
@@ -1011,7 +1062,7 @@ function DeploymentHeader({
         {hasCommit && (
           <>
             <span
-              className="hidden h-5 w-px shrink-0 bg-gray-950/10 sm:block"
+              className="hidden h-5 w-px shrink-0 bg-gray-950/10 dark:bg-white/10 sm:block"
               aria-hidden="true"
             />
             <GitCommitHorizontal className="hidden h-4 w-4 shrink-0 text-muted-foreground sm:block" />
@@ -1059,6 +1110,12 @@ function DeploymentHeader({
         )}
       </div>
       <div className="flex shrink-0 items-center gap-2">
+        <RefreshButton
+          queryKeys={[
+            getDeploymentQueryKey({ path: deploymentPath }),
+            getDeploymentJobsQueryKey({ path: deploymentPath }),
+          ]}
+        />
         {wasDeployed && primaryUrl && <VisitButton url={primaryUrl} />}
         <SecondaryActions deployment={deployment} actions={actions} />
       </div>
@@ -1128,13 +1185,8 @@ export function DeploymentDetails({ project }: DeploymentDetailsProps) {
     },
   })
 
-  // Fetch platform settings to check if screenshots are enabled
-  const { data: settings } = useQuery({
-    ...getSettingsOptions(),
-    retry: false,
-  })
-
-  const screenshotsEnabled = settings?.screenshots?.enabled ?? false
+  // Whether the platform captures screenshots; off for roles that can't read it
+  const screenshotsEnabled = useScreenshotsEnabled()
 
   const createDeployment = useMutation({
     ...triggerProjectPipelineMutation(),
@@ -1236,10 +1288,10 @@ export function DeploymentDetails({ project }: DeploymentDetailsProps) {
     environmentId: number
     imageRef?: string
     staticBundleId?: number
-  }) => {
+  }): Promise<boolean> => {
     if (!redeployPlan) {
       toast.error('This deployment is no longer available')
-      return
+      return false
     }
     switch (redeployPlan.kind) {
       case 'docker_image': {
@@ -1248,7 +1300,7 @@ export function DeploymentDetails({ project }: DeploymentDetailsProps) {
           editedImageRef?.trim() || deployment?.metadata?.externalImageRef
         if (!ref) {
           toast.error('No image reference found for this deployment')
-          return
+          return false
         }
         await redeployImage.mutateAsync({
           path: { project_id: project.id, environment_id: environmentId },
@@ -1258,12 +1310,12 @@ export function DeploymentDetails({ project }: DeploymentDetailsProps) {
           },
         })
         navigate(`/projects/${project.slug}/deployments?autoRefresh=true`)
-        return
+        return true
       }
       case 'static_files':
         if (!staticBundleId || staticBundleId !== redeployPlan.staticBundleId) {
           toast.error('The stored static bundle is no longer available')
-          return
+          return false
         }
         await redeployStatic.mutateAsync({
           path: { project_id: project.id, environment_id: environmentId },
@@ -1273,14 +1325,14 @@ export function DeploymentDetails({ project }: DeploymentDetailsProps) {
           },
         })
         navigate(`/projects/${project.slug}/deployments?autoRefresh=true`)
-        return
+        return true
       case 'unsupported':
         toast.error(
           redeployPlan.sourceType === 'uploaded_source'
             ? 'Upload the source archive again to redeploy it'
             : 'This manual deployment has no reusable source artifact'
         )
-        return
+        return false
       case 'git':
         await createDeployment.mutateAsync({
           path: {
@@ -1294,6 +1346,7 @@ export function DeploymentDetails({ project }: DeploymentDetailsProps) {
           },
         })
         navigate(`/projects/${project.slug}/deployments?autoRefresh=true`)
+        return true
     }
   }
 
@@ -1342,28 +1395,36 @@ export function DeploymentDetails({ project }: DeploymentDetailsProps) {
     ])
   }, [setBreadcrumbs, project.slug, deploymentId])
 
-  // Tell the assistant which deployment the user is looking at.
-  const assistantContext = deployment
-    ? [
-        'The user is viewing a deployment in the Temps console.',
-        `Service: "${project.name}" (project slug: ${project.slug}, project id: ${project.id}).`,
-        `Deployment #${deployment.id} — status: ${deployment.status ?? 'unknown'}${deployment.environment ? `, environment: ${deployment.environment}` : ''}.`,
-        deployment.branch ? `Branch: ${deployment.branch}.` : '',
-        deployment.commit_hash
-          ? `Commit: ${deployment.commit_hash.slice(0, 8)}${deployment.commit_message ? ` — ${deployment.commit_message.split('\n')[0]}` : ''}.`
-          : '',
-        deployment.cancelled_reason
-          ? `Failure reason: ${deployment.cancelled_reason}.`
-          : '',
-        deployment.failure
-          ? `Classified as ${deployment.failure.code} in the ${deployment.failure.stage} stage. Suggested fix: ${deployment.failure.remediation}`
-          : '',
-        'Fetch details via the temps CLI: `deployments get_deployment`, `get_deployment_jobs`, `get_deployment_job_logs`.',
-      ]
-        .filter(Boolean)
-        .join('\n')
-    : null
-  useAssistantPageContext(assistantContext, `deployment #${deploymentId}`)
+  // Declare what is on the page once, for "Hand off to agent" and the
+  // built-in assistant alike. The details below go to the assistant only: the
+  // handoff prompt carries the reference, never the record.
+  usePageSubject(
+    deployment
+      ? {
+          kind: 'deployment',
+          project: { id: project.id, slug: project.slug, name: project.name },
+          deploymentId: deployment.id,
+        }
+      : null,
+    {
+      assistantDetails: deployment
+        ? [
+            `Service: "${project.name}" (project slug: ${project.slug}, project id: ${project.id}).`,
+            `Deployment #${deployment.id} — status: ${deployment.status ?? 'unknown'}${deployment.environment?.name ? `, environment: ${deployment.environment.name}` : ''}.`,
+            deployment.branch ? `Branch: ${deployment.branch}.` : '',
+            deployment.commit_hash
+              ? `Commit: ${deployment.commit_hash.slice(0, 8)}${deployment.commit_message ? ` — ${deployment.commit_message.split('\n')[0]}` : ''}.`
+              : '',
+            deployment.cancelled_reason
+              ? `Failure reason: ${deployment.cancelled_reason}.`
+              : '',
+            deployment.failure
+              ? `Classified as ${deployment.failure.code} in the ${deployment.failure.stage} stage. Suggested fix: ${deployment.failure.remediation}`
+              : '',
+          ]
+        : [],
+    }
+  )
 
   // Invalidate jobs query when deployment status changes to ensure fresh job data
   useEffect(() => {
@@ -1393,7 +1454,7 @@ export function DeploymentDetails({ project }: DeploymentDetailsProps) {
             <Button variant="outline" size="sm" asChild>
               <Link to={`/projects/${project.slug}/deployments`}>
                 <ArrowLeft className="mr-2 h-4 w-4" />
-                Back to Deployments
+                Back to deployments
               </Link>
             </Button>
           </div>
@@ -1420,7 +1481,7 @@ export function DeploymentDetails({ project }: DeploymentDetailsProps) {
               <Button variant="outline" size="sm" asChild>
                 <Link to={`/projects/${project.slug}/deployments`}>
                   <ArrowLeft className="mr-2 h-4 w-4" />
-                  Back to Deployments
+                  Back to deployments
                 </Link>
               </Button>
               <Skeleton className="h-6 w-24" />
@@ -1552,6 +1613,27 @@ export function DeploymentDetails({ project }: DeploymentDetailsProps) {
         <CancelledReason
           deployment={deployment}
           projectSlug={project.slug}
+          onRedeploySameSource={
+            redeployPlan && canRedeploySameSource(deployment, redeployPlan)
+              ? async () => {
+                  const started = await handleRedeploy({
+                    branch: deployment.branch || undefined,
+                    commit: deployment.commit_hash || undefined,
+                    tag: deployment.tag || undefined,
+                    environmentId: deployment.environment_id,
+                    staticBundleId:
+                      redeployPlan.kind === 'static_files'
+                        ? redeployPlan.staticBundleId
+                        : undefined,
+                  })
+                  if (!started) {
+                    throw new Error(
+                      'The source of this deployment can no longer be redeployed'
+                    )
+                  }
+                }
+              : undefined
+          }
           onEditImage={
             redeployPlan?.kind === 'docker_image'
               ? () => setIsRedeployModalOpen(true)
@@ -1568,26 +1650,18 @@ export function DeploymentDetails({ project }: DeploymentDetailsProps) {
           environmentId={deployment.environment_id}
           deploymentId={deployment.id}
           deploymentStatus={deployment.status}
+          showLogsInitially={
+            deployment.failure?.code === 'container_exited' ||
+            deployment.failure?.code === 'out_of_memory'
+          }
         />
 
         <DeployFailureReport project={project} deployment={deployment} />
 
         <ReachabilityWarningBanner
           warning={deployment.reachability_warning}
-          projectId={deployment.project_id}
-        />
-
-        <ReachableAfterDeploy
-          enabled={
-            deployment.status === 'completed' &&
-            project.hosting !== 'external' &&
-            project.source_type !== 'external' &&
-            // ADR 068 D5 already says it, with its fixes.
-            !deployment.reachability_warning
-          }
-          projectId={deployment.project_id}
-          environmentId={deployment.environment_id}
-          environmentName={deployment.environment.name}
+          projectId={project.id}
+          projectSlug={project.slug}
         />
 
         {isComposeProject(project) && (
@@ -1608,7 +1682,7 @@ export function DeploymentDetails({ project }: DeploymentDetailsProps) {
         )}
 
         {md?.isRollback && (
-          <div className="flex items-center gap-2 rounded-md border border-gray-950/5 bg-muted/40 px-3 py-2 text-sm">
+          <div className="flex items-center gap-2 rounded-md border border-gray-950/5 dark:border-white/5 bg-muted/40 px-3 py-2 text-sm">
             <RotateCcw className="h-4 w-4 shrink-0 text-muted-foreground" />
             <span className="text-muted-foreground">
               This is a rollback deployment
@@ -1714,7 +1788,9 @@ export function DeploymentDetails({ project }: DeploymentDetailsProps) {
           project={project}
           isOpen={isRedeployModalOpen}
           onClose={() => setIsRedeployModalOpen(false)}
-          onConfirm={handleRedeploy}
+          onConfirm={async (reference) => {
+            await handleRedeploy(reference)
+          }}
           mode="redeploy"
           defaultBranch={deployment.branch || ''}
           defaultCommit={deployment.commit_hash || ''}

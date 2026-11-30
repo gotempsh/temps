@@ -11,7 +11,9 @@ pub struct Model {
     pub id: i32,
     pub visitor_id: String,
     pub project_id: i32,
-    pub environment_id: i32,
+    /// Environment the visitor was first seen in; `None` when the request
+    /// resolved to a project but not to an environment.
+    pub environment_id: Option<i32>,
     pub first_seen: DBDateTime,
     pub last_seen: DBDateTime,
     pub user_agent: Option<String>,
@@ -35,6 +37,17 @@ pub struct Model {
     pub first_utm_medium: Option<String>,
     /// UTM campaign parameter from the first visit
     pub first_utm_campaign: Option<String>,
+    // Identity set by `identify` (ADR 109 D4)
+    /// The app's own id for the person
+    pub user_id: Option<String>,
+    /// Who set `user_id`: the page (a claim) or the app's backend (vouched)
+    pub identity_source: Option<super::visitor_identity_source::VisitorIdentitySource>,
+    /// When `user_id` or its source last changed
+    pub identified_at: Option<DBDateTime>,
+    /// For each `custom_data` key `identify` wrote, who wrote it:
+    /// `{"plan": "server", "theme": "browser"}`
+    #[sea_orm(column_type = "JsonBinary", nullable)]
+    pub trait_sources: Option<serde_json::Value>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

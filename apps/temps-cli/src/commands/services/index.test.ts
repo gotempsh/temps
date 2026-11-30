@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { test, expect, describe } from 'bun:test'
+import { Command } from 'commander'
 import {
   schemaToPromptParams,
   parseSetPairs,
@@ -16,7 +17,44 @@ import {
   isValidSeverity,
   applyS3Flags,
   buildEnvOverrides,
+  serviceEnvironmentEntries,
+  linkEnvAliases,
+  registerServicesCommands,
 } from './index.js'
+
+describe('services link --env-alias', () => {
+  test('each flag maps the name the app reads to the injected one', () => {
+    expect(linkEnvAliases(undefined)).toBeUndefined()
+    expect(linkEnvAliases([])).toBeUndefined()
+    expect(linkEnvAliases(['DATABASE_URL=POSTGRES_URL', ' REDIS = REDIS_URL '])).toEqual({
+      DATABASE_URL: 'POSTGRES_URL',
+      REDIS: 'REDIS_URL',
+    })
+  })
+
+  test('a malformed or repeated alias is refused before any request', () => {
+    for (const bad of ['DATABASE_URL', '=POSTGRES_URL', 'DATABASE_URL=', '']) {
+      expect(() => linkEnvAliases([bad])).toThrow('APP_NAME=INJECTED_NAME')
+    }
+    expect(() => linkEnvAliases(['A=B', 'A=C'])).toThrow('names A twice')
+  })
+})
+
+describe('serviceEnvironmentEntries', () => {
+  test('reads the name-to-value map the service environment endpoint returns', () => {
+    expect(
+      serviceEnvironmentEntries({ POSTGRES_PORT: '***', POSTGRES_HOST: '***', POSTGRES_PASSWORD: '***' }),
+    ).toEqual([
+      { name: 'POSTGRES_HOST', value: '***', sensitive: false },
+      { name: 'POSTGRES_PASSWORD', value: '***', sensitive: true },
+      { name: 'POSTGRES_PORT', value: '***', sensitive: false },
+    ])
+  })
+
+  test('an absent response is no variables', () => {
+    expect(serviceEnvironmentEntries(undefined)).toEqual([])
+  })
+})
 
 describe('schemaToPromptParams', () => {
   test('returns nothing for a schema with no properties', () => {
@@ -292,5 +330,22 @@ describe('schemaToPromptParams with environment overrides', () => {
     })
     expect(params.map((p) => p.name)).toEqual(['port'])
     expect(params[0]?.param_type).toBe('string')
+  })
+})
+
+describe('services metrics range', () => {
+  // The server computes no histogram percentiles and refuses the parameter
+  // (#2075), so the CLI must not offer a flag that can only fail.
+  test('offers no --percentile flag', () => {
+    const program = new Command()
+    registerServicesCommands(program)
+    const range = program.commands
+      .find((c) => c.name() === 'services')
+      ?.commands.find((c) => c.name() === 'metrics')
+      ?.commands.find((c) => c.name() === 'range')
+    expect(range).toBeDefined()
+    const flags = range!.options.map((o) => o.long)
+    expect(flags).toContain('--metric')
+    expect(flags).not.toContain('--percentile')
   })
 })

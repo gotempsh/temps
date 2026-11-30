@@ -1,6 +1,6 @@
 {
 	"name": "@temps-sdk/react-analytics",
-	"version": "0.0.9",
+	"version": "0.1.0-beta.65",
 	"private": false,
 	"main": "./dist/index.js",
 	"types": "./dist/index.d.ts",
@@ -60,5 +60,10 @@
 		"typescript": "^5.5.4",
 		"vitest": "^4.1.0"
 	},
-	"sideEffects": false
+	"sideEffects": false,
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/gotempsh/temps.git",
+		"directory": "sdks/node/packages/react-analytics"
+	}
 }

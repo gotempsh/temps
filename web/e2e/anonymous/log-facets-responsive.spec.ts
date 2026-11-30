@@ -2,12 +2,14 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { expect, test, type Page } from '@playwright/test'
+import { emptyShellBody } from '../fixtures'
 
 test.beforeEach(async ({ page }) => {
   // All API requests are intercepted: this suite never reads or changes live data.
   await page.route('**/api/**', async (route) => {
-    const path = new URL(route.request().url()).pathname
-    let json: unknown = []
+    const url = new URL(route.request().url())
+    const path = url.pathname
+    let json: unknown = emptyShellBody(url) ?? []
     if (path === '/api/user/me') {
       json = {
         id: 42,
@@ -46,7 +48,7 @@ async function expectFacets(page: Page, visible: boolean) {
   if (visible) {
     await expect(panel).toBeVisible()
     await expect(
-      panel.getByText('Counts across the whole time range', { exact: false })
+      panel.getByText('Counts cover the whole time range', { exact: false })
     ).toBeVisible()
   } else {
     await expect(panel).toHaveCount(0)

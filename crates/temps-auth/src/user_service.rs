@@ -162,6 +162,9 @@ pub enum UserServiceError {
     #[error("Validation error: {0}")]
     Validation(String),
 
+    #[error("A user with email {email} already exists")]
+    EmailTaken { email: String },
+
     #[error("Encryption error: {0}")]
     Encryption(String),
 
@@ -192,6 +195,15 @@ pub enum UserServiceError {
     MfaLocked {
         user_id: i32,
         retry_after_seconds: i64,
+    },
+
+    #[error(
+        "Failed to revoke the ingress login grants of user {user_id} while {operation}: {reason}"
+    )]
+    IngressGrantRevocation {
+        user_id: i32,
+        operation: &'static str,
+        reason: String,
     },
 
     #[error("Internal error: {0}")]
@@ -355,7 +367,8 @@ fn generate_mfa_setup_candidate(email: &str) -> Result<MfaSetupCandidate, UserSe
     );
     let qr = QrCode::new(otp_auth_url)
         .map_err(|error| UserServiceError::Mfa(format!("Failed to generate QR code: {}", error)))?;
-    let qr_image = qr.render::<image::Luma<u8>>().quiet_zone(false).build();
+    // Include the white quiet zone so the QR code scans on dark backgrounds.
+    let qr_image = qr.render::<image::Luma<u8>>().quiet_zone(true).build();
     let mut bytes = Vec::new();
     qr_image
         .write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Png)
@@ -459,19 +472,42 @@ where
     Ok((permit, result?))
 }
 
-/// Delete every session (full or pending) for `user_id` except `keep`.
-/// Returns how many rows were removed.
+/// What [`revoke_sessions_except`] ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RevokedAccess {
+    /// Console sessions (full or pending) deleted.
+    pub sessions: u64,
+    /// Temps-login ingress grants revoked.
+    pub ingress_grants: u64,
+}
+
+/// Delete every session (full or pending) for `user_id` except `keep`, and
+/// revoke every live Temps-login ingress grant the user holds.
+///
+/// The grants go too because each was minted from one of those console
+/// sessions and is honoured by the proxy for hours without consulting the
+/// session again: a sweep that left them in place would let a session it
+/// just ended keep opening protected environments. A grant records no link
+/// to the session that minted it, so the one belonging to `keep` cannot be
+/// spared; that browser signs in to the environment again through the same
+/// redirect. Run it inside the caller's transaction so the sweep and the
+/// change that warranted it commit together.
 pub(crate) async fn revoke_sessions_except<C: sea_orm::ConnectionTrait>(
     conn: &C,
     user_id: i32,
     keep: Option<i32>,
-) -> Result<u64, sea_orm::DbErr> {
+) -> Result<RevokedAccess, sea_orm::DbErr> {
     let mut query = temps_entities::sessions::Entity::delete_many()
         .filter(temps_entities::sessions::Column::UserId.eq(user_id));
     if let Some(keep) = keep {
         query = query.filter(temps_entities::sessions::Column::Id.ne(keep));
     }
-    Ok(query.exec(conn).await?.rows_affected)
+    let sessions = query.exec(conn).await?.rows_affected;
+    let ingress_grants = crate::ingress_grants::revoke_for_user(conn, user_id).await?;
+    Ok(RevokedAccess {
+        sessions,
+        ingress_grants,
+    })
 }
 
 impl UserService {
@@ -595,31 +631,43 @@ impl UserService {
         &self,
         user_id: i32,
     ) -> Result<UserWithRoles, UserServiceError> {
-        let user = temps_entities::users::Entity::find_by_id(user_id)
-            .one(self.db.as_ref())
+        user_with_roles_in(self.db.as_ref(), user_id).await
+    }
+
+    /// Grant `role_type` to `user_id` and return the user with every role
+    /// they now hold. The grant and the read-back are one transaction: when
+    /// the read fails the grant is rolled back, so a caller is never told an
+    /// assignment failed while it is in fact stored.
+    pub async fn assign_role_returning_user(
+        &self,
+        user_id: i32,
+        role_type: RoleType,
+    ) -> Result<UserWithRoles, UserServiceError> {
+        let role = self
+            .get_role_by_type(role_type.clone())
+            .await
+            .map_err(|_| {
+                UserServiceError::RoleNotFound(format!("Role {} not found", role_type.as_str()))
+            })?;
+        let txn = self.db.begin().await?;
+        temps_entities::users::Entity::find_by_id(user_id)
+            .one(&txn)
             .await?
             .ok_or_else(|| UserServiceError::NotFound(format!("User {} not found", user_id)))?;
-
-        // Get all roles for this user
-        let user_role_entries = temps_entities::user_roles::Entity::find()
-            .filter(temps_entities::user_roles::Column::UserId.eq(user_id))
-            .all(self.db.as_ref())
-            .await?;
-
-        let mut user_roles = Vec::new();
-        for user_role_entry in user_role_entries {
-            if let Some(role) = temps_entities::roles::Entity::find_by_id(user_role_entry.role_id)
-                .one(self.db.as_ref())
-                .await?
-            {
-                user_roles.push(role);
-            }
+        let now = Utc::now();
+        temps_entities::user_roles::ActiveModel {
+            user_id: Set(user_id),
+            role_id: Set(role.id),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
         }
-
-        Ok(UserWithRoles {
-            user: user.into(),
-            roles: user_roles.into_iter().map(|r| r.into()).collect(),
-        })
+        .insert(&txn)
+        .await?;
+        let updated = user_with_roles_in(&txn, user_id).await?;
+        txn.commit().await?;
+        info!("Assigned role {} to user {}", role.id, user_id);
+        Ok(updated)
     }
 
     pub async fn assign_default_role(&self, user_id: i32) -> Result<(), UserServiceError> {
@@ -875,7 +923,10 @@ impl UserService {
             ..Default::default()
         };
 
-        let user = new_user.insert(&transaction).await?;
+        let user = new_user
+            .insert(&transaction)
+            .await
+            .map_err(|error| email_taken_or(error, &email))?;
 
         // Build the response from the records already resolved inside this
         // transaction. Once commit succeeds there must be no fallible read
@@ -931,11 +982,23 @@ impl UserService {
         user_update.deleted_at = Set(Some(now));
         user_update.email = Set(deleted_email);
 
-        let deleted_user = user_update.update(self.db.as_ref()).await?;
+        // The soft delete and the revocation of the user's Temps-login
+        // ingress grants commit together: a deleted user must not keep
+        // opening protected environments on a cookie minted earlier.
+        let transaction = self.db.begin().await?;
+        let deleted_user = user_update.update(&transaction).await?;
+        let revoked = crate::ingress_grants::revoke_for_user(&transaction, user_id)
+            .await
+            .map_err(|e| UserServiceError::IngressGrantRevocation {
+                user_id,
+                operation: "deleting the user",
+                reason: e.to_string(),
+            })?;
+        transaction.commit().await?;
 
         info!(
-            "Soft deleted user with id: {}, email changed to prevent duplicates",
-            user_id
+            "Soft deleted user with id: {}, email changed to prevent duplicates; revoked {} ingress login grant(s)",
+            user_id, revoked
         );
         Ok(deleted_user)
     }
@@ -954,11 +1017,14 @@ impl UserService {
                 UserServiceError::RoleNotFound(format!("Role {} not found", role_type.as_str()))
             })?;
 
-        // Delete the user_role entry
+        // Delete the user_role entry. Losing a role can take away the
+        // permission a Temps-login ingress grant was minted on, so the
+        // user's grants are revoked in the same transaction.
+        let transaction = self.db.begin().await?;
         let delete_result = temps_entities::user_roles::Entity::delete_many()
             .filter(temps_entities::user_roles::Column::UserId.eq(user_id_val))
             .filter(temps_entities::user_roles::Column::RoleId.eq(role.id))
-            .exec(self.db.as_ref())
+            .exec(&transaction)
             .await?;
 
         if delete_result.rows_affected == 0 {
@@ -969,10 +1035,20 @@ impl UserService {
             )));
         }
 
+        let revoked = crate::ingress_grants::revoke_for_user(&transaction, user_id_val)
+            .await
+            .map_err(|e| UserServiceError::IngressGrantRevocation {
+                user_id: user_id_val,
+                operation: "removing a role",
+                reason: e.to_string(),
+            })?;
+        transaction.commit().await?;
+
         info!(
-            "Removed role {} from user {}",
+            "Removed role {} from user {}; revoked {} ingress login grant(s)",
             role_type.as_str(),
-            user_id_val
+            user_id_val,
+            revoked
         );
         Ok(())
     }
@@ -996,6 +1072,17 @@ impl UserService {
             user_update.email = Set(email);
         }
         if let Some(name) = name_p {
+            // The same rule `create_user` applies to a new username.
+            let name = name.trim().to_string();
+            let name_chars = name.chars().count();
+            if !(1..=MAX_USER_NAME_CHARS).contains(&name_chars)
+                || name.chars().any(char::is_control)
+            {
+                return Err(UserServiceError::Validation(format!(
+                    "Username for user {user_id} must contain between 1 and \
+                     {MAX_USER_NAME_CHARS} characters"
+                )));
+            }
             user_update.name = Set(name);
         }
 
@@ -1057,11 +1144,20 @@ impl UserService {
             .filter(temps_entities::sessions::Column::UserId.eq(user_id))
             .exec(&transaction)
             .await?;
+        // Ingress login grants are minted from those sessions; a reset that
+        // assumes the old credentials are compromised ends them too.
+        crate::ingress_grants::revoke_for_user(&transaction, user_id)
+            .await
+            .map_err(|e| UserServiceError::IngressGrantRevocation {
+                user_id,
+                operation: "resetting the password",
+                reason: e.to_string(),
+            })?;
 
         transaction.commit().await?;
 
         info!(
-            "Temporary password issued for user {}; existing sessions revoked",
+            "Temporary password issued for user {}; existing sessions and ingress login grants revoked",
             user_id
         );
         Ok((updated_user, temporary_password))
@@ -1301,8 +1397,9 @@ impl UserService {
 
         info!(
             user_id,
-            revoked_sessions = revoked,
-            "MFA enabled; other sessions revoked"
+            revoked_sessions = revoked.sessions,
+            revoked_ingress_grants = revoked.ingress_grants,
+            "MFA enabled; other sessions and ingress login grants revoked"
         );
         Ok(())
     }
@@ -1433,9 +1530,76 @@ impl UserService {
     }
 }
 
+/// A duplicate email on insert is the caller's to fix, not a database
+/// failure: `users.email` carries the unique index `idx_users_email_unique`.
+/// Matched by that name so a collision on another unique column keeps its own
+/// error.
+fn email_taken_or(error: sea_orm::DbErr, email: &str) -> UserServiceError {
+    if error.to_string().contains("idx_users_email_unique") {
+        UserServiceError::EmailTaken {
+            email: email.to_string(),
+        }
+    } else {
+        error.into()
+    }
+}
+
+/// A user and every role they hold, read through `conn` (the pool or an
+/// open transaction). One query for every role, not one per assignment.
+async fn user_with_roles_in<C: sea_orm::ConnectionTrait>(
+    conn: &C,
+    user_id: i32,
+) -> Result<UserWithRoles, UserServiceError> {
+    let user = temps_entities::users::Entity::find_by_id(user_id)
+        .one(conn)
+        .await?
+        .ok_or_else(|| UserServiceError::NotFound(format!("User {} not found", user_id)))?;
+    let role_ids: Vec<i32> = temps_entities::user_roles::Entity::find()
+        .filter(temps_entities::user_roles::Column::UserId.eq(user_id))
+        .all(conn)
+        .await?
+        .into_iter()
+        .map(|entry| entry.role_id)
+        .collect();
+    let roles = if role_ids.is_empty() {
+        Vec::new()
+    } else {
+        temps_entities::roles::Entity::find()
+            .filter(temps_entities::roles::Column::Id.is_in(role_ids))
+            .all(conn)
+            .await?
+    };
+    Ok(UserWithRoles {
+        user: user.into(),
+        roles: roles.into_iter().map(|r| r.into()).collect(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_taken_email_is_reported_as_taken_not_as_a_database_error() {
+        let duplicate = sea_orm::DbErr::Custom(
+            "error returned from database: duplicate key value violates unique constraint \"idx_users_email_unique\"".to_string(),
+        );
+        let error = email_taken_or(duplicate, "ops@example.com");
+        assert!(
+            matches!(&error, UserServiceError::EmailTaken { email } if email == "ops@example.com"),
+            "{error:?}"
+        );
+        assert_eq!(
+            error.to_string(),
+            "A user with email ops@example.com already exists"
+        );
+
+        let other = sea_orm::DbErr::Custom("connection reset by peer".to_string());
+        assert!(!matches!(
+            email_taken_or(other, "ops@example.com"),
+            UserServiceError::EmailTaken { .. }
+        ));
+    }
     use argon2::PasswordHasher;
     use sea_orm::{DatabaseBackend, DbErr, MockDatabase, MockExecResult};
 
@@ -1474,6 +1638,69 @@ mod tests {
             created_at: now,
             updated_at: now,
         }
+    }
+
+    #[tokio::test]
+    async fn a_role_grant_whose_read_back_fails_is_rolled_back() {
+        let now = Utc::now();
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![role(RoleType::Admin)]])
+            .append_query_results([vec![user(false, None)]])
+            .append_query_results([vec![temps_entities::user_roles::Model {
+                id: 11,
+                user_id: 7,
+                role_id: 1,
+                created_at: now,
+                updated_at: now,
+            }]])
+            .append_query_errors([DbErr::Custom("connection reset".to_string())])
+            .into_connection();
+        let db = Arc::new(db);
+        let service = UserService::new(db.clone(), crate::mfa_guard::test_support::encryption());
+
+        let result = service.assign_role_returning_user(7, RoleType::Admin).await;
+        assert!(result.is_err(), "a failed read-back is reported");
+
+        drop(service);
+        let db = Arc::try_unwrap(db).expect("the service was the only other owner");
+        let log = format!("{:?}", db.into_transaction_log());
+        assert!(
+            log.contains("INSERT INTO") && log.contains("user_roles"),
+            "{log}"
+        );
+        assert!(
+            log.contains("ROLLBACK") && !log.contains("COMMIT"),
+            "the grant is rolled back, not committed, when the read-back fails: {log}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_role_grant_returns_the_user_with_the_role() {
+        let now = Utc::now();
+        let grant = temps_entities::user_roles::Model {
+            id: 11,
+            user_id: 7,
+            role_id: 1,
+            created_at: now,
+            updated_at: now,
+        };
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![role(RoleType::Admin)]])
+            .append_query_results([vec![user(false, None)]])
+            .append_query_results([vec![grant.clone()]])
+            .append_query_results([vec![user(false, None)]])
+            .append_query_results([vec![grant]])
+            .append_query_results([vec![role(RoleType::Admin)]])
+            .into_connection();
+        let service = UserService::new(Arc::new(db), crate::mfa_guard::test_support::encryption());
+
+        let updated = service
+            .assign_role_returning_user(7, RoleType::Admin)
+            .await
+            .unwrap();
+        assert_eq!(updated.user.id, 7);
+        assert_eq!(updated.roles.len(), 1);
+        assert_eq!(updated.roles[0].id, 1);
     }
 
     #[test]
@@ -1845,7 +2072,40 @@ mod tests {
                     .bytes()
                     .all(|b| crate::mfa_guard::RECOVERY_CODE_ALPHABET.contains(&b))
         }));
-        assert!(setup.qr_code.starts_with("data:image/png;base64,"));
+        let encoded_png = setup
+            .qr_code
+            .strip_prefix("data:image/png;base64,")
+            .expect("MFA setup should return a PNG data URL");
+        let png = base64::engine::general_purpose::STANDARD
+            .decode(encoded_png)
+            .expect("QR code should be base64-encoded");
+        let image = image::load_from_memory_with_format(&png, image::ImageFormat::Png)
+            .expect("QR code should be a valid PNG")
+            .into_luma8();
+
+        // The top-left finder pattern is seven dark modules wide on its first row.
+        let (left, top, _) = image
+            .enumerate_pixels()
+            .find(|(_, _, pixel)| pixel.0 == [0])
+            .expect("QR code should contain dark modules");
+        let finder_width = (left..image.width())
+            .take_while(|&x| image.get_pixel(x, top).0 == [0])
+            .count() as u32;
+        let quiet_zone = 4 * (finder_width / 7);
+
+        assert!(quiet_zone > 0);
+        assert_eq!(
+            (left, top),
+            (quiet_zone, quiet_zone),
+            "QR code should start four modules from the image edges"
+        );
+        assert!(image.enumerate_pixels().all(|(x, y, pixel)| {
+            let in_quiet_zone = x < quiet_zone
+                || y < quiet_zone
+                || x >= image.width() - quiet_zone
+                || y >= image.height() - quiet_zone;
+            !in_quiet_zone || pixel.0 == [255]
+        }));
 
         drop(service);
         let log = Arc::try_unwrap(db)
@@ -2038,12 +2298,10 @@ mod tests {
 
     #[tokio::test]
     async fn enabling_mfa_revokes_every_other_session_and_keeps_the_current_one() {
-        let db = match temps_database::test_utils::TestDatabase::with_migrations().await {
+        let db = match temps_test_utils::TestDatabase::with_migrations().await {
             Ok(db) => db,
             Err(error)
-                if temps_database::test_utils::is_container_runtime_unavailable(
-                    &error.to_string(),
-                ) =>
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
             {
                 println!("Docker not available, skipping test: {error}");
                 return;
@@ -2076,6 +2334,7 @@ mod tests {
             .unwrap();
             ids.push(session.id);
         }
+        let grant = crate::ingress_grants::test_support::live_grant(&db.db, user.id).await;
 
         let service = UserService::new(db.db.clone(), crate::mfa_guard::test_support::encryption());
         let code = crate::mfa_guard::test_support::code_at(&secret, Utc::now());
@@ -2083,6 +2342,10 @@ mod tests {
             .verify_and_enable_mfa(user.id, &code, Some(ids[0]))
             .await
             .expect("valid enrolment code enables MFA");
+        assert!(
+            crate::ingress_grants::test_support::is_revoked(&db.db, grant).await,
+            "an ingress grant minted before enrolment must not outlive the session sweep"
+        );
 
         let remaining: Vec<i32> = temps_entities::sessions::Entity::find()
             .filter(temps_entities::sessions::Column::UserId.eq(user.id))
@@ -2106,13 +2369,11 @@ mod tests {
             .unwrap());
     }
 
-    async fn mfa_db() -> Option<temps_database::test_utils::TestDatabase> {
-        match temps_database::test_utils::TestDatabase::with_migrations().await {
+    async fn mfa_db() -> Option<temps_test_utils::TestDatabase> {
+        match temps_test_utils::TestDatabase::with_migrations().await {
             Ok(db) => Some(db),
             Err(error)
-                if temps_database::test_utils::is_container_runtime_unavailable(
-                    &error.to_string(),
-                ) =>
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
             {
                 println!("Docker not available, skipping test: {error}");
                 None
@@ -2230,12 +2491,10 @@ mod tests {
 
     #[tokio::test]
     async fn legacy_plaintext_mfa_secret_is_encrypted_after_a_successful_verification() {
-        let db = match temps_database::test_utils::TestDatabase::with_migrations().await {
+        let db = match temps_test_utils::TestDatabase::with_migrations().await {
             Ok(db) => db,
             Err(error)
-                if temps_database::test_utils::is_container_runtime_unavailable(
-                    &error.to_string(),
-                ) =>
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
             {
                 println!("Docker not available, skipping test: {error}");
                 return;

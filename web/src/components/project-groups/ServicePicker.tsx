@@ -16,6 +16,12 @@ import { useProjectGroups, useServiceSearch } from './useProjectGroups'
 export interface PickedService {
   id: number
   name: string
+  /**
+   * The service is in another project now, so picking it moves it. The
+   * request has to say so: without it the server refuses to take a service
+   * out of the project it is in.
+   */
+  moves?: boolean
 }
 
 interface ServicePickerProps {
@@ -138,7 +144,11 @@ export function ServicePicker({
                   id={id}
                   checked={selectedIds.has(project.id)}
                   onCheckedChange={() =>
-                    toggle({ id: project.id, name: project.name })
+                    toggle({
+                      id: project.id,
+                      name: project.name,
+                      moves: Boolean(currentGroup),
+                    })
                   }
                 />
                 <ServiceIcon service={project} size="sm" />

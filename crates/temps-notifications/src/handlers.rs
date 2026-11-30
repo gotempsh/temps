@@ -2,15 +2,17 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use crate::digest::DigestService;
+use crate::error::NotificationError;
 use crate::routing::{
     CreateNotificationRoute, NotificationRoute, NotificationRouteCoverage, NotificationRouteError,
     NotificationRoutePage, NotificationRouteTestResult, NotificationRoutingService,
     RouteTestDelivery, RouteTestDeliveryStatus, UpdateNotificationRoute,
 };
 use crate::services::{
-    NotificationPreferences, NotificationPreferencesService, NotificationProviderConfigMergeError,
+    NotificationPreferences, NotificationPreferencesService, NotificationProviderConfigError,
     NotificationProviderCreateError, NotificationProviderRevealError, NotificationService, TlsMode,
 };
+use crate::telegram::TELEGRAM_PROVIDER_TYPE;
 use axum::{
     extract::{Extension, Path, Query, State},
     http::{header, StatusCode},
@@ -20,8 +22,8 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-use temps_auth::permission_guard;
-use temps_auth::RequireAuth;
+use temps_authz::permission_guard;
+use temps_authz::RequireAuth;
 use temps_core::error_builder::ErrorBuilder;
 use temps_core::problemdetails::Problem;
 use temps_core::secret_string::SecretString;
@@ -98,9 +100,8 @@ impl AuditOperation for NotificationProviderAudit {
     fn user_agent(&self) -> &str {
         &self.context.user_agent
     }
-    fn serialize(&self) -> anyhow::Result<String> {
-        serde_json::to_string(self)
-            .map_err(|e| anyhow::anyhow!("Failed to serialize audit operation {}", e))
+    fn serialize(&self) -> temps_core::AuditResult<String> {
+        temps_core::serialize_audit_operation(self)
     }
 }
 
@@ -117,9 +118,8 @@ impl AuditOperation for NotificationPreferencesAudit {
     fn user_agent(&self) -> &str {
         &self.context.user_agent
     }
-    fn serialize(&self) -> anyhow::Result<String> {
-        serde_json::to_string(self)
-            .map_err(|e| anyhow::anyhow!("Failed to serialize audit operation {}", e))
+    fn serialize(&self) -> temps_core::AuditResult<String> {
+        temps_core::serialize_audit_operation(self)
     }
 }
 
@@ -136,9 +136,8 @@ impl AuditOperation for NotificationRouteAudit {
     fn user_agent(&self) -> &str {
         &self.context.user_agent
     }
-    fn serialize(&self) -> anyhow::Result<String> {
-        serde_json::to_string(self)
-            .map_err(|error| anyhow::anyhow!("Failed to serialize audit operation {error}"))
+    fn serialize(&self) -> temps_core::AuditResult<String> {
+        temps_core::serialize_audit_operation(self)
     }
 }
 
@@ -155,13 +154,12 @@ impl AuditOperation for NotificationProviderConfigRevealedAudit {
     fn user_agent(&self) -> &str {
         &self.context.user_agent
     }
-    fn serialize(&self) -> anyhow::Result<String> {
-        serde_json::to_string(self)
-            .map_err(|e| anyhow::anyhow!("Failed to serialize audit operation {}", e))
+    fn serialize(&self) -> temps_core::AuditResult<String> {
+        temps_core::serialize_audit_operation(self)
     }
 }
 
-fn make_audit_context(auth: &temps_auth::AuthContext, metadata: &RequestMetadata) -> AuditContext {
+fn make_audit_context(auth: &temps_authz::AuthContext, metadata: &RequestMetadata) -> AuditContext {
     AuditContext {
         user_id: auth.user_id(),
         ip_address: Some(metadata.ip_address.clone()),
@@ -194,6 +192,8 @@ fn make_audit_context(auth: &temps_auth::AuthContext, metadata: &RequestMetadata
         update_notification_email_provider,
         update_webhook_provider,
         update_cloudflare_provider,
+        create_telegram_provider,
+        update_telegram_provider,
         get_preferences,
         update_preferences,
         delete_preferences,
@@ -227,6 +227,9 @@ fn make_audit_context(auth: &temps_auth::AuthContext, metadata: &RequestMetadata
             UpdateNotificationEmailProviderRequest,
             UpdateWebhookProviderRequest,
             UpdateCloudflareProviderRequest,
+            TelegramConfig,
+            CreateTelegramProviderRequest,
+            UpdateTelegramProviderRequest,
             NotificationPreferencesResponse,
             UpdatePreferencesRequest,
             TriggerDigestResponse,
@@ -235,7 +238,7 @@ fn make_audit_context(auth: &temps_auth::AuthContext, metadata: &RequestMetadata
     info(
         title = "Notifications API",
         description = "API endpoints for managing notification providers and user notification preferences. \
-        Handles email, Slack, webhook, and other notification delivery services, as well as user notification settings.",
+        Handles email, Slack, webhook, Telegram, and other notification delivery services, as well as user notification settings.",
         version = "1.0.0"
     ),
     tags(
@@ -253,8 +256,8 @@ pub struct NotificationProviderResponse {
     pub provider_type: String,
     pub config: serde_json::Value,
     pub enabled: bool,
-    pub created_at: i64,
-    pub updated_at: i64,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub updated_at: chrono::DateTime<chrono::Utc>,
 }
 
 #[derive(Debug, Serialize, Deserialize, utoipa::ToSchema)]
@@ -367,20 +370,32 @@ pub struct CreateNotificationEmailProviderRequest {
 
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
 pub struct UpdateSlackProviderRequest {
+    /// New name; must not be empty or only whitespace.
     pub name: Option<String>,
-    pub config: SlackConfig,
+    /// Replacement config. Omit it to keep the stored one (for example to
+    /// rename or disable the provider). Send `***` for a masked secret to
+    /// keep its stored value.
+    pub config: Option<SlackConfig>,
     pub enabled: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
 pub struct UpdateNotificationEmailProviderRequest {
+    /// New name; must not be empty or only whitespace.
     pub name: Option<String>,
-    pub config: EmailConfig,
+    /// Replacement config. Omit it to keep the stored one (for example to
+    /// rename or disable the provider). Send `***` for a masked secret to
+    /// keep its stored value.
+    pub config: Option<EmailConfig>,
     pub enabled: Option<bool>,
 }
 
 /// Configuration for a generic webhook notification provider
-#[derive(Debug, Serialize, Deserialize, utoipa::ToSchema)]
+///
+/// Request-side config. Not `Serialize`: every header value is a
+/// `SecretString` (reads mask them all, because they are where a webhook's
+/// credential goes), so use [`WebhookConfig::into_stored_value`].
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 pub struct WebhookConfig {
     /// The URL to send webhook requests to
     #[schema(example = "https://api.example.com/notifications")]
@@ -389,14 +404,34 @@ pub struct WebhookConfig {
     #[serde(default = "default_http_method")]
     #[schema(example = "POST")]
     pub method: String,
-    /// Custom headers to include in the request (e.g., for authentication tokens)
+    /// Custom headers to include in the request (e.g., for authentication
+    /// tokens). Every value is treated as a credential: write-only, masked on
+    /// read, and taken by the AI assistant through a secret slot.
     #[serde(default)]
     #[schema(example = json!({"Authorization": "Bearer your-token", "X-Custom-Header": "custom-value"}))]
-    pub headers: std::collections::HashMap<String, String>,
-    /// Request timeout in seconds. Defaults to 30.
+    pub headers: std::collections::BTreeMap<String, SecretString>,
+    /// Request timeout in seconds, from 1 to 120. Defaults to 30.
     #[serde(default = "default_timeout_secs")]
-    #[schema(example = 30)]
+    #[schema(example = 30, minimum = 1, maximum = 120)]
     pub timeout_secs: u64,
+}
+
+impl WebhookConfig {
+    /// The JSON persisted (encrypted) for this provider, with the header
+    /// values exposed.
+    pub fn into_stored_value(self) -> serde_json::Value {
+        let headers: serde_json::Map<String, serde_json::Value> = self
+            .headers
+            .into_iter()
+            .map(|(name, value)| (name, serde_json::Value::String(value.into_exposed())))
+            .collect();
+        serde_json::json!({
+            "url": self.url,
+            "method": self.method,
+            "headers": headers,
+            "timeout_secs": self.timeout_secs,
+        })
+    }
 }
 
 fn default_http_method() -> String {
@@ -407,17 +442,21 @@ fn default_timeout_secs() -> u64 {
     30
 }
 
-#[derive(Debug, Serialize, Deserialize, utoipa::ToSchema)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 pub struct CreateWebhookProviderRequest {
     pub name: String,
     pub config: WebhookConfig,
     pub enabled: Option<bool>,
 }
 
-#[derive(Debug, Serialize, Deserialize, utoipa::ToSchema)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 pub struct UpdateWebhookProviderRequest {
+    /// New name; must not be empty or only whitespace.
     pub name: Option<String>,
-    pub config: WebhookConfig,
+    /// Replacement config. Omit it to keep the stored one (for example to
+    /// rename or disable the provider). Send `***` for a masked secret to
+    /// keep its stored value.
+    pub config: Option<WebhookConfig>,
     pub enabled: Option<bool>,
 }
 
@@ -469,8 +508,85 @@ pub struct CreateCloudflareProviderRequest {
 
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
 pub struct UpdateCloudflareProviderRequest {
+    /// New name; must not be empty or only whitespace.
     pub name: Option<String>,
-    pub config: CloudflareConfig,
+    /// Replacement config. Omit it to keep the stored one (for example to
+    /// rename or disable the provider). Send `***` for a masked secret to
+    /// keep its stored value.
+    pub config: Option<CloudflareConfig>,
+    pub enabled: Option<bool>,
+}
+
+/// Configuration for a Telegram notification provider (Telegram Bot API
+/// `sendMessage`). Request-side config. Not `Serialize`: `bot_token` is a
+/// `SecretString`; use [`TelegramConfig::into_stored_value`].
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+pub struct TelegramConfig {
+    /// Bot token from @BotFather. Encrypted at rest and masked in normal API
+    /// responses. Send `***` on update to keep the stored token.
+    pub bot_token: SecretString,
+    /// Chat to post to: a numeric user, group or channel ID (`-100…` for
+    /// supergroups and channels) or a public `@channelusername`. A JSON
+    /// integer is accepted too.
+    #[serde(deserialize_with = "crate::telegram::deserialize_chat_id")]
+    #[schema(schema_with = telegram_chat_id_schema)]
+    pub chat_id: String,
+    /// Optional forum topic (`message_thread_id`) for forum-style groups.
+    #[serde(default)]
+    #[schema(example = 42)]
+    pub message_thread_id: Option<i64>,
+}
+
+/// OpenAPI schema for [`TelegramConfig::chat_id`]: a string, or the JSON
+/// integer form Telegram itself uses for chat IDs. Both are stored as a string.
+fn telegram_chat_id_schema() -> utoipa::openapi::schema::Schema {
+    use utoipa::openapi::schema::{ObjectBuilder, OneOfBuilder, Schema, Type};
+    use utoipa::openapi::{KnownFormat, SchemaFormat};
+
+    Schema::OneOf(
+        OneOfBuilder::new()
+            .item(ObjectBuilder::new().schema_type(Type::String))
+            .item(
+                ObjectBuilder::new()
+                    .schema_type(Type::Integer)
+                    .format(Some(SchemaFormat::KnownFormat(KnownFormat::Int64))),
+            )
+            .description(Some(
+                "Chat to post to: a numeric user, group or channel ID (`-100…` for \
+                 supergroups and channels) or a public `@channelusername`. A JSON \
+                 integer is accepted too.",
+            ))
+            .examples([serde_json::json!("-1001234567890")])
+            .build(),
+    )
+}
+
+impl TelegramConfig {
+    /// The JSON persisted (encrypted) for this provider, with the secret exposed.
+    pub fn into_stored_value(self) -> serde_json::Value {
+        serde_json::json!({
+            "bot_token": self.bot_token.into_exposed().trim(),
+            "chat_id": self.chat_id.trim(),
+            "message_thread_id": self.message_thread_id,
+        })
+    }
+}
+
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+pub struct CreateTelegramProviderRequest {
+    pub name: String,
+    pub config: TelegramConfig,
+    pub enabled: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+pub struct UpdateTelegramProviderRequest {
+    /// New name; must not be empty or only whitespace.
+    pub name: Option<String>,
+    /// Replacement config. Omit it to keep the stored one (for example to
+    /// rename or disable the provider). Send `***` for a masked secret to
+    /// keep its stored value.
+    pub config: Option<TelegramConfig>,
     pub enabled: Option<bool>,
 }
 
@@ -524,8 +640,8 @@ async fn list_notification_providers(
                     provider_type: p.provider_type,
                     config,
                     enabled: p.enabled,
-                    created_at: p.created_at.timestamp_millis(),
-                    updated_at: p.updated_at.timestamp_millis(),
+                    created_at: p.created_at,
+                    updated_at: p.updated_at,
                 });
             }
             Ok((StatusCode::OK, Json(response_vec)))
@@ -582,15 +698,12 @@ async fn get_notification_provider(
                 provider_type: provider.provider_type,
                 config,
                 enabled: provider.enabled,
-                created_at: provider.created_at.timestamp_millis(),
-                updated_at: provider.updated_at.timestamp_millis(),
+                created_at: provider.created_at,
+                updated_at: provider.updated_at,
             };
             Ok((StatusCode::OK, Json(response)).into_response())
         }
-        Ok(None) => Err(ErrorBuilder::new(StatusCode::NOT_FOUND)
-            .title("Provider not found")
-            .detail("The requested notification provider does not exist")
-            .build()),
+        Ok(None) => Err(provider_not_found(id)),
         Err(e) => {
             error!("Failed to get notification provider {}: {}", id, e);
             Err(ErrorBuilder::new(StatusCode::INTERNAL_SERVER_ERROR)
@@ -676,9 +789,7 @@ async fn reveal_notification_provider_config(
     ))
 }
 
-fn require_notification_reveal_audit(
-    result: std::result::Result<(), anyhow::Error>,
-) -> Result<(), Problem> {
+fn require_notification_reveal_audit(result: temps_core::AuditResult<()>) -> Result<(), Problem> {
     result.map_err(|_| {
         ErrorBuilder::new(StatusCode::INTERNAL_SERVER_ERROR)
             .title("Configuration value could not be revealed")
@@ -747,8 +858,8 @@ async fn create_notification_provider(
                 provider_type: provider.provider_type,
                 config,
                 enabled: provider.enabled,
-                created_at: provider.created_at.timestamp_millis(),
-                updated_at: provider.updated_at.timestamp_millis(),
+                created_at: provider.created_at,
+                updated_at: provider.updated_at,
             };
             Ok((StatusCode::CREATED, Json(response)))
         }
@@ -768,12 +879,60 @@ impl From<UpdateProviderRequest> for crate::services::UpdateProviderRequest {
     }
 }
 
-fn notification_provider_write_problem(error: &anyhow::Error, title: &'static str) -> Problem {
-    if let Some(validation_error) = error.downcast_ref::<NotificationProviderConfigMergeError>() {
+/// Problem type of a 404 for a notification provider ID that does not exist.
+pub const NOTIFICATION_PROVIDER_NOT_FOUND_PROBLEM_TYPE: &str =
+    "https://temps.sh/probs/notification-provider-not-found";
+/// Problem type of a typed endpoint called with another type's provider ID.
+pub const NOTIFICATION_PROVIDER_TYPE_MISMATCH_PROBLEM_TYPE: &str =
+    "https://temps.sh/probs/notification-provider-type-mismatch";
+/// Problem type of a provider delete that would leave routes with no provider.
+pub const NOTIFICATION_PROVIDER_IN_USE_PROBLEM_TYPE: &str =
+    "https://temps.sh/probs/notification-provider-in-use";
+/// Problem type of a provider config or name refused before it is stored.
+pub const INVALID_NOTIFICATION_PROVIDER_PROBLEM_TYPE: &str =
+    "https://temps.sh/probs/invalid-notification-provider";
+/// Problem type of a notification route request or lookup that failed.
+pub const NOTIFICATION_ROUTE_PROBLEM_TYPE: &str = "https://temps.sh/probs/notification-route";
+
+fn provider_not_found(provider_id: i32) -> Problem {
+    ErrorBuilder::new(StatusCode::NOT_FOUND)
+        .type_(NOTIFICATION_PROVIDER_NOT_FOUND_PROBLEM_TYPE)
+        .title("Notification Provider Not Found")
+        .detail(NotificationError::ProviderNotFound { provider_id }.to_string())
+        .value("provider_id", provider_id)
+        .build()
+}
+
+fn invalid_provider_config(error: &NotificationProviderConfigError) -> Problem {
+    ErrorBuilder::new(StatusCode::BAD_REQUEST)
+        .type_(INVALID_NOTIFICATION_PROVIDER_PROBLEM_TYPE)
+        .title("Invalid provider configuration")
+        .detail(error.to_string())
+        .build()
+}
+
+fn notification_provider_write_problem(error: &NotificationError, title: &'static str) -> Problem {
+    if let NotificationError::ConfigMerge(validation_error) = error {
         return ErrorBuilder::new(StatusCode::BAD_REQUEST)
             .title("Invalid masked provider configuration")
             .detail(validation_error.to_string())
             .build();
+    }
+    if let NotificationError::ProviderTypeMismatch { actual, .. } = error {
+        // The ID exists but belongs to another type: refusing with 409 and
+        // the stored type says what to call instead, and nothing was written.
+        return ErrorBuilder::new(StatusCode::CONFLICT)
+            .type_(NOTIFICATION_PROVIDER_TYPE_MISMATCH_PROBLEM_TYPE)
+            .title("Notification Provider Type Mismatch")
+            .detail(error.to_string())
+            .value("provider_type", actual.as_str())
+            .build();
+    }
+    if let NotificationError::ProviderNotFound { provider_id } = error {
+        return provider_not_found(*provider_id);
+    }
+    if let NotificationError::InvalidProviderConfig(config_error) = error {
+        return invalid_provider_config(config_error);
     }
 
     ErrorBuilder::new(StatusCode::INTERNAL_SERVER_ERROR)
@@ -786,11 +945,21 @@ fn notification_provider_create_problem(
     error: &NotificationProviderCreateError,
     title: &'static str,
 ) -> Problem {
-    tracing::error!(error = %error, "Notification provider creation failed");
-    ErrorBuilder::new(StatusCode::INTERNAL_SERVER_ERROR)
-        .title(title)
-        .detail("The notification provider and its catch-all route could not be created")
-        .build()
+    match error {
+        NotificationProviderCreateError::InvalidConfig { source, .. } => {
+            invalid_provider_config(source)
+        }
+        NotificationProviderCreateError::Serialization { .. }
+        | NotificationProviderCreateError::Encryption { .. }
+        | NotificationProviderCreateError::Database { .. }
+        | NotificationProviderCreateError::CatchAllRoute { .. } => {
+            tracing::error!(error = %error, "Notification provider creation failed");
+            ErrorBuilder::new(StatusCode::INTERNAL_SERVER_ERROR)
+                .title(title)
+                .detail("The notification provider and its catch-all route could not be created")
+                .build()
+        }
+    }
 }
 
 /// Update a notification provider
@@ -853,15 +1022,12 @@ async fn update_notification_provider(
                 provider_type: provider.provider_type,
                 config,
                 enabled: provider.enabled,
-                created_at: provider.created_at.timestamp_millis(),
-                updated_at: provider.updated_at.timestamp_millis(),
+                created_at: provider.created_at,
+                updated_at: provider.updated_at,
             };
             Ok((StatusCode::OK, Json(response)))
         }
-        Ok(None) => Err(ErrorBuilder::new(StatusCode::NOT_FOUND)
-            .title("Provider not found")
-            .detail("The requested notification provider does not exist")
-            .build()),
+        Ok(None) => Err(provider_not_found(id)),
         Err(e) => {
             error!("Failed to update notification provider {}: {}", id, e);
             Err(notification_provider_write_problem(
@@ -879,6 +1045,7 @@ async fn update_notification_provider(
     responses(
         (status = 204, description = "Successfully deleted provider"),
         (status = 404, description = "Provider not found"),
+        (status = 409, description = "A route lists only this provider; deleting it would leave the route with none"),
         (status = 500, description = "Internal server error")
     ),
     params(
@@ -911,10 +1078,15 @@ async fn delete_notification_provider(
 
             Ok(StatusCode::NO_CONTENT)
         }
-        Ok(false) => Err(ErrorBuilder::new(StatusCode::NOT_FOUND)
-            .title("Provider not found")
-            .detail("The requested notification provider does not exist")
-            .build()),
+        Ok(false) => Err(provider_not_found(id)),
+        Err(e @ NotificationError::ProviderInUse { .. }) => {
+            Err(ErrorBuilder::new(StatusCode::CONFLICT)
+                .type_(NOTIFICATION_PROVIDER_IN_USE_PROBLEM_TYPE)
+                .title("Notification Provider In Use")
+                .detail(e.to_string())
+                .value("provider_id", id)
+                .build())
+        }
         Err(e) => {
             error!("Failed to delete notification provider {}: {}", id, e);
             Err(ErrorBuilder::new(StatusCode::INTERNAL_SERVER_ERROR)
@@ -972,19 +1144,19 @@ async fn test_notification_provider(
                 }),
             ))
         }
+        // A destination that refuses or cannot be reached is `Ok` with
+        // `success: false`; an error here is about the provider itself.
+        Err(NotificationError::ProviderNotFound { provider_id }) => {
+            Err(provider_not_found(provider_id))
+        }
         Err(e) => {
             error!("Failed to test notification provider {}: {}", id, e);
-            Ok((
-                if e.to_string().contains("not found") {
-                    StatusCode::NOT_FOUND
-                } else {
-                    StatusCode::INTERNAL_SERVER_ERROR
-                },
-                Json(TestProviderResponse {
-                    success: false,
-                    message: Some(format!("Test failed: {}", e)),
-                }),
-            ))
+            Err(ErrorBuilder::new(StatusCode::INTERNAL_SERVER_ERROR)
+                .title("Failed to test notification provider")
+                .detail(format!(
+                    "Notification provider {id} could not be loaded for the test: {e}"
+                ))
+                .build())
         }
     }
 }
@@ -1046,8 +1218,8 @@ async fn create_slack_provider(
                 provider_type: provider.provider_type,
                 config,
                 enabled: provider.enabled,
-                created_at: provider.created_at.timestamp_millis(),
-                updated_at: provider.updated_at.timestamp_millis(),
+                created_at: provider.created_at,
+                updated_at: provider.updated_at,
             };
             Ok((StatusCode::CREATED, Json(response)))
         }
@@ -1115,8 +1287,8 @@ async fn create_notification_email_provider(
                 provider_type: provider.provider_type,
                 config,
                 enabled: provider.enabled,
-                created_at: provider.created_at.timestamp_millis(),
-                updated_at: provider.updated_at.timestamp_millis(),
+                created_at: provider.created_at,
+                updated_at: provider.updated_at,
             };
             Ok((StatusCode::CREATED, Json(response)))
         }
@@ -1136,6 +1308,7 @@ async fn create_notification_email_provider(
         (status = 200, description = "Successfully updated Slack provider", body = NotificationProviderResponse),
         (status = 400, description = "Invalid minimum severity or provider configuration"),
         (status = 404, description = "Provider not found"),
+        (status = 409, description = "The provider is of another type; nothing was changed"),
         (status = 500, description = "Internal server error")
     ),
     params(
@@ -1155,15 +1328,14 @@ async fn update_slack_provider(
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, NotificationProvidersWrite);
     info!("Updating Slack notification provider {}", id);
-    let config = request.config.into_stored_value();
     let update_request = UpdateProviderRequest {
         name: request.name,
-        config: Some(config),
+        config: request.config.map(SlackConfig::into_stored_value),
         enabled: request.enabled,
     };
     match app_state
         .notification_service
-        .update_provider(id, update_request.into())
+        .update_provider_of_type(id, "slack", update_request.into())
         .await
     {
         Ok(Some(provider)) => {
@@ -1193,15 +1365,12 @@ async fn update_slack_provider(
                 provider_type: provider.provider_type,
                 config,
                 enabled: provider.enabled,
-                created_at: provider.created_at.timestamp_millis(),
-                updated_at: provider.updated_at.timestamp_millis(),
+                created_at: provider.created_at,
+                updated_at: provider.updated_at,
             };
             Ok((StatusCode::OK, Json(response)))
         }
-        Ok(None) => Err(ErrorBuilder::new(StatusCode::NOT_FOUND)
-            .title("Provider not found")
-            .detail("The requested Slack notification provider does not exist")
-            .build()),
+        Ok(None) => Err(provider_not_found(id)),
         Err(e) => {
             error!("Failed to update Slack notification provider {}: {}", id, e);
             Err(notification_provider_write_problem(
@@ -1221,6 +1390,7 @@ async fn update_slack_provider(
         (status = 200, description = "Successfully updated Email provider", body = NotificationProviderResponse),
         (status = 400, description = "Invalid minimum severity or provider configuration"),
         (status = 404, description = "Provider not found"),
+        (status = 409, description = "The provider is of another type; nothing was changed"),
         (status = 500, description = "Internal server error")
     ),
     params(
@@ -1240,15 +1410,14 @@ async fn update_notification_email_provider(
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, NotificationProvidersWrite);
     info!("Updating Email notification provider {}", id);
-    let config = request.config.into_stored_value();
     let update_request = UpdateProviderRequest {
         name: request.name,
-        config: Some(config),
+        config: request.config.map(EmailConfig::into_stored_value),
         enabled: request.enabled,
     };
     match app_state
         .notification_service
-        .update_provider(id, update_request.into())
+        .update_provider_of_type(id, "email", update_request.into())
         .await
     {
         Ok(Some(provider)) => {
@@ -1278,15 +1447,12 @@ async fn update_notification_email_provider(
                 provider_type: provider.provider_type,
                 config,
                 enabled: provider.enabled,
-                created_at: provider.created_at.timestamp_millis(),
-                updated_at: provider.updated_at.timestamp_millis(),
+                created_at: provider.created_at,
+                updated_at: provider.updated_at,
             };
             Ok((StatusCode::OK, Json(response)))
         }
-        Ok(None) => Err(ErrorBuilder::new(StatusCode::NOT_FOUND)
-            .title("Provider not found")
-            .detail("The requested Email notification provider does not exist")
-            .build()),
+        Ok(None) => Err(provider_not_found(id)),
         Err(e) => {
             error!("Failed to update Email notification provider {}: {}", id, e);
             Err(notification_provider_write_problem(
@@ -1326,25 +1492,10 @@ async fn create_webhook_provider(
     permission_guard!(auth, NotificationProvidersCreate);
     info!("Creating Webhook notification provider {}", request.name);
 
-    // Validate URL format
-    if !request.config.url.starts_with("http://") && !request.config.url.starts_with("https://") {
-        return Err(ErrorBuilder::new(StatusCode::BAD_REQUEST)
-            .title("Invalid webhook URL")
-            .detail("Webhook URL must start with http:// or https://")
-            .build());
-    }
-
-    // Validate HTTP method
-    let method = request.config.method.to_uppercase();
-    if !["POST", "PUT", "PATCH"].contains(&method.as_str()) {
-        return Err(ErrorBuilder::new(StatusCode::BAD_REQUEST)
-            .title("Invalid HTTP method")
-            .detail("HTTP method must be POST, PUT, or PATCH")
-            .build());
-    }
-
+    // URL (scheme, address, resolution), method and timeout are checked by
+    // the service with the rules delivery applies, on every create path.
     let enabled = request.enabled.unwrap_or(true);
-    let config = serde_json::to_value(&request.config).unwrap_or_default();
+    let config = request.config.into_stored_value();
     match app_state
         .notification_service
         .add_provider(request.name, "webhook".to_string(), config, enabled)
@@ -1377,8 +1528,8 @@ async fn create_webhook_provider(
                 provider_type: provider.provider_type,
                 config,
                 enabled: provider.enabled,
-                created_at: provider.created_at.timestamp_millis(),
-                updated_at: provider.updated_at.timestamp_millis(),
+                created_at: provider.created_at,
+                updated_at: provider.updated_at,
             };
             Ok((StatusCode::CREATED, Json(response)))
         }
@@ -1398,6 +1549,7 @@ async fn create_webhook_provider(
         (status = 200, description = "Successfully updated Webhook provider", body = NotificationProviderResponse),
         (status = 400, description = "Invalid minimum severity or provider configuration"),
         (status = 404, description = "Provider not found"),
+        (status = 409, description = "The provider is of another type; nothing was changed"),
         (status = 500, description = "Internal server error")
     ),
     params(
@@ -1418,35 +1570,16 @@ async fn update_webhook_provider(
     permission_guard!(auth, NotificationProvidersWrite);
     info!("Updating Webhook notification provider {}", id);
 
-    // Validate URL format
-    if request.config.url != "***"
-        && !request.config.url.starts_with("http://")
-        && !request.config.url.starts_with("https://")
-    {
-        return Err(ErrorBuilder::new(StatusCode::BAD_REQUEST)
-            .title("Invalid webhook URL")
-            .detail("Webhook URL must start with http:// or https://")
-            .build());
-    }
-
-    // Validate HTTP method
-    let method = request.config.method.to_uppercase();
-    if !["POST", "PUT", "PATCH"].contains(&method.as_str()) {
-        return Err(ErrorBuilder::new(StatusCode::BAD_REQUEST)
-            .title("Invalid HTTP method")
-            .detail("HTTP method must be POST, PUT, or PATCH")
-            .build());
-    }
-
-    let config = serde_json::to_value(request.config).unwrap_or_default();
+    // URL, method and timeout are checked by the service after the masked
+    // values are merged, with the rules delivery applies.
     let update_request = UpdateProviderRequest {
         name: request.name,
-        config: Some(config),
+        config: request.config.map(WebhookConfig::into_stored_value),
         enabled: request.enabled,
     };
     match app_state
         .notification_service
-        .update_provider(id, update_request.into())
+        .update_provider_of_type(id, "webhook", update_request.into())
         .await
     {
         Ok(Some(provider)) => {
@@ -1476,15 +1609,12 @@ async fn update_webhook_provider(
                 provider_type: provider.provider_type,
                 config,
                 enabled: provider.enabled,
-                created_at: provider.created_at.timestamp_millis(),
-                updated_at: provider.updated_at.timestamp_millis(),
+                created_at: provider.created_at,
+                updated_at: provider.updated_at,
             };
             Ok((StatusCode::OK, Json(response)))
         }
-        Ok(None) => Err(ErrorBuilder::new(StatusCode::NOT_FOUND)
-            .title("Provider not found")
-            .detail("The requested Webhook notification provider does not exist")
-            .build()),
+        Ok(None) => Err(provider_not_found(id)),
         Err(e) => {
             error!(
                 "Failed to update Webhook notification provider {}: {}",
@@ -1555,8 +1685,8 @@ async fn create_cloudflare_provider(
                 provider_type: provider.provider_type,
                 config,
                 enabled: provider.enabled,
-                created_at: provider.created_at.timestamp_millis(),
-                updated_at: provider.updated_at.timestamp_millis(),
+                created_at: provider.created_at,
+                updated_at: provider.updated_at,
             };
             Ok((StatusCode::CREATED, Json(response)))
         }
@@ -1576,6 +1706,7 @@ async fn create_cloudflare_provider(
         (status = 200, description = "Successfully updated Cloudflare provider", body = NotificationProviderResponse),
         (status = 400, description = "Invalid minimum severity or provider configuration"),
         (status = 404, description = "Provider not found"),
+        (status = 409, description = "The provider is of another type; nothing was changed"),
         (status = 500, description = "Internal server error")
     ),
     params(
@@ -1595,15 +1726,14 @@ async fn update_cloudflare_provider(
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, NotificationProvidersWrite);
     info!("Updating Cloudflare notification provider {}", id);
-    let config = request.config.into_stored_value();
     let update_request = UpdateProviderRequest {
         name: request.name,
-        config: Some(config),
+        config: request.config.map(CloudflareConfig::into_stored_value),
         enabled: request.enabled,
     };
     match app_state
         .notification_service
-        .update_provider(id, update_request.into())
+        .update_provider_of_type(id, "cloudflare", update_request.into())
         .await
     {
         Ok(Some(provider)) => {
@@ -1633,15 +1763,12 @@ async fn update_cloudflare_provider(
                 provider_type: provider.provider_type,
                 config,
                 enabled: provider.enabled,
-                created_at: provider.created_at.timestamp_millis(),
-                updated_at: provider.updated_at.timestamp_millis(),
+                created_at: provider.created_at,
+                updated_at: provider.updated_at,
             };
             Ok((StatusCode::OK, Json(response)))
         }
-        Ok(None) => Err(ErrorBuilder::new(StatusCode::NOT_FOUND)
-            .title("Provider not found")
-            .detail("The requested Cloudflare notification provider does not exist")
-            .build()),
+        Ok(None) => Err(provider_not_found(id)),
         Err(e) => {
             error!(
                 "Failed to update Cloudflare notification provider {}: {}",
@@ -1653,6 +1780,161 @@ async fn update_cloudflare_provider(
             ))
         }
     }
+}
+
+/// Create a new Telegram notification provider
+#[utoipa::path(
+    post,
+    path = "/notification-providers/telegram",
+    request_body = CreateTelegramProviderRequest,
+    responses(
+        (status = 201, description = "Successfully created Telegram provider", body = NotificationProviderResponse),
+        (status = 400, description = "Invalid bot token, chat ID or topic ID"),
+        (status = 401, description = "Unauthorized"),
+        (status = 403, description = "Insufficient permissions"),
+        (status = 500, description = "Internal server error")
+    ),
+    tag = "Notification Providers",
+    security(
+        ("bearer_auth" = [])
+    )
+)]
+async fn create_telegram_provider(
+    State(app_state): State<Arc<NotificationState>>,
+    RequireAuth(auth): RequireAuth,
+    Extension(metadata): Extension<RequestMetadata>,
+    Json(request): Json<CreateTelegramProviderRequest>,
+) -> Result<impl IntoResponse, Problem> {
+    permission_guard!(auth, NotificationProvidersCreate);
+    info!("Creating Telegram notification provider {}", request.name);
+    let enabled = request.enabled.unwrap_or(true);
+    let config = request.config.into_stored_value();
+    let provider = app_state
+        .notification_service
+        .add_provider(
+            request.name,
+            TELEGRAM_PROVIDER_TYPE.to_string(),
+            config,
+            enabled,
+        )
+        .await
+        .map_err(|e| {
+            notification_provider_create_problem(
+                &e,
+                "Failed to create Telegram notification provider",
+            )
+        })?;
+
+    let audit = NotificationProviderAudit {
+        context: make_audit_context(&auth, &metadata),
+        provider_id: provider.id,
+        provider_type: TELEGRAM_PROVIDER_TYPE.to_string(),
+        action: "NOTIFICATION_PROVIDER_CREATED".to_string(),
+    };
+    if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
+        error!("Failed to create audit log: {}", e);
+    }
+
+    let response = provider_response(&app_state, provider)?;
+    Ok((StatusCode::CREATED, Json(response)))
+}
+
+/// Update a Telegram notification provider
+#[utoipa::path(
+    put,
+    path = "/notification-providers/telegram/{id}",
+    request_body = UpdateTelegramProviderRequest,
+    responses(
+        (status = 200, description = "Successfully updated Telegram provider", body = NotificationProviderResponse),
+        (status = 400, description = "Invalid bot token, chat ID or topic ID"),
+        (status = 401, description = "Unauthorized"),
+        (status = 403, description = "Insufficient permissions"),
+        (status = 404, description = "Provider not found"),
+        (status = 409, description = "The provider is of another type; nothing was changed"),
+        (status = 500, description = "Internal server error")
+    ),
+    params(
+        ("id" = i32, Path, description = "Provider ID")
+    ),
+    tag = "Notification Providers",
+    security(
+        ("bearer_auth" = [])
+    )
+)]
+async fn update_telegram_provider(
+    State(app_state): State<Arc<NotificationState>>,
+    Path(id): Path<i32>,
+    RequireAuth(auth): RequireAuth,
+    Extension(metadata): Extension<RequestMetadata>,
+    Json(request): Json<UpdateTelegramProviderRequest>,
+) -> Result<impl IntoResponse, Problem> {
+    permission_guard!(auth, NotificationProvidersWrite);
+    info!("Updating Telegram notification provider {}", id);
+    let update_request = UpdateProviderRequest {
+        name: request.name,
+        config: request.config.map(TelegramConfig::into_stored_value),
+        enabled: request.enabled,
+    };
+    let provider = app_state
+        .notification_service
+        .update_provider_of_type(id, TELEGRAM_PROVIDER_TYPE, update_request.into())
+        .await
+        .map_err(|e| {
+            error!(
+                "Failed to update Telegram notification provider {}: {}",
+                id, e
+            );
+            notification_provider_write_problem(
+                &e,
+                "Failed to update Telegram notification provider",
+            )
+        })?
+        .ok_or_else(|| provider_not_found(id))?;
+
+    let audit = NotificationProviderAudit {
+        context: make_audit_context(&auth, &metadata),
+        provider_id: provider.id,
+        provider_type: TELEGRAM_PROVIDER_TYPE.to_string(),
+        action: "NOTIFICATION_PROVIDER_UPDATED".to_string(),
+    };
+    if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
+        error!("Failed to create audit log: {}", e);
+    }
+
+    let response = provider_response(&app_state, provider)?;
+    Ok((StatusCode::OK, Json(response)))
+}
+
+/// Build the masked API response for a stored provider.
+fn provider_response(
+    app_state: &NotificationState,
+    provider: temps_entities::notification_providers::Model,
+) -> Result<NotificationProviderResponse, Problem> {
+    let config = app_state
+        .notification_service
+        .decrypt_provider_config(&provider.config)
+        .map_err(|e| {
+            error!(
+                "Failed to decrypt config of notification provider {}: {}",
+                provider.id, e
+            );
+            ErrorBuilder::new(StatusCode::INTERNAL_SERVER_ERROR)
+                .title("Failed to decrypt provider configuration")
+                .detail(format!(
+                    "The configuration of notification provider {} could not be decrypted",
+                    provider.id
+                ))
+                .build()
+        })?;
+    Ok(NotificationProviderResponse {
+        id: provider.id,
+        name: provider.name,
+        provider_type: provider.provider_type,
+        config,
+        enabled: provider.enabled,
+        created_at: provider.created_at,
+        updated_at: provider.updated_at,
+    })
 }
 
 // Notification Preferences Types and Handlers
@@ -1938,7 +2220,7 @@ async fn trigger_weekly_digest(
     // the trigger to instance administrators; deployment tokens carry no user
     // identity and are never operators.
     if auth.is_deployment_token()
-        || !(auth.is_admin() || auth.has_role(&temps_auth::Role::PlatformAdmin))
+        || !(auth.is_admin() || auth.has_role(&temps_authz::Role::PlatformAdmin))
     {
         return Err(ErrorBuilder::new(StatusCode::FORBIDDEN)
             .type_("https://temps.sh/probs/insufficient-permissions")
@@ -2006,8 +2288,16 @@ pub struct TriggerDigestResponse {
 pub struct CreateNotificationRouteRequest {
     pub name: String,
     pub enabled: Option<bool>,
+    /// Lowest severity the route matches: debug, info, warning, error,
+    /// critical or emergency. Case-insensitive; stored lower-case.
+    #[schema(example = "error")]
     pub min_severity: String,
+    /// Highest severity the route matches, same values as `min_severity`.
+    /// Case-insensitive; stored lower-case.
+    #[schema(example = "critical")]
     pub max_severity: String,
+    /// Providers that receive the matching notifications; at least one.
+    /// Duplicates are ignored and the stored list is sorted.
     pub provider_ids: Vec<i32>,
 }
 
@@ -2015,8 +2305,14 @@ pub struct CreateNotificationRouteRequest {
 pub struct UpdateNotificationRouteRequest {
     pub name: Option<String>,
     pub enabled: Option<bool>,
+    /// Lowest severity the route matches: debug, info, warning, error,
+    /// critical or emergency. Case-insensitive; stored lower-case.
     pub min_severity: Option<String>,
+    /// Highest severity the route matches, same values as `min_severity`.
+    /// Case-insensitive; stored lower-case.
     pub max_severity: Option<String>,
+    /// Replacement provider list; at least one when given. Duplicates are
+    /// ignored and the stored list is sorted.
     pub provider_ids: Option<Vec<i32>>,
 }
 
@@ -2057,6 +2353,7 @@ fn notification_route_problem(error: NotificationRouteError) -> Problem {
         error.to_string()
     };
     ErrorBuilder::new(status)
+        .type_(NOTIFICATION_ROUTE_PROBLEM_TYPE)
         .title(title)
         .detail(detail)
         .build()
@@ -2410,6 +2707,10 @@ pub fn configure_routes() -> Router<Arc<NotificationState>> {
             post(create_cloudflare_provider),
         )
         .route(
+            "/notification-providers/telegram",
+            post(create_telegram_provider),
+        )
+        .route(
             "/notification-providers/{id}",
             get(get_notification_provider),
         )
@@ -2438,6 +2739,10 @@ pub fn configure_routes() -> Router<Arc<NotificationState>> {
             put(update_cloudflare_provider),
         )
         .route(
+            "/notification-providers/telegram/{id}",
+            put(update_telegram_provider),
+        )
+        .route(
             "/notification-providers/{id}",
             delete(delete_notification_provider),
         )
@@ -2458,8 +2763,9 @@ mod tests {
     use axum::http::{Request, StatusCode};
     use sea_orm::MockDatabase;
     use std::sync::{Arc, Mutex};
-    use temps_database::test_utils::TestDatabase;
     use temps_entities::notification_providers;
+    use temps_test_containers::TestContainerExt;
+    use temps_test_utils::TestDatabase;
     use testcontainers::{core::ContainerPort, runners::AsyncRunner, ContainerAsync, GenericImage};
 
     use tower::ServiceExt;
@@ -2467,9 +2773,107 @@ mod tests {
     #[test]
     fn credential_reveal_fails_closed_when_audit_write_fails() {
         assert!(require_notification_reveal_audit(Ok(())).is_ok());
+        let problem = require_notification_reveal_audit(Err(temps_core::AuditError::write(
+            "NOTIFICATION_PROVIDER_SECRET_REVEALED",
+            "database unavailable",
+        )))
+        .expect_err("reveal must fail when its audit cannot be written");
+        assert_eq!(
+            problem.body["title"],
+            "Configuration value could not be revealed"
+        );
+        assert_eq!(
+            problem.body["detail"],
+            "The audit record for this reveal could not be written"
+        );
+        assert_eq!(
+            problem.into_response().status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+    }
+
+    fn state_over(db: MockDatabase) -> Arc<NotificationState> {
+        let db = Arc::new(db.into_connection());
+        let encryption_service = Arc::new(temps_core::EncryptionService::new_from_password(
+            "notification-handler-test",
+        ));
+        let notification_service =
+            Arc::new(NotificationService::new(db.clone(), encryption_service));
+        Arc::new(NotificationState::new(
+            notification_service.clone(),
+            Arc::new(NotificationRoutingService::new(db.clone())),
+            Arc::new(NotificationPreferencesService::new(db.clone())),
+            Arc::new(DigestService::new(db, notification_service)),
+            Arc::new(RecordingAuditLogger::default()),
+        ))
+    }
+
+    async fn test_endpoint_response(db: MockDatabase) -> (StatusCode, serde_json::Value) {
+        let response = test_notification_provider(
+            State(state_over(db)),
+            Path(9),
+            RequireAuth(test_auth_context()),
+            Extension(test_request_metadata()),
+        )
+        .await
+        .map_or_else(IntoResponse::into_response, IntoResponse::into_response);
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .expect("the body is buffered");
+        let body = serde_json::from_slice(&body).expect("the body is JSON");
+        (status, body)
+    }
+
+    #[tokio::test]
+    async fn testing_a_missing_provider_answers_404_with_its_id() {
+        let (status, body) = test_endpoint_response(
+            MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results(
+                    [Vec::<temps_entities::notification_providers::Model>::new()],
+                ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(
+            body["type"],
+            "https://temps.sh/probs/notification-provider-not-found"
+        );
+        assert_eq!(body["provider_id"], 9);
+        assert_eq!(body["detail"], "Notification provider with ID 9 not found");
+    }
+
+    #[tokio::test]
+    async fn a_database_failure_testing_a_provider_answers_500() {
+        let (status, body) = test_endpoint_response(
+            MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_errors([sea_orm::DbErr::Custom("connection lost".to_string())]),
+        )
+        .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(body["title"], "Failed to test notification provider");
+        assert!(
+            body["detail"]
+                .as_str()
+                .is_some_and(|detail| detail.contains("notification provider 9")),
+            "{body}"
+        );
+    }
+
+    #[test]
+    fn other_provider_write_failures_stay_opaque_500s() {
+        let error = NotificationError::ConfigEncryption {
+            provider_id: 7,
+            reason: "synthetic internal detail".to_string(),
+        };
+
         let problem =
-            require_notification_reveal_audit(Err(anyhow::anyhow!("database unavailable")))
-                .expect_err("reveal must fail when its audit cannot be written");
+            notification_provider_write_problem(&error, "Failed to update notification provider");
+
+        assert_eq!(
+            problem.body["detail"],
+            "The notification provider could not be updated"
+        );
         assert_eq!(
             problem.into_response().status(),
             StatusCode::INTERNAL_SERVER_ERROR
@@ -2478,10 +2882,11 @@ mod tests {
 
     #[test]
     fn masked_provider_update_validation_maps_to_bad_request() {
-        let error =
-            anyhow::Error::new(NotificationProviderConfigMergeError::UnmatchedMaskedValue {
+        let error = NotificationError::ConfigMerge(
+            crate::services::NotificationProviderConfigMergeError::UnmatchedMaskedValue {
                 path: "headers.X-Authorization".to_string(),
-            });
+            },
+        );
 
         let problem =
             notification_provider_write_problem(&error, "Failed to update notification provider");
@@ -2499,7 +2904,7 @@ mod tests {
         async fn create_audit_log(
             &self,
             operation: &dyn temps_core::AuditOperation,
-        ) -> Result<(), anyhow::Error> {
+        ) -> temps_core::AuditResult<()> {
             self.operations
                 .lock()
                 .expect("recording audit mutex should not be poisoned")
@@ -2508,7 +2913,7 @@ mod tests {
         }
     }
 
-    fn test_auth_context() -> temps_auth::AuthContext {
+    fn test_auth_context() -> temps_authz::AuthContext {
         let now = chrono::Utc::now();
         let user = temps_entities::users::Model {
             id: 42,
@@ -2530,7 +2935,7 @@ mod tests {
             created_at: now,
             updated_at: now,
         };
-        temps_auth::AuthContext::new_session(user, temps_auth::Role::Admin)
+        temps_authz::AuthContext::new_session(user, temps_authz::Role::Admin)
     }
 
     fn test_request_metadata() -> RequestMetadata {
@@ -2618,12 +3023,848 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn create_telegram_provider_rejects_invalid_config_with_400() {
+        let encryption_service = Arc::new(temps_core::EncryptionService::new_from_password(
+            "notification-handler-telegram-test",
+        ));
+        // Validation runs before any query, so the mock needs no results.
+        let db = Arc::new(MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection());
+        let notification_service =
+            Arc::new(NotificationService::new(db.clone(), encryption_service));
+        let preferences_service = Arc::new(NotificationPreferencesService::new(db.clone()));
+        let digest_service = Arc::new(DigestService::new(db.clone(), notification_service.clone()));
+        let audit_logger = RecordingAuditLogger::default();
+        let state = Arc::new(NotificationState::new(
+            notification_service,
+            Arc::new(NotificationRoutingService::new(db.clone())),
+            preferences_service,
+            digest_service,
+            Arc::new(audit_logger.clone()),
+        ));
+
+        let request: CreateTelegramProviderRequest = serde_json::from_value(serde_json::json!({
+            "name": "Phone",
+            "config": { "bot_token": "123456789:AAExampleSecretToken", "chat_id": "my group" },
+        }))
+        .expect("request should deserialize");
+        let problem = match create_telegram_provider(
+            State(state),
+            RequireAuth(test_auth_context()),
+            Extension(test_request_metadata()),
+            Json(request),
+        )
+        .await
+        {
+            Ok(_) => panic!("an invalid chat id must not create a provider"),
+            Err(problem) => problem,
+        };
+        let response = problem.into_response();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("problem body should be readable");
+        let body = String::from_utf8_lossy(&body);
+        assert!(body.contains("chat ID"), "{body}");
+        assert!(!body.contains("AAExampleSecretToken"), "{body}");
+        assert!(
+            audit_logger
+                .operations
+                .lock()
+                .expect("recording audit mutex should not be poisoned")
+                .is_empty(),
+            "a refused create must not be audited as a creation"
+        );
+    }
+
+    #[test]
+    fn telegram_config_schema_marks_the_token_secret_and_accepts_integer_chat_ids() {
+        let spec = serde_json::to_value(NotificationProvidersApiDoc::openapi())
+            .expect("the OpenAPI document serializes");
+        let chat_id = &spec["components"]["schemas"]["TelegramConfig"]["properties"]["chat_id"];
+        let types: Vec<&str> = chat_id["oneOf"]
+            .as_array()
+            .unwrap_or_else(|| panic!("chat_id should be a oneOf, got {chat_id}"))
+            .iter()
+            .filter_map(|item| item["type"].as_str())
+            .collect();
+        assert_eq!(types, ["string", "integer"], "{chat_id}");
+        assert!(
+            chat_id["description"]
+                .as_str()
+                .is_some_and(|d| d.contains("@channelusername")),
+            "{chat_id}"
+        );
+        let required = spec["components"]["schemas"]["TelegramConfig"]["required"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            required.contains(&serde_json::json!("chat_id")),
+            "{required:?}"
+        );
+
+        // The bot token keeps the SecretString markers, so the AI assistant
+        // takes it through a secret slot instead of the conversation.
+        let bot_token = &spec["components"]["schemas"]["TelegramConfig"]["properties"]["bot_token"];
+        assert_eq!(
+            bot_token["$ref"], "#/components/schemas/SecretString",
+            "{bot_token}"
+        );
+        let secret = &spec["components"]["schemas"]["SecretString"];
+        assert_eq!(secret["format"], "password", "{secret}");
+        assert_eq!(
+            secret[temps_core::secret_string::SECRET_SCHEMA_EXTENSION],
+            true,
+            "{secret}"
+        );
+    }
+
+    #[test]
+    fn telegram_config_masks_token_and_accepts_integer_chat_id() {
+        let config: TelegramConfig = serde_json::from_value(serde_json::json!({
+            "bot_token": " 123456789:real-telegram-secret ",
+            "chat_id": -1001234567890_i64,
+        }))
+        .expect("integer chat ids are accepted");
+        assert!(!format!("{config:?}").contains("real-telegram-secret"));
+        let stored = config.into_stored_value();
+        assert_eq!(stored["bot_token"], "123456789:real-telegram-secret");
+        assert_eq!(stored["chat_id"], "-1001234567890");
+        assert!(stored["message_thread_id"].is_null());
+    }
+
+    /// A notification state backed by a real database, with an admin caller.
+    async fn console_flow_state() -> Option<(TestDatabase, Arc<NotificationState>)> {
+        let test_db = match TestDatabase::with_migrations().await {
+            Ok(test_db) => test_db,
+            Err(error) => {
+                let message = format!("{error:#}");
+                if temps_test_utils::is_container_runtime_unavailable(&message) {
+                    eprintln!("Skipping Docker-dependent test: {message}");
+                    return None;
+                }
+                panic!("Failed to set up notification handler test: {message}");
+            }
+        };
+        let encryption_service = Arc::new(temps_core::EncryptionService::new_from_password(
+            "notification-handler-console-flow-test",
+        ));
+        let db = test_db.connection_arc();
+        let notification_service =
+            Arc::new(NotificationService::new(db.clone(), encryption_service));
+        let state = Arc::new(NotificationState::new(
+            notification_service.clone(),
+            Arc::new(NotificationRoutingService::new(db.clone())),
+            Arc::new(NotificationPreferencesService::new(db.clone())),
+            Arc::new(DigestService::new(db, notification_service)),
+            Arc::new(RecordingAuditLogger::default()),
+        ));
+        Some((test_db, state))
+    }
+
+    /// The provider as the console reads it back: credentials masked.
+    async fn read_back_provider(state: &Arc<NotificationState>, id: i32) -> serde_json::Value {
+        let response = get_notification_provider(
+            State(state.clone()),
+            Path(id),
+            RequireAuth(test_auth_context()),
+        )
+        .await
+        .expect("provider should be readable")
+        .into_response();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("provider body should be readable");
+        serde_json::from_slice::<serde_json::Value>(&body).expect("provider body should be JSON")
+    }
+
+    /// A stored credential, as an administrator would reveal it.
+    async fn revealed(state: &Arc<NotificationState>, id: i32, field: &str) -> String {
+        state
+            .notification_service
+            .reveal_provider_config_value(id, field)
+            .await
+            .expect("field should be revealable")
+            .1
+    }
+
+    /// Replays what the console's edit page does: read the provider back
+    /// masked, put the same values in the form, and submit them. An edit that
+    /// leaves the destination alone must keep working, and one that moves it
+    /// must be refused while a credential is still masked.
+    #[tokio::test]
+    async fn console_edit_of_an_email_provider_keeps_credentials_until_the_host_moves() {
+        let Some((test_db, state)) = console_flow_state().await else {
+            return;
+        };
+        let created: CreateNotificationEmailProviderRequest =
+            serde_json::from_value(serde_json::json!({
+                "name": "Ops email",
+                "config": {
+                    "smtp_host": "smtp.example.com",
+                    "smtp_port": 587,
+                    "username": "mailer",
+                    "password": "mail-secret",
+                    "from_name": "Temps",
+                    "from_address": "alerts@example.com",
+                    "to_addresses": ["ops@example.com"],
+                    "tls_mode": "Starttls",
+                    "starttls_required": true,
+                    "accept_invalid_certs": false
+                },
+                "enabled": true
+            }))
+            .expect("create request should parse");
+        create_notification_email_provider(
+            State(state.clone()),
+            RequireAuth(test_auth_context()),
+            Extension(test_request_metadata()),
+            Json(created),
+        )
+        .await
+        .map_err(|_| "create should succeed")
+        .expect("create should succeed");
+        let id = state
+            .notification_service
+            .list_providers_paginated(1, 10)
+            .await
+            .expect("providers should list")[0]
+            .id;
+
+        let masked = read_back_provider(&state, id).await["config"].clone();
+        assert_eq!(masked["password"], "***");
+        assert_eq!(masked["smtp_host"], "smtp.example.com");
+
+        let submit = |config: serde_json::Value| {
+            let request: UpdateNotificationEmailProviderRequest =
+                serde_json::from_value(serde_json::json!({
+                    "name": "Ops email",
+                    "config": config,
+                    "enabled": true
+                }))
+                .expect("edit request should parse");
+            let state = state.clone();
+            async move {
+                update_notification_email_provider(
+                    State(state),
+                    Path(id),
+                    RequireAuth(test_auth_context()),
+                    Extension(test_request_metadata()),
+                    Json(request),
+                )
+                .await
+                .map(|response| response.into_response().status())
+                .map_err(|problem| problem.into_response().status())
+            }
+        };
+
+        // The edit page with a recipient added and nothing else touched.
+        let mut recipients_added = masked.clone();
+        recipients_added["to_addresses"] =
+            serde_json::json!(["ops@example.com", "oncall@example.com"]);
+        assert_eq!(submit(recipients_added).await, Ok(StatusCode::OK));
+        assert_eq!(revealed(&state, id, "password").await, "mail-secret");
+        let config = read_back_provider(&state, id).await["config"].clone();
+        assert_eq!(config["to_addresses"][1], "oncall@example.com");
+
+        // The same form with a different mail server and the password untouched.
+        let mut host_moved = masked.clone();
+        host_moved["smtp_host"] = serde_json::json!("smtp.other.example");
+        assert_eq!(
+            submit(host_moved.clone()).await,
+            Err(StatusCode::BAD_REQUEST)
+        );
+        let config = read_back_provider(&state, id).await["config"].clone();
+        assert_eq!(config["smtp_host"], "smtp.example.com");
+        assert_eq!(revealed(&state, id, "password").await, "mail-secret");
+
+        // The password typed again alongside the new server is accepted.
+        host_moved["password"] = serde_json::json!("new-mail-secret");
+        assert_eq!(submit(host_moved).await, Ok(StatusCode::OK));
+        let config = read_back_provider(&state, id).await["config"].clone();
+        assert_eq!(config["smtp_host"], "smtp.other.example");
+        assert_eq!(revealed(&state, id, "password").await, "new-mail-secret");
+
+        test_db.cleanup_all_tables().await.ok();
+    }
+
+    #[tokio::test]
+    async fn console_edit_of_a_webhook_keeps_credentials_until_the_url_moves() {
+        let Some((test_db, state)) = console_flow_state().await else {
+            return;
+        };
+        let created: CreateWebhookProviderRequest = serde_json::from_value(serde_json::json!({
+            "name": "Incident hook",
+            "config": {
+                "url": "https://hooks.example.com/incident",
+                "method": "POST",
+                "headers": {"Authorization": "Bearer hook-secret"},
+                "timeout_secs": 30
+            },
+            "enabled": true
+        }))
+        .expect("create request should parse");
+        create_webhook_provider(
+            State(state.clone()),
+            RequireAuth(test_auth_context()),
+            Extension(test_request_metadata()),
+            Json(created),
+        )
+        .await
+        .map_err(|_| "create should succeed")
+        .expect("create should succeed");
+        let id = state
+            .notification_service
+            .list_providers_paginated(1, 10)
+            .await
+            .expect("providers should list")[0]
+            .id;
+
+        let masked = read_back_provider(&state, id).await["config"].clone();
+        assert_eq!(masked["url"], "***");
+        assert_eq!(masked["headers"]["Authorization"], "***");
+
+        let submit = |name: &'static str, config: serde_json::Value| {
+            let request: UpdateWebhookProviderRequest = serde_json::from_value(serde_json::json!({
+                "name": name,
+                "config": config,
+                "enabled": true
+            }))
+            .expect("edit request should parse");
+            let state = state.clone();
+            async move {
+                update_webhook_provider(
+                    State(state),
+                    Path(id),
+                    RequireAuth(test_auth_context()),
+                    Extension(test_request_metadata()),
+                    Json(request),
+                )
+                .await
+                .map(|response| response.into_response().status())
+                .map_err(|problem| problem.into_response().status())
+            }
+        };
+
+        // The edit page with only the name changed: url and header stay masked.
+        assert_eq!(
+            submit("Renamed hook", masked.clone()).await,
+            Ok(StatusCode::OK)
+        );
+        assert_eq!(
+            revealed(&state, id, "url").await,
+            "https://hooks.example.com/incident"
+        );
+        assert_eq!(
+            revealed(&state, id, "headers.Authorization").await,
+            "Bearer hook-secret"
+        );
+
+        // A new URL with the header still masked.
+        let mut url_moved = masked.clone();
+        url_moved["url"] = serde_json::json!("https://other.example.net/collect");
+        assert_eq!(
+            submit("Renamed hook", url_moved.clone()).await,
+            Err(StatusCode::BAD_REQUEST)
+        );
+        assert_eq!(
+            revealed(&state, id, "url").await,
+            "https://hooks.example.com/incident"
+        );
+        assert_eq!(
+            revealed(&state, id, "headers.Authorization").await,
+            "Bearer hook-secret"
+        );
+
+        // The header typed again alongside the new URL is accepted.
+        url_moved["headers"]["Authorization"] = serde_json::json!("Bearer new-hook-secret");
+        assert_eq!(submit("Renamed hook", url_moved).await, Ok(StatusCode::OK));
+        assert_eq!(
+            revealed(&state, id, "url").await,
+            "https://other.example.net/collect"
+        );
+        assert_eq!(
+            revealed(&state, id, "headers.Authorization").await,
+            "Bearer new-hook-secret"
+        );
+
+        test_db.cleanup_all_tables().await.ok();
+    }
+
+    /// Status and JSON body of a handler result, success or problem.
+    async fn outcome<R: IntoResponse>(
+        result: Result<R, Problem>,
+    ) -> (StatusCode, serde_json::Value) {
+        let response = match result {
+            Ok(response) => response.into_response(),
+            Err(problem) => problem.into_response(),
+        };
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body should be readable");
+        let json = if body.is_empty() {
+            serde_json::Value::Null
+        } else {
+            serde_json::from_slice(&body).expect("body should be JSON")
+        };
+        (status, json)
+    }
+
+    async fn create_webhook(
+        state: &Arc<NotificationState>,
+        body: serde_json::Value,
+    ) -> (StatusCode, serde_json::Value) {
+        let request: CreateWebhookProviderRequest =
+            serde_json::from_value(body).expect("create request should parse");
+        outcome(
+            create_webhook_provider(
+                State(state.clone()),
+                RequireAuth(test_auth_context()),
+                Extension(test_request_metadata()),
+                Json(request),
+            )
+            .await,
+        )
+        .await
+    }
+
+    async fn create_slack(
+        state: &Arc<NotificationState>,
+        body: serde_json::Value,
+    ) -> (StatusCode, serde_json::Value) {
+        let request: CreateSlackProviderRequest =
+            serde_json::from_value(body).expect("create request should parse");
+        outcome(
+            create_slack_provider(
+                State(state.clone()),
+                RequireAuth(test_auth_context()),
+                Extension(test_request_metadata()),
+                Json(request),
+            )
+            .await,
+        )
+        .await
+    }
+
+    /// #2099: `PUT /notification-providers/slack/{id}` on a webhook provider
+    /// used to store a Slack config on it.
+    #[tokio::test]
+    async fn a_typed_update_of_another_types_provider_is_a_conflict_and_changes_nothing() {
+        let Some((test_db, state)) = console_flow_state().await else {
+            return;
+        };
+        let (status, created) = create_webhook(
+            &state,
+            serde_json::json!({"name": "ops", "config": {"url": "https://hooks.example.com/n"}}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let id = created["id"].as_i64().expect("an id") as i32;
+
+        let request: UpdateSlackProviderRequest = serde_json::from_value(serde_json::json!({
+            "name": "x",
+            "config": {"webhook_url": "https://hooks.slack.com/services/T000/B000/XXXX"}
+        }))
+        .expect("update request should parse");
+        let (status, problem) = outcome(
+            update_slack_provider(
+                State(state.clone()),
+                Path(id),
+                RequireAuth(test_auth_context()),
+                Extension(test_request_metadata()),
+                Json(request),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{problem}");
+        assert_eq!(
+            problem["type"],
+            NOTIFICATION_PROVIDER_TYPE_MISMATCH_PROBLEM_TYPE
+        );
+        assert_eq!(problem["provider_type"], "webhook");
+        assert!(
+            problem["detail"]
+                .as_str()
+                .is_some_and(|detail| detail.contains("'webhook'")),
+            "{problem}"
+        );
+
+        let stored = read_back_provider(&state, id).await;
+        assert_eq!(stored["name"], "ops");
+        assert_eq!(stored["provider_type"], "webhook");
+        assert_eq!(
+            revealed(&state, id, "url").await,
+            "https://hooks.example.com/n"
+        );
+        assert!(stored["config"].get("webhook_url").is_none(), "{stored}");
+
+        // A partial update (only the name) keeps the stored config.
+        let request: UpdateWebhookProviderRequest =
+            serde_json::from_value(serde_json::json!({"name": "renamed"}))
+                .expect("a name-only update should parse");
+        let (status, renamed) = outcome(
+            update_webhook_provider(
+                State(state.clone()),
+                Path(id),
+                RequireAuth(test_auth_context()),
+                Extension(test_request_metadata()),
+                Json(request),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{renamed}");
+        assert_eq!(renamed["name"], "renamed");
+        assert_eq!(
+            revealed(&state, id, "url").await,
+            "https://hooks.example.com/n"
+        );
+
+        test_db.cleanup_all_tables().await.ok();
+    }
+
+    /// #2099 and #2108: configs that could never deliver, and blank names, are
+    /// refused when saved instead of failing (or misbehaving) at send time.
+    #[tokio::test]
+    async fn provider_configs_and_names_are_validated_when_saved() {
+        let Some((test_db, state)) = console_flow_state().await else {
+            return;
+        };
+        for (config, expected) in [
+            (
+                serde_json::json!({"url": "http://127.0.0.1:9/"}),
+                "Loopback addresses are not allowed",
+            ),
+            (
+                serde_json::json!({"url": "https://hooks.example.com/x", "timeout_secs": 0}),
+                "between 1 and 120",
+            ),
+            (
+                serde_json::json!({"url": "https://hooks.example.com/x", "timeout_secs": 999999}),
+                "between 1 and 120",
+            ),
+            (
+                serde_json::json!({"url": "https://hooks.example.com/x", "method": "GET"}),
+                "method 'GET'",
+            ),
+        ] {
+            let (status, problem) = create_webhook(
+                &state,
+                serde_json::json!({"name": "hook", "config": config}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{config}: {problem}");
+            assert_eq!(problem["type"], INVALID_NOTIFICATION_PROVIDER_PROBLEM_TYPE);
+            assert!(
+                problem["detail"]
+                    .as_str()
+                    .is_some_and(|detail| detail.contains(expected)),
+                "{config}: {problem}"
+            );
+        }
+
+        let (status, problem) = create_slack(
+            &state,
+            serde_json::json!({"name": "slack", "config": {"webhook_url": "https://example.com/not-slack"}}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{problem}");
+        assert!(
+            problem["detail"]
+                .as_str()
+                .is_some_and(|detail| detail.contains("https://hooks.slack.com/")),
+            "{problem}"
+        );
+
+        for name in ["", "   "] {
+            let (status, problem) = create_webhook(
+                &state,
+                serde_json::json!({"name": name, "config": {"url": "https://hooks.example.com/x"}}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{name:?}: {problem}");
+        }
+        assert!(
+            state
+                .notification_service
+                .list_providers()
+                .await
+                .expect("providers should list")
+                .is_empty(),
+            "nothing refused may be stored"
+        );
+
+        // A blank rename is refused too, and the bounds hold on update.
+        let (_, created) = create_webhook(
+            &state,
+            serde_json::json!({"name": "hook", "config": {"url": "https://hooks.example.com/x"}}),
+        )
+        .await;
+        let id = created["id"].as_i64().expect("an id") as i32;
+        for body in [
+            serde_json::json!({"name": " "}),
+            serde_json::json!({"config": {"url": "***", "timeout_secs": 0}}),
+        ] {
+            let request: UpdateWebhookProviderRequest =
+                serde_json::from_value(body.clone()).expect("update request should parse");
+            let (status, problem) = outcome(
+                update_webhook_provider(
+                    State(state.clone()),
+                    Path(id),
+                    RequireAuth(test_auth_context()),
+                    Extension(test_request_metadata()),
+                    Json(request),
+                )
+                .await,
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}: {problem}");
+        }
+        let stored = read_back_provider(&state, id).await;
+        assert_eq!(stored["name"], "hook");
+        assert_eq!(stored["config"]["timeout_secs"], 30);
+
+        test_db.cleanup_all_tables().await.ok();
+    }
+
+    /// #2108: a missing provider is a typed 404 that names the ID, and a test
+    /// delivery to a destination that cannot be reached is a test result.
+    #[tokio::test]
+    async fn a_missing_provider_is_named_and_an_unreachable_destination_is_a_test_result() {
+        let Some((test_db, state)) = console_flow_state().await else {
+            return;
+        };
+        let (status, problem) = outcome(
+            get_notification_provider(
+                State(state.clone()),
+                Path(999_999),
+                RequireAuth(test_auth_context()),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(
+            problem["type"],
+            NOTIFICATION_PROVIDER_NOT_FOUND_PROBLEM_TYPE
+        );
+        assert_eq!(problem["provider_id"], 999_999);
+        assert!(
+            problem["detail"]
+                .as_str()
+                .is_some_and(|detail| detail.contains("999999")),
+            "{problem}"
+        );
+
+        // `.invalid` never resolves (RFC 6761), with or without a network.
+        let (status, created) = create_webhook(
+            &state,
+            serde_json::json!({"name": "nores", "config": {"url": "https://unresolvable.invalid/x"}}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let id = created["id"].as_i64().expect("an id") as i32;
+        let (status, result) = outcome(
+            test_notification_provider(
+                State(state.clone()),
+                Path(id),
+                RequireAuth(test_auth_context()),
+                Extension(test_request_metadata()),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        assert_eq!(result["success"], false);
+        assert!(
+            result["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("not delivered")),
+            "{result}"
+        );
+
+        let (status, problem) = outcome(
+            test_notification_provider(
+                State(state.clone()),
+                Path(999_999),
+                RequireAuth(test_auth_context()),
+                Extension(test_request_metadata()),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{problem}");
+        assert_eq!(problem["provider_id"], 999_999);
+
+        test_db.cleanup_all_tables().await.ok();
+    }
+
+    /// #2109: the two providers of one route deleted at the same time must not
+    /// both go (each counting the other as the route's remaining provider):
+    /// one is deleted, the other is refused, and the route keeps a provider.
+    #[tokio::test]
+    async fn concurrent_deletes_of_a_routes_two_providers_leave_it_one() {
+        let Some((test_db, state)) = console_flow_state().await else {
+            return;
+        };
+        let mut ids = Vec::new();
+        for name in ["first", "second"] {
+            let (_, created) = create_webhook(
+                &state,
+                serde_json::json!({"name": name, "config": {"url": "https://hooks.example.com/x"}}),
+            )
+            .await;
+            ids.push(created["id"].as_i64().expect("an id") as i32);
+        }
+        let route = state
+            .notification_routing_service
+            .create(CreateNotificationRoute {
+                name: "shared".to_string(),
+                enabled: true,
+                min_severity: "error".to_string(),
+                max_severity: "critical".to_string(),
+                provider_ids: ids.clone(),
+            })
+            .await
+            .expect("route should be created");
+
+        let service = state.notification_service.clone();
+        let (a, b) = tokio::join!(
+            service.delete_provider(ids[0]),
+            service.delete_provider(ids[1])
+        );
+        let deleted = [&a, &b].iter().filter(|r| matches!(r, Ok(true))).count();
+        let refused = [&a, &b]
+            .iter()
+            .filter(|r| matches!(r, Err(NotificationError::ProviderInUse { .. })))
+            .count();
+        assert_eq!((deleted, refused), (1, 1), "{a:?} / {b:?}");
+        let after = state
+            .notification_routing_service
+            .get(route.id)
+            .await
+            .expect("route should load");
+        assert_eq!(after.provider_ids.len(), 1, "the route keeps one provider");
+
+        test_db.cleanup_all_tables().await.ok();
+    }
+
+    /// #2109: deleting a route's only provider used to leave the route enabled
+    /// with `provider_ids: []`.
+    #[tokio::test]
+    async fn deleting_a_routes_only_provider_is_refused_and_names_the_route() {
+        let Some((test_db, state)) = console_flow_state().await else {
+            return;
+        };
+        let (_, first) = create_webhook(
+            &state,
+            serde_json::json!({"name": "ops", "config": {"url": "https://hooks.example.com/x"}}),
+        )
+        .await;
+        let first = first["id"].as_i64().expect("an id") as i32;
+        let route = state
+            .notification_routing_service
+            .create(CreateNotificationRoute {
+                name: "critical".to_string(),
+                enabled: true,
+                min_severity: "error".to_string(),
+                max_severity: "critical".to_string(),
+                provider_ids: vec![first],
+            })
+            .await
+            .expect("route should be created");
+
+        let delete = |id: i32| {
+            let state = state.clone();
+            async move {
+                outcome(
+                    delete_notification_provider(
+                        State(state),
+                        Path(id),
+                        RequireAuth(test_auth_context()),
+                        Extension(test_request_metadata()),
+                    )
+                    .await,
+                )
+                .await
+            }
+        };
+
+        let (status, problem) = delete(first).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{problem}");
+        assert_eq!(problem["type"], NOTIFICATION_PROVIDER_IN_USE_PROBLEM_TYPE);
+        let detail = problem["detail"].as_str().unwrap_or_default();
+        assert!(
+            detail.contains(&format!("{} 'critical'", route.id)),
+            "{problem}"
+        );
+        assert!(
+            !detail.contains("All notifications"),
+            "its own catch-all route goes with it and is not in the way: {problem}"
+        );
+        let kept = state
+            .notification_routing_service
+            .get(route.id)
+            .await
+            .expect("route should load");
+        assert_eq!(kept.provider_ids, vec![first]);
+
+        // With a second provider on the route the delete goes through and
+        // the route keeps the other one.
+        let (_, second) = create_webhook(
+            &state,
+            serde_json::json!({"name": "backup", "config": {"url": "https://hooks.example.com/y"}}),
+        )
+        .await;
+        let second = second["id"].as_i64().expect("an id") as i32;
+        state
+            .notification_routing_service
+            .update(
+                route.id,
+                UpdateNotificationRoute {
+                    provider_ids: Some(vec![first, second]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("route should be updated");
+        let (status, body) = delete(first).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        let after = state
+            .notification_routing_service
+            .get(route.id)
+            .await
+            .expect("route should load");
+        assert_eq!(after.provider_ids, vec![second]);
+
+        let (status, problem) = delete(first).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{problem}");
+        assert_eq!(problem["provider_id"], first);
+
+        test_db.cleanup_all_tables().await.ok();
+    }
+
+    /// #2109: route problems carry a problem type, never `""`.
+    #[tokio::test]
+    async fn route_problems_have_a_type() {
+        let (status, problem) = outcome::<StatusCode>(Err(notification_route_problem(
+            NotificationRouteError::RouteNotFound { route_id: 999_999 },
+        )))
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(problem["type"], NOTIFICATION_ROUTE_PROBLEM_TYPE);
+        assert!(problem.get("instance").is_none(), "{problem}");
+    }
+
     struct TestSetup {
         pub test_db: TestDatabase,
-        #[allow(dead_code)]
+        #[allow(dead_code)] // held so the container is stopped on drop
         pub mailpit_container: ContainerAsync<GenericImage>,
         pub mailpit_smtp_port: u16,
-        #[allow(dead_code)]
+        #[allow(dead_code)] // kept with the container it describes
         pub mailpit_web_port: u16,
         pub notification_state: Arc<NotificationState>,
     }
@@ -2637,6 +3878,7 @@ mod tests {
             let mailpit_container = GenericImage::new("axllent/mailpit", "latest")
                 .with_exposed_port(ContainerPort::Tcp(1025)) // SMTP port
                 .with_exposed_port(ContainerPort::Tcp(8025)) // Web UI port
+                .with_test_labels()
                 .start()
                 .await?;
 
@@ -2679,7 +3921,7 @@ mod tests {
                 async fn create_audit_log(
                     &self,
                     _operation: &dyn temps_core::AuditOperation,
-                ) -> Result<(), anyhow::Error> {
+                ) -> temps_core::AuditResult<()> {
                     Ok(())
                 }
             }
@@ -2737,7 +3979,7 @@ mod tests {
                 Ok(setup) => setup,
                 Err(error) => {
                     let message = format!("{error:#}");
-                    if temps_database::test_utils::is_container_runtime_unavailable(&message) {
+                    if temps_test_utils::is_container_runtime_unavailable(&message) {
                         eprintln!("Skipping Docker-dependent test: {message}");
                         return Ok(());
                     }
@@ -2928,12 +4170,12 @@ mod tests {
 
         let request_body = UpdateSlackProviderRequest {
             name: Some("Updated Slack Provider".to_string()),
-            config: SlackConfig {
+            config: Some(SlackConfig {
                 webhook_url: "https://hooks.slack.com/services/UPDATED/WEBHOOK/URL"
                     .to_string()
                     .into(),
                 channel: Some("#updated-channel".to_string()),
-            },
+            }),
             enabled: Some(false),
         };
 
@@ -2947,7 +4189,7 @@ mod tests {
             .body(Body::from(
                 serde_json::json!({
                     "name": request_body.name,
-                    "config": request_body.config.into_stored_value(),
+                    "config": request_body.config.map(|config| config.into_stored_value()),
                     "enabled": request_body.enabled,
                 })
                 .to_string(),
@@ -2967,7 +4209,7 @@ mod tests {
 
         let request_body = UpdateNotificationEmailProviderRequest {
             name: Some("Updated Email Provider".to_string()),
-            config: EmailConfig {
+            config: Some(EmailConfig {
                 smtp_host: "updated-smtp.example.com".to_string(),
                 smtp_port: 587,
                 username: "updated@example.com".to_string(),
@@ -2978,7 +4220,7 @@ mod tests {
                 tls_mode: TlsMode::Starttls,
                 starttls_required: true,
                 accept_invalid_certs: false,
-            },
+            }),
             enabled: Some(false),
         };
 
@@ -2992,7 +4234,7 @@ mod tests {
             .body(Body::from(
                 serde_json::json!({
                     "name": request_body.name,
-                    "config": request_body.config.into_stored_value(),
+                    "config": request_body.config.map(|config| config.into_stored_value()),
                     "enabled": request_body.enabled,
                 })
                 .to_string(),
@@ -3304,5 +4546,30 @@ mod tests {
         let stored = cloudflare.into_stored_value();
         assert_eq!(stored["api_token"], "real-cf-token");
         assert_eq!(stored["account_id"], "acct");
+
+        let webhook: WebhookConfig = serde_json::from_value(serde_json::json!({
+            "url": "https://hooks.example.com/incident",
+            "headers": {"Authorization": "Bearer real-hook-token"},
+        }))
+        .unwrap();
+        assert!(!format!("{webhook:?}").contains("real-hook-token"));
+        let stored = webhook.into_stored_value();
+        assert_eq!(stored["headers"]["Authorization"], "Bearer real-hook-token");
+        assert_eq!(stored["url"], "https://hooks.example.com/incident");
+        assert_eq!(stored["method"], "POST");
+        assert_eq!(stored["timeout_secs"], 30);
+    }
+
+    /// Webhook header values are where a webhook's credential goes, so the
+    /// spec flags them `x-temps-secret`: the assistant then has to pass a
+    /// `secret_ref:` handle and can never type a token into the chat.
+    #[test]
+    fn webhook_header_values_are_published_as_secrets() {
+        let spec = serde_json::to_value(NotificationProvidersApiDoc::openapi()).unwrap();
+        let headers = &spec["components"]["schemas"]["WebhookConfig"]["properties"]["headers"];
+        let values = &headers["additionalProperties"];
+        let flagged = values["x-temps-secret"] == true
+            || values["$ref"] == "#/components/schemas/SecretString";
+        assert!(flagged, "header values must be SecretString: {headers}");
     }
 }

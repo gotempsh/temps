@@ -1,6 +1,6 @@
 ---
 name: temps
-description: Manage, deploy, operate, and instrument applications with Temps. Use this skill whenever the user mentions Temps, `@temps-sdk/cli@0.1.38`, deploying or migrating an app to Temps, projects, environments, services, domains, backups, logs, monitoring, analytics, browser Performance Insights/Core Web Vitals, observability, error tracking, OpenTelemetry, tracing, session replay, or Temps Cloud. Also use it when preparing an application for production on Temps even if the user does not explicitly ask for the CLI. Route to focused references, proactively detect missing observability during create/link/deploy journeys, and use pinned `bunx` or `npx` CLI invocations with explicit target contexts.
+description: Install, manage, deploy, operate, and instrument applications with Temps. Use this skill whenever the user mentions Temps, installing or self-hosting Temps on this computer or a server, connecting an AI client to Temps over MCP, `@temps-sdk/cli`, deploying or migrating an app to Temps, projects, environments, services, domains, backups, edge rules (request blocking, redirects, bot challenges), logs, monitoring, analytics, browser Performance Insights/Core Web Vitals, observability, error tracking, OpenTelemetry, tracing, session replay, or Temps Cloud. Also use it when preparing an application for production on Temps even if the user does not explicitly ask for the CLI. Route to focused references, proactively detect missing observability during create/link/deploy journeys, and use the documented `bunx` or `npx` CLI invocations with explicit target contexts.
 ---
 
 # Temps
@@ -15,8 +15,8 @@ Python 3.9+ for the bundled read-only capability detector.
 
 ## Required workflow
 
-1. Classify the task: application preparation, deployment, platform operation,
-   observability, recovery, or diagnosis.
+1. Classify the task: installation, application preparation, deployment,
+   platform operation, observability, recovery, or diagnosis.
 2. Inspect before changing anything. Identify the current Temps context,
    target project/environment, and existing setup. For a named application,
    check the instance's curated app catalog before creating a repository,
@@ -24,7 +24,7 @@ Python 3.9+ for the bundled read-only capability detector.
    meets the request; inspect a repository framework only for source deployment.
 3. Read only the references named in the routing table below. Do not load the
    complete command index or unrelated observability pillars.
-4. For CLI work, use the pinned zero-install invocation and the safety contract
+4. For CLI work, use the zero-install invocation and the safety contract
    in [references/cli-runtime.md](references/cli-runtime.md).
 5. Before a state change, explain its target and effect. Ask for confirmation
    when the change is destructive, secret-bearing, or otherwise requires new
@@ -75,6 +75,8 @@ When the user opts in:
 
 | Intent | Read |
 |---|---|
+| Install or self-host Temps (this computer, an existing server, or a new one), or follow the temps.sh install prompt | [howtos/install-temps.md](howtos/install-temps.md) |
+| Connect Claude Code, Claude Desktop, Codex, Cursor or another AI client to a Temps instance | [howtos/install-temps.md](howtos/install-temps.md#connect-the-ai-client), then [references/commands/mcp.md](references/commands/mcp.md) |
 | Authenticate, select a server, or execute CLI operations | [references/cli-runtime.md](references/cli-runtime.md), then [references/commands/INDEX.md](references/commands/INDEX.md) |
 | Provision a catalog application such as Keycloak or Browserless, including a single-service template | [howtos/curated-services.md](howtos/curated-services.md) |
 | Create, link, deploy, or migrate an application | [howtos/deploy-application.md](howtos/deploy-application.md), [references/runtime-contract.md](references/runtime-contract.md) |
@@ -84,6 +86,8 @@ When the user opts in:
 | Copy an existing database into a managed service | [howtos/managed-services.md](howtos/managed-services.md#import-an-existing-database-into-a-managed-service) |
 | Configure, verify, or restore backups | [howtos/backup-recovery.md](howtos/backup-recovery.md) |
 | Diagnose an unhealthy deployment | [howtos/diagnose-deployment.md](howtos/diagnose-deployment.md) |
+| Act on a record handed off from the console (a prompt that begins "I am handing you something I am looking at in my Temps console."): connect, read the record it names, change nothing. Setup and fix prompts copied from the console follow the row for their task instead | [howtos/agent-handoff.md](howtos/agent-handoff.md) |
+| Block, allow, challenge, redirect or log requests by path, header, country, IP or bot class (edge rules) | [howtos/edge-rules.md](howtos/edge-rules.md), then [references/commands/edge-rules.md](references/commands/edge-rules.md) |
 | Automate Temps from CI | [howtos/ci-automation.md](howtos/ci-automation.md) |
 | Add or review observability end to end | [howtos/observability-onboarding.md](howtos/observability-onboarding.md), then one framework guide |
 | Add browser/product analytics | [references/observability/analytics.md](references/observability/analytics.md) |
@@ -104,14 +108,13 @@ Do not read a monolithic CLI manual. Open
 command-group file, and confirm uncertain syntax with runtime help:
 
 ```bash
-bunx @temps-sdk/cli@0.1.38 <group> <command> --help
+bunx @temps-sdk/cli@beta <group> <command> --help
 ```
 
-Use `npx @temps-sdk/cli@0.1.38` only when Bun is unavailable. Never omit the
-reviewed version and never assume a global `temps` binary exists.
+Use `npx @temps-sdk/cli@beta` only when Bun is unavailable. Keep the channel tag shown here and never assume a global `temps` binary exists.
 
 For Performance Insights, confirm `analytics performance --help` exists in the
-reviewed runtime before querying. If the current reviewed version predates that
+selected runtime before querying. If the current version predates that
 command, report the version gap instead of silently substituting OTel `metrics`
 or a traffic-only `analytics top devices` query.
 

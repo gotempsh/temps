@@ -33,6 +33,19 @@ pub(crate) struct DynamicPluginRouter {
     pub inner: Arc<RwLock<Router>>,
 }
 
+impl DynamicPluginRouter {
+    pub(crate) fn router(&self) -> Router {
+        let router_ref = self.inner.clone();
+        Router::new().fallback(move |request: Request| {
+            let router_ref = router_ref.clone();
+            async move {
+                let router = router_ref.read().await.clone();
+                router.oneshot(request).await.into_response()
+            }
+        })
+    }
+}
+
 /// External plugins plugin — discovers, manages, and proxies standalone
 /// binary plugins following the TempsPlugin lifecycle.
 pub struct ExternalPluginsPlugin {
@@ -57,6 +70,14 @@ impl TempsPlugin for ExternalPluginsPlugin {
         "external-plugins"
     }
 
+    fn required_services(&self) -> Vec<temps_core::plugin::RequiredService> {
+        use temps_core::plugin::RequiredService;
+        vec![
+            RequiredService::of::<sea_orm::DatabaseConnection>(),
+            RequiredService::of::<temps_core::DockerHandle>(),
+        ]
+    }
+
     fn register_services<'a>(
         &'a self,
         context: &'a ServiceRegistrationContext,
@@ -73,15 +94,12 @@ impl TempsPlugin for ExternalPluginsPlugin {
             // Discovery is deferred to a background task because the
             // per-plugin handshake timeout (default 30s) would otherwise
             // block the console API from coming up.
-            // A process with no Docker of its own (a hosted control plane)
-            // compiles plugins on a joined worker node. Registered by the
-            // deployments plugin, which runs earlier; absent where the node
-            // machinery is not part of the build.
-            let remote_builder =
-                context.get_service::<dyn temps_core::plugin_builder::RemotePluginBuilder>();
+            let ai_tools = Arc::new(temps_ai_api_tools::PluginToolsRegistry::default());
+            context.register_service(ai_tools.clone());
+            let config = self.config.clone();
             let service = Arc::new(
-                ExternalPluginsService::new_empty(self.config.clone(), queue, db)
-                    .with_remote_builder(remote_builder),
+                ExternalPluginsService::new_empty(config, queue, db)
+                    .with_ai_tools_registry(ai_tools),
             );
             service
                 .manager()
@@ -91,6 +109,32 @@ impl TempsPlugin for ExternalPluginsPlugin {
                 .manager()
                 .set_audit_service(context.require_service::<dyn temps_core::AuditLogger>())
                 .await;
+            // What attaching to a plugin that runs as a Temps service needs:
+            // this instance's encryption key, from which the secret each
+            // deployment was started with is derived again, and where this
+            // process runs, to reach those containers. Absent in an
+            // embedding that deploys nothing; adding a service as a plugin
+            // then says so.
+            match (
+                context.get_service::<temps_core::EncryptionService>(),
+                context.get_service::<temps_core::RuntimeContext>(),
+            ) {
+                (Some(encryption), Some(runtime)) => {
+                    let mut services = crate::service_runtime::ServiceRuntime::new(
+                        encryption,
+                        runtime.as_ref().clone(),
+                    );
+                    // Starts an environment that stopped for being idle. Only
+                    // a process that runs the proxy owns that lifecycle.
+                    if let Some(waker) = context.get_service::<dyn temps_core::OnDemandWaker>() {
+                        services = services.with_waker(waker);
+                    }
+                    service.manager().set_service_runtime(services).await;
+                }
+                _ => debug!(
+                    "No deployments in this process; plugins cannot be added from services here"
+                ),
+            }
             // Kick off discovery + start in the background. When it
             // completes, the shared proxy router is swapped in and
             // `/x/<plugin>/...` routes start working.
@@ -146,19 +190,7 @@ impl TempsPlugin for ExternalPluginsPlugin {
         // Build the listing + admin routes (/x/plugins, /x/plugins/reload)
         let listing_router = handler::configure_routes().with_state((*app_state).clone());
 
-        // Create a dynamic routing layer that reads the swappable proxy router
-        // on every request. When reload_plugins() swaps the inner Router, all
-        // subsequent requests are routed to the new plugins.
-        let router_ref = dynamic.inner.clone();
-        let dynamic_proxy = Router::new().fallback(move |request: Request| {
-            let router_ref = router_ref.clone();
-            async move {
-                let router = router_ref.read().await.clone();
-                router.oneshot(request).await.into_response()
-            }
-        });
-
-        let combined_router = listing_router.merge(dynamic_proxy);
+        let combined_router = listing_router.merge(dynamic.router());
 
         Some(PluginRoutes::new(combined_router))
     }
@@ -212,22 +244,55 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
+    /// The plugin router is merged into the `/api` router as a catch-all
+    /// fallback, so an unknown API path with no plugin behind it must be
+    /// the route-not-found problem, not an empty 404.
+    #[tokio::test]
+    async fn unknown_api_paths_are_a_route_not_found_problem() {
+        let dynamic = DynamicPluginRouter {
+            inner: Arc::new(RwLock::new(ExternalPluginsService::empty_proxy_router())),
+        };
+        let app = Router::new().nest("/api", dynamic.router());
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/definitely-not-a-route")
+                    .body(axum::body::Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("router answers");
+
+        assert_eq!(response.status(), axum::http::StatusCode::NOT_FOUND);
+        assert_eq!(
+            response.headers()[axum::http::header::CONTENT_TYPE],
+            "application/problem+json"
+        );
+        let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .expect("body");
+        let problem: serde_json::Value = serde_json::from_slice(&body).expect("problem JSON");
+        assert_eq!(
+            problem["type"],
+            temps_core::api_problems::ROUTE_NOT_FOUND_PROBLEM_TYPE
+        );
+        assert!(problem["detail"]
+            .as_str()
+            .expect("detail")
+            .contains("/api/definitely-not-a-route"));
+    }
+
     #[test]
     fn test_plugin_name() {
-        let config = ExternalPluginConfig::new(
-            PathBuf::from("/tmp/test"),
-            "postgres://localhost/test".to_string(),
-        );
+        let config = ExternalPluginConfig::new(PathBuf::from("/tmp/test"));
         let plugin = ExternalPluginsPlugin::new(config);
         assert_eq!(plugin.name(), "external-plugins");
     }
 
     #[test]
     fn test_plugin_openapi_schema() {
-        let config = ExternalPluginConfig::new(
-            PathBuf::from("/tmp/test"),
-            "postgres://localhost/test".to_string(),
-        );
+        let config = ExternalPluginConfig::new(PathBuf::from("/tmp/test"));
         let plugin = ExternalPluginsPlugin::new(config);
         let schema = plugin.openapi_schema();
         assert!(schema.is_some());

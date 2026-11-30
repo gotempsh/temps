@@ -20,6 +20,8 @@ Browse the data inside a service (tables, collections, keys, objects) — read-o
 
 Show what a service supports and how its containers nest
 
+**Usage:** `data info <service> [options]`
+
 **Options:**
 
 | Flag | Description | Default | Required |
@@ -29,6 +31,8 @@ Show what a service supports and how its containers nest
 ### `data containers` (alias: `databases`)
 
 List top-level containers (databases, or buckets for S3)
+
+**Usage:** `data containers <service> [options]`
 
 **Options:**
 
@@ -41,17 +45,22 @@ List top-level containers (databases, or buckets for S3)
 
 List tables, collections, keys or objects in a container
 
+**Usage:** `data tables <service> [options]`
+
 **Options:**
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `--path <path>` | Container path, slash-separated (e.g. mydb/public) | - | Yes |
 | `--limit <n>` | Maximum entities to return (default: 100) | - | No |
+| `--next-token <token>` | Continue from the next_token of a previous page | - | No |
 | `--json` | Output in JSON format | - | No |
 
 ### `data schema` (alias: `columns`)
 
 Show an entity's columns, types and row count
+
+**Usage:** `data schema <service> <entity> [options]`
 
 **Options:**
 
@@ -63,6 +72,8 @@ Show an entity's columns, types and row count
 ### `data rows` (alias: `select`)
 
 Read rows from an entity
+
+**Usage:** `data rows <service> <entity> [options]`
 
 **Options:**
 

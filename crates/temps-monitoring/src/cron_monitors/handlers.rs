@@ -7,7 +7,7 @@ use axum::{
     routing::get,
     Json, Router,
 };
-use temps_auth::{permission_guard, project_access_guard, project_scope_guard, RequireAuth};
+use temps_authz::{permission_guard, project_access_guard, project_scope_guard, RequireAuth};
 use temps_core::{
     problemdetails::{self, Problem},
     AuditContext, AuditOperation, RequestMetadata,
@@ -23,11 +23,11 @@ pub struct CronMonitorsState {
 impl From<CronMonitorError> for Problem {
     fn from(error: CronMonitorError) -> Self {
         let status = match &error {
-            CronMonitorError::Invalid(_) => StatusCode::BAD_REQUEST,
+            CronMonitorError::Invalid { .. } => StatusCode::BAD_REQUEST,
             CronMonitorError::NotFound { .. } | CronMonitorError::ScopeNotFound { .. } => {
                 StatusCode::NOT_FOUND
             }
-            CronMonitorError::Conflict => StatusCode::CONFLICT,
+            CronMonitorError::Conflict { .. } => StatusCode::CONFLICT,
             CronMonitorError::Limit => StatusCode::TOO_MANY_REQUESTS,
             CronMonitorError::Database(_)
             | CronMonitorError::StoredConfiguration { .. }
@@ -40,7 +40,12 @@ impl From<CronMonitorError> for Problem {
             CronMonitorError::Database(_) | CronMonitorError::Alarm(_) => {
                 "Cron monitor operation failed; check the server logs for details".into()
             }
-            _ => error.to_string(),
+            CronMonitorError::Invalid { .. }
+            | CronMonitorError::Limit
+            | CronMonitorError::NotFound { .. }
+            | CronMonitorError::Conflict { .. }
+            | CronMonitorError::ScopeNotFound { .. }
+            | CronMonitorError::StoredConfiguration { .. } => error.to_string(),
         };
         problemdetails::new(status)
             .with_title("Cron monitor operation failed")
@@ -72,8 +77,8 @@ impl AuditOperation for CronAudit {
     fn user_agent(&self) -> &str {
         &self.context.user_agent
     }
-    fn serialize(&self) -> anyhow::Result<String> {
-        Ok(serde_json::to_string(self)?)
+    fn serialize(&self) -> temps_core::AuditResult<String> {
+        temps_core::serialize_audit_operation(self)
     }
 }
 async fn audit(
@@ -99,6 +104,11 @@ async fn audit(
     }
 }
 
+/// List a project's cron monitors.
+///
+/// Cron monitors are governed by the environments permissions: reading needs
+/// `environments:read`, changing them `environments:write`. The `crons:*`
+/// permissions govern deployment cron jobs, not these monitors.
 #[utoipa::path(get,path="/projects/{project_id}/cron-monitors",tag="Cron Monitors",operation_id="listCronMonitors",params(("project_id"=i32,Path,description="Project ID"),CronMonitorQuery),
 responses((status=200,description="Success",body=CronMonitorList),(status=400,description="Invalid configuration"),(status=401,description="Unauthorized"),(status=403,description="Forbidden"),(status=404,description="Not found"),(status=409,description="Already exists"),(status=429,description="Monitor limit reached"),(status=500,description="Internal error")),security(("bearer_auth"=[])))]
 pub async fn list(
@@ -121,6 +131,7 @@ pub async fn list(
     Ok(Json(result))
 }
 
+/// Create a cron monitor. Requires `environments:write` (see `listCronMonitors`).
 #[utoipa::path(post,path="/projects/{project_id}/cron-monitors",tag="Cron Monitors",operation_id="createCronMonitor",params(("project_id"=i32,Path,description="Project ID")),
 request_body=CreateCronMonitor,
 responses((status=201,description="Success",body=CronMonitorView),(status=400,description="Invalid configuration"),(status=401,description="Unauthorized"),(status=403,description="Forbidden"),(status=404,description="Not found"),(status=409,description="Already exists"),(status=429,description="Monitor limit reached"),(status=500,description="Internal error")),security(("bearer_auth"=[])))]
@@ -147,6 +158,7 @@ pub async fn create(
     Ok((StatusCode::CREATED, Json(result)))
 }
 
+/// Get one cron monitor. Requires `environments:read` (see `listCronMonitors`).
 #[utoipa::path(get,path="/projects/{project_id}/cron-monitors/{monitor_id}",tag="Cron Monitors",operation_id="getCronMonitor",params(("project_id"=i32,Path,description="Project ID"),("monitor_id"=i32,Path,description="Monitor ID")),
 responses((status=200,description="Success",body=CronMonitorView),(status=400,description="Invalid configuration"),(status=401,description="Unauthorized"),(status=403,description="Forbidden"),(status=404,description="Not found"),(status=409,description="Already exists"),(status=429,description="Monitor limit reached"),(status=500,description="Internal error")),security(("bearer_auth"=[])))]
 pub async fn get_one(
@@ -161,6 +173,8 @@ pub async fn get_one(
     Ok(Json(result))
 }
 
+/// Change a cron monitor. The `config` fields given replace the stored ones and
+/// the omitted ones are kept. Requires `environments:write` (see `listCronMonitors`).
 #[utoipa::path(patch,path="/projects/{project_id}/cron-monitors/{monitor_id}",tag="Cron Monitors",operation_id="updateCronMonitor",params(("project_id"=i32,Path,description="Project ID"),("monitor_id"=i32,Path,description="Monitor ID")),
 request_body=UpdateCronMonitor,
 responses((status=200,description="Success",body=CronMonitorView),(status=400,description="Invalid configuration"),(status=401,description="Unauthorized"),(status=403,description="Forbidden"),(status=404,description="Not found"),(status=409,description="Already exists"),(status=429,description="Monitor limit reached"),(status=500,description="Internal error")),security(("bearer_auth"=[])))]
@@ -190,6 +204,7 @@ pub async fn update(
     Ok(Json(result))
 }
 
+/// Delete a cron monitor. Requires `environments:write` (see `listCronMonitors`).
 #[utoipa::path(delete,path="/projects/{project_id}/cron-monitors/{monitor_id}",tag="Cron Monitors",operation_id="deleteCronMonitor",params(("project_id"=i32,Path,description="Project ID"),("monitor_id"=i32,Path,description="Monitor ID")),
 responses((status=204,description="Success"),(status=400,description="Invalid configuration"),(status=401,description="Unauthorized"),(status=403,description="Forbidden"),(status=404,description="Not found"),(status=409,description="Already exists"),(status=429,description="Monitor limit reached"),(status=500,description="Internal error")),security(("bearer_auth"=[])))]
 pub async fn delete(
@@ -217,6 +232,7 @@ pub async fn delete(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// List a cron monitor's runs. Requires `environments:read` (see `listCronMonitors`).
 #[utoipa::path(get,path="/projects/{project_id}/cron-monitors/{monitor_id}/runs",tag="Cron Monitors",operation_id="listCronMonitorRuns",params(("project_id"=i32,Path,description="Project ID"),("monitor_id"=i32,Path,description="Monitor ID"),CronMonitorQuery),
 responses((status=200,description="Success",body=CronMonitorRunList),(status=400,description="Invalid configuration"),(status=401,description="Unauthorized"),(status=403,description="Forbidden"),(status=404,description="Not found"),(status=409,description="Already exists"),(status=429,description="Monitor limit reached"),(status=500,description="Internal error")),security(("bearer_auth"=[])))]
 pub async fn runs(
@@ -266,6 +282,7 @@ pub fn routes() -> Router<Arc<CronMonitorsState>> {
         CronMonitorRunList,
         CronMonitorRun,
         MonitorConfig,
+        MonitorConfigPatch,
         MonitorSchedule
     ))
 )]
@@ -277,6 +294,74 @@ mod tests {
     use axum::{body::Body, http::Request};
     use sea_orm::{DatabaseBackend, MockDatabase};
     use tower::ServiceExt;
+    #[test]
+    fn caller_facing_errors_keep_their_status_and_message() {
+        for (error, status, expected) in [
+            (
+                CronMonitorError::Invalid {
+                    reason: "schedule is empty".into(),
+                },
+                StatusCode::BAD_REQUEST,
+                "Invalid cron monitor: schedule is empty",
+            ),
+            (
+                CronMonitorError::Limit,
+                StatusCode::TOO_MANY_REQUESTS,
+                "Cron monitor limit reached",
+            ),
+            (
+                CronMonitorError::NotFound {
+                    project_id: 3,
+                    monitor_id: 9,
+                },
+                StatusCode::NOT_FOUND,
+                "Cron monitor 9 was not found in project 3",
+            ),
+            (
+                CronMonitorError::Conflict {
+                    slug: "nightly".into(),
+                    project_id: 3,
+                    environment_id: Some(5),
+                },
+                StatusCode::CONFLICT,
+                "Cron monitor 'nightly' already exists in project 3 for environment 5",
+            ),
+            (
+                CronMonitorError::Conflict {
+                    slug: "nightly".into(),
+                    project_id: 3,
+                    environment_id: None,
+                },
+                StatusCode::CONFLICT,
+                "Cron monitor 'nightly' already exists in project 3 with no environment",
+            ),
+            (
+                CronMonitorError::ScopeNotFound {
+                    project_id: 3,
+                    environment_id: Some(5),
+                },
+                StatusCode::NOT_FOUND,
+                "Environment 5 not found in project 3",
+            ),
+            (
+                CronMonitorError::ScopeNotFound {
+                    project_id: 3,
+                    environment_id: None,
+                },
+                StatusCode::NOT_FOUND,
+                "Project 3 not found",
+            ),
+            (
+                CronMonitorError::StoredConfiguration { monitor_id: 9 },
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Stored cron monitor 9 has invalid configuration",
+            ),
+        ] {
+            let problem = Problem::from(error);
+            assert_eq!(problem.status_code, status);
+            assert_eq!(problem.body["detail"].as_str(), Some(expected));
+        }
+    }
     #[tokio::test]
     async fn storage_and_alarm_causes_do_not_escape_http_problems() {
         use axum::response::IntoResponse;
@@ -298,7 +383,7 @@ mod tests {
             assert!(!detail.contains("synthetic internal"));
         }
     }
-    fn session(role: temps_auth::Role) -> temps_auth::AuthContext {
+    fn session(role: temps_authz::Role) -> temps_authz::AuthContext {
         let user = temps_entities::users::Model {
             id: 1,
             name: "Test".into(),
@@ -319,13 +404,13 @@ mod tests {
             created_at: Utc::now(),
             updated_at: Utc::now(),
         };
-        temps_auth::AuthContext::new_session(user, role)
+        temps_authz::AuthContext::new_session(user, role)
     }
 
     struct NoAudit;
     #[async_trait::async_trait]
     impl temps_core::AuditLogger for NoAudit {
-        async fn create_audit_log(&self, _: &dyn AuditOperation) -> anyhow::Result<()> {
+        async fn create_audit_log(&self, _: &dyn AuditOperation) -> temps_core::AuditResult<()> {
             Ok(())
         }
     }
@@ -340,7 +425,7 @@ mod tests {
             Ok(false)
         }
     }
-    async fn call(auth: Option<temps_auth::AuthContext>, method: &str, uri: &str) -> StatusCode {
+    async fn call(auth: Option<temps_authz::AuthContext>, method: &str, uri: &str) -> StatusCode {
         let db = Arc::new(MockDatabase::new(DatabaseBackend::Postgres).into_connection());
         let state = Arc::new(CronMonitorsState {
             service: Arc::new(CronMonitorService::new(db.clone())),
@@ -400,17 +485,17 @@ mod tests {
                 "{method} {uri}"
             );
             assert_eq!(
-                call(Some(session(temps_auth::Role::Reader)), method, uri).await,
+                call(Some(session(temps_authz::Role::Reader)), method, uri).await,
                 StatusCode::FORBIDDEN,
                 "{method} {uri}"
             );
             assert_eq!(
-                call(Some(session(temps_auth::Role::User)), method, uri).await,
+                call(Some(session(temps_authz::Role::User)), method, uri).await,
                 StatusCode::FORBIDDEN,
                 "project membership: {method} {uri}"
             );
         }
-        let auth = temps_auth::AuthContext::new_deployment_token(
+        let auth = temps_authz::AuthContext::new_deployment_token(
             2,
             None,
             None,

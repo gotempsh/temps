@@ -18,6 +18,7 @@ import {
   hubOptionValue,
   hubTargetFromOption,
   linksNeedingAttention,
+  meshTurnOff,
   joinUrlIsHttps,
   joinUrlReachableFromOutside,
   meshProblems,
@@ -70,6 +71,8 @@ function mesh(
     control_plane: null,
     can_enable: true,
     enable_blocker: null,
+    can_disable: false,
+    disable_blocker: null,
     enable_command: 'temps network setup-multi-node --wireguard',
     join_url: null,
     handshake_error: null,
@@ -102,10 +105,10 @@ describe('join URL', () => {
 describe('join command', () => {
   test('asks for the address that matches the join path', () => {
     expect(joinCommand('https://t.example.com', 'tok', 'internet')).toBe(
-      'temps join https://t.example.com tok --private-address <worker-public-ip>'
+      'sudo -H /root/.temps/bin/temps join https://t.example.com tok --private-address <worker-public-ip>'
     )
     expect(joinCommand('https://t.example.com', null, 'private')).toBe(
-      'temps join https://t.example.com <join-token> --private-address <worker-private-ip>'
+      'sudo -H /root/.temps/bin/temps join https://t.example.com <join-token> --private-address <worker-private-ip>'
     )
   })
 })
@@ -119,10 +122,10 @@ describe('outbound join', () => {
 
   test('needs no worker address', () => {
     expect(outboundJoinCommand('https://t.example.com', 'tok')).toBe(
-      'temps join https://t.example.com tok'
+      'sudo -H /root/.temps/bin/temps join https://t.example.com tok'
     )
     expect(outboundJoinCommand('https://t.example.com', null)).toBe(
-      'temps join https://t.example.com <join-token>'
+      'sudo -H /root/.temps/bin/temps join https://t.example.com <join-token>'
     )
   })
 
@@ -516,8 +519,8 @@ describe('pairing expiry', () => {
 describe('SSH enrollment steps', () => {
   test('match the steps the server reports, in order', () => {
     // The `progress.step(...)` calls in
-    // crates/temps-deployments/src/services/node_ssh.rs (`enroll`) and
-    // the heartbeat wait in crates/temps-deployments/src/services/node_ssh_enrollment.rs.
+    // crates/temps-nodes/src/services/node_ssh.rs (`enroll`) and
+    // the heartbeat wait in crates/temps-nodes/src/services/node_ssh_enrollment.rs.
     // Update both sides together: an unknown step shows no progress.
     expect(SSH_ENROLLMENT_STEPS).toEqual([
       'connecting',
@@ -551,5 +554,31 @@ describe('controlPlaneMeshPort', () => {
     expect(controlPlaneMeshPort(mesh('203.0.113.10'))).toBe(51820)
     expect(controlPlaneMeshPort(mesh('203.0.113.10:0'))).toBe(51820)
     expect(controlPlaneMeshPort(mesh('203.0.113.10:70000'))).toBe(51820)
+  })
+})
+
+describe('meshTurnOff', () => {
+  test('an off mesh has nothing to turn off', () => {
+    expect(meshTurnOff(mesh())).toEqual({ kind: 'off' })
+  })
+
+  test('a mesh nothing depends on can be turned off', () => {
+    expect(meshTurnOff(mesh({ state: 'ready', can_disable: true }))).toEqual({
+      kind: 'available',
+    })
+  })
+
+  test('a mesh in use carries the server reason', () => {
+    const reason = '2 nodes are on the mesh (worker-a, worker-b).'
+    expect(
+      meshTurnOff(
+        mesh({ state: 'ready', can_disable: false, disable_blocker: reason })
+      )
+    ).toEqual({ kind: 'blocked', reason })
+  })
+
+  test('a refusal without a reason still says it is refused', () => {
+    const state = meshTurnOff(mesh({ state: 'starting', can_disable: false }))
+    expect(state.kind).toBe('blocked')
   })
 })

@@ -8,6 +8,7 @@ import {
   describeConnection,
   describePairing,
   hubTargetFor,
+  indentCommand,
   joinCommand,
   linksNeedingAttention,
   meshDoctorFindings,
@@ -118,6 +119,10 @@ function makeMesh(overrides: Partial<WireguardMeshStatusResponse> = {}): Wiregua
     state: 'disabled',
     reason: null,
     cidr: null,
+    ca_rotation_required: false,
+    can_disable: false,
+    disable_blocker: null,
+    pool_cidr: '10.201.0.0/24',
     listen_port: 51820,
     control_plane: null,
     can_enable: true,
@@ -131,6 +136,20 @@ function makeMesh(overrides: Partial<WireguardMeshStatusResponse> = {}): Wiregua
     ...overrides,
   }
 }
+
+describe('indentCommand', () => {
+  test('indents every line of a multi-line server command and keeps its leading space', () => {
+    const command =
+      " (set -o pipefail; curl -fsSL https://temps.sh/install.sh | sudo -H bash -s -- v1.2.3) && \\\n" +
+      "printf '%s\\n' 'tpair1.x' | sudo -H /root/.temps/bin/temps join --pair - && \\\n" +
+      'sudo -H /root/.temps/bin/temps agent service install'
+    const lines = indentCommand(command, '    ').split('\n')
+    expect(lines).toHaveLength(3)
+    expect(lines[0]).toStartWith('     (set -o pipefail;')
+    expect(lines[1]).toStartWith("    printf '%s")
+    expect(lines[2]).toBe('    sudo -H /root/.temps/bin/temps agent service install')
+  })
+})
 
 describe('joinCommand', () => {
   test('points a node at the configured external URL', () => {
@@ -335,5 +354,19 @@ describe('mesh links', () => {
       []
     )
     expect(findings.find((finding) => finding.label === 'Hub')?.status).toBe('info')
+  })
+})
+
+describe('nodes mesh disable', () => {
+  test('is registered with a confirmation bypass and JSON output', async () => {
+    const { createProgram } = await import('../../cli.js')
+    const program = await createProgram()
+    const mesh = program.commands
+      .find((command) => command.name() === 'nodes')
+      ?.commands.find((command) => command.name() === 'mesh')
+    const disable = mesh?.commands.find((command) => command.name() === 'disable')
+    expect(disable).toBeDefined()
+    expect(disable?.options.map((option) => option.long).sort()).toEqual(['--json', '--yes'])
+    expect(disable?.description()).toContain('Refused, with the reason')
   })
 })

@@ -34,7 +34,8 @@ pub struct CreateProjectGroupRequest {
     pub slug: Option<String>,
     pub description: Option<String>,
     /// Projects to place in the group right away, in display order. A
-    /// project that is already in another group is moved.
+    /// project that is already in another group is refused with a 409 naming
+    /// that group, unless the request passes `?move=true`, which moves it.
     #[serde(default)]
     pub project_ids: Vec<i32>,
 }
@@ -94,6 +95,17 @@ pub(crate) struct LockedFollowers {
     pub(crate) followers: Vec<projects::Model>,
 }
 
+/// What to do with a project that is already in another group when it is
+/// placed in this one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExistingMembership {
+    /// Move it, dropping the routes of its old group that involve it.
+    Move,
+    /// Refuse with [`ProjectGroupError::AlreadyInGroup`]; the API default, so
+    /// a client managing two groups is told instead of seeing one drift.
+    Refuse,
+}
+
 /// What a set of projects is in right now, and what leaving it would drop.
 struct LeavingState {
     /// `project_id -> group_id` for every listed project that has a
@@ -103,6 +115,35 @@ struct LeavingState {
     /// the destination group leave their current group.
     dropped_routes: Vec<project_group_routes::Model>,
 }
+
+/// Re-checks the caller's access to projects that joined a group after the
+/// caller's access to its members was checked.
+///
+/// Concurrent placements into one group each see the other's project as a
+/// late joiner. A caller that may manage that project anyway (an admin, or a
+/// user with access to every member) must not be refused for it, so the
+/// placement asks this instead of failing outright.
+///
+/// It is called with no transaction open and no lock held, so it may use
+/// the database (an access checker usually does): asking it under the group
+/// lock would hold that lock while waiting for a second pooled connection.
+#[async_trait::async_trait]
+pub trait LateMemberAuthorizer: Send + Sync {
+    /// The projects among `project_ids` the caller may not manage; empty
+    /// when it may manage all of them. A check that cannot complete is an
+    /// error ([`ProjectGroupError::LateMemberCheckFailed`]), not a denial.
+    async fn unauthorized(
+        &self,
+        group_id: i32,
+        project_ids: &[i32],
+    ) -> Result<Vec<i32>, ProjectGroupError>;
+}
+
+/// How many times a placement re-checks projects that joined the destination
+/// group while it was being authorized before it gives up with
+/// [`ProjectGroupError::MembersChanged`]. Each round needs another placement
+/// to land in the same group in the window between the check and the lock.
+const LATE_MEMBER_RECHECKS: usize = 3;
 
 /// # Lock order
 ///
@@ -400,7 +441,7 @@ impl ProjectGroupService {
             .await
             .map_err(ProjectGroupError::db("counting project groups"))?;
         let groups = paginator
-            .fetch_page(page - 1)
+            .fetch_page(temps_core::config::page_index(page))
             .await
             .map_err(ProjectGroupError::db(format!(
                 "listing project groups page {page}"
@@ -479,7 +520,10 @@ impl ProjectGroupService {
         &self,
         req: CreateProjectGroupRequest,
     ) -> Result<ProjectGroupWithMembers, ProjectGroupError> {
-        Ok(self.create_group_checked(req, None).await?.0)
+        Ok(self
+            .create_group_checked(req, None, ExistingMembership::Move)
+            .await?
+            .0)
     }
 
     /// Like [`Self::create_group`], for callers that authorized the routes a
@@ -494,6 +538,7 @@ impl ProjectGroupService {
         &self,
         req: CreateProjectGroupRequest,
         authorized_route_ids: Option<&HashSet<i32>>,
+        existing: ExistingMembership,
     ) -> Result<(ProjectGroupWithMembers, Vec<project_group_routes::Model>), ProjectGroupError>
     {
         let name = Self::validate_name(&req.name)?;
@@ -533,6 +578,14 @@ impl ProjectGroupService {
                 current_group,
                 dropped_routes,
             } = Self::leaving_state(&txn, &project_ids, None, true).await?;
+            if existing == ExistingMembership::Refuse {
+                if let Some((&project_id, &group_id)) = project_ids
+                    .iter()
+                    .find_map(|id| current_group.get_key_value(id))
+                {
+                    return Err(Self::already_in_group(&txn, project_id, group_id).await);
+                }
+            }
             Self::ensure_routes_authorized(&dropped_routes, authorized_route_ids)?;
             let now = Utc::now();
             let group = project_groups::ActiveModel {
@@ -924,6 +977,10 @@ impl ProjectGroupService {
     /// Takes no project or membership row locks, so it can follow step 1 of
     /// a transaction that took it (the placement) or stand alone (the
     /// writers that do not move projects); either way the order holds.
+    ///
+    /// It never calls out while holding the lock; a placement that may
+    /// re-check late members does so after this transaction has ended
+    /// ([`Self::add_project_reauthorizing`]).
     pub(crate) async fn lock_group_members<C: ConnectionTrait>(
         conn: &C,
         group_id: i32,
@@ -1074,13 +1131,32 @@ impl ProjectGroupService {
     /// Moving a project out of a group deletes that group's routes involving
     /// it; callers that expose this to users must authorize those routes
     /// first and use [`Self::add_project_checked`].
+    /// [`ProjectGroupError::AlreadyInGroup`] for `project_id` in `group_id`,
+    /// with the group's name (or `?` when it cannot be read: the conflict is
+    /// the answer either way).
+    async fn already_in_group<C: ConnectionTrait>(
+        db: &C,
+        project_id: i32,
+        group_id: i32,
+    ) -> ProjectGroupError {
+        let group_name = match project_groups::Entity::find_by_id(group_id).one(db).await {
+            Ok(Some(group)) => group.name,
+            Ok(None) | Err(_) => "?".to_string(),
+        };
+        ProjectGroupError::AlreadyInGroup {
+            project_id,
+            group_id,
+            group_name,
+        }
+    }
+
     pub async fn add_project(
         &self,
         group_id: i32,
         project_id: i32,
     ) -> Result<Option<i32>, ProjectGroupError> {
         Ok(self
-            .place_project(group_id, project_id, None, None)
+            .place_project(group_id, project_id, None, None, ExistingMembership::Move)
             .await?
             .previous_group_id)
     }
@@ -1109,8 +1185,71 @@ impl ProjectGroupService {
             project_id,
             Some(authorized_route_ids),
             Some(authorized_member_ids),
+            ExistingMembership::Move,
         )
         .await
+    }
+
+    /// [`Self::add_project_checked`] that asks `late_members` about a member
+    /// that joined since the check instead of failing outright, so
+    /// concurrent placements into one group by a caller that may manage all
+    /// of them succeed. Only a late member `late_members` refuses fails with
+    /// [`ProjectGroupError::MembersChanged`].
+    ///
+    /// The placement that found late members has already rolled back (and
+    /// released the group lock) when `late_members` is asked, so the check
+    /// can use the database. The ones it allows join the authorized set and
+    /// the placement runs again under a fresh lock, at most
+    /// [`LATE_MEMBER_RECHECKS`] times.
+    pub async fn add_project_reauthorizing(
+        &self,
+        group_id: i32,
+        project_id: i32,
+        authorized_route_ids: &HashSet<i32>,
+        authorized_member_ids: &HashSet<i32>,
+        late_members: &dyn LateMemberAuthorizer,
+        existing: ExistingMembership,
+    ) -> Result<ProjectPlacement, ProjectGroupError> {
+        let mut authorized = authorized_member_ids.clone();
+        let mut rechecks = 0;
+        loop {
+            let late = match self
+                .place_project(
+                    group_id,
+                    project_id,
+                    Some(authorized_route_ids),
+                    Some(&authorized),
+                    existing,
+                )
+                .await
+            {
+                Err(ProjectGroupError::MembersChanged { project_ids, .. })
+                    if rechecks < LATE_MEMBER_RECHECKS =>
+                {
+                    project_ids
+                }
+                other => return other,
+            };
+            rechecks += 1;
+            let mut denied = late_members.unauthorized(group_id, &late).await?;
+            if !denied.is_empty() {
+                denied.sort_unstable();
+                denied.dedup();
+                return Err(ProjectGroupError::MembersChanged {
+                    group_id,
+                    project_ids: denied,
+                });
+            }
+            tracing::debug!(
+                group_id,
+                project_id,
+                project_ids = ?late,
+                rechecks,
+                "project groups: projects that joined during the placement were re-authorized; \
+                 placing again"
+            );
+            authorized.extend(late);
+        }
     }
 
     async fn place_project(
@@ -1119,6 +1258,7 @@ impl ProjectGroupService {
         project_id: i32,
         authorized_route_ids: Option<&HashSet<i32>>,
         authorized_member_ids: Option<&HashSet<i32>>,
+        existing: ExistingMembership,
     ) -> Result<ProjectPlacement, ProjectGroupError> {
         let txn = self
             .db
@@ -1178,6 +1318,9 @@ impl ProjectGroupService {
                         dropped_routes: Vec::new(),
                     });
                 }
+            }
+            if let (Some(m), ExistingMembership::Refuse) = (&previous, existing) {
+                return Err(Self::already_in_group(&txn, project_id, m.group_id).await);
             }
             let dropped_routes = match previous {
                 Some(ref m) => Self::routes_of_member(&txn, m.group_id, project_id).await?,
@@ -1631,7 +1774,7 @@ mod tests {
     // -----------------------------------------------------------------
 
     use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
-    use temps_database::test_utils::TestDatabase;
+    use temps_test_utils::TestDatabase;
 
     async fn try_test_db() -> Option<TestDatabase> {
         match TestDatabase::with_migrations().await {
@@ -1763,6 +1906,100 @@ mod tests {
         );
         let membership = svc.group_for_project(9201).await.unwrap().unwrap();
         assert_eq!(membership.group.id, b.group.id);
+    }
+
+    /// #2105: placing a project that is already in another group is refused,
+    /// naming that group, unless the caller opts into the move.
+    #[tokio::test]
+    async fn placing_a_project_of_another_group_is_refused_unless_moving() {
+        let Some(db) = try_test_db().await else {
+            return;
+        };
+        let conn = db.connection_arc();
+        insert_project(conn.as_ref(), 9261, "web").await;
+        let svc = ProjectGroupService::new(conn);
+        let a = svc
+            .create_group(create_req("Platform", vec![9261]))
+            .await
+            .unwrap();
+
+        let refused = svc
+            .create_group_checked(
+                create_req("Zeta", vec![9261]),
+                Some(&HashSet::new()),
+                ExistingMembership::Refuse,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                &refused,
+                ProjectGroupError::AlreadyInGroup { project_id: 9261, group_id, group_name }
+                    if *group_id == a.group.id && group_name == "Platform"
+            ),
+            "{refused:?}"
+        );
+        assert!(refused.to_string().contains("move=true"), "{refused}");
+        // Nothing was created and the project stayed put.
+        assert!(matches!(
+            svc.get_group_by_slug("zeta").await,
+            Err(ProjectGroupError::SlugNotFound { .. })
+        ));
+        assert_eq!(ids(&svc.get_group(a.group.id).await.unwrap()), vec![9261]);
+
+        let b = svc.create_group(create_req("Zeta", vec![])).await.unwrap();
+        let allow = FixedLateMembers::new(true);
+        let refused = svc
+            .add_project_reauthorizing(
+                b.group.id,
+                9261,
+                &HashSet::new(),
+                &HashSet::new(),
+                &allow,
+                ExistingMembership::Refuse,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                refused,
+                ProjectGroupError::AlreadyInGroup {
+                    project_id: 9261,
+                    ..
+                }
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(ids(&svc.get_group(a.group.id).await.unwrap()), vec![9261]);
+
+        // Placing it where it already is stays a no-op, not a conflict.
+        let same = svc
+            .add_project_reauthorizing(
+                a.group.id,
+                9261,
+                &HashSet::new(),
+                &HashSet::from([9261]),
+                &allow,
+                ExistingMembership::Refuse,
+            )
+            .await
+            .unwrap();
+        assert_eq!(same.previous_group_id, Some(a.group.id));
+
+        // Opting in moves it.
+        let moved = svc
+            .add_project_reauthorizing(
+                b.group.id,
+                9261,
+                &HashSet::new(),
+                &HashSet::new(),
+                &allow,
+                ExistingMembership::Move,
+            )
+            .await
+            .unwrap();
+        assert_eq!(moved.previous_group_id, Some(a.group.id));
+        assert!(svc.get_group(a.group.id).await.unwrap().members.is_empty());
     }
 
     #[tokio::test]
@@ -2466,7 +2703,11 @@ mod tests {
         let (svc, conn, old, [a, _b, _c], [ab, ca]) = grouped_with_routes(&db, 9751).await;
 
         let err = svc
-            .create_group_checked(create_req("Fresh", vec![a]), Some(&HashSet::new()))
+            .create_group_checked(
+                create_req("Fresh", vec![a]),
+                Some(&HashSet::new()),
+                ExistingMembership::Move,
+            )
             .await
             .unwrap_err();
         assert!(matches!(err, ProjectGroupError::RouteSetChanged { .. }));
@@ -2479,7 +2720,11 @@ mod tests {
 
         let authorized: HashSet<i32> = [ab, ca].into_iter().collect();
         let (created, dropped) = svc
-            .create_group_checked(create_req("Fresh", vec![a]), Some(&authorized))
+            .create_group_checked(
+                create_req("Fresh", vec![a]),
+                Some(&authorized),
+                ExistingMembership::Move,
+            )
             .await
             .unwrap();
         assert_eq!(ids(&created), vec![a]);
@@ -2543,6 +2788,292 @@ mod tests {
             Ok(Err(e)) => panic!("task failed: {e}"),
             Err(_) => panic!("task still blocked 20s after the other transaction committed"),
         }
+    }
+
+    /// Answers every late-member check the same way and records the asks.
+    struct FixedLateMembers {
+        allow: bool,
+        asked: std::sync::Mutex<Vec<Vec<i32>>>,
+    }
+
+    impl FixedLateMembers {
+        fn new(allow: bool) -> Self {
+            Self {
+                allow,
+                asked: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl LateMemberAuthorizer for FixedLateMembers {
+        async fn unauthorized(
+            &self,
+            _group_id: i32,
+            project_ids: &[i32],
+        ) -> Result<Vec<i32>, ProjectGroupError> {
+            self.asked.lock().unwrap().push(project_ids.to_vec());
+            Ok(if self.allow {
+                Vec::new()
+            } else {
+                project_ids.to_vec()
+            })
+        }
+    }
+
+    /// An authorizer that, like a real access checker, queries the database
+    /// on the shared pool: it tries to take the group row `FOR UPDATE NOWAIT`
+    /// and records whether it could. Asked while the placement still held
+    /// the group lock, it could not (and with a one-connection pool it would
+    /// have waited for a connection forever).
+    struct PoolProbingLateMembers {
+        db: Arc<sea_orm::DatabaseConnection>,
+        lock_was_free: std::sync::Mutex<Vec<bool>>,
+    }
+
+    #[async_trait::async_trait]
+    impl LateMemberAuthorizer for PoolProbingLateMembers {
+        async fn unauthorized(
+            &self,
+            group_id: i32,
+            _project_ids: &[i32],
+        ) -> Result<Vec<i32>, ProjectGroupError> {
+            use sea_orm::TransactionTrait;
+            let probe = self.db.begin().await.unwrap();
+            let taken = probe
+                .query_one(Statement::from_sql_and_values(
+                    DatabaseBackend::Postgres,
+                    "SELECT id FROM project_groups WHERE id = $1 FOR UPDATE NOWAIT",
+                    [group_id.into()],
+                ))
+                .await;
+            probe.rollback().await.unwrap();
+            self.lock_was_free.lock().unwrap().push(taken.is_ok());
+            Ok(Vec::new())
+        }
+    }
+
+    /// An authorizer whose access lookup fails.
+    struct FailingLateMembers;
+
+    #[async_trait::async_trait]
+    impl LateMemberAuthorizer for FailingLateMembers {
+        async fn unauthorized(
+            &self,
+            group_id: i32,
+            project_ids: &[i32],
+        ) -> Result<Vec<i32>, ProjectGroupError> {
+            Err(ProjectGroupError::LateMemberCheckFailed {
+                group_id,
+                project_ids: project_ids.to_vec(),
+                reason: "the access lookup failed".to_string(),
+            })
+        }
+    }
+
+    /// Regression: the late-member check used to run inside the placement's
+    /// transaction, holding the group's `FOR UPDATE` lock while the access
+    /// checker waited for another pooled connection. It now runs after that
+    /// transaction has rolled back, so the group row is free when it is asked.
+    #[tokio::test]
+    async fn late_members_are_rechecked_with_the_group_lock_released() {
+        let Some(db) = try_test_db().await else {
+            return;
+        };
+        let conn = db.connection_arc();
+        let (early, joining) = (9881, 9882);
+        insert_project(conn.as_ref(), early, "early").await;
+        insert_project(conn.as_ref(), joining, "joining").await;
+        let svc = ProjectGroupService::new(conn.clone());
+        // `early` joined after the caller looked at the (then empty) group.
+        let group = svc
+            .create_group(create_req("Probe 9881", vec![early]))
+            .await
+            .unwrap()
+            .group
+            .id;
+        let probe = PoolProbingLateMembers {
+            db: conn.clone(),
+            lock_was_free: std::sync::Mutex::new(Vec::new()),
+        };
+        svc.add_project_reauthorizing(
+            group,
+            joining,
+            &HashSet::new(),
+            &HashSet::new(),
+            &probe,
+            ExistingMembership::Move,
+        )
+        .await
+        .expect("a late member the caller may manage does not refuse the placement");
+        assert_eq!(
+            *probe.lock_was_free.lock().unwrap(),
+            vec![true],
+            "the late-member check ran while the group row was still locked"
+        );
+        assert_eq!(
+            ids(&svc.get_group(group).await.unwrap()),
+            vec![early, joining]
+        );
+    }
+
+    /// A check that fails is reported as the failure it is, not as the 409
+    /// a real lack of access gives, and nothing is placed.
+    #[tokio::test]
+    async fn a_failed_late_member_check_is_an_error_and_places_nothing() {
+        let Some(db) = try_test_db().await else {
+            return;
+        };
+        let conn = db.connection_arc();
+        let (early, joining) = (9891, 9892);
+        insert_project(conn.as_ref(), early, "early").await;
+        insert_project(conn.as_ref(), joining, "joining").await;
+        let svc = ProjectGroupService::new(conn.clone());
+        let group = svc
+            .create_group(create_req("Failing 9891", vec![early]))
+            .await
+            .unwrap()
+            .group
+            .id;
+        let err = svc
+            .add_project_reauthorizing(
+                group,
+                joining,
+                &HashSet::new(),
+                &HashSet::new(),
+                &FailingLateMembers,
+                ExistingMembership::Move,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ProjectGroupError::LateMemberCheckFailed { group_id, ref project_ids, .. } if group_id == group && *project_ids == vec![early]),
+            "got {err:?}"
+        );
+        assert!(svc.group_for_project(joining).await.unwrap().is_none());
+    }
+
+    /// Two placements into one empty group, each authorized before the other
+    /// committed: the second sees the first's project as a late member. A
+    /// caller that may manage it gets through; one that may not changes nothing.
+    #[tokio::test]
+    async fn concurrent_placements_reauthorize_the_other_placement() {
+        use sea_orm::TransactionTrait;
+        let Some(db) = try_test_db().await else {
+            return;
+        };
+        let conn = db.connection_arc();
+        let (first, second, third) = (9861, 9862, 9863);
+        for (id, name) in [(first, "first"), (second, "second"), (third, "third")] {
+            insert_project(conn.as_ref(), id, name).await;
+        }
+        let svc = Arc::new(ProjectGroupService::new(conn.clone()));
+        let group = svc
+            .create_group(create_req("Busy 9861", vec![]))
+            .await
+            .unwrap()
+            .group
+            .id;
+        let checked = HashSet::new(); // both callers saw an empty group
+
+        // The first placement holds the group lock, not committed yet.
+        let txn = conn.begin().await.unwrap();
+        ProjectGroupService::lock_projects(&txn, &[first])
+            .await
+            .unwrap();
+        ProjectGroupService::lock_group_members(&txn, group, &checked, Some(first))
+            .await
+            .unwrap();
+        ProjectGroupService::place_membership(&txn, group, first, None, None)
+            .await
+            .unwrap();
+
+        let allow = Arc::new(FixedLateMembers::new(true));
+        let placing = {
+            let (svc, allow, checked) = (svc.clone(), allow.clone(), checked.clone());
+            spawn_expecting_block("a concurrent placement", async move {
+                svc.add_project_reauthorizing(
+                    group,
+                    second,
+                    &HashSet::new(),
+                    &checked,
+                    allow.as_ref(),
+                    ExistingMembership::Move,
+                )
+                .await
+            })
+            .await
+        };
+        txn.commit().await.unwrap();
+        finished(placing)
+            .await
+            .expect("a caller that may manage the late member is not refused");
+        assert_eq!(*allow.asked.lock().unwrap(), vec![vec![first]]);
+        let members = ids(&svc.get_group(group).await.unwrap());
+        assert_eq!(members.len(), 2, "both placements landed: {members:?}");
+
+        // Without access to the members that joined, nothing changes.
+        let deny = FixedLateMembers::new(false);
+        let err = svc
+            .add_project_reauthorizing(
+                group,
+                third,
+                &HashSet::new(),
+                &checked,
+                &deny,
+                ExistingMembership::Move,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ProjectGroupError::MembersChanged { ref project_ids, .. } if *project_ids == vec![first, second]),
+            "got {err:?}"
+        );
+        assert!(svc.group_for_project(third).await.unwrap().is_none());
+    }
+
+    /// The reported race, end to end: two placements sent at once.
+    #[tokio::test]
+    async fn two_simultaneous_placements_into_one_group_both_succeed() {
+        let Some(db) = try_test_db().await else {
+            return;
+        };
+        let conn = db.connection_arc();
+        let (a, b) = (9871, 9872);
+        insert_project(conn.as_ref(), a, "a").await;
+        insert_project(conn.as_ref(), b, "b").await;
+        let svc = ProjectGroupService::new(conn.clone());
+        let group = svc
+            .create_group(create_req("Pair 9871", vec![]))
+            .await
+            .unwrap()
+            .group
+            .id;
+        let (checked, routes) = (HashSet::new(), HashSet::new());
+        let allow = FixedLateMembers::new(true);
+        let (ra, rb) = tokio::join!(
+            svc.add_project_reauthorizing(
+                group,
+                a,
+                &routes,
+                &checked,
+                &allow,
+                ExistingMembership::Move
+            ),
+            svc.add_project_reauthorizing(
+                group,
+                b,
+                &routes,
+                &checked,
+                &allow,
+                ExistingMembership::Move
+            ),
+        );
+        ra.expect("placing a");
+        rb.expect("placing b");
+        let mut members = ids(&svc.get_group(group).await.unwrap());
+        members.sort_unstable();
+        assert_eq!(members, vec![a, b]);
     }
 
     /// The reported interleaving: P is in no group when request A looks, so
@@ -2634,9 +3165,13 @@ mod tests {
         let a = {
             let svc = svc.clone();
             spawn_expecting_block("creating a group from an ungrouped project", async move {
-                svc.create_group_checked(create_req("Fresh 9811", vec![p]), Some(&HashSet::new()))
-                    .await
-                    .map(|(group, _)| group.group.id)
+                svc.create_group_checked(
+                    create_req("Fresh 9811", vec![p]),
+                    Some(&HashSet::new()),
+                    ExistingMembership::Move,
+                )
+                .await
+                .map(|(group, _)| group.group.id)
             })
             .await
         };

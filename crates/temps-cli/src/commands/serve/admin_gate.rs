@@ -100,7 +100,7 @@ pub async fn admin_gate(
             warn!(
                 peer = %peer,
                 host = host_header(&req).as_deref().unwrap_or(""),
-                path = %req.uri().path(),
+                path = %temps_core::plugin_page::path_for_log(req.uri().path()),
                 "admin gate denied request with invalid trusted X-Forwarded-For header"
             );
             return StatusCode::NOT_FOUND.into_response();
@@ -113,13 +113,13 @@ pub async fn admin_gate(
             client_ip = %client_ip,
             peer = %peer,
             host = host.as_deref().unwrap_or(""),
-            path = %req.uri().path(),
+            path = %temps_core::plugin_page::path_for_log(req.uri().path()),
             "admin gate denied"
         );
         return StatusCode::NOT_FOUND.into_response();
     }
 
-    debug!(client_ip = %client_ip, path = %req.uri().path(), "admin gate allow");
+    debug!(client_ip = %client_ip, path = %temps_core::plugin_page::path_for_log(req.uri().path()), "admin gate allow");
     next.run(req).await
 }
 

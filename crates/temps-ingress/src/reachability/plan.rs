@@ -9,7 +9,7 @@
 //! | What the cluster has | Option | Actions |
 //! |---|---|---|
 //! | A tunnel that would publish the hostname | `existing_tunnel` | 1 |
-//! | A tunnel that covers it but would not publish it | `existing_tunnel`, confirmed | 2 |
+//! | A tunnel that covers it but would not publish it | `existing_tunnel` (confirmed when it changes a choice) | 2 |
 //! | A direct ingress on port 80 and a zone Temps manages | `direct_managed_dns` | 1 |
 //! | A Cloudflare account, no covering tunnel | `new_tunnel` | 2 |
 //! | Nothing | `new_tunnel_with_token` | 3 |
@@ -54,27 +54,32 @@ use std::collections::{HashMap, HashSet};
 use sha2::{Digest, Sha256};
 use temps_core::tailnet::{messages as tailnet_messages, TailscaleReport};
 use temps_core::ways_in::{private_allow_list_message, PrivateAllowList};
+use temps_core::worker_ingress::{address_scope, AddressScope};
 
 use temps_auth::permissions::Permission;
 use temps_core::gate::GateKind;
 
 use super::access::{AccessApp, AccessPolicyAnswer};
 use super::compute::{
-    is_local_only, tailnet_worker_problem, DirectIngress, INGRESS_SETUP_PATH, PRIVATE_COMMAND,
+    is_local_only, ControlPlaneHost, DirectIngress, INGRESS_SETUP_PATH, PRIVATE_COMMAND,
     TAILNET_REPORT_STALE_MINUTES,
 };
+use super::edge_rules::{below_free_certificate, EdgeRulePurpose, HttpPolicy};
 use super::model::{
-    ActionKind, AddressAudience, Audience, PlanBlocked, PlanOption, PlanOptionKind, PlanStep,
-    PlannedRecord, ReachAction, ReachabilityPlan, StepKind,
+    ActionKind, AddressAudience, Audience, AudienceChoice, PlanBlocked, PlanOption, PlanOptionKind,
+    PlanStep, PlannedRecord, ReachAction, ReachabilityPlan, ServiceDefinition, StepKind,
+    WayInChoice,
 };
-use crate::registry::{FieldChoice, FieldKind, SetupField};
+use crate::registry::{FieldChoice, FieldKind, ProviderRegistry, SetupField};
 use crate::service::{covers, normalize_host, record_label, PublicationIntent, TunnelFact};
-use crate::tailscale::{self, Ownership, ServiceDefinition, TailscaleFactory};
 
 /// Field keys of the apply request.
 pub const FIELD_ADDRESS: &str = "address";
 pub const FIELD_DNS_PROVIDER: &str = "dns_provider_id";
 pub const FIELD_TOKEN: &str = "cloudflare_api_token";
+/// What a tunnel address answers besides HTTPS (ADR 070): an
+/// [`HttpPolicy`] value.
+pub const FIELD_HTTP_POLICY: &str = "http_policy";
 /// The teams that may sign in to a signed-in address (ADR 065 D7).
 pub const FIELD_GATE_TEAMS: &str = "gate_teams";
 /// The users that may sign in to a signed-in address (ADR 065 D7).
@@ -86,6 +91,10 @@ pub const FIELD_ACCESS_EMAILS: &str = "access_emails";
 pub const FIELD_ACCESS_EMAIL_DOMAINS: &str = "access_email_domains";
 /// Where a Cloudflare Access token is added.
 pub const ACCESS_SETUP_PATH: &str = "/dns-providers#cloudflare-access";
+/// Where the control plane's public address is set.
+pub const EDGE_TARGET_SETTINGS_PATH: &str = "/settings#edge-target";
+/// Where DNS providers and their zones are managed.
+pub const DNS_PROVIDERS_PATH: &str = "/dns-providers";
 
 /// A saved Cloudflare Access token, and the apps in its account that
 /// protect the planned address (ADR 065 D9).
@@ -146,6 +155,16 @@ pub struct ZoneFact {
     pub domain: String,
     pub verified: bool,
     pub auto_manage: bool,
+    /// Records Temps writes in the zone are proxied by the provider
+    /// (Cloudflare's orange cloud) unless a write says otherwise (ADR 031).
+    pub proxied_by_default: bool,
+}
+
+impl ZoneFact {
+    /// Whether the zone's provider can proxy a record (Cloudflare).
+    pub fn can_proxy(&self) -> bool {
+        self.provider_type == "cloudflare"
+    }
 }
 
 /// A worker in `private` mode (ADR 064 D5), as it reports itself.
@@ -159,6 +178,9 @@ pub struct PrivateWorkerFact {
     pub tailscale: bool,
     /// Why the listener is not running, as the worker reported it.
     pub error: Option<String>,
+    /// The ranges the listener admits (ADR-115 D8), `10.8.0.0/24`; `None`
+    /// from agents that predate it.
+    pub admit: Option<String>,
 }
 
 /// A worker's tailscaled as its agent last reported it (ADR 065 D2).
@@ -209,6 +231,15 @@ impl PrivateWorkerFact {
     pub fn ready(&self) -> Option<std::net::IpAddr> {
         self.listener.filter(|_| self.error.is_none())
     }
+
+    /// The range an address served by this listener at `ip` admits: what
+    /// the listener reports, or for an agent that predates it, the
+    /// listener's private block.
+    pub fn range(&self, ip: std::net::IpAddr) -> Option<String> {
+        self.admit
+            .clone()
+            .or_else(|| temps_core::worker_ingress::private_block(ip).map(str::to_string))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -230,17 +261,38 @@ pub struct PlanFacts {
     pub attached_here: Vec<String>,
     /// Custom domains of every other environment.
     pub taken_elsewhere: HashSet<String>,
+    /// The console's host and the public ingress host: never an app's
+    /// address (ADR-115 D5), whatever its audience.
+    pub platform_hosts: Vec<String>,
     pub tunnels: Vec<TunnelFact>,
     pub zones: Vec<ZoneFact>,
     /// Active Cloudflare DNS providers.
     pub cloudflare_accounts: Vec<NamedId>,
     pub directs: Vec<DirectIngress>,
+    /// When the environment runs on the control plane alone and the control
+    /// plane is no direct ingress: the hosts it is reached at and what they
+    /// resolve to, none of it public. Empty when it has no such host.
+    pub control_plane_hosts: Option<Vec<ControlPlaneHost>>,
+    /// Why the address the server knows for itself cannot be an origin
+    /// (a known proxy's edge, or a non-public edge target), when that is
+    /// why the control plane is no direct ingress.
+    pub control_plane_refusal: Option<String>,
     /// Active workers that let Temps run a tunnel on them.
     pub tunnel_workers: Vec<NamedId>,
+    /// Whether the control plane can run a tunnel itself (ADR-107 D2): it
+    /// runs connectors in this process and its proxy took the tunnel origin.
+    pub control_plane_tunnels: bool,
+    /// Why it cannot, when [`Self::control_plane_tunnels`] is false.
+    pub control_plane_tunnel_refusal: Option<String>,
     /// Active workers whose owner keeps Temps from exposing them.
     pub workers_refusing: Vec<String>,
     /// Whether workers serve the environment, so a tunnel can carry it.
     pub served_by_workers: bool,
+    /// Every container of the current deployment runs on a worker, whether
+    /// or not any of its hostnames is public there.
+    pub on_workers: bool,
+    /// At least one container of the current deployment runs on a worker.
+    pub some_on_workers: bool,
     /// Which tunnel would publish each hostname asked about (ADR 058 D9).
     pub intents: HashMap<String, PublicationIntent>,
     /// An IP allow list of only private ranges governing the environment,
@@ -296,6 +348,9 @@ pub struct PlanFacts {
     /// Workers whose agent reports `tailnet_identity.v1`: the only ones a
     /// `tailnet_users` address is sent to.
     pub identity_workers: Vec<String>,
+    /// The recorded HTTPS-only choice of each attached address that has
+    /// one (ADR 070).
+    pub http_policies: HashMap<String, HttpPolicy>,
 }
 
 /// The worker a private plan serves through: the first whose private
@@ -327,11 +382,20 @@ pub fn records_to_read(facts: &PlanFacts, address: &str) -> Vec<(String, String)
         if let Some((_, ip)) = private_worker(facts) {
             out.push((address.to_string(), record_type_of(ip).to_string()));
         }
-    } else if let Some(direct) = http01_direct(facts) {
-        out.push((
-            address.to_string(),
-            record_type_of(direct.ips[0]).to_string(),
-        ));
+    } else {
+        // Both direct options write a record: the managed one through the
+        // DNS-01 ingress (port 80 not needed), the manual one through the
+        // HTTP-01 ingress. Each may be a different ingress or address type,
+        // so read the record either would write.
+        for direct in [dns01_direct(facts), http01_direct(facts)]
+            .into_iter()
+            .flatten()
+        {
+            out.push((
+                address.to_string(),
+                record_type_of(direct.ips[0]).to_string(),
+            ));
+        }
     }
     out.sort();
     out.dedup();
@@ -358,6 +422,10 @@ pub fn planned_address(facts: &PlanFacts) -> Result<Option<String>, String> {
                 "{host} only resolves to the computer it is opened on. Use a hostname on a \
                  domain you own."
             )),
+            Ok(host) if facts.platform_hosts.contains(&host) => Err(format!(
+                "{host} is this Temps console's own address, and an app is never served there. \
+                 Use another hostname."
+            )),
             Ok(host) if facts.taken_elsewhere.contains(&host) => Err(format!(
                 "{host} is already attached to another environment. Remove it there first, or \
                  use another hostname."
@@ -374,11 +442,13 @@ type AppIds<'a> = Vec<(&'a str, &'a str)>;
 
 /// The address the plan for `facts.audience` is for: what the stored plan
 /// records and the fingerprint covers.
-pub fn address_for_audience(facts: &PlanFacts) -> Result<Option<String>, String> {
-    if facts.audience.is_private() {
-        planned_private_address(facts)
-    } else {
-        planned_address(facts)
+pub fn address_for_audience(
+    facts: &PlanFacts,
+    providers: &ProviderRegistry,
+) -> Result<Option<String>, String> {
+    match providers.planner(facts.audience) {
+        Some(planner) => planner.address(facts),
+        None => planned_address(facts),
     }
 }
 
@@ -413,10 +483,13 @@ pub fn fingerprint(facts: &PlanFacts, address: Option<&str>) -> String {
     let intent = address.map(|a| intent_of(facts, a));
     let mut records = facts.dns_records.clone();
     records.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+    // The admitted ranges too: they become the address's range on apply, so
+    // a listener that broadens (or narrows) who it admits since planning
+    // must not apply a range the operator never saw.
     let mut private_workers: Vec<_> = facts
         .private_workers
         .iter()
-        .map(|w| (w.id, w.listener, w.tailscale, w.error.is_some()))
+        .map(|w| (w.id, w.listener, w.tailscale, w.error.is_some(), &w.admit))
         .collect();
     private_workers.sort();
     let mut ranges = facts.private_ranges.clone();
@@ -483,13 +556,21 @@ pub fn fingerprint(facts: &PlanFacts, address: Option<&str>) -> String {
         .as_ref()
         .map(|c| (c.id, c.refusal.is_some()));
     let seen = &facts.service_seen;
+    // ADR-107 D5: a control plane that can run the tunnel offers what one
+    // that cannot does not. Only appended when it can, so other plans hash
+    // as before.
+    let served = if facts.control_plane_tunnels {
+        format!("{}|cp", facts.served_by_workers)
+    } else {
+        facts.served_by_workers.to_string()
+    };
     let canonical = format!(
         "v5|{:?}|{address:?}|{audiences:?}|{}|{}|{}|{tunnels:?}|{choices:?}|{zones:?}|\
          {accounts:?}|{directs:?}|{modes:?}|{intent:?}|{:?}|{records:?}|{private_workers:?}|\
          {ranges:?}|{tailnet:?}|{entries:?}|{credential:?}|{seen:?}|{:?}{}",
         facts.audience,
         facts.deployed,
-        facts.served_by_workers,
+        served,
         address.is_some_and(|a| facts.taken_elsewhere.contains(a)),
         facts.private_rule,
         facts.environment_host_label,
@@ -523,17 +604,68 @@ pub struct TunnelRoute<'a> {
     pub confirmation: Option<String>,
 }
 
-fn usable(tunnel: &TunnelFact) -> bool {
-    tunnel.ready && tunnel.has_nodes
+/// Whether the environment's current deployment runs on the control plane,
+/// so only node 0 can serve it privately (ADR-115 D6). Where it runs, not
+/// which of its hostnames workers publish: a worker deployment whose last
+/// public hostname went private still runs on its worker.
+/// A deployment with replicas on both runs on its workers (ADR-115 D1).
+pub fn runs_on_control_plane(facts: &PlanFacts) -> bool {
+    facts.deployed && !facts.on_workers && !facts.some_on_workers && !facts.served_by_workers
 }
 
-fn unusable_because(tunnel: &TunnelFact) -> &'static str {
-    if tunnel.ready {
-        "runs on no worker"
+/// Whether `tunnel` can carry this environment: ready, running somewhere,
+/// and served by every replica (ADR-107 D4). The control plane serves every
+/// deployed environment, workers only what [`PlanFacts::served_by_workers`]
+/// says, and nothing is deployed yet is served once it is.
+fn usable(facts: &PlanFacts, tunnel: &TunnelFact) -> bool {
+    tunnel.ready
+        && tunnel.has_nodes
+        && (!tunnel.on_workers || !facts.deployed || facts.served_by_workers)
+}
+
+fn unusable_because(facts: &PlanFacts, tunnel: &TunnelFact) -> String {
+    if !tunnel.ready {
+        "is not ready".to_string()
+    } else if !tunnel.has_nodes {
+        "runs nowhere: run it on the control plane or on a worker".to_string()
     } else {
-        "is not ready"
+        format!(
+            "runs on a worker, which does not serve {}",
+            facts.environment_name
+        )
     }
 }
+
+/// Whether any tunnel could carry this environment: through a worker that
+/// serves it, or through the control plane, which serves every environment
+/// (ADR-107 D4, D5).
+fn tunnels_can_serve(facts: &PlanFacts) -> bool {
+    !facts.deployed
+        || facts.served_by_workers
+        || facts.control_plane_tunnels
+        || facts
+            .tunnels
+            .iter()
+            .any(|t| t.on_control_plane && !t.on_workers)
+}
+
+/// Where a new tunnel runs: a worker that serves the environment and lets
+/// Temps run a tunnel, else the control plane when it can (ADR-107 D5).
+pub fn new_tunnel_node(facts: &PlanFacts) -> Option<NamedId> {
+    let worker = facts
+        .tunnel_workers
+        .first()
+        .filter(|_| !facts.deployed || facts.served_by_workers);
+    worker.cloned().or_else(|| {
+        facts.control_plane_tunnels.then(|| NamedId {
+            id: temps_core::CONTROL_PLANE_NODE_ID,
+            name: CONTROL_PLANE_NAME.to_string(),
+        })
+    })
+}
+
+/// How plans name the control plane as the place a tunnel runs.
+pub const CONTROL_PLANE_NAME: &str = "the control plane";
 
 /// Which tunnel carries `host`: the one that would publish it, else the
 /// most specific covering one with its choice recorded and confirmed.
@@ -541,7 +673,7 @@ pub fn tunnel_route<'a>(facts: &'a PlanFacts, host: &str) -> Option<TunnelRoute<
     let intent = Some(intent_of(facts, host));
     let find = |id: i32| facts.tunnels.iter().find(|t| t.id == id);
     if let Some(PublicationIntent::Tunnel { connector_id, .. }) = intent {
-        if let Some(tunnel) = find(connector_id).filter(|t| usable(t)) {
+        if let Some(tunnel) = find(connector_id).filter(|t| usable(facts, t)) {
             return Some(TunnelRoute {
                 tunnel,
                 route: false,
@@ -552,7 +684,7 @@ pub fn tunnel_route<'a>(facts: &'a PlanFacts, host: &str) -> Option<TunnelRoute<
     let tunnel = facts
         .tunnels
         .iter()
-        .filter(|t| usable(t))
+        .filter(|t| usable(facts, t))
         .filter(|t| {
             t.zone.as_deref().is_some_and(|zone| {
                 covers(&t.domain, zone, host) && record_label(host, &t.domain, zone).is_ok()
@@ -572,20 +704,25 @@ pub fn tunnel_route<'a>(facts: &'a PlanFacts, host: &str) -> Option<TunnelRoute<
             Some(other) if by_choice => format!(
                 "it is set to tunnel `{}` now, which {}",
                 other.name,
-                unusable_because(other)
+                unusable_because(facts, other)
             ),
             Some(other) => format!(
                 "tunnel `{}` would publish it, but {}",
                 other.name,
-                unusable_because(other)
+                unusable_because(facts, other)
             ),
             None => "the tunnel that would publish it is gone".to_string(),
         },
+        // Nothing is chosen for the hostname yet: recording the choice is
+        // what asking for this address under the tunnel means, and it
+        // changes nobody's choice, so it needs no confirmation. The run
+        // still refuses to override a choice that appears before it routes.
         Some(PublicationIntent::OnlyChosen { .. }) | Some(PublicationIntent::NoTunnel) | None => {
-            format!(
-                "tunnel `{}` publishes only hostnames chosen for it",
-                tunnel.name
-            )
+            return Some(TunnelRoute {
+                tunnel,
+                route: true,
+                confirmation: None,
+            });
         }
     };
     Some(TunnelRoute {
@@ -713,7 +850,7 @@ pub fn unique_tunnel_name(domain: &str, taken: &[String]) -> String {
 }
 
 /// The first label of a suggested address.
-fn suggested_label(facts: &PlanFacts) -> String {
+pub(crate) fn suggested_label(facts: &PlanFacts) -> String {
     let project = facts.project_slug.to_ascii_lowercase();
     let env = facts.environment_slug.to_ascii_lowercase();
     if matches!(env.as_str(), "production" | "prod" | "main" | "") {
@@ -723,6 +860,15 @@ fn suggested_label(facts: &PlanFacts) -> String {
     }
 }
 
+/// Whether `host` is the console's or the public ingress's own address,
+/// which an app is never served at: never suggested, as it is refused.
+pub(crate) fn is_platform_host(facts: &PlanFacts, host: &str) -> bool {
+    facts
+        .platform_hosts
+        .iter()
+        .any(|h| h.eq_ignore_ascii_case(host))
+}
+
 /// An address under a domain the cluster already has, preferring a tunnel's,
 /// that nothing uses yet.
 pub fn suggest_address(facts: &PlanFacts) -> Option<String> {
@@ -730,7 +876,7 @@ pub fn suggest_address(facts: &PlanFacts) -> Option<String> {
     let usable_tunnels = facts
         .tunnels
         .iter()
-        .filter(|t| t.ready && t.has_nodes && t.zone.is_some())
+        .filter(|t| usable(facts, t) && t.zone.is_some())
         .map(|t| t.domain.clone());
     let zones = facts
         .zones
@@ -741,7 +887,9 @@ pub fn suggest_address(facts: &PlanFacts) -> Option<String> {
         .chain(zones)
         .map(|domain| format!("{label}.{domain}"))
         .find(|candidate| {
-            !facts.taken_elsewhere.contains(candidate) && !facts.attached_here.contains(candidate)
+            !facts.taken_elsewhere.contains(candidate)
+                && !facts.attached_here.contains(candidate)
+                && !is_platform_host(facts, candidate)
         })
 }
 
@@ -777,8 +925,10 @@ pub const ENVIRONMENT_HOSTS_WARNING: &str = "Every environment, including previe
      become public, and each name's certificate appears in Certificate Transparency logs.";
 
 /// The tunnel whose environment hosts would give this environment `host`
-/// (ADR 068 D3): `host` is `<its label>.<tunnel domain>`, the tunnel can
-/// publish, its environment hosts are off, and no other tunnel's are on.
+/// (ADR 068 D3): `host` is `<its label>.<tunnel domain>` (or
+/// `<its label>-<suffix>.<tunnel domain>` for a tunnel with a host suffix),
+/// the tunnel can publish, its environment hosts are off, and no other
+/// tunnel's are on.
 pub fn environment_hosts_tunnel<'a>(facts: &'a PlanFacts, host: &str) -> Option<&'a TunnelFact> {
     let label = facts.environment_host_label.as_deref()?;
     if facts.tunnels.iter().any(|t| t.environment_hosts) {
@@ -793,14 +943,24 @@ pub fn environment_hosts_tunnel<'a>(facts: &'a PlanFacts, host: &str) -> Option<
         return None;
     }
     facts.tunnels.iter().find(|t| {
-        usable(t)
+        usable(facts, t)
             && t.zone.is_some()
             && host
-                == format!(
-                    "{label}.{}",
-                    t.domain.trim_end_matches('.').to_ascii_lowercase()
+                == super::environment_hosts::natural_host(
+                    &super::environment_hosts::tunnel_label(label, t.host_suffix.as_deref()),
+                    &t.domain,
                 )
     })
+}
+
+/// How `tunnel` names environment hosts: `<environment>.<domain>`, or
+/// `<environment>-<suffix>.<domain>` with a host suffix.
+fn environment_host_pattern(tunnel: &TunnelFact) -> String {
+    let domain = tunnel.domain.trim_end_matches('.').to_ascii_lowercase();
+    match tunnel.host_suffix.as_deref().filter(|s| !s.is_empty()) {
+        Some(suffix) => format!("<environment>-{suffix}.{domain}"),
+        None => format!("<environment>.{domain}"),
+    }
 }
 
 fn address_field(suggested: Option<&str>) -> SetupField {
@@ -832,9 +992,12 @@ fn token_field() -> SetupField {
         help: Some(format!(
             "Create one at {} with Zone · Zone · Read and Zone · DNS · Edit filled in; add \
              Account · Cloudflare Tunnel · Edit yourself, and limit Zone Resources to this \
-             address's zone only. Temps checks it before creating anything and stores it \
-             encrypted.",
-            cloudflare_token_url()
+             address's zone only. For HTTPS only on standard ports, also add {} and {} \
+             (optional: without them the address is still published). Temps checks it before \
+             creating anything and stores it encrypted.",
+            cloudflare_token_url(),
+            EdgeRulePurpose::HttpsRedirect.permission(),
+            EdgeRulePurpose::StandardPorts.permission(),
         )),
         kind: FieldKind::Secret,
         required: true,
@@ -855,7 +1018,7 @@ fn provider_field() -> SetupField {
     }
 }
 
-fn step(kind: StepKind, label: impl Into<String>) -> PlanStep {
+pub(crate) fn step(kind: StepKind, label: impl Into<String>) -> PlanStep {
     PlanStep {
         kind,
         label: label.into(),
@@ -896,8 +1059,324 @@ pub fn http01_direct(facts: &PlanFacts) -> Option<&DirectIngress> {
         .find(|d| d.takes_port_80 && d.check_failed.is_none() && !d.ips.is_empty())
 }
 
+/// The direct ingress a certificate through DNS-01 can be issued for: it
+/// has an address and passed its last check. Port 80 does not matter, so a
+/// server behind a CDN's proxy or a firewall qualifies.
+pub fn dns01_direct(facts: &PlanFacts) -> Option<&DirectIngress> {
+    facts
+        .directs
+        .iter()
+        .find(|d| d.check_failed.is_none() && !d.ips.is_empty())
+        .filter(|d| {
+            d.ips
+                .iter()
+                .all(|ip| temps_core::known_proxies::known_proxy(*ip).is_none())
+        })
+}
+
+/// The direct ingress a direct option uses, by the challenge it issues the
+/// certificate with: DNS-01 when the zone is managed, HTTP-01 otherwise.
+pub fn direct_for(facts: &PlanFacts, kind: PlanOptionKind) -> Option<&DirectIngress> {
+    match kind {
+        PlanOptionKind::DirectManagedDns => dns01_direct(facts),
+        _ => http01_direct(facts),
+    }
+}
+
+/// How the record a direct option writes is served, for its step label.
+fn proxy_state(zone: &ZoneFact) -> String {
+    match (zone.can_proxy(), zone.proxied_by_default) {
+        (true, true) => format!("(proxied by {}, as the zone's default)", zone.provider_name),
+        (true, false) => format!(
+            "(DNS only: {}'s proxy off, as the zone's default)",
+            zone.provider_name
+        ),
+        (false, _) => "(DNS only)".to_string(),
+    }
+}
+
+/// A DNS-only record in a zone whose provider could proxy it publishes the
+/// server's address and lets visitors bypass the proxy. Behind an origin
+/// lock (a firewall that admits only the proxy) they are refused outright.
+/// Said whenever it applies, more firmly when the console itself is
+/// reached through that proxy, which is how such setups look.
+fn dns_only_warning(
+    facts: &PlanFacts,
+    shown: &str,
+    ip: std::net::IpAddr,
+    zone: &ZoneFact,
+) -> Option<String> {
+    if !zone.can_proxy() || zone.proxied_by_default {
+        return None;
+    }
+    let console_behind_proxy = facts.control_plane_hosts.iter().flatten().any(|h| {
+        h.ips
+            .iter()
+            .any(|ip| temps_core::known_proxies::known_proxy(*ip).is_some())
+    });
+    let lead = if console_behind_proxy {
+        format!(
+            "This console is reached through {}'s proxy, but ",
+            zone.provider_name
+        )
+    } else {
+        String::new()
+    };
+    let record = format!(
+        "{lead}{shown}'s record will be DNS only: visitors connect straight to {ip}, \
+         bypassing {provider}, and a firewall that admits only {provider} (an origin lock) \
+         refuses them.",
+        provider = zone.provider_name
+    );
+    Some(format!(
+        "{} To keep it behind Cloudflare, turn on \"Proxy through Cloudflare\" for {} on \
+         {}'s page under DNS providers, then plan again.",
+        capitalize(&record),
+        zone.domain,
+        zone.provider_name
+    ))
+}
+
+fn capitalize(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
+/// Why no tunnel can carry the environment: it runs on the control plane,
+/// workers serve none of it, and the control plane cannot run a tunnel
+/// itself (ADR-107 D5).
+fn tunnel_unserved(facts: &PlanFacts) -> Option<PlanBlocked> {
+    (!tunnels_can_serve(facts)).then(|| PlanBlocked {
+        reason: format!(
+            "{} runs on the control plane, and a tunnel on a worker only carries what \
+             workers serve. A tunnel on the control plane would carry it, but {} Deploy it \
+             to a worker to put it behind a tunnel there, or run cloudflared yourself in \
+             front of Temps' proxy and point it at this server.",
+            facts.environment_name,
+            control_plane_tunnel_refusal(facts)
+        ),
+        action: None,
+    })
+}
+
+/// For the Access refusal: why the control plane's own tunnel is not an
+/// option either, when that is the reason (ADR-107 D5).
+fn access_refusal_suffix(facts: &PlanFacts) -> String {
+    if facts.control_plane_tunnels {
+        return String::new();
+    }
+    format!(
+        " A tunnel on the control plane is not an option: {}",
+        control_plane_tunnel_refusal(facts)
+    )
+}
+
+/// Why the control plane cannot run a tunnel, as a sentence.
+fn control_plane_tunnel_refusal(facts: &PlanFacts) -> String {
+    match facts.control_plane_tunnel_refusal.as_deref() {
+        Some(why) => {
+            let why = why.trim_end_matches('.');
+            let mut chars = why.chars();
+            let first = chars
+                .next()
+                .map(|c| c.to_lowercase().to_string())
+                .unwrap_or_default();
+            format!("{first}{}.", chars.as_str())
+        }
+        None => "this server cannot run one.".to_string(),
+    }
+}
+
+/// Why nothing can serve the environment: it runs on the control plane, a
+/// tunnel only carries what workers serve, and the control plane has no
+/// public address DNS could point at. Says what its hosts resolve to, so a
+/// console reached over a tailnet or a LAN reads as the cause.
+fn control_plane_unaddressed(facts: &PlanFacts) -> Option<PlanBlocked> {
+    let hosts = facts.control_plane_hosts.as_ref()?;
+    let found = if let Some(refusal) = &facts.control_plane_refusal {
+        refusal.clone()
+    } else if hosts.is_empty() {
+        "it has no edge target, and the server could not detect its own public address".to_string()
+    } else {
+        format!(
+            "it has no edge target address, the server could not detect its own public \
+             address, and {}",
+            hosts
+                .iter()
+                .map(describe_control_plane_host)
+                .collect::<Vec<_>>()
+                .join("; ")
+        )
+    };
+    let tunnel = if facts.control_plane_tunnels {
+        "Put it behind a Cloudflare Tunnel on the control plane, which needs no public \
+         address, or set the edge target to the control plane's public address."
+            .to_string()
+    } else {
+        format!(
+            "A tunnel on a worker only carries what workers serve, so set the edge target to \
+             the control plane's public address, or deploy {} to a worker.",
+            facts.environment_name
+        )
+    };
+    Some(PlanBlocked {
+        reason: format!(
+            "{env} runs on the control plane, which has no public address to point DNS at: \
+             {found}. {tunnel}",
+            env = facts.environment_name
+        ),
+        action: Some(
+            ReachAction::new(ActionKind::OpenIngress, "Set the edge target")
+                .with_href(EDGE_TARGET_SETTINGS_PATH),
+        ),
+    })
+}
+
+/// `console.example.com resolves to 100.64.0.7, a carrier-grade NAT
+/// address`, or `10.0.0.5 is a private network address`.
+fn describe_control_plane_host(host: &ControlPlaneHost) -> String {
+    if let Ok(ip) = host.host.parse::<std::net::IpAddr>() {
+        return format!("{ip} is {}", describe_scope(address_scope(ip)));
+    }
+    if host.ips.is_empty() {
+        return format!("{} does not resolve", host.host);
+    }
+    let ips = host
+        .ips
+        .iter()
+        .map(|ip| match temps_core::known_proxies::known_proxy(*ip) {
+            Some(proxy) => format!(
+                "{ip}, {proxy}'s edge (the hostname is behind {proxy}'s proxy, so its address \
+                 is not this server's)"
+            ),
+            None => format!("{ip}, {}", describe_scope(address_scope(*ip))),
+        })
+        .collect::<Vec<_>>()
+        .join(" and ");
+    format!("{} resolves to {ips}", host.host)
+}
+
+fn describe_scope(scope: AddressScope) -> &'static str {
+    match scope {
+        AddressScope::Public => "a public address",
+        AddressScope::Private => "a private network address",
+        AddressScope::Cgnat => "a carrier-grade NAT address, such as Tailscale's",
+        AddressScope::Local => "a local address",
+    }
+}
+
+/// Why no tunnel can carry the environment although workers serve it: an IP
+/// allow list of only private ranges governs it, which no visitor through a
+/// tunnel can match (ADR 064 D9). `address` names the tunnel when one would
+/// carry it.
+fn tunnel_into_private_rule(
+    facts: &PlanFacts,
+    address: Option<&str>,
+    shown: &str,
+) -> Option<String> {
+    let rule = facts.private_rule.as_ref()?;
+    if !tunnels_can_serve(facts) {
+        return None;
+    }
+    let through = address
+        .and_then(|host| {
+            tunnel_route(facts, host).or_else(|| {
+                covering_tunnel(facts, host).map(|tunnel| TunnelRoute {
+                    tunnel,
+                    route: false,
+                    confirmation: None,
+                })
+            })
+        })
+        .map(|r| format!("tunnel `{}`", r.tunnel.name))
+        .unwrap_or_else(|| "a tunnel".to_string());
+    Some(format!(
+        "No tunnel is offered: {} The rule is {}.",
+        private_allow_list_message(&through, &rule.cidr, shown),
+        rule.rule
+    ))
+}
+
+/// Whether `facts.audience` can work for the environment before the user
+/// asks for an address (ADR 069 D3): the plan with no address, reduced to
+/// the ways in it offers. Stores nothing. A `tailnet_users` audience is
+/// judged before anyone is listed: on whether any way in can tell who a
+/// visitor is.
+pub fn choice(facts: &PlanFacts, providers: &ProviderRegistry) -> AudienceChoice {
+    let unasked = PlanFacts {
+        requested: None,
+        ..facts.clone()
+    };
+    let planned = match providers.planner(unasked.audience) {
+        Some(planner) => planner.choice_plan(&unasked),
+        None => plan(&unasked, providers),
+    };
+    let available = !planned.options.is_empty();
+    // A way in left out while another still fits, said where the user
+    // chooses rather than after they typed an address.
+    let not_offered = if available && !unasked.audience.is_private() {
+        let tunnel_offered = planned
+            .options
+            .iter()
+            .any(|o| o.way_in.starts_with("tunnel:"));
+        let shown = planned.address.as_deref().unwrap_or("the address");
+        let private_rule = tunnel_into_private_rule(&unasked, planned.address.as_deref(), shown)
+            .map(|reason| PlanBlocked {
+                reason,
+                action: None,
+            });
+        tunnel_unserved(&unasked)
+            .into_iter()
+            .chain(private_rule)
+            .filter(|_| !tunnel_offered)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    AudienceChoice {
+        audience: unasked.audience,
+        gate: (unasked.audience == Audience::SignedIn).then_some(unasked.gate),
+        available,
+        blocked: if available { None } else { planned.blocked },
+        suggested_address: planned.address,
+        ways_in: planned
+            .options
+            .into_iter()
+            .map(|o| WayInChoice {
+                kind: o.kind,
+                title: o.title,
+                way_in: o.way_in,
+                recommended: o.recommended,
+            })
+            .collect(),
+        not_offered,
+    }
+}
+
+/// A provider's part of planning (ADR-117 D3): the audiences it plans
+/// whole, for the ways in only it offers there. The first registered
+/// provider that plans an audience plans it; offering two providers' ways
+/// in side by side arrives with the second provider that needs it.
+pub trait ProviderPlan: Send + Sync {
+    /// Whether it plans addresses for `audience`.
+    fn plans(&self, audience: Audience) -> bool;
+    /// The address a plan for `facts.audience` is for: as asked, else a
+    /// suggestion. `Err` with why the address asked for cannot be used.
+    fn address(&self, facts: &PlanFacts) -> Result<Option<String>, String>;
+    /// The plan for `facts`.
+    fn plan(&self, facts: &PlanFacts) -> ReachabilityPlan;
+    /// What [`choice`] reduces to the ways in offered, before an address
+    /// is asked for.
+    fn choice_plan(&self, facts: &PlanFacts) -> ReachabilityPlan {
+        self.plan(facts)
+    }
+}
+
 /// The plan for `facts`.
-pub fn plan(facts: &PlanFacts) -> ReachabilityPlan {
+pub fn plan(facts: &PlanFacts, providers: &ProviderRegistry) -> ReachabilityPlan {
     let mut blocked_reasons: Vec<PlanBlocked> = Vec::new();
     let gate = (facts.audience == Audience::SignedIn).then_some(facts.gate);
     let empty = |audience, address, address_error, blocked| ReachabilityPlan {
@@ -921,11 +1400,28 @@ pub fn plan(facts: &PlanFacts) -> ReachabilityPlan {
     {
         return empty(facts.audience, facts.requested.clone(), None, blocked);
     }
-    if facts.audience == Audience::Private {
-        return plan_private(facts);
+    // An audience a provider plans whole (ADR-117 D3).
+    if let Some(planner) = providers.planner(facts.audience) {
+        return planner.plan(facts);
     }
-    if facts.audience == Audience::TailnetUsers {
-        return plan_tailnet_users(facts);
+    // Without one, a private address can still use a worker's own private
+    // listener (ADR 064 D5).
+    if facts.audience == Audience::Private {
+        let ask_address = facts
+            .requested
+            .as_deref()
+            .is_none_or(|r| r.trim().is_empty());
+        return match planned_address(facts) {
+            Ok(address) => plan_listener(facts, address, ask_address),
+            Err(error) => private_blocked(
+                facts.requested.clone(),
+                Some(error.clone()),
+                PlanBlocked {
+                    reason: error,
+                    action: None,
+                },
+            ),
+        };
     }
     if !matches!(facts.audience, Audience::Public | Audience::SignedIn) {
         return empty(
@@ -988,52 +1484,32 @@ pub fn plan(facts: &PlanFacts) -> ReachabilityPlan {
         .filter(|_| facts.audience == Audience::Public)
         .and_then(|host| becomes_public(facts, host));
 
-    // A tunnel only carries what workers serve, and never into an allow
-    // list its visitors cannot match (D9).
-    let tunnels_served = !facts.deployed || facts.served_by_workers;
-    let tunnels_possible = tunnels_served && facts.private_rule.is_none();
-    let mut d9_note: Option<String> = None;
-    if let (Some(rule), true) = (&facts.private_rule, tunnels_served) {
-        let through = address
-            .as_deref()
-            .and_then(|host| {
-                tunnel_route(facts, host).or_else(|| {
-                    covering_tunnel(facts, host).map(|tunnel| TunnelRoute {
-                        tunnel,
-                        route: false,
-                        confirmation: None,
-                    })
-                })
-            })
-            .map(|r| format!("tunnel `{}`", r.tunnel.name))
-            .unwrap_or_else(|| "a tunnel".to_string());
-        let reason = format!(
-            "No tunnel is offered: {} The rule is {}.",
-            private_allow_list_message(&through, &rule.cidr, &shown),
-            rule.rule
-        );
-        d9_note = Some(reason.clone());
+    // A tunnel only carries what all its replicas serve (ADR-107 D4), and
+    // never into an allow list its visitors cannot match (D9).
+    let tunnels_possible = tunnels_can_serve(facts) && facts.private_rule.is_none();
+    let d9_note = tunnel_into_private_rule(facts, address.as_deref(), &shown);
+    if let Some(reason) = &d9_note {
         blocked_reasons.push(PlanBlocked {
-            reason,
+            reason: reason.clone(),
             action: None,
         });
     }
-    if !tunnels_served {
-        blocked_reasons.push(PlanBlocked {
-            reason: format!(
-                "{} runs on the control plane, and a tunnel only carries what workers serve. \
-                 Deploy it to a worker to put it behind a tunnel.",
-                facts.environment_name
-            ),
-            action: None,
-        });
+    if let Some(unserved) = control_plane_unaddressed(facts).or_else(|| tunnel_unserved(facts)) {
+        blocked_reasons.push(unserved);
     }
     let not_deployed_warning = (!facts.deployed).then(|| {
-        format!(
-            "Nothing is deployed to {} yet: it is published once a deployment runs on a \
-             worker.",
-            facts.environment_name
-        )
+        if facts.tunnel_workers.is_empty() && facts.control_plane_tunnels {
+            format!(
+                "Nothing is deployed to {} yet: it is published once a deployment runs.",
+                facts.environment_name
+            )
+        } else {
+            format!(
+                "Nothing is deployed to {} yet: it is published once a deployment runs on a \
+                 worker.",
+                facts.environment_name
+            )
+        }
     });
     let mut drafts: Vec<OptionDraft> = Vec::new();
 
@@ -1045,10 +1521,11 @@ pub fn plan(facts: &PlanFacts) -> ReachabilityPlan {
                 kind: PlanOptionKind::TunnelEnvironmentHosts,
                 title: format!("Give every environment an address under {}", tunnel.domain),
                 description: format!(
-                    "Tunnel {} publishes each environment as <environment>.{}, and keeps \
+                    "Tunnel {} publishes each environment as {}, and keeps \
                      them as environments come, go and are renamed; {host} is this one's. \
                      Cloudflare serves HTTPS.",
-                    tunnel.name, tunnel.domain
+                    tunnel.name,
+                    environment_host_pattern(tunnel)
                 ),
                 actions: 1,
                 way_in: format!("tunnel:{}", tunnel.name),
@@ -1109,15 +1586,22 @@ pub fn plan(facts: &PlanFacts) -> ReachabilityPlan {
         });
     } else if let (Some(tunnel), true, None) = (covering, tunnels_possible, &route) {
         blocked_reasons.push(PlanBlocked {
-            reason: if tunnel.ready {
+            reason: if !tunnel.ready {
                 format!(
-                    "Tunnel {} covers {shown} but runs on no worker. Run it on one first.",
+                    "Tunnel {} covers {shown} but is not ready yet.",
+                    tunnel.name
+                )
+            } else if !tunnel.has_nodes {
+                format!(
+                    "Tunnel {} covers {shown} but runs nowhere. Run it on the control plane or \
+                     on a worker first.",
                     tunnel.name
                 )
             } else {
                 format!(
-                    "Tunnel {} covers {shown} but is not ready yet.",
-                    tunnel.name
+                    "Tunnel {} covers {shown} but runs on a worker, which does not serve {}. \
+                     Run it on the control plane only to carry {}.",
+                    tunnel.name, facts.environment_name, facts.environment_name
                 )
             },
             action: Some(
@@ -1127,9 +1611,16 @@ pub fn plan(facts: &PlanFacts) -> ReachabilityPlan {
         });
     }
 
-    // Direct ingresses that can take an HTTP-01 certificate.
+    // A zone Temps manages takes the certificate over DNS-01, which needs
+    // nothing reachable on port 80 and works behind a CDN's proxy. Only DNS
+    // set by hand needs a direct ingress that answers HTTP-01.
+    let managed_zone = address
+        .as_deref()
+        .and_then(|host| zone_for(host, &facts.zones))
+        .filter(|z| z.verified);
     let direct = http01_direct(facts);
-    if direct.is_none() {
+    let managed_direct = managed_zone.and_then(|_| dns01_direct(facts));
+    if direct.is_none() && managed_direct.is_none() {
         if let Some(d) = facts.directs.iter().find(|d| !d.ips.is_empty()) {
             blocked_reasons.push(PlanBlocked {
                 reason: if let Some(why) = &d.check_failed {
@@ -1137,25 +1628,22 @@ pub fn plan(facts: &PlanFacts) -> ReachabilityPlan {
                 } else {
                     format!(
                         "{} does not answer on port 80, which a certificate through HTTP-01 \
-                         needs. Add the domain under Domains with DNS-01 instead.",
+                         needs. Let a DNS provider in Temps manage the domain's zone and the \
+                         certificate comes over DNS-01 instead.",
                         d.name
                     )
                 },
                 action: Some(
-                    ReachAction::new(ActionKind::OpenIngress, "Add a domain")
-                        .with_href("/domains/add"),
+                    ReachAction::new(ActionKind::OpenIngress, "Add a DNS provider")
+                        .with_href(DNS_PROVIDERS_PATH),
                 ),
             });
         }
     }
-    let managed_zone = address
-        .as_deref()
-        .and_then(|host| zone_for(host, &facts.zones))
-        .filter(|z| z.verified);
 
     // 2. A direct ingress with DNS Temps manages. A record already there is
     //    changed only when Temps manages it, and the plan says so.
-    let existing = match (direct, address.as_deref()) {
+    let existing = match (managed_direct, address.as_deref()) {
         (Some(direct), Some(host)) => planned_record(facts, host, record_type_of(direct.ips[0])),
         _ => PlannedRecord::Absent,
     };
@@ -1188,9 +1676,12 @@ pub fn plan(facts: &PlanFacts) -> ReachabilityPlan {
             action: None,
         });
     }
-    if let (Some(direct), Some(zone), None) = (direct, managed_zone, &dns_blocked) {
+    if let (Some(direct), Some(zone), None) = (managed_direct, managed_zone, &dns_blocked) {
         let ip = direct.ips[0];
         let mut warnings = Vec::new();
+        if let Some(warning) = dns_only_warning(facts, &shown, ip, zone) {
+            warnings.push(warning);
+        }
         if let PlannedRecord::Present { record } = &existing {
             if record.content != ip.to_string() {
                 warnings.push(format!(
@@ -1204,17 +1695,24 @@ pub fn plan(facts: &PlanFacts) -> ReachabilityPlan {
             kind: PlanOptionKind::DirectManagedDns,
             title: format!("Straight to {}", direct.name),
             description: format!(
-                "Temps points {shown} at {} ({ip}) through {} and issues its certificate.",
+                "Temps points {shown} at {} ({ip}) through {} and issues its certificate over \
+                 DNS-01, which needs no open port 80.",
                 direct.name, zone.provider_name
             ),
             actions: 1,
             way_in: format!("direct:{}", direct.name),
             steps: vec![
                 step(StepKind::AttachDomain, attach_label.clone()),
-                step(StepKind::SetDnsRecord, dns_label(ip, zone)),
+                step(
+                    StepKind::SetDnsRecord,
+                    format!("{} {}", dns_label(ip, zone), proxy_state(zone)),
+                ),
                 step(
                     StepKind::IssueCertificate,
-                    format!("Issue a certificate for {shown}"),
+                    format!(
+                        "Issue a certificate for {shown} over DNS-01 through {}",
+                        zone.provider_name
+                    ),
                 ),
                 step(StepKind::CheckReachability, format!("Check {shown}")),
             ],
@@ -1224,17 +1722,23 @@ pub fn plan(facts: &PlanFacts) -> ReachabilityPlan {
         });
     }
 
-    // 3 and 4. A new tunnel, on a worker that allows it.
-    let tunnel_worker = facts.tunnel_workers.first();
+    // 3 and 4. A new tunnel, on a worker that allows it or on the control
+    // plane (ADR-107 D5).
+    let tunnel_worker = new_tunnel_node(facts);
     if tunnels_possible && covering.is_none() {
-        match tunnel_worker {
+        match tunnel_worker.as_ref() {
             None => {
                 let reason = match facts.workers_refusing.first() {
                     Some(name) => format!(
                         "No worker lets Temps run a tunnel on it: {name} keeps its public \
-                         ingress to itself."
+                         ingress to itself, and the control plane cannot run one: {}",
+                        control_plane_tunnel_refusal(facts)
                     ),
-                    None => "No active worker can run a tunnel.".to_string(),
+                    None => format!(
+                        "No active worker can run a tunnel, and the control plane cannot run \
+                         one: {}",
+                        control_plane_tunnel_refusal(facts)
+                    ),
                 };
                 blocked_reasons.push(PlanBlocked {
                     reason,
@@ -1389,6 +1893,11 @@ pub fn plan(facts: &PlanFacts) -> ReachabilityPlan {
             draft.warnings.insert(0, warning.clone());
         }
     }
+    if let Some(host) = address.as_deref() {
+        for draft in &mut drafts {
+            add_edge_rule_steps(facts, host, draft);
+        }
+    }
     if facts.audience == Audience::SignedIn {
         if facts.gate == GateKind::CloudflareAccess {
             if let Err(blocked) = access_drafts(facts, &shown, &mut drafts) {
@@ -1453,6 +1962,226 @@ pub fn plan(facts: &PlanFacts) -> ReachabilityPlan {
     }
 }
 
+/// Said on every option that adds the Cloudflare edge rules (ADR 070 D3).
+pub fn edge_rules_warning(host: &str) -> String {
+    format!(
+        "Temps adds two Cloudflare rules for {host} only: a redirect from http:// to https:// \
+         (the token needs {}) and a WAF rule refusing Cloudflare's other ports such as 8080 \
+         and 8443 (the token needs {}; it can change every WAF custom rule in the zone). \
+         Without a permission Temps still publishes {host} and says which one is missing.",
+        EdgeRulePurpose::HttpsRedirect.permission(),
+        EdgeRulePurpose::StandardPorts.permission(),
+    )
+}
+
+/// What a tunnel address may answer besides HTTPS, as offered for `host`
+/// (ADR 070 D1): the choices, and the one taken when the user does not
+/// answer, which is the address's recorded choice, else HTTPS only. A
+/// hostname below the free certificate's reach cannot be HTTPS only:
+/// redirecting it to an HTTPS address without a certificate would take it
+/// down.
+pub fn http_policy_choices(facts: &PlanFacts, host: &str) -> (Vec<HttpPolicy>, HttpPolicy) {
+    // Only a zone Temps knows: a managed one, else the covering tunnel's.
+    // A guess (the last two labels) is wrong for `example.co.uk` and would
+    // refuse HTTPS only to every address in it; with no known zone the run
+    // checks the zone Cloudflare names before adding the redirect.
+    let zone = zone_for(host, &facts.zones)
+        .map(|z| z.domain.clone())
+        .or_else(|| covering_tunnel(facts, host).and_then(|t| t.zone.clone()))
+        .map(|z| z.trim_end_matches('.').to_ascii_lowercase());
+    let allowed: Vec<HttpPolicy> = if zone
+        .as_deref()
+        .is_some_and(|zone| below_free_certificate(host, zone))
+    {
+        vec![HttpPolicy::AllowHttp, HttpPolicy::AllowAll]
+    } else {
+        HttpPolicy::ALL.to_vec()
+    };
+    let default = facts
+        .http_policies
+        .get(host)
+        .copied()
+        .filter(|p| allowed.contains(p))
+        .unwrap_or(allowed[0]);
+    (allowed, default)
+}
+
+/// Whether an option publishes its address through a Cloudflare tunnel,
+/// and so offers the HTTPS-only choice (ADR 070).
+pub fn offers_http_policy(kind: PlanOptionKind) -> bool {
+    matches!(
+        kind,
+        PlanOptionKind::ExistingTunnel
+            | PlanOptionKind::NewTunnel
+            | PlanOptionKind::NewTunnelWithToken
+    )
+}
+
+fn http_policy_field(host: &str, allowed: &[HttpPolicy], default: HttpPolicy) -> SetupField {
+    let label = |policy: HttpPolicy| match policy {
+        HttpPolicy::HttpsOnly => "HTTPS only (recommended)".to_string(),
+        HttpPolicy::AllowHttp => "Also plain HTTP on port 80".to_string(),
+        HttpPolicy::AllowAll => "Also plain HTTP, and Cloudflare's other ports".to_string(),
+    };
+    let help = |policy: HttpPolicy| match policy {
+        HttpPolicy::HttpsOnly => format!(
+            "http://{host} redirects to HTTPS and Cloudflare's other ports (8080, 8443, …) \
+             are refused, with two Cloudflare rules for this hostname only."
+        ),
+        HttpPolicy::AllowHttp => format!(
+            "http://{host} serves the app unencrypted; only Cloudflare's other ports are \
+             refused."
+        ),
+        HttpPolicy::AllowAll => format!(
+            "No Cloudflare rule: {host} answers plain HTTP and on every port Cloudflare \
+             proxies."
+        ),
+    };
+    SetupField {
+        key: FIELD_HTTP_POLICY.to_string(),
+        label: "What it answers".to_string(),
+        help: Some(format!(
+            "Left unanswered: {}. Temps keeps the choice on the address, so making it \
+             reachable again offers the same. Choosing less than before leaves the rules an \
+             earlier run added; undo that run to remove them.",
+            label(default)
+        )),
+        kind: FieldKind::Choice {
+            choices: allowed
+                .iter()
+                .map(|p| FieldChoice {
+                    value: p.as_str().to_string(),
+                    label: label(*p),
+                    help: Some(help(*p)),
+                })
+                .collect(),
+        },
+        required: false,
+        placeholder: Some(default.as_str().to_string()),
+    }
+}
+
+/// The steps an option publishing `host` through a tunnel takes for
+/// `policy` (ADR 070 D1): the rules it wants, before the address is
+/// attached, and recording the choice right after.
+pub fn http_policy_steps(host: &str, policy: HttpPolicy) -> (Vec<PlanStep>, PlanStep) {
+    let mut rules = Vec::new();
+    if policy.wants(EdgeRulePurpose::HttpsRedirect) {
+        rules.push(step(
+            StepKind::RedirectToHttps,
+            format!(
+                "Redirect http://{host} to HTTPS, with a Cloudflare redirect rule for this \
+                 hostname only"
+            ),
+        ));
+    }
+    if policy.wants(EdgeRulePurpose::StandardPorts) {
+        rules.push(step(
+            StepKind::StandardPortsOnly,
+            format!(
+                "Refuse {host} on Cloudflare's other ports (8080, 8443, …), with a Cloudflare \
+                 WAF rule for this hostname only"
+            ),
+        ));
+    }
+    let record = step(
+        StepKind::SetHttpPolicy,
+        format!("Keep {host} at {}", policy.describe()),
+    );
+    (rules, record)
+}
+
+/// Put `policy`'s steps into `steps`: rules before attaching, the record
+/// right after. Any earlier policy steps are replaced, in the places `plan`
+/// gives them: the rules ahead of an Access app made just before attaching,
+/// the record after an audience set just after it, so applying a choice
+/// keeps the order the plan showed.
+pub fn place_http_policy_steps(steps: &mut Vec<PlanStep>, host: &str, policy: HttpPolicy) {
+    steps.retain(|s| {
+        !matches!(
+            s.kind,
+            StepKind::RedirectToHttps | StepKind::StandardPortsOnly | StepKind::SetHttpPolicy
+        )
+    });
+    let (rules, record) = http_policy_steps(host, policy);
+    let attach = steps.iter().position(|s| s.kind == StepKind::AttachDomain);
+    let mut at = attach.unwrap_or(0);
+    if at > 0 && steps[at - 1].kind == StepKind::AccessApp {
+        at -= 1;
+    }
+    let count = rules.len();
+    for (offset, added) in rules.into_iter().enumerate() {
+        steps.insert(at + offset, added);
+    }
+    let after = match attach.map(|i| i + count) {
+        Some(attach) if steps.get(attach + 1).map(|s| s.kind) == Some(StepKind::SetAudience) => {
+            attach + 2
+        }
+        Some(attach) => attach + 1,
+        None => at + count,
+    };
+    steps.insert(after.min(steps.len()), record);
+}
+
+/// The HTTPS-only choice an applied `option` takes (ADR 070 D1): the
+/// answer, else the default the plan showed. `None` for an option that
+/// offers no choice; `Err` for an answer the option does not offer.
+pub fn chosen_http_policy(
+    option: &PlanOption,
+    answer: Option<&str>,
+) -> Result<Option<HttpPolicy>, String> {
+    let Some(field) = option.fields.iter().find(|f| f.key == FIELD_HTTP_POLICY) else {
+        return Ok(None);
+    };
+    let FieldKind::Choice { choices } = &field.kind else {
+        return Ok(None);
+    };
+    let offered: Vec<HttpPolicy> = choices
+        .iter()
+        .filter_map(|c| HttpPolicy::parse(&c.value))
+        .collect();
+    let value = answer.or(field.placeholder.as_deref()).unwrap_or_default();
+    match HttpPolicy::parse(value).filter(|p| offered.contains(p)) {
+        Some(policy) => Ok(Some(policy)),
+        None => Err(format!(
+            "`{value}` is not one of the choices for what the address answers: {}.",
+            offered
+                .iter()
+                .map(|p| format!("`{}`", p.as_str()))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+    }
+}
+
+/// ADR 070 D1: an option that publishes `host` through a Cloudflare tunnel
+/// asks what the address answers besides HTTPS, HTTPS only by default, and
+/// shows the steps of the default.
+fn add_edge_rule_steps(facts: &PlanFacts, host: &str, draft: &mut OptionDraft) {
+    if !offers_http_policy(draft.kind) {
+        return;
+    }
+    let (allowed, default) = http_policy_choices(facts, host);
+    place_http_policy_steps(&mut draft.steps, host, default);
+    draft
+        .fields
+        .push(http_policy_field(host, &allowed, default));
+    if !allowed.contains(&HttpPolicy::HttpsOnly) {
+        draft.warnings.push(format!(
+            "HTTPS only is not offered for {host}: Cloudflare's free certificate covers one \
+             level below the zone only, and a redirect to an HTTPS address without a \
+             certificate would take {host} down. Once HTTPS works on it, add a redirect rule \
+             in Cloudflare (Rules → Redirect Rules)."
+        ));
+    }
+    if let Some(exposure) = default.exposure(host) {
+        draft.warnings.push(exposure);
+    }
+    if default.wants(EdgeRulePurpose::StandardPorts) {
+        draft.warnings.push(edge_rules_warning(host));
+    }
+}
+
 /// What a Cloudflare Access plan changes in the drafts (ADR 065 D9): only
 /// ways in through a tunnel stay, since Access sees nothing else, and the
 /// app in front of the address is used as found or created before the
@@ -1469,8 +2198,9 @@ fn access_drafts(
         return Err(PlanBlocked {
             reason: format!(
                 "Cloudflare Access only sees traffic that comes through a Cloudflare tunnel, \
-                 and no tunnel can carry {shown} here. Add a worker that allows a tunnel, or \
-                 use the Temps sign-in instead."
+                 and no tunnel can carry {shown} here.{} Add a worker that allows a tunnel, \
+                 or use the Temps sign-in instead.",
+                access_refusal_suffix(facts)
             ),
             action: Some(
                 ReachAction::new(ActionKind::OpenIngress, "Set up ingress")
@@ -1838,7 +2568,7 @@ pub fn becomes_public(facts: &PlanFacts, host: &str) -> Option<String> {
 }
 
 /// A private plan that offers nothing, and why.
-fn private_blocked(
+pub(crate) fn private_blocked(
     address: Option<String>,
     address_error: Option<String>,
     blocked: PlanBlocked,
@@ -1857,713 +2587,9 @@ fn private_blocked(
     }
 }
 
-/// What a private address is as a tailnet name (ADR 065 D1).
-enum TailnetName<'a> {
-    /// A worker's own name.
-    Machine(&'a TailnetWorkerFact),
-    /// Under a tailnet, and no machine's name: only a Service gives it.
-    UnderTailnet,
-    Other,
-}
-
-fn tailnet_name<'a>(facts: &'a PlanFacts, host: &str) -> TailnetName<'a> {
-    let host = temps_core::tailnet::normalize_name(host);
-    if let Some(worker) = facts
-        .tailnet_workers
-        .iter()
-        .find(|w| w.report.dns_name.as_deref() == Some(host.as_str()))
-    {
-        return TailnetName::Machine(worker);
-    }
-    let under = |suffix: &str| host.ends_with(&format!(".{suffix}"));
-    if under("ts.net")
-        || facts
-            .tailnet_workers
-            .iter()
-            .filter_map(|w| w.report.tailnet.as_deref())
-            .any(under)
-    {
-        TailnetName::UnderTailnet
-    } else {
-        TailnetName::Other
-    }
-}
-
-/// Workers whose owner allowed Tailscale Serve, the one the environment
-/// runs on first.
-fn serve_candidates(facts: &PlanFacts) -> Vec<&TailnetWorkerFact> {
-    let mut workers: Vec<&TailnetWorkerFact> = facts
-        .tailnet_workers
-        .iter()
-        .filter(|w| w.report.consent)
-        .collect();
-    workers.sort_by_key(|w| Some(&w.name) != facts.suggested_private_worker.as_ref());
-    workers
-}
-
-/// Why `worker` cannot serve its machine name for this app now, with what
-/// fixes it (ADR 065 D5's messages), in the order the agent decides them.
-pub fn machine_name_problem(
-    facts: &PlanFacts,
-    worker: &TailnetWorkerFact,
-) -> Option<(String, Option<ReachAction>)> {
-    let node = worker.name.as_str();
-    let report = &worker.report;
-    if let Some(problem) = tailnet_worker_problem(node, report, worker.minutes_ago) {
-        return Some(problem);
-    }
-    let name = report.dns_name.clone().unwrap_or_default();
-    let problem = |message: String| Some((message, None));
-    if let Some(listener) = worker.listener_on_tailscale {
-        return problem(format!(
-            "{}.",
-            tailnet_messages::listener_exclusive(node, &listener.to_string())
-        ));
-    }
-    if let Some(held_by) = &report.port_443_held_by {
-        return problem(tailnet_messages::slot_taken(&name, held_by));
-    }
-    if report.port_443_funnel {
-        return problem(tailnet_messages::funnel(node));
-    }
-    if facts
-        .serve_entries
-        .iter()
-        .any(|e| e.node_id == worker.id && e.hostname == name && e.removing)
-    {
-        return problem(format!(
-            "An earlier setup of `{name}` is still being taken off {node}'s Serve config. Try \
-             again in a minute."
-        ));
-    }
-    None
-}
-
-/// Why `worker` cannot host a Tailscale Service now (ADR 065 D5): what
-/// keeps tailscaled from serving at all, then a device with no tag.
-pub fn service_host_problem(worker: &TailnetWorkerFact) -> Option<(String, Option<ReachAction>)> {
-    let node = worker.name.as_str();
-    let report = &worker.report;
-    if let Some(problem) = tailnet_worker_problem(node, report, worker.minutes_ago) {
-        return Some(problem);
-    }
-    if report.tags.is_empty() {
-        let machine = report.dns_name.clone().unwrap_or_default();
-        return Some((
-            tailnet_messages::not_tagged(
-                node,
-                report.login.as_deref().unwrap_or("a user"),
-                &machine,
-            ),
-            Some(
-                ReachAction::new(ActionKind::RunCommand, format!("On {node}, as root, run"))
-                    .with_command(format!(
-                        "sudo tailscale up --advertise-tags={}",
-                        tailscale::DEFAULT_TAG
-                    )),
-            ),
-        ));
-    }
-    None
-}
-
-/// The tag a Service on `worker` is for: `tag:temps` when the worker has
-/// it, else its first (ADR 065 D4).
-pub fn service_tag(worker: &TailnetWorkerFact) -> String {
-    let tags = &worker.report.tags;
-    tags.iter()
-        .find(|t| t.as_str() == tailscale::DEFAULT_TAG)
-        .or_else(|| tags.first())
-        .cloned()
-        .unwrap_or_else(|| tailscale::DEFAULT_TAG.to_string())
-}
-
-/// The Service `host` names, with its tailnet: one valid label directly
-/// under the MagicDNS suffix of a worker that reports one, and not a
-/// machine's name. `myapp.example.ts.net` → `(svc:myapp, example.ts.net)`.
-pub fn service_of(facts: &PlanFacts, host: &str) -> Option<(String, String)> {
-    let host = temps_core::tailnet::normalize_name(host);
-    if facts
-        .tailnet_workers
-        .iter()
-        .any(|w| w.report.dns_name.as_deref() == Some(host.as_str()))
-    {
-        return None;
-    }
-    facts
-        .tailnet_workers
-        .iter()
-        .filter_map(|w| w.report.tailnet.as_deref())
-        .find_map(|tailnet| {
-            let label = host.strip_suffix(&format!(".{tailnet}"))?;
-            temps_core::tailnet::valid_service_label(label)
-                .then(|| (tailscale::service_name(label), tailnet.to_string()))
-        })
-}
-
-/// The worker that hosts a Service on `tailnet`: one whose owner allowed
-/// Serve and that can host one now, the environment's first.
-pub fn service_worker<'a>(facts: &'a PlanFacts, tailnet: &str) -> Option<&'a TailnetWorkerFact> {
-    serve_candidates(facts)
-        .into_iter()
-        .filter(|w| w.report.tailnet.as_deref() == Some(tailnet))
-        .find(|w| service_host_problem(w).is_none())
-}
-
-/// The cluster's credential, when a run can use it.
-fn usable_credential(facts: &PlanFacts) -> Option<&TailscaleCredentialFact> {
-    facts
-        .tailscale_credential
-        .as_ref()
-        .filter(|c| c.refusal.is_none())
-}
-
-/// A Service address for this app on the first tailnet with a worker that
-/// can host one: `<project>-<environment>.<tailnet>` (ADR 065 D1).
-fn suggested_service_address(facts: &PlanFacts) -> Option<String> {
-    let label = suggested_label(facts);
-    if !temps_core::tailnet::valid_service_label(&label) {
-        return None;
-    }
-    serve_candidates(facts)
-        .into_iter()
-        .filter(|w| service_host_problem(w).is_none())
-        .filter_map(|w| w.report.tailnet.as_deref())
-        .map(|tailnet| format!("{label}.{tailnet}"))
-        .find(|c| !facts.taken_elsewhere.contains(c))
-}
-
-/// The address a private plan is for: as asked, else in ADR 065 D1's
-/// order a Service when the cluster has a usable Tailscale credential, the
-/// name of a worker that can serve it through Tailscale Serve, one under a
-/// zone Temps manages (which a listener needs for its record and its DNS-01
-/// certificate), and last a Service after pasting a credential.
-pub fn planned_private_address(facts: &PlanFacts) -> Result<Option<String>, String> {
-    if facts
-        .requested
-        .as_deref()
-        .is_some_and(|r| !r.trim().is_empty())
-    {
-        return planned_address(facts);
-    }
-    let free = |c: &String| !facts.taken_elsewhere.contains(c);
-    if usable_credential(facts).is_some() {
-        if let Some(address) = suggested_service_address(facts) {
-            return Ok(Some(address));
-        }
-    }
-    if let Some(name) = serve_candidates(facts)
-        .into_iter()
-        .filter(|w| machine_name_problem(facts, w).is_none())
-        .filter_map(|w| w.report.dns_name.clone())
-        .find(free)
-    {
-        return Ok(Some(name));
-    }
-    let label = suggested_label(facts);
-    if let Some(address) = facts
-        .zones
-        .iter()
-        .filter(|z| z.verified)
-        .map(|z| format!("{label}.{}", z.domain.trim_end_matches('.')))
-        .find(|c| free(c) && !facts.attached_here.contains(c))
-    {
-        return Ok(Some(address));
-    }
-    Ok(suggested_service_address(facts))
-}
-
-/// The plan for a private address: a worker's own tailnet name through
-/// Tailscale Serve (ADR 065 D1), or its private listener (ADR 064 D5).
-fn plan_private(facts: &PlanFacts) -> ReachabilityPlan {
-    let ask_address = facts
-        .requested
-        .as_deref()
-        .is_none_or(|r| r.trim().is_empty());
-    let address = match planned_private_address(facts) {
-        Ok(address) => address,
-        Err(error) => {
-            return private_blocked(
-                facts.requested.clone(),
-                Some(error.clone()),
-                PlanBlocked {
-                    reason: error,
-                    action: None,
-                },
-            )
-        }
-    };
-    match address.as_deref().map(|a| tailnet_name(facts, a)) {
-        Some(TailnetName::Machine(worker)) => plan_machine_name(facts, worker, address.clone()),
-        Some(TailnetName::UnderTailnet)
-            if address
-                .as_deref()
-                .is_some_and(|a| service_of(facts, a).is_some()) =>
-        {
-            plan_service(facts, address.clone())
-        }
-        Some(TailnetName::UnderTailnet) => {
-            let reason = tailnet_messages::service_only(address.as_deref().unwrap_or_default());
-            private_blocked(
-                address,
-                None,
-                PlanBlocked {
-                    reason,
-                    action: None,
-                },
-            )
-        }
-        Some(TailnetName::Other) | None => {
-            let listener = plan_listener(facts, address, ask_address);
-            // Nothing asked for and no listener fits: a worker that allowed
-            // Serve says what keeps its name from working instead.
-            if listener.options.is_empty() && ask_address {
-                if let Some((reason, action)) = serve_candidates(facts)
-                    .first()
-                    .and_then(|w| machine_name_problem(facts, w))
-                {
-                    return private_blocked(listener.address, None, PlanBlocked { reason, action });
-                }
-            }
-            listener
-        }
-    }
-}
-
-/// The plan for `tailnet_users` (ADR 065 D6): a private plan, kept to the
-/// ways in that can tell who a visitor is, on agents that check it.
-fn plan_tailnet_users(facts: &PlanFacts) -> ReachabilityPlan {
-    let blocked = |address: Option<String>, reason: String, action: Option<ReachAction>| {
-        let mut plan = private_blocked(address, None, PlanBlocked { reason, action });
-        plan.audience = Audience::TailnetUsers;
-        plan.principals = facts.principals.clone();
-        plan
-    };
-    if facts.principals.is_empty() {
-        return blocked(
-            facts.requested.clone(),
-            tailnet_messages::NO_PRINCIPALS.to_string(),
-            None,
-        );
-    }
-    let mut planned = plan_private(facts);
-    planned.audience = Audience::TailnetUsers;
-    planned.principals = facts.principals.clone();
-    let who = AddressAudience {
-        audience: Audience::TailnetUsers,
-        principals: facts.principals.clone(),
-        ..AddressAudience::default()
-    }
-    .describe();
-    let listed = facts
-        .principals
-        .iter()
-        .map(|p| p.value.as_str())
-        .collect::<Vec<_>>()
-        .join(", ");
-    let shown = planned
-        .address
-        .clone()
-        .unwrap_or_else(|| "the address".to_string());
-    let mut refusals: Vec<(String, Option<ReachAction>)> = Vec::new();
-    planned.options.retain_mut(|option| {
-        let node = option
-            .way_in
-            .strip_prefix("private:")
-            .unwrap_or_default()
-            .to_string();
-        if option.kind == PlanOptionKind::PrivateWorker {
-            let Some((worker, ip)) = private_worker(facts) else {
-                return false;
-            };
-            // D6: whois answers only for Tailscale peers, and asking it
-            // needs the worker owner's consent.
-            if !worker.tailscale {
-                refusals.push((tailnet_messages::users_need_tailnet(&ip.to_string()), None));
-                return false;
-            }
-            let consent = facts
-                .tailnet_workers
-                .iter()
-                .any(|w| w.id == worker.id && w.report.consent);
-            if !consent {
-                refusals.push((
-                    tailnet_messages::users_need_consent(&worker.name),
-                    Some(
-                        ReachAction::new(
-                            ActionKind::RunCommand,
-                            format!("On {}, as root, run", worker.name),
-                        )
-                        .with_command(temps_core::tailnet::TAILSCALE_SERVE_COMMAND),
-                    ),
-                ));
-                return false;
-            }
-        }
-        if !facts.identity_workers.contains(&node) {
-            refusals.push((
-                format!(
-                    "{shown} admits only listed tailnet users, and the agent on `{node}` cannot \
-                     check who they are. Update the agent on `{node}`, then plan again."
-                ),
-                None,
-            ));
-            return false;
-        }
-        for step in &mut option.steps {
-            if step.kind == StepKind::SetAudience {
-                step.label = format!("Make {shown} private to your tailnet, {who}");
-            }
-        }
-        option.warnings.insert(
-            0,
-            format!(
-                "Only {listed} can open {shown}. Anyone else on your tailnet gets a page that \
-                 says it admits only listed tailnet users. Changing who is listed needs a \
-                 recent password or passkey confirmation."
-            ),
-        );
-        true
-    });
-    for (index, option) in planned.options.iter_mut().enumerate() {
-        option.recommended = index == 0;
-    }
-    if planned.options.is_empty() && planned.blocked.is_none() {
-        let (reason, action) = refusals.into_iter().next().unwrap_or_else(|| {
-            (
-                "No way in that can tell who a tailnet visitor is is available.".to_string(),
-                None,
-            )
-        });
-        return blocked(planned.address.clone(), reason, action);
-    }
-    planned
-}
-
-/// The plan for a worker's own tailnet name (ADR 065 D1 option 3):
-/// tailscaled serves it and gets its certificate, so nothing is written to
-/// DNS or `domains`.
-fn plan_machine_name(
-    facts: &PlanFacts,
-    worker: &TailnetWorkerFact,
-    address: Option<String>,
-) -> ReachabilityPlan {
-    let blocked = |reason: String, action: Option<ReachAction>| {
-        private_blocked(address.clone(), None, PlanBlocked { reason, action })
-    };
-    if facts.deployed && !facts.served_by_workers {
-        return blocked(
-            format!(
-                "{} runs on the control plane, and a tailnet name is served by a worker, which \
-                 only carries what workers serve. Deploy it to a worker first.",
-                facts.environment_name
-            ),
-            None,
-        );
-    }
-    if let Some((reason, action)) = machine_name_problem(facts, worker) {
-        return blocked(reason, action);
-    }
-    let node = worker.name.as_str();
-    let name = address.clone().unwrap_or_default();
-    let attached = facts.attached_here.contains(&name);
-    let mut warnings = vec![
-        tailnet_messages::machine_name_cost(&name, node),
-        format!(
-            "Tailscale's certificate for `{name}` is in public certificate logs, so the name is \
-             no longer secret. Only devices on your tailnet can connect to it."
-        ),
-    ];
-    if attached
-        && facts
-            .audiences
-            .iter()
-            .any(|(a, au)| a == &name && *au == Audience::Public)
-    {
-        warnings.push(format!(
-            "{name} is public now. This makes it private: only devices on your tailnet can open \
-             it, and anyone else who uses it loses access. It needs a recent password or \
-             passkey confirmation."
-        ));
-    }
-    if !facts.deployed {
-        warnings.push(format!(
-            "Nothing is deployed to {} yet: it answers once a deployment runs on a worker.",
-            facts.environment_name
-        ));
-    }
-    let option = PlanOption {
-        kind: PlanOptionKind::TailscaleServe,
-        title: format!("Only my tailnet, at {name}"),
-        description: format!(
-            "{node} serves {name}, its own name in your tailnet, with Tailscale Serve: only \
-             devices on your tailnet can open it, Tailscale gives it its certificate, and no DNS \
-             record is added anywhere."
-        ),
-        actions: 1,
-        recommended: true,
-        way_in: format!("private:{node}"),
-        steps: vec![
-            step(
-                StepKind::AttachDomain,
-                if attached {
-                    format!("{name} is already on {}", facts.environment_name)
-                } else {
-                    format!("Attach {name} to {}", facts.environment_name)
-                },
-            ),
-            step(
-                StepKind::SetAudience,
-                format!("Make {name} private to your tailnet on {node}"),
-            ),
-            step(
-                StepKind::ConfigureTailscaleServe,
-                format!("Have {node} serve {name} with Tailscale Serve"),
-            ),
-            step(
-                StepKind::CheckReachability,
-                format!("Check {name} from {node} and from outside"),
-            ),
-        ],
-        fields: Vec::new(),
-        warnings,
-        confirmation: None,
-        required_permissions: permissions_for(PlanOptionKind::TailscaleServe)
-            .iter()
-            .map(ToString::to_string)
-            .collect(),
-    };
-    ReachabilityPlan {
-        plan_id: None,
-        fingerprint: None,
-        expires_at: None,
-        audience: Audience::Private,
-        address,
-        address_error: None,
-        options: vec![option],
-        blocked: None,
-        gate: None,
-        principals: Vec::new(),
-    }
-}
-
-/// The plan for the app's own name in the tailnet, a Tailscale Service
-/// (ADR 065 D1 options 1, 2 and 4): tailscaled on a tagged worker serves it
-/// and gets its certificate, the Service is created through the API only
-/// when absent, and the tailnet admin approves the host.
-fn plan_service(facts: &PlanFacts, address: Option<String>) -> ReachabilityPlan {
-    let blocked = |reason: String, action: Option<ReachAction>| {
-        private_blocked(address.clone(), None, PlanBlocked { reason, action })
-    };
-    let name = address.clone().unwrap_or_default();
-    let Some((service, tailnet)) = service_of(facts, &name) else {
-        return blocked(tailnet_messages::service_only(&name), None);
-    };
-    if facts.deployed && !facts.served_by_workers {
-        return blocked(
-            format!(
-                "{} runs on the control plane, and a tailnet name is served by a worker, which \
-                 only carries what workers serve. Deploy it to a worker first.",
-                facts.environment_name
-            ),
-            None,
-        );
-    }
-    let Some(worker) = service_worker(facts, &tailnet) else {
-        // Say what keeps the likeliest worker from hosting it.
-        let on_tailnet: Vec<&TailnetWorkerFact> = serve_candidates(facts)
-            .into_iter()
-            .filter(|w| w.report.tailnet.as_deref() == Some(tailnet.as_str()))
-            .collect();
-        return match on_tailnet.first().and_then(|w| service_host_problem(w)) {
-            Some((reason, action)) => blocked(reason, action),
-            None => blocked(
-                format!(
-                    "No worker on tailnet {tailnet} lets Temps use its Tailscale. Run `{}` on \
-                     the worker that should serve {name}.",
-                    temps_core::tailnet::TAILSCALE_SERVE_COMMAND
-                ),
-                None,
-            ),
-        };
-    };
-    if facts
-        .serve_entries
-        .iter()
-        .any(|e| e.node_id == worker.id && e.hostname == name && e.removing)
-    {
-        return blocked(
-            format!(
-                "An earlier setup of `{name}` is still being taken off {}'s Serve config. Try \
-                 again in a minute.",
-                worker.name
-            ),
-            None,
-        );
-    }
-    let node = worker.name.as_str();
-    let tag = service_tag(worker);
-    let (kind, fields) = match &facts.tailscale_credential {
-        Some(credential) => match &credential.refusal {
-            Some(refusal) => return blocked(refusal.clone(), None),
-            None => (PlanOptionKind::TailscaleService, Vec::new()),
-        },
-        None => (
-            PlanOptionKind::TailscaleServiceWithCredential,
-            TailscaleFactory::fields(),
-        ),
-    };
-    // ADR 065 D4: create only when absent; this install's own is found.
-    let found = match facts.service_seen.as_ref().filter(|(s, _)| *s == service) {
-        Some((_, ServiceSeen::Unreadable(error))) => {
-            return blocked(
-                format!("Temps could not read `{service}` from your tailnet: {error}"),
-                None,
-            )
-        }
-        Some((_, ServiceSeen::Found(definition))) => {
-            match tailscale::ownership(definition, &facts.install_id) {
-                Ownership::Foreign => {
-                    return blocked(tailnet_messages::service_taken(&service), None)
-                }
-                Ownership::Ours { .. } => {
-                    if let Some(why) = definition.differs_from_fixed(&tag) {
-                        return blocked(
-                            format!(
-                                "{why}. Temps never changes a Service, so it cannot use it as it \
-                                 is: put it back, or pick another name."
-                            ),
-                            None,
-                        );
-                    }
-                    true
-                }
-            }
-        }
-        Some((_, ServiceSeen::Absent)) | None => false,
-    };
-    let attached = facts.attached_here.contains(&name);
-    let mut warnings = vec![
-        format!(
-            "The tailnet admin approves {node} as the host of `{service}`, at \
-             login.tailscale.com/admin/services, or once for every setup with this policy entry: \
-             {}. Temps waits for it and never approves hosts itself.",
-            tailscale::auto_approvers_snippet(&service, &tag)
-        ),
-        format!(
-            "Tailscale's certificate for `{name}` is in public certificate logs, so the name is \
-             no longer secret. Only devices on your tailnet can connect to it."
-        ),
-    ];
-    if kind == PlanOptionKind::TailscaleServiceWithCredential {
-        warnings.push(
-            "The OAuth client's `services` scope is tailnet-wide: whoever holds its secret can \
-             create, change and delete every Service in your tailnet. Temps seals it, never shows \
-             it again, and asks for `services` and `devices:core:read` only."
-                .to_string(),
-        );
-    }
-    if attached
-        && facts
-            .audiences
-            .iter()
-            .any(|(a, au)| a == &name && *au == Audience::Public)
-    {
-        warnings.push(format!(
-            "{name} is public now. This makes it private: only devices on your tailnet can open \
-             it, and anyone else who uses it loses access. It needs a recent password or \
-             passkey confirmation."
-        ));
-    }
-    if !facts.deployed {
-        warnings.push(format!(
-            "Nothing is deployed to {} yet: it answers once a deployment runs on a worker.",
-            facts.environment_name
-        ));
-    }
-    let mut steps = Vec::new();
-    if kind == PlanOptionKind::TailscaleServiceWithCredential {
-        steps.push(step(
-            StepKind::SaveTailscaleCredential,
-            "Check the Tailscale OAuth client's scopes and save it",
-        ));
-    }
-    steps.extend([
-        step(
-            StepKind::AttachDomain,
-            if attached {
-                format!("{name} is already on {}", facts.environment_name)
-            } else {
-                format!("Attach {name} to {}", facts.environment_name)
-            },
-        ),
-        step(
-            StepKind::SetAudience,
-            format!("Make {name} private to your tailnet on {node}"),
-        ),
-        step(
-            StepKind::DefineTailscaleService,
-            if found {
-                format!("Use `{service}`, which this Temps install made earlier")
-            } else {
-                format!("Create `{service}` in your tailnet, for hosts tagged {tag}")
-            },
-        ),
-        step(
-            StepKind::ConfigureTailscaleServe,
-            format!("Have {node} serve and advertise `{service}`"),
-        ),
-        step(
-            StepKind::WaitForServiceApproval,
-            format!("Wait for the tailnet admin to approve {node} as its host"),
-        ),
-        step(
-            StepKind::CheckReachability,
-            format!("Check {name} from {node} and from outside"),
-        ),
-    ]);
-    let option = PlanOption {
-        kind,
-        title: format!("Only my tailnet, at {name}"),
-        description: format!(
-            "{node} serves {name}, this app's own name in your tailnet, as the Tailscale Service \
-             `{service}`: only devices on your tailnet can open it, Tailscale gives it its \
-             certificate, the name stays if the app moves to another worker, and no DNS record \
-             is added anywhere."
-        ),
-        actions: if kind == PlanOptionKind::TailscaleServiceWithCredential {
-            3
-        } else {
-            2
-        },
-        recommended: true,
-        way_in: format!("private:{node}"),
-        steps,
-        fields,
-        warnings,
-        confirmation: None,
-        required_permissions: permissions_for(kind)
-            .iter()
-            .map(ToString::to_string)
-            .collect(),
-    };
-    ReachabilityPlan {
-        plan_id: None,
-        fingerprint: None,
-        expires_at: None,
-        audience: Audience::Private,
-        address,
-        address_error: None,
-        options: vec![option],
-        blocked: None,
-        gate: None,
-        principals: Vec::new(),
-    }
-}
-
 /// The plan for a private address on a worker's private listener (ADR 064
 /// D5): DNS in a zone Temps manages, a DNS-01 certificate.
-fn plan_listener(
+pub(crate) fn plan_listener(
     facts: &PlanFacts,
     address: Option<String>,
     ask_address: bool,
@@ -2572,18 +2598,27 @@ fn plan_listener(
     let block = |reason: String, action: Option<ReachAction>| PlanBlocked { reason, action };
     let shown = address.clone().unwrap_or_else(|| "the address".to_string());
 
-    if facts.deployed && !facts.served_by_workers {
+    // ADR-115 D6: what the control plane runs, this machine serves, once
+    // the operator lets it.
+    let on_control_plane = runs_on_control_plane(facts);
+    if on_control_plane && facts.private_workers.is_empty() {
         return blocked_plan(
             address,
             None,
             block(
                 format!(
-                    "{} runs on the control plane, and a private address is served by a \
-                     worker's private listener, which only carries what workers serve. Deploy \
-                     it to a worker first.",
+                    "{} runs on this machine, which serves private addresses only once you \
+                     allow it. Serve them from this machine on its private network (Tailscale, \
+                     WireGuard, your LAN…), then plan again.",
                     facts.environment_name
                 ),
-                None,
+                Some(
+                    ReachAction::new(
+                        ActionKind::ServePrivately,
+                        "Serve private addresses from this machine",
+                    )
+                    .with_command(crate::reachability::service::CONTROL_PLANE_PRIVATE_COMMAND),
+                ),
             ),
         );
     }
@@ -2595,6 +2630,15 @@ fn plan_listener(
             facts.private_workers.first(),
             &facts.suggested_private_worker,
         ) {
+            (Some(w), _) if w.id == temps_core::CONTROL_PLANE_NODE_ID => {
+                let reason = format!(
+                    "This machine is allowed to serve private addresses, but does not yet: {}",
+                    w.error
+                        .clone()
+                        .unwrap_or_else(|| "it is not bound on a private address.".to_string())
+                );
+                return blocked_plan(address, None, block(reason, None));
+            }
             (Some(w), _) => (
                 format!(
                     "{} is in private mode, but its private listener is not running: {}",
@@ -2651,11 +2695,14 @@ fn plan_listener(
             );
         }
     }
-    let range = temps_core::worker_ingress::private_block(ip).unwrap_or("its private network");
+    let range = worker
+        .range(ip)
+        .map(|r| r.replace(',', ", "))
+        .unwrap_or_else(|| "its private network".to_string());
     let network = if worker.tailscale {
         "Tailscale".to_string()
     } else {
-        range.to_string()
+        range.clone()
     };
 
     let Some(zone) = address
@@ -2834,6 +2881,23 @@ fn plan_listener(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::providers::tailscale::{self, TailscaleFactory};
+
+    /// [`super::plan`] with the providers that ship with Temps.
+    fn plan(facts: &PlanFacts) -> ReachabilityPlan {
+        super::plan(facts, &ProviderRegistry::builtin())
+    }
+
+    /// [`super::choice`] with the providers that ship with Temps.
+    fn choice(facts: &PlanFacts) -> AudienceChoice {
+        super::choice(facts, &ProviderRegistry::builtin())
+    }
+
+    /// [`super::address_for_audience`] with the providers that ship with
+    /// Temps.
+    fn address_for_audience(facts: &PlanFacts) -> Result<Option<String>, String> {
+        super::address_for_audience(facts, &ProviderRegistry::builtin())
+    }
 
     fn tunnel(name: &str, domain: &str, zone: &str) -> TunnelFact {
         TunnelFact {
@@ -2845,8 +2909,11 @@ mod tests {
             zone: Some(zone.into()),
             ready: true,
             has_nodes: true,
+            on_control_plane: false,
+            on_workers: true,
             auto_publish: true,
             environment_hosts: false,
+            host_suffix: None,
         }
     }
 
@@ -2858,6 +2925,7 @@ mod tests {
             domain: domain.into(),
             verified: true,
             auto_manage: true,
+            proxied_by_default: false,
         }
     }
 
@@ -3001,7 +3069,7 @@ mod tests {
             service_addresses: vec![],
             ..facts
         };
-        let plan = super::plan(&alone);
+        let plan = super::plan(&alone, &ProviderRegistry::builtin());
         let option = plan.options.first().expect("an option");
         assert!(
             !option.warnings.iter().any(|w| w.contains("stays open")),
@@ -3112,6 +3180,315 @@ mod tests {
         assert_eq!(first.fields[0].key, FIELD_ADDRESS);
     }
 
+    /// ADR 070 D1/D2: a tunnel option shows the HTTPS redirect and the
+    /// port rule, for this hostname only, before the address is attached,
+    /// and says which token permissions they need. Direct options do not.
+    #[test]
+    fn a_tunnel_plan_shows_the_https_redirect_and_the_port_rule() {
+        let facts = PlanFacts {
+            tunnels: vec![tunnel("homelab", "example.com", "example.com")],
+            zones: vec![zone("example.com", "cloudflare")],
+            directs: vec![direct(true)],
+            ..base()
+        };
+        let plan = plan(&facts);
+        let tunneled = &plan.options[0];
+        assert_eq!(tunneled.kind, PlanOptionKind::ExistingTunnel);
+        assert_eq!(
+            tunneled.steps.iter().map(|s| s.kind).collect::<Vec<_>>(),
+            vec![
+                StepKind::RedirectToHttps,
+                StepKind::StandardPortsOnly,
+                StepKind::AttachDomain,
+                StepKind::SetHttpPolicy,
+                StepKind::WaitForPublication,
+                StepKind::CheckReachability,
+            ]
+        );
+        // HTTPS only is the default, offered with the two ways off it.
+        let field = tunneled
+            .fields
+            .iter()
+            .find(|f| f.key == FIELD_HTTP_POLICY)
+            .expect("the choice");
+        assert!(!field.required);
+        assert_eq!(field.placeholder.as_deref(), Some("https_only"));
+        let FieldKind::Choice { choices } = &field.kind else {
+            panic!("a choice field");
+        };
+        assert_eq!(
+            choices.iter().map(|c| c.value.as_str()).collect::<Vec<_>>(),
+            vec!["https_only", "allow_http", "allow_all"]
+        );
+        assert_eq!(choices[0].label, "HTTPS only (recommended)");
+        assert!(!tunneled
+            .warnings
+            .iter()
+            .any(|w| w.contains("unencrypted HTTP")));
+        assert_eq!(
+            tunneled.steps[0].label,
+            "Redirect http://myapp.example.com to HTTPS, with a Cloudflare redirect rule for \
+             this hostname only"
+        );
+        assert!(tunneled.steps[1]
+            .label
+            .starts_with("Refuse myapp.example.com on Cloudflare's other ports (8080, 8443"));
+        assert!(tunneled.warnings.iter().any(|w| w
+            .contains("the token needs Zone · Single Redirect · Edit")
+            && w.contains("Zone · Zone WAF · Edit")
+            && w.contains("still publishes")));
+        let direct = &plan.options[1];
+        assert_eq!(direct.kind, PlanOptionKind::DirectManagedDns);
+        assert!(!direct.steps.iter().any(|s| matches!(
+            s.kind,
+            StepKind::RedirectToHttps | StepKind::StandardPortsOnly
+        )));
+    }
+
+    /// ADR 070 D1: a new tunnel adds the rules once it exists, right
+    /// before the address is attached.
+    #[test]
+    fn a_new_tunnel_plan_adds_the_rules_before_attaching() {
+        let facts = PlanFacts {
+            requested: Some("myapp.example.com".into()),
+            tunnel_workers: vec![worker()],
+            ..base()
+        };
+        let plan = plan(&facts);
+        assert_eq!(kinds(&plan), vec![PlanOptionKind::NewTunnelWithToken]);
+        let kinds: Vec<StepKind> = plan.options[0].steps.iter().map(|s| s.kind).collect();
+        let at = kinds
+            .iter()
+            .position(|k| *k == StepKind::RedirectToHttps)
+            .expect("redirect");
+        assert_eq!(
+            &kinds[at - 1..at + 3],
+            &[
+                StepKind::WaitForTunnel,
+                StepKind::RedirectToHttps,
+                StepKind::StandardPortsOnly,
+                StepKind::AttachDomain
+            ]
+        );
+        // The token help names the optional permissions.
+        let token = plan.options[0]
+            .fields
+            .iter()
+            .find(|f| f.key == FIELD_TOKEN)
+            .expect("token field");
+        assert!(token
+            .help
+            .as_deref()
+            .is_some_and(|h| h.contains("Zone · Single Redirect · Edit")));
+    }
+
+    /// ADR 070 D1: no redirect for a hostname the free certificate does
+    /// not cover; the port rule stays, and the plan says why.
+    #[test]
+    fn a_hostname_below_the_free_certificate_gets_no_redirect() {
+        let facts = PlanFacts {
+            requested: Some("myapp.lab.example.com".into()),
+            tunnels: vec![tunnel("homelab", "lab.example.com", "example.com")],
+            zones: vec![zone("example.com", "cloudflare")],
+            ..base()
+        };
+        let plan = plan(&facts);
+        let option = &plan.options[0];
+        assert_eq!(option.kind, PlanOptionKind::ExistingTunnel);
+        let kinds: Vec<StepKind> = option.steps.iter().map(|s| s.kind).collect();
+        assert!(!kinds.contains(&StepKind::RedirectToHttps));
+        assert_eq!(kinds[0], StepKind::StandardPortsOnly);
+        assert!(option
+            .warnings
+            .iter()
+            .any(|w| w.starts_with("HTTPS only is not offered for myapp.lab.example.com")));
+        let (allowed, default) = http_policy_choices(&facts, "myapp.lab.example.com");
+        assert_eq!(allowed, vec![HttpPolicy::AllowHttp, HttpPolicy::AllowAll]);
+        assert_eq!(default, HttpPolicy::AllowHttp);
+    }
+
+    fn policy_steps(policy: HttpPolicy) -> Vec<StepKind> {
+        let mut steps = vec![
+            step(StepKind::AttachDomain, "attach"),
+            step(StepKind::WaitForPublication, "wait"),
+            step(StepKind::CheckReachability, "check"),
+        ];
+        place_http_policy_steps(&mut steps, "myapp.example.com", policy);
+        steps.iter().map(|s| s.kind).collect()
+    }
+
+    /// ADR 070 D1: each choice runs only the rules it wants, and always
+    /// records itself right after the address is attached.
+    #[test]
+    fn each_choice_runs_only_its_rules() {
+        assert_eq!(
+            policy_steps(HttpPolicy::HttpsOnly),
+            vec![
+                StepKind::RedirectToHttps,
+                StepKind::StandardPortsOnly,
+                StepKind::AttachDomain,
+                StepKind::SetHttpPolicy,
+                StepKind::WaitForPublication,
+                StepKind::CheckReachability,
+            ]
+        );
+        assert_eq!(
+            policy_steps(HttpPolicy::AllowHttp),
+            vec![
+                StepKind::StandardPortsOnly,
+                StepKind::AttachDomain,
+                StepKind::SetHttpPolicy,
+                StepKind::WaitForPublication,
+                StepKind::CheckReachability,
+            ]
+        );
+        assert_eq!(
+            policy_steps(HttpPolicy::AllowAll),
+            vec![
+                StepKind::AttachDomain,
+                StepKind::SetHttpPolicy,
+                StepKind::WaitForPublication,
+                StepKind::CheckReachability,
+            ]
+        );
+        // Placing again replaces, never duplicates.
+        let mut steps = vec![step(StepKind::AttachDomain, "attach")];
+        place_http_policy_steps(&mut steps, "myapp.example.com", HttpPolicy::HttpsOnly);
+        place_http_policy_steps(&mut steps, "myapp.example.com", HttpPolicy::AllowAll);
+        assert_eq!(
+            steps.iter().map(|s| s.kind).collect::<Vec<_>>(),
+            vec![StepKind::AttachDomain, StepKind::SetHttpPolicy]
+        );
+    }
+
+    /// Applying a choice puts the policy steps where the plan showed them:
+    /// the rules ahead of the Access app, the record after the audience.
+    #[test]
+    fn placing_a_choice_keeps_the_access_app_and_audience_where_the_plan_put_them() {
+        let mut steps = vec![
+            step(StepKind::AccessApp, "app"),
+            step(StepKind::AttachDomain, "attach"),
+            step(StepKind::SetAudience, "gate"),
+            step(StepKind::CheckReachability, "check"),
+        ];
+        place_http_policy_steps(&mut steps, "myapp.example.com", HttpPolicy::HttpsOnly);
+        let expected = vec![
+            StepKind::RedirectToHttps,
+            StepKind::StandardPortsOnly,
+            StepKind::AccessApp,
+            StepKind::AttachDomain,
+            StepKind::SetAudience,
+            StepKind::SetHttpPolicy,
+            StepKind::CheckReachability,
+        ];
+        assert_eq!(steps.iter().map(|s| s.kind).collect::<Vec<_>>(), expected);
+        place_http_policy_steps(&mut steps, "myapp.example.com", HttpPolicy::HttpsOnly);
+        assert_eq!(steps.iter().map(|s| s.kind).collect::<Vec<_>>(), expected);
+
+        // Every option of a signed-in Access plan keeps its steps as shown
+        // when its default choice is applied.
+        let plan = plan(&access_facts(vec![provider(4, Ok(vec![]))]));
+        assert!(!plan.options.is_empty());
+        for option in &plan.options {
+            let policy = chosen_http_policy(option, None)
+                .expect("a valid default")
+                .expect("a tunnel option offers the choice");
+            let mut applied = option.steps.clone();
+            place_http_policy_steps(&mut applied, "myapp.example.com", policy);
+            assert_eq!(
+                applied.iter().map(|s| s.kind).collect::<Vec<_>>(),
+                option.steps.iter().map(|s| s.kind).collect::<Vec<_>>(),
+                "{}",
+                option.way_in
+            );
+        }
+    }
+
+    /// A zone Temps only guesses never takes HTTPS only away: the last two
+    /// labels of `myapp.example.co.uk` are `co.uk`, not its zone.
+    #[test]
+    fn a_guessed_zone_does_not_refuse_https_only() {
+        let (allowed, default) = http_policy_choices(&base(), "myapp.example.co.uk");
+        assert_eq!(allowed, HttpPolicy::ALL.to_vec());
+        assert_eq!(default, HttpPolicy::HttpsOnly);
+        // A zone Temps knows still decides.
+        let facts = PlanFacts {
+            zones: vec![zone("example.co.uk", "cloudflare")],
+            ..base()
+        };
+        let (allowed, _) = http_policy_choices(&facts, "myapp.lab.example.co.uk");
+        assert!(!allowed.contains(&HttpPolicy::HttpsOnly));
+        let (allowed, _) = http_policy_choices(&facts, "myapp.example.co.uk");
+        assert!(allowed.contains(&HttpPolicy::HttpsOnly));
+    }
+
+    /// ADR 070 D1: a re-run offers the choice the address keeps, and the
+    /// plan says plainly what it will also answer.
+    #[test]
+    fn a_re_run_keeps_the_recorded_choice_and_states_the_exposure() {
+        let facts = PlanFacts {
+            tunnels: vec![tunnel("homelab", "example.com", "example.com")],
+            zones: vec![zone("example.com", "cloudflare")],
+            http_policies: [("myapp.example.com".to_string(), HttpPolicy::AllowAll)]
+                .into_iter()
+                .collect(),
+            ..base()
+        };
+        let plan = plan(&facts);
+        let option = &plan.options[0];
+        assert_eq!(option.kind, PlanOptionKind::ExistingTunnel);
+        let kinds: Vec<StepKind> = option.steps.iter().map(|s| s.kind).collect();
+        assert!(!kinds.contains(&StepKind::RedirectToHttps));
+        assert!(!kinds.contains(&StepKind::StandardPortsOnly));
+        assert!(kinds.contains(&StepKind::SetHttpPolicy));
+        let field = option
+            .fields
+            .iter()
+            .find(|f| f.key == FIELD_HTTP_POLICY)
+            .expect("the choice");
+        assert_eq!(field.placeholder.as_deref(), Some("allow_all"));
+        assert!(option.warnings.iter().any(|w| w.contains(
+            "myapp.example.com will also answer over unencrypted HTTP (http://myapp.example.com) \
+             and on Cloudflare's other ports"
+        )));
+        // No rule, so no word about the permissions rules need.
+        assert!(!option
+            .warnings
+            .iter()
+            .any(|w| w.contains("Zone · Zone WAF · Edit")));
+    }
+
+    /// ADR 070 D1: applying takes the answer, else the default shown;
+    /// a value the option does not offer is refused.
+    #[test]
+    fn applying_takes_the_answer_or_the_default_shown() {
+        let facts = PlanFacts {
+            tunnels: vec![tunnel("homelab", "example.com", "example.com")],
+            zones: vec![zone("example.com", "cloudflare")],
+            directs: vec![direct(true)],
+            ..base()
+        };
+        let plan = plan(&facts);
+        let tunneled = &plan.options[0];
+        assert_eq!(
+            chosen_http_policy(tunneled, None),
+            Ok(Some(HttpPolicy::HttpsOnly))
+        );
+        assert_eq!(
+            chosen_http_policy(tunneled, Some("allow_http")),
+            Ok(Some(HttpPolicy::AllowHttp))
+        );
+        let refused = chosen_http_policy(tunneled, Some("sometimes")).expect_err("refused");
+        assert!(
+            refused.contains("`https_only`, `allow_http`, `allow_all`"),
+            "{refused}"
+        );
+        // A direct way in offers no choice and creates no rule.
+        let direct = &plan.options[1];
+        assert_eq!(direct.kind, PlanOptionKind::DirectManagedDns);
+        assert_eq!(chosen_http_policy(direct, Some("allow_all")), Ok(None));
+    }
+
     /// ADR 068 D5's tunnel fix: the environment's own host under a tunnel
     /// is offered first as "every environment gets one", behind the
     /// public-names warning; the single-host option stays as the alternative.
@@ -3149,6 +3526,48 @@ mod tests {
             permissions_for(PlanOptionKind::TunnelEnvironmentHosts),
             vec![Permission::SettingsWrite]
         );
+    }
+
+    /// A tunnel with a host suffix names the environment's host one level
+    /// under its zone (`<label>-<suffix>.<zone>`), and offers environment
+    /// hosts for that name, not for `<label>.<zone>`.
+    #[test]
+    fn a_tunnel_with_a_host_suffix_offers_the_suffixed_environment_host() {
+        let lab = || TunnelFact {
+            host_suffix: Some("lab".into()),
+            ..tunnel("homelab", "example.com", "example.com")
+        };
+        let facts = |requested: &str| PlanFacts {
+            tunnels: vec![lab()],
+            requested: Some(requested.into()),
+            environment_host_label: Some("myapp-production".into()),
+            ..base()
+        };
+        let suffixed = facts("myapp-production-lab.example.com");
+        assert_eq!(
+            environment_hosts_tunnel(&suffixed, "myapp-production-lab.example.com")
+                .map(|t| t.name.as_str()),
+            Some("homelab")
+        );
+        assert!(kinds(&plan(&suffixed)).contains(&PlanOptionKind::TunnelEnvironmentHosts));
+        // It names the pattern the tunnel uses, with the suffix.
+        let planned = plan(&suffixed);
+        let option = planned
+            .options
+            .iter()
+            .find(|o| o.kind == PlanOptionKind::TunnelEnvironmentHosts)
+            .expect("the environment hosts option");
+        assert!(
+            option
+                .description
+                .contains("publishes each environment as <environment>-lab.example.com,"),
+            "{}",
+            option.description
+        );
+        // The unsuffixed name is not this tunnel's environment host.
+        let plain = facts("myapp-production.example.com");
+        assert!(environment_hosts_tunnel(&plain, "myapp-production.example.com").is_none());
+        assert!(!kinds(&plan(&plain)).contains(&PlanOptionKind::TunnelEnvironmentHosts));
     }
 
     #[test]
@@ -3222,8 +3641,16 @@ mod tests {
             .steps
             .iter()
             .any(|s| s.kind == StepKind::RouteHostname));
-        // The address was given, so it is not asked again.
-        assert!(plan.options[0].fields.is_empty());
+        // The address was given, so it is not asked again; only what it
+        // answers is (ADR 070).
+        assert!(plan.options[0]
+            .fields
+            .iter()
+            .all(|f| f.key == FIELD_HTTP_POLICY));
+        // No choice exists for it yet, so recording one changes nobody's:
+        // one click applies it, without a confirmation.
+        assert_eq!(plan.options[0].confirmation, None);
+        assert!(plan.options[0].recommended);
     }
 
     #[test]
@@ -3257,8 +3684,9 @@ mod tests {
         assert_eq!(kinds(&plan), vec![PlanOptionKind::NewTunnelWithToken]);
         let option = &plan.options[0];
         assert_eq!(option.actions, 3);
-        assert_eq!(option.fields.len(), 1);
+        assert_eq!(option.fields.len(), 2);
         assert_eq!(option.fields[0].key, FIELD_TOKEN);
+        assert_eq!(option.fields[1].key, FIELD_HTTP_POLICY);
         assert!(matches!(option.fields[0].kind, FieldKind::Secret));
         assert_eq!(option.steps[0].kind, StepKind::CheckToken);
     }
@@ -3337,6 +3765,304 @@ mod tests {
             .expect("blocked")
             .reason
             .contains("runs on the control plane"));
+    }
+
+    fn control_plane_host(host: &str, ips: &[&str]) -> ControlPlaneHost {
+        ControlPlaneHost {
+            host: host.into(),
+            ips: ips.iter().map(|ip| ip.parse().expect("ip")).collect(),
+        }
+    }
+
+    /// A console reached over a tailnet: the control plane's only host
+    /// resolves to a CGNAT address, so nothing can serve an environment
+    /// that runs there, and the plan says why and where to fix it.
+    #[test]
+    fn a_control_plane_without_a_public_address_says_what_its_host_resolves_to() {
+        let facts = PlanFacts {
+            tunnels: vec![tunnel("homelab", "example.com", "example.com")],
+            served_by_workers: false,
+            control_plane_hosts: Some(vec![control_plane_host(
+                "console.example.ts.net",
+                &["100.101.102.103"],
+            )]),
+            ..base()
+        };
+        let plan = plan(&facts);
+        assert!(plan.options.is_empty());
+        let blocked = plan.blocked.expect("blocked");
+        assert!(
+            blocked.reason.starts_with(
+                "production runs on the control plane, which has no public address to point \
+                 DNS at: it has no edge target address, the server could not detect its own \
+                 public address, and console.example.ts.net resolves to 100.101.102.103, a \
+                 carrier-grade NAT address, such as Tailscale's."
+            ),
+            "{}",
+            blocked.reason
+        );
+        assert!(
+            blocked.reason.contains("deploy production to a worker"),
+            "{}",
+            blocked.reason
+        );
+        let action = blocked.action.expect("action");
+        assert_eq!(action.href.as_deref(), Some(EDGE_TARGET_SETTINGS_PATH));
+    }
+
+    #[test]
+    fn a_control_plane_address_names_each_host_and_why_it_is_not_public() {
+        let facts = PlanFacts {
+            served_by_workers: false,
+            control_plane_hosts: Some(vec![
+                control_plane_host("10.0.0.5", &["10.0.0.5"]),
+                control_plane_host("console.example.com", &[]),
+            ]),
+            ..base()
+        };
+        let reason = plan(&facts).blocked.expect("blocked").reason;
+        assert!(
+            reason.contains(
+                "10.0.0.5 is a private network address; console.example.com does not resolve."
+            ),
+            "{reason}"
+        );
+    }
+
+    #[test]
+    fn a_control_plane_with_no_host_to_look_up_says_so() {
+        let facts = PlanFacts {
+            served_by_workers: false,
+            control_plane_hosts: Some(Vec::new()),
+            ..base()
+        };
+        let reason = plan(&facts).blocked.expect("blocked").reason;
+        assert!(
+            reason.contains(
+                "it has no edge target, and the server could not detect its own public address."
+            ),
+            "{reason}"
+        );
+    }
+
+    /// A reported install: the console sits behind Cloudflare's proxy, so
+    /// its hostname resolves to Cloudflare's edge. That is said for what it
+    /// is, never taken as the server's address.
+    #[test]
+    fn a_console_behind_cloudflare_is_described_as_cloudflares_edge() {
+        let facts = PlanFacts {
+            served_by_workers: false,
+            control_plane_hosts: Some(vec![control_plane_host(
+                "console.example.com",
+                &["104.16.0.1"],
+            )]),
+            ..base()
+        };
+        let reason = plan(&facts).blocked.expect("blocked").reason;
+        assert!(reason.contains("104.16.0.1, Cloudflare's edge"), "{reason}");
+        assert!(!reason.contains("104.16.0.1, a public address"), "{reason}");
+    }
+
+    /// The server's own origin refused (a Cloudflare edge target) is the
+    /// reason given, in place of the hostnames' resolution.
+    #[test]
+    fn a_refused_origin_is_the_reason_the_control_plane_is_unaddressed() {
+        let facts = PlanFacts {
+            served_by_workers: false,
+            control_plane_hosts: Some(vec![control_plane_host(
+                "console.example.com",
+                &["104.16.0.1"],
+            )]),
+            control_plane_refusal: Some(
+                "the edge target is 104.16.0.1, which belongs to Cloudflare's edge".into(),
+            ),
+            ..base()
+        };
+        let blocked = plan(&facts).blocked.expect("blocked");
+        assert!(
+            blocked.reason.contains(
+                "DNS at: the edge target is 104.16.0.1, which belongs to Cloudflare's edge"
+            ),
+            "{}",
+            blocked.reason
+        );
+        assert_eq!(
+            blocked.action.and_then(|a| a.href).as_deref(),
+            Some(EDGE_TARGET_SETTINGS_PATH)
+        );
+    }
+
+    /// A managed zone issues over DNS-01, so a direct ingress that does not
+    /// answer on port 80 (a firewall, a proxy in front) is still offered,
+    /// and its steps say so.
+    #[test]
+    fn a_managed_zone_offers_the_direct_way_in_over_dns01_without_port_80() {
+        let facts = PlanFacts {
+            directs: vec![direct(false)],
+            zones: vec![zone("example.com", "cloudflare")],
+            requested: Some("myapp.example.com".into()),
+            dns_records: vec![(
+                "myapp.example.com".into(),
+                "A".into(),
+                PlannedRecord::Absent,
+            )],
+            ..base()
+        };
+        let planned = plan(&facts);
+        let option = planned
+            .options
+            .iter()
+            .find(|o| o.kind == PlanOptionKind::DirectManagedDns)
+            .expect("direct option over DNS-01");
+        let certificate = option
+            .steps
+            .iter()
+            .find(|s| s.kind == StepKind::IssueCertificate)
+            .expect("certificate step");
+        assert!(
+            certificate.label.contains("over DNS-01 through cf"),
+            "{}",
+            certificate.label
+        );
+        assert_eq!(
+            direct_for(&facts, PlanOptionKind::DirectManagedDns).map(|d| d.name.as_str()),
+            Some("edge-1")
+        );
+        assert!(direct_for(&facts, PlanOptionKind::DirectManualDns).is_none());
+    }
+
+    /// The record the DNS-01 option would write is read even when no
+    /// direct ingress takes port 80, so an existing record there keeps its
+    /// state (and an unmanaged one its refusal) in the plan and fingerprint.
+    #[test]
+    fn the_record_a_dns01_direct_option_writes_is_read_without_port_80() {
+        let facts_with = |record: PlannedRecord| PlanFacts {
+            directs: vec![direct(false)],
+            dns_records: vec![("myapp.example.com".into(), "A".into(), record)],
+            ..direct_facts(PlannedRecord::Absent)
+        };
+        // The key the service reads is the one the DNS-01 option writes.
+        assert_eq!(
+            records_to_read(&facts_with(PlannedRecord::Absent), "myapp.example.com"),
+            vec![("myapp.example.com".to_string(), "A".to_string())]
+        );
+
+        // A record Temps does not manage there is never offered for change.
+        let unmanaged = plan_of(&facts_with(seen("198.51.100.1", "t", false)));
+        assert!(!kinds(&unmanaged).contains(&PlanOptionKind::DirectManagedDns));
+        let blocked = format!("{:?}", unmanaged.blocked);
+        assert!(blocked.contains("that Temps did not create"), "{blocked}");
+
+        // A managed one keeps its state in the plan and the fingerprint.
+        let managed = facts_with(seen("198.51.100.1", "t", true));
+        let planned = plan(&managed);
+        let dns = planned.options[0]
+            .steps
+            .iter()
+            .find(|s| s.kind == StepKind::SetDnsRecord)
+            .expect("dns step");
+        assert!(dns.label.contains("from 198.51.100.1"), "{}", dns.label);
+        let host = Some("myapp.example.com");
+        assert_ne!(
+            fingerprint(&managed, host),
+            fingerprint(&facts_with(PlannedRecord::Absent), host)
+        );
+    }
+
+    /// ADR 031: a DNS-only record in a Cloudflare zone bypasses Cloudflare
+    /// and an origin lock behind it. The step says how the record is
+    /// served, and the plan warns while the zone does not proxy.
+    #[test]
+    fn a_dns_only_record_in_a_cloudflare_zone_is_warned_about() {
+        let dns_only = PlanFacts {
+            directs: vec![direct(true)],
+            zones: vec![zone("example.com", "cloudflare")],
+            requested: Some("myapp.example.com".into()),
+            dns_records: vec![(
+                "myapp.example.com".into(),
+                "A".into(),
+                PlannedRecord::Absent,
+            )],
+            ..base()
+        };
+        let option = |facts: &PlanFacts| {
+            plan(facts)
+                .options
+                .into_iter()
+                .find(|o| o.kind == PlanOptionKind::DirectManagedDns)
+                .expect("direct option")
+        };
+        let warned = option(&dns_only);
+        let record = warned
+            .steps
+            .iter()
+            .find(|s| s.kind == StepKind::SetDnsRecord)
+            .expect("record step");
+        assert!(record.label.contains("DNS only"), "{}", record.label);
+        assert!(
+            warned
+                .warnings
+                .iter()
+                .any(|w| w.contains("origin lock") && w.contains("Proxy through Cloudflare")),
+            "{:?}",
+            warned.warnings
+        );
+
+        let mut proxied_zone = zone("example.com", "cloudflare");
+        proxied_zone.proxied_by_default = true;
+        let proxied = option(&PlanFacts {
+            zones: vec![proxied_zone],
+            ..dns_only.clone()
+        });
+        let record = proxied
+            .steps
+            .iter()
+            .find(|s| s.kind == StepKind::SetDnsRecord)
+            .expect("record step");
+        assert!(record.label.contains("proxied by cf"), "{}", record.label);
+        assert!(
+            !proxied.warnings.iter().any(|w| w.contains("origin lock")),
+            "{:?}",
+            proxied.warnings
+        );
+
+        // A provider that cannot proxy has nothing to warn about.
+        let plain = option(&PlanFacts {
+            zones: vec![zone("example.com", "route53")],
+            ..dns_only
+        });
+        assert!(!plain.warnings.iter().any(|w| w.contains("origin lock")));
+    }
+
+    /// A known proxy's edge is never a direct ingress's address.
+    #[test]
+    fn a_direct_ingress_at_a_cloudflare_address_is_not_offered_over_dns01() {
+        let mut at_cloudflare = direct(true);
+        at_cloudflare.ips = vec!["104.16.0.1".parse().expect("ip")];
+        let facts = PlanFacts {
+            directs: vec![at_cloudflare],
+            ..base()
+        };
+        assert!(dns01_direct(&facts).is_none());
+    }
+
+    /// The fact also reaches the choice the user is offered first.
+    #[test]
+    fn a_choice_on_an_unaddressed_control_plane_carries_the_same_reason() {
+        let facts = PlanFacts {
+            served_by_workers: false,
+            control_plane_hosts: Some(vec![control_plane_host(
+                "console.example.ts.net",
+                &["100.101.102.103"],
+            )]),
+            ..base()
+        };
+        let choice = choice(&facts);
+        assert!(!choice.available);
+        assert_eq!(
+            choice.blocked.expect("blocked").reason,
+            plan(&facts).blocked.expect("blocked").reason
+        );
     }
 
     #[test]
@@ -3575,6 +4301,28 @@ mod tests {
         );
     }
 
+    /// A listener that broadens who it admits after planning (10.8.0.0/24 to
+    /// 10.0.0.0/8, same address) must not let `apply` store the broader
+    /// range the operator never saw: the admitted ranges are fingerprinted.
+    #[test]
+    fn a_listener_admitting_other_ranges_changes_the_fingerprint() {
+        let host = Some("myapp.example.com");
+        let narrow = PlanFacts {
+            private_workers: vec![PrivateWorkerFact {
+                admit: Some("10.8.0.0/24".into()),
+                ..private_worker_fact(None)
+            }],
+            ..base()
+        };
+        let mut broad = narrow.clone();
+        broad.private_workers[0].admit = Some("10.0.0.0/8".into());
+        assert_ne!(fingerprint(&narrow, host), fingerprint(&broad, host));
+        assert_eq!(
+            fingerprint(&narrow, host),
+            fingerprint(&narrow.clone(), host)
+        );
+    }
+
     fn seen(content: &str, modified: &str, managed: bool) -> PlannedRecord {
         PlannedRecord::Present {
             record: crate::reachability::model::DnsRecordState {
@@ -3586,6 +4334,8 @@ mod tests {
                 modified_on: Some(modified.into()),
                 managed,
                 run_id: None,
+                proxied: Some(false),
+                proxy_toggled_run_id: None,
             },
         }
     }
@@ -3638,7 +4388,14 @@ mod tests {
             "{}",
             dns.label
         );
-        assert!(option.warnings[0].contains("Undo puts 198.51.100.1 back"));
+        assert!(
+            option
+                .warnings
+                .iter()
+                .any(|w| w.contains("Undo puts 198.51.100.1 back")),
+            "{:?}",
+            option.warnings
+        );
 
         // A record Temps does not manage is never offered for change.
         let plan = plan_of(&direct_facts(seen("198.51.100.1", "t", false)));
@@ -3654,6 +4411,7 @@ mod tests {
             listener: Some("100.101.102.103".parse().expect("ip")),
             tailscale: true,
             error: error.map(str::to_string),
+            admit: None,
         }
     }
 
@@ -3755,12 +4513,27 @@ mod tests {
         )];
         assert!(plan_of(&taken).options.is_empty());
 
-        // Where the environment runs on the control plane, no worker can.
+        // Where the environment runs on the control plane and the operator
+        // has not let it serve privately (ADR-115 D2), the plan asks for that
+        // consent, in one click or one command.
         let on_cp = plan_of(&PlanFacts {
             served_by_workers: false,
+            private_workers: Vec::new(),
             ..private_facts()
         });
         assert!(on_cp.options.is_empty());
+        let blocked = on_cp.blocked.expect("blocked");
+        assert!(
+            blocked.reason.contains("runs on this machine"),
+            "{}",
+            blocked.reason
+        );
+        let action = blocked.action.expect("action");
+        assert_eq!(action.kind, ActionKind::ServePrivately);
+        assert_eq!(
+            action.command.as_deref(),
+            Some(crate::reachability::service::CONTROL_PLANE_PRIVATE_COMMAND)
+        );
 
         // The fingerprint follows the listener.
         let mut moved = private_facts();
@@ -3768,6 +4541,136 @@ mod tests {
         assert_ne!(
             fingerprint(&facts, Some("internal.example.com")),
             fingerprint(&moved, Some("internal.example.com"))
+        );
+    }
+
+    fn control_plane_fact(error: Option<&str>) -> PrivateWorkerFact {
+        PrivateWorkerFact {
+            id: temps_core::CONTROL_PLANE_NODE_ID,
+            name: "this machine".into(),
+            listener: error
+                .is_none()
+                .then(|| "100.101.102.103".parse().expect("ip")),
+            tailscale: error.is_none(),
+            error: error.map(str::to_string),
+            admit: error
+                .is_none()
+                .then(|| "100.64.0.0/10,fd7a:115c:a1e0::/48".to_string()),
+        }
+    }
+
+    /// ADR-115 D5: the console's own host is never planned as an app's.
+    #[test]
+    fn the_console_host_is_never_an_apps_address() {
+        for audience in [Audience::Private, Audience::Public] {
+            let plan = plan_of(&PlanFacts {
+                audience,
+                requested: Some("Temps.Example.com".into()),
+                platform_hosts: vec!["temps.example.com".into()],
+                ..private_facts()
+            });
+            assert!(plan.options.is_empty(), "{audience:?}");
+            assert!(
+                plan.address_error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("console's own address")),
+                "{audience:?}: {:?}",
+                plan.address_error
+            );
+        }
+    }
+
+    /// ADR-115 D6: an environment placed on workers that none serves yet is
+    /// still a worker's to serve, never this machine's.
+    #[test]
+    fn a_worker_placed_environment_is_never_planned_on_this_machine() {
+        let facts = PlanFacts {
+            served_by_workers: false,
+            on_workers: true,
+            ..private_facts()
+        };
+        assert!(!runs_on_control_plane(&facts));
+        let plan = plan_of(&facts);
+        assert!(plan.blocked.is_none(), "{:?}", plan.blocked);
+        assert_eq!(plan.options[0].way_in, "private:homelab");
+
+        // Without a private worker the plan asks for one, not for this
+        // machine to serve privately.
+        let none = plan_of(&PlanFacts {
+            private_workers: Vec::new(),
+            ..facts
+        });
+        let blocked = none.blocked.expect("blocked");
+        assert!(
+            !blocked.reason.contains("runs on this machine"),
+            "{}",
+            blocked.reason
+        );
+        assert!(blocked
+            .action
+            .as_ref()
+            .is_none_or(|a| a.kind != ActionKind::ServePrivately));
+    }
+
+    /// ADR-115 D6: an environment on the control plane is served privately
+    /// by this machine, through the same DNS-01 plan as a worker's.
+    #[test]
+    fn the_control_plane_serves_privately_what_it_runs() {
+        let facts = PlanFacts {
+            served_by_workers: false,
+            private_workers: vec![control_plane_fact(None)],
+            ..private_facts()
+        };
+        let plan = plan_of(&facts);
+        assert!(plan.blocked.is_none(), "{:?}", plan.blocked);
+        let option = &plan.options[0];
+        assert_eq!(option.kind, PlanOptionKind::PrivateWorker);
+        assert_eq!(option.way_in, "private:this machine");
+        assert!(
+            option.title.contains("through this machine"),
+            "{}",
+            option.title
+        );
+        assert!(option.description.contains("100.101.102.103"));
+        assert!(
+            !option.description.contains("worker"),
+            "{}",
+            option.description
+        );
+
+        // Allowed, but the proxy does not cover the address: the plan says
+        // why, without a worker command.
+        let refused = plan_of(&PlanFacts {
+            private_workers: vec![control_plane_fact(Some(
+                "The proxy listens on 203.0.113.7:443 only.",
+            ))],
+            ..facts.clone()
+        });
+        assert!(refused.options.is_empty());
+        let blocked = refused.blocked.expect("blocked");
+        assert!(
+            blocked.reason.contains("203.0.113.7:443"),
+            "{}",
+            blocked.reason
+        );
+        assert!(blocked.action.is_none());
+
+        // ADR-115 D7: chosen tailnet users are not served from here yet.
+        let users = plan_of(&PlanFacts {
+            audience: Audience::TailnetUsers,
+            principals: vec![
+                temps_core::tailnet::TailnetPrincipal::parse("alice@example.com").expect("a login"),
+            ],
+            ..facts
+        });
+        assert!(users.options.is_empty());
+        let blocked = users.blocked.expect("blocked");
+        assert!(
+            blocked
+                .reason
+                .contains("cannot yet limit one to chosen people"),
+            "{}",
+            blocked.reason
         );
     }
 
@@ -3956,6 +4859,31 @@ mod tests {
             .contains("only sees traffic that comes through a Cloudflare tunnel"));
     }
 
+    /// ADR-107 D5: when the control plane's own tunnel is ruled out, the
+    /// Access refusal says why rather than only "add a worker".
+    #[test]
+    fn an_access_plan_says_why_the_control_plane_cannot_carry_it() {
+        let facts = PlanFacts {
+            tunnels: vec![],
+            zones: vec![],
+            tunnel_workers: vec![],
+            served_by_workers: false,
+            control_plane_tunnels: false,
+            control_plane_tunnel_refusal: Some(
+                "This server does not run the proxy in the same process as the console.".into(),
+            ),
+            ..access_facts(vec![provider(4, Ok(vec![]))])
+        };
+        let reason = plan(&facts).blocked.expect("blocked").reason;
+        assert!(
+            reason.contains(
+                "A tunnel on the control plane is not an option: this server does not run \
+                 the proxy in the same process as the console."
+            ),
+            "{reason}"
+        );
+    }
+
     #[test]
     fn a_new_covering_access_app_changes_the_fingerprint_and_others_hash_as_before() {
         let before = access_facts(vec![provider(4, Ok(vec![]))]);
@@ -4020,6 +4948,43 @@ mod tests {
         }
     }
 
+    /// ADR-117 D3: an audience no provider plans is the engine's. Private
+    /// addresses still get a worker's own listener, never a tailnet way in;
+    /// anything else private is not offered.
+    #[test]
+    fn without_a_provider_that_plans_private_addresses_only_the_listener_is_offered() {
+        let none = ProviderRegistry::of(Vec::new());
+        let listener = super::plan(&private_facts(), &none);
+        assert_eq!(kinds(&listener), vec![PlanOptionKind::PrivateWorker]);
+        assert_eq!(
+            super::address_for_audience(&private_facts(), &none),
+            Ok(Some("internal.example.com".into()))
+        );
+
+        let machine_name = super::plan(
+            &PlanFacts {
+                requested: Some("homelab.example.ts.net".into()),
+                ..serve_facts()
+            },
+            &none,
+        );
+        assert!(!kinds(&machine_name).contains(&PlanOptionKind::TailscaleServe));
+
+        let tailnet_users = super::plan(
+            &PlanFacts {
+                audience: Audience::TailnetUsers,
+                ..serve_facts()
+            },
+            &none,
+        );
+        assert!(tailnet_users.options.is_empty());
+        assert!(tailnet_users
+            .blocked
+            .expect("blocked")
+            .reason
+            .starts_with("Temps cannot plan an address"));
+    }
+
     fn tailnet_worker() -> TailnetWorkerFact {
         TailnetWorkerFact {
             id: 2,
@@ -4073,6 +5038,35 @@ mod tests {
             ..serve_facts()
         });
         assert_eq!(kinds(&asked), vec![PlanOptionKind::TailscaleServe]);
+    }
+
+    /// ADR-115 D6: what runs on the control plane is never suggested an
+    /// idle worker's tailnet name, which that worker cannot serve; this
+    /// machine's own private listener is planned instead.
+    #[test]
+    fn a_control_plane_app_is_not_offered_an_idle_workers_machine_name() {
+        let facts = PlanFacts {
+            served_by_workers: false,
+            zones: vec![zone("example.com", "cloudflare")],
+            private_workers: vec![control_plane_fact(None)],
+            ..serve_facts()
+        };
+        assert_eq!(
+            address_for_audience(&facts),
+            Ok(Some("myapp.example.com".into()))
+        );
+        let plan = plan_of(&facts);
+        assert!(plan.blocked.is_none(), "{:?}", plan.blocked);
+        assert_eq!(plan.options[0].kind, PlanOptionKind::PrivateWorker);
+        assert_eq!(plan.options[0].way_in, "private:this machine");
+
+        // With no zone to put a listener's record in, nothing a worker
+        // would serve is suggested either.
+        let no_zone = PlanFacts {
+            zones: Vec::new(),
+            ..facts
+        };
+        assert_eq!(address_for_audience(&no_zone), Ok(None));
     }
 
     /// ADR 065 D1/D5: a name under the tailnet that is no machine's needs
@@ -4508,5 +5502,349 @@ mod tests {
             plan.blocked.expect("blocked").reason,
             tailnet_messages::users_need_tailnet("192.168.1.20")
         );
+    }
+
+    // ----- ADR 069 D3: what is possible before an address is asked for ---
+
+    /// The user's example: production runs on the control plane. A public
+    /// address is still possible through a direct ingress, and the choice
+    /// says up front why no tunnel is offered.
+    #[test]
+    fn a_choice_says_why_no_tunnel_is_offered_on_the_control_plane() {
+        let facts = PlanFacts {
+            tunnels: vec![tunnel("homelab", "example.com", "example.com")],
+            directs: vec![direct(true)],
+            served_by_workers: false,
+            ..base()
+        };
+        let choice = choice(&facts);
+        assert!(choice.available);
+        assert!(choice.blocked.is_none());
+        assert!(!choice.ways_in.is_empty());
+        assert!(choice
+            .ways_in
+            .iter()
+            .all(|w| !w.way_in.starts_with("tunnel:")));
+        assert!(choice.ways_in[0].recommended);
+        assert_eq!(choice.not_offered.len(), 1);
+        assert!(
+            choice.not_offered[0]
+                .reason
+                .contains("runs on the control plane"),
+            "{:?}",
+            choice.not_offered
+        );
+    }
+
+    // ----- ADR-107 D5: a tunnel on the control plane -------------------
+
+    /// A single server: the environment runs on the control plane, no
+    /// worker exists, and this control plane runs connectors.
+    /// Replicas on the control plane and on a worker: the workers serve it,
+    /// so node 0 is not asked to serve it privately.
+    #[test]
+    fn a_mixed_deployment_does_not_run_on_the_control_plane_alone() {
+        let only_here = PlanFacts {
+            deployed: true,
+            ..PlanFacts::default()
+        };
+        assert!(runs_on_control_plane(&only_here));
+        let mixed = PlanFacts {
+            some_on_workers: true,
+            ..only_here
+        };
+        assert!(!runs_on_control_plane(&mixed));
+    }
+
+    /// The console's own address is refused when asked for, so it is never
+    /// suggested either, for a public plan or a private listener.
+    #[test]
+    fn the_console_address_is_never_suggested() {
+        let facts = PlanFacts {
+            zones: vec![zone("example.com", "cloudflare")],
+            requested: None,
+            platform_hosts: vec!["myapp.example.com".into()],
+            ..single_server()
+        };
+        assert_eq!(suggest_address(&facts), None);
+        assert_eq!(
+            crate::providers::tailscale::plan::planned_private_address(&facts),
+            Ok(None)
+        );
+        let other = PlanFacts {
+            platform_hosts: vec!["console.example.com".into()],
+            ..facts
+        };
+        assert_eq!(
+            suggest_address(&other).as_deref(),
+            Some("myapp.example.com")
+        );
+    }
+
+    fn single_server() -> PlanFacts {
+        PlanFacts {
+            served_by_workers: false,
+            control_plane_tunnels: true,
+            zones: vec![zone("example.com", "cloudflare")],
+            cloudflare_accounts: vec![NamedId {
+                id: 3,
+                name: "cf".into(),
+            }],
+            ..base()
+        }
+    }
+
+    fn on_control_plane(mut tunnel: TunnelFact) -> TunnelFact {
+        tunnel.on_control_plane = true;
+        tunnel.on_workers = false;
+        tunnel
+    }
+
+    #[test]
+    fn a_control_plane_environment_is_offered_a_new_tunnel_on_the_control_plane() {
+        let facts = single_server();
+        let plan = plan(&facts);
+        assert_eq!(kinds(&plan), vec![PlanOptionKind::NewTunnel]);
+        let option = &plan.options[0];
+        assert_eq!(option.title, "Create a tunnel on the control plane");
+        assert!(option
+            .steps
+            .iter()
+            .any(|s| s.label == "Wait for the control plane to connect"));
+        assert_eq!(
+            new_tunnel_node(&facts),
+            Some(NamedId {
+                id: temps_core::CONTROL_PLANE_NODE_ID,
+                name: CONTROL_PLANE_NAME.into(),
+            })
+        );
+
+        let choice = choice(&facts);
+        assert!(choice.available);
+        assert!(choice.ways_in.iter().any(|w| w.way_in == "tunnel:new"));
+        assert!(choice.not_offered.is_empty(), "{:?}", choice.not_offered);
+    }
+
+    /// A worker that does not serve the environment is not where its
+    /// tunnel goes; the control plane is.
+    #[test]
+    fn a_worker_that_does_not_serve_the_environment_is_passed_over() {
+        let facts = PlanFacts {
+            tunnel_workers: vec![worker()],
+            ..single_server()
+        };
+        assert_eq!(
+            new_tunnel_node(&facts).map(|n| n.id),
+            Some(temps_core::CONTROL_PLANE_NODE_ID)
+        );
+        // Served by workers: the worker stays first.
+        let facts = PlanFacts {
+            served_by_workers: true,
+            ..facts
+        };
+        assert_eq!(new_tunnel_node(&facts).map(|n| n.id), Some(worker().id));
+    }
+
+    #[test]
+    fn a_tunnel_on_the_control_plane_carries_a_control_plane_environment() {
+        let facts = PlanFacts {
+            tunnels: vec![on_control_plane(tunnel(
+                "homelab",
+                "example.com",
+                "example.com",
+            ))],
+            requested: Some("shop.example.com".into()),
+            ..single_server()
+        };
+        let plan = plan(&facts);
+        assert!(
+            kinds(&plan).contains(&PlanOptionKind::ExistingTunnel),
+            "{:?}",
+            kinds(&plan)
+        );
+        assert_eq!(
+            suggest_address(&PlanFacts {
+                requested: None,
+                ..facts.clone()
+            })
+            .as_deref(),
+            Some("myapp.example.com")
+        );
+    }
+
+    /// Every replica must serve it: a tunnel that also runs on a worker does
+    /// not carry an environment only the control plane serves, and the plan
+    /// says how to fix that.
+    #[test]
+    fn a_tunnel_with_a_worker_replica_does_not_carry_a_control_plane_environment() {
+        let mut mixed = tunnel("homelab", "example.com", "example.com");
+        mixed.on_control_plane = true;
+        let facts = PlanFacts {
+            tunnels: vec![mixed],
+            requested: Some("shop.example.com".into()),
+            ..single_server()
+        };
+        let plan = plan(&facts);
+        assert!(!kinds(&plan).contains(&PlanOptionKind::ExistingTunnel));
+        // The covering tunnel blocks a new one; the reason names the fix.
+        let reason = plan.blocked.map(|b| b.reason).unwrap_or_default();
+        assert!(
+            reason.contains("runs on a worker, which does not serve production")
+                && reason.contains("Run it on the control plane only"),
+            "{reason}"
+        );
+    }
+
+    /// The control plane cannot run a tunnel (its proxy is another
+    /// process): nothing is offered, and the reason says why and points at
+    /// the self-managed cloudflared.
+    #[test]
+    fn a_control_plane_that_cannot_run_a_tunnel_says_why() {
+        let facts = PlanFacts {
+            control_plane_tunnels: false,
+            control_plane_tunnel_refusal: Some(
+                "This server does not run the proxy in the same process as the console.".into(),
+            ),
+            directs: vec![direct(true)],
+            ..single_server()
+        };
+        let choice = choice(&facts);
+        assert!(choice
+            .ways_in
+            .iter()
+            .all(|w| !w.way_in.starts_with("tunnel:")));
+        assert_eq!(choice.not_offered.len(), 1, "{:?}", choice.not_offered);
+        let reason = &choice.not_offered[0].reason;
+        assert!(
+            reason.contains("but this server does not run the proxy in the same process"),
+            "{reason}"
+        );
+        assert!(reason.contains("run cloudflared yourself"), "{reason}");
+    }
+
+    /// A private-only allow list keeps tunnels out while direct ingress still
+    /// fits: the choice is offered and says why no tunnel is.
+    #[test]
+    fn a_choice_says_why_a_private_allow_list_leaves_out_the_tunnel() {
+        let facts = PlanFacts {
+            tunnels: vec![tunnel("homelab", "example.com", "example.com")],
+            tunnel_workers: vec![worker()],
+            directs: vec![direct(true)],
+            zones: vec![zone("example.com", "cloudflare")],
+            private_rule: Some(PrivateAllowList {
+                rule: "the IP access allow list of environment `production`".into(),
+                cidr: "100.64.0.0/10".into(),
+            }),
+            ..base()
+        };
+        let choice = choice(&facts);
+        assert!(choice.available);
+        assert!(choice
+            .ways_in
+            .iter()
+            .all(|w| !w.way_in.starts_with("tunnel:")));
+        assert_eq!(choice.not_offered.len(), 1, "{:?}", choice.not_offered);
+        let reason = &choice.not_offered[0].reason;
+        assert!(
+            reason.contains("100.64.0.0/10") && reason.contains("environment `production`"),
+            "{reason}"
+        );
+        // Without the rule a tunnel is offered and nothing is left out.
+        let choice = super::choice(
+            &PlanFacts {
+                private_rule: None,
+                ..facts
+            },
+            &ProviderRegistry::builtin(),
+        );
+        assert!(choice
+            .ways_in
+            .iter()
+            .any(|w| w.way_in.starts_with("tunnel:")));
+        assert!(choice.not_offered.is_empty());
+    }
+
+    /// With nothing but a tunnel, the same environment cannot be public at
+    /// all, and the reason is the planner's.
+    #[test]
+    fn a_choice_is_unavailable_with_the_planners_reason() {
+        let facts = PlanFacts {
+            tunnels: vec![tunnel("homelab", "example.com", "example.com")],
+            served_by_workers: false,
+            ..base()
+        };
+        let choice = choice(&facts);
+        assert!(!choice.available);
+        assert!(choice.ways_in.is_empty());
+        assert!(choice.not_offered.is_empty());
+        let blocked = choice.blocked.expect("blocked");
+        assert!(
+            blocked.reason.contains("runs on the control plane"),
+            "{}",
+            blocked.reason
+        );
+        // The plan the user would get says the same.
+        assert_eq!(
+            plan(&facts).blocked.expect("blocked").reason,
+            blocked.reason
+        );
+    }
+
+    /// A choice is for the environment, not for whatever address the facts
+    /// were gathered with.
+    #[test]
+    fn a_choice_ignores_the_address_asked_for() {
+        let facts = PlanFacts {
+            requested: Some("localhost".into()),
+            directs: vec![direct(true)],
+            ..base()
+        };
+        assert!(plan(&facts).options.is_empty());
+        assert!(choice(&facts).available);
+    }
+
+    /// ADR 065 D6: before anyone is listed, `tailnet_users` is available
+    /// when a way in can tell who a visitor is, and the plan to apply still
+    /// refuses an empty list.
+    #[test]
+    fn a_tailnet_users_choice_is_judged_before_anyone_is_listed() {
+        let unlisted = PlanFacts {
+            principals: Vec::new(),
+            ..users_facts()
+        };
+        let choice = choice(&unlisted);
+        assert!(choice.available, "{:?}", choice.blocked);
+        assert_eq!(choice.audience, Audience::TailnetUsers);
+        assert_eq!(
+            choice.ways_in.iter().map(|w| w.kind).collect::<Vec<_>>(),
+            vec![PlanOptionKind::TailscaleServe]
+        );
+        assert!(plan_of(&unlisted).options.is_empty());
+
+        // An agent that cannot check identities leaves nothing to offer.
+        let unchecked = PlanFacts {
+            identity_workers: Vec::new(),
+            ..unlisted
+        };
+        let choice = super::choice(&unchecked, &ProviderRegistry::builtin());
+        assert!(!choice.available);
+        assert!(choice.blocked.is_some());
+    }
+
+    /// Only `signed_in` names a gate.
+    #[test]
+    fn a_choice_names_the_gate_only_for_signed_in() {
+        let public = choice(&PlanFacts {
+            directs: vec![direct(true)],
+            ..base()
+        });
+        assert_eq!(public.gate, None);
+        let signed_in = choice(&PlanFacts {
+            audience: Audience::SignedIn,
+            gate: GateKind::Temps,
+            directs: vec![direct(true)],
+            ..base()
+        });
+        assert_eq!(signed_in.gate, Some(GateKind::Temps));
     }
 }

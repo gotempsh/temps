@@ -370,6 +370,7 @@ export async function deployStatic(options: DeployStaticOptions): Promise<void> 
         deploymentId: deployment.id,
         timeoutSecs: parseInt(options.timeout || '300', 10),
         projectName,
+        staticFiles: true,
       })
 
       if (!result.success) {

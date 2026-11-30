@@ -51,46 +51,47 @@ use temps_projects::CustomDomainService;
 use thiserror::Error;
 use tracing::{info, warn};
 
-use super::access::{self as access_api, AccessApp, AccessPolicyAnswer, ACCESS_TUNNEL_ONLY};
+use super::access::{self as access_api, AccessPolicyAnswer, ACCESS_TUNNEL_ONLY};
 use super::access_service::AccessProviderService;
 use super::compute::{
-    address_reachability, is_local_only, needs_lookup, overall_state, summary, AddressFacts,
-    AddressInput, DirectIngress, InsideCheck, PrivateBinding, PrivateFacts, Resolution,
-    ServeEntryState, ServiceHostsState, TailnetFacts, TunnelState, PRIVATE_COMMAND,
+    address_reachability, control_plane_origin, is_local_only, needs_lookup, overall_state,
+    summary, AddressFacts, AddressInput, ControlPlaneHost, ControlPlaneOrigin, DirectIngress,
+    InsideCheck, PrivateBinding, PrivateFacts, Resolution, ServeEntryState, TailnetFacts,
+    TunnelState, PRIVATE_COMMAND,
 };
+use super::edge_rules::HttpPolicy;
+use super::model::ServiceDefinition;
 use super::model::{
     AccessBinding, AddressAudience, AddressReachability, AddressSource, ApplyRequest, Audience,
     DecideRequest, DnsRecordState, EnvironmentReachability, GateAllowList, GateKind, Intent,
-    JournalEntry, PlanOptionKind, PlanRequest, PlannedRecord, PreviousChoice, ReachabilityPlan,
-    ResumeRequest, RunResource, RunState, RunStep, RunStepStatus, RunView, StepKind,
+    JournalEntry, PlanOptionKind, PlanRequest, PlannedRecord, PreviousChoice, ReachabilityChoices,
+    ReachabilityPlan, ResumeRequest, RunResource, RunState, RunStep, RunStepStatus, RunView,
+    StepKind,
 };
 use super::plan::{
     access_choice, access_policy_answer, AccessChoice, AccessProviderFact, FIELD_ACCESS_PROVIDER,
 };
 use super::plan::{
-    address_for_audience, environment_hosts_tunnel, fingerprint, gate_allow_answer, guess_zone,
-    http01_direct, plan, planned_record, private_worker, record_type_of, records_to_read,
-    service_of, service_tag, service_worker, tunnel_domain_for, tunnel_route, unique_tunnel_name,
-    zone_for, NamedId, PlanFacts, PrivateWorkerFact, ServeEntryFact, ServiceSeen,
-    TailnetWorkerFact, TailscaleCredentialFact, ZoneFact, FIELD_ADDRESS, FIELD_DNS_PROVIDER,
+    address_for_audience, choice, chosen_http_policy, direct_for, environment_hosts_tunnel,
+    fingerprint, gate_allow_answer, guess_zone, place_http_policy_steps, plan, planned_record,
+    private_worker, record_type_of, records_to_read, tunnel_domain_for, tunnel_route,
+    unique_tunnel_name, zone_for, NamedId, PlanFacts, PrivateWorkerFact, ServeEntryFact,
+    ServiceSeen, TailnetWorkerFact, ZoneFact, FIELD_ADDRESS, FIELD_DNS_PROVIDER, FIELD_HTTP_POLICY,
     FIELD_TOKEN,
 };
 use super::run::{
-    created, decide, execute, reconcile_journal, resume, undo, unrecorded_hosts, worker_approval,
-    AccessRun, NewTunnel, RunInput, RunOps, RunRecord, RunSink, ServeClaim, ServeEntryStatus,
-    ServeRelease, ServeTarget, ServeWish, ServiceDeletion, ServiceEntryHost, ServicePlan, Stop,
-    Timing, TunnelStatus, WriteError, ZoneState,
+    created, decide, execute, reconcile_journal, resume, undo, AccessRun, NewTunnel, ProviderRun,
+    RunInput, RunOps, RunRecord, RunSink, ServeTarget, ServicePlan, Stop, Timing, TunnelStatus,
+    WriteError, ZoneState,
 };
-use super::serve_entries;
-use super::token_check::{check_token, TokenCheckRequest, TokenCheckResult};
+use super::token_check::{
+    check_token, check_token_matching, TokenCheckRequest, TokenCheckResult, ZoneMatch,
+};
 use crate::error::IngressError;
+use crate::providers::Tailnet;
+use crate::registry::ProviderRegistry;
 use crate::service::{
-    CreateConnectorRequest, CreateError, HostnameMode, IngressConnectorService,
-    SetHostnameChoiceRequest, TunnelMoveGuard,
-};
-use crate::tailscale::{
-    self, ScopeCheck, ServiceDefinition, ServiceHost, TailnetApi, TailscaleClient,
-    TailscaleCredential,
+    HostnameMode, IngressConnectorService, SetHostnameChoiceRequest, TunnelMoveGuard,
 };
 
 /// The DNS controller stamped on records a run sets.
@@ -100,6 +101,17 @@ const LOOKUP_TIMEOUT: Duration = Duration::from_secs(3);
 const CONTROL_PLANE: &str = "control-plane";
 /// How long a stored plan can be applied.
 pub const PLAN_TTL: chrono::Duration = chrono::Duration::minutes(15);
+
+/// The audiences `choices` judges, in the order the console shows them
+/// (ADR 069 D3): `signed_in` once per gate.
+const CHOICE_ORDER: [(Audience, GateKind); 5] = [
+    (Audience::Public, GateKind::Temps),
+    (Audience::SignedIn, GateKind::Temps),
+    (Audience::SignedIn, GateKind::CloudflareAccess),
+    (Audience::Private, GateKind::Temps),
+    (Audience::TailnetUsers, GateKind::Temps),
+];
+
 /// How often orphaned runs are reconciled and expired plans purged.
 pub const RECONCILE_EVERY: Duration = Duration::from_secs(60);
 const RECOVERING: &str = "Recovering an interrupted setup: Temps is checking what its unfinished \
@@ -178,48 +190,22 @@ pub struct ReachabilityDeps {
     pub config: Arc<ConfigService>,
     /// Saved Cloudflare Access tokens and their apps (ADR 065 D9).
     pub access: Arc<AccessProviderService>,
+    /// The control plane's own public address, as the server detects it:
+    /// what a direct way in points DNS at when the edge target is no
+    /// address. Never the console hostname's resolution.
+    pub public_address: Arc<dyn temps_core::server_public_address::ServerPublicAddress>,
 }
 
 pub struct ReachabilityService {
     pub(super) deps: Arc<ReachabilityDeps>,
     http: reqwest::Client,
-    /// Tailscale's API, its access tokens in memory only (ADR 065 D2).
-    tailnet: Arc<dyn TailnetApi>,
-    /// The last scope check of the cluster's Tailscale credential, by row
-    /// id: planning proves the scopes without probing on every plan.
-    scopes: Arc<Mutex<Option<(i32, std::time::Instant, ScopeCheck)>>>,
-    /// Recent host reads of each Service, for the outside check.
-    hosts: Arc<Mutex<HashMap<String, CachedHosts>>>,
+    /// The tailnet planning and applying ask about (ADR 065 D2).
+    tailnet: Arc<Tailnet>,
     /// Environments with a run in progress: one at a time each.
     active: Arc<Mutex<HashSet<i32>>>,
     timing: Timing,
-}
-
-/// One Service's host read, and when it was made.
-type CachedHosts = (std::time::Instant, Result<Vec<ServiceHost>, String>);
-
-/// How long a scope check of the Tailscale credential is reused.
-const SCOPE_CHECK_TTL: Duration = Duration::from_secs(5 * 60);
-/// How long a Service's host read is reused by the outside check.
-const SERVICE_HOSTS_TTL: Duration = Duration::from_secs(30);
-/// At most this many Services' host reads are kept.
-const SERVICE_HOSTS_CACHED: usize = 256;
-
-/// The cluster's Tailscale credential (ADR 065 D2): `(row id, name, the
-/// OAuth client)`, decrypted for the call.
-async fn load_tailscale_credential(
-    connectors: &IngressConnectorService,
-) -> Result<Option<(i32, String, TailscaleCredential)>, String> {
-    let Some((row, settings, secrets)) = connectors
-        .credential(tailscale::KIND)
-        .await
-        .map_err(|e| e.to_string())?
-    else {
-        return Ok(None);
-    };
-    let credential = TailscaleCredential::from_answers(&settings, &secrets)
-        .map_err(|e| format!("Tailscale OAuth client {} ('{}'): {e}", row.id, row.name))?;
-    Ok(Some((row.id, row.name, credential)))
+    /// The providers whose steps runs hand over (ADR-117 D3).
+    providers: ProviderRegistry,
 }
 
 /// The environment and project a request is about.
@@ -239,6 +225,9 @@ pub(super) struct Gathered {
     /// Every container of the current deployment runs on a worker, which is
     /// what a tunnel can carry (ADR 058).
     pub(super) on_workers: bool,
+    /// At least one container runs on a worker: a mixed deployment is the
+    /// workers' to serve privately (ADR-115 D1), never node 0's alone.
+    pub(super) some_on_workers: bool,
     pub(super) deployed: bool,
 }
 
@@ -250,12 +239,11 @@ impl ReachabilityService {
             .unwrap_or_default();
         Self {
             deps: Arc::new(deps),
-            tailnet: Arc::new(TailscaleClient::new()),
+            tailnet: Arc::new(Tailnet::new()),
             http,
-            scopes: Arc::new(Mutex::new(None)),
-            hosts: Arc::new(Mutex::new(HashMap::new())),
             active: Arc::new(Mutex::new(HashSet::new())),
             timing: Timing::default(),
+            providers: ProviderRegistry::builtin(),
         }
     }
 
@@ -263,87 +251,11 @@ impl ReachabilityService {
         LiveOps {
             deps: self.deps.clone(),
             http: self.http.clone(),
+            providers: self.providers.clone(),
             tailnet: self.tailnet.clone(),
             project_id,
             environment_id,
         }
-    }
-
-    /// The cluster's Tailscale credential as a plan sees it, its scopes
-    /// proven at most every [`SCOPE_CHECK_TTL`] (ADR 065 D2).
-    async fn tailscale_credential_fact(&self) -> Option<TailscaleCredentialFact> {
-        let (id, name, credential) = match load_tailscale_credential(&self.deps.connectors).await {
-            Ok(Some(found)) => found,
-            Ok(None) => return None,
-            Err(error) => {
-                return Some(TailscaleCredentialFact {
-                    id: 0,
-                    name: String::new(),
-                    refusal: Some(format!(
-                        "Temps could not read the cluster's Tailscale OAuth client: {error}"
-                    )),
-                })
-            }
-        };
-        let cached = self.scopes.lock().ok().and_then(|cache| {
-            cache
-                .as_ref()
-                .filter(|(cached, at, _)| *cached == id && at.elapsed() < SCOPE_CHECK_TTL)
-                .map(|(_, _, check)| check.clone())
-        });
-        let check = match cached {
-            Some(check) => check,
-            None => {
-                let check = self.tailnet.check_scopes(&credential).await;
-                if let Ok(mut cache) = self.scopes.lock() {
-                    *cache = Some((id, std::time::Instant::now(), check.clone()));
-                }
-                check
-            }
-        };
-        Some(TailscaleCredentialFact {
-            id,
-            name,
-            refusal: check.refusal(),
-        })
-    }
-
-    /// The hosts advertising `service`, read at most every
-    /// [`SERVICE_HOSTS_TTL`] for the outside check (ADR 065 D5).
-    async fn cached_service_hosts(&self, service: &str) -> Result<Vec<ServiceHost>, String> {
-        if let Some(hit) = self.hosts.lock().ok().and_then(|cache| {
-            cache
-                .get(service)
-                .filter(|(at, _)| at.elapsed() < SERVICE_HOSTS_TTL)
-                .map(|(_, hosts)| hosts.clone())
-        }) {
-            return hit;
-        }
-        let read = match load_tailscale_credential(&self.deps.connectors).await {
-            Ok(Some((_, _, credential))) => self
-                .tailnet
-                .service_hosts(&credential, service)
-                .await
-                .map_err(|e| e.to_string()),
-            Ok(None) => Err(
-                "This cluster has no Tailscale OAuth client any more, so Temps cannot check which \
-                 machines host it."
-                    .to_string(),
-            ),
-            Err(error) => Err(error),
-        };
-        if let Ok(mut cache) = self.hosts.lock() {
-            if cache.len() >= SERVICE_HOSTS_CACHED {
-                cache.retain(|_, (at, _)| at.elapsed() < SERVICE_HOSTS_TTL);
-            }
-            if cache.len() < SERVICE_HOSTS_CACHED {
-                cache.insert(
-                    service.to_string(),
-                    (std::time::Instant::now(), read.clone()),
-                );
-            }
-        }
-        read
     }
 
     fn owned(&self, environment_id: Option<i32>) -> bool {
@@ -406,8 +318,21 @@ impl ReachabilityService {
         let db = self.deps.db.as_ref();
         let id = row.id;
         let was = RunState::parse(&row.state);
-        let mut journal: Vec<JournalEntry> =
-            serde_json::from_value(row.journal.clone()).unwrap_or_default();
+        // A journal or step list this Temps cannot read in full (a newer
+        // one wrote it, then was rolled back) is left exactly as it is:
+        // reconciling the part it reads and saving that would drop the rest.
+        let mut journal = match journal_to_recover(&row) {
+            Ok(journal) => journal,
+            Err(error) => {
+                warn!(
+                    run_id = id,
+                    %error,
+                    "a reachability run was written by a newer Temps; leaving it untouched \
+                     for that version to recover"
+                );
+                return;
+            }
+        };
         let mut active: reachability_runs::ActiveModel = row.clone().into();
         if was != RunState::Recovering {
             active.state = Set(RunState::Recovering.as_str().to_string());
@@ -516,7 +441,26 @@ impl ReachabilityService {
         })
     }
 
-    pub(super) async fn settings(&self) -> Result<temps_core::AppSettings, ReachabilityError> {
+    /// Node 0 as a private worker (ADR-115 D6), when the operator lets the
+    /// control plane serve private addresses.
+    async fn control_plane_private_fact(
+        &self,
+    ) -> Result<Option<PrivateWorkerFact>, ReachabilityError> {
+        let consent =
+            temps_config::private_ingress::PrivateIngressService::new(self.deps.db.clone(), None)
+                .get()
+                .await
+                .map_err(|e| ReachabilityError::Settings(e.to_string()))?;
+        if consent.is_none() {
+            return Ok(None);
+        }
+        let row = node_public_ingress::Entity::find_by_id(temps_core::CONTROL_PLANE_NODE_ID)
+            .one(self.deps.db.as_ref())
+            .await?;
+        Ok(control_plane_private_fact(consent.as_ref(), row.as_ref()))
+    }
+
+    pub(super) async fn settings(&self) -> Result<temps_config::AppSettings, ReachabilityError> {
         self.deps
             .config
             .get_settings()
@@ -658,6 +602,7 @@ impl ReachabilityService {
 
         let mut running_on = Vec::new();
         let mut on_workers = false;
+        let mut some_on_workers = false;
         if let Some(deployment_id) = environment.current_deployment_id {
             let containers = deployment_containers::Entity::find()
                 .filter(deployment_containers::Column::DeploymentId.eq(deployment_id))
@@ -684,19 +629,47 @@ impl ReachabilityService {
             }
             running_on = place.into_iter().collect();
             on_workers = !containers.is_empty() && containers.iter().all(|c| c.node_id.is_some());
+            some_on_workers = containers.iter().any(|c| c.node_id.is_some());
         }
         Ok(Gathered {
             addresses,
             service_addresses: service_addresses.into_iter().collect(),
             running_on,
             on_workers,
+            some_on_workers,
             deployed: environment.current_deployment_id.is_some(),
         })
     }
 
+    /// The control plane's origin address from what the server knows: the
+    /// edge target when it is an address, else the address it detected for
+    /// itself. Never the console hostname's resolution, which behind a CDN
+    /// is the CDN's edge.
+    pub(super) async fn control_plane_origin(
+        &self,
+        settings: &temps_config::AppSettings,
+    ) -> ControlPlaneOrigin {
+        let edge_is_address = settings
+            .edge_target
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|t| {
+                t.trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .parse::<IpAddr>()
+                    .is_ok()
+            });
+        let detected = if edge_is_address {
+            None
+        } else {
+            self.deps.public_address.detected_public_ip().await
+        };
+        control_plane_origin(settings.edge_target.as_deref(), detected)
+    }
+
     /// The control plane's proxy and every worker's direct ingress, with the
     /// public addresses DNS would point at.
-    pub(super) async fn directs(&self, settings: &temps_core::AppSettings) -> Vec<DirectIngress> {
+    pub(super) async fn directs(&self, settings: &temps_config::AppSettings) -> Vec<DirectIngress> {
         let mut directs = Vec::new();
         let server = self.deps.config.get_server_config();
         let takes_port_80 = server
@@ -704,35 +677,11 @@ impl ReachabilityService {
             .rsplit_once(':')
             .and_then(|(_, port)| port.parse::<u16>().ok())
             == Some(80);
-        // What generated records point at, else the console's own host
-        // when the console is not reached through Temps Cloud.
-        let mut hosts = Vec::new();
-        if let Some(edge) = settings.edge_target.as_deref() {
-            hosts.push(edge.to_string());
-        }
-        if !settings.cloud.console_access_enabled {
-            if let Some(host) = settings
-                .external_url
-                .as_deref()
-                .and_then(|url| url::Url::parse(url).ok())
-                .and_then(|url| url.host_str().map(str::to_string))
-            {
-                hosts.push(host);
-            }
-        }
-        let mut ips = Vec::new();
-        for host in hosts {
-            for ip in resolve(&host).await.unwrap_or_default() {
-                if address_scope(ip) == AddressScope::Public && !ips.contains(&ip) {
-                    ips.push(ip);
-                }
-            }
-        }
-        if !ips.is_empty() {
+        if let ControlPlaneOrigin::Address { ip, .. } = self.control_plane_origin(settings).await {
             directs.push(DirectIngress {
                 name: CONTROL_PLANE.to_string(),
                 node_id: None,
-                ips,
+                ips: vec![ip],
                 takes_port_80,
                 check_failed: None,
             });
@@ -778,7 +727,10 @@ impl ReachabilityService {
                 row.listen_address.as_deref(),
                 &interfaces,
             )
-            .filter(|ip| address_scope(*ip) == AddressScope::Public) else {
+            .filter(|ip| address_scope(*ip) == AddressScope::Public)
+            // A worker's reported address inside a CDN's edge is the
+            // CDN's, not the worker's: DNS never points at it.
+            .filter(|ip| temps_core::known_proxies::known_proxy(*ip).is_none()) else {
                 continue;
             };
             let check_failed = row.last_check.as_ref().and_then(|check| {
@@ -856,14 +808,37 @@ impl ReachabilityService {
             .into_iter()
             .map(|n| (n.id, n))
             .collect();
-        let rows: HashMap<i32, node_public_ingress::Model> = node_public_ingress::Entity::find()
-            .filter(node_public_ingress::Column::NodeId.is_in(node_ids.iter().copied()))
-            .all(db)
+        let mut rows: HashMap<i32, node_public_ingress::Model> =
+            node_public_ingress::Entity::find()
+                .filter(node_public_ingress::Column::NodeId.is_in(node_ids.iter().copied()))
+                .all(db)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|row| (row.node_id, row))
+                .collect();
+        // ADR-115 D6: row 0 describes this machine only under the consent it
+        // answers. Withdrawing or changing the consent stops serving at once,
+        // while the row is deleted or replaced by the loop's next pass; a
+        // consent that cannot be read is taken as none.
+        let control_plane = temps_core::CONTROL_PLANE_NODE_ID;
+        if let Some(row) = rows.remove(&control_plane) {
+            let consent_at = temps_config::private_ingress::PrivateIngressService::new(
+                self.deps.db.clone(),
+                None,
+            )
+            .get()
             .await
-            .unwrap_or_default()
-            .into_iter()
-            .map(|row| (row.node_id, row))
-            .collect();
+            .inspect_err(|error| {
+                warn!(%error, "could not read the private ingress consent for node 0's status");
+            })
+            .ok()
+            .flatten()
+            .map(|consent| consent.updated_at);
+            if let Some(row) = current_control_plane_report(row, consent_at) {
+                rows.insert(control_plane, row);
+            }
+        }
         // ADR 065 D4: the Serve entries of the addresses served through
         // tailscaled.
         let entries: Vec<tailnet_serve_entries::Model> = if addresses
@@ -988,59 +963,19 @@ impl ReachabilityService {
                 continue;
             };
             let state = self
-                .service_hosts_state(service, node_id, &binding.address_id, &tailnet.report)
+                .tailnet
+                .service_hosts_state(
+                    &self.deps.connectors,
+                    self.deps.db.as_ref(),
+                    service,
+                    node_id,
+                    &binding.address_id,
+                    &tailnet.report,
+                )
                 .await;
             tailnet.service = Some(state);
         }
         facts
-    }
-
-    /// What the outside check knows of `service`'s hosts (ADR 065 D5).
-    async fn service_hosts_state(
-        &self,
-        service: &str,
-        node_id: i32,
-        address_id: &str,
-        report: &TailscaleReport,
-    ) -> ServiceHostsState {
-        let tag = report
-            .tags
-            .iter()
-            .find(|t| t.as_str() == crate::tailscale::DEFAULT_TAG)
-            .or_else(|| report.tags.first())
-            .cloned()
-            .unwrap_or_else(|| crate::tailscale::DEFAULT_TAG.to_string());
-        let hosts = match self.cached_service_hosts(service).await {
-            Ok(hosts) => hosts,
-            Err(error) => {
-                return ServiceHostsState {
-                    name: service.to_string(),
-                    tag,
-                    unrecorded: Err(error),
-                    approved: None,
-                }
-            }
-        };
-        let entries = match serve_entries::for_service(self.deps.db.as_ref(), service).await {
-            Ok(entries) => entries,
-            Err(error) => {
-                return ServiceHostsState {
-                    name: service.to_string(),
-                    tag,
-                    unrecorded: Err(format!(
-                        "the Serve entries naming it could not be read: {error}"
-                    )),
-                    approved: None,
-                }
-            }
-        };
-        let approved = worker_approval(&hosts, &entries, node_id, address_id);
-        ServiceHostsState {
-            name: service.to_string(),
-            tag,
-            unrecorded: Ok(unrecorded_hosts(&hosts, &entries, Some(address_id))),
-            approved,
-        }
     }
 
     pub(super) async fn judge(
@@ -1066,18 +1001,24 @@ impl ReachabilityService {
             } else {
                 Resolution::Skipped
             };
-            verdicts.push(address_reachability(
-                &AddressFacts {
-                    input: input.clone(),
-                    tunnel,
-                    resolution,
-                    temps_managed_dns: managed.contains(&input.address),
-                    private: privates.get(&input.address).cloned(),
-                },
-                directs,
-                deployed,
-                environment_name,
-            ));
+            let facts = AddressFacts {
+                input: input.clone(),
+                tunnel,
+                resolution,
+                temps_managed_dns: managed.contains(&input.address),
+                private: privates.get(&input.address).cloned(),
+            };
+            let mut verdict = address_reachability(&facts, directs, deployed, environment_name);
+            // DNS cannot tell for an address behind a CDN or proxy: ask it.
+            if super::forward_check::applies(&verdict, &facts.resolution) {
+                let probe = super::forward_check::probe(
+                    &verdict.address,
+                    &self.deps.config.get_server_config().encryption_key,
+                )
+                .await;
+                verdict = super::forward_check::judged(verdict, probe);
+            }
+            verdicts.push(verdict);
         }
         // ADR 065 D10: a signed-in address is reachable only when what
         // answers there is its gate.
@@ -1089,12 +1030,52 @@ impl ReachabilityService {
             if verdict.audience == Audience::SignedIn
                 && verdict.state == super::model::ReachState::Reachable
             {
-                let probe =
-                    super::gate_check::probe(&verdict.address, *gate, team_domain.as_deref()).await;
+                let probe = super::gate_check::probe(
+                    &verdict.address,
+                    *gate,
+                    team_domain.as_deref(),
+                    &self.deps.config.get_server_config().encryption_key,
+                )
+                .await;
                 *verdict = super::gate_check::judged(verdict.clone(), probe);
             }
         }
+        // ADR 070 D4: what a tunnel address answers on plain HTTP, against
+        // what the user chose for it.
+        let policies = self.http_policies(&hosts).await;
+        for verdict in &mut verdicts {
+            if super::http_check::applies(verdict) {
+                let policy = policies.get(&verdict.address).copied();
+                let probe = if super::http_check::wants_probe(policy) {
+                    Some(super::http_check::probe(&verdict.address).await)
+                } else {
+                    None
+                };
+                *verdict = super::http_check::judged(verdict.clone(), policy, probe);
+            }
+        }
         verdicts
+    }
+
+    /// The recorded HTTPS-only choice of each of `hosts` that has one
+    /// (ADR 070).
+    pub(super) async fn http_policies(&self, hosts: &[String]) -> HashMap<String, HttpPolicy> {
+        project_custom_domains::Entity::find()
+            .filter(project_custom_domains::Column::Domain.is_in(hosts.iter().cloned()))
+            .all(self.deps.db.as_ref())
+            .await
+            .unwrap_or_else(|e| {
+                // Read as never chosen: the check then only adds a gentle
+                // note, and a plan offers HTTPS only, the default.
+                warn!("could not read the HTTPS-only choices of {hosts:?}: {e}");
+                Vec::new()
+            })
+            .into_iter()
+            .filter_map(|row| {
+                let policy = row.http_policy.as_deref().and_then(HttpPolicy::parse)?;
+                Some((row.domain, policy))
+            })
+            .collect()
     }
 
     /// The gate of each of `hosts` that is a signed-in address, with the
@@ -1216,7 +1197,7 @@ impl ReachabilityService {
                     Vec::new(),
                 )
                 .await?;
-            Some(plan(&facts))
+            Some(plan(&facts, &self.providers))
         };
         Ok(EnvironmentReachability {
             project_id,
@@ -1234,6 +1215,46 @@ impl ReachabilityService {
             state,
             addresses,
             plan,
+        })
+    }
+
+    /// ADR 069 D3: per audience, whether the planner can offer the
+    /// environment a way in before the user asks for an address. The
+    /// facts are gathered once and planned once per audience; nothing is
+    /// stored.
+    pub async fn choices(
+        &self,
+        project_id: i32,
+        environment_id: i32,
+    ) -> Result<ReachabilityChoices, ReachabilityError> {
+        let scope = self.scope(project_id, environment_id).await?;
+        let settings = self.settings().await?;
+        let gathered = self
+            .gather(&scope.project, &scope.environment, &settings.preview_domain)
+            .await?;
+        let directs = self.directs(&settings).await;
+        let mut audiences = Vec::with_capacity(CHOICE_ORDER.len());
+        for (audience, gate) in CHOICE_ORDER {
+            let facts = self
+                .plan_facts(
+                    &scope,
+                    &gathered,
+                    directs.clone(),
+                    audience,
+                    gate,
+                    None,
+                    Vec::new(),
+                )
+                .await?;
+            audiences.push(choice(&facts, &self.providers));
+        }
+        Ok(ReachabilityChoices {
+            project_id,
+            environment_id,
+            environment_name: scope.environment.name.clone(),
+            deployed: gathered.deployed,
+            running_on: gathered.running_on,
+            audiences,
         })
     }
 
@@ -1288,6 +1309,7 @@ impl ReachabilityService {
                 domain: z.domain.trim_end_matches('.').to_ascii_lowercase(),
                 verified: z.verified,
                 auto_manage: z.auto_manage,
+                proxied_by_default: z.proxied_by_default,
             }));
         }
         let cloudflare_accounts = providers
@@ -1328,7 +1350,8 @@ impl ReachabilityService {
             .iter()
             .filter_map(|worker| {
                 let row = ingress_rows.iter().find(|r| r.node_id == worker.id)?;
-                (row.mode.as_deref() == Some("private")).then(|| private_worker_fact(worker, row))
+                (row.mode.as_deref() == Some("private"))
+                    .then(|| private_worker_fact(worker.id, &worker.name, row))
             })
             .collect();
         // ADR 065 D2: workers that report their tailscaled, and the Serve
@@ -1339,7 +1362,7 @@ impl ReachabilityService {
             .filter_map(|worker| {
                 let row = ingress_rows.iter().find(|r| r.node_id == worker.id)?;
                 let (report, minutes_ago) = tailscale_report_of(row, now)?;
-                let private = private_worker_fact(worker, row);
+                let private = private_worker_fact(worker.id, &worker.name, row);
                 Some(TailnetWorkerFact {
                     id: worker.id,
                     name: worker.name.clone(),
@@ -1405,6 +1428,12 @@ impl ReachabilityService {
             .iter()
             .map(|a| a.address.clone())
             .collect();
+        // ADR 070: a re-run offers the HTTPS-only choice the address keeps.
+        let http_policies = {
+            let mut hosts = attached_here.clone();
+            hosts.extend(requested.iter().cloned());
+            self.http_policies(&hosts).await
+        };
         let taken_elsewhere = project_custom_domains::Entity::find()
             .filter(project_custom_domains::Column::EnvironmentId.ne(scope.environment.id))
             .all(db)
@@ -1422,7 +1451,7 @@ impl ReachabilityService {
         // ADR 065 D2: the Tailscale credential matters only where a worker
         // lets Temps use its tailscaled.
         let tailscale_credential = if tailnet_workers.iter().any(|w| w.report.consent) {
-            self.tailscale_credential_fact().await
+            self.tailnet.credential_fact(&self.deps.connectors).await
         } else {
             None
         };
@@ -1435,7 +1464,49 @@ impl ReachabilityService {
         } else {
             String::new()
         };
+        let served_by_workers = attached_here.iter().any(|a| served.contains(a));
+        // ADR-115 D6: what the control plane runs, node 0 serves privately,
+        // once the operator allowed it; no worker can.
+        let mut private_workers = private_workers;
+        if audience.is_private()
+            && gathered.deployed
+            && !gathered.some_on_workers
+            && !served_by_workers
+        {
+            private_workers = self
+                .control_plane_private_fact()
+                .await?
+                .into_iter()
+                .collect();
+        }
+        // Only a public or signed-in plan for an environment the control
+        // plane serves alone is stopped by the control plane having no
+        // public address, so only then is it said what its hosts resolve to.
+        let (control_plane, control_plane_refusal) =
+            if matches!(audience, Audience::Public | Audience::SignedIn)
+                && gathered.deployed
+                && !served_by_workers
+                && !directs.iter().any(|d| d.node_id.is_none())
+            {
+                let settings = self.settings().await?;
+                let refusal = match self.control_plane_origin(&settings).await {
+                    ControlPlaneOrigin::Refused(why) => Some(why),
+                    ControlPlaneOrigin::Address { .. } | ControlPlaneOrigin::Unknown => None,
+                };
+                (Some(control_plane_hosts(&settings).await), refusal)
+            } else {
+                (None, None)
+            };
+        // ADR-107 D5: whether a new tunnel can run on the control plane.
+        let control_plane_tunnel_refusal = self
+            .deps
+            .connectors
+            .control_plane_tunnels()
+            .err()
+            .map(|refusal| refusal.to_string());
         let facts = PlanFacts {
+            control_plane_tunnels: control_plane_tunnel_refusal.is_none(),
+            control_plane_tunnel_refusal,
             intents: HashMap::new(),
             choices: tunnel_facts.choices,
             private_rule,
@@ -1448,13 +1519,26 @@ impl ReachabilityService {
             environment_name: scope.environment.name.clone(),
             deployed: gathered.deployed,
             requested,
-            served_by_workers: attached_here.iter().any(|a| served.contains(a)),
+            served_by_workers,
+            on_workers: gathered.on_workers,
+            some_on_workers: gathered.some_on_workers,
             attached_here,
             taken_elsewhere,
+            platform_hosts: {
+                let settings = self.settings().await?;
+                settings
+                    .console_hostname()
+                    .into_iter()
+                    .chain(settings.public_ingress_hostname())
+                    .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+                    .collect()
+            },
             tunnels: tunnel_facts.tunnels,
             zones,
             cloudflare_accounts,
             directs,
+            control_plane_hosts: control_plane,
+            control_plane_refusal,
             tunnel_workers,
             workers_refusing,
             dns_records: Vec::new(),
@@ -1477,13 +1561,14 @@ impl ReachabilityService {
             principals_now: Vec::new(),
             identity_workers,
             environment_host_label: Some(self.environment_host_label(scope).await?),
+            http_policies,
         };
         let mut dns_records = Vec::new();
         let mut access_providers = Vec::new();
         let mut service_seen = None;
         let mut principals_now = Vec::new();
         // The suggested address is known only now; D9 decides it too.
-        if let Ok(Some(address)) = address_for_audience(&facts) {
+        if let Ok(Some(address)) = address_for_audience(&facts, &self.providers) {
             // ADR 065 D6: who it admits now, which the plan is held to.
             if let Some(binding) = gathered
                 .addresses
@@ -1520,27 +1605,12 @@ impl ReachabilityService {
             }
             // ADR 065 D4: the plan reads the Service name first, and holds
             // the run to what it found.
-            if let (Some((service, _)), Some(credential)) = (
-                service_of(&facts, &address),
-                facts
-                    .tailscale_credential
-                    .as_ref()
-                    .filter(|c| c.refusal.is_none()),
-            ) {
-                let seen = match load_tailscale_credential(&self.deps.connectors).await {
-                    Ok(Some((id, _, oauth))) if id == credential.id => {
-                        match self.tailnet.get_service(&oauth, &service).await {
-                            Ok(None) => ServiceSeen::Absent,
-                            Ok(Some(definition)) => ServiceSeen::Found(definition),
-                            Err(error) => ServiceSeen::Unreadable(error.to_string()),
-                        }
-                    }
-                    Ok(_) => ServiceSeen::Unreadable(
-                        "the cluster's Tailscale OAuth client changed while planning".into(),
-                    ),
-                    Err(error) => ServiceSeen::Unreadable(error),
-                };
-                service_seen = Some((service, seen));
+            if let Some(seen) = self
+                .tailnet
+                .service_seen(&self.deps.connectors, &facts, &address)
+                .await
+            {
+                service_seen = Some(seen);
             }
         }
         Ok(PlanFacts {
@@ -1583,56 +1653,6 @@ impl ReachabilityService {
         Ok(facts)
     }
 
-    /// ADR 065 3b: the worker that will host `service` must be a device of
-    /// the tailnet the credential creates it in. A credential's tailnet
-    /// `-` is whichever tailnet the OAuth client belongs to, so the worker is
-    /// looked up through it by its stable node id rather than by comparing
-    /// names. Not found, or not answerable, refuses before anything is made.
-    async fn check_worker_in_credentials_tailnet(
-        &self,
-        entered: Option<&TailscaleCredential>,
-        worker: &TailnetWorkerFact,
-        service: &str,
-    ) -> Result<(), ReachabilityError> {
-        let credential = match entered {
-            Some(credential) => credential.clone(),
-            None => match load_tailscale_credential(&self.deps.connectors).await {
-                Ok(Some((_, _, credential))) => credential,
-                Ok(None) => {
-                    return Err(ReachabilityError::Conflict(format!(
-                        "The cluster's Tailscale OAuth client is gone; plan `{service}` again."
-                    )))
-                }
-                Err(error) => return Err(ReachabilityError::Validation(error)),
-            },
-        };
-        let Some(node_id) = worker.report.node_id.as_deref().filter(|id| !id.is_empty()) else {
-            return Err(ReachabilityError::Validation(format!(
-                "{} has not reported its Tailscale node id yet, so Temps cannot check it is in \
-                 the tailnet `{service}` would be created in. Try again once its agent has \
-                 reported.",
-                worker.name
-            )));
-        };
-        match self.tailnet.has_device(&credential, node_id).await {
-            Ok(true) => Ok(()),
-            Ok(false) => Err(ReachabilityError::Validation(format!(
-                "{} is not a device of the tailnet this Tailscale OAuth client manages \
-                 (`{}`), so `{service}` would be created where {} cannot host it. Use an OAuth \
-                 client of {}'s own tailnet.",
-                worker.name,
-                credential.tailnet,
-                worker.name,
-                worker.report.tailnet.as_deref().unwrap_or("the worker's"),
-            ))),
-            Err(error) => Err(ReachabilityError::Validation(format!(
-                "Temps could not check that {} is in the tailnet `{service}` would be created \
-                 in: {error}",
-                worker.name
-            ))),
-        }
-    }
-
     async fn facts_for(
         &self,
         scope: &Scope,
@@ -1640,7 +1660,7 @@ impl ReachabilityService {
         gate: GateKind,
         requested: Option<String>,
         principals: Vec<temps_core::tailnet::TailnetPrincipal>,
-    ) -> Result<(PlanFacts, temps_core::AppSettings), ReachabilityError> {
+    ) -> Result<(PlanFacts, temps_config::AppSettings), ReachabilityError> {
         let settings = self.settings().await?;
         let gathered = self
             .gather(&scope.project, &scope.environment, &settings.preview_domain)
@@ -1661,8 +1681,8 @@ impl ReachabilityService {
         facts: &PlanFacts,
         user_id: Option<i32>,
     ) -> Result<ReachabilityPlan, ReachabilityError> {
-        let mut planned = plan(facts);
-        let address = address_for_audience(facts).ok().flatten();
+        let mut planned = plan(facts, &self.providers);
+        let address = address_for_audience(facts, &self.providers).ok().flatten();
         let print = fingerprint(facts, address.as_deref());
         let id = uuid::Uuid::new_v4().to_string();
         let now = Utc::now();
@@ -1781,7 +1801,7 @@ impl ReachabilityService {
         let (facts, settings) = self
             .facts_for(&scope, audience, gate, requested, principals)
             .await?;
-        let address = match address_for_audience(&facts) {
+        let address = match address_for_audience(&facts, &self.providers) {
             Ok(Some(address)) => address,
             Ok(None) => {
                 return Err(ReachabilityError::Validation(
@@ -1887,10 +1907,19 @@ impl ReachabilityService {
             tunnel: None,
             new_tunnel: None,
             route_confirmed: option.confirmation.is_some() && request.confirmed,
+            // The fingerprint above proved the choices are as planned.
+            planned_choice: Some(PreviousChoice::from_choice(
+                facts
+                    .choices
+                    .iter()
+                    .find(|(host, _)| *host == address)
+                    .map(|(_, choice)| *choice),
+            )),
             token: None,
             direct: None,
             dns_before: PlannedRecord::Absent,
             certificate_challenge: None,
+            dns_proxied: None,
             audience: None,
             access: None,
             serve: None,
@@ -1902,7 +1931,16 @@ impl ReachabilityService {
                 .clone()
                 .filter(|e| !e.trim().is_empty())
                 .or(user_email),
+            http_policy: None,
         };
+        // ADR 070 D1: the rules the chosen policy wants, and nothing when
+        // the user chose to also answer plain HTTP.
+        if let Some(policy) = chosen_http_policy(option, text(FIELD_HTTP_POLICY).as_deref())
+            .map_err(ReachabilityError::Validation)?
+        {
+            place_http_policy_steps(&mut input.steps, &address, policy);
+            input.http_policy = Some(policy);
+        }
         match option.kind {
             PlanOptionKind::ExistingTunnel => {
                 let route = tunnel_route(&facts, &address).ok_or_else(|| {
@@ -1914,8 +1952,10 @@ impl ReachabilityService {
                 });
             }
             PlanOptionKind::NewTunnel | PlanOptionKind::NewTunnelWithToken => {
-                let worker = facts.tunnel_workers.first().cloned().ok_or_else(|| {
-                    ReachabilityError::Conflict("No worker can run a tunnel.".into())
+                let worker = super::plan::new_tunnel_node(&facts).ok_or_else(|| {
+                    ReachabilityError::Conflict(
+                        "Neither a worker nor the control plane can run a tunnel.".into(),
+                    )
                 })?;
                 let covering_zone =
                     zone_for(&address, &facts.zones).filter(|z| z.provider_type == "cloudflare");
@@ -1980,7 +2020,7 @@ impl ReachabilityService {
                         "No worker's private listener is running any more.".into(),
                     )
                 })?;
-                let range = temps_core::worker_ingress::private_block(ip).ok_or_else(|| {
+                let range = worker.range(ip).ok_or_else(|| {
                     ReachabilityError::Conflict(format!(
                         "{}'s listener {ip} is not a private address.",
                         worker.name
@@ -1993,7 +2033,7 @@ impl ReachabilityService {
                 input.audience = Some((
                     AddressAudience {
                         audience: facts.audience,
-                        network_range: Some(range.to_string()),
+                        network_range: Some(range),
                         private_node_id: Some(worker.id),
                         private_listener: Some(ip.to_string()),
                         private_via: None,
@@ -2039,45 +2079,24 @@ impl ReachabilityService {
             PlanOptionKind::TailscaleService | PlanOptionKind::TailscaleServiceWithCredential => {
                 // ADR 065 D1, D4: the Service the address names, on a worker
                 // that can host it now.
-                let (service, tailnet) = service_of(&facts, &address).ok_or_else(|| {
-                    ReachabilityError::Conflict(format!(
-                        "{address} is not a Tailscale Service name in your tailnet any more."
-                    ))
-                })?;
-                let worker = service_worker(&facts, &tailnet).ok_or_else(|| {
-                    ReachabilityError::Conflict(format!(
-                        "No worker on {tailnet} can host `{service}` any more."
-                    ))
-                })?;
-                let credential_name = if option.kind
-                    == PlanOptionKind::TailscaleServiceWithCredential
-                {
-                    let mut settings = std::collections::BTreeMap::new();
-                    let mut secrets = std::collections::BTreeMap::new();
-                    for key in [tailscale::FIELD_CLIENT_ID, tailscale::FIELD_TAILNET] {
-                        if let Some(value) = text(key) {
-                            settings.insert(key.to_string(), value);
-                        }
-                    }
-                    if let Some(value) = text(tailscale::FIELD_CLIENT_SECRET) {
-                        secrets.insert(tailscale::FIELD_CLIENT_SECRET.to_string(), value);
-                    }
-                    let credential = TailscaleCredential::from_answers(&settings, &secrets)?;
-                    // D2: nothing starts until every scope is proven.
-                    if let Some(refusal) = self.tailnet.check_scopes(&credential).await.refusal() {
-                        return Err(ReachabilityError::Validation(refusal));
-                    }
-                    input.tailscale_credential = Some(credential);
-                    self.unused_credential_name().await?
-                } else {
-                    String::new()
-                };
-                self.check_worker_in_credentials_tailnet(
-                    input.tailscale_credential.as_ref(),
-                    worker,
-                    &service,
-                )
-                .await?;
+                let choice = Tailnet::service_host(&facts, &address)?;
+                let (service, tailnet, worker) = (choice.service, choice.tailnet, choice.worker);
+                let credential_name =
+                    if option.kind == PlanOptionKind::TailscaleServiceWithCredential {
+                        let credential = self.tailnet.pasted_credential(text, false).await?;
+                        input.tailscale_credential = Some(credential);
+                        self.unused_credential_name().await?
+                    } else {
+                        String::new()
+                    };
+                self.tailnet
+                    .check_worker(
+                        &self.deps.connectors,
+                        input.tailscale_credential.as_ref(),
+                        worker,
+                        &service,
+                    )
+                    .await?;
                 let seen = match &facts.service_seen {
                     Some((name, ServiceSeen::Found(definition))) if *name == service => {
                         Some(definition.clone())
@@ -2087,7 +2106,7 @@ impl ReachabilityService {
                 input.tailscale_service = Some(ServicePlan {
                     name: service.clone(),
                     tailnet: tailnet.clone(),
-                    tag: service_tag(worker),
+                    tag: choice.tag,
                     install_id: facts.install_id.clone(),
                     seen,
                     credential_name,
@@ -2114,11 +2133,26 @@ impl ReachabilityService {
                 ));
             }
             PlanOptionKind::DirectManagedDns | PlanOptionKind::DirectManualDns => {
-                let direct = http01_direct(&facts).ok_or_else(|| {
-                    ReachabilityError::Conflict("No direct ingress takes port 80 any more.".into())
+                let direct = direct_for(&facts, option.kind).ok_or_else(|| {
+                    ReachabilityError::Conflict(
+                        if option.kind == PlanOptionKind::DirectManagedDns {
+                            "No direct ingress has a public address any more.".into()
+                        } else {
+                            "No direct ingress takes port 80 any more.".into()
+                        },
+                    )
                 })?;
                 input.direct = Some((direct.name.clone(), direct.ips[0]));
                 input.dns_before = planned_record(&facts, &address, record_type_of(direct.ips[0]));
+                if option.kind == PlanOptionKind::DirectManagedDns {
+                    // The zone's DNS provider writes the challenge: no port
+                    // 80, and a proxied record is fine.
+                    input.certificate_challenge = Some("dns-01".to_string());
+                    // The record is served as the plan said: the zone's
+                    // proxy default where its provider can proxy (ADR 031).
+                    input.dns_proxied = zone_for(&address, &facts.zones)
+                        .map(|zone| zone.can_proxy() && zone.proxied_by_default);
+                }
             }
             PlanOptionKind::TunnelEnvironmentHosts => {
                 let tunnel = environment_hosts_tunnel(&facts, &address).ok_or_else(|| {
@@ -2553,7 +2587,7 @@ impl ReachabilityService {
                 ))
             }
         }
-        let record = record_of(&row);
+        let record = record_to_change(&row)?;
         if record.has_pending() {
             return Err(ReachabilityError::Conflict(RECOVERING.into()));
         }
@@ -2615,29 +2649,7 @@ impl ReachabilityService {
                     .filter(|t| !t.is_empty())
                     .map(str::to_string)
             };
-            let mut settings = std::collections::BTreeMap::new();
-            let mut secrets = std::collections::BTreeMap::new();
-            for key in [tailscale::FIELD_CLIENT_ID, tailscale::FIELD_TAILNET] {
-                if let Some(value) = answer(key) {
-                    settings.insert(key.to_string(), value);
-                }
-            }
-            match answer(tailscale::FIELD_CLIENT_SECRET) {
-                Some(value) => {
-                    secrets.insert(tailscale::FIELD_CLIENT_SECRET.to_string(), value);
-                }
-                None => {
-                    return Err(ReachabilityError::Validation(
-                        "Paste the Tailscale OAuth client again: Temps never stores it until the \
-                         run saves it."
-                            .into(),
-                    ))
-                }
-            }
-            let credential = TailscaleCredential::from_answers(&settings, &secrets)?;
-            if let Some(refusal) = self.tailnet.check_scopes(&credential).await.refusal() {
-                return Err(ReachabilityError::Validation(refusal));
-            }
+            let credential = self.tailnet.pasted_credential(answer, true).await?;
             input.tailscale_credential = Some(credential);
         }
         self.claim(environment_id, &scope.environment.name).await?;
@@ -2731,7 +2743,7 @@ impl ReachabilityService {
     ) -> Result<RunView, ReachabilityError> {
         let row = self.find_run(project_id, environment_id, run_id).await?;
         let state = RunState::parse(&row.state);
-        let record = record_of(&row);
+        let record = record_to_change(&row)?;
         if state == RunState::Recovering || record.has_pending() {
             return Err(ReachabilityError::Conflict(RECOVERING.into()));
         }
@@ -2857,9 +2869,16 @@ impl ReachabilityService {
                 ))
             }
         };
-        let mut record = record_of(&row);
-        decide(&mut record.journal, &request.key, request.decision, undoing)
-            .map_err(ReachabilityError::Validation)?;
+        let mut record = record_to_change(&row)?;
+        let ops = self.ops(Some(project_id), Some(environment_id));
+        decide(
+            &mut record.journal,
+            &request.key,
+            request.decision,
+            undoing,
+            &ops.providers(),
+        )
+        .map_err(ReachabilityError::Validation)?;
         let left = record.conflicts().len();
         let mut active: reachability_runs::ActiveModel = row.into();
         active.journal = Set(serde_json::to_value(&record.journal).unwrap_or(Value::Array(vec![])));
@@ -2887,7 +2906,19 @@ impl ReachabilityService {
     // ----- D8 ----------------------------------------------------------
 
     pub async fn token_check(&self, request: TokenCheckRequest) -> TokenCheckResult {
-        check_token(&self.http, request.token.expose(), request.zone.as_deref()).await
+        let zone = request.zone.as_deref().filter(|z| !z.trim().is_empty());
+        match (zone, request.hostname.as_deref()) {
+            (None, Some(hostname)) => {
+                check_token_matching(
+                    &self.http,
+                    request.token.expose(),
+                    Some(hostname),
+                    ZoneMatch::Containing,
+                )
+                .await
+            }
+            _ => check_token(&self.http, request.token.expose(), zone).await,
+        }
     }
 
     /// Whether a direct ingress answers on port 80, so HTTP-01 can work.
@@ -2901,8 +2932,47 @@ impl ReachabilityService {
     }
 }
 
-/// The run's progress as stored.
-fn record_of(row: &reachability_runs::Model) -> RunRecord {
+/// The run's journal exactly as stored, or why this Temps cannot read all
+/// of it: an entry a newer Temps wrote (an edge rule, say, after rolling
+/// back) fails the whole list.
+fn stored_journal(journal: &Value) -> Result<Vec<JournalEntry>, String> {
+    serde_json::from_value(journal.clone()).map_err(|e| e.to_string())
+}
+
+/// The run's progress, for a change that writes it back. A journal or step
+/// list this Temps cannot read in full is refused, never replaced by an
+/// empty one: that would lose what undo needs to remove what the run made.
+fn record_to_change(row: &reachability_runs::Model) -> Result<RunRecord, ReachabilityError> {
+    let unreadable = |what: &str, error: String| {
+        ReachabilityError::Conflict(format!(
+            "This run's {what} was written by a newer version of Temps, and this one cannot \
+             read all of it ({error}). Nothing was changed: upgrade Temps again to resume, \
+             undo or decide on this run."
+        ))
+    };
+    let journal = stored_journal(&row.journal).map_err(|e| unreadable("journal", e))?;
+    let steps = serde_json::from_value::<Vec<RunStep>>(row.steps.clone())
+        .map_err(|e| unreadable("step list", e.to_string()))?;
+    Ok(RunRecord {
+        journal,
+        steps,
+        ..record_of(row)
+    })
+}
+
+/// The journal recovery reconciles, or why it must leave the run alone:
+/// it reads the whole record first, as every change does, so a journal or
+/// step list this Temps cannot read in full is neither marked recovering
+/// nor written back.
+fn journal_to_recover(
+    row: &reachability_runs::Model,
+) -> Result<Vec<JournalEntry>, ReachabilityError> {
+    record_to_change(row).map(|record| record.journal)
+}
+
+/// The run's progress as stored, for showing it: what does not decode
+/// reads as empty. Use [`record_to_change`] before writing any of it back.
+pub(crate) fn record_of(row: &reachability_runs::Model) -> RunRecord {
     RunRecord {
         state: RunState::parse(&row.state),
         steps: serde_json::from_value::<Vec<RunStep>>(row.steps.clone()).unwrap_or_default(),
@@ -2987,6 +3057,36 @@ pub async fn private_rule(
     }))
 }
 
+/// The hosts the control plane is reached at, each with what it resolves
+/// to: what generated records point at (the edge target), else the
+/// console's own host when the console is not reached through Temps Cloud.
+async fn control_plane_hosts(settings: &temps_config::AppSettings) -> Vec<ControlPlaneHost> {
+    let mut hosts = Vec::new();
+    if let Some(edge) = settings.edge_target.as_deref().map(str::trim) {
+        if !edge.is_empty() {
+            hosts.push(edge.to_string());
+        }
+    }
+    if !settings.cloud.console_access_enabled {
+        if let Some(host) = settings
+            .external_url
+            .as_deref()
+            .and_then(|url| url::Url::parse(url).ok())
+            .and_then(|url| url.host_str().map(str::to_string))
+        {
+            if !hosts.contains(&host) {
+                hosts.push(host);
+            }
+        }
+    }
+    let mut resolved = Vec::with_capacity(hosts.len());
+    for host in hosts {
+        let ips = resolve(&host).await.unwrap_or_default();
+        resolved.push(ControlPlaneHost { host, ips });
+    }
+    resolved
+}
+
 /// Look up `host`. `Ok(empty)` when it has no address record.
 pub(super) async fn resolve(host: &str) -> Result<Vec<IpAddr>, String> {
     if let Some(ip) = parse_reported_ip(host) {
@@ -3052,10 +3152,14 @@ impl RunSink for DbSink {
 }
 
 /// The run's steps against the real services.
-struct LiveOps {
-    deps: Arc<ReachabilityDeps>,
-    http: reqwest::Client,
-    tailnet: Arc<dyn TailnetApi>,
+/// What a reachability run does for real. Providers' own effects are
+/// implemented on it in their modules (ADR-117 D3).
+pub struct LiveOps {
+    pub(crate) deps: Arc<ReachabilityDeps>,
+    pub(crate) http: reqwest::Client,
+    /// The providers whose steps a run hands over.
+    providers: ProviderRegistry,
+    pub(crate) tailnet: Arc<Tailnet>,
     /// The ADR 031 ownership scope of the DNS records a run sets.
     project_id: Option<i32>,
     environment_id: Option<i32>,
@@ -3066,18 +3170,6 @@ fn text(error: impl std::fmt::Display) -> String {
 }
 
 impl LiveOps {
-    /// The cluster's Tailscale OAuth client, for a run's API call.
-    async fn tailscale(&self) -> Result<TailscaleCredential, String> {
-        load_tailscale_credential(&self.deps.connectors)
-            .await?
-            .map(|(_, _, credential)| credential)
-            .ok_or_else(|| {
-                "This cluster has no Tailscale OAuth client any more. Add one by making the \
-                 address reachable again."
-                    .to_string()
-            })
-    }
-
     /// `host` as attached to the run's own environment. An address on any
     /// other environment, or a run without one, is never read or changed
     /// here: a run, or its undo, only ever acts on its own addresses.
@@ -3127,10 +3219,6 @@ impl LiveOps {
 
 #[async_trait]
 impl RunOps for LiveOps {
-    async fn check_token(&self, token: &str, zone: &str) -> TokenCheckResult {
-        check_token(&self.http, token, Some(zone)).await
-    }
-
     async fn find(&self, intent: &Intent) -> Result<Option<RunResource>, String> {
         let db = self.deps.db.as_ref();
         Ok(match intent {
@@ -3233,36 +3321,24 @@ impl RunOps for LiveOps {
                 .map(|_| RunResource::Certificate {
                     domain: domain.clone(),
                 }),
-            Intent::AccessApp {
-                provider_id,
-                name,
-                hostname,
-            } => self
-                .deps
-                .access
-                .app_named(*provider_id, name, hostname)
-                .await?
-                .map(|app| RunResource::AccessApp {
-                    provider_id: *provider_id,
-                    id: app.id,
-                    name: app.name,
-                    hostname: hostname.clone(),
-                    aud: app.aud,
-                    policies: app.policies,
-                }),
-            Intent::TailscaleCredential { name } => ingress_connectors::Entity::find()
-                .filter(ingress_connectors::Column::Name.eq(name.clone()))
-                .filter(ingress_connectors::Column::Provider.eq(tailscale::KIND))
-                .one(db)
-                .await
-                .map_err(text)?
-                .map(|c| RunResource::TailscaleCredential {
-                    id: c.id,
-                    name: c.name,
-                }),
-            // Looked up by its marker (run.rs `look`).
+            // Looked up in the provider's account (cloudflare/run.rs `look`).
+            Intent::AccessApp { .. } => {
+                return Err("Access apps are looked up by Cloudflare.".to_string())
+            }
+            // Looked up by Tailscale (tailscale/run.rs `look`).
+            Intent::TailscaleCredential { .. } => {
+                return Err("Tailscale OAuth clients are looked up by Tailscale.".to_string())
+            }
             Intent::TailscaleService { .. } => {
                 return Err("Tailscale Services are looked up by their marker.".to_string())
+            }
+            // Looked up by this run's reference (run.rs `look`).
+            Intent::EdgeRule { .. } => {
+                return Err("Cloudflare rules are looked up by their reference.".to_string())
+            }
+            // Looked up on the address's column (run.rs `look`).
+            Intent::HttpPolicy { .. } => {
+                return Err("A recorded choice is looked up on the address.".to_string())
             }
             Intent::EnvironmentHosts { connector_id, name } => self
                 .environment_hosts(*connector_id)
@@ -3371,43 +3447,6 @@ impl RunOps for LiveOps {
             .map_err(text)
     }
 
-    async fn create_tunnel(
-        &self,
-        name: &str,
-        provider_id: i32,
-        domain: &str,
-        node_ids: &[i32],
-    ) -> Result<(i32, TunnelStatus), (Option<i32>, String)> {
-        let mut values = std::collections::BTreeMap::new();
-        values.insert("dns_provider_id".to_string(), Value::from(provider_id));
-        values.insert("domain".to_string(), Value::from(domain));
-        let request = CreateConnectorRequest {
-            name: name.to_string(),
-            provider: crate::cloudflare::KIND.to_string(),
-            values,
-            node_ids: node_ids.to_vec(),
-            // Publish only what runs choose, so a tunnel on a whole zone
-            // never puts other apps under it online by surprise.
-            auto_publish: Some(false),
-        };
-        match self.deps.connectors.create(request).await {
-            Ok(view) => Ok((
-                view.id,
-                TunnelStatus {
-                    status: view.status,
-                    last_error: view.last_error,
-                    replicas: Vec::new(),
-                },
-            )),
-            Err(CreateError::NotSaved(error)) => Err((None, error.to_string())),
-            Err(CreateError::Saved {
-                connector_id,
-                error,
-                ..
-            }) => Err((Some(connector_id), error.to_string())),
-        }
-    }
-
     async fn tunnel_status(&self, id: i32) -> Result<TunnelStatus, String> {
         let view = self.deps.connectors.get(id).await.map_err(text)?;
         Ok(TunnelStatus {
@@ -3512,18 +3551,16 @@ impl RunOps for LiveOps {
             .map_err(text)
     }
 
-    async fn route_hostname(&self, host: &str, connector_id: i32) -> Result<(), String> {
+    async fn route_hostname(
+        &self,
+        host: &str,
+        connector_id: i32,
+        expected: Option<Option<i32>>,
+    ) -> Result<(), String> {
         self.deps
             .connectors
-            .set_hostname_choice(
-                host,
-                SetHostnameChoiceRequest {
-                    mode: HostnameMode::Tunnel,
-                    connector_id: Some(connector_id),
-                },
-            )
+            .choose_tunnel_if_unchanged(host, connector_id, expected)
             .await
-            .map(|_| ())
             .map_err(text)
     }
 
@@ -3581,6 +3618,8 @@ impl RunOps for LiveOps {
             modified_on: s.modified_on,
             managed: s.managed,
             run_id: s.run_id,
+            proxied: Some(s.proxied),
+            proxy_toggled_run_id: s.proxy_toggled_run_id,
         }))
     }
 
@@ -3590,6 +3629,7 @@ impl RunOps for LiveOps {
         record_type: &str,
         content: &str,
         run_id: Option<i32>,
+        proxied: Option<bool>,
     ) -> Result<String, WriteError> {
         let label = self.label_of(host).await.map_err(WriteError::refused)?;
         let value = match record_type {
@@ -3608,9 +3648,10 @@ impl RunOps for LiveOps {
                     name: label.clone(),
                     content: value,
                     ttl: Some(300),
-                    proxied: false,
+                    proxied: proxied.unwrap_or(false),
                 },
-                Some(false),
+                // `None` takes the zone's "proxied by default" (ADR 031).
+                proxied,
                 OwnershipScope {
                     run_id,
                     ..self.dns_scope()
@@ -3635,6 +3676,26 @@ impl RunOps for LiveOps {
                 }
             })?;
         Ok(label)
+    }
+
+    async fn reclaim_dns_record(
+        &self,
+        host: &str,
+        record_type: &str,
+        run_id: i32,
+    ) -> Result<(), String> {
+        let label = self.label_of(host).await?;
+        self.deps
+            .records
+            .reclaim_proxy_toggled_record(
+                host,
+                &label,
+                dns_record_type(record_type),
+                self.dns_scope(),
+                run_id,
+            )
+            .await
+            .map_err(text)
     }
 
     async fn remove_dns_record(
@@ -3673,7 +3734,22 @@ impl RunOps for LiveOps {
             .map_err(text)
     }
 
-    async fn finish_certificate(&self, host: &str, email: &str) -> Result<(), String> {
+    async fn finish_certificate(
+        &self,
+        host: &str,
+        email: &str,
+        challenge: &str,
+    ) -> Result<(), String> {
+        if challenge == "dns-01" {
+            // The zone's DNS provider publishes the challenge record, public
+            // resolvers are waited for, and the record is removed after.
+            return self
+                .deps
+                .domains
+                .issue_dns01_through_provider(host, email, &self.deps.dns_providers)
+                .await
+                .map_err(|e| format!("Let's Encrypt could not issue {host} over DNS-01: {e}"));
+        }
         self.deps
             .domains
             .request_challenge(host, email)
@@ -3687,8 +3763,7 @@ impl RunOps for LiveOps {
             .map_err(|e| {
                 format!(
                     "Let's Encrypt could not validate {host}: {e}. Over HTTP-01 its DNS must \
-                     point at this ingress with port 80 open to the internet; over DNS-01 the \
-                     zone's DNS provider in Temps must be able to write TXT records."
+                     point at this ingress with port 80 open to the internet."
                 )
             })
     }
@@ -3705,11 +3780,10 @@ impl RunOps for LiveOps {
         let service = ReachabilityService {
             deps: self.deps.clone(),
             http: self.http.clone(),
-            tailnet: self.tailnet.clone(),
-            scopes: Arc::new(Mutex::new(None)),
-            hosts: Arc::new(Mutex::new(HashMap::new())),
+            tailnet: Arc::new(self.tailnet.uncached()),
             active: Arc::new(Mutex::new(HashSet::new())),
             timing: Timing::default(),
+            providers: self.providers.clone(),
         };
         let directs = match service.settings().await {
             Ok(settings) => service.directs(&settings).await,
@@ -3758,6 +3832,7 @@ impl RunOps for LiveOps {
                 action: None,
                 network: None,
                 nothing_set_up: false,
+                findings: Vec::new(),
             })
     }
 
@@ -3769,6 +3844,24 @@ impl RunOps for LiveOps {
             .await
             .map(Some)
             .map_err(text)
+    }
+
+    async fn http_policy(&self, host: &str) -> Result<Option<Option<HttpPolicy>>, String> {
+        Ok(self
+            .own_address(host)
+            .await?
+            .map(|row| row.http_policy.as_deref().and_then(HttpPolicy::parse)))
+    }
+
+    async fn set_http_policy(&self, host: &str, policy: Option<HttpPolicy>) -> Result<(), String> {
+        let row = self
+            .own_address(host)
+            .await?
+            .ok_or_else(|| format!("{host} is not attached to this environment any more."))?;
+        let mut active: project_custom_domains::ActiveModel = row.into();
+        active.http_policy = Set(policy.map(|p| p.as_str().to_string()));
+        active.update(self.deps.db.as_ref()).await.map_err(text)?;
+        Ok(())
     }
 
     async fn set_address_audience(
@@ -3837,242 +3930,12 @@ impl RunOps for LiveOps {
         Ok(())
     }
 
-    async fn access_app(&self, provider_id: i32, id: &str) -> Result<Option<AccessApp>, String> {
-        self.deps.access.app(provider_id, id).await
-    }
-
-    async fn create_access_app(
-        &self,
-        provider_id: i32,
-        name: &str,
-        host: &str,
-        policy: &AccessPolicyAnswer,
-    ) -> Result<AccessApp, WriteError> {
-        self.deps
-            .access
-            .create_app(provider_id, name, host, policy)
-            .await
-            .map_err(|error| WriteError {
-                message: error.message,
-                maybe_applied: error.maybe_applied,
-            })
-    }
-
-    async fn delete_access_app(&self, provider_id: i32, id: &str) -> Result<(), String> {
-        self.deps.access.delete_app(provider_id, id).await
-    }
-
-    async fn claim_serve_entry(&self, run_id: i32, wish: &ServeWish) -> Result<ServeClaim, String> {
-        serve_entries::claim(self.deps.db.as_ref(), run_id, wish)
-            .await
-            .map_err(text)
-    }
-
-    async fn serve_reference(
-        &self,
-        run_id: i32,
-        node_id: i32,
-        address_id: &str,
-    ) -> Result<Option<(i32, bool)>, String> {
-        serve_entries::reference(self.deps.db.as_ref(), run_id, node_id, address_id)
-            .await
-            .map_err(text)
-    }
-
-    async fn serve_entry(
-        &self,
-        node_id: i32,
-        address_id: &str,
-    ) -> Result<Option<ServeEntryStatus>, String> {
-        serve_entries::status(self.deps.db.as_ref(), node_id, address_id)
-            .await
-            .map_err(text)
-    }
-
-    async fn release_serve_entry(
-        &self,
-        run_id: i32,
-        node_id: i32,
-        address_id: &str,
-    ) -> Result<ServeRelease, String> {
-        serve_entries::release(self.deps.db.as_ref(), run_id, node_id, address_id)
-            .await
-            .map_err(text)
-    }
-
-    async fn forget_serve_entry(&self, entry_id: i32) -> Result<(), String> {
-        serve_entries::forget(self.deps.db.as_ref(), entry_id)
-            .await
-            .map_err(text)
-    }
-
-    async fn save_tailscale_credential(
-        &self,
-        name: &str,
-        credential: &TailscaleCredential,
-    ) -> Result<i32, String> {
-        let values: std::collections::BTreeMap<String, Value> = [
-            (tailscale::FIELD_CLIENT_ID, &credential.client_id),
-            (tailscale::FIELD_CLIENT_SECRET, &credential.client_secret),
-            (tailscale::FIELD_TAILNET, &credential.tailnet),
-        ]
-        .into_iter()
-        .map(|(key, value)| (key.to_string(), Value::String(value.clone())))
-        .collect();
-        self.deps
-            .connectors
-            .save_credential(tailscale::KIND, name, &values)
-            .await
-            .map_err(text)
-    }
-
-    async fn release_tailscale_credential(&self, id: i32) -> Result<Option<String>, String> {
-        // Every Service setup reads the cluster's one credential.
-        let in_use = tailnet_serve_entries::Entity::find()
-            .filter(tailnet_serve_entries::Column::ServiceName.is_not_null())
-            .one(self.deps.db.as_ref())
-            .await
-            .map_err(text)?;
-        if let Some(entry) = in_use {
-            return Ok(Some(format!(
-                "{} still serves {} as a Tailscale Service",
-                entry.node_name, entry.hostname
-            )));
-        }
-        self.deps
-            .connectors
-            .delete_credential(id)
-            .await
-            .map_err(text)?;
-        Ok(None)
-    }
-
-    async fn read_service(&self, name: &str) -> Result<Option<ServiceDefinition>, String> {
-        let credential = self.tailscale().await?;
-        self.tailnet
-            .get_service(&credential, name)
-            .await
-            .map_err(text)
-    }
-
-    async fn create_service(&self, definition: &ServiceDefinition) -> Result<(), WriteError> {
-        let credential = self.tailscale().await.map_err(WriteError::refused)?;
-        self.tailnet
-            .create_service(&credential, definition)
-            .await
-            .map_err(|error| WriteError {
-                maybe_applied: error.maybe_applied(),
-                message: error.to_string(),
-            })
-    }
-
-    async fn service_hosts(&self, name: &str) -> Result<Vec<ServiceHost>, String> {
-        let credential = self.tailscale().await?;
-        self.tailnet
-            .service_hosts(&credential, name)
-            .await
-            .map_err(text)
-    }
-
-    async fn service_entries(&self, name: &str) -> Result<Vec<ServiceEntryHost>, String> {
-        serve_entries::for_service(self.deps.db.as_ref(), name)
-            .await
-            .map_err(text)
-    }
-
-    async fn service_creation(
-        &self,
-        name: &str,
-        creator_run_id: i32,
-    ) -> Result<Option<(ServiceDefinition, temps_core::DBDateTime)>, String> {
-        let Some(row) = reachability_runs::Entity::find_by_id(creator_run_id)
-            .one(self.deps.db.as_ref())
-            .await
-            .map_err(text)?
-        else {
-            return Ok(None);
-        };
-        Ok(record_of(&row)
-            .journal
-            .into_iter()
-            .find_map(|entry| match entry.resource {
-                Some(RunResource::TailscaleService {
-                    name: created_name,
-                    created: true,
-                    creator_run_id: run,
-                    definition,
-                    ..
-                }) if created_name == name && run == creator_run_id => {
-                    Some((definition, entry.pending_since.unwrap_or(entry.at)))
-                }
-                _ => None,
-            }))
-    }
-
-    async fn delete_service(
-        &self,
-        tailnet: &str,
-        name: &str,
-        creator_run_id: i32,
-        shown: &ServiceDefinition,
-    ) -> Result<ServiceDeletion, String> {
-        use sea_orm::TransactionTrait;
-        let credential = self.tailscale().await?;
-        let txn = self.deps.db.begin().await.map_err(text)?;
-        // ADR 065 D4: no entry or reference can be added for the Service
-        // between these checks and the DELETE.
-        serve_entries::lock_service(&txn, tailnet, name)
-            .await
-            .map_err(text)?;
-        let entries = serve_entries::for_service(&txn, name).await.map_err(text)?;
-        if let Some(user) = entries.first() {
-            return Ok(ServiceDeletion::Kept(format!(
-                "`{name}` is used again, by {} on {}",
-                user.hostname, user.node_name
-            )));
-        }
-        let hosts = self
-            .tailnet
-            .service_hosts(&credential, name)
-            .await
-            .map_err(text)?;
-        if !hosts.is_empty() {
-            return Ok(ServiceDeletion::Kept(format!(
-                "`{name}` is advertised by {}",
-                unrecorded_hosts(&hosts, &[], None).join(", ")
-            )));
-        }
-        let current = match self
-            .tailnet
-            .get_service(&credential, name)
-            .await
-            .map_err(text)?
-        {
-            None => return Ok(ServiceDeletion::Gone),
-            Some(current) => current,
-        };
-        // Still this run's, by this install's marker, immediately before
-        // the DELETE: never a Service someone else made at the name.
-        let install = self.deps.records.instance_id().await.map_err(text)?;
-        if let Err(why) = super::run::still_ours(&current, name, &install, creator_run_id) {
-            return Ok(ServiceDeletion::Kept(why));
-        }
-        if let Some(why) = current.differs_from(shown) {
-            return Ok(ServiceDeletion::Kept(format!(
-                "{why} since you were asked, so Temps did not delete it"
-            )));
-        }
-        self.tailnet
-            .delete_service(&credential, name)
-            .await
-            .map_err(text)?;
-        txn.commit().await.map_err(text)?;
-        info!(%tailnet, service = %name, "deleted a Tailscale Service Temps created");
-        Ok(ServiceDeletion::Deleted)
-    }
-
     async fn sleep(&self, duration: Duration) {
         tokio::time::sleep(duration).await;
+    }
+
+    fn providers(&self) -> Vec<Box<dyn ProviderRun + '_>> {
+        self.providers.runs(self)
     }
 }
 
@@ -4233,9 +4096,68 @@ fn set_address_audience_on(
     active.private_service = Set(audience.private_service.clone().filter(|_| private));
 }
 
+/// Row 0, when it answers the consent given at `consent_at`; `None` without
+/// a consent, or when it was written for another one (an earlier consent
+/// whose report is not yet deleted or replaced), as serving under it has
+/// already stopped.
+pub fn current_control_plane_report(
+    row: node_public_ingress::Model,
+    consent_at: Option<chrono::DateTime<Utc>>,
+) -> Option<node_public_ingress::Model> {
+    let consent_at = consent_at?;
+    temps_core::private_ingress::report_answers_consent(row.listening.as_ref(), consent_at)
+        .then_some(row)
+}
+
 /// A worker in private mode as its last report describes it.
+/// How plans and statuses name the control plane serving a private address.
+pub const CONTROL_PLANE_PRIVATE_NAME: &str = "this machine";
+
+/// The CLI form of the control plane's consent (ADR-115 D2).
+pub const CONTROL_PLANE_PRIVATE_COMMAND: &str =
+    "bunx @temps-sdk/cli ingress private --listen <this machine's private address, or tailscale>";
+
+/// Node 0 as a private worker (ADR-115 D6), from the consent and row 0.
+/// `None` without consent. With consent and no row yet, or only a row that
+/// answers another consent (a pass that read an earlier one may write after
+/// the new one is given, and it describes that consent's listener, which may
+/// be another address), the loop has not applied it, or none runs in this
+/// process. The loop answers every new consent with a fresh report, so
+/// waiting for one is short.
+pub fn control_plane_private_fact(
+    consent: Option<&temps_config::private_ingress::PrivateIngressConsent>,
+    row: Option<&node_public_ingress::Model>,
+) -> Option<PrivateWorkerFact> {
+    let consent = consent?;
+    let row = row.filter(|row| {
+        temps_core::private_ingress::report_answers_consent(
+            row.listening.as_ref(),
+            consent.updated_at,
+        )
+    });
+    let id = temps_core::CONTROL_PLANE_NODE_ID;
+    Some(match row {
+        Some(row) => private_worker_fact(id, CONTROL_PLANE_PRIVATE_NAME, row),
+        None => PrivateWorkerFact {
+            id,
+            name: CONTROL_PLANE_PRIVATE_NAME.to_string(),
+            listener: None,
+            tailscale: false,
+            admit: None,
+            error: Some(
+                "this machine has not reported applying the consent yet; it reports as soon as \
+                 it serves it, before checking each address. If it stays like this, the proxy \
+                 runs in another process (`temps serve --role console`), which cannot serve \
+                 private addresses."
+                    .to_string(),
+            ),
+        },
+    })
+}
+
 pub fn private_worker_fact(
-    worker: &nodes::Model,
+    id: i32,
+    name: &str,
     row: &node_public_ingress::Model,
 ) -> PrivateWorkerFact {
     let listener = temps_routes::route_sync::private_listener_of(Some(row));
@@ -4258,8 +4180,8 @@ pub fn private_worker_fact(
             })
         });
     PrivateWorkerFact {
-        id: worker.id,
-        name: worker.name.clone(),
+        id,
+        name: name.to_string(),
         listener,
         tailscale: listener.is_some_and(|ip| {
             interfaces
@@ -4267,6 +4189,7 @@ pub fn private_worker_fact(
                 .any(|i| i.tailscale && parse_reported_ip(&i.address) == Some(ip))
         }),
         error,
+        admit: temps_routes::route_sync::private_admit_of(Some(row)),
     }
 }
 
@@ -4280,9 +4203,13 @@ pub fn private_facts_of(
     row: Option<&node_public_ingress::Model>,
     now: chrono::DateTime<Utc>,
 ) -> PrivateFacts {
-    let worker = node
-        .map(|n| n.name.clone())
-        .unwrap_or_else(|| format!("node {node_id}"));
+    let control_plane = node_id == temps_core::CONTROL_PLANE_NODE_ID;
+    let worker = if control_plane {
+        CONTROL_PLANE_PRIVATE_NAME.to_string()
+    } else {
+        node.map(|n| n.name.clone())
+            .unwrap_or_else(|| format!("node {node_id}"))
+    };
     let recorded = binding
         .listener
         .as_deref()
@@ -4294,7 +4221,15 @@ pub fn private_facts_of(
         .filter(|e| !e.trim().is_empty())
         .map(str::to_string);
     let bound = match (node, row) {
-        (None, _) => Err(format!("{worker} is no longer part of this cluster.")),
+        // ADR-115 D6: the control plane has no `nodes` row; its row 0 is
+        // there only while the operator lets it serve private addresses.
+        (_, None) if control_plane => Err(format!(
+            "This machine does not serve private addresses under its current consent: it was \
+             withdrawn, or this machine has not reported applying a new one yet. Serve them \
+             again from this address's reachability plan in the console, or with \
+             `{CONTROL_PLANE_PRIVATE_COMMAND}`."
+        )),
+        (None, _) if !control_plane => Err(format!("{worker} is no longer part of this cluster.")),
         (Some(n), _) if n.status != "active" => Err(format!(
             "{worker} is {}. Bring it back, or make the address reachable on another worker.",
             n.status
@@ -4684,6 +4619,253 @@ impl TunnelMoveGuard for WaysIn {
 mod tests {
     use super::*;
 
+    /// A report built from an earlier consent describes that consent's
+    /// listener (a consent moved from address A to B): planning must not use
+    /// A, however late the report was written, so node 0 counts as not
+    /// having applied the consent until it reports on B.
+    #[test]
+    fn node_0_reports_of_another_consent_are_not_planned_on() {
+        let at = |t: &str| {
+            chrono::DateTime::parse_from_rfc3339(t)
+                .unwrap()
+                .with_timezone(&chrono::Utc)
+        };
+        let consent_a = at("2026-11-24T09:00:00Z");
+        let consent = temps_config::private_ingress::PrivateIngressConsent {
+            listen: "10.8.0.2".into(),
+            admit: vec![],
+            tailscale_serve: false,
+            updated_at: at("2026-11-24T10:00:00Z"),
+        };
+        let row = |https: &str, answers: Option<chrono::DateTime<chrono::Utc>>, written: &str| {
+            let mut listening = serde_json::json!({
+                "https": https,
+                "admit": ["10.8.0.0/24"],
+            });
+            if let Some(answers) = answers {
+                listening[temps_core::private_ingress::REPORT_CONSENT_AT_KEY] =
+                    serde_json::json!(answers);
+            }
+            node_public_ingress::Model {
+                node_id: 0,
+                listen_address: None,
+                http_port: 80,
+                https_port: 443,
+                public_address: None,
+                interfaces: None,
+                listening: Some(listening),
+                mode: Some("private".into()),
+                last_check: None,
+                private_checks: None,
+                tailscale: None,
+                checked_at: None,
+                created_at: at(written),
+                updated_at: at(written),
+            }
+        };
+        let not_applied = |fact: PrivateWorkerFact| {
+            assert_eq!(fact.listener, None);
+            assert_eq!(fact.ready(), None);
+            assert!(fact
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("has not reported applying"));
+        };
+        // Written before B, about A.
+        not_applied(
+            control_plane_private_fact(
+                Some(&consent),
+                Some(&row(
+                    "10.8.0.1:443",
+                    Some(consent_a),
+                    "2026-11-24T09:59:59Z",
+                )),
+            )
+            .expect("consent exists"),
+        );
+        // Written after B by a pass that read A: still about A.
+        not_applied(
+            control_plane_private_fact(
+                Some(&consent),
+                Some(&row(
+                    "10.8.0.1:443",
+                    Some(consent_a),
+                    "2026-11-24T10:00:01Z",
+                )),
+            )
+            .expect("consent exists"),
+        );
+        // A report that answers no consent (an earlier version wrote it).
+        not_applied(
+            control_plane_private_fact(
+                Some(&consent),
+                Some(&row("10.8.0.1:443", None, "2026-11-24T10:00:01Z")),
+            )
+            .expect("consent exists"),
+        );
+        let fresh = control_plane_private_fact(
+            Some(&consent),
+            Some(&row(
+                "10.8.0.2:443",
+                Some(consent.updated_at),
+                "2026-11-24T10:00:01Z",
+            )),
+        )
+        .expect("consent exists");
+        assert_eq!(fresh.ready(), Some("10.8.0.2".parse().unwrap()));
+        assert_eq!(fresh.admit.as_deref(), Some("10.8.0.0/24"));
+        assert!(control_plane_private_fact(
+            None,
+            Some(&row(
+                "10.8.0.2:443",
+                Some(consent.updated_at),
+                "2026-11-24T10:00:01Z"
+            ))
+        )
+        .is_none());
+    }
+
+    /// After consent is withdrawn or changed, serving stops at once while
+    /// the old row 0, with its matching listener and passing inside check,
+    /// is still in the table until the loop's next pass. The address status
+    /// must not read it as bound.
+    #[test]
+    fn node_0_status_trusts_only_the_report_of_the_current_consent() {
+        let at = |t: &str| {
+            chrono::DateTime::parse_from_rfc3339(t)
+                .unwrap()
+                .with_timezone(&chrono::Utc)
+        };
+        let old_consent = at("2026-11-24T09:00:00Z");
+        let new_consent = at("2026-11-24T10:00:00Z");
+        let row = node_public_ingress::Model {
+            node_id: temps_core::CONTROL_PLANE_NODE_ID,
+            listen_address: None,
+            http_port: 80,
+            https_port: 443,
+            public_address: None,
+            interfaces: None,
+            listening: Some(serde_json::json!({
+                "https": "10.8.0.1:443",
+                "admit": ["10.8.0.0/24"],
+                (temps_core::private_ingress::REPORT_CONSENT_AT_KEY): old_consent,
+            })),
+            mode: Some("private".into()),
+            last_check: None,
+            private_checks: Some(serde_json::json!([{
+                "address_id": "custom:1",
+                "listener": "10.8.0.1",
+                "outcome": "passed",
+                "message": "",
+                "received_at": old_consent,
+            }])),
+            tailscale: None,
+            checked_at: None,
+            created_at: old_consent,
+            updated_at: old_consent,
+        };
+        let binding = PrivateBinding {
+            address_id: "custom:1".into(),
+            range: Some("10.8.0.0/24".into()),
+            node_id: Some(temps_core::CONTROL_PLANE_NODE_ID),
+            listener: Some("10.8.0.1".into()),
+            via: None,
+            service: None,
+        };
+        let facts = |row: Option<&node_public_ingress::Model>| {
+            private_facts_of(
+                &binding,
+                temps_core::CONTROL_PLANE_NODE_ID,
+                None,
+                row,
+                old_consent,
+            )
+        };
+        // Under the consent it answers, the row says the address is bound.
+        let current = current_control_plane_report(row.clone(), Some(old_consent));
+        assert!(current.is_some());
+        assert_eq!(facts(current.as_ref()).bound, Ok(()));
+        // Withdrawn, or replaced by a newer consent: the row is not read.
+        for consent_at in [None, Some(new_consent)] {
+            let current = current_control_plane_report(row.clone(), consent_at);
+            assert!(current.is_none(), "{consent_at:?}");
+            let bound = facts(current.as_ref()).bound;
+            assert!(
+                bound
+                    .as_ref()
+                    .is_err_and(|e| e.contains("under its current consent")),
+                "{bound:?}"
+            );
+        }
+    }
+
+    fn run_row(journal: Value, steps: Value) -> reachability_runs::Model {
+        let now = Utc::now();
+        reachability_runs::Model {
+            id: 7,
+            project_id: Some(1),
+            environment_id: Some(1),
+            kind: "apply".into(),
+            audience: "public".into(),
+            address: Some("app.example.com".into()),
+            option: "tunnel".into(),
+            plan_id: None,
+            state: "interrupted".into(),
+            steps,
+            journal,
+            context: serde_json::json!({}),
+            undo: None,
+            error: None,
+            live_url: None,
+            created_by: None,
+            created_at: now,
+            updated_at: now,
+            finished_at: None,
+        }
+    }
+
+    /// A journal or step list a newer Temps wrote is refused before
+    /// anything is written back, never read as empty and saved.
+    #[test]
+    fn a_run_a_newer_temps_wrote_is_refused_not_emptied() {
+        let unknown = serde_json::json!([{
+            "key": "run7/future/app.example.com",
+            "intent": { "type": "a_future_intent", "hostname": "app.example.com" },
+            "state": "done"
+        }]);
+        assert!(stored_journal(&unknown).is_err());
+        let row = run_row(unknown.clone(), serde_json::json!([]));
+        // Shown, it reads as empty; changed, it is refused.
+        assert!(record_of(&row).journal.is_empty());
+        let error = record_to_change(&row).expect_err("refused");
+        assert!(
+            matches!(&error, ReachabilityError::Conflict(m) if m.contains("newer version of Temps")),
+            "{error}"
+        );
+        let steps =
+            serde_json::json!([{ "kind": "a_future_step", "label": "x", "status": "done" }]);
+        assert!(record_to_change(&run_row(serde_json::json!([]), steps.clone())).is_err());
+        // Recovery refuses either before it marks the run recovering: a
+        // known journal does not carry an unknown step list through.
+        assert!(journal_to_recover(&row).is_err());
+        let known_journal = serde_json::json!([]);
+        assert!(stored_journal(&known_journal).is_ok());
+        let error = journal_to_recover(&run_row(known_journal, steps)).expect_err("refused");
+        assert!(
+            matches!(&error, ReachabilityError::Conflict(m) if m.contains("step list")),
+            "{error}"
+        );
+        // What this Temps wrote reads back.
+        let record = record_to_change(&run_row(serde_json::json!([]), serde_json::json!([])))
+            .expect("readable");
+        assert!(record.journal.is_empty() && record.steps.is_empty());
+        assert!(
+            journal_to_recover(&run_row(serde_json::json!([]), serde_json::json!([])))
+                .is_ok_and(|journal| journal.is_empty())
+        );
+    }
+
     #[test]
     fn a_wildcard_is_never_made_signed_in() {
         let signed_in = AddressAudience::signed_in(GateKind::Temps, None);
@@ -4724,7 +4906,7 @@ mod tests {
     async fn an_access_address_stored_as_a_label_is_not_moved_off_its_tunnel() {
         use sea_orm::{ActiveModelTrait, Set};
 
-        let Ok(test_db) = temps_database::test_utils::TestDatabase::with_migrations().await else {
+        let Ok(test_db) = temps_test_utils::TestDatabase::with_migrations().await else {
             eprintln!("Docker/Postgres unavailable; skipping");
             return;
         };

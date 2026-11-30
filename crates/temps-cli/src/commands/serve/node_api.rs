@@ -418,15 +418,34 @@ fn is_node_route(path: &str) -> bool {
                 | "ingress/status"
                 | "public-ingress/key"
                 | "public-ingress/report"
-        ) || route.strip_prefix("s3-credentials/").is_some_and(is_id))
+                | "network-policy"
+                | "egress-records"
+                | "dns/changes"
+                | "dns/ack"
+                | "state"
+                | "state/ack"
+        ) || route
+            .strip_prefix("instances/")
+            .and_then(|rest| rest.strip_suffix("/env"))
+            .is_some_and(is_big_id)
+            // An edge asks for the assets of a deployment it now routes to
+            // (ADR-119 D3).
+            || route.strip_prefix("ingress/prewarm/").is_some_and(is_id))
 }
 
 /// A database id as it appears in a path: ASCII digits that fit an `i32`
 /// (no sign, no percent-encoding).
 fn is_id(segment: &str) -> bool {
-    !segment.is_empty()
-        && segment.bytes().all(|byte| byte.is_ascii_digit())
-        && segment.parse::<i32>().is_ok()
+    is_digits(segment) && segment.parse::<i32>().is_ok()
+}
+
+/// [`is_id`] for tables keyed by `i64`, such as workload instances.
+fn is_big_id(segment: &str) -> bool {
+    is_digits(segment) && segment.parse::<i64>().is_ok()
+}
+
+fn is_digits(segment: &str) -> bool {
+    !segment.is_empty() && segment.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 async fn only_node_routes(request: Request, next: Next) -> Response {
@@ -554,6 +573,10 @@ mod tests {
                 "/internal/nodes/{node_id}/s3-credentials/{source_id}",
                 get(|| async { "s3" }),
             )
+            .route(
+                "/internal/nodes/{node_id}/ingress/prewarm/{deployment_id}",
+                get(|| async { "prewarm" }),
+            )
             .route("/internal/nodes", get(|| async { "admin list" }))
             .route(
                 "/internal/nodes/{node_id}",
@@ -590,7 +613,8 @@ mod tests {
             (Method::POST, "/api/internal/nodes/register"),
             (Method::POST, "/api/internal/nodes/7/heartbeat"),
             (Method::PUT, "/api/internal/nodes/7/network/wireguard"),
-            (Method::GET, "/api/internal/nodes/7/s3-credentials/2"),
+            // An edge's pre-warm manifest (ADR-119 D3).
+            (Method::GET, "/api/internal/nodes/7/ingress/prewarm/41"),
             (
                 Method::POST,
                 "/api/internal/nodes/7/heartbeat?after=../drain",
@@ -613,6 +637,8 @@ mod tests {
             (Method::DELETE, "/api/internal/nodes/8"),
             (Method::POST, "/api/internal/nodes/8/drain"),
             (Method::GET, "/api/settings"),
+            // ADR-102: a node never fetches a source's own S3 credential.
+            (Method::GET, "/api/internal/nodes/7/s3-credentials/2"),
             // Dotted and encoded escapes from an allowed prefix.
             (Method::POST, "/api/internal/nodes/7/../8/drain"),
             (
@@ -638,6 +664,19 @@ mod tests {
             (Method::POST, "/api/internal/nodes/+7/heartbeat"),
             (Method::POST, "/api/internal/nodes/-7/heartbeat"),
             (Method::POST, "/api/internal/nodes/99999999999/heartbeat"),
+            // The pre-warm manifest takes a deployment id and nothing else.
+            (Method::GET, "/api/internal/nodes/7/ingress/prewarm"),
+            (Method::GET, "/api/internal/nodes/7/ingress/prewarm/"),
+            (Method::GET, "/api/internal/nodes/7/ingress/prewarm/-41"),
+            (Method::GET, "/api/internal/nodes/7/ingress/prewarm/41/x"),
+            (
+                Method::GET,
+                "/api/internal/nodes/7/ingress/prewarm/99999999999",
+            ),
+            (
+                Method::GET,
+                "/api/internal/nodes/7/ingress/prewarm/..%2F..%2F8",
+            ),
             (Method::GET, "/api/internal/nodes/7/s3-credentials/"),
             (Method::GET, "/api/internal/nodes/7/s3-credentials/2/x"),
         ] {
@@ -778,16 +817,45 @@ mod tests {
             "/api/internal/nodes/7/routes/snapshot",
             "/api/internal/nodes/7/routes/ack",
             "/api/internal/nodes/7/acme-challenge",
-            "/api/internal/nodes/7/s3-credentials/2",
+            "/api/internal/nodes/7/network-policy",
+            "/api/internal/nodes/7/egress-records",
+            "/api/internal/nodes/7/dns/changes",
+            "/api/internal/nodes/7/dns/ack",
+            // The node runtime's state sync (`HttpControlPlaneLink`), whose
+            // base URL is this listener on a node registered over the mesh.
+            "/api/internal/nodes/7/state",
+            "/api/internal/nodes/7/state/ack",
+            "/api/internal/nodes/7/instances/12/env",
+            "/api/internal/nodes/7/instances/3000000000/env",
         ] {
             assert!(is_node_route(allowed), "{allowed}");
         }
         for denied in [
+            // ADR-102: removed; a worker only receives scoped credentials.
+            "/api/internal/nodes/7/s3-credentials/2",
             "/api/internal/nodes",
             "/api/internal/nodes/7",
             "/api/internal/nodes/7/drain",
             "/api/internal/nodes/7/containers",
             "/api/internal/nodes/abc/heartbeat",
+            "/api/internal/nodes/7/network-policy/x",
+            "/api/internal/nodes/7/egress-records/x",
+            "/api/internal/nodes/7/dns",
+            "/api/internal/nodes/7/dns/changes/x",
+            "/api/internal/nodes/abc/state",
+            "/api/internal/nodes/7/state/",
+            "/api/internal/nodes/7/state/x",
+            "/api/internal/nodes/7/state/ack/x",
+            "/api/internal/nodes/7/instances",
+            "/api/internal/nodes/7/instances/12",
+            "/api/internal/nodes/7/instances/env",
+            "/api/internal/nodes/7/instances//env",
+            "/api/internal/nodes/7/instances/abc/env",
+            "/api/internal/nodes/7/instances/-1/env",
+            "/api/internal/nodes/7/instances/%31/env",
+            "/api/internal/nodes/7/instances/../8/env",
+            "/api/internal/nodes/7/instances/12/env/x",
+            "/api/internal/nodes/7/instances/9223372036854775808/env",
             "/api/nodes/pairings",
             "/api/settings",
             "/",

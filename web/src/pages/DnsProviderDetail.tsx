@@ -104,6 +104,7 @@ import { useForm } from 'react-hook-form'
 import { Link, useNavigate, useParams } from 'react-router'
 import { toast } from 'sonner'
 import { z } from 'zod'
+import { PowerDnsIcon } from '@/components/icons/DnsProviderIcons'
 
 // Helper function to get provider icon
 function getProviderIcon(providerType: string, className = 'h-5 w-5') {
@@ -118,6 +119,8 @@ function getProviderIcon(providerType: string, className = 'h-5 w-5') {
       )
     case 'cloudflare':
       return <Cloud className={`${className} text-orange-500`} />
+    case 'powerdns':
+      return <PowerDnsIcon className={className} />
     default:
       return <Globe className={className} />
   }
@@ -132,6 +135,8 @@ function formatProviderType(type: string): string {
       return 'Cloudflare'
     case 'namecheap':
       return 'Namecheap'
+    case 'powerdns':
+      return 'PowerDNS'
     default:
       return type.charAt(0).toUpperCase() + type.slice(1)
   }
@@ -634,7 +639,7 @@ export default function DnsProviderDetail() {
   useEffect(() => {
     if (provider) {
       setBreadcrumbs([
-        { label: 'DNS Providers', href: '/dns-providers' },
+        { label: 'DNS providers', href: '/dns-providers' },
         { label: provider.name },
       ])
     }
@@ -689,7 +694,7 @@ export default function DnsProviderDetail() {
               busyLabel="Testing…"
             >
               <TestTube2 className="mr-2 size-4" />
-              Test Connection
+              Test connection
             </Button>
             <Button
               variant="outline"
@@ -799,7 +804,7 @@ export default function DnsProviderDetail() {
                                 className="flex items-center gap-1"
                               >
                                 <XCircle className="h-3 w-3" />
-                                Not Verified
+                                Not verified
                               </Badge>
                             )}
                             {domain.auto_manage && (
@@ -999,7 +1004,7 @@ export default function DnsProviderDetail() {
             {zones && zones.zones.length > 0 && (
               <Card>
                 <CardHeader>
-                  <CardTitle>Available Zones</CardTitle>
+                  <CardTitle>Available zones</CardTitle>
                   <CardDescription>
                     DNS zones available in this provider account
                   </CardDescription>
@@ -1179,7 +1184,7 @@ export default function DnsProviderDetail() {
       <Dialog open={isEditDialogOpen} onOpenChange={setIsEditDialogOpen}>
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>Edit DNS Provider</DialogTitle>
+            <DialogTitle>Edit DNS provider</DialogTitle>
             <DialogDescription>Update the provider settings</DialogDescription>
           </DialogHeader>
           <Form {...editForm}>
@@ -1282,7 +1287,7 @@ export default function DnsProviderDetail() {
                   busy={updateProviderMut.isPending}
                   busyLabel="Saving…"
                 >
-                  Save Changes
+                  Save
                 </Button>
               </DialogFooter>
             </form>

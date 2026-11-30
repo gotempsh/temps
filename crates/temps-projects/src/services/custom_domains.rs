@@ -5,12 +5,15 @@ use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseConnection,
     EntityTrait, QueryFilter, QuerySelect, Set, TransactionError, TransactionTrait,
 };
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use temps_config::{
+    domain_ownership::{generated_address_conflicts, GeneratedAddress},
+    AppSettings,
+};
 use temps_core::url_validation;
-use temps_core::AppSettings;
 use temps_entities::{
-    domain_delivery_bindings, domains, environment_domains, environments, project_custom_domains,
-    settings,
+    domain_delivery_bindings, domains, environments, project_custom_domains, settings,
 };
 use thiserror::Error;
 use tracing::{debug, info};
@@ -22,6 +25,8 @@ pub enum CustomDomainError {
     Database(#[from] sea_orm::DbErr),
     #[error("Custom domain not found: {0}")]
     NotFound(String),
+    #[error("Project {project_id} not found")]
+    ProjectNotFound { project_id: i32 },
     #[error("Invalid custom domain: {0}")]
     InvalidDomain(String),
     #[error("Duplicate domain: {0}")]
@@ -46,6 +51,24 @@ pub enum CustomDomainError {
         domain_id: i32,
         hostname: String,
         binding_id: i32,
+    },
+    #[error("Invalid redirect status code {code}: expected 301, 302, 303, 307 or 308")]
+    InvalidRedirectStatusCode { code: i32 },
+    /// A status code only applies to a redirect; stored alone it does nothing.
+    #[error(
+        "Custom domain '{domain}' would have status_code {code} but no redirect_to; a status \
+         code only applies to a redirect, so set redirect_to or clear status_code (null)"
+    )]
+    StatusCodeWithoutRedirect { domain: String, code: i32 },
+    /// `service_name` picks a Docker Compose service; other projects have none.
+    #[error(
+        "service_name '{service_name}' only applies to Docker Compose projects; project \
+         {project_id} uses the '{preset}' preset"
+    )]
+    ServiceNameRequiresCompose {
+        project_id: i32,
+        service_name: String,
+        preset: String,
     },
     #[error("Invalid redirect URL: {0}")]
     InvalidRedirectUrl(String),
@@ -162,39 +185,51 @@ impl CustomDomainService {
         Ok(())
     }
 
-    /// Rejects a hostname that is already an environment's address, in any
-    /// project. The route table serves a custom domain in place of the
-    /// environment address with the same name, so without this a user of
-    /// one project could take over another project's environment host --
-    /// including a tunnel environment host (ADR 068 D3), whose names are
-    /// predictable and published before anyone asks for them.
+    /// Check the currently stored addresses under the same lock used to publish
+    /// tunnel hosts. Route assembly independently enforces generated precedence.
     async fn ensure_not_environment_address<C: ConnectionTrait>(
         conn: &C,
         domain: &str,
+        preview_domain: &str,
     ) -> Result<(), CustomDomainError> {
         let host = domain.trim_end_matches('.').to_ascii_lowercase();
-        let Some(row) = environment_domains::Entity::find()
-            .filter(
-                sea_orm::sea_query::Expr::expr(sea_orm::sea_query::Func::lower(
-                    sea_orm::sea_query::Expr::col(environment_domains::Column::Domain),
+        let conflicts =
+            generated_address_conflicts(conn, &HashSet::from([host.clone()]), preview_domain)
+                .await?;
+        if let Some(owner) = conflicts.get(&host) {
+            let reason = match owner {
+                GeneratedAddress::Environment => {
+                    "already an environment's address; remove it there first"
+                }
+                GeneratedAddress::Tunnel => "published by a tunnel as an environment's address",
+                GeneratedAddress::Deployment => "already a deployment's address",
+            };
+            return Err(CustomDomainError::DuplicateDomain(format!(
+                "'{domain}' is {reason}"
+            )));
+        }
+        // A stored deployment can be promoted again. Reserve its slug on
+        // assignment, even when its fallback is absent from the current table.
+        let base = temps_core::public_hostname::base_domain(preview_domain);
+        if let Some(slug) = host.strip_suffix(&format!(".{base}")) {
+            if temps_entities::deployments::Entity::find()
+                .select_only()
+                .column(temps_entities::deployments::Column::Id)
+                .filter(sea_orm::sea_query::Expr::cust_with_values(
+                    "LOWER(slug) = $1",
+                    [slug],
                 ))
-                .eq(host.as_str()),
-            )
-            .one(conn)
-            .await?
-        else {
-            return Ok(());
-        };
-        Err(CustomDomainError::DuplicateDomain(
-            if row.generated_by_connector_id.is_some() {
-                format!(
-                    "'{domain}' is published by a tunnel as an environment's address; choose \
-                     another name"
-                )
-            } else {
-                format!("'{domain}' is already an environment's address; remove it there first")
-            },
-        ))
+                .into_tuple::<i32>()
+                .one(conn)
+                .await?
+                .is_some()
+            {
+                return Err(CustomDomainError::DuplicateDomain(format!(
+                    "'{domain}' is a stored deployment's address"
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Rejects an `environment_id` that does not belong to `project_id`.
@@ -233,16 +268,19 @@ impl CustomDomainService {
     /// preview-domain apex hijacks the proxy route for the control plane, and
     /// the only way back in is the server's public IP — so the assignment is
     /// refused up front instead of being made and then undone.
-    async fn ensure_domain_not_reserved(&self, domain: &str) -> Result<(), CustomDomainError> {
+    ///
+    /// Exact names inside the preview zone can be assigned. Wildcards there
+    /// would cover generated addresses. Return the zone for the ownership check.
+    async fn ensure_domain_not_reserved(&self, domain: &str) -> Result<String, CustomDomainError> {
         let settings = settings::Entity::find()
             .one(self.db.as_ref())
             .await?
             .map(|s| AppSettings::from_json(s.data))
             .unwrap_or_default();
 
-        if settings.is_reserved_hostname(domain) {
+        if settings.is_reserved_project_domain(domain) {
             return Err(CustomDomainError::InvalidDomain(format!(
-                "'{}' is reserved by Temps itself (console or preview domain) and cannot be assigned to a project",
+                "'{}' is reserved by Temps itself (control-plane hostname, preview apex or preview wildcard) and cannot be assigned to a project",
                 domain
             )));
         }
@@ -258,7 +296,7 @@ impl CustomDomainService {
             )));
         }
 
-        Ok(())
+        Ok(settings.preview_domain)
     }
 
     /// Normalizes a redirect URL by adding https:// scheme if missing
@@ -269,14 +307,28 @@ impl CustomDomainService {
         let trimmed = redirect_url.trim();
 
         // If the URL already has a scheme, return as-is.
-        // This preserves invalid schemes (ftp://, file://, etc.) so that
-        // validate_external_url can reject them.
-        if trimmed.contains("://") {
+        // This preserves invalid schemes (ftp://, file://, javascript:, etc.)
+        // so that validation rejects them for their scheme.
+        if trimmed.contains("://") || Self::redirect_scheme(trimmed).is_some() {
             return trimmed.to_string();
         }
 
         // Add https:// scheme by default for bare domains like "example.com"
         format!("https://{}", trimmed)
+    }
+
+    /// The scheme of a redirect target written without `//`, such as
+    /// `javascript:alert(1)` or `mailto:ops@example.com`. A `host:port` such as
+    /// `example.com:8080/path` is not a scheme: what follows its colon is a
+    /// port, so it starts with a digit.
+    fn redirect_scheme(target: &str) -> Option<&str> {
+        let (scheme, rest) = target.split_once(':')?;
+        let mut chars = scheme.chars();
+        let starts_with_letter = chars.next().is_some_and(|c| c.is_ascii_alphabetic());
+        let scheme_chars = chars.all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c));
+        let rest_is_port = rest.chars().next().is_some_and(|c| c.is_ascii_digit());
+        (starts_with_letter && scheme_chars && !rest_is_port && !scheme.contains('.'))
+            .then_some(scheme)
     }
 
     /// Validates a redirect URL to prevent SSRF and circular redirects
@@ -303,6 +355,16 @@ impl CustomDomainService {
     ) -> Result<String, CustomDomainError> {
         // Normalize the URL by adding https:// if no scheme is present
         let normalized_url = Self::normalize_redirect_url(redirect_url);
+        let scheme = normalized_url
+            .split_once(':')
+            .map(|(scheme, _)| scheme.to_ascii_lowercase())
+            .unwrap_or_default();
+        if !matches!(scheme.as_str(), "http" | "https") {
+            return Err(CustomDomainError::InvalidRedirectUrl(format!(
+                "Invalid redirect URL '{redirect_url}': the '{scheme}' scheme is not supported; \
+                 use http:// or https:// (or a bare host such as example.com)"
+            )));
+        }
 
         // Validate URL format and prevent SSRF
         let parsed_url = url_validation::validate_external_url(&normalized_url).map_err(|e| {
@@ -481,16 +543,38 @@ impl CustomDomainService {
             domain, project_id
         );
 
+        if let Some(code) = status_code {
+            validate_redirect_status_code(code)?;
+        }
+
         // Must be a hostname at all before anything else looks at it.
+        let domain = domain
+            .strip_suffix('.')
+            .unwrap_or(&domain)
+            .to_ascii_lowercase();
         Self::ensure_domain_is_wellformed(&domain)?;
+
+        if let Some(code) = status_code {
+            if redirect_to.as_deref().is_none_or(str::is_empty) {
+                return Err(CustomDomainError::StatusCodeWithoutRedirect { domain, code });
+            }
+        }
+
+        // A missing project is a 404 for the project, not a 400 saying the
+        // environment does not belong to it.
+        self.require_project(project_id).await?;
+        let service_name = service_name.filter(|name| !name.is_empty());
+        if let Some(name) = &service_name {
+            self.ensure_service_name_allowed(project_id, name).await?;
+        }
 
         // The caller is authorized against `project_id`; `environment_id` comes
         // from the request body and must be proven to belong to it.
         self.ensure_environment_in_project(environment_id, project_id)
             .await?;
 
-        // Refuse hostnames the platform serves itself (console, preview apex)
-        self.ensure_domain_not_reserved(&domain).await?;
+        // Protect control-plane hostnames and preview wildcards.
+        let preview_domain = self.ensure_domain_not_reserved(&domain).await?;
 
         // Check if domain already exists
         if let Some(_existing) = project_custom_domains::Entity::find()
@@ -548,8 +632,15 @@ impl CustomDomainService {
             }
             // Under the hostname lock tunnel environment hosts are generated
             // under too, so neither side can claim the name in between.
-            Self::ensure_not_environment_address(&txn, &domain).await?;
-            Ok(new_custom_domain.insert(&txn).await?)
+            Self::ensure_not_environment_address(&txn, &domain, &preview_domain).await?;
+            // The check before this transaction only catches a sequential
+            // duplicate. Concurrent creates all pass it, so look again now the
+            // lock is held; the unique index backs this up.
+            ensure_hostname_unclaimed(&txn, &domain, None).await?;
+            new_custom_domain
+                .insert(&txn)
+                .await
+                .map_err(|e| duplicate_on_unique_violation(&domain, e))
         }
         .await;
         let custom_domain = match inserted {
@@ -628,37 +719,93 @@ impl CustomDomainService {
         &self,
         custom_domain: project_custom_domains::Model,
     ) -> Result<CustomDomainEnrichment, CustomDomainError> {
-        let certificate = if let Some(certificate_id) = custom_domain.certificate_id {
-            domains::Entity::find_by_id(certificate_id)
-                .one(self.db.as_ref())
-                .await
-                .map_err(|source| CustomDomainError::EnrichmentDatabase {
-                    operation: "load certificate metadata",
-                    domain_id: custom_domain.id,
-                    certificate_id: custom_domain.certificate_id,
-                    environment_id: custom_domain.environment_id,
-                    source,
-                })?
-        } else {
-            None
-        };
+        let id = custom_domain.id;
+        let mut result = self.domains_with_info(vec![custom_domain]).await?;
+        result.pop().ok_or_else(|| {
+            CustomDomainError::NotFound(format!(
+                "Custom domain {} disappeared during enrichment",
+                id
+            ))
+        })
+    }
 
-        let environment = environments::Entity::find_by_id(custom_domain.environment_id)
+    /// Batch ownership, certificate and environment lookups for a response page.
+    pub async fn domains_with_info(
+        &self,
+        rows: Vec<project_custom_domains::Model>,
+    ) -> Result<Vec<CustomDomainEnrichment>, CustomDomainError> {
+        let Some(first) = rows.first() else {
+            return Ok(Vec::new());
+        };
+        let metadata_error = |operation, source| CustomDomainError::EnrichmentDatabase {
+            operation,
+            domain_id: first.id,
+            environment_id: first.environment_id,
+            certificate_id: first.certificate_id,
+            source,
+        };
+        let settings = settings::Entity::find()
             .one(self.db.as_ref())
             .await
-            .map_err(|source| CustomDomainError::EnrichmentDatabase {
-                operation: "load environment metadata",
-                domain_id: custom_domain.id,
-                certificate_id: custom_domain.certificate_id,
-                environment_id: custom_domain.environment_id,
-                source,
-            })?;
-
-        Ok(CustomDomainEnrichment {
-            custom_domain,
-            certificate,
-            environment,
-        })
+            .map_err(|e| metadata_error("load hostname settings", e))?
+            .map(|s| AppSettings::from_json(s.data))
+            .unwrap_or_default();
+        let hosts = rows
+            .iter()
+            .map(|row| row.domain.trim_end_matches('.').to_ascii_lowercase())
+            .collect();
+        let conflicts =
+            generated_address_conflicts(self.db.as_ref(), &hosts, &settings.preview_domain)
+                .await
+                .map_err(|e| metadata_error("check generated addresses", e))?;
+        let certificates: HashMap<_, _> = domains::Entity::find()
+            .filter(domains::Column::Id.is_in(rows.iter().filter_map(|r| r.certificate_id)))
+            .all(self.db.as_ref())
+            .await
+            .map_err(|e| metadata_error("load certificate metadata", e))?
+            .into_iter()
+            .map(|c| (c.id, c))
+            .collect();
+        let environments: HashMap<_, _> = environments::Entity::find()
+            .filter(environments::Column::Id.is_in(rows.iter().map(|r| r.environment_id)))
+            .all(self.db.as_ref())
+            .await
+            .map_err(|e| metadata_error("load environment metadata", e))?
+            .into_iter()
+            .map(|e| (e.id, e))
+            .collect();
+        let mut enriched = Vec::with_capacity(rows.len());
+        for mut custom_domain in rows {
+            let host = custom_domain
+                .domain
+                .trim_end_matches('.')
+                .to_ascii_lowercase();
+            let reason = if settings.is_reserved_project_domain(&host) {
+                Some("Temps reserves this hostname.")
+            } else {
+                conflicts.get(&host).map(|owner| match owner {
+                    GeneratedAddress::Environment => "An environment owns this hostname.",
+                    GeneratedAddress::Tunnel => {
+                        "A tunnel publishes an environment on this hostname."
+                    }
+                    GeneratedAddress::Deployment => "A deployment owns this hostname.",
+                })
+            };
+            if let Some(reason) = reason {
+                custom_domain.status = "hostname_conflict".into();
+                custom_domain.message = Some(format!(
+                    "Domain not served. {reason} Rename or delete this domain."
+                ));
+            }
+            enriched.push(CustomDomainEnrichment {
+                certificate: custom_domain
+                    .certificate_id
+                    .and_then(|id| certificates.get(&id).cloned()),
+                environment: environments.get(&custom_domain.environment_id).cloned(),
+                custom_domain,
+            });
+        }
+        Ok(enriched)
     }
 
     /// Confirm that both sides of a requested reassignment are in the caller's
@@ -828,11 +975,43 @@ impl CustomDomainService {
         &self,
         project_id: i32,
     ) -> Result<Vec<project_custom_domains::Model>, CustomDomainError> {
+        self.require_project(project_id).await?;
         let custom_domains = project_custom_domains::Entity::find()
             .filter(project_custom_domains::Column::ProjectId.eq(project_id))
             .all(self.db.as_ref())
             .await?;
         Ok(custom_domains)
+    }
+
+    /// Refuse a `service_name` on a project that is not Docker Compose: only
+    /// a Compose project has services for the domain to route to.
+    async fn ensure_service_name_allowed(
+        &self,
+        project_id: i32,
+        service_name: &str,
+    ) -> Result<(), CustomDomainError> {
+        let project = temps_entities::projects::Entity::find_by_id(project_id)
+            .one(self.db.as_ref())
+            .await?
+            .ok_or(CustomDomainError::ProjectNotFound { project_id })?;
+        if project.preset == temps_entities::preset::Preset::DockerCompose {
+            return Ok(());
+        }
+        Err(CustomDomainError::ServiceNameRequiresCompose {
+            project_id,
+            service_name: service_name.to_string(),
+            preset: project.preset.as_str().to_string(),
+        })
+    }
+
+    /// [`CustomDomainError::ProjectNotFound`] unless the project exists and
+    /// is not deleted.
+    async fn require_project(&self, project_id: i32) -> Result<(), CustomDomainError> {
+        if temps_entities::projects::live_project_exists(self.db.as_ref(), project_id).await? {
+            Ok(())
+        } else {
+            Err(CustomDomainError::ProjectNotFound { project_id })
+        }
     }
 
     /// List all custom domains for an environment
@@ -855,7 +1034,8 @@ impl CustomDomainService {
         domain: Option<String>,
         environment_id: Option<i32>,
         redirect_to: Option<String>,
-        status_code: Option<i32>,
+        // `None` keeps it, `Some(None)` (or `Some(Some(0))`) clears it.
+        status_code: Option<Option<i32>>,
         branch: Option<String>,
         status: Option<String>,
         message: Option<String>,
@@ -873,13 +1053,19 @@ impl CustomDomainService {
 
         let mut active_model: project_custom_domains::ActiveModel = custom_domain.clone().into();
 
+        // Set when the request renames the domain; used by the environment-address
+        // check inside the transaction below.
+        let mut preview_domain = String::new();
+
+        let domain =
+            domain.map(|host| host.strip_suffix('.').unwrap_or(&host).to_ascii_lowercase());
         // Determine the final domain name for validation
         let final_domain = if let Some(ref new_domain) = domain {
             // Must be a hostname at all before anything else looks at it.
             Self::ensure_domain_is_wellformed(new_domain)?;
 
-            // Refuse hostnames the platform serves itself (console, preview apex)
-            self.ensure_domain_not_reserved(new_domain).await?;
+            // Apply the same ownership policy as create.
+            preview_domain = self.ensure_domain_not_reserved(new_domain).await?;
 
             // Check if new domain already exists (for a different record)
             if let Some(existing) = project_custom_domains::Entity::find()
@@ -907,6 +1093,10 @@ impl CustomDomainService {
                 .await?;
             active_model.environment_id = Set(env_id);
         }
+        let redirect_after = match &redirect_to {
+            Some(redirect) => !redirect.is_empty(),
+            None => custom_domain.redirect_to.is_some(),
+        };
         if let Some(redirect) = redirect_to {
             // Empty string means clear the field
             if redirect.is_empty() {
@@ -919,14 +1109,25 @@ impl CustomDomainService {
                 active_model.redirect_to = Set(Some(normalized_redirect));
             }
         }
-        if let Some(code) = status_code {
-            // 0 means clear the field
-            if code == 0 {
-                active_model.status_code = Set(None);
-            } else {
-                active_model.status_code = Set(Some(code));
+        let status_after = match status_code {
+            // null or 0 clears the field
+            Some(None) | Some(Some(0)) => None,
+            Some(Some(code)) => {
+                validate_redirect_status_code(code)?;
+                Some(code)
             }
+            // Clearing the redirect clears its status code with it: alone it
+            // does nothing, and it must not come back with a later redirect.
+            None if !redirect_after => None,
+            None => custom_domain.status_code,
+        };
+        if let Some(code) = status_after.filter(|_| !redirect_after) {
+            return Err(CustomDomainError::StatusCodeWithoutRedirect {
+                domain: final_domain.to_string(),
+                code,
+            });
         }
+        active_model.status_code = Set(status_after);
         if let Some(b) = branch {
             // Empty string means clear the field
             if b.is_empty() {
@@ -948,6 +1149,8 @@ impl CustomDomainService {
             if sn.is_empty() {
                 active_model.service_name = Set(None);
             } else {
+                self.ensure_service_name_allowed(custom_domain.project_id, &sn)
+                    .await?;
                 active_model.service_name = Set(Some(sn));
             }
         }
@@ -998,7 +1201,13 @@ impl CustomDomainService {
                                 "'{new_domain}' is attached to a status page; remove it there first"
                             )));
                         }
-                        Self::ensure_not_environment_address(transaction, new_domain).await?;
+                        Self::ensure_not_environment_address(
+                            transaction,
+                            new_domain,
+                            &preview_domain,
+                        )
+                        .await?;
+                        ensure_hostname_unclaimed(transaction, new_domain, Some(id)).await?;
                     }
 
                     let renames = requested_domain
@@ -1021,7 +1230,11 @@ impl CustomDomainService {
                         }
                     }
 
-                    Ok(active_model.update(transaction).await?)
+                    let hostname = requested_domain.as_deref().unwrap_or(&locked.domain);
+                    active_model
+                        .update(transaction)
+                        .await
+                        .map_err(|e| duplicate_on_unique_violation(hostname, e))
                 })
             })
             .await
@@ -1170,6 +1383,73 @@ impl CustomDomainService {
     }
 }
 
+/// The redirect codes a custom domain can use. Anything else either isn't a
+/// redirect at all or isn't an HTTP status, and only shows up once a visitor is
+/// served it.
+const REDIRECT_STATUS_CODES: [i32; 5] = [301, 302, 303, 307, 308];
+
+fn validate_redirect_status_code(code: i32) -> Result<(), CustomDomainError> {
+    if REDIRECT_STATUS_CODES.contains(&code) {
+        return Ok(());
+    }
+    Err(CustomDomainError::InvalidRedirectStatusCode { code })
+}
+
+/// Refuses a hostname another row holds. Call it under the hostname lock.
+async fn ensure_hostname_unclaimed<C: ConnectionTrait>(
+    conn: &C,
+    domain: &str,
+    own_id: Option<i32>,
+) -> Result<(), CustomDomainError> {
+    let mut holder = project_custom_domains::Entity::find().filter(
+        sea_orm::sea_query::Expr::cust_with_values("LOWER(RTRIM(domain, '.')) = $1", [domain]),
+    );
+    if let Some(own_id) = own_id {
+        holder = holder.filter(project_custom_domains::Column::Id.ne(own_id));
+    }
+    if holder.one(conn).await?.is_some() {
+        return Err(CustomDomainError::DuplicateDomain(format!(
+            "Domain {domain} already exists"
+        )));
+    }
+    Ok(())
+}
+
+/// Losing the race for the unique index is the same refusal as losing the check.
+fn duplicate_on_unique_violation(domain: &str, error: sea_orm::DbErr) -> CustomDomainError {
+    match error.sql_err() {
+        Some(sea_orm::SqlErr::UniqueConstraintViolation(_)) => {
+            CustomDomainError::DuplicateDomain(format!("Domain {domain} already exists"))
+        }
+        _ => CustomDomainError::Database(error),
+    }
+}
+
+#[cfg(test)]
+mod redirect_status_code_tests {
+    use super::*;
+
+    #[test]
+    fn only_redirect_codes_are_accepted() {
+        for code in REDIRECT_STATUS_CODES {
+            assert!(validate_redirect_status_code(code).is_ok(), "{code}");
+        }
+        for code in [i32::MIN, -1, 0, 200, 300, 304, 404, 1000, i32::MAX] {
+            let error = validate_redirect_status_code(code).unwrap_err();
+            assert!(error.to_string().contains(&code.to_string()), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_database_failure_is_not_reported_as_a_duplicate() {
+        let error = duplicate_on_unique_violation(
+            "app.example.test",
+            sea_orm::DbErr::Custom("connection lost".to_string()),
+        );
+        assert!(matches!(error, CustomDomainError::Database(_)));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1177,13 +1457,11 @@ mod tests {
     use temps_entities::{domains, environments, projects, upstream_config::UpstreamList};
     use temps_presets::PresetType;
 
-    async fn test_database() -> Option<temps_database::test_utils::TestDatabase> {
-        match temps_database::test_utils::TestDatabase::with_migrations().await {
+    async fn test_database() -> Option<temps_test_utils::TestDatabase> {
+        match temps_test_utils::TestDatabase::with_migrations().await {
             Ok(database) => Some(database),
             Err(error)
-                if temps_database::test_utils::is_container_runtime_unavailable(
-                    &error.to_string(),
-                ) =>
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
             {
                 println!("Docker not available, skipping");
                 None
@@ -1327,7 +1605,7 @@ mod tests {
     /// a domain of their choosing to another project's environment.
     #[tokio::test]
     async fn create_rejects_an_environment_from_another_project() {
-        let test_db = temps_database::test_utils::TestDatabase::with_migrations()
+        let test_db = temps_test_utils::TestDatabase::with_migrations()
             .await
             .unwrap();
         let service = CustomDomainService::new(test_db.db.clone());
@@ -1383,67 +1661,6 @@ mod tests {
         );
     }
 
-    fn environment_domain_row(generated: Option<i32>) -> environment_domains::Model {
-        environment_domains::Model {
-            id: 7,
-            environment_id: 3,
-            domain: "shop-staging.tunnel.example.com".to_string(),
-            created_at: chrono::Utc::now(),
-            audience: "public".to_string(),
-            private_range: None,
-            private_node_id: None,
-            private_listener: None,
-            generated_by_connector_id: generated,
-            private_via: None,
-            private_service: None,
-            gate: None,
-            gate_allow: None,
-            gate_not_before: None,
-            gate_access_provider_id: None,
-            gate_access_app_id: None,
-            gate_access_aud: None,
-        }
-    }
-
-    /// ADR 068 D3: a custom domain served in place of an environment's
-    /// address would hand that address to another project. A tunnel
-    /// environment host is refused and named as one.
-    #[tokio::test]
-    async fn an_environment_address_cannot_become_a_custom_domain() {
-        use sea_orm::{DatabaseBackend, MockDatabase};
-        for (generated, says) in [
-            (Some(2), "published by a tunnel"),
-            (None, "remove it there"),
-        ] {
-            let db = MockDatabase::new(DatabaseBackend::Postgres)
-                .append_query_results([vec![environment_domain_row(generated)]])
-                .into_connection();
-            let result = CustomDomainService::ensure_not_environment_address(
-                &db,
-                "Shop-Staging.tunnel.example.com",
-            )
-            .await;
-            match result {
-                Err(CustomDomainError::DuplicateDomain(message)) => {
-                    assert!(message.contains(says), "{message}")
-                }
-                other => panic!("expected a duplicate, got {other:?}"),
-            }
-            // Compared case-insensitively.
-            let log = format!("{:?}", db.into_transaction_log());
-            assert!(log.contains("LOWER"), "{log}");
-            assert!(log.contains("shop-staging.tunnel.example.com"), "{log}");
-        }
-        let db = MockDatabase::new(DatabaseBackend::Postgres)
-            .append_query_results([Vec::<environment_domains::Model>::new()])
-            .into_connection();
-        assert!(
-            CustomDomainService::ensure_not_environment_address(&db, "free.example.com")
-                .await
-                .is_ok()
-        );
-    }
-
     /// The same, end to end across two projects, on create and on rename.
     #[tokio::test]
     async fn another_projects_environment_address_is_refused_as_a_custom_domain() {
@@ -1454,7 +1671,7 @@ mod tests {
         let (_, victim_env) = insert_project_environment(&test_db.db, "Victim Shop").await;
         let (attacker, attacker_env) =
             insert_project_environment(&test_db.db, "Attacker Shop").await;
-        environment_domains::ActiveModel {
+        temps_entities::environment_domains::ActiveModel {
             environment_id: Set(victim_env.id),
             domain: Set("shop-staging.tunnel.example.com".to_string()),
             created_at: Set(chrono::Utc::now()),
@@ -1514,7 +1731,7 @@ mod tests {
 
     #[tokio::test]
     async fn create_rejects_a_malformed_domain() {
-        let test_db = temps_database::test_utils::TestDatabase::with_migrations()
+        let test_db = temps_test_utils::TestDatabase::with_migrations()
             .await
             .unwrap();
         let service = CustomDomainService::new(test_db.db.clone());
@@ -1540,7 +1757,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_create_custom_domain() {
-        let test_db = temps_database::test_utils::TestDatabase::with_migrations()
+        let test_db = temps_test_utils::TestDatabase::with_migrations()
             .await
             .unwrap();
         let service = CustomDomainService::new(test_db.db.clone());
@@ -1570,7 +1787,7 @@ mod tests {
     /// back in. Create and update must both refuse it.
     #[tokio::test]
     async fn test_console_domain_is_rejected() {
-        let test_db = temps_database::test_utils::TestDatabase::with_migrations()
+        let test_db = temps_test_utils::TestDatabase::with_migrations()
             .await
             .unwrap();
         let service = CustomDomainService::new(test_db.db.clone());
@@ -1656,8 +1873,163 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn friendly_preview_names_route_until_a_generated_address_claims_them() {
+        let Some(test_db) = test_database().await else {
+            return;
+        };
+        let service = CustomDomainService::new(test_db.db.clone());
+        let (project_id, env_id) = setup_test_data(&test_db.db).await;
+
+        let app_settings = AppSettings {
+            preview_domain: "apps.example.com".to_string(),
+            ..Default::default()
+        };
+        settings::Entity::insert(settings::ActiveModel {
+            id: Set(1),
+            data: Set(app_settings.to_json()),
+            ..sea_orm::ActiveModelBehavior::new()
+        })
+        .on_conflict(
+            sea_orm::sea_query::OnConflict::column(settings::Column::Id)
+                .update_column(settings::Column::Data)
+                .to_owned(),
+        )
+        .exec(test_db.db.as_ref())
+        .await
+        .unwrap();
+
+        for below in [
+            "apps.example.com",
+            "*.sub.apps.example.com",
+            "*.apps.example.com",
+        ] {
+            let result = service
+                .create_custom_domain(
+                    project_id,
+                    env_id,
+                    below.to_string(),
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .await;
+            assert!(
+                matches!(&result, Err(CustomDomainError::InvalidDomain(msg)) if msg.contains("reserved")),
+                "'{below}' must be refused on create: {result:?}"
+            );
+        }
+
+        let db = test_db.db.as_ref();
+        let connector = temps_entities::ingress_connectors::ActiveModel {
+            name: Set("test-tunnel".into()),
+            provider: Set("cloudflare_tunnel".into()),
+            domain: Set("example.org".into()),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .unwrap();
+        for (stored, connector) in [
+            ("Stored", None),
+            ("Full.Apps.Example.com.", None),
+            ("Environment.Tunnel.Example.org.", Some(connector.id)),
+        ] {
+            temps_entities::environment_domains::ActiveModel {
+                domain: Set(stored.into()),
+                environment_id: Set(env_id),
+                generated_by_connector_id: Set(connector),
+                ..Default::default()
+            }
+            .insert(db)
+            .await
+            .unwrap();
+        }
+        let dep = temps_entities::deployments::ActiveModel {
+            project_id: Set(project_id),
+            environment_id: Set(env_id),
+            slug: Set("current-build".into()),
+            state: Set("completed".into()),
+            metadata: Set(Some(Default::default())),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .unwrap();
+        environments::ActiveModel {
+            id: Set(env_id),
+            current_deployment_id: Set(Some(dep.id)),
+            ..Default::default()
+        }
+        .update(db)
+        .await
+        .unwrap();
+        for host in [
+            "stored.apps.example.com",
+            "FULL.apps.example.com.",
+            "environment.tunnel.example.org",
+            "current-build.apps.example.com",
+        ] {
+            let result = service
+                .create_custom_domain(project_id, env_id, host.into(), None, None, None, None)
+                .await;
+            assert!(
+                matches!(result, Err(CustomDomainError::DuplicateDomain(_))),
+                "{host}: {result:?}"
+            );
+        }
+        // A later generated address takes priority without deleting the row.
+        let created = service
+            .create_custom_domain(
+                project_id,
+                env_id,
+                "Api.Apps.Example.com.".to_string(),
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(created.domain, "api.apps.example.com");
+        temps_entities::environment_domains::ActiveModel {
+            domain: Set("API".into()),
+            environment_id: Set(env_id),
+            ..Default::default()
+        }
+        .insert(test_db.db.as_ref())
+        .await
+        .unwrap();
+        let info = service.get_domain_with_info(created.clone()).await.unwrap();
+        assert_eq!(info.custom_domain.status, "hostname_conflict");
+        assert!(info
+            .custom_domain
+            .message
+            .as_deref()
+            .is_some_and(|m| m.contains("Rename or delete")));
+        let result = service
+            .update_custom_domain(
+                created.id,
+                Some("test-project.apps.example.com".to_string()),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await;
+        assert!(
+            matches!(result, Err(CustomDomainError::DuplicateDomain(_))),
+            "renaming onto a generated name must be refused: {result:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn test_create_duplicate_domain_fails() {
-        let test_db = temps_database::test_utils::TestDatabase::with_migrations()
+        let test_db = temps_test_utils::TestDatabase::with_migrations()
             .await
             .unwrap();
         let service = CustomDomainService::new(test_db.db.clone());
@@ -1699,7 +2071,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_get_custom_domain() {
-        let test_db = temps_database::test_utils::TestDatabase::with_migrations()
+        let test_db = temps_test_utils::TestDatabase::with_migrations()
             .await
             .unwrap();
         let service = CustomDomainService::new(test_db.db.clone());
@@ -1730,7 +2102,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_get_custom_domain_by_domain() {
-        let test_db = temps_database::test_utils::TestDatabase::with_migrations()
+        let test_db = temps_test_utils::TestDatabase::with_migrations()
             .await
             .unwrap();
         let service = CustomDomainService::new(test_db.db.clone());
@@ -2120,8 +2492,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_missing_project_is_project_not_found_for_list_and_create() {
+        let Some(test_db) = test_database().await else {
+            return;
+        };
+        let service = CustomDomainService::new(test_db.db.clone());
+        let (_project_id, env_id) = setup_test_data(&test_db.db).await;
+
+        let listed = service.list_custom_domains_for_project(999_999).await;
+        assert!(
+            matches!(
+                listed,
+                Err(CustomDomainError::ProjectNotFound {
+                    project_id: 999_999
+                })
+            ),
+            "{listed:?}"
+        );
+
+        let created = service
+            .create_custom_domain(
+                999_999,
+                env_id,
+                "missing-project.example.com".to_string(),
+                None,
+                None,
+                None,
+                None,
+            )
+            .await;
+        assert!(
+            matches!(
+                created,
+                Err(CustomDomainError::ProjectNotFound {
+                    project_id: 999_999
+                })
+            ),
+            "{created:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn test_list_custom_domains_for_project() {
-        let test_db = temps_database::test_utils::TestDatabase::with_migrations()
+        let test_db = temps_test_utils::TestDatabase::with_migrations()
             .await
             .unwrap();
         let service = CustomDomainService::new(test_db.db.clone());
@@ -2164,7 +2577,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_list_custom_domains_for_environment() {
-        let test_db = temps_database::test_utils::TestDatabase::with_migrations()
+        let test_db = temps_test_utils::TestDatabase::with_migrations()
             .await
             .unwrap();
         let service = CustomDomainService::new(test_db.db.clone());
@@ -2194,7 +2607,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_update_custom_domain() {
-        let test_db = temps_database::test_utils::TestDatabase::with_migrations()
+        let test_db = temps_test_utils::TestDatabase::with_migrations()
             .await
             .unwrap();
         let service = CustomDomainService::new(test_db.db.clone());
@@ -2219,7 +2632,7 @@ mod tests {
                 Some("updated-domain.com".to_string()),
                 None,
                 Some("https://redirect.com".to_string()),
-                Some(301),
+                Some(Some(301)),
                 Some("main".to_string()),
                 None,
                 None,
@@ -2240,7 +2653,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_update_domain_to_duplicate_fails() {
-        let test_db = temps_database::test_utils::TestDatabase::with_migrations()
+        let test_db = temps_test_utils::TestDatabase::with_migrations()
             .await
             .unwrap();
         let service = CustomDomainService::new(test_db.db.clone());
@@ -2298,7 +2711,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_update_custom_domain_status() {
-        let test_db = temps_database::test_utils::TestDatabase::with_migrations()
+        let test_db = temps_test_utils::TestDatabase::with_migrations()
             .await
             .unwrap();
         let service = CustomDomainService::new(test_db.db.clone());
@@ -2335,7 +2748,7 @@ mod tests {
         // Note: This test would require creating a domain in the domains table first
         // which is outside the scope of this service's tests.
         // The link_certificate method is tested via integration tests instead.
-        let test_db = temps_database::test_utils::TestDatabase::with_migrations()
+        let test_db = temps_test_utils::TestDatabase::with_migrations()
             .await
             .unwrap();
         let service = CustomDomainService::new(test_db.db.clone());
@@ -2361,7 +2774,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_delete_custom_domain() {
-        let test_db = temps_database::test_utils::TestDatabase::with_migrations()
+        let test_db = temps_test_utils::TestDatabase::with_migrations()
             .await
             .unwrap();
         let service = CustomDomainService::new(test_db.db.clone());
@@ -2388,7 +2801,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_delete_nonexistent_domain_fails() {
-        let test_db = temps_database::test_utils::TestDatabase::with_migrations()
+        let test_db = temps_test_utils::TestDatabase::with_migrations()
             .await
             .unwrap();
         let service = CustomDomainService::new(test_db.db.clone());
@@ -2406,7 +2819,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_create_domain_with_valid_redirect() {
-        let test_db = temps_database::test_utils::TestDatabase::with_migrations()
+        let test_db = temps_test_utils::TestDatabase::with_migrations()
             .await
             .unwrap();
         let service = CustomDomainService::new(test_db.db.clone());
@@ -2436,7 +2849,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_create_domain_with_redirect_without_scheme_normalizes_to_https() {
-        let test_db = temps_database::test_utils::TestDatabase::with_migrations()
+        let test_db = temps_test_utils::TestDatabase::with_migrations()
             .await
             .unwrap();
         let service = CustomDomainService::new(test_db.db.clone());
@@ -2497,7 +2910,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_create_domain_with_self_redirect_fails() {
-        let test_db = temps_database::test_utils::TestDatabase::with_migrations()
+        let test_db = temps_test_utils::TestDatabase::with_migrations()
             .await
             .unwrap();
         let service = CustomDomainService::new(test_db.db.clone());
@@ -2527,7 +2940,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_create_domain_with_circular_redirect_fails() {
-        let test_db = temps_database::test_utils::TestDatabase::with_migrations()
+        let test_db = temps_test_utils::TestDatabase::with_migrations()
             .await
             .unwrap();
         let service = CustomDomainService::new(test_db.db.clone());
@@ -2571,7 +2984,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_create_domain_with_three_hop_circular_redirect_fails() {
-        let test_db = temps_database::test_utils::TestDatabase::with_migrations()
+        let test_db = temps_test_utils::TestDatabase::with_migrations()
             .await
             .unwrap();
         let service = CustomDomainService::new(test_db.db.clone());
@@ -2628,7 +3041,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_create_domain_with_private_ip_redirect_fails() {
-        let test_db = temps_database::test_utils::TestDatabase::with_migrations()
+        let test_db = temps_test_utils::TestDatabase::with_migrations()
             .await
             .unwrap();
         let service = CustomDomainService::new(test_db.db.clone());
@@ -2658,7 +3071,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_create_domain_with_localhost_redirect_fails() {
-        let test_db = temps_database::test_utils::TestDatabase::with_migrations()
+        let test_db = temps_test_utils::TestDatabase::with_migrations()
             .await
             .unwrap();
         let service = CustomDomainService::new(test_db.db.clone());
@@ -2688,7 +3101,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_create_domain_with_cloud_metadata_redirect_fails() {
-        let test_db = temps_database::test_utils::TestDatabase::with_migrations()
+        let test_db = temps_test_utils::TestDatabase::with_migrations()
             .await
             .unwrap();
         let service = CustomDomainService::new(test_db.db.clone());
@@ -2718,7 +3131,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_create_domain_with_invalid_scheme_redirect_fails() {
-        let test_db = temps_database::test_utils::TestDatabase::with_migrations()
+        let test_db = temps_test_utils::TestDatabase::with_migrations()
             .await
             .unwrap();
         let service = CustomDomainService::new(test_db.db.clone());
@@ -2740,15 +3153,188 @@ mod tests {
         assert!(result.is_err());
         match result.unwrap_err() {
             CustomDomainError::InvalidRedirectUrl(msg) => {
-                assert!(msg.contains("URL scheme must be HTTP or HTTPS"));
+                assert!(msg.contains("the 'ftp' scheme is not supported"), "{msg}");
             }
             e => panic!("Expected InvalidRedirectUrl error, got: {:?}", e),
         }
     }
 
+    /// #2103: `javascript:alert(1)` used to be read as host `javascript` with
+    /// an invalid port, and the error blamed the port.
+    #[test]
+    fn a_schemed_redirect_without_slashes_keeps_its_scheme() {
+        assert_eq!(
+            CustomDomainService::redirect_scheme("javascript:alert(1)"),
+            Some("javascript")
+        );
+        assert_eq!(
+            CustomDomainService::redirect_scheme("mailto:ops@example.com"),
+            Some("mailto")
+        );
+        assert_eq!(
+            CustomDomainService::redirect_scheme("example.com:8080/x"),
+            None
+        );
+        assert_eq!(CustomDomainService::redirect_scheme("localhost:3000"), None);
+        assert_eq!(CustomDomainService::redirect_scheme("example.com"), None);
+        assert_eq!(
+            CustomDomainService::normalize_redirect_url("target.example.com"),
+            "https://target.example.com"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_javascript_redirect_is_refused_for_its_scheme() {
+        let Some(test_db) = test_database().await else {
+            return;
+        };
+        let service = CustomDomainService::new(test_db.db.clone());
+        let (project_id, env_id) = setup_test_data(&test_db.db).await;
+        let error = service
+            .create_custom_domain(
+                project_id,
+                env_id,
+                "js-test.example.com".to_string(),
+                Some("javascript:alert(1)".to_string()),
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect_err("only http and https redirect");
+        let CustomDomainError::InvalidRedirectUrl(message) = error else {
+            panic!("expected InvalidRedirectUrl, got {error:?}");
+        };
+        assert!(
+            message.contains("the 'javascript' scheme is not supported"),
+            "{message}"
+        );
+        // Not mistaken for a host with a port ("javascript" : "alert(1)").
+        assert!(!message.contains(" port"), "{message}");
+    }
+
+    /// #2103: a status code needs a redirect, can be cleared with null, and
+    /// goes away with the redirect it belongs to.
+    #[tokio::test]
+    async fn a_status_code_needs_a_redirect_and_clears_with_null_or_with_it() {
+        let Some(test_db) = test_database().await else {
+            return;
+        };
+        let service = CustomDomainService::new(test_db.db.clone());
+        let (project_id, env_id) = setup_test_data(&test_db.db).await;
+
+        let alone = service
+            .create_custom_domain(
+                project_id,
+                env_id,
+                "r3.example.com".to_string(),
+                None,
+                Some(301),
+                None,
+                None,
+            )
+            .await;
+        assert!(
+            matches!(alone, Err(CustomDomainError::StatusCodeWithoutRedirect { ref domain, code: 301 }) if domain == "r3.example.com"),
+            "{alone:?}"
+        );
+
+        let domain = service
+            .create_custom_domain(
+                project_id,
+                env_id,
+                "r1.example.com".to_string(),
+                Some("https://target.example.com".to_string()),
+                Some(301),
+                None,
+                None,
+            )
+            .await
+            .expect("a redirect with its status code");
+        let update = |redirect: Option<&str>, status: Option<Option<i32>>| {
+            service.update_custom_domain(
+                domain.id,
+                None,
+                None,
+                redirect.map(str::to_string),
+                status,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+        };
+
+        // `"status_code": null` clears it and keeps the redirect.
+        let cleared = update(None, Some(None)).await.expect("null clears");
+        assert_eq!(cleared.status_code, None);
+        assert_eq!(
+            cleared.redirect_to.as_deref(),
+            Some("https://target.example.com")
+        );
+
+        // Clearing the redirect takes its status code with it.
+        update(None, Some(Some(308))).await.expect("set again");
+        let unredirected = update(Some(""), None).await.expect("clear the redirect");
+        assert_eq!(unredirected.redirect_to, None);
+        assert_eq!(unredirected.status_code, None);
+
+        // And a status code alone is refused on update too.
+        let refused = update(None, Some(Some(301))).await;
+        assert!(
+            matches!(
+                refused,
+                Err(CustomDomainError::StatusCodeWithoutRedirect { .. })
+            ),
+            "{refused:?}"
+        );
+    }
+
+    /// #2103: `service_name` routes to a Compose service; other projects have
+    /// none, so it is refused instead of stored and ignored.
+    #[tokio::test]
+    async fn a_service_name_is_only_accepted_on_a_compose_project() {
+        let Some(test_db) = test_database().await else {
+            return;
+        };
+        let service = CustomDomainService::new(test_db.db.clone());
+        let (project_id, env_id) = setup_test_data(&test_db.db).await;
+        let create = |host: &str| {
+            service.create_custom_domain(
+                project_id,
+                env_id,
+                host.to_string(),
+                None,
+                None,
+                None,
+                Some("web".to_string()),
+            )
+        };
+        let refused = create("svc.example.com").await;
+        assert!(
+            matches!(refused, Err(CustomDomainError::ServiceNameRequiresCompose { project_id: id, ref service_name, .. }) if id == project_id && service_name == "web"),
+            "{refused:?}"
+        );
+
+        let mut project: temps_entities::projects::ActiveModel =
+            temps_entities::projects::Entity::find_by_id(project_id)
+                .one(test_db.db.as_ref())
+                .await
+                .unwrap()
+                .unwrap()
+                .into();
+        project.preset = Set(PresetType::DockerCompose);
+        project.update(test_db.db.as_ref()).await.unwrap();
+        let created = create("svc.example.com")
+            .await
+            .expect("a Compose project has services");
+        assert_eq!(created.service_name.as_deref(), Some("web"));
+    }
+
     #[tokio::test]
     async fn test_update_domain_redirect_to_circular_fails() {
-        let test_db = temps_database::test_utils::TestDatabase::with_migrations()
+        let test_db = temps_test_utils::TestDatabase::with_migrations()
             .await
             .unwrap();
         let service = CustomDomainService::new(test_db.db.clone());
@@ -2788,7 +3374,7 @@ mod tests {
                 None,
                 None,
                 Some("https://update-a.example.com".to_string()),
-                Some(301),
+                Some(Some(301)),
                 None,
                 None,
                 None,
@@ -2808,7 +3394,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_update_domain_redirect_to_valid_succeeds() {
-        let test_db = temps_database::test_utils::TestDatabase::with_migrations()
+        let test_db = temps_test_utils::TestDatabase::with_migrations()
             .await
             .unwrap();
         let service = CustomDomainService::new(test_db.db.clone());
@@ -2835,7 +3421,7 @@ mod tests {
                 None,
                 None,
                 Some("https://new-target.example.com".to_string()),
-                Some(301),
+                Some(Some(301)),
                 None,
                 None,
                 None,
@@ -2854,7 +3440,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_redirect_chain_max_depth_prevents_loops() {
-        let test_db = temps_database::test_utils::TestDatabase::with_migrations()
+        let test_db = temps_test_utils::TestDatabase::with_migrations()
             .await
             .unwrap();
         let service = CustomDomainService::new(test_db.db.clone());
@@ -2868,9 +3454,19 @@ mod tests {
             } else {
                 None
             };
+            // A status code belongs to a redirect (#2103).
+            let status_code = redirect.is_some().then_some(301);
 
             service
-                .create_custom_domain(project_id, env_id, domain, redirect, Some(301), None, None)
+                .create_custom_domain(
+                    project_id,
+                    env_id,
+                    domain,
+                    redirect,
+                    status_code,
+                    None,
+                    None,
+                )
                 .await
                 .unwrap();
         }
@@ -2888,7 +3484,7 @@ mod tests {
                 None,
                 None,
                 Some("https://depth-0.example.com".to_string()),
-                Some(301),
+                Some(Some(301)),
                 None,
                 None,
                 None,

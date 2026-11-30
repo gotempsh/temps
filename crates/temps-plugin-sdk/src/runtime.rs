@@ -14,7 +14,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use clap::Parser;
 use hyper_util::rt::TokioIo;
-use temps_core::external_plugin::{PluginEvent, PLUGIN_CHANNEL_PATH, PLUGIN_EVENTS_PATH};
+use temps_plugin_protocol::{PluginEvent, PLUGIN_CHANNEL_PATH, PLUGIN_EVENTS_PATH};
 use tokio::io::AsyncBufReadExt;
 use tokio::net::UnixListener;
 use tower::{Service, ServiceExt};
@@ -23,15 +23,39 @@ use tracing::{debug, error, info, warn};
 use crate::client::{EventReceiver, TempsClient};
 use crate::context::PluginContext;
 use crate::manifest::{
-    HandshakeMessage, PluginHello, PluginLaunchConfig, PluginReady,
-    EXTERNAL_PLUGIN_PROTOCOL_VERSION,
+    HandshakeMessage, PluginHello, PluginLaunchConfig, PluginReady, PluginServiceHello,
+    EXTERNAL_PLUGIN_PROTOCOL_VERSION, PLUGIN_HELLO_PATH,
 };
 use crate::protocol::PluginArgs;
 use crate::ExternalPlugin;
 
+/// How this plugin was started.
+enum Launch {
+    /// A Temps process started it as a child and passed a socket path.
+    Process(PluginArgs),
+    /// It runs as a Temps service: a container Temps deployed and reaches
+    /// over the network.
+    Service,
+}
+
+/// Whether Temps started this plugin as a child process. A plugin that runs
+/// as a service is started by its container with no plugin arguments at all.
+fn started_as_child_process(arguments: impl IntoIterator<Item = String>) -> bool {
+    arguments
+        .into_iter()
+        .any(|argument| argument == "--socket-path" || argument.starts_with("--socket-path="))
+}
+
 /// Run an external plugin. Called by the `main!` macro.
 ///
-/// This function:
+/// A plugin runs in one of two ways, chosen by how it was started.
+///
+/// **As a Temps service** (no `--socket-path` argument): the plugin is the
+/// container of an ordinary Temps deployment. It listens on `PORT`, answers
+/// the platform's authenticated hello with its manifest, and serves requests
+/// once the platform has connected the channel. See [`ServiceEnvironment`].
+///
+/// **As a child process** (`--socket-path` given): this function
 /// 1. Parses CLI args
 /// 2. Sets up tracing
 /// 3. Emits the protocol hello and manifest
@@ -40,8 +64,11 @@ use crate::ExternalPlugin;
 /// 6. Authenticates the platform channel and creates the PluginContext
 /// 7. Serves plugin routes and events until SIGTERM
 pub fn run_plugin<P: ExternalPlugin + Default>(plugin: P) {
-    // Parse CLI arguments
-    let args = PluginArgs::parse();
+    let launch = if started_as_child_process(std::env::args()) {
+        Launch::Process(PluginArgs::parse())
+    } else {
+        Launch::Service
+    };
 
     // Set up tracing with JSON output
     tracing_subscriber::fmt()
@@ -67,11 +94,113 @@ pub fn run_plugin<P: ExternalPlugin + Default>(plugin: P) {
     };
 
     rt.block_on(async move {
-        if let Err(e) = run_plugin_async(plugin, args).await {
+        let outcome = match launch {
+            Launch::Process(args) => run_plugin_async(plugin, args).await,
+            Launch::Service => match ServiceEnvironment::from_process_environment() {
+                Ok(environment) => run_service_async(plugin, environment).await,
+                Err(error) => Err(error),
+            },
+        };
+        if let Err(e) = outcome {
             error!("Plugin failed: {}", e);
             std::process::exit(1);
         }
     });
+}
+
+/// What a plugin that runs as a Temps service reads from its container's
+/// environment. Temps sets all of it on every deployment; a plugin needs no
+/// configuration of its own to be reachable.
+#[derive(Clone)]
+pub struct ServiceEnvironment {
+    /// `PORT`: the port the service must listen on. Defaults to 8080.
+    pub port: u16,
+    /// `TEMPS_PLUGIN_SECRET`: the secret Temps gave this deployment, and
+    /// presents with every request to it.
+    secret: String,
+    /// `TEMPS_API_URL` without its `/api` suffix: where the instance answers.
+    pub host_api_url: Option<String>,
+    /// `TEMPS_PLUGIN_DATA_DIR`, or `/data`: where the plugin keeps its files.
+    pub data_dir: PathBuf,
+}
+
+impl std::fmt::Debug for ServiceEnvironment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServiceEnvironment")
+            .field("port", &self.port)
+            .field("secret", &"[REDACTED]")
+            .field("host_api_url", &self.host_api_url)
+            .field("data_dir", &self.data_dir)
+            .finish()
+    }
+}
+
+/// Port a plugin service listens on when its environment names none.
+pub const DEFAULT_SERVICE_PORT: u16 = 8080;
+
+/// Where a plugin service keeps its files when its environment names no
+/// directory. Mount the service's volume here to keep them across deployments.
+pub const DEFAULT_SERVICE_DATA_DIR: &str = "/data";
+
+impl ServiceEnvironment {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "bootstrap: the environment Temps gives a plugin's container is that plugin's only launch input"
+    )]
+    fn from_process_environment() -> Result<Self, crate::error::PluginSdkError> {
+        Self::from_lookup(|name| std::env::var(name).ok())
+    }
+
+    /// Read the service environment through `lookup`, which returns the value
+    /// of one variable.
+    pub fn from_lookup(
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Result<Self, crate::error::PluginSdkError> {
+        let value = |name: &str| {
+            lookup(name)
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+        };
+        let port = match value("PORT") {
+            None => DEFAULT_SERVICE_PORT,
+            Some(raw) => raw
+                .parse::<u16>()
+                .ok()
+                .filter(|port| *port > 0)
+                .ok_or_else(|| crate::error::PluginSdkError::Args {
+                    message: format!(
+                        "PORT is '{raw}', which is not a TCP port between 1 and 65535"
+                    ),
+                })?,
+        };
+        let secret = value(temps_plugin_protocol::PLUGIN_SECRET_ENV).ok_or_else(|| {
+            crate::error::PluginSdkError::Args {
+                message: "TEMPS_PLUGIN_SECRET is not set. A plugin runs as a Temps service: \
+                          deploy it to a Temps instance, which sets this variable on every \
+                          deployment, and add the service under Settings > Plugins. It is the \
+                          secret Temps presents with every request to the plugin."
+                    .to_string(),
+            }
+        })?;
+        let host_api_url = value("TEMPS_API_URL").map(|url| {
+            let url = url.trim_end_matches('/');
+            url.strip_suffix("/api").unwrap_or(url).to_string()
+        });
+        let data_dir = PathBuf::from(
+            value("TEMPS_PLUGIN_DATA_DIR").unwrap_or_else(|| DEFAULT_SERVICE_DATA_DIR.to_string()),
+        );
+        Ok(Self {
+            port,
+            secret,
+            host_api_url,
+            data_dir,
+        })
+    }
+
+    /// The secret Temps presents with every request to this service.
+    pub fn auth_secret(&self) -> String {
+        self.secret.clone()
+    }
 }
 
 fn write_handshake_message(message: &HandshakeMessage) -> Result<(), crate::error::PluginSdkError> {
@@ -81,6 +210,108 @@ fn write_handshake_message(message: &HandshakeMessage) -> Result<(), crate::erro
     writeln!(output, "{json}")?;
     output.flush()?;
     Ok(())
+}
+
+/// Run a plugin as a Temps service: listen on the service port and serve the
+/// platform once it has connected.
+async fn run_service_async<P: ExternalPlugin>(
+    plugin: P,
+    environment: ServiceEnvironment,
+) -> Result<(), crate::error::PluginSdkError> {
+    let address = std::net::SocketAddr::from(([0, 0, 0, 0], environment.port));
+    let listener = tokio::net::TcpListener::bind(address)
+        .await
+        .map_err(|error| crate::error::PluginSdkError::SocketBind {
+            path: address.to_string(),
+            reason: error.to_string(),
+        })?;
+    serve_service(plugin, listener, environment).await
+}
+
+/// Serve a plugin as a Temps service on a listener the caller already bound.
+///
+/// [`run_plugin`] does this on the port its environment names. Call it
+/// directly to run a plugin inside another program, or in a test that plays
+/// the platform against it: bind `127.0.0.1:0`, build the
+/// [`ServiceEnvironment`] with [`ServiceEnvironment::from_lookup`], and
+/// connect with the secret [`ServiceEnvironment::auth_secret`] returns. The
+/// listener's port is used; `environment.port` is not.
+///
+/// Returns when the process is told to stop.
+pub async fn serve_service<P: ExternalPlugin>(
+    plugin: P,
+    listener: tokio::net::TcpListener,
+    environment: ServiceEnvironment,
+) -> Result<(), crate::error::PluginSdkError> {
+    let manifest = plugin.manifest();
+    let plugin_name = manifest.name.clone();
+
+    // A service is never given the control-plane database or the instance
+    // data directory. Say so here instead of starting a plugin that would
+    // fail on its first query.
+    if manifest.requires_db || manifest.requires_host_data_access {
+        return Err(crate::error::PluginSdkError::Initialization {
+            plugin_name,
+            reason: "the manifest asks for the control-plane database or the instance data \
+                     directory, which a plugin running as a Temps service never receives. Remove \
+                     requires_db and requires_host_data_access; link a database to the service \
+                     for the plugin's own data and use the platform API for everything else."
+                .to_string(),
+        });
+    }
+
+    let data_dir = service_data_dir(&plugin_name, &environment.data_dir).await;
+    match listener.local_addr() {
+        Ok(address) => {
+            info!(plugin = %plugin_name, %address, "Plugin service listening")
+        }
+        Err(error) => {
+            warn!(plugin = %plugin_name, %error, "Plugin service listening on an unknown address")
+        }
+    }
+
+    serve(
+        Arc::new(plugin),
+        manifest,
+        PluginListener::Tcp(listener),
+        ServeConfig {
+            auth_secret: environment.auth_secret(),
+            data_dir,
+            database_url: None,
+            host_data_dir: None,
+            host_api_url: environment.host_api_url,
+            service: true,
+        },
+    )
+    .await
+}
+
+/// The directory a plugin service keeps its files in.
+///
+/// The configured directory is used when it can be created. Otherwise the
+/// plugin still starts, on a temporary directory that does not survive the
+/// container, and says so: a plugin that stores nothing should not fail to
+/// start because no volume is mounted.
+async fn service_data_dir(plugin_name: &str, configured: &std::path::Path) -> PathBuf {
+    match tokio::fs::create_dir_all(configured).await {
+        Ok(()) => configured.to_path_buf(),
+        Err(error) => {
+            let fallback = std::env::temp_dir().join("temps-plugin-data");
+            warn!(
+                plugin = %plugin_name,
+                configured = %configured.display(),
+                fallback = %fallback.display(),
+                %error,
+                "The plugin's data directory cannot be created; using a temporary directory that \
+                 is lost when the container is replaced. Mount a volume at the configured \
+                 directory, or set TEMPS_PLUGIN_DATA_DIR, to keep the plugin's files."
+            );
+            if let Err(error) = tokio::fs::create_dir_all(&fallback).await {
+                warn!(plugin = %plugin_name, %error, "The temporary data directory cannot be created either");
+            }
+            fallback
+        }
+    }
 }
 
 async fn run_plugin_async<P: ExternalPlugin>(
@@ -206,64 +437,192 @@ async fn run_plugin_async<P: ExternalPlugin>(
     });
     write_handshake_message(&ready_msg)?;
 
-    // Step 8: Prepare the authenticated platform WebSocket channel.
+    let served = serve(
+        plugin,
+        manifest,
+        PluginListener::Unix(listener),
+        ServeConfig {
+            auth_secret,
+            data_dir,
+            database_url: args.database_url.clone(),
+            host_data_dir: args.host_data_dir.as_deref().map(PathBuf::from),
+            host_api_url: args.host_api_url.clone(),
+            service: false,
+        },
+    )
+    .await;
+    let _ = tokio::fs::remove_file(&socket_path).await;
+    served
+}
+
+/// A byte stream the plugin serves HTTP on.
+trait PluginConnection: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> PluginConnection for T {}
+
+/// Where the plugin accepts the platform's connections.
+enum PluginListener {
+    /// The private socket of a plugin started as a child process.
+    Unix(UnixListener),
+    /// The service port of a plugin that runs as a Temps service.
+    Tcp(tokio::net::TcpListener),
+}
+
+impl PluginListener {
+    async fn accept(&self) -> std::io::Result<Box<dyn PluginConnection>> {
+        match self {
+            Self::Unix(listener) => {
+                let (stream, _) = listener.accept().await?;
+                Ok(Box::new(stream))
+            }
+            Self::Tcp(listener) => {
+                let (stream, _) = listener.accept().await?;
+                Ok(Box::new(stream))
+            }
+        }
+    }
+}
+
+/// What the serving loop needs that differs between the two ways a plugin is
+/// started.
+struct ServeConfig {
+    auth_secret: String,
+    data_dir: PathBuf,
+    database_url: Option<String>,
+    host_data_dir: Option<PathBuf>,
+    host_api_url: Option<String>,
+    /// The plugin runs as a Temps service: it answers the authenticated
+    /// hello, waits for the platform for as long as it takes, and accepts a
+    /// new channel when the platform reconnects.
+    service: bool,
+}
+
+/// Resolves when the plugin is asked to stop: an interrupt, or the SIGTERM a
+/// container runtime sends before it kills the container.
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        match signal(SignalKind::terminate()) {
+            Ok(mut terminate) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = terminate.recv() => {}
+                }
+            }
+            Err(error) => {
+                warn!(%error, "Cannot listen for SIGTERM; only an interrupt stops the plugin cleanly");
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+/// Whether `headers` carry the request-assertion secret.
+fn presents_secret(headers: &HeaderMap, expected_secret: &str) -> bool {
+    headers
+        .get(crate::protocol::headers::AUTH_SIGNATURE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|provided| crate::auth::secure_secret_matches(provided, expected_secret))
+}
+
+/// Serve the plugin on `listener` until it is asked to stop.
+async fn serve<P: ExternalPlugin>(
+    plugin: Arc<P>,
+    manifest: crate::manifest::PluginManifest,
+    listener: PluginListener,
+    config: ServeConfig,
+) -> Result<(), crate::error::PluginSdkError> {
+    let plugin_name = manifest.name.clone();
+    let auth_secret = config.auth_secret.clone();
+    let service = config.service;
+
+    // Prepare the authenticated platform WebSocket channel.
     //
-    // We use a oneshot channel: the first request to /_temps/channel
-    // upgrades to WebSocket and sends the stream here, which we use
-    // to build the TempsClient.
-    let (ws_tx, ws_rx) = tokio::sync::oneshot::channel::<(TempsClient, EventReceiver)>();
-    let ws_tx = Arc::new(tokio::sync::Mutex::new(Some(ws_tx)));
+    // The client exists before the platform connects. An authenticated
+    // request to /_temps/channel upgrades to WebSocket and becomes the
+    // client's connection. A child process accepts exactly one; a service
+    // accepts a new one whenever the platform reconnects.
+    let (temps_client, event_rx) = TempsClient::detached();
+    let connected = Arc::new(tokio::sync::Notify::new());
+    let attached_once = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
     // Build the initial router (health + channel endpoint only).
     // Plugin routes are added once the channel is established.
     let subscribed_events = manifest.events.clone();
     let has_event_subscriptions = !subscribed_events.is_empty();
 
-    let ws_tx_clone = ws_tx.clone();
-    let channel_handler_plugin_name = plugin_name.clone();
-    let channel_secret = auth_secret.clone();
-    let channel_route = get(
-        move |headers: HeaderMap, ws: axum::extract::WebSocketUpgrade| {
-            let ws_tx = ws_tx_clone.clone();
-            let pname = channel_handler_plugin_name.clone();
-            let expected_secret = channel_secret.clone();
-            async move {
-                let supplied_secret = headers
-                    .get(crate::protocol::headers::AUTH_SIGNATURE)
-                    .and_then(|value| value.to_str().ok());
-                if !supplied_secret.is_some_and(|provided| {
-                    crate::auth::secure_secret_matches(provided, &expected_secret)
-                }) {
-                    warn!(plugin = %pname, "Rejected unauthenticated platform channel attempt");
-                    return StatusCode::UNAUTHORIZED.into_response();
-                }
-
-                let sender = {
-                    let mut guard = ws_tx.lock().await;
-                    match guard.take() {
-                        Some(sender) => sender,
-                        None => return StatusCode::CONFLICT.into_response(),
+    let channel_route = {
+        let client = temps_client.clone();
+        let connected = connected.clone();
+        let attached_once = attached_once.clone();
+        let plugin_name = plugin_name.clone();
+        let expected_secret = auth_secret.clone();
+        get(
+            move |headers: HeaderMap, ws: axum::extract::WebSocketUpgrade| {
+                let client = client.clone();
+                let connected = connected.clone();
+                let attached_once = attached_once.clone();
+                let pname = plugin_name.clone();
+                let expected_secret = expected_secret.clone();
+                async move {
+                    if !presents_secret(&headers, &expected_secret) {
+                        warn!(plugin = %pname, "Rejected unauthenticated platform channel attempt");
+                        return StatusCode::UNAUTHORIZED.into_response();
                     }
-                };
+                    let reconnecting =
+                        attached_once.swap(true, std::sync::atomic::Ordering::SeqCst);
+                    if reconnecting && !service {
+                        return StatusCode::CONFLICT.into_response();
+                    }
 
-                ws.on_upgrade(move |socket| async move {
-                    debug!(plugin = %pname, "Platform channel WebSocket connected");
+                    ws.on_upgrade(move |socket| async move {
+                        debug!(plugin = %pname, reconnecting, "Platform channel WebSocket connected");
+                        // Convert axum WebSocket to tokio-tungstenite compatible stream
+                        client.attach(AxumWsAdapter::new(socket));
+                        connected.notify_one();
+                    })
+                    .into_response()
+                }
+            },
+        )
+    };
 
-                    // Convert axum WebSocket to tokio-tungstenite compatible stream
-                    let ws_stream = AxumWsAdapter::new(socket);
-                    let (client, event_rx) = TempsClient::from_ws(ws_stream);
-
-                    // Send the client to the main task (only the first connection wins)
-                    let _ = sender.send((client, event_rx));
-                })
-                .into_response()
-            }
-        },
-    );
-
-    let initial_app = Router::new()
+    let mut platform_routes = Router::new()
         .route(&manifest.health_path, get(health_handler))
         .route(PLUGIN_CHANNEL_PATH, channel_route);
+    if service {
+        let openapi = plugin
+            .openapi_schema()
+            .and_then(|schema| serde_json::to_value(&schema).ok());
+        let hello = Arc::new(PluginServiceHello {
+            protocol_version: EXTERNAL_PLUGIN_PROTOCOL_VERSION,
+            manifest: Box::new(manifest.clone()),
+            has_ui: plugin.ui_assets().is_some(),
+            openapi,
+        });
+        let expected_secret = auth_secret.clone();
+        let hello_plugin_name = plugin_name.clone();
+        platform_routes = platform_routes.route(
+            PLUGIN_HELLO_PATH,
+            get(move |headers: HeaderMap| {
+                let hello = hello.clone();
+                let expected_secret = expected_secret.clone();
+                let pname = hello_plugin_name.clone();
+                async move {
+                    if !presents_secret(&headers, &expected_secret) {
+                        warn!(plugin = %pname, "Rejected unauthenticated plugin hello");
+                        return StatusCode::UNAUTHORIZED.into_response();
+                    }
+                    Json(hello.as_ref().clone()).into_response()
+                }
+            }),
+        );
+    }
+    let initial_app = platform_routes.clone();
 
     // Serve the initial app (health + channel) while waiting for the channel to connect
     let app_state: Arc<tokio::sync::RwLock<Option<Router>>> =
@@ -286,99 +645,89 @@ async fn run_plugin_async<P: ExternalPlugin>(
     });
 
     // Spawn the listener task
-    let shutdown = tokio::signal::ctrl_c();
+    let shutdown = shutdown_signal();
     tokio::pin!(shutdown);
 
     let serve_app_for_loop = serve_app.clone();
-    let listener_task = tokio::spawn(async move {
+    // The accept loop owns the listener. It ends with this function however
+    // this function ends, a failed start hook included: a loop left running
+    // would keep the port, so a program that serves the plugin itself could
+    // not bind it again to retry.
+    let _listener_task = AbortOnDrop(tokio::spawn(async move {
         loop {
-            tokio::select! {
-                accept = listener.accept() => {
-                    match accept {
-                        Ok((stream, _addr)) => {
-                            let tower_service = serve_app_for_loop.clone();
-                            tokio::spawn(async move {
-                                let socket = TokioIo::new(stream);
-                                let hyper_service = hyper::service::service_fn(move |request: hyper::Request<hyper::body::Incoming>| {
-                                    let mut tower_service = tower_service.clone();
-                                    async move {
-                                        tower_service.call(request).await
-                                    }
-                                });
+            match listener.accept().await {
+                Ok(stream) => {
+                    let tower_service = serve_app_for_loop.clone();
+                    tokio::spawn(async move {
+                        let socket = TokioIo::new(stream);
+                        let hyper_service = hyper::service::service_fn(
+                            move |request: hyper::Request<hyper::body::Incoming>| {
+                                let mut tower_service = tower_service.clone();
+                                async move { tower_service.call(request).await }
+                            },
+                        );
 
-                                if let Err(err) = hyper_util::server::conn::auto::Builder::new(
-                                    hyper_util::rt::TokioExecutor::new()
-                                )
-                                .serve_connection_with_upgrades(socket, hyper_service)
-                                .await
-                                {
-                                    let err_str = err.to_string();
-                                    if !err_str.contains("shutting down") {
-                                        error!("Failed to serve connection: {}", err);
-                                    }
-                                }
-                            });
+                        if let Err(err) = hyper_util::server::conn::auto::Builder::new(
+                            hyper_util::rt::TokioExecutor::new(),
+                        )
+                        .serve_connection_with_upgrades(socket, hyper_service)
+                        .await
+                        {
+                            let err_str = err.to_string();
+                            if !err_str.contains("shutting down") {
+                                debug!("Failed to serve connection: {}", err);
+                            }
                         }
-                        Err(e) => {
-                            error!("Failed to accept connection: {}", e);
-                        }
-                    }
+                    });
+                }
+                Err(e) => {
+                    error!("Failed to accept connection: {}", e);
                 }
             }
         }
-    });
+    }));
 
-    // Step 9: Wait for the platform channel to connect (with timeout)
-    let (temps_client, event_rx) = match tokio::time::timeout(
-        std::time::Duration::from_secs(30),
-        ws_rx,
-    )
-    .await
+    // Wait for the platform channel to connect. A child process was started
+    // by the platform, which connects at once or never. A service is started
+    // by its container and waits until the platform attaches to it.
+    if service {
+        tokio::select! {
+            _ = connected.notified() => {}
+            _ = &mut shutdown => {
+                info!(plugin = %plugin_name, "Received shutdown signal before the platform connected");
+                return Ok(());
+            }
+        }
+    } else if tokio::time::timeout(std::time::Duration::from_secs(30), connected.notified())
+        .await
+        .is_err()
     {
-        Ok(Ok((client, event_rx))) => {
-            info!(plugin = %plugin_name, "Platform channel established");
-            (client, event_rx)
-        }
-        Ok(Err(_)) => {
-            // The sender was dropped without sending — this shouldn't happen
-            error!(
-                plugin = %plugin_name,
-                "Platform channel sender dropped unexpectedly"
-            );
-            return Err(crate::error::PluginSdkError::Initialization {
-                plugin_name: plugin_name.clone(),
-                reason: "Platform channel connection failed".to_string(),
-            });
-        }
-        Err(_) => {
-            warn!(
-                plugin = %plugin_name,
-                "Platform did not connect the channel within 30s — running without platform data access"
-            );
-            // Create a dummy client that will return errors for all calls.
-            // This allows the plugin to still serve HTTP routes.
-            return Err(crate::error::PluginSdkError::Initialization {
-                plugin_name: plugin_name.clone(),
-                reason: "Platform channel connection timed out after 30s".to_string(),
-            });
-        }
-    };
+        warn!(
+            plugin = %plugin_name,
+            "Platform did not connect the channel within 30s — running without platform data access"
+        );
+        return Err(crate::error::PluginSdkError::Initialization {
+            plugin_name: plugin_name.clone(),
+            reason: "Platform channel connection timed out after 30s".to_string(),
+        });
+    }
+    info!(plugin = %plugin_name, "Platform channel established");
 
-    // Step 10: Build the PluginContext with the TempsClient
+    // Build the PluginContext with the TempsClient
     let ctx = PluginContext::new(
         temps_client,
         plugin_name.clone(),
-        data_dir,
-        args.database_url.clone(),
-        args.host_data_dir.as_deref().map(std::path::PathBuf::from),
-        args.host_api_url.clone(),
+        config.data_dir,
+        config.database_url,
+        config.host_data_dir,
+        config.host_api_url,
         auth_secret.clone(),
     );
 
-    // Step 11: Call on_start hook
+    // Call on_start hook
     plugin.on_start(&ctx)?;
 
-    // Step 12: Build the full router with plugin routes
+    // Build the full router with plugin routes
     let plugin_router = plugin.router(ctx.clone()).layer(axum::middleware::from_fn({
         let auth_secret = auth_secret.clone();
         move |mut request: axum::extract::Request, next: axum::middleware::Next| {
@@ -399,9 +748,15 @@ async fn run_plugin_async<P: ExternalPlugin>(
         auth_secret: auth_secret.clone(),
     };
 
-    let mut full_app = Router::new()
-        .route(&manifest.health_path, get(health_handler))
-        .merge(plugin_router);
+    // A service keeps answering the hello and accepting the channel, so the
+    // platform can attach again after it restarts.
+    let mut full_app = if service {
+        platform_routes.merge(plugin_router)
+    } else {
+        Router::new()
+            .route(&manifest.health_path, get(health_handler))
+            .merge(plugin_router)
+    };
 
     if has_event_subscriptions {
         info!(
@@ -424,33 +779,43 @@ async fn run_plugin_async<P: ExternalPlugin>(
 
     info!(plugin = %plugin_name, "Plugin fully initialized and serving requests");
 
-    // Step 13: Spawn event delivery task (events received via channel)
+    // Spawn event delivery task (events received via channel). It ends with
+    // this function: the context it holds keeps the event queue open, so it
+    // would otherwise wait for events for as long as the program runs, and
+    // keep the plugin and its platform client with it.
     let event_plugin = plugin.clone();
     let event_ctx = ctx.clone();
     let event_plugin_name = plugin_name.clone();
-    spawn_event_delivery(event_rx, event_plugin, event_ctx, event_plugin_name);
+    let _event_task = spawn_event_delivery(event_rx, event_plugin, event_ctx, event_plugin_name);
 
-    // Step 14: Wait for shutdown
-    shutdown.await.ok();
+    // Wait for shutdown
+    shutdown.await;
     info!(plugin = %plugin_name, "Received shutdown signal");
     plugin.on_shutdown();
 
-    // Cleanup
-    listener_task.abort();
-    let _ = tokio::fs::remove_file(&socket_path).await;
     info!(plugin = %plugin_name, "Plugin shut down cleanly");
 
     Ok(())
 }
 
-/// Spawn a task that reads events from the channel and calls on_event.
+/// A task that is stopped when this is dropped.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Spawn a task that reads events from the channel and calls on_event. The
+/// task is stopped when what this returns is dropped.
 fn spawn_event_delivery<P: ExternalPlugin>(
     mut event_rx: EventReceiver,
     plugin: Arc<P>,
     ctx: PluginContext,
     plugin_name: String,
-) {
-    tokio::spawn(async move {
+) -> AbortOnDrop {
+    AbortOnDrop(tokio::spawn(async move {
         while let Some(event) = event_rx.recv().await {
             debug!(
                 plugin = %plugin_name,
@@ -460,7 +825,7 @@ fn spawn_event_delivery<P: ExternalPlugin>(
             plugin.on_event(&ctx, event);
         }
         debug!(plugin = %plugin_name, "Event delivery task ended");
-    });
+    }))
 }
 
 /// Simple health check handler.
@@ -516,7 +881,7 @@ async fn event_handler<P: ExternalPlugin>(
 
 // ── Axum WebSocket → tokio-tungstenite adapter ─────────────────────────
 //
-// The TempsClient::from_ws expects a futures Stream+Sink of tungstenite
+// TempsClient::attach expects a futures Stream+Sink of tungstenite
 // Messages.  Axum's WebSocket gives us a different type, so we adapt it.
 
 use std::pin::Pin;
@@ -664,13 +1029,4 @@ fn tungstenite_msg_to_axum(
 /// on `public_paths` routes and on plugins that declare no API capability,
 /// which is why this silently does nothing rather than warning.
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_health_handler_exists() {
-        // Verify the handler function exists and is the right type
-        let _: fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = &'static str> + Send>> =
-            || Box::pin(health_handler());
-    }
-}
+mod tests;

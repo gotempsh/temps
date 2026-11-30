@@ -10,11 +10,8 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-use temps_auth::{permission_guard, project_access_guard, project_scope_guard, RequireAuth};
-use temps_core::{
-    problemdetails::{self, Problem},
-    AuditContext, AuditOperation, RequestMetadata,
-};
+use temps_authz::{permission_guard, project_access_guard, project_scope_guard, RequireAuth};
+use temps_core::{problemdetails::Problem, AuditContext, AuditOperation, RequestMetadata};
 use temps_credential_checks::{provider_presets, ProviderPreset};
 use utoipa::{IntoParams, OpenApi};
 
@@ -25,24 +22,53 @@ pub struct HttpChecksState {
 }
 impl From<HttpChecksError> for Problem {
     fn from(error: HttpChecksError) -> Self {
-        let status = match &error {
-            HttpChecksError::NotFound { .. } | HttpChecksError::SecretNotFound { .. } => {
-                StatusCode::NOT_FOUND
+        let (status, problem_type, title) = match &error {
+            HttpChecksError::ProjectNotFound { project_id } => {
+                return temps_core::api_problems::project_not_found(*project_id);
             }
-            HttpChecksError::Invalid { .. } => StatusCode::BAD_REQUEST,
-            HttpChecksError::Busy { .. } => StatusCode::CONFLICT,
+            HttpChecksError::NotFound { .. } => (
+                StatusCode::NOT_FOUND,
+                "https://temps.sh/probs/http-check-not-found",
+                "HTTP Check Not Found",
+            ),
+            HttpChecksError::SecretNotFound { .. } => (
+                StatusCode::NOT_FOUND,
+                "https://temps.sh/probs/secret-not-found",
+                "Secret Not Found",
+            ),
+            HttpChecksError::Invalid { .. } | HttpChecksError::InvalidField { .. } => (
+                StatusCode::BAD_REQUEST,
+                "https://temps.sh/probs/invalid-http-check",
+                "Invalid HTTP Check",
+            ),
+            HttpChecksError::Busy { .. } => (
+                StatusCode::CONFLICT,
+                "https://temps.sh/probs/http-check-busy",
+                "HTTP Check Busy",
+            ),
             HttpChecksError::Database { .. }
             | HttpChecksError::Encryption { .. }
             | HttpChecksError::SecretDecryption { .. }
             | HttpChecksError::Stored { .. }
             | HttpChecksError::HistoryStored { .. }
-            | HttpChecksError::SecretHistoryStored { .. } => StatusCode::INTERNAL_SERVER_ERROR,
+            | HttpChecksError::SecretHistoryStored { .. } => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "https://temps.sh/probs/http-check-failed",
+                "HTTP check failed",
+            ),
         };
-        problemdetails::new(status)
-            .with_title("HTTP check failed")
-            .with_detail(error.to_string())
+        let mut builder = temps_core::error_builder::ErrorBuilder::new(status)
+            .type_(problem_type)
+            .title(title)
+            .detail(error.to_string());
+        if let HttpChecksError::InvalidField { field, .. } = &error {
+            builder = builder.value("field", *field);
+        }
+        builder.build()
     }
 }
+/// `page` is 1-indexed; `0` is read as the first page. `page_size` defaults
+/// to 20 and is clamped to 1-100.
 #[derive(Deserialize, IntoParams)]
 pub struct ListQuery {
     pub page: Option<u64>,
@@ -77,8 +103,8 @@ impl AuditOperation for CheckAudit {
     fn user_agent(&self) -> &str {
         &self.context.user_agent
     }
-    fn serialize(&self) -> anyhow::Result<String> {
-        Ok(serde_json::to_string(self)?)
+    fn serialize(&self) -> temps_core::AuditResult<String> {
+        temps_core::serialize_audit_operation(self)
     }
 }
 async fn audit(
@@ -196,6 +222,20 @@ pub async fn create(
     )
     .await;
     Ok(Json(result))
+}
+
+#[utoipa::path(get, path="/projects/{project_id}/http-checks/{check_id}", tag="HTTP Checks", operation_id="getHttpCheck",
+    params(("project_id"=i32,Path,description="Project ID"),("check_id"=i32,Path,description="Check ID")),
+    responses((status=200,description="The check, as listed (credentials are never returned)",body=HttpCheckView),(status=401,description="Unauthorized"),(status=403,description="Forbidden"),(status=404,description="No check with this ID in the project"),(status=500,description="Internal error")),security(("bearer_auth"=[])))]
+pub async fn get_one(
+    RequireAuth(auth): RequireAuth,
+    State(state): State<Arc<HttpChecksState>>,
+    Path((project_id, check_id)): Path<(i32, i32)>,
+) -> Result<Json<HttpCheckView>, Problem> {
+    permission_guard!(auth, EnvironmentsRead);
+    project_scope_guard!(auth, project_id);
+    project_access_guard!(auth, project_id, state.project_access_checker);
+    Ok(Json(state.service.get(project_id, check_id).await?))
 }
 
 #[utoipa::path(put, path="/projects/{project_id}/http-checks/{check_id}", tag="HTTP Checks", operation_id="updateHttpCheck",
@@ -404,7 +444,7 @@ pub fn routes() -> Router<Arc<HttpChecksState>> {
         )
         .route(
             "/projects/{project_id}/http-checks/{check_id}",
-            axum::routing::put(update).delete(delete).patch(set_enabled),
+            get(get_one).put(update).delete(delete).patch(set_enabled),
         )
         .route(
             "/projects/{project_id}/http-checks/{check_id}/run",
@@ -424,10 +464,10 @@ pub fn routes() -> Router<Arc<HttpChecksState>> {
         )
 }
 #[derive(OpenApi)]
-#[openapi(paths(list,presets,detect,create,update,run,delete,capabilities,set_enabled,history,detect_secret,secret_history),components(schemas(VariableHistoryDetails,VariableHistoryList,VariableHistoryEntry,HttpChecksCapabilities,SetHttpCheckEnabled,HttpCheckView,HttpCheckList,SaveHttpCheck,DetectionView,SecretDetectionView,temps_credential_checks::Candidate,temps_credential_checks::ProviderPreset,temps_credential_checks::HttpCheckSpec,temps_credential_checks::LocalCheckSpec,temps_credential_checks::ExpiringArtifact,temps_credential_checks::ArtifactKind,temps_credential_checks::CheckKind,temps_credential_checks::VerificationResult)),tags((name="HTTP Checks",description="Credential checks for environment variables and secrets: provider HTTP verification and local expiry of certificates, SSH certificates, OpenPGP keys, kubeconfigs and JWTs")))]
+#[openapi(paths(list,get_one,presets,detect,create,update,run,delete,capabilities,set_enabled,history,detect_secret,secret_history),components(schemas(VariableHistoryDetails,VariableHistoryList,VariableHistoryEntry,HttpChecksCapabilities,SetHttpCheckEnabled,HttpCheckView,super::HttpCheckSpecView,HttpCheckList,SaveHttpCheck,DetectionView,SecretDetectionView,temps_credential_checks::Candidate,temps_credential_checks::ProviderPreset,temps_credential_checks::HttpCheckSpec,temps_credential_checks::LocalCheckSpec,temps_credential_checks::ExpiringArtifact,temps_credential_checks::ArtifactKind,temps_credential_checks::CheckKind,temps_credential_checks::VerificationResult)),tags((name="HTTP Checks",description="Credential checks for environment variables and secrets: provider HTTP verification and local expiry of certificates, SSH certificates, OpenPGP keys, kubeconfigs and JWTs")))]
 pub struct HttpChecksApiDoc;
 
-fn authorize_check_toggle(auth: &temps_auth::AuthContext, enabled: bool) -> Result<(), Problem> {
+fn authorize_check_toggle(auth: &temps_authz::AuthContext, enabled: bool) -> Result<(), Problem> {
     permission_guard!(auth, EnvironmentsWrite);
     if enabled {
         permission_guard!(auth, SecretsRead);
@@ -443,8 +483,11 @@ mod tests {
     use tower::ServiceExt;
 
     const TEST_KEY: &str = "test-only-not-a-live-credential";
-    fn session(role: temps_auth::Role) -> temps_auth::AuthContext {
-        let user = temps_entities::users::Model {
+    fn session(role: temps_authz::Role) -> temps_authz::AuthContext {
+        temps_authz::AuthContext::new_session(test_user(), role)
+    }
+    fn test_user() -> temps_entities::users::Model {
+        temps_entities::users::Model {
             id: 1,
             name: "Test".into(),
             email: "test@example.com".into(),
@@ -463,12 +506,11 @@ mod tests {
             oidc_provider_id: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
-        };
-        temps_auth::AuthContext::new_session(user, role)
+        }
     }
     #[test]
     fn resuming_requires_secret_permission_but_pausing_does_not() {
-        let auth = session(temps_auth::Role::User);
+        let auth = session(temps_authz::Role::User);
         assert!(authorize_check_toggle(&auth, false).is_ok());
         assert_eq!(
             authorize_check_toggle(&auth, true)
@@ -477,14 +519,14 @@ mod tests {
                 .status(),
             StatusCode::FORBIDDEN
         );
-        let admin = session(temps_auth::Role::Admin);
+        let admin = session(temps_authz::Role::Admin);
         assert!(authorize_check_toggle(&admin, true).is_ok());
     }
 
     struct NoAudit;
     #[async_trait::async_trait]
     impl temps_core::AuditLogger for NoAudit {
-        async fn create_audit_log(&self, _: &dyn AuditOperation) -> anyhow::Result<()> {
+        async fn create_audit_log(&self, _: &dyn AuditOperation) -> temps_core::AuditResult<()> {
             Ok(())
         }
     }
@@ -517,7 +559,7 @@ mod tests {
     }
     async fn call(
         db: MockDatabase,
-        auth: Option<temps_auth::AuthContext>,
+        auth: Option<temps_authz::AuthContext>,
         method: &str,
         uri: &str,
     ) -> (StatusCode, String) {
@@ -558,6 +600,92 @@ mod tests {
             .unwrap();
         (status, String::from_utf8_lossy(&body).into_owned())
     }
+    /// The recipe [`check_row`] stores, encrypted the way the service stores it.
+    fn stored_spec() -> temps_credential_checks::HttpCheckSpec {
+        temps_credential_checks::provider_presets().remove(0).spec
+    }
+    fn check_row(id: i32) -> temps_entities::http_checks::Model {
+        let now = Utc::now();
+        let encryption = EncryptionService::new_from_password(TEST_KEY);
+        temps_entities::http_checks::Model {
+            id,
+            project_id: 10,
+            env_var_id: None,
+            secret_id: None,
+            kind: "http".into(),
+            name: "Example endpoint".into(),
+            automatic_provider: None,
+            encrypted_spec: encryption
+                .encrypt_string(&serde_json::to_string(&stored_spec()).unwrap())
+                .unwrap(),
+            encrypted_credential: Some(encryption.encrypt_string("credential-value").unwrap()),
+            enabled: true,
+            interval_seconds: 86400,
+            next_check_at: now,
+            lease_until: None,
+            lease_token: None,
+            last_result: None,
+            last_checked_at: None,
+            last_notified_fingerprint: String::new(),
+            consecutive_unknowns: 0,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+    #[tokio::test]
+    async fn reading_one_check_requires_authentication_and_environments_read() {
+        let (status, _) = call(
+            MockDatabase::new(DatabaseBackend::Postgres),
+            None,
+            "GET",
+            "/projects/10/http-checks/1",
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let no_read = temps_authz::AuthContext::new_api_key(
+            test_user(),
+            None,
+            Some(vec![temps_authz::Permission::EnvironmentsWrite]),
+            "ci".into(),
+            3,
+        );
+        let (status, _) = call(
+            MockDatabase::new(DatabaseBackend::Postgres),
+            Some(no_read),
+            "GET",
+            "/projects/10/http-checks/1",
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+    #[tokio::test]
+    async fn reading_one_check_returns_it_or_a_404_naming_it() {
+        let (status, body) = call(
+            MockDatabase::new(DatabaseBackend::Postgres).append_query_results([vec![check_row(1)]]),
+            Some(session(temps_authz::Role::User)),
+            "GET",
+            "/projects/10/http-checks/1",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let view: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(view["id"], 1);
+        // #2113: the recipe reads back, the credential does not.
+        assert_eq!(view["spec"]["url"], stored_spec().url, "{body}");
+        assert_eq!(view["has_credential"], true, "{body}");
+        assert!(!body.contains("credential-value"), "{body}");
+
+        let (status, body) = call(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([Vec::<temps_entities::http_checks::Model>::new()]),
+            Some(session(temps_authz::Role::User)),
+            "GET",
+            "/projects/10/http-checks/7",
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert!(body.contains('7') && body.contains("10"), "{body}");
+    }
     #[tokio::test]
     async fn secret_endpoints_require_authentication() {
         for (method, uri) in [
@@ -578,7 +706,7 @@ mod tests {
     async fn secret_detection_requires_secret_read_and_never_returns_the_value() {
         let (status, _) = call(
             MockDatabase::new(DatabaseBackend::Postgres),
-            Some(session(temps_auth::Role::User)),
+            Some(session(temps_authz::Role::User)),
             "POST",
             "/projects/10/secrets/5/detect",
         )
@@ -588,7 +716,7 @@ mod tests {
         let (status, body) = call(
             MockDatabase::new(DatabaseBackend::Postgres)
                 .append_query_results([vec![stored_secret(token)]]),
-            Some(session(temps_auth::Role::Admin)),
+            Some(session(temps_authz::Role::Admin)),
             "POST",
             "/projects/10/secrets/5/detect",
         )
@@ -604,7 +732,7 @@ mod tests {
         let (status, body) = call(
             MockDatabase::new(DatabaseBackend::Postgres)
                 .append_query_results([Vec::<temps_entities::secrets::Model>::new()]),
-            Some(session(temps_auth::Role::User)),
+            Some(session(temps_authz::Role::User)),
             "GET",
             "/projects/10/secrets/5/history",
         )

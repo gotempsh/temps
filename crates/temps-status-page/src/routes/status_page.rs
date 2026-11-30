@@ -13,7 +13,7 @@ use axum::{
     Json, Router,
 };
 use serde::Deserialize;
-use temps_auth::{
+use temps_authz::{
     permission_guard, project_access_guard, project_permission_guard, project_scope_guard,
     RequireAuth,
 };
@@ -23,30 +23,36 @@ use temps_core::{AuditLogger, DateTime, RequestMetadata};
 use utoipa::OpenApi;
 
 use super::audit::{StatusPageMutationAction, StatusPageMutationAudit};
-use super::public::{__path_get_public_status_page, __path_get_public_status_page_json};
+use super::public::{
+    __path_get_public_status_page, __path_get_public_status_page_feed,
+    __path_get_public_status_page_json, __path_unlock_public_status_page,
+};
 use super::status_pages::{
     __path_add_status_page_domain, __path_create_status_page, __path_delete_status_page,
     __path_get_status_page, __path_list_status_page_domains, __path_list_status_pages,
-    __path_publish_status_page, __path_remove_status_page_domain, __path_renew_status_page_domain,
-    __path_rotate_status_page_url, __path_unpublish_status_page, __path_update_status_page,
-    __path_verify_status_page_domain, add_status_page_domain, create_status_page,
-    delete_status_page, get_status_page, list_status_page_domains, list_status_pages,
-    publish_status_page, remove_status_page_domain, renew_status_page_domain,
-    rotate_status_page_url, unpublish_status_page, update_status_page, verify_status_page_domain,
+    __path_preview_status_page, __path_publish_status_page, __path_remove_status_page_domain,
+    __path_renew_status_page_domain, __path_rotate_status_page_url, __path_unpublish_status_page,
+    __path_update_status_page, __path_verify_status_page_domain, add_status_page_domain,
+    create_status_page, delete_status_page, get_status_page, list_status_page_domains,
+    list_status_pages, preview_status_page, publish_status_page, remove_status_page_domain,
+    renew_status_page_domain, rotate_status_page_url, unpublish_status_page, update_status_page,
+    verify_status_page_domain,
 };
 use crate::services::public_pages::{
     AddStatusPageDomainRequest, CreateStatusPageRequest, DnsRecordInstruction,
     PublicComponentStatus, PublicDayStatus, PublicIncident, PublicIncidentSeverity,
-    PublicIncidentStatus, PublicIncidentUpdate, PublicStatusComponent, PublicStatusPageResponse,
-    PublicUptimeDay, StatusPageDomainResponse, StatusPageDomainService, StatusPageDomainStatus,
-    StatusPageListResponse, StatusPageMonitorInput, StatusPageMonitorResponse, StatusPageResponse,
-    UpdateStatusPageRequest, VerificationMethod,
+    PublicIncidentStatus, PublicIncidentUpdate, PublicMaintenance, PublicMaintenanceStatus,
+    PublicStatusComponent, PublicStatusPageResponse, PublicUptimeDay, StatusPageAppearance,
+    StatusPageAppearanceInput, StatusPageDomainResponse, StatusPageDomainService,
+    StatusPageDomainStatus, StatusPageListResponse, StatusPageMonitorInput,
+    StatusPageMonitorResponse, StatusPagePreviewResponse, StatusPageProject, StatusPageResponse,
+    StatusPageTheme, UpdateStatusPageRequest, VerificationMethod,
 };
 use crate::services::{
     CreateIncidentRequest, CreateMonitorRequest, CurrentStatusResponse, IncidentBucketedResponse,
     IncidentListResponse, IncidentResponse, IncidentUpdateResponse, MonitorResponse,
     ProjectMonitorHealth, PublicStatusPageService, StatusBucketedResponse, StatusPageError,
-    StatusPageOverview, StatusPageService, UpdateIncidentStatusRequest,
+    StatusPageOverview, StatusPageService, UpdateIncidentRequest, UpdateIncidentStatusRequest,
     UpdateIncidentUpdateVisibilityRequest, UpdateMonitorRequest, UptimeHistoryResponse,
 };
 
@@ -80,6 +86,7 @@ pub trait StatusPageAppState: Send + Sync + 'static {
         list_incidents,
         get_incident,
         update_incident_status,
+        update_incident,
         get_incident_updates,
         set_incident_update_visibility,
         get_bucketed_incidents,
@@ -87,6 +94,7 @@ pub trait StatusPageAppState: Send + Sync + 'static {
         list_status_pages,
         create_status_page,
         get_status_page,
+        preview_status_page,
         update_status_page,
         publish_status_page,
         unpublish_status_page,
@@ -99,6 +107,8 @@ pub trait StatusPageAppState: Send + Sync + 'static {
         remove_status_page_domain,
         get_public_status_page,
         get_public_status_page_json,
+        get_public_status_page_feed,
+        unlock_public_status_page,
     ),
     components(
         schemas(
@@ -107,13 +117,19 @@ pub trait StatusPageAppState: Send + Sync + 'static {
             CreateMonitorRequest,
             UpdateMonitorRequest,
             CurrentStatusResponse,
+            temps_core::uptime_monitor_ip_access::UptimeMonitorIpBlock,
+            temps_core::uptime_monitor_ip_access::IpAccessPolicyScope,
+            temps_core::uptime_monitor_ip_access::UptimeMonitorBlockReason,
+            temps_core::uptime_monitor_ip_access::IpAccessMode,
             UptimeHistoryResponse,
             StatusBucketedResponse,
             IncidentResponse,
             IncidentListResponse,
             CreateIncidentRequest,
             UpdateIncidentStatusRequest,
+            UpdateIncidentRequest,
             IncidentUpdateResponse,
+            IncidentUpdateList,
             UpdateIncidentUpdateVisibilityRequest,
             IncidentBucketedResponse,
             ProjectMonitorHealth,
@@ -122,8 +138,13 @@ pub trait StatusPageAppState: Send + Sync + 'static {
             UpdateStatusPageRequest,
             StatusPageMonitorInput,
             StatusPageMonitorResponse,
+            StatusPageProject,
             StatusPageResponse,
             StatusPageListResponse,
+            StatusPageAppearance,
+            StatusPageAppearanceInput,
+            StatusPageTheme,
+            StatusPagePreviewResponse,
             PublicStatusPageResponse,
             PublicStatusComponent,
             PublicComponentStatus,
@@ -133,6 +154,8 @@ pub trait StatusPageAppState: Send + Sync + 'static {
             PublicIncidentSeverity,
             PublicIncidentStatus,
             PublicIncidentUpdate,
+            PublicMaintenance,
+            PublicMaintenanceStatus,
             AddStatusPageDomainRequest,
             StatusPageDomainResponse,
             StatusPageDomainStatus,
@@ -367,7 +390,12 @@ where
         .map_err(map_error)
 }
 
-/// Update a monitor's check path
+/// Update a monitor's name, check interval or check path
+///
+/// Fields left out keep their stored value; at least one is required. The
+/// monitor keeps its ID and uptime history. `check_interval_seconds` is
+/// clamped like on create (minimum 30). Changing `check_path` discards probe
+/// results still in flight for the old path.
 #[utoipa::path(
     patch,
     path = "/monitors/{monitor_id}",
@@ -719,12 +747,28 @@ where
         project_id,
         app_state.project_access_checker()
     );
+    // A public first update reaches every published page showing this
+    // project, so a project-scoped credential must not post for another one.
+    project_scope_guard!(auth, project_id);
+    let first_update_is_public = request.is_public
+        && request
+            .message
+            .as_deref()
+            .is_some_and(|m| !m.trim().is_empty());
     let incident = app_state
         .status_page_service()
         .incident_service()
         .create_incident(project_id, request)
         .await
         .map_err(map_error)?;
+    if first_update_is_public {
+        // A custom incident posted straight to the public changes what
+        // published pages show.
+        app_state
+            .public_status_page_service()
+            .refresh_project_pages(project_id)
+            .await;
+    }
 
     record_status_page_audit(
         app_state.as_ref(),
@@ -739,7 +783,7 @@ where
             environment_id: incident.environment_id,
             monitor_id: incident.monitor_id,
             status: Some(incident.status.clone()),
-            is_public: None,
+            is_public: Some(first_update_is_public),
         },
     )
     .await;
@@ -915,15 +959,90 @@ where
     Ok(Json(incident))
 }
 
+/// Set or clear the heading an incident shows on published status pages
+#[utoipa::path(
+    patch,
+    path = "/incidents/{incident_id}",
+    request_body = UpdateIncidentRequest,
+    params(
+        ("incident_id" = i32, Path, description = "Incident ID"),
+    ),
+    responses(
+        (status = 200, description = "Incident updated; published pages are re-rendered", body = IncidentResponse),
+        (status = 400, description = "Invalid public title"),
+        (status = 401, description = "Unauthorized"),
+        (status = 403, description = "Insufficient permissions"),
+        (status = 404, description = "Incident not found"),
+        (status = 500, description = "Internal server error"),
+    ),
+    tag = "Status Page",
+    security(("bearer_auth" = []))
+)]
+pub async fn update_incident<T>(
+    RequireAuth(auth): RequireAuth,
+    State(app_state): State<Arc<T>>,
+    Extension(metadata): Extension<RequestMetadata>,
+    Path(incident_id): Path<i32>,
+    Json(request): Json<UpdateIncidentRequest>,
+) -> Result<impl IntoResponse, Problem>
+where
+    T: StatusPageAppState,
+{
+    // Instance-wide ceiling first, so a forbidden caller cannot tell a
+    // missing id from another project's incident.
+    permission_guard!(auth, StatusPageWrite);
+    let incidents = app_state.status_page_service().incident_service();
+    let project_id = incidents
+        .get_incident_project_id(incident_id)
+        .await
+        .map_err(map_error)?;
+    project_permission_guard!(
+        auth,
+        StatusPageWrite,
+        project_id,
+        app_state.project_access_checker()
+    );
+    project_scope_guard!(auth, project_id);
+    let incident = incidents
+        .set_public_title(incident_id, &request.public_title)
+        .await
+        .map_err(map_error)?;
+    app_state
+        .public_status_page_service()
+        .refresh_project_pages(project_id)
+        .await;
+
+    record_status_page_audit(
+        app_state.as_ref(),
+        StatusPageMutationAudit {
+            actor_user_id: auth.user_id_opt(),
+            ip_address: Some(metadata.ip_address.clone()),
+            user_agent: metadata.user_agent.clone(),
+            action: StatusPageMutationAction::IncidentPublicTitleChanged,
+            project_id,
+            resource_type: "incident",
+            resource_id: incident.id,
+            environment_id: incident.environment_id,
+            monitor_id: incident.monitor_id,
+            status: Some(incident.status.clone()),
+            is_public: None,
+        },
+    )
+    .await;
+
+    Ok(Json(incident))
+}
+
 /// Get incident updates
 #[utoipa::path(
     get,
     path = "/incidents/{incident_id}/updates",
     params(
         ("incident_id" = i32, Path, description = "Incident ID"),
+        temps_core::PageQuery,
     ),
     responses(
-        (status = 200, description = "Successfully retrieved incident updates", body = Vec<IncidentUpdateResponse>),
+        (status = 200, description = "One page of the incident's updates, newest first", body = IncidentUpdateList),
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Insufficient permissions"),
         (status = 404, description = "Incident not found"),
@@ -936,6 +1055,7 @@ pub async fn get_incident_updates<T>(
     RequireAuth(auth): RequireAuth,
     State(app_state): State<Arc<T>>,
     Path(incident_id): Path<i32>,
+    Query(page): Query<temps_core::PageQuery>,
 ) -> Result<impl IntoResponse, Problem>
 where
     T: StatusPageAppState,
@@ -951,11 +1071,17 @@ where
     app_state
         .status_page_service()
         .incident_service()
-        .get_incident_updates(incident_id)
+        .get_incident_updates(incident_id, page)
         .await
-        .map(Json)
+        .map(|(items, total)| Json(IncidentUpdateList::new(items, total, page)))
         .map_err(map_error)
 }
+
+temps_core::paginated_response!(
+    /// One page of an incident's updates, newest first.
+    IncidentUpdateList,
+    IncidentUpdateResponse
+);
 
 /// Show or hide an incident update on published status pages
 #[utoipa::path(
@@ -1102,6 +1228,8 @@ where
 pub struct ProjectsHealthQuery {
     /// Comma-separated list of project IDs
     pub project_ids: String,
+    /// Select one environment within the authorized projects; defaults to production.
+    pub environment_id: Option<i32>,
 }
 
 /// Batch response for projects health
@@ -1163,7 +1291,7 @@ where
     let summaries = app_state
         .status_page_service()
         .monitor_service()
-        .get_projects_monitor_health(&project_ids)
+        .get_projects_monitor_health_for_environment(&project_ids, query.environment_id)
         .await
         .map_err(map_error)?;
 
@@ -1183,7 +1311,7 @@ where
 /// request with up to 100 project ids does not cause one authorization query
 /// sequence per project.
 async fn require_projects_monitor_health_access(
-    auth: &temps_auth::AuthContext,
+    auth: &temps_authz::AuthContext,
     checker: Option<&dyn temps_core::ProjectAccessChecker>,
     project_ids: &[i32],
 ) -> Result<(), Problem> {
@@ -1214,7 +1342,7 @@ async fn require_projects_monitor_health_access(
 
     // Instance administrators retain the same bypass as the single-project
     // project access and permission guards.
-    if auth.is_admin() || auth.has_role(&temps_auth::permissions::Role::PlatformAdmin) {
+    if auth.is_admin() || auth.has_role(&temps_authz::permissions::Role::PlatformAdmin) {
         return Ok(());
     }
 
@@ -1230,7 +1358,7 @@ async fn require_projects_monitor_health_access(
         return Err(projects_monitor_health_access_check_failed());
     };
 
-    let required_permission = temps_auth::permissions::Permission::StatusPageRead.to_string();
+    let required_permission = temps_authz::permissions::Permission::StatusPageRead.to_string();
     let permissions = checker
         .effective_project_permissions_batch(user_id, &unique_project_ids)
         .await
@@ -1354,7 +1482,10 @@ where
             "/projects/{project_id}/incidents/bucketed",
             get(get_bucketed_incidents),
         )
-        .route("/incidents/{incident_id}", get(get_incident))
+        .route(
+            "/incidents/{incident_id}",
+            get(get_incident).patch(update_incident),
+        )
         .route(
             "/incidents/{incident_id}/status",
             patch(update_incident_status),
@@ -1368,7 +1499,7 @@ where
             patch(set_incident_update_visibility),
         )
         .route(
-            "/projects/{project_id}/status-pages",
+            "/status-pages",
             get(list_status_pages).post(create_status_page),
         )
         .route(
@@ -1376,6 +1507,10 @@ where
             get(get_status_page)
                 .patch(update_status_page)
                 .delete(delete_status_page),
+        )
+        .route(
+            "/status-pages/{status_page_id}/preview",
+            get(preview_status_page),
         )
         .route(
             "/status-pages/{status_page_id}/publish",
@@ -1410,8 +1545,10 @@ where
 pub(crate) fn map_error(error: StatusPageError) -> Problem {
     match error {
         StatusPageError::NotFound => not_found().detail("Resource not found").build(),
+        StatusPageError::TargetMonitor(error) => Problem::from(error),
         error @ (StatusPageError::StatusPageNotFound { .. }
         | StatusPageError::IncidentUpdateNotFound { .. }
+        | StatusPageError::IncidentNotFound { .. }
         | StatusPageError::ProjectNotFound { .. }
         | StatusPageError::StatusPageDomainNotFound { .. }) => {
             not_found().detail(error.to_string()).build()
@@ -1421,7 +1558,8 @@ pub(crate) fn map_error(error: StatusPageError) -> Problem {
         | StatusPageError::AcmeEmailRequired { .. }) => {
             bad_request().detail(error.to_string()).build()
         }
-        error @ StatusPageError::DomainOperationsThrottled { .. } => {
+        error @ (StatusPageError::DomainOperationsThrottled { .. }
+        | StatusPageError::InstanceDomainOperationsThrottled { .. }) => {
             temps_core::error_builder::ErrorBuilder::new(StatusCode::TOO_MANY_REQUESTS)
                 .title("Too Many Domain Operations")
                 .detail(error.to_string())
@@ -1462,7 +1600,8 @@ pub(crate) fn map_error(error: StatusPageError) -> Problem {
                 .detail(error.to_string())
                 .build()
         }
-        error @ (StatusPageError::MonitorsNotInProject { .. }
+        error @ (StatusPageError::MonitorsNotFound { .. }
+        | StatusPageError::NoComponents
         | StatusPageError::PublishWithoutMonitors { .. }
         | StatusPageError::SystemUpdateCannotBePublic { .. }) => {
             bad_request().detail(error.to_string()).build()
@@ -1551,15 +1690,15 @@ mod tests {
             Mutex,
         },
     };
-    use temps_auth::context::AuthContext;
-    use temps_auth::permissions::{Permission, Role};
+    use temps_authz::context::AuthContext;
+    use temps_authz::permissions::{Permission, Role};
     use temps_config::ConfigService;
     use temps_core::{NoopTelemetryReporter, ProjectAccessChecker, TelemetryReporter};
-    use temps_database::test_utils::TestDatabase;
     use temps_entities::{
         deployment_tokens::DeploymentTokenPermission, environments, projects,
         upstream_config::UpstreamList, users,
     };
+    use temps_test_utils::TestDatabase;
 
     /// Mock team-based project access checker: allows only the projects
     /// listed in `allowed`, mirroring the plugin `TeamProjectAccessChecker`
@@ -1737,7 +1876,7 @@ mod tests {
         async fn create_audit_log(
             &self,
             _operation: &dyn temps_core::AuditOperation,
-        ) -> anyhow::Result<()> {
+        ) -> temps_core::AuditResult<()> {
             Ok(())
         }
     }
@@ -1750,10 +1889,13 @@ mod tests {
     impl AuditLogger for FailingAuditLogger {
         async fn create_audit_log(
             &self,
-            _operation: &dyn temps_core::AuditOperation,
-        ) -> anyhow::Result<()> {
+            operation: &dyn temps_core::AuditOperation,
+        ) -> temps_core::AuditResult<()> {
             self.attempts.fetch_add(1, Ordering::SeqCst);
-            Err(anyhow::anyhow!("simulated audit persistence failure"))
+            Err(temps_core::AuditError::write(
+                operation.operation_type(),
+                "simulated audit persistence failure",
+            ))
         }
     }
 
@@ -1934,6 +2076,7 @@ mod tests {
                     severity: "minor".to_string(),
                     environment_id: Some(environment.id),
                     monitor_id: Some(monitor.id),
+                    ..Default::default()
                 },
             )
             .await
@@ -2058,6 +2201,7 @@ mod tests {
                 severity: "minor".to_string(),
                 environment_id: Some(fx.environment_id),
                 monitor_id: Some(fx.monitor_id),
+                ..Default::default()
             }),
         )
         .await
@@ -2087,7 +2231,8 @@ mod tests {
             Extension(test_request_metadata()),
             Path(fx.monitor_id),
             Json(UpdateMonitorRequest {
-                check_path: "/forbidden".to_string(),
+                check_path: Some("/forbidden".to_string()),
+                ..Default::default()
             }),
         )
         .await
@@ -2160,6 +2305,7 @@ mod tests {
                 severity: "minor".to_string(),
                 environment_id: Some(fx.environment_id),
                 monitor_id: Some(fx.monitor_id),
+                ..Default::default()
             }),
         )
         .await;
@@ -2191,7 +2337,8 @@ mod tests {
             Extension(test_request_metadata()),
             Path(fx.monitor_id),
             Json(UpdateMonitorRequest {
-                check_path: "/ready".to_string(),
+                check_path: Some("/ready".to_string()),
+                ..Default::default()
             }),
         )
         .await;
@@ -2265,6 +2412,7 @@ mod tests {
                 severity: "minor".to_string(),
                 environment_id: Some(fx.environment_id),
                 monitor_id: Some(fx.monitor_id),
+                ..Default::default()
             }),
         )
         .await;
@@ -2290,7 +2438,8 @@ mod tests {
             Extension(test_request_metadata()),
             Path(fx.monitor_id),
             Json(UpdateMonitorRequest {
-                check_path: "/audit-unavailable".to_string(),
+                check_path: Some("/audit-unavailable".to_string()),
+                ..Default::default()
             }),
         )
         .await;
@@ -2552,6 +2701,7 @@ mod tests {
             RequireAuth(AuthContext::new_session(test_user(), Role::User)),
             State(fx.app_state.clone()),
             Path(fx.incident_id),
+            Query(temps_core::PageQuery::default()),
         )
         .await
         .err()

@@ -40,7 +40,7 @@ function fail(client: QueryClient, queryKey: QueryKey, error: unknown) {
     .setState({ status: 'error', error: error as Error, fetchStatus: 'idle' })
 }
 
-/** Only instance admins are offered "Add Route". */
+/** Only instance admins are offered "Add route". */
 function signedIn(role: string): UserResponse {
   return {
     id: 1,
@@ -74,9 +74,9 @@ function render(client: QueryClient, role = 'admin') {
   )
 }
 
-/** The section header always offers "Add Route"; the empty state adds a second. */
+/** The section header always offers "Add route"; the empty state adds a second. */
 function addRouteLinks(html: string) {
-  return html.split('Add Route').length - 1
+  return html.split('Add route').length - 1
 }
 
 function expectNoEmptyState(html: string) {
@@ -143,8 +143,8 @@ test('cached routes stay visible when a refresh fails', () => {
       port: 8080,
       enabled: true,
       route_type: 'http',
-      created_at: Date.parse('2026-01-01T00:00:00Z'),
-      updated_at: Date.parse('2026-01-01T00:00:00Z'),
+      created_at: '2026-01-01T00:00:00Z',
+      updated_at: '2026-01-01T00:00:00Z',
     },
   ]
   client.setQueryData(listKey, cached)

@@ -31,7 +31,19 @@ enum ProxyDnsBootstrapError {
 }
 
 const DNS_RETRY_INTERVAL: Duration = Duration::from_secs(5);
-const DNS_MAX_CONSECUTIVE_FAILURES: u32 = 12;
+const DNS_MAX_RETRY_INTERVAL: Duration = Duration::from_secs(300);
+
+/// Delay before the next reconciliation after `failures` consecutive
+/// failures: the healthy cadence doubled per failure, up to five minutes.
+/// It never stops: a resolver that could not bind at boot (port 53 taken, the
+/// app network not created yet) must come back once the cause is gone, not
+/// stay off until the next restart while cluster DNS reads as enabled.
+fn dns_retry_delay(failures: u32) -> Duration {
+    let doublings = failures.saturating_sub(1).min(16);
+    DNS_RETRY_INTERVAL
+        .saturating_mul(1u32 << doublings)
+        .min(DNS_MAX_RETRY_INTERVAL)
+}
 
 fn publish_dns_gateway(
     slot: &temps_dns::OverlayDnsSlot,
@@ -43,22 +55,221 @@ fn publish_dns_gateway(
     Ok(())
 }
 
+/// Whether cluster DNS is on, given this pass's settings read and the
+/// state the previous pass acted on. A failed read keeps the previous
+/// state: a database hiccup must neither start nor tear down the resolver.
+fn cluster_dns_wanted(read: Option<bool>, previous: bool) -> bool {
+    read.unwrap_or(previous)
+}
+
+/// Why no resolver can run on this host, after looking up the app network's
+/// gateway: a gateway found is probed, while a failed lookup (Docker briefly
+/// unreachable) says nothing about where the gateway lives, so the previous
+/// answer stands rather than turning an unsupported host into an outage.
+fn unsupported_after_lookup<E>(
+    lookup: &Result<std::net::IpAddr, E>,
+    previous: Option<&str>,
+    probe: impl FnOnce(std::net::IpAddr) -> Option<String>,
+) -> Option<String> {
+    match lookup {
+        Ok(gateway) => probe(*gateway),
+        Err(_) => previous.map(str::to_string),
+    }
+}
+
+/// Whether node 0 may report now. While enabled, not before the first
+/// attempt to start the resolver: until then nothing is known, and a report
+/// would say "not running" (an outage) on every start, even on a host that
+/// cannot run one.
+fn cluster_dns_reportable(enabled: bool, attempted: bool) -> bool {
+    !enabled || attempted
+}
+
+/// What node 0's report may describe on this pass: while cluster DNS is off,
+/// nothing it ran, even on the pass that stops it. That report is the one the
+/// gate then holds for an interval, so it must already say it stopped.
+fn reported_services<R, P>(
+    enabled: bool,
+    resolver: Option<R>,
+    routing: Option<P>,
+) -> (Option<R>, Option<P>) {
+    if enabled {
+        (resolver, routing)
+    } else {
+        (None, None)
+    }
+}
+
+/// How long until the next pass. A failing Docker lookup on a host known not
+/// to run the resolver still backs off, but never past the report interval:
+/// node 0 must keep reporting it unsupported, or its stored report goes stale
+/// and the console reads it as not reporting.
+fn next_pass_delay(failures: u32, unsupported: bool) -> Duration {
+    match failures {
+        0 => DNS_RETRY_INTERVAL,
+        failures if unsupported => dns_retry_delay(failures).min(temps_dns::CP_REPORT_INTERVAL),
+        failures => dns_retry_delay(failures),
+    }
+}
+
+/// What the control plane needs to serve `*.temps.local` HTTP calls to its
+/// own containers next to its resolver (ADR-104): the route table it serves
+/// from and where the routes snapshot is kept. `None` in a standalone
+/// `temps proxy`, whose console process deploys the containers and so never
+/// points them at this process's resolver.
+pub(crate) struct LocalRouting {
+    pub peer_table: Arc<temps_proxy::CachedPeerTable>,
+    pub data_dir: std::path::PathBuf,
+    /// Where the deployment DNS publisher points the names when no worker
+    /// can serve them: the gateway, only while the internal proxy serves its
+    /// port 80 (ADR-104 D3). Never set while it does not, so a call to a
+    /// name cannot reach whatever else holds that port.
+    pub names_slot: temps_dns::OverlayDnsSlot,
+}
+
+/// Reload the route table once, so the deployment DNS publisher runs and
+/// points the names at the gateway now served, or withdraws them (ADR-104
+/// D3). In the background: a reload reads the database and must not delay
+/// the resolver loop.
+fn republish_names(
+    peer_table: &Arc<temps_proxy::CachedPeerTable>,
+    served: Option<std::net::IpAddr>,
+) {
+    let peer_table = peer_table.clone();
+    tokio::spawn(async move {
+        if let Err(error) = peer_table.load_routes().await {
+            warn!(
+                error = %error,
+                served_gateway = ?served,
+                "Could not reload routes after the control plane's DNS gateway changed; internal names follow on the next route reload"
+            );
+        }
+    });
+}
+
+/// Runs the control-plane cluster resolver while cluster DNS is enabled.
+///
+/// The setting is read on every pass, so turning it on or off in the
+/// console takes effect within one pass, without restarting `temps serve`.
+/// While it is off the resolver is stopped and the slot is empty, and new
+/// containers keep Docker's embedded DNS.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each input is a distinct process-wide handle the loop owns; a struct would only rename them"
+)]
 pub(crate) fn spawn_control_plane_dns_bootstrap(
     runtime: &tokio::runtime::Handle,
     db: Arc<DbConnection>,
     docker: Arc<bollard::Docker>,
     snapshot_dir: std::path::PathBuf,
     overlay_dns_slot: temps_dns::OverlayDnsSlot,
+    dns_policy: Option<temps_dns::DnsPolicySlot>,
+    config_service: Arc<temps_config::ConfigService>,
+    local_routing: Option<LocalRouting>,
 ) {
     runtime.spawn(async move {
+        let routing_docker = (*docker).clone();
+        // ADR-104: the internal proxy that answers the names this resolver
+        // gives local containers, on the same gateway, while it serves.
+        let mut routing: Option<super::internal_routing::ControlPlaneRouting> = None;
+        // The gateway the names were last published for, so they are
+        // republished only when it changes.
+        let mut published: Option<std::net::IpAddr> = None;
+        // Whether no worker has a bridge; kept as it was when the nodes
+        // cannot be read.
+        let mut single_server = false;
         let docker_runtime = temps_deployer::docker::DockerRuntime::new(
             docker,
             true,
             temps_core::NETWORK_NAME.to_string(),
         );
         let mut active: Option<temps_dns::ControlPlaneResolver> = None;
+        let mut reachability = temps_deployer::resolver_reachability::ResolverReachability::new();
         let mut failures = 0u32;
+        let mut enabled = false;
+        // ADR-095: node 0 reports its resolver through the same store the
+        // console reads, from this process, which owns the resolver.
+        let mut reporter = {
+            let store = temps_proxy::service::metrics_sampler::build_metrics_store(
+                &config_service,
+                &config_service.get_server_config(),
+                db.clone(),
+            )
+            .await;
+            temps_dns::ControlPlaneDnsReporter::new(Arc::new(
+                temps_dns::DnsObservabilityService::new(db.clone(), store),
+            ))
+        };
+        let mut last_error: Option<String> = None;
+        // Why no resolver can run on this host at all (Docker in a VM, or on
+        // another host), reported instead of an outage.
+        let mut unsupported: Option<String> = None;
+        // Whether the resolver was tried since cluster DNS was last enabled.
+        let mut attempted = false;
         loop {
+            let read = match config_service.get_settings().await {
+                Ok(settings) => Some(settings.cluster_dns.enabled),
+                Err(error) => {
+                    warn!(
+                        error = %error,
+                        cluster_dns_enabled = enabled,
+                        "Could not read the cluster DNS setting; keeping the control-plane resolver as it is"
+                    );
+                    None
+                }
+            };
+            let wanted = cluster_dns_wanted(read, enabled);
+            if wanted != enabled {
+                info!(
+                    cluster_dns_enabled = wanted,
+                    "Cluster DNS setting changed; {} the control-plane resolver",
+                    if wanted { "starting" } else { "stopping" }
+                );
+                enabled = wanted;
+                reporter.expire();
+            }
+            if !enabled {
+                last_error = None;
+                unsupported = None;
+                attempted = false;
+            }
+            if cluster_dns_reportable(enabled, attempted) {
+                let (resolver, routing_report) = reported_services(
+                    enabled,
+                    active.as_ref(),
+                    routing
+                        .as_ref()
+                        .and_then(|_| super::internal_routing::ControlPlaneRouting::report()),
+                );
+                reporter
+                    .maybe_report(
+                        resolver,
+                        last_error.as_deref(),
+                        unsupported.as_deref(),
+                        routing_report,
+                    )
+                    .await;
+            }
+            if !enabled {
+                if let Err(error) = publish_dns_gateway(&overlay_dns_slot, None) {
+                    warn!(error = %error, "Could not clear the cluster DNS slot");
+                }
+                if let Some(running) = routing.take() {
+                    running.stop().await;
+                }
+                if let Some(resolver) = active.take() {
+                    resolver.shutdown().await;
+                }
+                if published.take().is_some() {
+                    if let Some(local) = local_routing.as_ref() {
+                        let _ = publish_dns_gateway(&local.names_slot, None);
+                        republish_names(&local.peer_table, None);
+                    }
+                }
+                failures = 0;
+                tokio::time::sleep(DNS_RETRY_INTERVAL).await;
+                continue;
+            }
             // Only cancellable Docker operations are timed out. Once DNS has
             // bound port 53, its handle must be explicitly shut down.
             let gateway = tokio::time::timeout(Duration::from_secs(10), async {
@@ -71,7 +282,39 @@ pub(crate) fn spawn_control_plane_dns_bootstrap(
             .await
             .unwrap_or(Err(ProxyDnsBootstrapError::NetworkTimeout));
 
+            let now_unsupported = unsupported_after_lookup(
+                &gateway,
+                unsupported.as_deref(),
+                temps_dns::control_plane_resolver_unsupported,
+            );
+            if now_unsupported != unsupported {
+                match &now_unsupported {
+                    Some(reason) => warn!(
+                        reason = %reason,
+                        "Cluster DNS cannot run on this control plane; containers here keep Docker's embedded DNS"
+                    ),
+                    None if unsupported.is_some() => info!(
+                        "The app network's gateway is now an address of this machine; starting the control-plane resolver"
+                    ),
+                    None => {}
+                }
+                unsupported = now_unsupported;
+                reporter.expire();
+            }
+            let served = gateway
+                .as_ref()
+                .ok()
+                .copied()
+                .filter(|_| unsupported.is_none());
             let attempt = match gateway {
+                // Not an outage: it fails the same way on every attempt, so
+                // nothing is started and nothing is retried as a failure.
+                Ok(_) if unsupported.is_some() => {
+                    if let Some(resolver) = active.take() {
+                        resolver.shutdown().await;
+                    }
+                    publish_dns_gateway(&overlay_dns_slot, None)
+                }
                 Ok(gateway) => {
                     let healthy = if active.as_ref().is_some_and(|resolver| resolver.gateway() == gateway) {
                         temps_dns::probe_control_plane_resolver(std::net::SocketAddr::new(gateway, 53)).await
@@ -88,7 +331,8 @@ pub(crate) fn spawn_control_plane_dns_bootstrap(
                         match cleared {
                             Err(error) => Err(error),
                             Ok(()) => match temps_dns::start_control_plane_resolver(
-                                db.clone(), gateway, snapshot_dir.clone(),
+                                db.clone(), gateway, snapshot_dir.clone(), dns_policy.clone(),
+                                Some(reporter.observer()),
                             ).await {
                                 Some(resolver) => {
                                     active = Some(resolver);
@@ -101,22 +345,80 @@ pub(crate) fn spawn_control_plane_dns_bootstrap(
                 }
                 Err(error) => Err(error),
             };
+            last_error = attempt.as_ref().err().map(ToString::to_string);
+            attempted = true;
+            let now_served = attempt.as_ref().ok().and(served);
+            // The proxy follows the resolver: same gateway, and only while it
+            // answers there and no worker has a bridge, which is when the
+            // names point here (ADR-104 D1). With workers it stays off, so it
+            // never competes for the redirect table with an agent that runs
+            // on this host.
+            if local_routing.is_some() && now_served.is_some() {
+                match temps_dns::services::deployment_publisher::worker_bridge_gateways(db.as_ref()).await {
+                    Ok(bridges) => single_server = bridges.is_empty(),
+                    Err(error) => warn!(
+                        error = %error,
+                        single_server,
+                        "Could not list worker nodes; the control plane's internal routing stays as it is"
+                    ),
+                }
+            }
+            let route_on = now_served.filter(|_| single_server);
+            let names_on = route_on.filter(|gateway| {
+                routing.as_ref().is_some_and(|running| running.gateway() == *gateway)
+                    && temps_node_agent::internal_routing::current_status().is_some_and(|status| {
+                        status.listening && status.address.ip() == *gateway
+                    })
+            });
+            if routing.as_ref().map(|r| r.gateway()) != route_on {
+                if let Some(running) = routing.take() {
+                    running.stop().await;
+                }
+                if let (Some(gateway), Some(local)) = (route_on, local_routing.as_ref()) {
+                    routing = Some(super::internal_routing::ControlPlaneRouting::start(
+                        gateway,
+                        local.peer_table.clone(),
+                        db.clone(),
+                        routing_docker.clone(),
+                        &local.data_dir,
+                    ));
+                }
+            }
+            if published != names_on {
+                published = names_on;
+                if let Some(local) = local_routing.as_ref() {
+                    if let Err(error) = publish_dns_gateway(&local.names_slot, names_on) {
+                        warn!(error = %error, "Could not update the control plane's internal names slot");
+                    }
+                    republish_names(&local.peer_table, names_on);
+                }
+            }
             match attempt {
-                Ok(()) => failures = 0,
+                Ok(()) => {
+                    failures = 0;
+                    // The readiness probe above arrives on loopback; this keeps
+                    // the path from the app bridge open through the host
+                    // firewall and verifies it from a container, which is what
+                    // containers actually depend on.
+                    if let Some(gateway) = now_served {
+                        reachability.reconcile(&docker_runtime, gateway).await;
+                    }
+                }
                 Err(error) => {
                     let _ = publish_dns_gateway(&overlay_dns_slot, None);
                     if let Some(resolver) = active.take() {
                         resolver.shutdown().await;
                     }
-                    failures += 1;
-                    if failures >= DNS_MAX_CONSECUTIVE_FAILURES {
-                        warn!(error = %error, attempts = failures, "Proxy cluster DNS reconciliation stopped after repeated failures");
-                        break;
-                    }
-                    warn!(error = %error, attempts = failures, "Proxy cluster DNS reconciliation failed; retrying");
+                    failures = failures.saturating_add(1);
+                    warn!(
+                        error = %error,
+                        attempts = failures,
+                        retry_in_secs = next_pass_delay(failures, unsupported.is_some()).as_secs(),
+                        "Proxy cluster DNS reconciliation failed; containers keep Docker's embedded DNS until it recovers"
+                    );
                 }
             }
-            tokio::time::sleep(DNS_RETRY_INTERVAL).await;
+            tokio::time::sleep(next_pass_delay(failures, unsupported.is_some())).await;
         }
     });
 }
@@ -126,10 +428,25 @@ pub(crate) fn spawn_control_plane_dns_bootstrap_with_docker_discovery(
     db: Arc<DbConnection>,
     snapshot_dir: std::path::PathBuf,
     overlay_dns_slot: temps_dns::OverlayDnsSlot,
+    dns_policy: Option<temps_dns::DnsPolicySlot>,
+    config_service: Arc<temps_config::ConfigService>,
+    local_routing: Option<LocalRouting>,
 ) {
     let runtime_handle = runtime.clone();
     runtime.spawn(async move {
-        for attempt in 1..=DNS_MAX_CONSECUTIVE_FAILURES {
+        let mut attempt = 0u32;
+        loop {
+            // A host without Docker must not warn about it while cluster
+            // DNS is off and nothing needs the resolver.
+            let enabled = config_service
+                .get_settings()
+                .await
+                .is_ok_and(|settings| settings.cluster_dns.enabled);
+            if !enabled {
+                tokio::time::sleep(DNS_RETRY_INTERVAL).await;
+                continue;
+            }
+            attempt = attempt.saturating_add(1);
             let docker = tokio::time::timeout(Duration::from_secs(5), async {
                 let docker = bollard::Docker::connect_with_defaults()?;
                 docker.ping().await?;
@@ -144,17 +461,17 @@ pub(crate) fn spawn_control_plane_dns_bootstrap_with_docker_discovery(
                         docker,
                         snapshot_dir,
                         overlay_dns_slot,
+                        dns_policy,
+                        config_service,
+                        local_routing,
                     );
                     return;
                 }
                 Ok(Err(error)) => warn!(error = %error, attempt, "Proxy cluster DNS Docker discovery failed; retrying"),
                 Err(_) => warn!(attempt, "Proxy cluster DNS Docker discovery timed out; retrying"),
             }
-            if attempt < DNS_MAX_CONSECUTIVE_FAILURES {
-                tokio::time::sleep(DNS_RETRY_INTERVAL).await;
-            }
+            tokio::time::sleep(dns_retry_delay(attempt)).await;
         }
-        warn!(attempts = DNS_MAX_CONSECUTIVE_FAILURES, "Proxy cluster DNS Docker discovery stopped after repeated failures");
     });
 }
 
@@ -272,9 +589,13 @@ pub fn start_proxy_server(
     project_ip_gate: Arc<dyn temps_core::ProjectIpGate>,
     request_policy_gate: Arc<dyn temps_core::RequestPolicyGate>,
     overlay_dns_slot: temps_dns::OverlayDnsSlot,
+    internal_names_slot: temps_dns::OverlayDnsSlot,
+    dns_policy: Option<temps_dns::DnsPolicySlot>,
     docker: Option<Arc<bollard::Docker>>,
     local_workloads_enabled: bool,
     console_startup: Arc<temps_core::console_startup::ConsoleStartupState>,
+    tunnel_origin: Option<Arc<temps_core::tunnel_origin::ControlPlaneTunnelOrigin>>,
+    private_ingress: Option<Arc<temps_core::private_ingress::ControlPlanePrivateIngress>>,
 ) -> anyhow::Result<()> {
     let console_address = config.console_address.clone();
     let console_ingress_address = config.public_surface_address().map(str::to_string);
@@ -298,8 +619,8 @@ pub fn start_proxy_server(
 
     // Fetch settings once: we need `preview_domain` for routing AND the full
     // `AppSettings` to decide whether to wire ADR-018 on-demand TLS.
-    let settings = rt.block_on(async {
-        let config_service = temps_config::ConfigService::new(
+    let (settings, config_service) = rt.block_on(async {
+        let config_service = Arc::new(temps_config::ConfigService::new(
             Arc::new(temps_config::ServerConfig::new(
                 address.clone(),
                 database_url.clone(),
@@ -307,19 +628,20 @@ pub fn start_proxy_server(
                 Some(console_address.clone()),
             )?),
             db.clone(),
-        );
+        ));
 
-        match config_service.get_settings().await {
-            Ok(settings) => Ok::<Option<temps_core::AppSettings>, anyhow::Error>(Some(settings)),
+        let settings = match config_service.get_settings().await {
+            Ok(settings) => Some(settings),
             Err(e) => {
                 warn!(
                     "Failed to fetch settings: {}, using defaults (preview_domain 'localhost', \
                      on-demand TLS disabled)",
                     e
                 );
-                Ok(None)
+                None
             }
-        }
+        };
+        Ok::<_, anyhow::Error>((settings, config_service))
     })?;
 
     let preview_domain = Some(
@@ -328,38 +650,48 @@ pub fn start_proxy_server(
             .map(|s| s.preview_domain.clone())
             .unwrap_or_else(|| "localhost".to_string()),
     );
-    let internal_dns_sync_address = match settings.as_ref() {
-        Some(settings) if settings.cluster_dns.enabled => {
-            match rt.block_on(temps_dns::start_proxy_dns_sync_service(db.clone())) {
-                Ok(address) => Some(address.to_string()),
-                Err(error) => {
-                    warn!(error = %error, "Proxy DNS sync service is unavailable; HTTP proxy startup will continue");
-                    None
-                }
-            }
-        }
-        _ => None,
-    };
-    if settings
-        .as_ref()
-        .is_some_and(|settings| settings.cluster_dns.enabled)
+    // Started whatever the cluster DNS setting says, so turning it on later
+    // needs no restart: the relay only forwards the two node DNS paths, and
+    // their handlers authenticate the node before reading anything.
+    let internal_dns_sync_address = match rt
+        .block_on(temps_dns::start_proxy_dns_sync_service(db.clone()))
     {
-        if let Some(docker) = docker {
-            spawn_control_plane_dns_bootstrap(
-                rt.handle(),
-                db.clone(),
-                docker,
-                config.data_dir.join("dns"),
-                overlay_dns_slot.clone(),
-            );
-        } else if local_workloads_enabled {
-            spawn_control_plane_dns_bootstrap_with_docker_discovery(
-                rt.handle(),
-                db.clone(),
-                config.data_dir.join("dns"),
-                overlay_dns_slot.clone(),
-            );
+        Ok(address) => Some(address.to_string()),
+        Err(error) => {
+            warn!(error = %error, "Proxy DNS sync service is unavailable; HTTP proxy startup will continue");
+            None
         }
+    };
+    // The resolver loop follows the setting itself; see
+    // `spawn_control_plane_dns_bootstrap`.
+    // ADR-104: this process deploys the local containers and owns the route
+    // table, so it also answers their `*.temps.local` calls.
+    let local_routing = || LocalRouting {
+        peer_table: route_table.clone(),
+        data_dir: config.data_dir.clone(),
+        names_slot: internal_names_slot.clone(),
+    };
+    if let Some(docker) = docker {
+        spawn_control_plane_dns_bootstrap(
+            rt.handle(),
+            db.clone(),
+            docker,
+            config.data_dir.join("dns"),
+            overlay_dns_slot.clone(),
+            dns_policy.clone(),
+            config_service.clone(),
+            Some(local_routing()),
+        );
+    } else if local_workloads_enabled {
+        spawn_control_plane_dns_bootstrap_with_docker_discovery(
+            rt.handle(),
+            db.clone(),
+            config.data_dir.join("dns"),
+            overlay_dns_slot.clone(),
+            dns_policy.clone(),
+            config_service.clone(),
+            Some(local_routing()),
+        );
     }
 
     // ADR-018 on-demand TLS: build the certificate manager when enabled in
@@ -417,6 +749,10 @@ pub fn start_proxy_server(
         console_startup: Some(console_startup),
         // Console and proxy share this process, so it samples the host too.
         host_metrics: true,
+        // ADR-107 D3: the loopback listener connectors on node 0 forward to.
+        tunnel_origin,
+        // ADR-115 D3: node 0's private addresses, once consented.
+        private_ingress,
     };
 
     info!(
@@ -491,6 +827,86 @@ fn log_pre_provision(summary: &temps_proxy::on_demand_cert::PreProvisionSummary,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_resolver_follows_the_setting_and_a_failed_read_changes_nothing() {
+        // Turning it on or off in the console reaches the loop.
+        assert!(cluster_dns_wanted(Some(true), false));
+        assert!(!cluster_dns_wanted(Some(false), true));
+        // A failed read keeps whatever the previous pass acted on.
+        assert!(cluster_dns_wanted(None, true));
+        assert!(!cluster_dns_wanted(None, false));
+    }
+
+    #[test]
+    fn a_failed_gateway_lookup_keeps_an_unsupported_host_unsupported() {
+        let gateway: std::net::IpAddr = [172, 20, 0, 1].into();
+        let not_here = |_| Some("not an address of this machine".to_string());
+        let local = |_| None;
+        let failed: Result<std::net::IpAddr, ()> = Err(());
+
+        // Docker unreachable: nothing is learnt, the classification stands.
+        assert_eq!(
+            unsupported_after_lookup(&failed, Some("VM gateway"), local).as_deref(),
+            Some("VM gateway")
+        );
+        assert_eq!(unsupported_after_lookup(&failed, None, not_here), None);
+        // A gateway found is probed, either way.
+        assert_eq!(
+            unsupported_after_lookup(&Ok::<_, ()>(gateway), None, not_here).as_deref(),
+            Some("not an address of this machine")
+        );
+        assert_eq!(
+            unsupported_after_lookup(&Ok::<_, ()>(gateway), Some("VM gateway"), local),
+            None
+        );
+    }
+
+    #[test]
+    fn an_enabled_resolver_is_not_reported_down_before_it_was_tried() {
+        // Enabled, not tried yet: nothing is known, so nothing is reported.
+        assert!(!cluster_dns_reportable(true, false));
+        assert!(cluster_dns_reportable(true, true));
+        // Off is known without trying.
+        assert!(cluster_dns_reportable(false, false));
+    }
+
+    #[test]
+    fn the_pass_that_turns_cluster_dns_off_reports_nothing_running() {
+        assert_eq!(
+            reported_services(false, Some("resolver"), Some("routing")),
+            (None, None)
+        );
+        assert_eq!(
+            reported_services(true, Some("resolver"), Some("routing")),
+            (Some("resolver"), Some("routing"))
+        );
+    }
+
+    #[test]
+    fn an_unsupported_host_keeps_reporting_while_docker_lookups_fail() {
+        assert_eq!(next_pass_delay(0, true), DNS_RETRY_INTERVAL);
+        assert_eq!(next_pass_delay(2, true), Duration::from_secs(10));
+        // Backs off, but reports again within the interval.
+        assert_eq!(next_pass_delay(7, true), temps_dns::CP_REPORT_INTERVAL);
+        assert_eq!(
+            next_pass_delay(u32::MAX, true),
+            temps_dns::CP_REPORT_INTERVAL
+        );
+        // A resolver that fails to start keeps the long backoff.
+        assert_eq!(next_pass_delay(7, false), Duration::from_secs(300));
+    }
+
+    #[test]
+    fn dns_reconciliation_backs_off_but_never_gives_up() {
+        assert_eq!(dns_retry_delay(1), Duration::from_secs(5));
+        assert_eq!(dns_retry_delay(2), Duration::from_secs(10));
+        assert_eq!(dns_retry_delay(4), Duration::from_secs(40));
+        assert_eq!(dns_retry_delay(7), Duration::from_secs(300));
+        // Far past the old 12-failure cut-off it still retries, capped.
+        assert_eq!(dns_retry_delay(13), Duration::from_secs(300));
+        assert_eq!(dns_retry_delay(u32::MAX), Duration::from_secs(300));
+    }
 
     #[test]
     fn unavailable_docker_disables_optional_features_without_failing_startup() {

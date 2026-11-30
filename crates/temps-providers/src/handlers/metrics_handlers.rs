@@ -28,8 +28,10 @@
 //! ```
 //!
 //! The `range` query param accepts `"1h"` | `"6h"` | `"24h"` | `"7d"`.
-//! An optional `percentile` param (0–100) switches the range query into
-//! histogram-percentile mode using `service_metrics_histogram`.
+//! No histogram buckets are collected for these metrics, so a range query
+//! cannot compute a quantile; a request that sends `percentile` is refused
+//! (see [`resolve_range_window`]). A percentile that is recorded is a series
+//! of its own, such as `proxy.request_duration_p95_ms`.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -78,9 +80,9 @@ use crate::node_alert_rule_service::{
 /// Compute a histogram quantile via linear interpolation (same algorithm as
 /// Prometheus `histogram_quantile()`).
 ///
-/// This is exposed for future use when `MetricsStore::query_range_histogram()`
-/// lands (tracked in issue #12).  Currently used only in tests.
-#[allow(dead_code)]
+/// Test-only until `MetricsStore::query_range_histogram()` lands (tracked in
+/// issue #12); move it out of `cfg(test)` when a handler needs it.
+#[cfg(test)]
 fn histogram_quantile(q: f64, bounds: &[f64], counts: &[u64]) -> f64 {
     if bounds.is_empty() || counts.is_empty() {
         return f64::NAN;
@@ -127,8 +129,12 @@ pub struct MetricsRangeQuery {
     /// Ignored when `start_time` and `end_time` are both set.
     #[serde(default = "default_range")]
     pub range: String,
-    /// Optional histogram percentile (0–100).  When provided, the endpoint
-    /// fetches histogram buckets and computes the requested quantile.
+    /// Not supported, and not part of the documented API: no histogram
+    /// buckets are collected for these metrics. Read only so a request that
+    /// sends it is refused with the reason instead of silently answered with
+    /// the plain series.
+    #[param(ignore)]
+    #[schema(ignore)]
     pub percentile: Option<f64>,
     /// Explicit window start (ISO 8601). Must be paired with `end_time`.
     #[param(value_type = Option<String>, example = "2026-08-13T00:00:00Z")]
@@ -152,6 +158,18 @@ fn default_range() -> String {
 fn resolve_range_window(
     params: &MetricsRangeQuery,
 ) -> Result<(DateTime<Utc>, DateTime<Utc>, Duration), Problem> {
+    if let Some(percentile) = params.percentile {
+        return Err(bad_request()
+            .detail(format!(
+                "The percentile query parameter is not supported (percentile={percentile}, \
+                 metric '{}'): no histogram buckets are collected for service, deployment or \
+                 node metrics, so a quantile cannot be computed from them. A percentile that is \
+                 recorded is a metric of its own (for example proxy.request_duration_p95_ms); \
+                 query it by name without percentile.",
+                params.metric
+            ))
+            .build());
+    }
     match (params.start_time, params.end_time) {
         (Some(start), Some(end)) => {
             if start >= end {
@@ -329,9 +347,6 @@ pub struct CreateNodeAlertRuleRequest {
 // ---------------------------------------------------------------------------
 
 /// Fetch a time-series range for a single metric on an external service.
-///
-/// Pass `percentile` to compute a histogram quantile instead of a plain
-/// gauge/counter average.
 #[utoipa::path(
     get,
     path = "/external-services/{id}/metrics",
@@ -563,9 +578,13 @@ pub struct DatabaseMetricsResponse {
 // Must stay in sync with the web `PG_PER_DATABASE_GROUPS` list in
 // ServiceMonitoring.tsx — every metric the per-database section displays has to
 // be requested here, or the UI shows "—" for the missing ones.
+// `pg.cache_blocks_accessed_15m` is not a tile: the UI reads it to show the cache
+// hit ratio as empty when the same scrape's 15-minute window saw no block
+// access (the latest stored ratio can be older than that window).
 const PG_PER_DATABASE_METRICS: &[&str] = &[
     "pg.database_size_bytes",
     "pg.cache_hit_ratio",
+    "pg.cache_blocks_accessed_15m",
     "pg.tuple_fetch_ratio",
     "pg.commits_total",
     "pg.rollbacks_total",
@@ -1027,7 +1046,7 @@ async fn delete_service_alert_rule(
 /// Enable or disable metric collection for an external service.
 ///
 /// When `enabled=true`, seeds the default alert rules for the service's engine
-/// via [`temps_monitoring::seed_default_rules`] (idempotent).
+/// via [`temps_alarms::seed_default_rules`] (idempotent).
 #[utoipa::path(
     patch,
     path = "/external-services/{id}/metrics/enable",
@@ -1047,7 +1066,7 @@ async fn delete_service_alert_rule(
     ),
     security(("bearer_auth" = []))
 )]
-async fn toggle_service_metrics(
+pub(super) async fn toggle_service_metrics(
     RequireAuth(auth): RequireAuth,
     State(state): State<Arc<AppState>>,
     Path(id): Path<i32>,
@@ -1066,26 +1085,24 @@ async fn toggle_service_metrics(
             .external_service_manager
             .get_service(id)
             .await
-            .map_err(|e| {
-                let msg = e.to_string();
-                if msg.contains("not found") {
-                    not_found().detail("Service not found").build()
-                } else {
-                    internal_server_error()
-                        .detail(format!("Failed to load service: {}", e))
-                        .build()
+            .map_err(|error| match error {
+                crate::services::ExternalServiceError::ServiceNotFound { .. } => {
+                    not_found().detail(error.to_string()).build()
                 }
+                error => internal_server_error()
+                    .detail(format!("Failed to load service: {}", error))
+                    .build(),
             })?;
 
         if let Err(e) =
-            temps_monitoring::seed_default_rules(state.db.as_ref(), id, &service.service_type).await
+            temps_alarms::seed_default_rules(state.db.as_ref(), id, &service.service_type).await
         {
             // Do not enable metrics while silently omitting built-in alerts.
             return Err(match e {
-                temps_monitoring::DefaultRuleSeedError::Capacity { .. } => {
+                temps_alarms::DefaultRuleSeedError::Capacity { .. } => {
                     bad_request().detail(e.to_string()).build()
                 }
-                temps_monitoring::DefaultRuleSeedError::Database(_) => internal_server_error()
+                temps_alarms::DefaultRuleSeedError::Database(_) => internal_server_error()
                     .detail("Failed to install built-in alert rules")
                     .build(),
             });
@@ -1331,7 +1348,7 @@ async fn get_deployment_metrics_latest(
 /// Enable or disable OTLP metric ingestion for a deployment.
 ///
 /// When `enabled=true`, seeds the default container alert rules for the
-/// deployment via [`temps_monitoring::seed_default_container_rules`] (idempotent).
+/// deployment via [`temps_alarms::seed_default_container_rules`] (idempotent).
 #[utoipa::path(
     patch,
     path = "/deployments/{id}/metrics/enable",
@@ -1360,8 +1377,7 @@ async fn toggle_deployment_metrics(
     assert_deployment_owned_by_caller(id, &auth, &state).await?;
 
     if request.enabled {
-        if let Err(e) = temps_monitoring::seed_default_container_rules(state.db.as_ref(), id).await
-        {
+        if let Err(e) = temps_alarms::seed_default_container_rules(state.db.as_ref(), id).await {
             error!(
                 deployment_id = id,
                 error = %e,
@@ -2041,6 +2057,39 @@ async fn list_node_alert_rules(
 
     let response: Vec<AlertRuleResponse> = rules.into_iter().map(AlertRuleResponse::from).collect();
     Ok((StatusCode::OK, Json(response)))
+}
+
+/// One monitoring alert rule of a node, as listed.
+#[utoipa::path(
+    get,
+    path = "/nodes/{id}/metrics/alert-rules/{rule_id}",
+    operation_id = "NodeMetricsGetAlertRule",
+    tag = "Metrics",
+    params(
+        ("id" = i32, Path, description = "Node ID (0 = control plane)"),
+        ("rule_id" = i32, Path, description = "Alert rule ID"),
+    ),
+    responses(
+        (status = 200, description = "The alert rule", body = AlertRuleResponse),
+        (status = 401, description = "Unauthorized"),
+        (status = 403, description = "Insufficient permissions"),
+        (status = 404, description = "Alert rule not found on this node"),
+        (status = 500, description = "Internal server error"),
+    ),
+    security(("bearer_auth" = []))
+)]
+async fn get_node_alert_rule(
+    RequireAuth(auth): RequireAuth,
+    State(state): State<Arc<AppState>>,
+    Path((id, rule_id)): Path<(i32, i32)>,
+) -> Result<Json<AlertRuleResponse>, Problem> {
+    // The same guard as listing a node's rules.
+    permission_guard!(auth, SettingsRead);
+    let rule = NodeAlertRuleService::new(state.db.clone())
+        .get(id, rule_id)
+        .await
+        .map_err(|e| log_and_convert(id, e))?;
+    Ok(Json(AlertRuleResponse::from(rule)))
 }
 
 /// Update a node-scoped monitoring alert rule.
@@ -2798,7 +2847,9 @@ pub fn configure_metrics_routes() -> Router<Arc<AppState>> {
         )
         .route(
             "/nodes/{id}/metrics/alert-rules/{rule_id}",
-            patch(update_node_alert_rule).delete(delete_node_alert_rule),
+            get(get_node_alert_rule)
+                .patch(update_node_alert_rule)
+                .delete(delete_node_alert_rule),
         )
 }
 
@@ -2828,6 +2879,7 @@ pub fn configure_metrics_routes() -> Router<Arc<AppState>> {
         get_cluster_metrics_latest,
         get_node_metrics_reporting,
         list_node_alert_rules,
+        get_node_alert_rule,
         create_node_alert_rule,
         update_node_alert_rule,
         delete_node_alert_rule,
@@ -2885,6 +2937,10 @@ mod tests {
         assert_eq!(layout.label_key, "datname");
         assert!(layout.metrics.contains(&layout.size_metric));
         assert!(layout.metrics.iter().all(|m| m.starts_with("pg.")));
+        // The UI needs the ratio's own volume to tell a stale ratio from a
+        // current one.
+        assert!(layout.metrics.contains(&"pg.cache_hit_ratio"));
+        assert!(layout.metrics.contains(&"pg.cache_blocks_accessed_15m"));
     }
 
     #[test]
@@ -2957,6 +3013,41 @@ mod tests {
             percentile: None,
             start_time: Some(start),
             end_time: Some(end),
+        }
+    }
+
+    /// Regression: `percentile` was documented as switching to a histogram
+    /// quantile, but every range endpoint ignored it and returned the plain
+    /// series. No histogram buckets are collected, so it is refused with the
+    /// reason, and no longer documented.
+    #[test]
+    fn a_percentile_is_refused_instead_of_silently_ignored() {
+        let start = Utc::now() - Duration::hours(1);
+        let query = MetricsRangeQuery {
+            percentile: Some(95.0),
+            ..range_query(start, Utc::now())
+        };
+        let problem = resolve_range_window(&query).expect_err("percentile is not supported");
+        assert_eq!(problem.status_code, StatusCode::BAD_REQUEST);
+        let body = serde_json::to_string(&problem.body).unwrap();
+        assert!(body.contains("percentile=95"), "{body}");
+        assert!(body.contains("node.cpu_percent"), "{body}");
+        assert!(body.contains("proxy.request_duration_p95_ms"), "{body}");
+
+        let spec = serde_json::to_string(&MetricsApiDoc::openapi()).unwrap();
+        assert!(
+            !spec.contains("\"percentile\""),
+            "percentile must not be documented on the range endpoints"
+        );
+        for path in [
+            "/external-services/{id}/metrics",
+            "/deployments/{id}/metrics",
+            "/nodes/{id}/metrics",
+        ] {
+            assert!(
+                spec.contains(&format!("\"{path}\"")),
+                "{path} missing from the spec"
+            );
         }
     }
 
@@ -3043,7 +3134,7 @@ mod tests {
 
     #[tokio::test]
     async fn alert_rule_creation_stops_at_the_per_service_limit() {
-        use temps_database::test_utils::{is_container_runtime_unavailable, TestDatabase};
+        use temps_test_utils::{is_container_runtime_unavailable, TestDatabase};
 
         let test_db = match TestDatabase::with_migrations().await {
             Ok(db) => db,
@@ -3108,7 +3199,7 @@ mod tests {
             .expect("fill to one slot below the cap");
         }
         let (seeded, custom) = tokio::join!(
-            temps_monitoring::seed_default_rules(db.as_ref(), a, "postgres"),
+            temps_alarms::seed_default_rules(db.as_ref(), a, "postgres"),
             insert_alert_rule_within_limit(
                 db.as_ref(),
                 a,
@@ -3118,15 +3209,15 @@ mod tests {
         );
         assert!(matches!(
             seeded,
-            Err(temps_monitoring::DefaultRuleSeedError::Capacity { .. })
+            Err(temps_alarms::DefaultRuleSeedError::Capacity { .. })
         ));
         assert!(custom.is_ok() || matches!(custom, Err(AlertRuleCreateError::LimitReached { .. })));
-        let error = temps_monitoring::seed_default_rules(db.as_ref(), a, "postgres")
+        let error = temps_alarms::seed_default_rules(db.as_ref(), a, "postgres")
             .await
             .expect_err("full custom-rule budget must report missing defaults");
         assert!(matches!(
             error,
-            temps_monitoring::DefaultRuleSeedError::Capacity { existing: 100, .. }
+            temps_alarms::DefaultRuleSeedError::Capacity { existing: 100, .. }
         ));
         use sea_orm::PaginatorTrait;
         assert_eq!(
@@ -3157,7 +3248,7 @@ mod tests {
                 .await
                 .unwrap();
         }
-        temps_monitoring::seed_default_rules(db.as_ref(), a, "postgres")
+        temps_alarms::seed_default_rules(db.as_ref(), a, "postgres")
             .await
             .expect("complete defaults fit after freeing capacity");
         let after_seed = monitoring_alert_rules::Entity::find()
@@ -3166,7 +3257,7 @@ mod tests {
             .await
             .unwrap();
         assert!(after_seed > 90 && after_seed <= 100);
-        temps_monitoring::seed_default_rules(db.as_ref(), a, "postgres")
+        temps_alarms::seed_default_rules(db.as_ref(), a, "postgres")
             .await
             .expect("idempotent retry");
         assert_eq!(
@@ -3703,5 +3794,136 @@ mod tests {
             deployment_visible_to_caller(42, None),
             "session users are not constrained by this fn — the checker is"
         );
+    }
+
+    mod node_alert_rule_reads {
+        use super::*;
+        use sea_orm::MockDatabase;
+        use tower::ServiceExt;
+
+        struct NoopAuditLogger;
+
+        #[async_trait::async_trait]
+        impl temps_core::AuditLogger for NoopAuditLogger {
+            async fn create_audit_log(
+                &self,
+                _operation: &dyn temps_core::AuditOperation,
+            ) -> temps_core::AuditResult<()> {
+                Ok(())
+            }
+        }
+
+        fn state(db: MockDatabase) -> Arc<AppState> {
+            let db = Arc::new(db.into_connection());
+            let encryption_service = Arc::new(temps_core::EncryptionService::new_from_password(
+                "node-alert-rule-read-test",
+            ));
+            let docker = Arc::new(
+                bollard::Docker::connect_with_local_defaults()
+                    .expect("Docker client configuration should be available"),
+            );
+            let manager = Arc::new(crate::services::ExternalServiceManager::new(
+                db.clone(),
+                encryption_service,
+                docker,
+                Arc::new(temps_dns::DnsRegistry::new(db.clone())),
+            ));
+            Arc::new(AppState {
+                external_service_manager: manager.clone(),
+                data_import_service: crate::handlers::types::test_support::data_import_service(
+                    manager.clone(),
+                    db.clone(),
+                ),
+                sensitive_action_authorizer:
+                    crate::handlers::types::test_support::allow_sensitive_actions(),
+                audit_service: Arc::new(NoopAuditLogger),
+                query_service: Arc::new(crate::QueryService::new(manager)),
+                health_monitor: None,
+                metrics_store: None,
+                worker_metrics_status: None,
+                db: db.clone(),
+                api_key_service: Arc::new(temps_auth::ApiKeyService::new(db)),
+                config_service: None,
+                telemetry: Arc::new(temps_core::NoopTelemetryReporter),
+                project_access_checker: None,
+                application_network_reconciler: None,
+                notification_service: Arc::new(crate::handlers::types::StaticNotificationService {
+                    destinations: Some(0),
+                }),
+            })
+        }
+
+        fn rule(id: i32, node_id: i32) -> monitoring_alert_rules::Model {
+            monitoring_alert_rules::Model {
+                id,
+                service_id: None,
+                deployment_id: None,
+                node_id: Some(node_id),
+                name: "High disk".to_string(),
+                metric_name: "node.disk_percent".to_string(),
+                threshold: 90.0,
+                comparator: ">".to_string(),
+                severity: "critical".to_string(),
+                for_duration_secs: 300,
+                enabled: true,
+                silenced_until: None,
+                breach_started_at: None,
+            }
+        }
+
+        async fn get(
+            state: Arc<AppState>,
+            auth: Option<temps_auth::AuthContext>,
+        ) -> (StatusCode, serde_json::Value) {
+            let mut request = axum::http::Request::builder()
+                .uri("/nodes/7/metrics/alert-rules/5")
+                .body(axum::body::Body::empty())
+                .expect("request");
+            if let Some(auth) = auth {
+                request.extensions_mut().insert(auth);
+            }
+            let response = configure_metrics_routes()
+                .with_state(state)
+                .oneshot(request)
+                .await
+                .expect("router answers");
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("body");
+            (status, serde_json::from_slice(&bytes).unwrap_or_default())
+        }
+
+        #[tokio::test]
+        async fn one_node_rule_needs_a_token_and_settings_read() {
+            let empty = || state(MockDatabase::new(sea_orm::DatabaseBackend::Postgres));
+            let (status, _) = get(empty(), None).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+            // A plain user cannot read platform settings; nothing is queried.
+            let (status, _) = get(empty(), Some(test_session_auth(temps_auth::Role::User))).await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+        }
+
+        #[tokio::test]
+        async fn one_node_rule_reads_back_or_is_a_404_naming_it() {
+            let found = state(
+                MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                    .append_query_results([vec![rule(5, 7)]]),
+            );
+            let (status, body) = get(found, Some(test_session_auth(temps_auth::Role::Admin))).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["id"], 5);
+            assert_eq!(body["metric_name"], "node.disk_percent");
+
+            let missing = state(
+                MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                    .append_query_results([Vec::<monitoring_alert_rules::Model>::new()]),
+            );
+            let (status, body) =
+                get(missing, Some(test_session_auth(temps_auth::Role::Admin))).await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+            let detail = body["detail"].as_str().unwrap_or_default();
+            assert!(detail.contains('5') && detail.contains('7'), "{detail}");
+        }
     }
 }

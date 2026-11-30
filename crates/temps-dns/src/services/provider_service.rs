@@ -26,10 +26,11 @@ use crate::errors::DnsError;
 use crate::providers::{
     AzureProvider, BunnyProvider, CloudflareCredentials, CloudflareProvider, DigitalOceanProvider,
     DnsProvider, DnsProviderType, GcpProvider, ManualDnsProvider, NamecheapProvider,
-    PebbleDnsProvider, ProviderCredentials, Route53Provider,
+    PebbleDnsProvider, PowerDnsProvider, ProviderCredentials, Route53Provider,
 };
 use crate::services::hostname_sync::{self, ConflictDecisions, HostnameModeResult};
-use temps_core::{AppSettings, PublicHostnameStrategy};
+use temps_config::AppSettings;
+use temps_core::PublicHostnameStrategy;
 
 /// Rows per `INSERT` when replacing generated-hostname record states.
 pub(crate) const GENERATED_RECORD_STATE_INSERT_BATCH: usize = 500;
@@ -257,6 +258,20 @@ impl DnsProviderService {
                 _ => {
                     return Err(DnsError::InvalidCredentials(
                         "Expected Azure credentials".to_string(),
+                    ))
+                }
+            },
+            DnsProviderType::PowerDns => match credentials {
+                ProviderCredentials::PowerDns(pdns_creds) => {
+                    let pdns_provider = PowerDnsProvider::new(pdns_creds.clone()).map_err(|e| {
+                        error!("Failed to create PowerDNS provider for testing: {}", e);
+                        e
+                    })?;
+                    Box::new(pdns_provider)
+                }
+                _ => {
+                    return Err(DnsError::InvalidCredentials(
+                        "Expected PowerDNS credentials".to_string(),
                     ))
                 }
             },
@@ -666,6 +681,21 @@ impl DnsProviderService {
                     }
                     _ => Err(DnsError::InvalidCredentials(
                         "Expected Azure credentials".to_string(),
+                    )),
+                }
+            }
+            DnsProviderType::PowerDns => {
+                let credentials: ProviderCredentials = serde_json::from_str(&credentials_json)?;
+                match credentials {
+                    ProviderCredentials::PowerDns(pdns_creds) => {
+                        let pdns_provider = PowerDnsProvider::new(pdns_creds).map_err(|e| {
+                            error!("Failed to create PowerDNS provider: {}", e);
+                            e
+                        })?;
+                        Ok(Box::new(pdns_provider))
+                    }
+                    _ => Err(DnsError::InvalidCredentials(
+                        "Expected PowerDNS credentials".to_string(),
                     )),
                 }
             }
@@ -2882,7 +2912,7 @@ mod upstream_tests {
 
     #[tokio::test]
     async fn hostname_mode_changes_fail_fast_while_a_zone_operation_runs() {
-        let test_db = match temps_database::test_utils::TestDatabase::with_migrations().await {
+        let test_db = match temps_test_utils::TestDatabase::with_migrations().await {
             Ok(db) => db,
             Err(error) => {
                 eprintln!(

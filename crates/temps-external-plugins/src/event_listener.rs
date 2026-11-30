@@ -8,20 +8,51 @@
 //! subscribe to the broadcast `JobQueue`, map `Job` variants to `PluginEvent`
 //! structs, and POST them to each plugin's `/_events` endpoint.
 
-use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::Body;
 use hyper::Request;
 use hyper_util::rt::TokioIo;
-use temps_core::external_plugin::{PluginEvent, PluginManifest, PLUGIN_EVENTS_PATH};
 use temps_core::{Job, JobQueue};
-use tokio::net::UnixStream;
+use temps_plugin_protocol::{PluginEvent, PluginManifest, PLUGIN_EVENTS_PATH};
 use tokio::sync::{watch, RwLock};
 use tokio::task::JoinHandle;
 use tracing::{debug, error, info, warn};
 
+use crate::endpoint::PluginEndpoint;
 use crate::manager::ExternalPluginManager;
+
+/// How long a plugin has to answer an event sent to it over HTTP.
+const EVENT_DELIVERY_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Why an event sent over HTTP did not reach a plugin.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum EventDeliveryError {
+    #[error("Plugin at {endpoint} did not answer event {event_type} within {deadline_ms} ms")]
+    TimedOut {
+        endpoint: String,
+        event_type: String,
+        deadline_ms: u128,
+    },
+    #[error("Event {event_type} was not delivered to the plugin at {endpoint}: {reason}")]
+    NotDelivered {
+        endpoint: String,
+        event_type: String,
+        reason: String,
+    },
+}
+
+/// A plugin an event is for, and the actor that was granted it.
+///
+/// The actor is what the grant was checked against. A plugin removed while
+/// the event waits, with another added under its name, is a different actor
+/// and gets nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct EventTarget {
+    pub(crate) plugin: String,
+    pub(crate) actor: String,
+}
 
 /// Listener that subscribes to the platform job queue and delivers events
 /// to external plugins that declared event subscriptions in their manifest.
@@ -31,13 +62,6 @@ pub struct PluginEventListener {
     /// Cancellation signal: send `true` to stop the listener loop immediately.
     stop_tx: watch::Sender<bool>,
     task_handle: Arc<RwLock<Option<JoinHandle<()>>>>,
-}
-
-/// A resolved plugin target: the info needed to deliver an event.
-struct PluginTarget {
-    name: String,
-    socket_path: PathBuf,
-    auth_secret: String,
 }
 
 impl PluginEventListener {
@@ -251,8 +275,11 @@ impl PluginEventListener {
     /// Prefers the WebSocket channel for delivery (lower latency, already
     /// connected).  Falls back to `POST /_events` over HTTP if the channel
     /// is unavailable or dead.
-    async fn deliver_to_plugins(manager: &ExternalPluginManager, event: &PluginEvent) {
-        let targets = Self::resolve_targets(manager, &event.event_type).await;
+    pub(crate) async fn deliver_to_plugins(
+        manager: &Arc<ExternalPluginManager>,
+        event: &PluginEvent,
+    ) {
+        let targets = Self::resolve_targets(manager, event).await;
 
         if targets.is_empty() {
             debug!(
@@ -264,73 +291,185 @@ impl PluginEventListener {
 
         for target in &targets {
             // Try the WebSocket channel first (faster, already connected)
-            if manager.send_event_via_channel(&target.name, event).await {
+            if manager
+                .send_event_via_channel(&target.plugin, &target.actor, event)
+                .await
+            {
                 debug!(
-                    plugin = %target.name,
+                    plugin = %target.plugin,
                     event_type = %event.event_type,
                     event_id = %event.id,
                     "Event delivered to plugin via channel"
                 );
                 continue;
             }
+            Self::deliver_over_http(manager, target, event).await;
+        }
+    }
 
-            // Fall back to HTTP POST /_events
-            if let Err(e) =
-                Self::deliver_event(&target.socket_path, &target.auth_secret, event).await
-            {
-                warn!(
-                    plugin = %target.name,
-                    event_type = %event.event_type,
-                    event_id = %event.id,
-                    "Failed to deliver event to plugin: {}", e
-                );
-            } else {
+    /// Deliver `event` to a plugin with `POST /_events`, when its channel
+    /// did not take it. Returns whether the plugin answered.
+    ///
+    /// Where to send it and the secret that signs it are read now, together,
+    /// not when the event's subscribers were listed: a plugin that was
+    /// disabled or removed while earlier subscribers were served gets
+    /// nothing, and an update approved meanwhile cannot have its secret sent
+    /// to the build it replaced. Nor does a plugin added meanwhile under the
+    /// name of a removed one get an event the removed one was allowed.
+    ///
+    /// The plugin has [`EVENT_DELIVERY_TIMEOUT`] to answer. The events of
+    /// every plugin are sent from one task, one after another, so a plugin
+    /// that takes the connection and never answers would otherwise hold up
+    /// the events of all the others, and the listener's shutdown with them.
+    pub(crate) async fn deliver_over_http(
+        manager: &Arc<ExternalPluginManager>,
+        target: &EventTarget,
+        event: &PluginEvent,
+    ) -> bool {
+        let plugin = target.plugin.as_str();
+        let Some((endpoint, auth_secret)) = manager.event_address_for(plugin, &target.actor).await
+        else {
+            debug!(
+                plugin = %plugin,
+                event_type = %event.event_type,
+                event_id = %event.id,
+                "Event not delivered: the plugin it was for is no longer attached"
+            );
+            return false;
+        };
+        match Self::deliver_event_within(&endpoint, &auth_secret, event, EVENT_DELIVERY_TIMEOUT)
+            .await
+        {
+            Ok(()) => {
                 debug!(
-                    plugin = %target.name,
+                    plugin = %plugin,
                     event_type = %event.event_type,
                     event_id = %event.id,
                     "Event delivered to plugin via HTTP fallback"
                 );
+                true
+            }
+            Err(e) => {
+                warn!(
+                    plugin = %plugin,
+                    event_type = %event.event_type,
+                    event_id = %event.id,
+                    "Failed to deliver event to plugin: {}", e
+                );
+                false
             }
         }
     }
 
-    /// Resolve which plugins subscribe to a given event type and gather
-    /// their socket paths.
-    async fn resolve_targets(
-        manager: &ExternalPluginManager,
-        event_type: &str,
-    ) -> Vec<PluginTarget> {
+    /// The running plugins that subscribe to an event's type and are granted
+    /// events, each with the actor that was granted. Where each one answers
+    /// is read when the event is sent to it, not here.
+    pub(crate) async fn resolve_targets(
+        manager: &Arc<ExternalPluginManager>,
+        event: &PluginEvent,
+    ) -> Vec<EventTarget> {
+        let event_type = event.event_type.as_str();
         let manifests = manager.manifests().await;
         let mut targets = Vec::new();
 
         for manifest in manifests {
             if Self::manifest_subscribes_to(&manifest, event_type) {
-                if !manager.event_delivery_allowed(&manifest.name).await {
-                    warn!(plugin = %manifest.name, event_type = %event_type, "Plugin event delivery denied by current host grant");
+                // A plugin whose service stopped for being idle is started
+                // for the event instead of missing it. That can take as long
+                // as the service takes to start, so it happens off this loop;
+                // other plugins get the event without waiting for it.
+                if !manager.is_running(&manifest.name).await {
+                    if manager.stopped_service_takes_events(&manifest.name).await {
+                        // A bounded number wait; see
+                        // `MAX_EVENTS_WAITING_FOR_START`.
+                        match manager.event_wait_slot() {
+                            Some(slot) => {
+                                let delivery = Self::deliver_after_start(
+                                    manager.clone(),
+                                    manifest.name.clone(),
+                                    event.clone(),
+                                );
+                                tokio::spawn(async move {
+                                    let _slot = slot;
+                                    delivery.await;
+                                });
+                            }
+                            None => warn!(
+                                plugin = %manifest.name,
+                                event_type = %event_type,
+                                event_id = %event.id,
+                                "Event dropped: too many events already wait for plugins to be started"
+                            ),
+                        }
+                    }
                     continue;
                 }
-                if let (Some(socket_path), Some(auth_secret)) = (
-                    manager.socket_path_for(&manifest.name).await,
-                    manager.auth_secret_for(&manifest.name).await,
-                ) {
-                    targets.push(PluginTarget {
-                        name: manifest.name.clone(),
-                        socket_path,
-                        auth_secret,
-                    });
-                }
+                let Some(actor) = manager.event_recipient(&manifest.name, event_type).await else {
+                    warn!(plugin = %manifest.name, event_type = %event_type, "Plugin event delivery denied by current host grant");
+                    continue;
+                };
+                targets.push(EventTarget {
+                    plugin: manifest.name.clone(),
+                    actor,
+                });
             }
         }
 
         targets
     }
 
+    /// Start a plugin whose service is stopped for being idle, then deliver
+    /// `event` to it. Returns whether the event was delivered.
+    ///
+    /// An event that cannot be delivered is dropped with a warning naming the
+    /// plugin and the reason. A start that just failed is not repeated for
+    /// every event of a burst: the manager refuses again at once for a short
+    /// while, so these tasks end quickly instead of piling up.
+    pub(crate) async fn deliver_after_start(
+        manager: Arc<ExternalPluginManager>,
+        plugin: String,
+        event: PluginEvent,
+    ) -> bool {
+        if let Err(reason) = manager.revive_service(&plugin).await {
+            warn!(
+                plugin = %plugin,
+                event_type = %event.event_type,
+                event_id = %event.id,
+                reason = %reason,
+                "Event dropped: the plugin's service could not be started for it"
+            );
+            return false;
+        }
+        let Some(actor) = manager.event_recipient(&plugin, &event.event_type).await else {
+            warn!(plugin = %plugin, event_type = %event.event_type, "Plugin event delivery denied by current host grant");
+            return false;
+        };
+        let delivered = manager
+            .send_event_via_channel(&plugin, &actor, &event)
+            .await;
+        if delivered {
+            debug!(
+                plugin = %plugin,
+                event_type = %event.event_type,
+                event_id = %event.id,
+                "Event delivered to a plugin that was started for it"
+            );
+        } else {
+            warn!(
+                plugin = %plugin,
+                event_type = %event.event_type,
+                event_id = %event.id,
+                "Event dropped: the plugin stopped again before it could be delivered"
+            );
+        }
+        delivered
+    }
+
     /// Check whether a plugin manifest subscribes to a given event type.
     ///
     /// Supports exact match (e.g., "deployment.succeeded") and wildcard
     /// prefixes (e.g., "deployment.*" matches all deployment events).
-    fn manifest_subscribes_to(manifest: &PluginManifest, event_type: &str) -> bool {
+    pub(crate) fn manifest_subscribes_to(manifest: &PluginManifest, event_type: &str) -> bool {
         for subscribed in &manifest.events {
             if subscribed == event_type {
                 return true;
@@ -351,22 +490,44 @@ impl PluginEventListener {
         false
     }
 
-    /// POST a `PluginEvent` to a plugin's `/_events` endpoint over Unix socket.
+    /// POST a `PluginEvent` to a plugin's `/_events` endpoint, giving up
+    /// when it has not answered within `deadline`.
+    async fn deliver_event_within(
+        endpoint: &PluginEndpoint,
+        auth_secret: &str,
+        event: &PluginEvent,
+        deadline: Duration,
+    ) -> Result<(), EventDeliveryError> {
+        match tokio::time::timeout(deadline, Self::deliver_event(endpoint, auth_secret, event))
+            .await
+        {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(reason)) => Err(EventDeliveryError::NotDelivered {
+                endpoint: endpoint.to_string(),
+                event_type: event.event_type.clone(),
+                reason,
+            }),
+            Err(_) => Err(EventDeliveryError::TimedOut {
+                endpoint: endpoint.to_string(),
+                event_type: event.event_type.clone(),
+                deadline_ms: deadline.as_millis(),
+            }),
+        }
+    }
+
+    /// POST a `PluginEvent` to a plugin's `/_events` endpoint.
     async fn deliver_event(
-        socket_path: &PathBuf,
+        endpoint: &PluginEndpoint,
         auth_secret: &str,
         event: &PluginEvent,
     ) -> Result<(), String> {
         let body =
             serde_json::to_vec(event).map_err(|e| format!("Failed to serialize event: {}", e))?;
 
-        let stream = UnixStream::connect(socket_path).await.map_err(|e| {
-            format!(
-                "Cannot connect to plugin socket {}: {}",
-                socket_path.display(),
-                e
-            )
-        })?;
+        let stream = endpoint
+            .connect()
+            .await
+            .map_err(|e| format!("Cannot connect to plugin {}: {}", endpoint, e))?;
 
         let io = TokioIo::new(stream);
 
@@ -384,11 +545,8 @@ impl PluginEventListener {
             .method(hyper::Method::POST)
             .uri(PLUGIN_EVENTS_PATH)
             .header(hyper::header::CONTENT_TYPE, "application/json")
-            .header(hyper::header::HOST, "localhost")
-            .header(
-                temps_core::external_plugin::headers::AUTH_SIGNATURE,
-                auth_secret,
-            )
+            .header(hyper::header::HOST, endpoint.host_header())
+            .header(temps_plugin_protocol::headers::AUTH_SIGNATURE, auth_secret)
             .header("x-temps-request-id", uuid::Uuid::new_v4().to_string())
             .body(Body::from(body))
             .map_err(|e| format!("Failed to build request: {}", e))?;
@@ -430,7 +588,55 @@ impl Drop for PluginEventListener {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use temps_core::external_plugin::PluginManifest;
+    use temps_plugin_protocol::PluginManifest;
+
+    #[tokio::test]
+    async fn a_plugin_that_never_answers_an_event_is_given_up_on() {
+        // A service that takes the connection and then says nothing, as one
+        // does whose event handling is stuck.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("address");
+        let silent = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
+            }
+        });
+        let endpoint = PluginEndpoint::Tcp(address.to_string());
+        let event = PluginEvent {
+            id: "event-1".to_string(),
+            event_type: "deployment.succeeded".to_string(),
+            timestamp: chrono::Utc::now(),
+            project_id: Some(1),
+            data: serde_json::json!({}),
+        };
+
+        let started = std::time::Instant::now();
+        let error = PluginEventListener::deliver_event_within(
+            &endpoint,
+            "secret",
+            &event,
+            Duration::from_millis(200),
+        )
+        .await
+        .expect_err("a silent plugin is not waited for");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(
+            matches!(
+                &error,
+                EventDeliveryError::TimedOut { event_type, deadline_ms: 200, .. }
+                    if event_type == "deployment.succeeded"
+            ),
+            "{error}"
+        );
+        silent.abort();
+    }
 
     #[test]
     fn test_manifest_subscribes_to_exact_match() {

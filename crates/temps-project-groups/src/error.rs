@@ -22,6 +22,27 @@ pub enum ProjectGroupError {
     #[error("Project group slug '{slug}' is already taken")]
     SlugConflict { slug: String },
 
+    /// A project belongs to at most one group. Placing one that is already in
+    /// another group moves it only when the caller asks (`move=true`), since
+    /// the move drops that group's routes and variables for it.
+    #[error(
+        "Project {project_id} already belongs to project group {group_id} ('{group_name}'); \
+         remove it from that group first, or pass move=true to move it"
+    )]
+    AlreadyInGroup {
+        project_id: i32,
+        group_id: i32,
+        group_name: String,
+    },
+
+    /// A group variable scoped to an environment no member project has.
+    #[error("No project in project group {group_id} has an environment '{slug}'; {available}")]
+    UnknownEnvironmentSlug {
+        group_id: i32,
+        slug: String,
+        available: String,
+    },
+
     #[error("Validation error: {message}")]
     Validation { message: String },
 
@@ -33,6 +54,17 @@ pub enum ProjectGroupError {
         group_id: i32,
         key: String,
         scope: String,
+    },
+
+    /// Secret group variables are write-only, like project secrets.
+    #[error(
+        "Variable '{key}' ({var_id}) of project group {group_id} is secret; secret values are \
+         write-only and cannot be revealed. Replace the value to rotate it"
+    )]
+    SecretNotRevealable {
+        group_id: i32,
+        var_id: i32,
+        key: String,
     },
 
     #[error("Could not encrypt or decrypt variable '{key}' of project group {group_id}: {reason}")]
@@ -151,6 +183,22 @@ pub enum ProjectGroupError {
         project_ids: Vec<i32>,
     },
 
+    /// Projects joined the group while a placement was being authorized, and
+    /// checking the caller's access to them failed (the access lookup itself
+    /// errored, it did not deny). Nothing was changed. Like
+    /// [`Self::MembersChanged`], the message counts the projects without
+    /// naming them.
+    #[error(
+        "Could not check access to {} project(s) that joined project group {group_id} while \
+         this request was being authorized ({reason}); retry the request",
+        .project_ids.len()
+    )]
+    LateMemberCheckFailed {
+        group_id: i32,
+        project_ids: Vec<i32>,
+        reason: String,
+    },
+
     /// The group's repository was changed while a project was being pointed
     /// at the one it had when the request started, so the project would have
     /// been left following a repository the group no longer has.
@@ -254,6 +302,18 @@ impl From<ProjectGroupError> for Problem {
                 .with_title("Slug Already Taken")
                 .with_detail(error.to_string()),
 
+            ProjectGroupError::AlreadyInGroup { .. } => problemdetails::new(StatusCode::CONFLICT)
+                .with_type("https://temps.sh/probs/project-already-in-group")
+                .with_title("Project Already In A Group")
+                .with_detail(error.to_string()),
+
+            ProjectGroupError::UnknownEnvironmentSlug { .. } => {
+                problemdetails::new(StatusCode::BAD_REQUEST)
+                    .with_type("https://temps.sh/probs/unknown-environment-slug")
+                    .with_title("Unknown Environment")
+                    .with_detail(error.to_string())
+            }
+
             ProjectGroupError::RouteConflict { .. } => problemdetails::new(StatusCode::CONFLICT)
                 .with_title("Route Already Exists")
                 .with_detail(error.to_string()),
@@ -271,6 +331,22 @@ impl From<ProjectGroupError> for Problem {
             ProjectGroupError::MembersChanged { .. } => problemdetails::new(StatusCode::CONFLICT)
                 .with_title("Group Members Changed")
                 .with_detail(error.to_string()),
+
+            ProjectGroupError::LateMemberCheckFailed {
+                group_id,
+                ref project_ids,
+                ref reason,
+            } => {
+                tracing::error!(
+                    group_id,
+                    ?project_ids,
+                    reason = %reason,
+                    "project groups: re-checking access to late group members failed"
+                );
+                problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
+                    .with_title("Project Access Check Failed")
+                    .with_detail(error.to_string())
+            }
 
             ProjectGroupError::RepositoryFollowersChanged { .. } => {
                 problemdetails::new(StatusCode::CONFLICT)
@@ -308,6 +384,13 @@ impl From<ProjectGroupError> for Problem {
                 problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
                     .with_title("Internal Server Error")
                     .with_detail("A database error occurred; check server logs for details")
+            }
+
+            ProjectGroupError::SecretNotRevealable { .. } => {
+                problemdetails::new(StatusCode::FORBIDDEN)
+                    .with_type("https://temps.sh/probs/secret-write-only")
+                    .with_title("Secret Variable Is Write-Only")
+                    .with_detail(error.to_string())
             }
 
             ProjectGroupError::Encryption { .. } | ProjectGroupError::Internal { .. } => {
@@ -351,6 +434,25 @@ mod tests {
         assert!(message.contains("project group 7"), "got {message}");
         assert!(!message.contains("41") && !message.contains("42"));
         assert_eq!(Problem::from(error).status_code, StatusCode::CONFLICT);
+    }
+
+    /// A lookup that failed is not a denial: it is a 500 the caller can
+    /// retry, never the 409 a real lack of access to a late member gives.
+    #[test]
+    fn a_failed_late_member_check_is_a_server_error_that_counts_but_does_not_name_them() {
+        let error = ProjectGroupError::LateMemberCheckFailed {
+            group_id: 7,
+            project_ids: vec![41, 42],
+            reason: "the access lookup returned 500".to_string(),
+        };
+        let message = error.to_string();
+        assert!(message.contains("2 project(s)"), "got {message}");
+        assert!(message.contains("project group 7"), "got {message}");
+        assert!(!message.contains("41") && !message.contains("42"));
+        assert_eq!(
+            Problem::from(error).status_code,
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
     }
 
     #[test]

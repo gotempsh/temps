@@ -4,46 +4,69 @@
 
 Apply [the CLI runtime and safety contract](../cli-runtime.md) before executing a command. Runtime `--help` is authoritative.
 
+## Contents
+
+- [`plugin add`](#plugin-add)
+- [`plugin grants`](#plugin-grants)
+- [`plugin services`](#plugin-services)
+- [`plugin reserve-service`](#plugin-reserve-service)
+- [`plugin release-service`](#plugin-release-service)
+- [`plugin add-service`](#plugin-add-service)
+- [`plugin remove`](#plugin-remove)
+- [`plugin update`](#plugin-update)
+- [`plugin approve-update`](#plugin-approve-update)
+- [`plugin disable`](#plugin-disable)
+- [`plugin enable`](#plugin-enable)
+- [`plugin limits`](#plugin-limits)
+- [`plugin dev`](#plugin-dev)
+- [`plugin init`](#plugin-init)
+- [`plugin build`](#plugin-build)
+- [`plugin publish`](#plugin-publish)
+- [`plugin api`](#plugin-api)
+
 ## `plugin`
 
-Create, install, update and build TypeScript plugins
+Add a plugin from its image, approve its updates and manage its permissions; create TypeScript plugins
 
 **Subcommands:**
 
-- `install` - Install a GitHub TypeScript plugin on the configured Temps server; the server uses its host Git credentials and Docker
-- `update` - Rebuild an installed GitHub plugin from its stored source; keep the current plugin if the update fails
+- `add` - Deploy a plugin's image as a service and add it as a plugin, in one step; for a plugin that is already added, deploy the image as an update that waits for approval. The image comes from a registry (--image), from your Docker (--local-image) or from a Dockerfile built here (--build)
 - `grants` - Inspect or replace a plugin's host API permissions and AI limits
+- `services` - List the plugins, the service each runs as and whether it is running; also lists plugins that no longer run, with the reason
+- `reserve-service` - Set a service aside for a plugin before its image is first deployed, so the service's deployment token opens nothing from the plugin's first start on; temps plugin add does this itself
+- `release-service` - Give back a service that was set aside for a plugin and did not become one, for example after its image failed to deploy; its deployment tokens work again. A service that runs a plugin is given back with temps plugin remove
+- `add-service` - Make a deployed service a plugin; it starts with no permissions
+- `remove` - Remove a plugin and revoke its permissions; its service and the files it stored are kept
+- `update` - Show the build a plugin is pinned to and the update that waits for approval, with what it asks for
+- `approve-update` - Approve the update of a plugin that waits; an update is never applied without this, and it allows no new permissions
+- `disable` - Cut a plugin off from Temps at once: no requests, no events, no calls from it; its service, permissions and approved build are kept
+- `enable` - Let a disabled plugin connect again, with the permissions it had
+- `limits` - Show the memory and CPU a plugin's container is limited to: the limits of its service
 - `dev` - Run a plugin with a local simulated host, UI preview, and events (no Temps server)
 - `init` - Create a TypeScript plugin project
 - `build` - Build every platform selected in package.json; --all selects all six supported targets
 - `publish` - Build, publish native npm packages, verify ownership and submit for review; resumes interrupted releases
+- `api` - Api commands
 
-### `plugin install`
+### `plugin add`
 
-Install a GitHub TypeScript plugin on the configured Temps server; the server uses its host Git credentials and Docker
-
-**Options:**
-
-| Flag | Description | Default | Required |
-|------|-------------|---------|----------|
-| `--path <path>` | Plugin subdirectory containing package.json and bun.lock (default: repository root) | - | No |
-| `--name <name>` | Advanced: require this plugin name (otherwise auto-detected) | - | No |
-| `--ref <ref>` | Advanced: branch, tag, or commit (otherwise repository default branch) | - | No |
-| `-y, --yes` | Trust the repository and allow installation without prompting | - | No |
-| `--grant <permissions...>` | Explicitly approve declared host permissions (default: none); e.g. ai_generate projects_read | - | No |
-| `--ai-daily-calls <count>` | Maximum AI attempts per day (0 pauses usage; default: 100) | - | No |
-| `--ai-max-tokens <count>` | Maximum output tokens per AI call (1–4096; default: 1024) | - | No |
-
-### `plugin update`
-
-Rebuild an installed GitHub plugin from its stored source; keep the current plugin if the update fails
+Deploy a plugin's image as a service and add it as a plugin, in one step; for a plugin that is already added, deploy the image as an update that waits for approval. The image comes from a registry (--image), from your Docker (--local-image) or from a Dockerfile built here (--build)
 
 **Options:**
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--ref <ref>` | Use a different branch, tag, or commit | - | No |
-| `-y, --yes` | Trust the update without prompting | - | No |
+| `--image <image>` | Image of the plugin in a registry the server pulls from, by digest or tag (e.g. registry.example.com/acme/reports:1.2.0) | - | No |
+| `--local-image <image>` | Image of the plugin in your Docker; it is uploaded to the server, no registry needed | - | No |
+| `--build` | Build the plugin's Dockerfile here, then upload the image to the server | - | No |
+| `--dockerfile <path>` | Dockerfile that --build builds (default: Dockerfile in the context) | - | No |
+| `--context <path>` | Directory that --build builds from (default: the current directory) | - | No |
+| `-p, --project <project>` | Slug or id of an existing service to deploy the image to; without it a new service is created | - | No |
+| `--name <name>` | Name of the service to create (default: taken from the image, or from the directory that is built) | - | No |
+| `-e, --environment <env>` | Environment name | `production` | No |
+| `--port <port>` | Port the plugin listens on, for a service that is created | `8080` | No |
+| `--health-check-path <path>` | Path the deployment is checked on; a plugin answers /health unless its manifest says otherwise | `/health` | No |
+| `--timeout <seconds>` | Seconds to wait for the deployment to be live | `300` | No |
 
 ### `plugin grants`
 
@@ -51,16 +74,20 @@ Inspect or replace a plugin's host API permissions and AI limits
 
 **Subcommands:**
 
-- `get` - Show current grants, actor identity, and AI availability
+- `get` - Show what a plugin asks for, what it is allowed, and what it can reach
 - `set` - Replace all host grants; --clear revokes all permissions immediately
 
 #### `plugin grants get`
 
-Show current grants, actor identity, and AI availability
+Show what a plugin asks for, what it is allowed, and what it can reach
+
+**Usage:** `plugin grants get <name>`
 
 #### `plugin grants set`
 
 Replace all host grants; --clear revokes all permissions immediately
+
+**Usage:** `plugin grants set <name> [options]`
 
 **Options:**
 
@@ -69,11 +96,107 @@ Replace all host grants; --clear revokes all permissions immediately
 | `--grant <permissions...>` | Complete list of permissions to grant | - | No |
 | `--ai-daily-calls <count>` | Daily AI call limit (0–10000) | - | No |
 | `--ai-max-tokens <count>` | Maximum AI output tokens per call (1–4096) | - | No |
+| `--write <areas...>` | With api_write: what may change (projects, environments, deployments). Omitted: nothing | - | No |
+| `--write-project <ids...>` | With api_write: the only services that may change. Omitted: every service | - | No |
 | `--clear` | Revoke all host permissions | - | No |
+
+### `plugin services`
+
+List the plugins, the service each runs as and whether it is running; also lists plugins that no longer run, with the reason
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--page <page>` | Page of the list to show (default: 1) | - | No |
+| `--page-size <size>` | Plugins per page, at most 100 (default: 20) | - | No |
+| `--name <name>` | Only the plugin with this name | - | No |
+
+### `plugin reserve-service`
+
+Set a service aside for a plugin before its image is first deployed, so the service's deployment token opens nothing from the plugin's first start on; temps plugin add does this itself
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--project <id>` | Id of the service the plugin will run as | - | Yes |
+
+### `plugin release-service`
+
+Give back a service that was set aside for a plugin and did not become one, for example after its image failed to deploy; its deployment tokens work again. A service that runs a plugin is given back with temps plugin remove
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--project <id>` | Id of the service to give back | - | Yes |
+
+### `plugin add-service`
+
+Make a deployed service a plugin; it starts with no permissions
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--project <id>` | Id of the service the plugin runs as | - | Yes |
+| `--environment <id>` | Id of the environment whose deployment is the plugin | - | Yes |
+
+### `plugin remove`
+
+Remove a plugin and revoke its permissions; its service and the files it stored are kept
+
+**Usage:** `plugin remove <name>`
+
+### `plugin update`
+
+Show the build a plugin is pinned to and the update that waits for approval, with what it asks for
+
+**Usage:** `plugin update <name> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output as JSON | - | No |
+
+### `plugin approve-update`
+
+Approve the update of a plugin that waits; an update is never applied without this, and it allows no new permissions
+
+**Usage:** `plugin approve-update <name> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--deployment <id>` | Id of the deployment you reviewed, as shown by temps plugin update | - | Yes |
+| `--review <review>` | The review you were shown by temps plugin update: it names the build and what it asks for | - | Yes |
+
+### `plugin disable`
+
+Cut a plugin off from Temps at once: no requests, no events, no calls from it; its service, permissions and approved build are kept
+
+**Usage:** `plugin disable <name>`
+
+### `plugin enable`
+
+Let a disabled plugin connect again, with the permissions it had
+
+**Usage:** `plugin enable <name>`
+
+### `plugin limits`
+
+Show the memory and CPU a plugin's container is limited to: the limits of its service
+
+**Usage:** `plugin limits <name>`
 
 ### `plugin dev`
 
 Run a plugin with a local simulated host, UI preview, and events (no Temps server)
+
+**Usage:** `plugin dev [binary] [args...] [options]`
 
 **Options:**
 
@@ -126,6 +249,8 @@ Show the last 200 redacted simulator records
 
 Deliver an event; sent does not mean handler completed
 
+**Usage:** `plugin dev emit [type] [options]`
+
 **Options:**
 
 | Flag | Description | Default | Required |
@@ -166,6 +291,8 @@ Replace all grants or revoke all with --clear
 
 Create a TypeScript plugin project
 
+**Usage:** `plugin init <directory> [options]`
+
 **Options:**
 
 | Flag | Description | Default | Required |
@@ -191,3 +318,78 @@ Build, publish native npm packages, verify ownership and submit for review; resu
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-y, --yes` | Confirm public npm publication non-interactively | - | No |
+
+### `plugin api`
+
+Api commands
+
+**Subcommands:**
+
+- `list-chat-watches` - List chat plugin watches
+- `change-chat-watch` - Change chat plugin watch
+- `get-ai-tools` - Get plugin ai tools
+- `put-ai-tools` - Put plugin ai tools
+
+#### `plugin api list-chat-watches`
+
+List chat plugin watches
+
+**Usage:** `plugin api list-chat-watches <chat> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+#### `plugin api change-chat-watch`
+
+Change chat plugin watch
+
+**Usage:** `plugin api change-chat-watch <chat> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--action <value>` | Body field action (one of: create, pause, resume, remove) [required] | - | No |
+| `--digest <value>` | Body field digest | - | No |
+| `--mode <value>` | Body field mode (one of: notify, wake) | - | No |
+| `--plugin <value>` | Body field plugin | - | No |
+| `--source <value>` | Body field source | - | No |
+| `--subject <value>` | Body field subject | - | No |
+| `--where <json>` | Body field where (JSON) | - | No |
+| `--id <value>` | Body field id | - | No |
+| `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
+| `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
+| `--json` | Output in JSON format | - | No |
+
+#### `plugin api get-ai-tools`
+
+Get plugin ai tools
+
+**Usage:** `plugin api get-ai-tools <name> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+#### `plugin api put-ai-tools`
+
+Put plugin ai tools
+
+**Usage:** `plugin api put-ai-tools <name> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--actor-id <value>` | Current actor_id returned by GET; replacing the installation requires fresh consent [required] | - | No |
+| `--enabled` | Body field enabled [required] | - | No |
+| `--no-enabled` | Set enabled to false | - | No |
+| `--installation-revision <value>` | Binary revision returned by GET; a changed binary requires fresh consent [required] | - | No |
+| `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
+| `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
+| `--json` | Output in JSON format | - | No |
