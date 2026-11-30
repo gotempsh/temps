@@ -63,8 +63,9 @@ describe('logs project-search', () => {
     const out = `${run.stdout}\n${run.stderr}`
     expect(out).toContain('--cursor eyJ0cyI6MX0')
     expect(out).toContain('More lines match')
-    // The cursor does not pin the window, so the hint says to repeat it.
-    expect(out).toContain('Repeat the same --start-time and --end-time')
+    // The cursor keeps its window; the hint asks only for the same filters.
+    expect(out).toContain('and the same filters')
+    expect(out).not.toContain('Repeat the same --start-time')
     // The lines themselves are readable, not a single JSON blob.
     expect(out).toContain('disk nearly full')
     expect(out).not.toContain('"container_id"')
