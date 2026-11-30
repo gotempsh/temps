@@ -28,6 +28,8 @@ import {
 
 interface SecretResponse {
   id: number
+  /** Project the secret is scoped to; null or absent means instance-wide. */
+  project_id?: number | null
   name: string
   secret_type: 'env' | 'file'
   value: string // always masked server-side
@@ -297,8 +299,9 @@ async function listAction(options: ListOptions): Promise<void> {
       secret.secret_type === 'file'
         ? colors.info('file')
         : colors.warning('env')
+    const scope = secret.project_id == null ? 'instance-wide' : `project ${secret.project_id}`
     console.log(
-      `  ${colors.primary(secret.name)} [${typeBadge}]`,
+      `  ${colors.primary(secret.name)} [${typeBadge}] ${colors.muted(scope)}`,
     )
     if (secret.description) {
       console.log(`    ${colors.muted(secret.description)}`)
@@ -380,18 +383,30 @@ async function updateAction(options: UpdateOptions & { name: string }): Promise<
   await requireAuth()
   await setupClient()
 
+  const projectId = await secretProjectId(options.project)
+
   const current = await withSpinner('Fetching current secret...', async () => {
     const { data, error } = await client.get({ url: '/settings/secrets' })
     if (error) throw new Error(getErrorMessage(error))
     const list = data as ListResponse
-    const found = list.items.find((s) => s.name === options.name)
-    if (!found) throw new Error(`Secret '${options.name}' not found`)
+    // The list holds every scope. Match only the requested one, as create
+    // and delete do with --project.
+    const sameName = list.items.filter((s) => s.name === options.name)
+    const found = sameName.find((s) => (s.project_id ?? null) === (projectId ?? null))
+    if (!found) {
+      const scope = projectId === undefined ? 'instance-wide' : `project ${projectId}`
+      // None of these is in the requested scope, so say how to reach each one.
+      const hints = []
+      if (sameName.some((s) => s.project_id != null)) hints.push('use --project with its project')
+      if (sameName.some((s) => s.project_id == null)) hints.push('omit --project for the instance-wide one')
+      const elsewhere = hints.length > 0 ? ` A secret with this name exists in another scope: ${hints.join(', or ')}.` : ''
+      throw new Error(`Secret '${options.name}' not found in ${scope}.${elsewhere}`)
+    }
     return found
   })
 
   const value = await resolveSecretValue(options.name, updateSecretType(options, current), options)
   const body = buildUpdateSecretBody({ ...options, value }, current)
-  const projectId = await secretProjectId(options.project)
   if (projectId !== undefined) body.project_id = projectId
 
   const secret = await withSpinner('Updating secret...', async () => {

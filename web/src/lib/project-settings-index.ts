@@ -514,11 +514,14 @@ export function projectSettingUrl(entry: ProjectSettingEntry): string {
   return `${entry.page}${query ? `?${query}` : ''}#${entry.anchor}`
 }
 
+/** The AI access control in a plugin's header; a link to it opens its dialog. */
+export const PLUGIN_AI_TOOLS_ANCHOR = 'setting-plugin-ai-tools'
+
 /** Per-installation settings join the command palette without a project prefix. */
 export function pluginAiToolSetting(name: string): ProjectSettingEntry {
   return {
-    anchor: 'setting-plugin-ai-tools',
-    title: `${name}: AI chat tools`,
+    anchor: PLUGIN_AI_TOOLS_ANCHOR,
+    title: `${name}: AI access`,
     page: `/plugins/${encodeURIComponent(name)}`,
     keywords: [
       'plugin AI access',
