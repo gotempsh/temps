@@ -87,16 +87,41 @@ jobs:
   #     passed, so a push that is superseded or fails a unit test never
   #     starts them, and the required checks of every open pull request get
   #     runners first.
+  #
+  # Those suites do not run on a pull request unless it carries a label that
+  # asks for them. They were 18 of the 30 jobs of a Rust pull request, against
+  # 20 the organisation may run at once:
+  #   integration  `ci-integration`: integration-tests, mariadb-pitr-e2e,
+  #                sentry-sdk-acceptance
+  #   e2e          `ci-e2e`: e2e, e2e-ui, upgrade-test
+  #   scenarios    `ci-scenarios`: scenario-e2e
+  # `ci-full` asks for all three. Pushes to `main` and the merge queue run all
+  # of them whatever the labels, so a break a pull request did not test is
+  # found on the commit that lands: that run fails, GitHub notifies whoever
+  # merged, and the nightly release refuses a commit whose Rust Tests failed.
+  # A label only adds jobs; no required check reads these outputs.
+  #
+  # The labels are read from the API when `changes` runs, not from the event,
+  # so that re-running a run sees a label added since. ci-labels.yml does that
+  # re-run when one of these labels is added; this workflow does not listen
+  # for label events, so no other label can restart or cancel a run.
   # ---------------------------------------------------------------------------
   changes:
     name: Detect code changes
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      # Read the pull request's labels (see the note on labels above).
+      pull-requests: read
     outputs:
       code: ${{ steps.classify.outputs.code }}
       rust: ${{ steps.classify.outputs.rust }}
       web: ${{ steps.classify.outputs.web }}
       cli: ${{ steps.classify.outputs.cli }}
       console: ${{ steps.classify.outputs.console }}
+      integration: ${{ steps.classify.outputs.integration }}
+      e2e: ${{ steps.classify.outputs.e2e }}
+      scenarios: ${{ steps.classify.outputs.scenarios }}
       release: ${{ steps.classify.outputs.release }}
       tests: ${{ steps.affected.outputs.tests }}
       docker_tests: ${{ steps.affected.outputs.docker_tests }}
@@ -109,16 +134,32 @@ jobs:
           # the base branch tip, so HEAD^1..HEAD is exactly what the PR changes.
           fetch-depth: 2
 
+      # A failed read leaves no file, which the classifier takes as every
+      # suite asked for: a broken lookup costs runner time, never coverage.
+      - name: Read the labels that ask for more suites
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PULL_REQUEST: ${{ github.event.pull_request.number }}
+        run: |
+          gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PULL_REQUEST/labels" --jq '.[].name' \
+            > "$RUNNER_TEMP/labels.partial"
+          mv "$RUNNER_TEMP/labels.partial" "$RUNNER_TEMP/pull-request-labels"
+          echo "Labels on this pull request:"; cat "$RUNNER_TEMP/pull-request-labels"
+
       - name: Classify changed files
         id: classify
         shell: bash
         run: |
           if [[ "$GITHUB_EVENT_NAME" != "pull_request" ]]; then
             echo "Not a pull request ($GITHUB_EVENT_NAME); running every job."
-            printf '%s\n' code=true rust=true web=true cli=true console=true release=true >> "$GITHUB_OUTPUT"
+            printf '%s\n' code=true rust=true web=true cli=true console=true release=true \
+              integration=true e2e=true scenarios=true >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          python3 .github/scripts/classify-ci-changes.py --base HEAD^1 --head HEAD
+          python3 .github/scripts/classify-ci-changes.py --base HEAD^1 --head HEAD \
+            --labels-file "$RUNNER_TEMP/pull-request-labels"
           # A pull request compiles one binary: the debug build that comes
           # out of build-test-binaries. The musl release build and Compose
           # Security, the one suite that needs it, run in the merge queue and
@@ -251,7 +292,9 @@ jobs:
         run: python3 .github/scripts/test_release_select.py
 
       - name: Test CI change classification
-        run: python3 .github/scripts/test-classify-ci-changes.py
+        run: |
+          python3 .github/scripts/test-classify-ci-changes.py
+          python3 .github/scripts/test-ci-label-rerun.py
 
       - name: Test main binary reuse lookup
         run: python3 .github/scripts/test-find-reusable-binary.py
@@ -341,10 +384,14 @@ jobs:
     #
     # In the merge queue and on `main` (`release`) it compiles the musl
     # release binary.
+    #
+    # The reuse serves the console and CLI suites, so it only happens when a
+    # label asked for the one this change can reach.
     if: >-
       ${{ !cancelled() && (needs.changes.outputs.release != 'false'
       || (needs.changes.outputs.rust == 'false'
-      && (needs.changes.outputs.web != 'false' || needs.changes.outputs.cli != 'false'))) }}
+      && ((needs.changes.outputs.web != 'false' && needs.changes.outputs.e2e != 'false')
+      || (needs.changes.outputs.cli != 'false' && needs.changes.outputs.scenarios != 'false')))) }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -616,6 +663,7 @@ jobs:
     if: >-
       ${{ !cancelled()
       && (needs.build-binary.result == 'success' || needs.build-test-binaries.result == 'success')
+      && needs.changes.outputs.e2e != 'false'
       && (needs.changes.outputs.rust != 'false' || needs.changes.outputs.web != 'false')
       && needs.unit-a.result != 'failure' && needs.unit-b.result != 'failure'
       && needs.unit-integration.result != 'failure' }}
@@ -643,6 +691,7 @@ jobs:
     if: >-
       ${{ !cancelled()
       && (needs.build-binary.result == 'success' || needs.build-test-binaries.result == 'success')
+      && needs.changes.outputs.e2e != 'false'
       && needs.changes.outputs.console != 'false'
       && needs.unit-a.result != 'failure' && needs.unit-b.result != 'failure'
       && needs.unit-integration.result != 'failure' }}
@@ -661,6 +710,7 @@ jobs:
     if: >-
       ${{ !cancelled()
       && (needs.build-binary.result == 'success' || needs.build-test-binaries.result == 'success')
+      && needs.changes.outputs.scenarios != 'false'
       && (needs.changes.outputs.rust != 'false' || needs.changes.outputs.cli != 'false')
       && needs.unit-a.result != 'failure' && needs.unit-b.result != 'failure'
       && needs.unit-integration.result != 'failure' }}
@@ -677,6 +727,7 @@ jobs:
     if: >-
       ${{ !cancelled()
       && (needs.build-binary.result == 'success' || needs.build-test-binaries.result == 'success')
+      && needs.changes.outputs.e2e != 'false'
       && needs.changes.outputs.rust != 'false'
       && needs.unit-a.result != 'failure' && needs.unit-b.result != 'failure'
       && needs.unit-integration.result != 'failure' }}
@@ -1170,10 +1221,15 @@ jobs:
         # ci_test_coverage.py writes each archive's filterset from the
         # filtersets of the groups that read it, so a binary a group can
         # select is always in the archive that group downloads.
+        #
+        # Only suites a label asks for read the `default` archive (2.1 GB), so
+        # it is packed when the integration suite runs.
         run: |
           cargo test --no-run --workspace --all-targets --message-format=json-render-diagnostics \
             > cargo-messages-default.json
-          for archive in unit-a unit-b unit-integration default; do
+          archives=(unit-a unit-b unit-integration)
+          if [[ "$INTEGRATION_SUITE" != false ]]; then archives+=(default); fi
+          for archive in "${archives[@]}"; do
             also=()
             # scripts/sentry-acceptance.sh runs this crate from the default archive.
             if [[ "$archive" == default ]]; then also=(--also 'package(=temps-error-tracking)'); fi
@@ -1184,11 +1240,14 @@ jobs:
           ls -l test-binaries-*.tar.zst
         env:
           CARGO_INCREMENTAL: 0
+          INTEGRATION_SUITE: ${{ needs.changes.outputs.integration }}
 
       # The archive above builds every target, the `temps` binary included,
       # with the feature set the whole workspace resolves to. Building it on
       # its own (`cargo build -p temps-cli`) resolves different features for
       # shared dependencies and recompiled them: 12 extra minutes, measured.
+      # Always collected and started once, so a binary that cannot start
+      # fails the build; uploaded for its readers, the E2E and scenario suites.
       - name: Collect debug temps binary
         run: |
           mkdir -p ci-prebuilt
@@ -1196,6 +1255,7 @@ jobs:
           ci-prebuilt/temps --version
 
       - name: Upload debug temps binary
+        if: needs.changes.outputs.e2e != 'false' || needs.changes.outputs.scenarios != 'false'
         uses: actions/upload-artifact@v7
         with:
           name: temps-binary-debug
@@ -1208,8 +1268,9 @@ jobs:
         # these crates, so this only recompiles temps-providers, its engine
         # crates and temps-backup themselves on top of the previous step's already-built dependency
         # graph, not the whole workspace again. Still ~5 minutes, so it is
-        # skipped when the change cannot reach either crate.
-        if: needs.changes.outputs.docker_tests != 'false'
+        # skipped when the change cannot reach either crate, and when no label
+        # asked for the suite that reads it.
+        if: needs.changes.outputs.docker_tests != 'false' && needs.changes.outputs.integration != 'false'
         run: |
           cargo test --no-run --package 'temps-providers*' --package temps-backup --all-targets \
             --features temps-providers/docker-tests,temps-backup/docker-tests \
@@ -1277,6 +1338,7 @@ jobs:
           retention-days: 1
 
       - name: Upload default-feature archive
+        if: needs.changes.outputs.integration != 'false'
         uses: actions/upload-artifact@v7
         with:
           name: test-binaries-default
@@ -1286,7 +1348,7 @@ jobs:
           retention-days: 1
 
       - name: Upload docker-tests archive
-        if: needs.changes.outputs.docker_tests != 'false'
+        if: needs.changes.outputs.docker_tests != 'false' && needs.changes.outputs.integration != 'false'
         uses: actions/upload-artifact@v7
         with:
           name: test-binaries-docker-tests
@@ -1652,6 +1714,7 @@ jobs:
     # a pull request's runner time (see the note on runners at the top).
     if: >-
       ${{ !cancelled() && needs.build-test-binaries.result == 'success'
+      && needs.changes.outputs.integration != 'false'
       && needs.unit-a.result != 'failure' && needs.unit-b.result != 'failure'
       && needs.unit-integration.result != 'failure' }}
     permissions:
@@ -1985,6 +2048,7 @@ jobs:
     # groups, like integration-tests.
     if: >-
       ${{ !cancelled() && needs.build-test-binaries.result == 'success'
+      && needs.changes.outputs.integration != 'false'
       && needs.changes.outputs.docker_tests != 'false'
       && needs.unit-a.result != 'failure' && needs.unit-b.result != 'failure'
       && needs.unit-integration.result != 'failure' }}
@@ -2091,6 +2155,7 @@ jobs:
     # After the required unit groups, like integration-tests.
     if: >-
       ${{ !cancelled() && needs.changes.outputs.rust != 'false'
+      && needs.changes.outputs.integration != 'false'
       && needs.build-test-binaries.result == 'success'
       && needs.unit-a.result != 'failure' && needs.unit-b.result != 'failure'
       && needs.unit-integration.result != 'failure' }}

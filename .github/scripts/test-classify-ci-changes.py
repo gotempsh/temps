@@ -100,6 +100,7 @@ class ClassificationTests(unittest.TestCase):
                 "web": "true",
                 "cli": "true",
                 "console": "true",
+                **dict.fromkeys(classify.SUITES, "true"),
                 "code_reason": "<empty diff>",
                 "rust_reason": "<empty diff>",
             },
@@ -109,7 +110,7 @@ class ClassificationTests(unittest.TestCase):
 class AreaTests(unittest.TestCase):
     def outputs(self, *paths: str) -> dict[str, str]:
         result = classify.classify(paths)
-        return {key: result[key] for key in classify.OUTPUTS}
+        return {key: result[key] for key in classify.AREAS}
 
     def test_frontend_areas(self) -> None:
         for path, expected in (
@@ -190,6 +191,85 @@ class AreaTests(unittest.TestCase):
                 self.assertTrue((REPO_ROOT / path).is_file(), path)
 
 
+class SuiteTests(unittest.TestCase):
+    """Labels add suites to a pull request; nothing else about it changes."""
+
+    ALL = dict.fromkeys(classify.SUITES, "true")
+    NONE = dict.fromkeys(classify.SUITES, "false")
+
+    def test_a_pull_request_without_labels_runs_no_suite(self) -> None:
+        self.assertEqual(classify.suites([]), self.NONE)
+
+    def test_each_label_adds_its_own_suite(self) -> None:
+        for label, suite in (
+            ("ci-integration", "integration"),
+            ("ci-e2e", "e2e"),
+            ("ci-scenarios", "scenarios"),
+        ):
+            with self.subTest(label=label):
+                self.assertEqual(classify.suites([label]), {**self.NONE, suite: "true"})
+
+    def test_the_full_label_adds_every_suite(self) -> None:
+        self.assertEqual(classify.suites(["ci-full"]), self.ALL)
+        self.assertEqual(classify.SUITE_LABELS["ci-full"], classify.SUITES)
+
+    def test_labels_add_up(self) -> None:
+        self.assertEqual(
+            classify.suites(["bug", "ci-e2e", "ci-scenarios"]),
+            {"integration": "false", "e2e": "true", "scenarios": "true"},
+        )
+
+    def test_other_labels_add_nothing(self) -> None:
+        for label in ("ci", "ci-fullish", "CI-FULL", "skip-changelog", "rust", "integration", ""):
+            with self.subTest(label=label):
+                self.assertEqual(classify.suites([label]), self.NONE)
+
+    def test_unknown_labels_run_every_suite(self) -> None:
+        # Not a pull request, or the lookup failed: never a reason to test less.
+        self.assertEqual(classify.suites(None), self.ALL)
+
+    def test_every_suite_has_a_label_of_its_own(self) -> None:
+        alone = {suites[0] for suites in classify.SUITE_LABELS.values() if len(suites) == 1}
+        self.assertEqual(alone, set(classify.SUITES))
+        for label, suites in classify.SUITE_LABELS.items():
+            with self.subTest(label=label):
+                self.assertLessEqual(set(suites), set(classify.SUITES))
+                self.assertRegex(label, r"^ci-[a-z0-9]+$")
+
+    def test_a_label_never_changes_what_a_pull_request_touches(self) -> None:
+        # The required checks read only these outputs.
+        for paths in (["docs/page.mdx"], ["web/src/App.tsx"], ["crates/temps-core/src/lib.rs"], []):
+            unlabelled = classify.classify(paths, [])
+            for labels in (None, ["ci-full"], ["ci-e2e"], ["bug"]):
+                with self.subTest(paths=paths, labels=labels):
+                    labelled = classify.classify(paths, labels)
+                    self.assertEqual(
+                        {key: labelled[key] for key in classify.AREAS},
+                        {key: unlabelled[key] for key in classify.AREAS},
+                    )
+
+    def test_outputs_are_the_areas_then_the_suites(self) -> None:
+        self.assertEqual(classify.OUTPUTS, (*classify.AREAS, *classify.SUITES))
+        self.assertEqual(set(classify.AREAS) & set(classify.SUITES), set())
+
+    def test_labels_are_read_one_per_line(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "labels"
+            path.write_text("bug\n ci-e2e \n\nneeds decision\n", encoding="utf-8")
+            self.assertEqual(classify.read_labels(path), ["bug", "ci-e2e", "needs decision"])
+            # A pull request with no labels is known to have none.
+            path.write_text("", encoding="utf-8")
+            self.assertEqual(classify.read_labels(path), [])
+
+    def test_labels_that_cannot_be_read_are_unknown(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertIsNone(classify.read_labels(Path(tmp) / "missing"))
+            self.assertIsNone(classify.read_labels(Path(tmp)))
+            binary = Path(tmp) / "binary"
+            binary.write_bytes(b"\xff\xfe\x00")
+            self.assertIsNone(classify.read_labels(binary))
+        self.assertIsNone(classify.read_labels(None))
+
 
 class GitDiffTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -217,14 +297,17 @@ class GitDiffTests(unittest.TestCase):
         git(self.repo, "commit", "--quiet", "-m", message)
         return git(self.repo, "rev-parse", "HEAD").strip()
 
-    def run_main(self, base: str, head: str) -> tuple[int, str]:
+    # What `main` writes after the areas when it is told nothing about labels.
+    EVERY_SUITE = "integration=true\ne2e=true\nscenarios=true\n"
+
+    def run_main(self, base: str, head: str, *extra: str) -> tuple[int, str]:
         output = self.repo / "github_output"
         output.write_text("")
         previous = os.environ.get("GITHUB_OUTPUT")
         os.environ["GITHUB_OUTPUT"] = str(output)
         try:
             with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-                status = classify.main(["--base", base, "--head", head])
+                status = classify.main(["--base", base, "--head", head, *extra])
         finally:
             if previous is None:
                 del os.environ["GITHUB_OUTPUT"]
@@ -243,7 +326,8 @@ class GitDiffTests(unittest.TestCase):
         (self.repo / "docs" / "page.mdx").write_text("# Page\n\nMore.\n")
         head = self.commit("docs")
         self.assertEqual(
-            self.run_main(self.base, head), (0, "code=false\nrust=false\nweb=false\ncli=false\nconsole=false\n")
+            self.run_main(self.base, head),
+            (0, "code=false\nrust=false\nweb=false\ncli=false\nconsole=false\n" + self.EVERY_SUITE),
         )
 
     def test_web_commit_writes_rust_false(self) -> None:
@@ -251,14 +335,56 @@ class GitDiffTests(unittest.TestCase):
         (self.repo / "web" / "App.tsx").write_text("export {}\n")
         head = self.commit("web")
         self.assertEqual(
-            self.run_main(self.base, head), (0, "code=true\nrust=false\nweb=true\ncli=false\nconsole=true\n")
+            self.run_main(self.base, head),
+            (0, "code=true\nrust=false\nweb=true\ncli=false\nconsole=true\n" + self.EVERY_SUITE),
         )
 
     def test_code_commit_writes_everything_true(self) -> None:
         (self.repo / "crates" / "lib.rs").write_text("pub fn g() {}\n")
         head = self.commit("code")
         self.assertEqual(
-            self.run_main(self.base, head), (0, "code=true\nrust=true\nweb=true\ncli=true\nconsole=false\n")
+            self.run_main(self.base, head),
+            (0, "code=true\nrust=true\nweb=true\ncli=true\nconsole=false\n" + self.EVERY_SUITE),
+        )
+
+    def code_commit(self) -> str:
+        (self.repo / "crates" / "lib.rs").write_text("pub fn g() {}\n")
+        return self.commit("code")
+
+    def test_a_pull_request_without_suite_labels_writes_every_suite_false(self) -> None:
+        head = self.code_commit()
+        labels = self.repo / "labels"
+        for content in ("", "bug\nskip-changelog\n"):
+            labels.write_text(content)
+            with self.subTest(labels=content):
+                self.assertEqual(
+                    self.run_main(self.base, head, "--labels-file", str(labels)),
+                    (
+                        0,
+                        "code=true\nrust=true\nweb=true\ncli=true\nconsole=false\n"
+                        "integration=false\ne2e=false\nscenarios=false\n",
+                    ),
+                )
+
+    def test_a_suite_label_writes_its_suite_true(self) -> None:
+        head = self.code_commit()
+        labels = self.repo / "labels"
+        labels.write_text("bug\nci-scenarios\n")
+        self.assertEqual(
+            self.run_main(self.base, head, "--labels-file", str(labels)),
+            (
+                0,
+                "code=true\nrust=true\nweb=true\ncli=true\nconsole=false\n"
+                "integration=false\ne2e=false\nscenarios=true\n",
+            ),
+        )
+
+    def test_a_labels_file_that_is_missing_writes_every_suite_true(self) -> None:
+        # The step that reads the labels failed and left no file.
+        head = self.code_commit()
+        self.assertEqual(
+            self.run_main(self.base, head, "--labels-file", str(self.repo / "missing")),
+            (0, "code=true\nrust=true\nweb=true\ncli=true\nconsole=false\n" + self.EVERY_SUITE),
         )
 
     def test_moving_rust_into_web_still_counts_as_rust(self) -> None:
@@ -267,7 +393,7 @@ class GitDiffTests(unittest.TestCase):
         head = self.commit("move")
         self.assertEqual(
             self.run_main(self.base, head),
-            (0, "code=true\nrust=true\nweb=true\ncli=true\nconsole=true\n"),
+            (0, "code=true\nrust=true\nweb=true\ncli=true\nconsole=true\n" + self.EVERY_SUITE),
         )
 
     def test_unreadable_diff_fails_and_leaves_output_unset(self) -> None:
@@ -291,6 +417,11 @@ class WorkflowWiringTests(unittest.TestCase):
     Skipping is how a required check reports without taking a runner, so the
     other direction is tested too: a check that passes by being skipped must
     not be skipped when the thing it stands for failed.
+
+    The suites no required check depends on run on a pull request only when a
+    label asks for them. The scenarios are evaluated without labels, which is
+    the default pull request, and with them; `main` and the merge queue run
+    every suite whatever the labels.
     """
 
     WORKFLOW = REPO_ROOT / ".github" / "workflows" / "rust-tests.yml"
@@ -316,16 +447,32 @@ class WorkflowWiringTests(unittest.TestCase):
     # Jobs that take a runner only to fail: skipped, and so passing, when
     # everything they report on succeeded.
     VERDICT_JOBS = {"check"}
-    # Suites no required check depends on. They start after the unit groups.
-    AFTER_UNIT_GROUPS = {
-        "integration-tests",
-        "mariadb-pitr-e2e",
-        "sentry-sdk-acceptance",
-        "e2e",
-        "e2e-ui",
-        "scenario-e2e",
-        "upgrade-test",
+    # Suites no required check depends on, and the classifier output that a
+    # label sets to run each on a pull request. They start after the unit
+    # groups.
+    SUITE_OF = {
+        "integration-tests": "integration",
+        "mariadb-pitr-e2e": "integration",
+        "sentry-sdk-acceptance": "integration",
+        "e2e": "e2e",
+        "e2e-ui": "e2e",
+        "upgrade-test": "e2e",
+        "scenario-e2e": "scenarios",
     }
+    AFTER_UNIT_GROUPS = set(SUITE_OF)
+    # The steps of the build that exist only for a suite: what they produce is
+    # read by no required job.
+    BUILD_STEPS_FOR_SUITES = {
+        "Archive default-feature test binaries": {"integration"},
+        "Upload default-feature archive": {"integration"},
+        "Archive docker-tests test binaries": {"integration"},
+        "Upload docker-tests archive": {"integration"},
+        "Upload debug temps binary": {"e2e", "scenarios"},
+    }
+    SUITE_OUTPUT = re.compile(r"needs\.changes\.outputs\.(integration|e2e|scenarios)\b")
+    # Jobs the organisation may run at once; a pull request that asks for
+    # more queues behind itself.
+    RUNNER_LIMIT = 20
     RUST_JOBS = {
         "otel-protobuf-compat",
         "check",
@@ -353,13 +500,33 @@ class WorkflowWiringTests(unittest.TestCase):
     # Jobs that need the musl release build, which only the merge queue and
     # `main` compile.
     RELEASE_JOBS = {"build-binary", "compose-security"}
+    # What runs on a pull request without labels.
     EXPECTED_RUNNING = {
+        "docs": ALWAYS,
+        "skills": ALWAYS,
+        "web": ALWAYS | {"web-typecheck"},
+        "cli": ALWAYS,
+        "web+cli": ALWAYS | {"web-typecheck"},
+    }
+    # And on the same pull requests with `ci-full`.
+    EXPECTED_RUNNING_FULL = {
         "docs": ALWAYS,
         "skills": ALWAYS,
         "web": ALWAYS | {"build-binary", "web-typecheck", "e2e", "e2e-ui"},
         "cli": ALWAYS | {"build-binary", "scenario-e2e"},
         "web+cli": ALWAYS | {"build-binary", "web-typecheck", "e2e", "e2e-ui", "scenario-e2e"},
     }
+    # A Rust pull request without labels: the required checks, the jobs they
+    # wait for, and the cheap checks that need no build.
+    LEAN_RUST = ALWAYS | {
+        "otel-protobuf-compat",
+        "web-typecheck",
+        "workflows-sdk",
+        "clippy",
+        "build-test-binaries",
+        *UNIT_GROUPS,
+    }
+    LABEL_SETS = ((), ("ci-full",), ("ci-integration",), ("ci-e2e",), ("ci-scenarios",), ("bug",))
     MATRIX_REFERENCE = re.compile(r"\$\{\{\s*matrix\.([A-Za-z0-9_-]+)\s*\}\}")
     TOKEN = re.compile(
         r"\s+|!cancelled\(\)|&&|\|\||==|!=|\(|\)|'[^']*'"
@@ -461,9 +628,10 @@ class WorkflowWiringTests(unittest.TestCase):
             cls._workspace = affected.load_workspace(REPO_ROOT)
         return cls._workspace
 
-    def scenario(self, name: str) -> dict[str, str]:
+    def scenario(self, name: str, labels: tuple[str, ...] = ()) -> dict[str, str]:
+        """The outputs of `changes` for a pull request with these labels."""
         paths = self.SCENARIOS[name]
-        result = classify.classify(paths)
+        result = classify.classify(paths, labels)
         outputs = {key: result[key] for key in classify.OUTPUTS}
         outputs.update(affected.outputs(self.workspace(), paths))
         outputs["release"] = "false"
@@ -511,23 +679,128 @@ class WorkflowWiringTests(unittest.TestCase):
         skipped = {job for job, result in outcome.items() if result == "skipped"}
         self.assertEqual(skipped, self.VERDICT_JOBS)
 
-    def test_a_rust_change_runs_every_job_but_the_release_suites(self) -> None:
+    def test_a_rust_change_without_labels_runs_the_lean_set(self) -> None:
+        for name in ("rust", "rust-leaf"):
+            running = self.running(self.outcome(self.scenario(name)))
+            with self.subTest(scenario=name):
+                self.assertEqual(running, self.LEAN_RUST)
+                self.assertEqual(running & self.AFTER_UNIT_GROUPS, set())
+                self.assertLessEqual(len(running), self.RUNNER_LIMIT)
+        # Nothing outside the lean set and the suites would run with every
+        # label either: the lean set is the full run minus the suites.
+        full = self.running(self.outcome(self.scenario("rust", ("ci-full",))))
+        self.assertEqual(full - self.AFTER_UNIT_GROUPS, self.LEAN_RUST)
+
+    def test_an_unrelated_label_runs_the_lean_set(self) -> None:
+        for labels in (("bug",), ("skip-changelog", "rust"), ("ci",)):
+            with self.subTest(labels=labels):
+                self.assertEqual(self.running(self.outcome(self.scenario("rust", labels))), self.LEAN_RUST)
+
+    def test_the_full_label_runs_every_job_but_the_release_suites(self) -> None:
         # e2e-ui, the non-blocking console report, runs only when web/ changed.
-        outcome = self.outcome(self.scenario("rust"))
+        outcome = self.outcome(self.scenario("rust", ("ci-full",)))
         self.assertEqual(
             self.running(outcome), set(self.jobs) - self.RELEASE_JOBS - self.VERDICT_JOBS - {"e2e-ui"}
         )
 
+    def test_each_suite_label_adds_only_its_suite(self) -> None:
+        for label, suites in classify.SUITE_LABELS.items():
+            added = {job for job, suite in self.SUITE_OF.items() if suite in suites} - {"e2e-ui"}
+            with self.subTest(label=label):
+                running = self.running(self.outcome(self.scenario("rust", (label,))))
+                self.assertEqual(running, self.LEAN_RUST | added)
+        # Every suite job is reached by some label, and by `ci-full`.
+        self.assertEqual(set(self.SUITE_OF.values()), set(classify.SUITES))
+
+    def test_every_suite_job_follows_its_own_label_output(self) -> None:
+        for job_id, suite in self.SUITE_OF.items():
+            condition = self.condition(self.jobs[job_id])
+            with self.subTest(job=job_id):
+                self.assertEqual(set(self.SUITE_OUTPUT.findall(condition)), {suite})
+                # `!= 'false'`: an unset output (a failed classifier) runs it.
+                self.assertIn(f"needs.changes.outputs.{suite} != 'false'", condition)
+
+    def test_no_job_behind_a_required_check_reads_a_label(self) -> None:
+        # A label adds suites. It must never decide whether a required check
+        # runs, nor a job such a check waits for.
+        produced = {check: job_id for job_id in self.jobs for check in self.check_names(job_id)}
+        behind: set[str] = set()
+        pending = [produced[check] for check in self.REQUIRED_CHECKS]
+        while pending:
+            job_id = pending.pop()
+            if job_id not in behind:
+                behind.add(job_id)
+                pending.extend(self.needs(self.jobs[job_id]))
+        self.assertEqual(behind & (self.AFTER_UNIT_GROUPS | {"build-binary"}), set())
+        for job_id in sorted(behind - {"changes"}):
+            job = self.jobs[job_id]
+            with self.subTest(job=job_id):
+                self.assertIsNone(self.SUITE_OUTPUT.search(self.condition(job)))
+                reading = {
+                    step.get("name"): set(self.SUITE_OUTPUT.findall(json.dumps(step)))
+                    for step in job.get("steps", [])
+                    if self.SUITE_OUTPUT.search(json.dumps(step))
+                }
+                expected = self.BUILD_STEPS_FOR_SUITES if job_id == "build-test-binaries" else {}
+                self.assertEqual(reading, expected)
+        # Outside those jobs, only the suites and the binary reuse that serves
+        # them read a label.
+        for job_id, job in self.jobs.items():
+            if job_id in behind or job_id in self.AFTER_UNIT_GROUPS or job_id == "build-binary":
+                continue
+            with self.subTest(job=job_id):
+                self.assertIsNone(self.SUITE_OUTPUT.search(json.dumps(job)))
+
+    def test_the_build_always_packs_what_the_required_groups_read(self) -> None:
+        steps = {step.get("name"): step for step in self.jobs["build-test-binaries"]["steps"]}
+        pack = steps["Archive default-feature test binaries"]
+        self.assertNotIn("if", pack)
+        self.assertEqual(pack["env"]["INTEGRATION_SUITE"], "${{ needs.changes.outputs.integration }}")
+        self.assertIn("archives=(unit-a unit-b unit-integration)", pack["run"])
+        # Only the archive no required group reads waits for a label.
+        self.assertIn('if [[ "$INTEGRATION_SUITE" != false ]]; then archives+=(default); fi', pack["run"])
+        for group in self.UNIT_GROUPS:
+            with self.subTest(group=group):
+                self.assertNotIn("if", steps[f"Upload the {group} archive"])
+
+    def test_the_labels_are_read_when_the_run_starts(self) -> None:
+        changes = self.jobs["changes"]
+        self.assertEqual(changes["permissions"], {"contents": "read", "pull-requests": "read"})
+        names = [step.get("name") for step in changes["steps"]]
+        read = changes["steps"][names.index("Read the labels that ask for more suites")]
+        classify_step = changes["steps"][names.index("Classify changed files")]
+        self.assertLess(names.index(read["name"]), names.index(classify_step["name"]))
+        self.assertEqual(read["if"], "github.event_name == 'pull_request'")
+        # From the API, so a re-run sees a label added after the push; the
+        # event payload of a re-run still lists the labels of the push.
+        self.assertIn('"repos/$GITHUB_REPOSITORY/issues/$PULL_REQUEST/labels"', read["run"])
+        self.assertNotIn("github.event.pull_request.labels", json.dumps(changes))
+        # A failed read leaves no file, and no file runs every suite.
+        self.assertIs(read["continue-on-error"], True)
+        self.assertIn('> "$RUNNER_TEMP/labels.partial"', read["run"])
+        self.assertIn('mv "$RUNNER_TEMP/labels.partial" "$RUNNER_TEMP/pull-request-labels"', read["run"])
+        self.assertIn('--labels-file "$RUNNER_TEMP/pull-request-labels"', classify_step["run"])
+
+    def test_main_and_the_merge_queue_run_every_suite(self) -> None:
+        step = next(step for step in self.jobs["changes"]["steps"] if step.get("id") == "classify")
+        not_a_pull_request, _, pull_request = step["run"].partition("exit 0")
+        self.assertIn('"$GITHUB_EVENT_NAME" != "pull_request"', not_a_pull_request)
+        for suite in classify.SUITES:
+            with self.subTest(suite=suite):
+                self.assertIn(f"{suite}=true", not_a_pull_request)
+        self.assertNotIn("--labels-file", not_a_pull_request)
+        self.assertIn("--labels-file", pull_request)
+
     def test_a_rust_change_that_touches_web_runs_the_console_report(self) -> None:
-        outputs = self.scenario("rust")
-        result = classify.classify(["crates/temps-core/src/lib.rs", "web/src/App.tsx"])
+        outputs = self.scenario("rust", ("ci-e2e",))
+        result = classify.classify(["crates/temps-core/src/lib.rs", "web/src/App.tsx"], ("ci-e2e",))
         outputs.update({key: result[key] for key in classify.OUTPUTS})
         running = self.running(self.outcome(outputs))
         self.assertIn("e2e-ui", running)
         self.assertIn("e2e", running)
 
-    def test_a_rust_change_keeps_the_blocking_smoke_suite(self) -> None:
-        self.assertIn("e2e", self.running(self.outcome(self.scenario("rust"))))
+    def test_the_e2e_label_runs_the_blocking_smoke_suite_on_a_rust_change(self) -> None:
+        self.assertIn("e2e", self.running(self.outcome(self.scenario("rust", ("ci-e2e",)))))
 
     def test_a_dockerfile_change_still_compiles_once(self) -> None:
         outputs = self.scenario("rust")
@@ -551,7 +824,7 @@ class WorkflowWiringTests(unittest.TestCase):
         self.assertIn('echo "release=false" >> "$GITHUB_OUTPUT"', step["run"])
 
     def test_a_change_out_of_reach_of_the_docker_tests_skips_their_e2e(self) -> None:
-        outputs = self.scenario("rust-leaf")
+        outputs = self.scenario("rust-leaf", ("ci-full",))
         self.assertEqual(outputs["docker_tests"], "false")
         self.assertNotIn("package(=temps-providers)", outputs["tests"])
         outcome = self.outcome(outputs)
@@ -564,7 +837,10 @@ class WorkflowWiringTests(unittest.TestCase):
         steps = {step.get("name"): step for step in self.jobs["build-test-binaries"]["steps"]}
         for name in ("Archive docker-tests test binaries", "Upload docker-tests archive"):
             with self.subTest(step=name):
-                self.assertEqual(steps[name].get("if"), "needs.changes.outputs.docker_tests != 'false'")
+                self.assertEqual(
+                    steps[name].get("if"),
+                    "needs.changes.outputs.docker_tests != 'false' && needs.changes.outputs.integration != 'false'",
+                )
 
     def test_integration_groups_skip_every_step_without_their_archive(self) -> None:
         job = self.jobs["integration-tests"]
@@ -623,28 +899,50 @@ class WorkflowWiringTests(unittest.TestCase):
                 )
 
     def test_changes_without_rust_run_only_the_jobs_that_can_see_them(self) -> None:
-        for name, expected in self.EXPECTED_RUNNING.items():
-            with self.subTest(scenario=name):
-                running = self.running(self.outcome(self.scenario(name)))
-                self.assertEqual(running, expected)
-                self.assertEqual(running & self.RUST_JOBS, set())
+        for labels, table in (((), self.EXPECTED_RUNNING), (("ci-full",), self.EXPECTED_RUNNING_FULL)):
+            for name, expected in table.items():
+                with self.subTest(scenario=name, labels=labels):
+                    running = self.running(self.outcome(self.scenario(name, labels)))
+                    self.assertEqual(running, expected)
+                    self.assertEqual(running & self.RUST_JOBS, set())
+
+    def test_main_binary_is_reused_only_for_a_suite_that_runs(self) -> None:
+        # The binary serves the console and CLI suites; without them, looking
+        # one up would take a runner for nothing.
+        for name, labels, expected in (
+            ("web", (), False),
+            ("web", ("ci-scenarios",), False),
+            ("web", ("ci-e2e",), True),
+            ("cli", (), False),
+            ("cli", ("ci-e2e",), False),
+            ("cli", ("ci-scenarios",), True),
+            ("web+cli", ("ci-integration",), False),
+            ("web+cli", ("ci-scenarios",), True),
+        ):
+            with self.subTest(scenario=name, labels=labels):
+                running = self.running(self.outcome(self.scenario(name, labels)))
+                self.assertEqual("build-binary" in running, expected)
 
     def test_required_checks_report_in_every_scenario(self) -> None:
         produced = {check: job_id for job_id in self.jobs for check in self.check_names(job_id)}
         for check in sorted(self.REQUIRED_CHECKS):
             self.assertIn(check, produced, f"no job in rust-tests.yml produces {check!r}")
         for name in self.SCENARIOS:
-            outcome = self.outcome(self.scenario(name))
-            for check in sorted(self.REQUIRED_CHECKS):
-                job_id = produced[check]
-                if not self.is_matrix(self.jobs[job_id]):
-                    continue  # skipped through `if:` reports success
-                with self.subTest(scenario=name, check=check):
-                    self.assertEqual(
-                        outcome[job_id],
-                        "success",
-                        f"{job_id} is a matrix job; skipping it means {check!r} never reports",
-                    )
+            unlabelled = self.outcome(self.scenario(name))
+            for labels in self.LABEL_SETS:
+                outcome = self.outcome(self.scenario(name, labels))
+                for check in sorted(self.REQUIRED_CHECKS):
+                    job_id = produced[check]
+                    with self.subTest(scenario=name, labels=labels, check=check):
+                        # No label changes what a required check does.
+                        self.assertEqual(outcome[job_id], unlabelled[job_id])
+                        if not self.is_matrix(self.jobs[job_id]):
+                            continue  # skipped through `if:` reports success
+                        self.assertEqual(
+                            outcome[job_id],
+                            "success",
+                            f"{job_id} is a matrix job; skipping it means {check!r} never reports",
+                        )
 
     def test_required_unit_groups_report_without_a_runner_when_skipped(self) -> None:
         # Only a job that is not a matrix, with a literal name, reports its

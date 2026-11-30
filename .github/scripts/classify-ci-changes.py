@@ -31,10 +31,26 @@ Actions outputs, which areas the pull request touches:
 `temps` binary built for `main` (see find-reusable-binary.py) instead of
 compiling one.
 
+It also reports which of the suites no required check depends on a pull
+request asked for. They took two thirds of a pull request's runner time, and
+one Rust pull request asked for more runners than the organisation may run at
+once, so by default a pull request runs none of them; `main` and the merge
+queue run them all. A maintainer adds a label to run them on a pull request
+(SUITE_LABELS):
+
+  integration  the Docker and database test groups, the MariaDB
+               point-in-time recovery test and the SDK acceptance test
+  e2e          the browser smoke suite, the console report and the upgrade test
+  scenarios    the scenario shards that drive the CLI against a real server
+
+A label only adds suites. No label, and nothing else in this script, can turn
+off a required check.
+
 Fail closed. Anything this script does not positively recognise as one of
 those areas counts as Rust, an empty or unreadable diff counts as Rust, and a
 crash leaves every output unset, which rust-tests.yml treats as "run it". A
 wrong `false` merges untested code; a wrong `true` only costs runner time.
+Labels that cannot be read count as every suite asked for.
 
 The non-Rust areas are deliberately narrow. `web/` reaches the binary only
 through `crates/temps-cli/build.rs`, which bundles it into the embedded
@@ -137,7 +153,41 @@ def first_rust_path(paths: Iterable[str]) -> str | None:
     return _first_path(paths, lambda path: area(path) == "rust")
 
 
-def classify(paths: Iterable[str]) -> dict[str, str]:
+# The labels that run more than the default on a pull request, and the suites
+# each one adds. ci-labels.yml starts the run when one is added; CONTRIBUTING.md
+# tells contributors about them.
+SUITES = ("integration", "e2e", "scenarios")
+SUITE_LABELS: dict[str, tuple[str, ...]] = {
+    "ci-full": SUITES,
+    "ci-integration": ("integration",),
+    "ci-e2e": ("e2e",),
+    "ci-scenarios": ("scenarios",),
+}
+
+
+def suites(labels: Iterable[str] | None) -> dict[str, str]:
+    """Which suites a pull request with these labels runs.
+
+    `None` means the labels are unknown (not a pull request, or they could not
+    be read), and unknown runs every suite.
+    """
+    if labels is None:
+        return dict.fromkeys(SUITES, "true")
+    asked = {suite for label in labels for suite in SUITE_LABELS.get(label.strip(), ())}
+    return {suite: "true" if suite in asked else "false" for suite in SUITES}
+
+
+def read_labels(path: Path | None) -> list[str] | None:
+    """One label per line; `None` when there is no readable file."""
+    if path is None:
+        return None
+    try:
+        return [line.strip() for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def classify(paths: Iterable[str], labels: Iterable[str] | None = None) -> dict[str, str]:
     """Return the rust-tests.yml outputs for a change set, plus the reasons."""
     paths = [path for path in paths if path]
     areas = {area(path) for path in paths}
@@ -155,6 +205,7 @@ def classify(paths: Iterable[str]) -> dict[str, str]:
         "web": "true" if rust or "web" in areas else "false",
         "cli": "true" if rust or "cli" in areas else "false",
         "console": "true" if console else "false",
+        **suites(labels),
         "code_reason": code_reason or "",
         "rust_reason": rust_reason or "",
     }
@@ -177,7 +228,8 @@ def changed_paths(base: str, head: str) -> list[str]:
     return [path for path in result.stdout.decode("utf-8").split("\0") if path]
 
 
-OUTPUTS = ("code", "rust", "web", "cli", "console")
+AREAS = ("code", "rust", "web", "cli", "console")
+OUTPUTS = (*AREAS, *SUITES)
 
 
 def write_outputs(result: dict[str, str]) -> None:
@@ -194,6 +246,11 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--base", required=True, help="revision the change is compared against")
     parser.add_argument("--head", required=True, help="revision holding the change")
+    parser.add_argument(
+        "--labels-file",
+        type=Path,
+        help="the pull request's labels, one per line; without a readable file every suite runs",
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -202,7 +259,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"classify-ci-changes: {error}; leaving every output unset", file=sys.stderr)
         return 1
 
-    result = classify(paths)
+    labels = read_labels(args.labels_file)
+    result = classify(paths, labels)
     count = f"{len(paths)} file(s) changed"
     rust_reason = result["rust_reason"]
     if result["code"] == "false":
@@ -217,6 +275,14 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Full CI required: {rust_reason} is read by CI ({count}).")
     else:
         print(f"Full CI required: {rust_reason} is a Rust input ({count}).")
+    if labels is None:
+        print("The pull request's labels are unknown; running every suite.")
+    else:
+        asked = [suite for suite in SUITES if result[suite] == "true"]
+        print(
+            f"Suites asked for by label: {', '.join(asked) or 'none'} "
+            f"(labels that add suites: {', '.join(SUITE_LABELS)})."
+        )
     write_outputs(result)
     return 0
 

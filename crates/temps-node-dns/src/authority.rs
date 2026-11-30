@@ -183,11 +183,20 @@ impl ZoneAuthority {
             .trim_end_matches('.')
             .eq_ignore_ascii_case(RESOLVER_MARKER_NAME);
         if is_marker && matches!(qtype, RecordType::TXT | RecordType::ANY) {
-            let answer = Record::from_rdata(
-                qname.clone(),
-                0,
-                RData::TXT(RDataTXT::new(vec![RESOLVER_MARKER_VALUE.to_string()])),
-            );
+            let marker = match RDataTXT::try_from(RESOLVER_MARKER_VALUE.to_string()) {
+                Ok(marker) => marker,
+                Err(error) => {
+                    warn!(
+                        error = %error,
+                        name = %qname_str,
+                        "resolver marker TXT value is not a valid character-string; answering SERVFAIL"
+                    );
+                    return unobserved(
+                        reply_error(request, response_handle, ResponseCode::ServFail).await,
+                    );
+                }
+            };
+            let answer = Record::from_rdata(qname.clone(), 0, RData::TXT(marker));
             let mut metadata = Metadata::response_from_request(info.metadata);
             metadata.authoritative = true;
             metadata.response_code = ResponseCode::NoError;
