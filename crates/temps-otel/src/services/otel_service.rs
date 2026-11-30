@@ -18,6 +18,7 @@ use tracing::{debug, error, warn};
 
 use crate::error::{OtelError, StorageErrorKind};
 use crate::ingest::auth::{IngestAuth, OtelAuthService, ProjectAuth};
+use crate::ingest::metric_name::{is_storable_metric_name, rejection_reason};
 use crate::ingest::quota_cache::{QuotaCache, QUOTA_CACHE_TTL};
 use crate::ingest::rate_limit::RateLimiter;
 use crate::services::cloud_fidelity::{CloudPolicyCache, CloudTelemetryPolicy};
@@ -176,6 +177,11 @@ pub(crate) fn cloud_span(
 
 /// Total attempts (first try + retries) for a single ingest storage write.
 const STORAGE_WRITE_MAX_ATTEMPTS: u32 = 3;
+
+/// Batches that contained at least one metric name no store keeps, since start.
+static INVALID_NAME_BATCHES: AtomicU64 = AtomicU64::new(0);
+/// Log the first such batch and then one in this many.
+const INVALID_NAME_LOG_EVERY: u64 = 100;
 /// Backoff base for ingest storage retries. Doubles per attempt, so the
 /// worst case with [`STORAGE_WRITE_MAX_ATTEMPTS`] is 75 ms + 150 ms = 225 ms.
 const STORAGE_WRITE_BASE_DELAY: Duration = Duration::from_millis(75);
@@ -581,12 +587,52 @@ impl OtelService {
     /// instead — **no local write happens for those**. A batch mixing both is
     /// normal. Ingestion never blocks on Cloud: the enqueue is a local durable
     /// Postgres write, and shipping happens on a background worker.
+    /// Drop the points whose name no store keeps
+    /// ([`is_storable_metric_name`]), before they are routed anywhere, so
+    /// TimescaleDB, ClickHouse and the Cloud outbox agree on what is stored.
+    /// Every dropped point is counted in `metrics_dropped` (exported as
+    /// `otel.metrics_dropped`) and the batch is logged, sampled to the first
+    /// and every [`INVALID_NAME_LOG_EVERY`]th batch so a misbehaving producer
+    /// cannot flood the log.
+    fn drop_unstorable_metric_names(&self, mut points: Vec<MetricPoint>) -> Vec<MetricPoint> {
+        let before = points.len();
+        let mut example: Option<(i32, &'static str, String)> = None;
+        points.retain(|p| {
+            let keep = is_storable_metric_name(&p.metric_name);
+            if !keep && example.is_none() {
+                let prefix: String = p.metric_name.chars().take(64).collect();
+                example = Some((p.project_id, rejection_reason(&p.metric_name), prefix));
+            }
+            keep
+        });
+        let dropped = before - points.len();
+        if let Some((project_id, reason, name_prefix)) = example {
+            self.stats
+                .metrics_dropped
+                .fetch_add(dropped as u64, Ordering::Relaxed);
+            let batches = INVALID_NAME_BATCHES.fetch_add(1, Ordering::Relaxed) + 1;
+            if batches == 1 || batches.is_multiple_of(INVALID_NAME_LOG_EVERY) {
+                warn!(
+                    project_id,
+                    dropped,
+                    reason,
+                    name_prefix = ?name_prefix,
+                    batches_with_invalid_names = batches,
+                    "Dropping OTLP metric points whose name is not a valid instrument name \
+                     ([A-Za-z0-9_.:/-], at most 255 bytes); counted in otel.metrics_dropped"
+                );
+            }
+        }
+        points
+    }
+
     pub async fn ingest_metrics(&self, points: Vec<MetricPoint>) -> Result<u64, OtelError> {
         let count = points.len() as u64;
         self.stats
             .metrics_received
             .fetch_add(count, Ordering::Relaxed);
 
+        let points = self.drop_unstorable_metric_names(points);
         if points.is_empty() {
             return Ok(0);
         }
@@ -2086,6 +2132,76 @@ mod tests {
             "a healed blip must not count drops"
         );
         assert_eq!(stats.ingest_errors, 0);
+    }
+
+    /// A counter whose name uses `/` (allowed by the OpenTelemetry
+    /// instrument-name grammar) is stored like any other, whatever its type
+    /// or temporality: a CUMULATIVE Sum is kept as-is with its temporality.
+    #[tokio::test]
+    async fn test_ingest_metrics_keeps_every_valid_instrument_name_and_type() {
+        let (svc, storage) = make_service(MockOtelStorage::new());
+        let mut counter =
+            test_support::metric_point(1, "app/auth.failures", chrono::Utc::now(), &[]);
+        counter.metric_type = MetricType::Sum;
+        counter.temporality = Some(AggregationTemporality::Cumulative);
+        counter.is_monotonic = Some(true);
+        counter.value = Some(3.0);
+        let prom = test_support::metric_point(1, "job:requests:rate5m", chrono::Utc::now(), &[]);
+
+        let stored = svc
+            .ingest_metrics(vec![counter, prom])
+            .await
+            .expect("ingest");
+
+        assert_eq!(stored, 2);
+        let names: Vec<String> = storage
+            .stored_metrics()
+            .into_iter()
+            .map(|p| p.metric_name)
+            .collect();
+        assert_eq!(names, vec!["app/auth.failures", "job:requests:rate5m"]);
+        let stats = svc.pipeline_stats();
+        assert_eq!(
+            (
+                stats.metrics_received,
+                stats.metrics_stored,
+                stats.metrics_dropped
+            ),
+            (2, 2, 0)
+        );
+    }
+
+    /// A name no store keeps is dropped before routing and counted as
+    /// dropped; the rest of the batch is still stored.
+    #[tokio::test]
+    async fn test_ingest_metrics_counts_points_with_invalid_names_as_dropped() {
+        let (svc, storage) = make_service(MockOtelStorage::new());
+        let now = chrono::Utc::now();
+        let points = vec![
+            test_support::metric_point(1, "auth failures", now, &[]),
+            test_support::metric_point(1, &"x".repeat(256), now, &[]),
+            test_support::metric_point(1, "app.auth.failures", now, &[]),
+        ];
+
+        let stored = svc.ingest_metrics(points).await.expect("ingest");
+
+        assert_eq!(stored, 1);
+        assert_eq!(storage.stored_metrics().len(), 1);
+        let stats = svc.pipeline_stats();
+        assert_eq!(stats.metrics_received, 3);
+        assert_eq!(stats.metrics_stored, 1);
+        assert_eq!(stats.metrics_dropped, 2, "both invalid names are counted");
+    }
+
+    /// A batch with nothing storable never reaches the store.
+    #[tokio::test]
+    async fn test_ingest_metrics_with_only_invalid_names_skips_the_store() {
+        let (svc, storage) = make_service(MockOtelStorage::new());
+        let point = test_support::metric_point(1, "", chrono::Utc::now(), &[]);
+
+        assert_eq!(svc.ingest_metrics(vec![point]).await.expect("ingest"), 0);
+        assert_eq!(storage.store_metrics_call_count(), 0);
+        assert_eq!(svc.pipeline_stats().metrics_dropped, 1);
     }
 
     /// A terminal error must fail the metrics write on the very first

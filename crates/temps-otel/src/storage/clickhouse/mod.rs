@@ -68,6 +68,8 @@ use tracing::debug;
 use temps_metrics::validate_metric_name;
 
 use crate::error::{OtelError, StorageErrorKind};
+use crate::storage::histogram_window;
+use crate::storage::label_aliases::label_alias;
 use crate::storage::timescaledb::TimescaleDbStorage;
 use crate::storage::{
     merge_trace_ref_projects, BaselinePoint, DeployEvent, MinuteAggregate, OtelStorage,
@@ -794,6 +796,17 @@ struct ChMetricBucketRow {
 /// concrete element type explicitly.
 const EMPTY_STRING_ARRAY_SQL: &str = "CAST([], 'Array(String)')";
 
+/// The value of label `key` (bound as `?`), falling back to the name the HTTP
+/// semantic conventions renamed it from or to. A missing map key reads as
+/// `''`, so an empty value also falls through to the alias. The alias is a
+/// compile-time constant inside the label-key allowlist.
+fn ch_label_expr(key: &str) -> String {
+    match label_alias(key) {
+        Some(alias) => format!("coalesce(nullIf(attributes[?], ''), attributes['{alias}'])"),
+        None => "attributes[?]".to_string(),
+    }
+}
+
 /// Row of the temporality-aware histogram sub-aggregation (one per
 /// bucket × grouped-series). Matched back to [`ChMetricBucketRow`] by
 /// `(bucket_ms, series_values)`.
@@ -805,6 +818,25 @@ struct ChHistogramRow {
     hsum: f64,
     hmin: Option<f64>,
     hmax: Option<f64>,
+    hbounds: Vec<f64>,
+    hbuckets: Vec<u64>,
+    /// 0 when the points omitted their sum (optional in OTLP).
+    has_sum: u8,
+}
+
+/// Latest cumulative histogram snapshot of one series in one time bucket.
+#[derive(::clickhouse::Row, Deserialize, Debug)]
+struct ChCumulativeSnapshotRow {
+    bucket_ms: i64,
+    series: String,
+    series_values: Vec<String>,
+    /// When the snapshot was taken, Unix milliseconds.
+    latest_ms: i64,
+    /// Series start, Unix milliseconds; -1 when the producer sent none.
+    start_ms: i64,
+    hcount: u64,
+    /// `None` when the producer omitted the sum (it is optional in OTLP).
+    hsum: Option<f64>,
     hbounds: Vec<f64>,
     hbuckets: Vec<u64>,
 }
@@ -3137,8 +3169,8 @@ impl OtelStorage for ClickHouseOtelStorage {
     /// Trust boundary: although the OTLP ingest handler already validates metric
     /// names and caps labels before producing `MetricPoint`s, this method is the
     /// last gate before bytes hit the store. We re-apply the metric-name
-    /// allowlist here (defence in depth) and skip — rather than abort — any point
-    /// whose name is outside `[a-zA-Z0-9_.:-]`. The returned count reflects only
+    /// rule here (defence in depth) and skip — rather than abort — any point
+    /// whose name is outside `[A-Za-z0-9_.:/-]` or longer than 255 bytes. The returned count reflects only
     /// the points actually written.
     async fn store_metrics(&self, points: Vec<MetricPoint>) -> StorageResult<u64> {
         /// Maximum number of metric rows per ClickHouse HTTP insert request.
@@ -3152,11 +3184,14 @@ impl OtelStorage for ClickHouseOtelStorage {
         let safe: Vec<&MetricPoint> = points
             .iter()
             .filter(|p| {
-                if validate_metric_name(&p.metric_name).is_err() {
+                // Same rule as ingest (`OtelService::ingest_metrics` drops and
+                // counts these first), so this only trips for a caller that
+                // bypasses the service.
+                if !crate::ingest::metric_name::is_storable_metric_name(&p.metric_name) {
                     tracing::warn!(
                         project_id = p.project_id,
-                        metric_name = %p.metric_name,
-                        "ClickHouse store_metrics: dropping metric, name outside allowlist (possible injection attempt)"
+                        reason = crate::ingest::metric_name::rejection_reason(&p.metric_name),
+                        "ClickHouse store_metrics: dropping metric whose name is not a valid instrument name"
                     );
                     false
                 } else {
@@ -3291,7 +3326,7 @@ impl OtelStorage for ClickHouseOtelStorage {
             let parts: Vec<String> = query
                 .group_by
                 .iter()
-                .map(|_| "attributes[?]".to_string())
+                .map(|key| ch_label_expr(key))
                 .collect();
             format!("[{}] AS series_values", parts.join(", "))
         };
@@ -3308,7 +3343,7 @@ impl OtelStorage for ClickHouseOtelStorage {
             let parts: Vec<String> = query
                 .group_by
                 .iter()
-                .map(|_| "attributes[?]".to_string())
+                .map(|key| ch_label_expr(key))
                 .collect();
             format!("[{}]", parts.join(", "))
         };
@@ -3327,8 +3362,17 @@ impl OtelStorage for ClickHouseOtelStorage {
         if query.environment.is_some() {
             where_clauses.push("deployment_environment = ?".to_string());
         }
-        for _ in &query.label_filters {
-            where_clauses.push("attributes[?] = ?".to_string());
+        for (key, _) in &query.label_filters {
+            where_clauses.push(match label_alias(key) {
+                // A key renamed by the HTTP semantic conventions matches under
+                // either name; the value is bound twice (see `bind_filters`).
+                // A missing alias reads as `''`, so it only matches when present.
+                Some(alias) => format!(
+                    "(attributes[?] = ? OR (mapContains(attributes, '{alias}') \
+                     AND attributes['{alias}'] = ?))"
+                ),
+                None => "attributes[?] = ?".to_string(),
+            });
         }
         if query.start_time.is_some() {
             where_clauses.push("timestamp >= fromUnixTimestamp64Milli(?)".to_string());
@@ -3336,9 +3380,55 @@ impl OtelStorage for ClickHouseOtelStorage {
         if query.end_time.is_some() {
             where_clauses.push("timestamp <= fromUnixTimestamp64Milli(?)".to_string());
         }
-        // Only aggregate rows that carry a scalar value.
-        where_clauses.push("value IS NOT NULL".to_string());
         let where_sql = where_clauses.join(" AND ");
+
+        // Explicit-bucket histogram rows. Their scalar `value` is the mean since
+        // the series started, so the scalar query skips them and they are read
+        // through the per-window histogram queries below instead.
+        // A histogram with no explicit bounds is valid OTLP (one bucket holding
+        // every observation), so only the bucket counts are required, except
+        // for a point with no bounds holding exactly one observation: Sentry
+        // distributions store each sample that way, and its `value` is the
+        // sample itself, so it stays a scalar row with exact quantiles.
+        const HISTOGRAM_ROW: &str = "(notEmpty(histogram_bucket_counts) \
+            AND (notEmpty(histogram_bounds) OR ifNull(histogram_count, 0) != 1))";
+
+        // Binds, in placeholder order: the `attributes[?]` group keys of the
+        // projection, the WHERE params in clause order (with `start` for the
+        // lower time bound), then the caller binds LIMIT.
+        let bind_filters =
+            |mut q: ::clickhouse::query::Query, start: Option<chrono::DateTime<chrono::Utc>>| {
+                for key in &query.group_by {
+                    q = q.bind(key.clone());
+                }
+                q = q.bind(query.project_id);
+                if let Some(ref name) = query.metric_name {
+                    q = q.bind(name.clone());
+                }
+                if let Some(mt) = query.metric_type {
+                    q = q.bind(mt.to_string());
+                }
+                if let Some(ref svc) = query.service_name {
+                    q = q.bind(svc.clone());
+                }
+                if let Some(ref env) = query.environment {
+                    q = q.bind(env.clone());
+                }
+                for (k, v) in &query.label_filters {
+                    q = q.bind(k.clone());
+                    q = q.bind(v.clone());
+                    if label_alias(k).is_some() {
+                        q = q.bind(v.clone());
+                    }
+                }
+                if let Some(start) = start {
+                    q = q.bind(start.timestamp_millis());
+                }
+                if let Some(end) = query.end_time {
+                    q = q.bind(end.timestamp_millis());
+                }
+                q
+            };
 
         let sql = format!(
             "SELECT \
@@ -3350,150 +3440,230 @@ impl OtelStorage for ClickHouseOtelStorage {
                  {agg_expr} AS agg_value, \
                  {group_select} \
              FROM metrics \
-             WHERE {where_sql} \
+             WHERE {where_sql} AND value IS NOT NULL AND NOT {HISTOGRAM_ROW} \
              GROUP BY bucket_ms{group_by_extra} \
-             ORDER BY bucket_ms ASC \
+             ORDER BY bucket_ms ASC, series_values ASC \
              LIMIT ?"
         );
-
-        // Bind order: SELECT group keys first (the `attributes[?]` in the
-        // projection), then WHERE params in clause order, then LIMIT.
-        let mut q = self.read.query(&sql);
-        for key in &query.group_by {
-            q = q.bind(key.clone());
-        }
-        q = q.bind(query.project_id);
-        if let Some(ref name) = query.metric_name {
-            q = q.bind(name.clone());
-        }
-        if let Some(mt) = query.metric_type {
-            q = q.bind(mt.to_string());
-        }
-        if let Some(ref svc) = query.service_name {
-            q = q.bind(svc.clone());
-        }
-        if let Some(ref env) = query.environment {
-            q = q.bind(env.clone());
-        }
-        for (k, v) in &query.label_filters {
-            q = q.bind(k.clone());
-            q = q.bind(v.clone());
-        }
-        if let Some(start) = query.start_time {
-            q = q.bind(start.timestamp_millis());
-        }
-        if let Some(end) = query.end_time {
-            q = q.bind(end.timestamp_millis());
-        }
-        q = q.bind(limit);
-
-        let rows = q
+        let rows = bind_filters(self.read.query(&sql), query.start_time)
+            .bind(limit)
             .fetch_all::<ChMetricBucketRow>()
             .await
             .map_err(|e| ch_query_err("query_metrics", e))?;
 
-        // Histogram summary, computed separately so cumulative re-exports are NOT
-        // double-counted. The inner query collapses each series (cumulative ->
-        // latest snapshot via argMax/max; delta or unspecified -> sum across the
-        // window); the outer sums those per-series results up to the requested
-        // grouping granularity. Matched back to the scalar rows by
-        // (bucket_ms, series_values).
-        let hist_sql = format!(
-            "SELECT bucket_ms, series_values, \
+        // Histogram windows. When their read fails, the scalar rows already
+        // read are still returned (and the failure logged), so a gauge query
+        // never fails on the histogram path; with nothing to return, the
+        // error is reported.
+        let histograms: StorageResult<
+            std::collections::HashMap<(i64, Vec<String>), HistogramSummary>,
+        > = async {
+        // DELTA (and unspecified) histograms: every point holds one export
+        // interval's observations, so a bucket adds the points that share a
+        // bucket layout element-wise; layouts are merged afterwards. An exact
+        // min/max survives only if every non-empty point reported one. The
+        // row limit counts (bucket, group) keys, not rows, so every layout of
+        // a returned key is read.
+        let delta_sql = format!(
+            "SELECT bucket_ms, series_values, hcount, hsum, hmin, hmax, hbounds, hbuckets, has_sum \
+             FROM ( \
+             SELECT bucket_ms, series_values, \
                  sum(s_count) AS hcount, sum(s_sum) AS hsum, \
-                 min(s_min) AS hmin, max(s_max) AS hmax, \
-                 anyIf(s_bounds, notEmpty(s_bounds)) AS hbounds, \
-                 sumForEach(s_buckets) AS hbuckets \
+                 if(countIf(s_min IS NULL AND s_count > 0) = 0, min(s_min), NULL) AS hmin, \
+                 if(countIf(s_max IS NULL AND s_count > 0) = 0, max(s_max), NULL) AS hmax, \
+                 s_bounds AS hbounds, \
+                 sumForEach(s_buckets) AS hbuckets, \
+                 s_has_sum AS has_sum, \
+                 dense_rank() OVER (ORDER BY bucket_ms, series_values) AS key_rank \
              FROM ( \
                  SELECT \
                      toInt64(toUnixTimestamp(toStartOfInterval(timestamp, {interval_sql}))) * 1000 AS bucket_ms, \
                      any({group_array}) AS series_values, \
                      attributes_hash AS ah, \
-                     if(any(temporality) = 'cumulative', max(ifNull(histogram_count, 0)), sum(ifNull(histogram_count, 0))) AS s_count, \
-                     if(any(temporality) = 'cumulative', max(ifNull(histogram_sum, 0)), sum(ifNull(histogram_sum, 0))) AS s_sum, \
-                     min(histogram_min) AS s_min, \
-                     max(histogram_max) AS s_max, \
-                     any(histogram_bounds) AS s_bounds, \
-                     if(any(temporality) = 'cumulative', argMax(histogram_bucket_counts, timestamp), sumForEach(histogram_bucket_counts)) AS s_buckets \
+                     histogram_bounds AS s_bounds, \
+                     isNotNull(histogram_sum) AS s_has_sum, \
+                     sum(ifNull(histogram_count, 0)) AS s_count, \
+                     sum(ifNull(histogram_sum, 0)) AS s_sum, \
+                     if(countIf(histogram_min IS NULL AND ifNull(histogram_count, 0) > 0) = 0, \
+                         min(histogram_min), NULL) AS s_min, \
+                     if(countIf(histogram_max IS NULL AND ifNull(histogram_count, 0) > 0) = 0, \
+                         max(histogram_max), NULL) AS s_max, \
+                     sumForEach(histogram_bucket_counts) AS s_buckets \
                  FROM metrics \
-                 WHERE {where_sql} AND notEmpty(histogram_bucket_counts) \
-                 GROUP BY bucket_ms, ah \
+                 WHERE {where_sql} AND {HISTOGRAM_ROW} AND temporality != 'cumulative' \
+                 GROUP BY bucket_ms, ah, s_bounds, s_has_sum \
              ) \
-             GROUP BY bucket_ms, series_values \
-             ORDER BY bucket_ms ASC \
-             LIMIT ?"
+             GROUP BY bucket_ms, series_values, s_bounds, s_has_sum \
+             ) \
+             WHERE key_rank <= ? \
+             ORDER BY bucket_ms ASC"
         );
-        let mut hq = self.read.query(&hist_sql);
-        for key in &query.group_by {
-            hq = hq.bind(key.clone());
-        }
-        hq = hq.bind(query.project_id);
-        if let Some(ref name) = query.metric_name {
-            hq = hq.bind(name.clone());
-        }
-        if let Some(mt) = query.metric_type {
-            hq = hq.bind(mt.to_string());
-        }
-        if let Some(ref svc) = query.service_name {
-            hq = hq.bind(svc.clone());
-        }
-        if let Some(ref env) = query.environment {
-            hq = hq.bind(env.clone());
-        }
-        for (k, v) in &query.label_filters {
-            hq = hq.bind(k.clone());
-            hq = hq.bind(v.clone());
-        }
-        if let Some(start) = query.start_time {
-            hq = hq.bind(start.timestamp_millis());
-        }
-        if let Some(end) = query.end_time {
-            hq = hq.bind(end.timestamp_millis());
-        }
-        hq = hq.bind(limit);
-        let hist_rows = hq
+        let delta_rows = bind_filters(self.read.query(&delta_sql), query.start_time)
+            .bind(limit)
             .fetch_all::<ChHistogramRow>()
             .await
-            .map_err(|e| ch_query_err("query_metrics histogram", e))?;
+            .map_err(|e| ch_query_err("query_metrics histogram (delta)", e))?;
         let mut hist_map: std::collections::HashMap<(i64, Vec<String>), HistogramSummary> =
             std::collections::HashMap::new();
-        for h in hist_rows {
-            if h.hbounds.is_empty() {
-                continue;
+        for h in delta_rows {
+            // Points that omitted their sum are a row of their own: their sum
+            // is estimated from their buckets instead of being read as zero.
+            let sum = if h.has_sum != 0 {
+                h.hsum
+            } else {
+                histogram_window::estimate_sum_within(&h.hbounds, &h.hbuckets, h.hmin, h.hmax)
+            };
+            let summary = HistogramSummary {
+                count: h.hcount,
+                sum,
+                min: h.hmin,
+                max: h.hmax,
+                bounds: h.hbounds,
+                bucket_counts: h.hbuckets,
+            };
+            match hist_map.get_mut(&(h.bucket_ms, h.series_values.clone())) {
+                Some(existing) => histogram_window::merge_summary(existing, summary),
+                None => {
+                    hist_map.insert((h.bucket_ms, h.series_values), summary);
+                }
             }
-            hist_map.insert(
-                (h.bucket_ms, h.series_values.clone()),
-                HistogramSummary {
-                    count: h.hcount,
-                    sum: h.hsum,
-                    min: h.hmin,
-                    max: h.hmax,
-                    bounds: h.hbounds,
-                    bucket_counts: h.hbuckets,
-                },
-            );
         }
 
+        // CUMULATIVE histograms hold running totals: read the latest snapshot
+        // of each series per bucket, from one bucket (plus a margin) before the
+        // query so the first bucket has a baseline, and window them (see
+        // `histogram_window`). A series is (metric, deployment, service,
+        // attribute set, start time): replicas and restarts are separate
+        // series. The sum is read through a tuple so that a NULL sum is the
+        // latest snapshot's (aggregates skip NULLs, tuples are never NULL).
+        let secs = interval_seconds(&interval_sql).max(1);
+        let scan_from = query
+            .start_time
+            .map(|start| histogram_window::lookback_start(start, secs));
+        // A snapshot taken before the query start is kept apart from the
+        // latest one of the same bucket, so it can be that bucket's baseline.
+        // The start is inlined as an integer built here.
+        let pre_group = match query.start_time {
+            Some(start) => format!(
+                ", timestamp < fromUnixTimestamp64Milli(toInt64({}))",
+                start.timestamp_millis()
+            ),
+            None => String::new(),
+        };
+        let cumulative_sql = format!(
+            "SELECT \
+                 toInt64(toUnixTimestamp(toStartOfInterval(timestamp, {interval_sql}))) * 1000 AS bucket_ms, \
+                 toString(sipHash64(metric_name, ifNull(deployment_id, -1), service_name, \
+                     attributes_hash, ifNull(toUnixTimestamp64Milli(start_time), -1))) AS series, \
+                 any({group_array}) AS series_values, \
+                 toUnixTimestamp64Milli(max(timestamp)) AS latest_ms, \
+                 any(ifNull(toUnixTimestamp64Milli(start_time), -1)) AS start_ms, \
+                 argMax(ifNull(histogram_count, 0), timestamp) AS hcount, \
+                 argMax(tuple(histogram_sum), timestamp).1 AS hsum, \
+                 argMax(histogram_bounds, timestamp) AS hbounds, \
+                 argMax(histogram_bucket_counts, timestamp) AS hbuckets \
+             FROM metrics \
+             WHERE {where_sql} AND {HISTOGRAM_ROW} AND temporality = 'cumulative' \
+             GROUP BY bucket_ms, series{pre_group} \
+             ORDER BY series ASC, bucket_ms ASC, latest_ms ASC"
+        );
+        // Streamed in (series, bucket) order into the window fold: memory
+        // holds one row and the output windows, not every snapshot scanned.
+        // A snapshot taken before the query start is only a baseline, even
+        // when its bucket overlaps the start.
+        let start = query.start_time;
+        let mut fold = histogram_window::CumulativeWindows::new(
+            start,
+            |s: &histogram_window::CumulativeSnapshot<Vec<String>>| {
+                histogram_window::snapshot_in_range(s.timestamp, start)
+            },
+            usize::try_from(limit).unwrap_or(usize::MAX),
+        );
+        let mut cursor = bind_filters(self.read.query(&cumulative_sql), scan_from)
+            .fetch::<ChCumulativeSnapshotRow>()
+            .map_err(|e| ch_query_err("query_metrics histogram (cumulative)", e))?;
+        while let Some(r) = cursor
+            .next()
+            .await
+            .map_err(|e| ch_query_err("query_metrics histogram (cumulative)", e))?
+        {
+            let (Some(bucket), Some(timestamp)) = (
+                chrono::Utc.timestamp_millis_opt(r.bucket_ms).single(),
+                chrono::Utc.timestamp_millis_opt(r.latest_ms).single(),
+            ) else {
+                continue;
+            };
+            fold.push(histogram_window::CumulativeSnapshot {
+                series: r.series,
+                group: r.series_values,
+                bucket,
+                timestamp,
+                start_time: (r.start_ms >= 0)
+                    .then(|| chrono::Utc.timestamp_millis_opt(r.start_ms).single())
+                    .flatten(),
+                count: r.hcount,
+                sum: r.hsum,
+                bounds: r.hbounds,
+                bucket_counts: r.hbuckets,
+            });
+        }
+        let (windows, truncated) = fold.finish();
+        if truncated {
+            tracing::warn!(
+                project_id = query.project_id,
+                metric_name = ?query.metric_name,
+                limit,
+                "query_metrics: cumulative histogram windows exceed the row limit; \
+                 the latest buckets are omitted (narrow the time range or widen the bucket)"
+            );
+        }
+        for ((bucket, group), summary) in windows {
+            let key = (bucket.timestamp_millis(), group);
+            match hist_map.get_mut(&key) {
+                Some(existing) => histogram_window::merge_summary(existing, summary),
+                None => {
+                    hist_map.insert(key, summary);
+                }
+            }
+        }
+
+        Ok(hist_map)
+        }
+        .await;
+        let hist_map = match histograms {
+            Ok(windows) => windows,
+            Err(error) if !rows.is_empty() => {
+                tracing::warn!(
+                    project_id = query.project_id,
+                    metric_name = ?query.metric_name,
+                    error = %error,
+                    "query_metrics: histogram windows could not be read; \
+                     returning the scalar series only"
+                );
+                std::collections::HashMap::new()
+            }
+            Err(error) => return Err(error),
+        };
+
         let group_keys = query.group_by.clone();
-        Ok(rows
-            .into_iter()
-            .map(|r| {
-                // Look up the temporality-correct histogram summary (None for
-                // gauge/sum metrics, which produce no histogram rows).
-                let histogram_summary = hist_map
-                    .get(&(r.bucket_ms, r.series_values.clone()))
-                    .cloned();
-                let series_key = if group_keys.is_empty() {
-                    None
-                } else {
-                    Some(
-                        group_keys
-                            .iter()
-                            .cloned()
-                            .zip(r.series_values)
-                            .collect::<Vec<(String, String)>>(),
-                    )
-                };
+        let series_key_of = |values: Vec<String>| -> Option<Vec<(String, String)>> {
+            if group_keys.is_empty() {
+                None
+            } else {
+                Some(group_keys.iter().cloned().zip(values).collect())
+            }
+        };
+        // Each result carries its group values, so the row limit keeps the
+        // same (bucket, group) keys the histogram readers selected: all of
+        // them order groups by their values. Scalar rows never include
+        // histogram points, so a scalar row and a histogram window with the
+        // same key (a query over several metrics) are different data and
+        // both are returned, scalar first.
+        let mut buckets: Vec<(Vec<String>, MetricBucket)> =
+            Vec::with_capacity(rows.len() + hist_map.len());
+        for r in rows {
+            buckets.push((
+                r.series_values.clone(),
                 MetricBucket {
                     bucket: chrono::Utc
                         .timestamp_millis_opt(r.bucket_ms)
@@ -3508,11 +3678,31 @@ impl OtelStorage for ClickHouseOtelStorage {
                         Some(qq) => vec![(qq, r.agg_value)],
                         None => Vec::new(),
                     },
-                    histogram_summary,
-                    series_key,
-                }
-            })
-            .collect())
+                    histogram_summary: None,
+                    series_key: series_key_of(r.series_values),
+                },
+            ));
+        }
+        for ((bucket_ms, values), summary) in hist_map {
+            let Some(bucket) = chrono::Utc.timestamp_millis_opt(bucket_ms).single() else {
+                continue;
+            };
+            buckets.push((
+                values.clone(),
+                histogram_window::histogram_bucket(
+                    bucket,
+                    series_key_of(values),
+                    summary,
+                    query.aggregation,
+                ),
+            ));
+        }
+        buckets.sort_by(|(ga, a), (gb, b)| a.bucket.cmp(&b.bucket).then_with(|| ga.cmp(gb)));
+        histogram_window::truncate_to_keys(
+            &mut buckets,
+            usize::try_from(limit).unwrap_or(usize::MAX),
+        );
+        Ok(buckets.into_iter().map(|(_, b)| b).collect())
     }
 
     /// List distinct metric names for a project from the CH `metrics` table.
