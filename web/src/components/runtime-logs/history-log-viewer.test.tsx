@@ -99,3 +99,65 @@ test('a "Keep searching" reply that lands after the filters change is discarded'
   expect(continuation.cursor).toBe('filtered')
   expect(continuation.levels).toEqual(['ERROR'])
 })
+
+test('"Keep searching" cannot send the previous search\'s cursor while the new first page loads', async () => {
+  const bodies: SearchBody[] = []
+  let releaseFiltered: (() => void) | undefined
+
+  mockApi({
+    'POST /logs/search': async (request) => {
+      const body = (await request.json()) as SearchBody
+      bodies.push(body)
+      if (body.cursor) return jsonResponse(stalledPage('later'))
+      if (body.levels?.length) {
+        // The first page for the new filters: held, so the previous page is
+        // still on screen as placeholder data.
+        await new Promise<void>((resolve) => {
+          releaseFiltered = resolve
+        })
+        return jsonResponse(stalledPage('filtered'))
+      }
+      return jsonResponse(stalledPage('first'))
+    },
+  })
+
+  render(
+    <QueryClientProvider
+      client={
+        new QueryClient({ defaultOptions: { queries: { retry: false } } })
+      }
+    >
+      <MemoryRouter>
+        <HistoryLogViewer
+          project={{ id: 17, slug: 'web', name: 'web' } as ProjectResponse}
+        />
+      </MemoryRouter>
+    </QueryClientProvider>
+  )
+
+  await screen.findByRole('button', { name: /Keep searching/ })
+  fireEvent.click(screen.getByRole('button', { name: 'ERROR' }))
+  await waitFor(() => expect(releaseFiltered).toBeDefined())
+
+  // The previous page is still shown, but its cursor must not be usable.
+  const pending = screen.getByRole('button', { name: /Keep searching/ })
+  expect(pending.hasAttribute('disabled')).toBe(true)
+  fireEvent.click(pending)
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  expect(bodies.some((b) => b.cursor === 'first')).toBe(false)
+
+  // Once the new first page lands, its own cursor drives the continuation.
+  releaseFiltered?.()
+  await waitFor(() =>
+    expect(
+      screen
+        .getByRole('button', { name: /Keep searching/ })
+        .hasAttribute('disabled')
+    ).toBe(false)
+  )
+  fireEvent.click(screen.getByRole('button', { name: /Keep searching/ }))
+  await waitFor(() => expect(bodies.some((b) => b.cursor)).toBe(true))
+  const continuation = bodies.find((b) => b.cursor)
+  expect(continuation?.cursor).toBe('filtered')
+  expect(continuation?.levels).toEqual(['ERROR'])
+})

@@ -674,10 +674,8 @@ export default function HistoryLogViewer({
     ]
   )
 
-  const { data, isLoading, isFetching, error } = useLogHistory(
-    searchParams,
-    !!project.id
-  )
+  const { data, isLoading, isFetching, error, isPlaceholderData } =
+    useLogHistory(searchParams, !!project.id)
 
   // What this search is showing, for the header's "Hand off to agent" and
   // the built-in assistant: the same window and filters the query above
@@ -767,8 +765,16 @@ export default function HistoryLogViewer({
   // The cursor we use for "load older" — once we've loaded extra pages,
   // the server's last-emitted cursor lives in olderCursor; before that,
   // it's data.next_cursor from the first-page response.
-  const effectiveNextCursor =
-    olderCursor !== undefined ? olderCursor : (data?.next_cursor ?? null)
+  //
+  // While the first page for new filters is loading, `data` is the previous
+  // filters' page kept on screen as placeholder data. Its cursor belongs to
+  // that search (the server rejects it with the new filters), so there is no
+  // cursor to continue from until the new first page arrives.
+  const effectiveNextCursor = isPlaceholderData
+    ? null
+    : olderCursor !== undefined
+      ? olderCursor
+      : (data?.next_cursor ?? null)
 
   // Flatten matches + their grep -C context into a single list of render rows.
   // When contextLines is 0 every row is a plain match, so this is a cheap 1:1
@@ -1279,10 +1285,13 @@ export default function HistoryLogViewer({
             <div className="h-[500px] flex items-center justify-center">
               <Loader2 className="h-6 w-6 animate-spin text-muted-foreground" />
             </div>
-          ) : lines.length === 0 && canLoadOlder ? (
+          ) : lines.length === 0 &&
+            (canLoadOlder || (isPlaceholderData && !!data?.next_cursor)) ? (
+            // Placeholder data from the previous filters keeps the stalled
+            // state on screen, busy, until the new first page arrives.
             <StalledSearchState
               searchedBackTo={paging.searchedBackTo}
-              loading={loadingOlder}
+              loading={loadingOlder || isPlaceholderData}
               error={olderError}
               onKeepSearching={() => void handleLoadOlder()}
             />
