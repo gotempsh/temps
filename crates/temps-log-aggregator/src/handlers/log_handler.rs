@@ -584,9 +584,10 @@ pub fn configure_routes() -> Router<Arc<LogAggregatorAppState>> {
 
 // ── Request parsing ─────────────────────────────────────────────────────
 
-/// Every level name a caller may send, for the error message when they send
-/// something else. [`LogLevel::parse`] also accepts the aliases listed in its
-/// own docs (`WARNING`, `ERR`, `FATAL`, …).
+/// The canonical level names, for the error message when a caller sends
+/// something else. [`LogLevel::parse`] also accepts the aliases documented on
+/// it (`WARNING`, `ERR`, `FATAL`, `CRIT`, …); the message names the canonical
+/// five because those are what the API returns and what the CLI offers.
 const LEVEL_NAMES: &str = "TRACE, DEBUG, INFO, WARN, ERROR";
 
 /// Parse one optional RFC 3339 window bound.
@@ -1066,9 +1067,16 @@ mod tests {
         let (status, body) = problem_parts(err).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         let detail = body["detail"].as_str().unwrap();
-        assert!(detail.contains("WARNN"), "{detail}");
-        assert!(detail.contains("WARN"), "{detail}");
+        assert!(
+            detail.contains("WARNN"),
+            "names the rejected value: {detail}"
+        );
+        assert!(
+            detail.contains(LEVEL_NAMES),
+            "lists what is accepted: {detail}"
+        );
         assert_eq!(body["value"], "WARNN");
+        assert_eq!(body["expected"], LEVEL_NAMES);
 
         // One bad value among good ones still fails: dropping it would turn
         // the filter into "every level" and report that as the answer.

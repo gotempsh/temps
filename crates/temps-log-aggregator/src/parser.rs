@@ -1746,6 +1746,22 @@ mod tests {
     }
 
     #[test]
+    fn a_bracketed_level_after_metadata_is_found() {
+        // Pre-forking servers bracket every field, so the level is a
+        // bracketed token several positions in. The leading bracketed date
+        // means `try_bracket_level` (which only reads the *first* bracket)
+        // cannot help, and the level token keeps its brackets.
+        assert_eq!(
+            level_of("[2026-11-29 12:00:00 +0000] [7] [INFO] Listening at: http://0.0.0.0:8000"),
+            LogLevel::Info
+        );
+        assert_eq!(
+            level_of("[2026-11-29 12:00:00 +0000] [7] [ERROR] Worker exited"),
+            LogLevel::Error
+        );
+    }
+
+    #[test]
     fn a_level_word_inside_a_message_is_not_a_level() {
         // Scanning further into the line must not start matching prose: the
         // walk stops at the first token that is neither metadata nor a level.
