@@ -246,4 +246,68 @@ describe('project-scoped secrets', () => {
     })
     expect(instanceWide.requests).toEqual(['DELETE /settings/secrets/db'])
   })
+
+  describe('update matches the requested scope', () => {
+    const row = (extra: object) => ({
+      id: 1,
+      name: 'key',
+      secret_type: 'env',
+      value: '***',
+      mount_path: null,
+      description: null,
+      created_at: '2026-01-01T00:00:00Z',
+      updated_at: '2026-01-01T00:00:00Z',
+      ...extra,
+    })
+    const post = { 'POST /settings/secrets': { name: 'key', secret_type: 'env' } }
+
+    test('without --project it needs an instance-wide secret of that name', async () => {
+      const run = await runWithApi(
+        registerSecretsCommands,
+        ['secrets', 'update', '-n', 'key', '--value-stdin'],
+        { ...post, 'GET /settings/secrets': { items: [row({ project_id: 7 })], total: 1 } },
+        { stdin: 'new' },
+      )
+      expect(run.error?.message).toContain("Secret 'key' not found in instance-wide")
+      expect(run.error?.message).toContain('use --project')
+      expect(run.requests.some((request) => request.startsWith('POST'))).toBe(false)
+    })
+
+    test('with --project it updates that project\'s secret', async () => {
+      const run = await runWithApi(
+        registerSecretsCommands,
+        ['secrets', 'update', '-n', 'key', '--value-stdin', '-p', '7'],
+        { ...post, 'GET /settings/secrets': { items: [row({ project_id: 7 })], total: 1 } },
+        { stdin: 'new' },
+      )
+      expect(run.error).toBeUndefined()
+      expect(run.bodies.at(-1)?.body).toMatchObject({ name: 'key', value: 'new', project_id: 7 })
+    })
+
+    test('it takes the current type and mount path from the matching scope', async () => {
+      const items = [
+        row({ id: 1, project_id: null, secret_type: 'file', mount_path: '/home/temps/key.json' }),
+        row({ id: 2, project_id: 7, secret_type: 'env' }),
+      ]
+      const instanceWide = await runWithApi(
+        registerSecretsCommands,
+        ['secrets', 'update', '-n', 'key', '--value-stdin'],
+        { ...post, 'GET /settings/secrets': { items, total: 2 } },
+        { stdin: 'new' },
+      )
+      expect(instanceWide.bodies.at(-1)?.body).toEqual({
+        name: 'key',
+        secret_type: 'file',
+        value: 'new',
+        mount_path: '/home/temps/key.json',
+      })
+      const project = await runWithApi(
+        registerSecretsCommands,
+        ['secrets', 'update', '-n', 'key', '--value-stdin', '-p', '7'],
+        { ...post, 'GET /settings/secrets': { items, total: 2 } },
+        { stdin: 'new' },
+      )
+      expect(project.bodies.at(-1)?.body).toEqual({ name: 'key', secret_type: 'env', value: 'new', project_id: 7 })
+    })
+  })
 })
