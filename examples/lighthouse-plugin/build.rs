@@ -46,6 +46,14 @@ fn main() {
 </body>
 </html>"#,
             );
+            // Cargo compares the watched file with the time this script
+            // started, so a placeholder written now would look changed and run
+            // the script, and rebuild the crate, once more. Backdate it.
+            if let Ok(file) = std::fs::File::options().write(true).open(&fallback) {
+                let written_long_ago =
+                    std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(946_684_800);
+                let _ = file.set_modified(written_long_ago);
+            }
         }
         return;
     }

@@ -196,6 +196,14 @@ class UntrackedEmbedTests(unittest.TestCase):
                 f"{crate.relative_to(REPOSITORY)}/build.rs writes a placeholder into {directory}/ "
                 "without watching it, so a restored build embeds a missing directory",
             )
+            # Cargo compares a watched file with the time the script started,
+            # so one written during the run looks changed on the next build.
+            self.assertIn(
+                "set_modified(",
+                script,
+                f"{crate.relative_to(REPOSITORY)}/build.rs must backdate the placeholder it writes, "
+                "or the next build reruns the script and rebuilds the crate",
+            )
 
 
 if __name__ == "__main__":
