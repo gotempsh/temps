@@ -667,6 +667,35 @@ fn own_host_ports_from_inspect(info: &bollard::models::ContainerInspectResponse)
 }
 
 impl RustfsService {
+    /// Load the stored configuration, side-effect free, so `start()` can
+    /// reconcile changed environment overrides. Only when nothing is loaded
+    /// yet and `init` has stored the ports and keys, which the parser would
+    /// otherwise generate; otherwise `start()` starts the container as is.
+    async fn load_stored_config(&self, service_config: &ServiceConfig) -> Result<()> {
+        let loaded = self.config.read().await.is_some();
+        if !loaded
+            && super::has_stored_values(
+                &service_config.parameters,
+                &["port", "console_port", "access_key", "secret_key"],
+            )
+        {
+            let input: RustfsInputConfig =
+                serde_json::from_value(service_config.parameters.clone()).map_err(|e| {
+                    EngineError::invalid_input(
+                        self.instance_name(),
+                        format!(
+                            "Failed to parse RustFS configuration for service {}: {}",
+                            service_config.name, e
+                        ),
+                    )
+                })?;
+            *self.resource_limits.write().await =
+                ServiceResourceLimits::from_parameters(&service_config.parameters);
+            *self.config.write().await = Some(RustfsConfig::from(input));
+        }
+        Ok(())
+    }
+
     pub fn new(
         name: String,
         docker: Arc<Docker>,
@@ -979,12 +1008,29 @@ impl RustfsService {
         resource_limits: &ServiceResourceLimits,
         operation: &str,
     ) -> Result<()> {
-        let container_name = self.get_container_name();
-        // Pull while the original still serves.
+        self.pull_image(docker, config).await?;
+        self.recreate_pulled_guarded(docker, config, resource_limits, operation)
+            .await
+    }
+
+    /// Pull the image `config` runs. Done before the guard, while the
+    /// original still serves: a failure here has touched nothing.
+    async fn pull_image(&self, docker: &Docker, config: &RustfsConfig) -> Result<()> {
         info!("Pulling RustFS image {}", config.docker_image);
         crate::utils::pull_image_with_retry(docker, &config.docker_image, None)
             .await
-            .map_err(|e| EngineError::failed(self.instance_name(), e))?;
+            .map_err(|e| EngineError::failed(self.instance_name(), e))
+    }
+
+    /// [`Self::recreate_container_guarded`] once the image is present.
+    async fn recreate_pulled_guarded(
+        &self,
+        docker: &Docker,
+        config: &RustfsConfig,
+        resource_limits: &ServiceResourceLimits,
+        operation: &str,
+    ) -> Result<()> {
+        let container_name = self.get_container_name();
         let service_name = self.instance_name();
         super::recreate_guard::recreate_preserving_data(
             super::recreate_guard::RecreateRequest {
@@ -2365,6 +2411,11 @@ impl ExternalService for RustfsService {
         Self::parameter_schema()
     }
 
+    async fn start_with_config(&self, service_config: ServiceConfig) -> Result<()> {
+        self.load_stored_config(&service_config).await?;
+        self.start().await
+    }
+
     async fn start(&self) -> Result<()> {
         let container_name = self.get_container_name();
         // Overrides saved since the container was created take a new
@@ -2385,19 +2436,46 @@ impl ExternalService for RustfsService {
                     container_name, drift
                 );
                 let limits = self.resource_limits.read().await.clone();
-                let result = self
-                    .recreate_container_guarded(
-                        &self.docker,
-                        &config,
-                        &limits,
-                        "applying its environment overrides",
-                    )
-                    .await;
-                match super::env_recreate_on_start(result, &self.instance_name(), &container_name)?
-                {
-                    super::EnvRecreateOnStart::Recreated => return Ok(()),
-                    super::EnvRecreateOnStart::StartOriginalThenFail(error) => {
-                        deferred_failure = Some(error);
+                // A failed pull has touched nothing: start the original as
+                // it is (a start never needed the registry before) and say
+                // why the overrides did not apply.
+                match self.pull_image(&self.docker, &config).await {
+                    Err(error) => {
+                        warn!(
+                            service = %self.instance_name(),
+                            container = %container_name,
+                            error = %error,
+                            "Could not pull the RustFS image to apply environment overrides; \
+                             starting the existing container unchanged"
+                        );
+                        deferred_failure = Some(EngineError::EnvOverridesNotApplied {
+                            service: self.instance_name(),
+                            container: container_name.clone(),
+                            reason: format!(
+                                "image {} could not be pulled: {error}",
+                                config.docker_image
+                            ),
+                        });
+                    }
+                    Ok(()) => {
+                        let result = self
+                            .recreate_pulled_guarded(
+                                &self.docker,
+                                &config,
+                                &limits,
+                                "applying its environment overrides",
+                            )
+                            .await;
+                        match super::env_recreate_on_start(
+                            result,
+                            &self.instance_name(),
+                            &container_name,
+                        )? {
+                            super::EnvRecreateOnStart::Recreated => return Ok(()),
+                            super::EnvRecreateOnStart::StartOriginalThenFail(error) => {
+                                deferred_failure = Some(error);
+                            }
+                        }
                     }
                 }
             }
@@ -4937,5 +5015,66 @@ mod tests {
                 .is_some_and(|d| d.contains("RUSTFS_OBS_")),
             "{env}"
         );
+    }
+}
+
+#[cfg(test)]
+mod start_config_tests {
+    use super::*;
+
+    fn service() -> RustfsService {
+        RustfsService::new(
+            "assets".to_string(),
+            Arc::new(
+                bollard::Docker::connect_with_http(
+                    "http://127.0.0.1:1",
+                    1,
+                    bollard::API_DEFAULT_VERSION,
+                )
+                .expect("docker client"),
+            ),
+            Arc::new(
+                EncryptionService::new("test_encryption_key_1234567890ab").expect("encryption"),
+            ),
+        )
+    }
+
+    fn config(parameters: serde_json::Value) -> ServiceConfig {
+        ServiceConfig {
+            name: "assets".to_string(),
+            service_type: ServiceType::S3,
+            version: None,
+            parameters,
+        }
+    }
+
+    /// Start loads the stored configuration, overrides included, without
+    /// touching Docker (this client has no daemon behind it).
+    #[tokio::test]
+    async fn start_loads_the_stored_configuration_with_its_overrides() {
+        let service = service();
+        service
+            .load_stored_config(&config(serde_json::json!({ "port": "9002", "console_port": "9003", "access_key": "stored-access", "secret_key": "stored-secret", "env": { "TZ": "UTC" } })))
+            .await
+            .expect("stored configuration loads");
+        let loaded = service.config.read().await.clone().expect("loaded");
+        assert_eq!(
+            loaded.env_overrides,
+            std::collections::BTreeMap::from([("TZ".to_string(), "UTC".to_string())])
+        );
+    }
+
+    /// Without the values init stores, nothing is loaded: the parser would
+    /// generate them, and a container rebuilt from those would not match.
+    #[tokio::test]
+    async fn start_loads_nothing_without_the_stored_values() {
+        let service = service();
+        service
+            .load_stored_config(&config(
+                serde_json::json!({ "port": "9002", "env": { "TZ": "UTC" } }),
+            ))
+            .await
+            .expect("nothing to load is not an error");
+        assert!(service.config.read().await.is_none());
     }
 }

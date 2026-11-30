@@ -61,6 +61,15 @@ pub fn keep_original_when_untouched(
     }
 }
 
+/// Whether `parameters` (a service's stored parameters) give every one of
+/// `keys` a non-empty value. `start_with_config` loads a stored configuration
+/// only then: an engine's parser generates a missing password or port, and a
+/// container rebuilt from generated values would not match the service.
+pub fn has_stored_values(parameters: &serde_json::Value, keys: &[&str]) -> bool {
+    keys.iter()
+        .all(|key| !is_empty_parameter_value(parameters.get(*key)))
+}
+
 /// What `start()` does after trying to apply changed environment overrides
 /// to a service's existing container.
 #[derive(Debug)]
@@ -116,14 +125,11 @@ pub fn env_overrides_not_applied(
     } else {
         "the replacement failed and the original was restored"
     };
-    EngineError::failed(
-        service_name,
-        format!(
-            "Environment overrides were not applied to container {container_name}: {what}; \
-             the original container was started unchanged. Remove the overrides or resolve \
-             the cause below, then restart the service: {guard}"
-        ),
-    )
+    EngineError::EnvOverridesNotApplied {
+        service: service_name.to_string(),
+        container: container_name.to_string(),
+        reason: format!("{what}: {guard}"),
+    }
 }
 
 pub mod cluster_role;
@@ -680,6 +686,14 @@ mod env_recreate_tests {
             original_in_place,
         }
         .into()
+    }
+
+    #[test]
+    fn stored_values_must_all_be_present() {
+        let stored = serde_json::json!({ "port": "6379", "password": "x", "empty": "" });
+        assert!(has_stored_values(&stored, &["port", "password"]));
+        assert!(!has_stored_values(&stored, &["port", "empty"]));
+        assert!(!has_stored_values(&stored, &["port", "missing"]));
     }
 
     /// `init` keeps the original on a refusal; `start` then starts it and
@@ -1317,6 +1331,19 @@ pub trait ExternalService: Send + Sync {
 
     /// Start the service
     async fn start(&self) -> Result<()>;
+
+    /// Start the service with its stored configuration loaded first, so the
+    /// start-time reconciliation of changed environment overrides knows the
+    /// desired specification. A freshly constructed instance (what the
+    /// manager builds for every start) has none until this or `init` loads
+    /// it, and `init` may create or replace the container.
+    ///
+    /// Loading must have no side effects: no container is created, stopped
+    /// or removed, nothing is generated and no port is probed. Engines that
+    /// reconcile overrides on start override this; the default starts as is.
+    async fn start_with_config(&self, _service_config: ServiceConfig) -> Result<()> {
+        self.start().await
+    }
 
     /// Stop the service
     async fn stop(&self) -> Result<()>;

@@ -5053,10 +5053,12 @@ mod tests {
     /// `env` clears them even if an older runtime snapshot carried some.
     #[test]
     fn runtime_config_reload_reads_env_overrides_from_env() {
-        let docker = match Docker::connect_with_local_defaults() {
-            Ok(d) => Arc::new(d),
-            Err(_) => return,
-        };
+        // Parsing makes no Docker call: a client with no daemon behind it
+        // is enough, so the assertions always run.
+        let docker = Arc::new(
+            Docker::connect_with_http("http://127.0.0.1:1", 1, bollard::API_DEFAULT_VERSION)
+                .expect("docker client without a daemon"),
+        );
         let service = MongodbService::new("test-env".to_string(), docker);
         let base = serde_json::json!({
             "host": "localhost",

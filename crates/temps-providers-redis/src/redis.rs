@@ -323,6 +323,21 @@ pub struct RedisService {
 }
 
 impl RedisService {
+    /// Load the stored configuration, side-effect free, so `start()` can
+    /// reconcile changed environment overrides. Only when nothing is loaded
+    /// yet and `init` has stored the port and password, which the parser would
+    /// otherwise generate; otherwise `start()` starts the container as is.
+    async fn load_stored_config(&self, service_config: &ServiceConfig) -> Result<()> {
+        let loaded = self.config.read().await.is_some();
+        if !loaded && super::has_stored_values(&service_config.parameters, &["port", "password"]) {
+            let limits = ServiceResourceLimits::from_parameters(&service_config.parameters);
+            let config = self.get_redis_config(service_config.clone())?;
+            *self.config.write().await = Some(config);
+            *self.resource_limits.write().await = limits;
+        }
+        Ok(())
+    }
+
     pub fn new(name: String, docker: Arc<Docker>) -> Self {
         Self {
             name: std::sync::RwLock::new(name),
@@ -2582,6 +2597,11 @@ impl ExternalService for RedisService {
 
         Ok(env_vars)
     }
+    async fn start_with_config(&self, service_config: ServiceConfig) -> Result<()> {
+        self.load_stored_config(&service_config).await?;
+        self.start().await
+    }
+
     async fn start(&self) -> Result<()> {
         let existing_config = self.config.read().await.as_ref().cloned();
         let container_name = existing_config
@@ -5532,5 +5552,63 @@ mod engine_error_tests {
             temps_core::problemdetails::Problem::from(error).status_code,
             http::StatusCode::BAD_REQUEST
         );
+    }
+}
+
+#[cfg(test)]
+mod start_config_tests {
+    use super::*;
+
+    fn service() -> RedisService {
+        RedisService::new(
+            "cache".to_string(),
+            Arc::new(
+                bollard::Docker::connect_with_http(
+                    "http://127.0.0.1:1",
+                    1,
+                    bollard::API_DEFAULT_VERSION,
+                )
+                .expect("docker client"),
+            ),
+        )
+    }
+
+    fn config(parameters: serde_json::Value) -> ServiceConfig {
+        ServiceConfig {
+            name: "cache".to_string(),
+            service_type: ServiceType::Redis,
+            version: None,
+            parameters,
+        }
+    }
+
+    /// Start loads the stored configuration, overrides included, without
+    /// touching Docker (this client has no daemon behind it).
+    #[tokio::test]
+    async fn start_loads_the_stored_configuration_with_its_overrides() {
+        let service = service();
+        service
+            .load_stored_config(&config(serde_json::json!({ "port": "6380", "password": "stored-password", "docker_image": "redis:8", "env": { "TZ": "UTC" } })))
+            .await
+            .expect("stored configuration loads");
+        let loaded = service.config.read().await.clone().expect("loaded");
+        assert_eq!(
+            loaded.env_overrides,
+            std::collections::BTreeMap::from([("TZ".to_string(), "UTC".to_string())])
+        );
+    }
+
+    /// Without the values init stores, nothing is loaded: the parser would
+    /// generate them, and a container rebuilt from those would not match.
+    #[tokio::test]
+    async fn start_loads_nothing_without_the_stored_values() {
+        let service = service();
+        service
+            .load_stored_config(&config(
+                serde_json::json!({ "port": "6380", "env": { "TZ": "UTC" } }),
+            ))
+            .await
+            .expect("nothing to load is not an error");
+        assert!(service.config.read().await.is_none());
     }
 }
