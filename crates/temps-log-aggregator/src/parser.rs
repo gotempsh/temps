@@ -344,8 +344,9 @@ pub fn mask_uri_passwords(line: &str) -> std::borrow::Cow<'_, str> {
 /// could.
 fn numeric_level(n: u64) -> LogLevel {
     match n {
-        0..=2 => LogLevel::Error,
-        3..=4 => LogLevel::Warn,
+        // RFC 5424: 0 emergency .. 3 error, 4 warning.
+        0..=3 => LogLevel::Error,
+        4 => LogLevel::Warn,
         5..=6 => LogLevel::Info,
         7 => LogLevel::Debug,
         8..=9 => LogLevel::Trace,
@@ -921,16 +922,16 @@ fn strip_ansi(line: &str) -> std::borrow::Cow<'_, str> {
 ///
 /// Detection runs on an ANSI-stripped copy; the returned message keeps the
 /// caller's bytes, so a colourised line is stored exactly as it arrived.
-/// The one exception is the `[LEVEL] rest` form, which drops its prefix from
-/// the message anyway.
+/// The `[LEVEL] rest` form drops its bracketed prefix from the message, and
+/// the rest is still cut from the original bytes, not the stripped copy.
 fn detect_level_from_text(line: &str) -> (LogLevel, String) {
     let trimmed = line.trim();
     let probe = strip_ansi(trimmed);
     let probe = probe.as_ref().trim();
 
     // Try bracket style: [ERROR], [WARN], etc.
-    if let Some(rest) = try_bracket_level(probe) {
-        return rest;
+    if let Some(level) = try_bracket_level(probe) {
+        return (level, after_bracket_prefix(trimmed).to_string());
     }
 
     // Try key=value style: level=error
@@ -948,15 +949,29 @@ fn detect_level_from_text(line: &str) -> (LogLevel, String) {
 }
 
 /// Try to detect level from `[LEVEL]` or `[level]` prefix.
-fn try_bracket_level(line: &str) -> Option<(LogLevel, String)> {
+fn try_bracket_level(line: &str) -> Option<LogLevel> {
     if !line.starts_with('[') {
         return None;
     }
     let close = line.find(']')?;
-    let inside = &line[1..close];
-    let level = LogLevel::parse(inside.trim())?;
-    let msg = line[close + 1..].trim().to_string();
-    Some((level, msg))
+    LogLevel::parse(line[1..close].trim())
+}
+
+/// The message after a `[LEVEL]` prefix, cut from the original (unstripped)
+/// line so ANSI bytes in the body survive. A CSI colour sequence
+/// (`ESC [ ... m`) never contains `]`, so the first `]` not introduced by an
+/// `ESC` (an OSC sequence) is the one that closes the level bracket. Falls
+/// back to the whole line if no such `]` exists.
+fn after_bracket_prefix(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let close = bytes
+        .iter()
+        .enumerate()
+        .position(|(i, &b)| b == b']' && (i == 0 || bytes[i - 1] != 0x1b));
+    match close {
+        Some(i) => line[i + 1..].trim(),
+        None => line,
+    }
 }
 
 /// Try to detect level from `level=error` style.
@@ -1717,7 +1732,7 @@ mod tests {
         for (n, expected) in [
             (0, LogLevel::Error),
             (2, LogLevel::Error),
-            (3, LogLevel::Warn),
+            (3, LogLevel::Error),
             (4, LogLevel::Warn),
             (5, LogLevel::Info),
             (6, LogLevel::Info),
@@ -1801,6 +1816,17 @@ mod tests {
             &test_ctx(),
         );
         assert!(line.msg.contains('\u{1b}'), "raw message is preserved");
+
+        // The `[LEVEL] rest` form drops the prefix but keeps the body's bytes,
+        // including when the bracket itself is colourised.
+        for raw in [
+            "[ERROR] \u{1b}[31mconnection refused\u{1b}[0m",
+            "[\u{1b}[31mERROR\u{1b}[0m] \u{1b}[31mconnection refused\u{1b}[0m",
+        ] {
+            let line = parse_log_line(raw, Utc::now(), LogStream::Stdout, &test_ctx());
+            assert_eq!(line.level, LogLevel::Error, "{raw:?}");
+            assert_eq!(line.msg, "\u{1b}[31mconnection refused\u{1b}[0m", "{raw:?}");
+        }
     }
 
     #[test]
