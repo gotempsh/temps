@@ -68,6 +68,22 @@ use crate::types::{ContextLine, LineContext, LogLine, LogSource};
 #[derive(Debug, Clone)]
 pub struct SearchBudget {
     /// Wall-clock budget for one `search` call.
+    ///
+    /// Being wall-clock, it is the one input to a search that is not a pure
+    /// function of the query: two runs of the *same closed window* can stop
+    /// at different chunks, so the same request can return a different number
+    /// of lines each time, and a line visible on one run can sit past the
+    /// budget on the next. That is deliberate — the alternative is an
+    /// unbounded search on shared hardware — and it is not data loss: the page
+    /// is still a strict prefix of the complete result (see the module docs),
+    /// and whenever the budget bites, the reply carries `partial = true` plus
+    /// `scanned_back_to` and a cursor that resumes exactly where this page
+    /// stopped. Only a cursor walk to `next_cursor == None` covers the whole
+    /// window.
+    ///
+    /// Any client that reports a page as a total is therefore wrong, not the
+    /// engine: `partial` and `next_cursor` are the contract, and both the
+    /// console and the CLI must surface them.
     pub time: Duration,
     /// Decompressed bytes one `search` call may process. This bounds work,
     /// not memory (blocks are decoded one at a time per in-flight chunk):

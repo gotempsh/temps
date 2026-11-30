@@ -35,7 +35,8 @@ const settings = {
     },
   ],
 }
-function mount(open = true, role = 'admin') {
+const trigger = { name: /AI access/ }
+function mount(open = true, role = 'admin', defaultOpen = false) {
   const client = new QueryClient({
     defaultOptions: {
       queries: { retry: false },
@@ -60,23 +61,59 @@ function mount(open = true, role = 'admin') {
           refetch: () => {},
         }}
       >
-        <PluginAiTools name="reports" />
+        <PluginAiTools
+          name="reports"
+          openForLink={defaultOpen ? 'entry' : null}
+        />
       </AuthContext.Provider>
     </QueryClientProvider>
   )
-  if (open) fireEvent.click(view.getByRole('button', { name: 'AI chat tools' }))
+  if (open) fireEvent.click(view.getByRole('button', trigger))
   return view
 }
 
 test('keeps an always-visible compact entry point without opening optional settings', async () => {
   mockApi({ 'GET /x/plugins/reports/ai-tools': () => jsonResponse(settings) })
   const view = mount(false)
-  expect(await view.findByText('AI access off · 2 tools')).toBeTruthy()
+  // The state is read off the control itself; the count is its tooltip.
+  expect(await view.findByText('Off')).toBeTruthy()
+  expect(view.getByRole('button', trigger).getAttribute('title')).toBe(
+    'AI chat cannot use the 2 tools of this plugin'
+  )
   expect(view.queryByRole('dialog')).toBeNull()
   expect(view.queryByRole('checkbox')).toBeNull()
-  fireEvent.click(view.getByRole('button', { name: 'AI chat tools' }))
+  fireEvent.click(view.getByRole('button', trigger))
   expect(await view.findByRole('dialog')).toBeTruthy()
   expect(view.getByText('List reports')).toBeTruthy()
+})
+
+test('says when access is on, and how many tools that covers', async () => {
+  mockApi({
+    'GET /x/plugins/reports/ai-tools': () =>
+      jsonResponse({ ...settings, enabled: true, tools: [settings.tools[0]] }),
+  })
+  const view = mount(false)
+  expect(await view.findByText('On')).toBeTruthy()
+  expect(view.getByRole('button', trigger).getAttribute('title')).toBe(
+    'AI chat can use 1 tool of this plugin'
+  )
+})
+
+test('a failed read is shown on the control, not as an empty plugin', async () => {
+  mockApi({
+    'GET /x/plugins/reports/ai-tools': () =>
+      jsonResponse({ title: 'Unavailable' }, 503),
+  })
+  const view = mount(false)
+  expect(await view.findByText('Unavailable')).toBeTruthy()
+  expect(view.queryByText('No tools')).toBeNull()
+})
+
+test('a link to the setting opens the access dialog at once', async () => {
+  mockApi({ 'GET /x/plugins/reports/ai-tools': () => jsonResponse(settings) })
+  const view = mount(false, 'admin', true)
+  expect(await view.findByRole('dialog')).toBeTruthy()
+  expect(await view.findByText('List reports')).toBeTruthy()
 })
 
 test('keeps the empty state discoverable before opening settings', async () => {
@@ -85,8 +122,11 @@ test('keeps the empty state discoverable before opening settings', async () => {
       jsonResponse({ ...settings, tools: [] }),
   })
   const view = mount(false)
-  expect(await view.findByText('No AI tools declared')).toBeTruthy()
-  expect(view.getByRole('button', { name: 'AI chat tools' })).toBeTruthy()
+  expect(await view.findByText('No tools')).toBeTruthy()
+  expect(view.getByRole('button', trigger).getAttribute('title')).toBe(
+    'This plugin declares no AI tools'
+  )
+  expect(view.getByRole('button', trigger)).toBeTruthy()
 })
 
 test('lists read/write tools and saves consent with actor identity and success feedback', async () => {
@@ -106,6 +146,15 @@ test('lists read/write tools and saves consent with actor identity and success f
     name: 'Allow AI chat to use these tools',
   })
   expect(toggle.getAttribute('aria-checked')).toBe('false')
+  // Consent that takes effect with Save is a checkbox, never a switch, which
+  // would look like it had already taken effect.
+  expect(view.queryByRole('switch')).toBeNull()
+  // What is said before consent promises no prompt: in its automatic mode
+  // AI chat can run an ordinary write without asking.
+  expect(
+    view.getByText(/Write tools use the existing approval flow/)
+  ).toBeTruthy()
+  expect(view.queryByText(/ask for approval first/)).toBeNull()
   fireEvent.click(toggle)
   expect(submitted).toBeUndefined()
   fireEvent.click(view.getByRole('button', { name: 'Save' }))
@@ -127,7 +176,8 @@ test('always renders the AI tools section and empty state', async () => {
   expect(
     await view.findByText('This plugin declares no AI tools.')
   ).toBeTruthy()
-  expect(view.getByText('AI chat tools')).toBeTruthy()
+  // Behind the open dialog, so it is found by its text and not its role.
+  expect(view.getByText('AI access')).toBeTruthy()
   expect(view.getByRole('checkbox')).toBeTruthy()
 })
 
@@ -242,6 +292,6 @@ test('does not request or show admin consent settings for non-administrators', a
   })
   const view = mount(false, 'user')
   await new Promise((resolve) => setTimeout(resolve, 10))
-  expect(view.queryByRole('button', { name: 'AI chat tools' })).toBeNull()
+  expect(view.queryByRole('button', trigger)).toBeNull()
   expect(requests).toBe(0)
 })

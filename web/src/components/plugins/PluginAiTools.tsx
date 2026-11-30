@@ -7,7 +7,7 @@ import { useEffect, useState } from 'react'
 import { useForm, useWatch } from 'react-hook-form'
 import { z } from 'zod'
 import { zodResolver } from '@hookform/resolvers/zod'
-import { SaveRow, SettingsSection } from '@temps-sdk/ds'
+import { SaveRow, StatusDot, type StatusTone } from '@temps-sdk/ds'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Label } from '@/components/ui/label'
 import { Skeleton } from '@/components/ui/skeleton'
@@ -24,6 +24,7 @@ import { Bot } from 'lucide-react'
 import { toast } from 'sonner'
 import { useIsInstanceAdmin } from '@/hooks/useIsInstanceAdmin'
 import { useSensitiveActionVerification } from '@/hooks/useSensitiveActionVerification'
+import { cn } from '@/lib/utils'
 
 const consentSchema = z.object({
   enabled: z.boolean(),
@@ -31,9 +32,86 @@ const consentSchema = z.object({
   installation_revision: z.string().min(1),
 })
 
-export function PluginAiTools({ name }: { name: string }) {
+/** What the header control says about a plugin's AI access, at a glance. */
+function accessSummary(
+  failed: boolean,
+  settings: { enabled: boolean; tools: unknown[] } | undefined
+): { tone: StatusTone; label: string; title: string } {
+  if (failed || !settings)
+    return {
+      tone: 'warn',
+      label: 'Unavailable',
+      title: 'AI tools of this plugin could not be loaded',
+    }
+  const count = settings.tools.length
+  if (count === 0)
+    return {
+      tone: 'idle',
+      label: 'No tools',
+      title: 'This plugin declares no AI tools',
+    }
+  const tools = count === 1 ? '1 tool' : `${count} tools`
+  return settings.enabled
+    ? {
+        tone: 'ok',
+        label: 'On',
+        title: `AI chat can use ${tools} of this plugin`,
+      }
+    : {
+        tone: 'idle',
+        label: 'Off',
+        title: `AI chat cannot use the ${tools} of this plugin`,
+      }
+}
+
+/**
+ * Whether AI chat may use a plugin's tools: one compact control for the
+ * plugin's header, showing the state, that opens the access dialog.
+ * Administrators only; nothing is rendered or requested for anyone else.
+ */
+export function PluginAiTools({
+  name,
+  openForLink = null,
+  historyStep = null,
+  className,
+}: {
+  name: string
+  /**
+   * The navigation that followed a link to this setting, or null when the
+   * address is not that link. The access dialog opens for each one: at once
+   * when the page is entered by the link, and again every time the link is
+   * followed while the control is already shown, also after it was closed.
+   */
+  openForLink?: string | null
+  /**
+   * The navigation that was a step through history (Back or Forward), or
+   * null for any other. A dialog the link opened closes when such a step
+   * leaves the link: Back returns to the plugin, not to its page under the
+   * dialog. One opened with the button stays. So does one whose address
+   * changes in any other way, as when the plugin reports its route while the
+   * dialog is open.
+   */
+  historyStep?: string | null
+  className?: string
+}) {
   const isAdmin = useIsInstanceAdmin()
-  const [open, setOpen] = useState(false)
+  // What opened the dialog, or null while it is closed.
+  const [open, setOpen] = useState<'link' | 'button' | null>(
+    openForLink !== null ? 'link' : null
+  )
+  // A link followed from the plugin's own page changes the address without
+  // remounting this control, so the dialog opens when the link arrives.
+  const [followed, setFollowed] = useState(openForLink)
+  if (followed !== openForLink) {
+    setFollowed(openForLink)
+    if (openForLink !== null) setOpen('link')
+  }
+  const [stepped, setStepped] = useState(historyStep)
+  if (stepped !== historyStep) {
+    setStepped(historyStep)
+    if (historyStep !== null && openForLink === null && open === 'link')
+      setOpen(null)
+  }
   const client = useQueryClient()
   const queryKey = ['plugin-ai-tools', name]
   const { handleSensitiveActionError, verificationDialog } =
@@ -100,29 +178,35 @@ export function PluginAiTools({ name }: { name: string }) {
     }
   }
   if (!isAdmin) return null
+  const summary = accessSummary(tools.isError, tools.data)
+  const toolCount = tools.data?.tools.length ?? 0
   return (
     <>
-      <section
+      <Button
+        // Where the command palette's entry for this setting points.
         id="setting-plugin-ai-tools"
-        className="flex flex-wrap items-center gap-2"
+        variant="outline"
+        size="sm"
+        className={cn('h-7 gap-2 px-2.5', className)}
+        title={tools.isPending ? undefined : summary.title}
+        onClick={() => setOpen('button')}
       >
-        <Button variant="ghost" size="sm" onClick={() => setOpen(true)}>
-          <Bot className="mr-2 size-4" aria-hidden="true" />
-          AI chat tools
-        </Button>
+        <Bot className="size-3.5" aria-hidden="true" />
+        <span className="max-sm:sr-only">AI access</span>
         {tools.isPending ? (
-          <Skeleton className="h-4 w-32" />
+          <Skeleton className="h-3 w-6" />
         ) : (
-          <span className="text-xs text-muted-foreground">
-            {tools.isError
-              ? 'AI tools unavailable'
-              : tools.data?.tools.length === 0
-                ? 'No AI tools declared'
-                : `AI access ${tools.data?.enabled ? 'on' : 'off'} · ${tools.data?.tools.length ?? 0} tools`}
+          <span className="flex items-center gap-1.5 text-xs font-normal text-muted-foreground">
+            <StatusDot tone={summary.tone} />
+            {summary.label}
           </span>
         )}
-      </section>
-      <Dialog open={open} onOpenChange={setOpen}>
+      </Button>
+      <Dialog
+        open={open !== null}
+        // Radix reports only a close here: the dialog has no trigger.
+        onOpenChange={(next) => setOpen(next ? 'button' : null)}
+      >
         <DialogContent className="max-h-[85dvh] overflow-y-auto">
           <DialogHeader>
             <DialogTitle>Plugin AI access</DialogTitle>
@@ -130,96 +214,116 @@ export function PluginAiTools({ name }: { name: string }) {
               Choose whether AI chat can use the tools declared by this plugin.
             </DialogDescription>
           </DialogHeader>
-          <SettingsSection title="Tools and permissions" icon={Bot}>
-            {tools.isPending ? (
-              <Skeleton className="h-16 w-full" />
-            ) : tools.isError ? (
-              <div role="alert" className="space-y-2 text-sm">
-                <p>
-                  Could not load AI tools. A platform administrator can manage
-                  this access.
-                </p>
-                <Button variant="outline" onClick={() => void tools.refetch()}>
-                  Retry
-                </Button>
-              </div>
-            ) : tools.data ? (
-              <div className="space-y-3">
-                <div className="flex items-center gap-3">
-                  <Checkbox
-                    id={`plugin-ai-${name}`}
-                    checked={enabled}
-                    aria-disabled={save.isPending}
-                    onCheckedChange={(value) => {
-                      if (!save.isPending)
-                        form.setValue('enabled', value === true, {
-                          shouldDirty: true,
-                        })
-                    }}
-                  />
+          {tools.isPending ? (
+            <Skeleton className="h-24 w-full" />
+          ) : tools.isError ? (
+            <div role="alert" className="space-y-2 text-sm">
+              <p>
+                Could not load AI tools. A platform administrator can manage
+                this access.
+              </p>
+              <Button variant="outline" onClick={() => void tools.refetch()}>
+                Retry
+              </Button>
+            </div>
+          ) : tools.data ? (
+            <div className="space-y-4">
+              {/* A checkbox, not a switch: this is consent, and it takes
+                  effect with Save, not when it is ticked. */}
+              <div className="flex items-start gap-3 rounded-md border p-3">
+                <Checkbox
+                  id={`plugin-ai-${name}`}
+                  className="mt-0.5"
+                  checked={enabled}
+                  aria-disabled={save.isPending}
+                  onCheckedChange={(value) => {
+                    if (!save.isPending)
+                      form.setValue('enabled', value === true, {
+                        shouldDirty: true,
+                      })
+                  }}
+                />
+                <div className="space-y-1">
                   <Label htmlFor={`plugin-ai-${name}`}>
                     Allow AI chat to use these tools
                   </Label>
-                </div>
-                <p className="text-sm text-muted-foreground">
-                  Enabling lets AI chat read plugin data as the signed-in user.
-                  Write tools use the existing approval flow. Plugin permissions
-                  still apply. Updating the plugin binary turns AI access off
-                  until you enable it again.
-                </p>
-                {!tools.data.enabled && (
                   <p className="text-sm text-muted-foreground">
-                    AI access is off. Enable it to ask questions such as “show
-                    my latest reports”.
+                    AI chat reads plugin data as the signed-in user. Write tools
+                    use the existing approval flow. Plugin permissions still
+                    apply. Updating the plugin turns access off until you allow
+                    it again.
                   </p>
-                )}
-                {save.isError && (
-                  <div role="alert" className="space-y-2 text-sm">
-                    <p className="text-destructive">
-                      Could not update AI access. Reload settings to discard
-                      this edit and check the current installation before
-                      choosing access again.
+                  {!tools.data.enabled && (
+                    <p className="text-sm text-muted-foreground">
+                      AI access is off. Enable it to ask questions such as “show
+                      my latest reports”.
                     </p>
-                    <Button
-                      variant="outline"
-                      aria-disabled={tools.isFetching}
-                      onClick={() => {
-                        if (!tools.isFetching) void reloadSettings()
-                      }}
-                    >
-                      {tools.isFetching
-                        ? 'Reloading settings…'
-                        : 'Reload settings'}
-                    </Button>
-                  </div>
-                )}
-                {tools.data.tools.length === 0 ? (
+                  )}
+                </div>
+              </div>
+              {save.isError && (
+                <div role="alert" className="space-y-2 text-sm">
+                  <p className="text-destructive">
+                    Could not update AI access. Reload settings to discard this
+                    edit and check the current installation before choosing
+                    access again.
+                  </p>
+                  <Button
+                    variant="outline"
+                    aria-disabled={tools.isFetching}
+                    onClick={() => {
+                      if (!tools.isFetching) void reloadSettings()
+                    }}
+                  >
+                    {tools.isFetching
+                      ? 'Reloading settings…'
+                      : 'Reload settings'}
+                  </Button>
+                </div>
+              )}
+              <div className="space-y-2">
+                <h3 className="text-sm font-medium">
+                  Tools{' '}
+                  <span className="font-normal text-muted-foreground">
+                    {toolCount}
+                  </span>
+                </h3>
+                {toolCount === 0 ? (
                   <p className="text-sm text-muted-foreground">
                     This plugin declares no AI tools.
                   </p>
                 ) : (
-                  <ul className="max-h-48 overflow-y-auto space-y-2">
+                  <ul className="max-h-56 divide-y overflow-y-auto rounded-md border">
                     {tools.data.tools.map((tool) => (
-                      <li key={tool.name} className="text-sm break-words">
-                        <span className="font-medium">{tool.name}</span>{' '}
-                        <Badge variant="outline">{tool.access}</Badge>
-                        <p className="text-muted-foreground">
-                          {tool.description}
-                        </p>
+                      <li
+                        key={tool.name}
+                        className="flex items-start justify-between gap-3 px-3 py-2 text-sm"
+                      >
+                        <div className="min-w-0 space-y-0.5">
+                          <p className="font-mono text-xs [overflow-wrap:anywhere]">
+                            {tool.name}
+                          </p>
+                          <p className="text-muted-foreground [overflow-wrap:anywhere]">
+                            {tool.description}
+                          </p>
+                        </div>
+                        <Badge variant="outline" className="shrink-0">
+                          {tool.access}
+                        </Badge>
                       </li>
                     ))}
                   </ul>
                 )}
               </div>
-            ) : null}
-            <SaveRow
-              dirty={dirty}
-              saving={save.isPending}
-              disabled={!tools.data || tools.isError}
-              onSave={() => void form.handleSubmit(toggle)()}
-            />
-            {verificationDialog}
-          </SettingsSection>
+            </div>
+          ) : null}
+          <SaveRow
+            dirty={dirty}
+            saving={save.isPending}
+            disabled={!tools.data || tools.isError}
+            onSave={() => void form.handleSubmit(toggle)()}
+          />
+          {verificationDialog}
         </DialogContent>
       </Dialog>
     </>

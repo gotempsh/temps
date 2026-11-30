@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { ASSISTANT_URL } from '@/lib/assistant-entry'
+import { fillsContentBox, PLUGIN_PAGE_ROUTE } from '@/lib/content-box'
 import { RedirectWithQuery } from '@/components/routing/RedirectWithQuery'
 import { RetiredAiWorkspaceRedirect } from '@/components/routing/RetiredAiWorkspaceRedirect'
 import { CommandPalette } from '@/components/command/CommandPalette'
@@ -608,7 +609,10 @@ const FullAppRoutes = () => {
   // The assistant is a page like any other: same sidebar, header and
   // banners. Only its content box differs: the conversation fills what is
   // left exactly and scrolls inside itself, so the composer stays in view.
-  const chatPage = useLocation().pathname === ASSISTANT_URL
+  const { pathname } = useLocation()
+  const chatPage = pathname === ASSISTANT_URL
+  // A plugin's page fills the same box, edge to edge: see `fillsContentBox`.
+  const fillsBox = fillsContentBox(pathname)
   // On a phone the keyboard must not push the header off screen.
   useVisualViewportFit(chatPage)
   // A link to a setting lands on that setting, on every page.
@@ -732,22 +736,22 @@ const FullAppRoutes = () => {
                 <div
                   data-console-scroll
                   className={
-                    chatPage
+                    fillsBox
                       ? 'flex-1 min-h-0 overflow-hidden flex flex-col'
                       : 'flex-1 min-h-0 overflow-y-auto py-2 px-0 sm:p-4'
                   }
                 >
-                  {/* The chat fills this box exactly, so a banner
+                  {/* The chat (and a plugin's page) fills this box exactly, so a banner
                       gets its own row and the page the rest: stacked in a
                       plain block, the banner pushed the chat's input off the
                       bottom of the screen. Elsewhere the wrapper is
                       `contents`, leaving the scrolling pages as they were. */}
                   <RouteQueryFailureBanner
                     className={
-                      chatPage ? 'shrink-0 px-2 pt-2 pb-0 sm:px-2' : undefined
+                      fillsBox ? 'shrink-0 px-2 pt-2 pb-0 sm:px-2' : undefined
                     }
                   />
-                  <div className={chatPage ? 'min-h-0 flex-1' : 'contents'}>
+                  <div className={fillsBox ? 'min-h-0 flex-1' : 'contents'}>
                     <RoutedPage>
                       <Routes>
                         {extraRoutes?.map((r) => (
@@ -1404,7 +1408,7 @@ const FullAppRoutes = () => {
                         />
                         {/* External plugin routes */}
                         <Route
-                          path="/plugins/:pluginName/*"
+                          path={PLUGIN_PAGE_ROUTE}
                           element={<PluginPage />}
                         />
                         <Route path="*" element={<NotFound />} />

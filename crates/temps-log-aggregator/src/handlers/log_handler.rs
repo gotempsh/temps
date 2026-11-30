@@ -12,7 +12,7 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::IntoResponse;
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use tokio_stream::StreamExt;
 use utoipa::{OpenApi, ToSchema};
@@ -582,6 +582,64 @@ pub fn configure_routes() -> Router<Arc<LogAggregatorAppState>> {
         .merge(super::ingest::configure_routes())
 }
 
+// ── Request parsing ─────────────────────────────────────────────────────
+
+/// The canonical level names, for the error message when a caller sends
+/// something else. [`LogLevel::parse`] also accepts the aliases documented on
+/// it (`WARNING`, `ERR`, `FATAL`, `CRIT`, …); the message names the canonical
+/// five because those are what the API returns and what the CLI offers.
+const LEVEL_NAMES: &str = "TRACE, DEBUG, INFO, WARN, ERROR";
+
+/// Parse one optional RFC 3339 window bound.
+///
+/// A value that does not parse is a 400 naming the field and the value, not a
+/// silent fallback to the default. It used to be dropped with `.ok()`, so a
+/// malformed `start_time` searched the default last hour instead of the window
+/// the caller asked for — and an empty result read as "nothing happened" rather
+/// than "your timestamp was rejected".
+fn parse_window_bound(raw: Option<&str>, field: &str) -> Result<Option<DateTime<Utc>>, Problem> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    match chrono::DateTime::parse_from_rfc3339(raw) {
+        Ok(dt) => Ok(Some(dt.with_timezone(&Utc))),
+        Err(e) => Err(temps_core::error_builder::bad_request()
+            .type_("https://temps.sh/probs/invalid-timestamp")
+            .title("Invalid Timestamp")
+            .detail(format!(
+                "{field} {raw:?} is not an RFC 3339 timestamp ({e}); expected a value like \
+                 2026-11-29T21:36:00Z"
+            ))
+            .value("field", field)
+            .value("value", raw)
+            .build()),
+    }
+}
+
+/// Parse the requested level filter.
+///
+/// An unrecognised level is a 400 naming it. They used to be dropped by
+/// `filter_map`, which turned `levels: ["WARNN"]` into an empty filter — and an
+/// empty filter means *every* level, so a typo silently widened the search and
+/// the caller read the result as "no warnings found".
+fn parse_levels(raw: &[String]) -> Result<Vec<LogLevel>, Problem> {
+    raw.iter()
+        .map(|level| {
+            LogLevel::parse(level).ok_or_else(|| {
+                temps_core::error_builder::bad_request()
+                    .type_("https://temps.sh/probs/invalid-log-level")
+                    .title("Invalid Log Level")
+                    .detail(format!(
+                        "{level:?} is not a log level; expected one of {LEVEL_NAMES}"
+                    ))
+                    .value("value", level)
+                    .value("expected", LEVEL_NAMES)
+                    .build()
+            })
+        })
+        .collect()
+}
+
 // ── Handlers ────────────────────────────────────────────────────────────
 
 /// Search logs with structured filters and full text search
@@ -646,24 +704,18 @@ async fn search_logs(
     };
 
     let now = Utc::now();
-    let start_time = request
-        .start_time
-        .as_ref()
-        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-        .map(|dt| dt.with_timezone(&Utc))
-        .unwrap_or(now - Duration::hours(1));
-    let end_time = request
-        .end_time
-        .as_ref()
-        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-        .map(|dt| dt.with_timezone(&Utc))
-        .unwrap_or(now);
+    let start_time = parse_window_bound(request.start_time.as_deref(), "start_time")?
+        .unwrap_or_else(|| {
+            // Matches the documented default on `SearchLogsRequest::start_time`
+            // and the CLI's `--start-time` help. Keep all three in step.
+            now - Duration::hours(1)
+        });
+    // An inverted or empty window is already a typed validation error from
+    // `LogQuery::validate`, which every store caller shares; it is not
+    // re-checked here.
+    let end_time = parse_window_bound(request.end_time.as_deref(), "end_time")?.unwrap_or(now);
 
-    let levels: Vec<LogLevel> = request
-        .levels
-        .iter()
-        .filter_map(|l| LogLevel::parse(l))
-        .collect();
+    let levels = parse_levels(&request.levels)?;
 
     let filter = LogSearchFilter {
         project_id: request.project_id,
@@ -764,6 +816,7 @@ async fn get_log_context(
     ),
     responses(
         (status = 200, description = "SSE stream of log lines"),
+        (status = 400, description = "Invalid level filter", body = ProblemDetails),
         (status = 401, description = "Unauthorized", body = ProblemDetails)
     ),
     security(("bearer_auth" = []))
@@ -803,11 +856,7 @@ async fn tail_logs(
         }
     }
 
-    let levels: Vec<LogLevel> = request
-        .levels
-        .iter()
-        .filter_map(|l| LogLevel::parse(l))
-        .collect();
+    let levels = parse_levels(&request.levels)?;
 
     let filter = TailFilter {
         project_id: request.project_id,
@@ -953,6 +1002,115 @@ mod tests {
             .unwrap();
         let detail: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert!(detail["detail"].as_str().unwrap().contains("project 7"));
+    }
+
+    // ── Request parsing: loud rejection, not a silent default ──────────
+    //
+    // These run without a database: validation happens before any service
+    // call, which is the point — a bad filter must never reach the store and
+    // come back as "no matches".
+
+    async fn problem_parts(problem: Problem) -> (StatusCode, serde_json::Value) {
+        use axum::response::IntoResponse;
+        let response = problem.into_response();
+        let status = response.status();
+        assert_eq!(
+            response.headers()["content-type"],
+            "application/problem+json"
+        );
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&body).unwrap())
+    }
+
+    #[tokio::test]
+    async fn an_unparseable_window_bound_is_a_400_naming_the_value() {
+        let err = parse_window_bound(Some("2026-11-29 21:36"), "start_time")
+            .expect_err("a non-RFC-3339 timestamp must be rejected");
+        let (status, body) = problem_parts(err).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let detail = body["detail"].as_str().unwrap();
+        assert!(detail.contains("start_time"), "{detail}");
+        assert!(detail.contains("2026-11-29 21:36"), "{detail}");
+        assert_eq!(body["value"], "2026-11-29 21:36");
+        assert_eq!(body["field"], "start_time");
+
+        let err = parse_window_bound(Some("yesterday"), "end_time")
+            .expect_err("a relative phrase must be rejected");
+        let (status, body) = problem_parts(err).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body["detail"].as_str().unwrap().contains("end_time"));
+    }
+
+    #[tokio::test]
+    async fn a_valid_window_bound_parses_and_absence_means_default() {
+        let parsed = parse_window_bound(Some("2026-11-29T21:36:00Z"), "start_time").unwrap();
+        assert_eq!(
+            parsed,
+            Some("2026-11-29T21:36:00Z".parse::<DateTime<Utc>>().unwrap())
+        );
+        // An offset is normalised to UTC rather than rejected.
+        let parsed = parse_window_bound(Some("2026-11-29T22:36:00+01:00"), "start_time").unwrap();
+        assert_eq!(
+            parsed,
+            Some("2026-11-29T21:36:00Z".parse::<DateTime<Utc>>().unwrap())
+        );
+        // Absent is the caller opting into the handler's documented default.
+        assert_eq!(parse_window_bound(None, "start_time").unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn an_unknown_level_is_a_400_and_never_widens_the_search() {
+        let err = parse_levels(&["WARNN".to_string()])
+            .expect_err("a misspelled level must be rejected, not dropped");
+        let (status, body) = problem_parts(err).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let detail = body["detail"].as_str().unwrap();
+        assert!(
+            detail.contains("WARNN"),
+            "names the rejected value: {detail}"
+        );
+        assert!(
+            detail.contains(LEVEL_NAMES),
+            "lists what is accepted: {detail}"
+        );
+        assert_eq!(body["value"], "WARNN");
+        assert_eq!(body["expected"], LEVEL_NAMES);
+
+        // One bad value among good ones still fails: dropping it would turn
+        // the filter into "every level" and report that as the answer.
+        let err = parse_levels(&["ERROR".to_string(), "WARNN".to_string(), "INFO".to_string()])
+            .expect_err("one bad level fails the request");
+        let (status, _) = problem_parts(err).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn known_levels_and_their_aliases_parse() {
+        assert_eq!(parse_levels(&[]).unwrap(), Vec::<LogLevel>::new());
+        assert_eq!(
+            parse_levels(&[
+                "error".to_string(),
+                "WARN".to_string(),
+                "Info".to_string(),
+                "DEBUG".to_string(),
+                "trace".to_string(),
+            ])
+            .unwrap(),
+            vec![
+                LogLevel::Error,
+                LogLevel::Warn,
+                LogLevel::Info,
+                LogLevel::Debug,
+                LogLevel::Trace,
+            ]
+        );
+        // Aliases documented on `LogLevel::parse` keep working.
+        assert_eq!(
+            parse_levels(&["WARNING".to_string(), "FATAL".to_string()]).unwrap(),
+            vec![LogLevel::Warn, LogLevel::Error]
+        );
     }
 
     use super::*;

@@ -1198,7 +1198,7 @@ async function capabilitiesAction(options: { json?: boolean }): Promise<void> {
   newline()
 }
 
-function levelColor(level: string): string {
+export function levelColor(level: string): string {
   if (level === 'ERROR') return colors.error(level)
   if (level === 'WARN') return colors.warning(level)
   if (level === 'INFO') return colors.bold(level)

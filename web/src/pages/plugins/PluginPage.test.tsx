@@ -10,7 +10,14 @@ import {
   screen,
   waitFor,
 } from '@testing-library/react'
-import { Link, MemoryRouter, Route, Routes, useLocation } from 'react-router'
+import {
+  Link,
+  MemoryRouter,
+  Route,
+  Routes,
+  useLocation,
+  useNavigate,
+} from 'react-router'
 import { AuthContext } from '@/contexts/AuthContext-shared'
 import { PluginsContext } from '@/contexts/PluginsContext-shared'
 import { jsonResponse, mockApi, restoreAllMockApis } from '@/test/fetch-mock'
@@ -33,9 +40,17 @@ const manifest = (name: string): PluginManifest => ({
 const REPORTS_PAGE = '/api/x/reports/~ticket-of-reports/ui/'
 const AUDIT_PAGE = '/api/x/audit/~ticket-of-audit/ui/'
 
+const AI_TOOLS = {
+  actor_id: '00000000-0000-4000-8000-000000000001',
+  installation_revision: 'binary-one',
+  enabled: true,
+  tools: [{ name: 'plugin.reports.list', access: 'read', description: 'List' }],
+}
+
 function page(
   routes: Parameters<typeof mockApi>[0] = {},
-  at = '/plugins/reports'
+  at = '/plugins/reports',
+  { role = 'user', hideHeader = false, version = '1.0.0' } = {}
 ) {
   const api = mockApi({
     'GET /x/plugins/reports/ai-tools': () => jsonResponse({ tools: [] }),
@@ -44,40 +59,69 @@ function page(
     'POST /x/plugins/audit/page': () => jsonResponse({ path: AUDIT_PAGE }),
     ...routes,
   })
-  const plugins = [manifest('reports'), manifest('audit')]
   const client = new QueryClient()
-  const view = render(
-    <QueryClientProvider client={client}>
-      <AuthContext.Provider value={{ user: { role: 'user' } } as never}>
-        <PluginsContext.Provider
-          value={{
-            plugins,
-            isLoading: false,
-            platformNavEntries: [],
-            settingsNavEntries: [],
-            projectNavEntries: [],
-            getPlugin: (name) => plugins.find((plugin) => plugin.name === name),
-          }}
-        >
-          <MemoryRouter initialEntries={[at]}>
-            <Link to="/plugins/audit">Open audit</Link>
-            <Routes>
-              <Route
-                path="/plugins/:pluginName/*"
-                element={
-                  <>
-                    <PluginPage />
-                    <Address />
-                  </>
-                }
-              />
-            </Routes>
-          </MemoryRouter>
-        </PluginsContext.Provider>
-      </AuthContext.Provider>
-    </QueryClientProvider>
+  // The same tree for every render, so a manifest that changes is a refresh
+  // of the page that is open, not another page.
+  const tree = (hidesHeader: boolean) => {
+    const plugins = [
+      { ...manifest('reports'), version, hide_header: hidesHeader },
+      manifest('audit'),
+    ]
+    return (
+      <QueryClientProvider client={client}>
+        <AuthContext.Provider value={{ user: { role } } as never}>
+          <PluginsContext.Provider
+            value={{
+              plugins,
+              isLoading: false,
+              platformNavEntries: [],
+              settingsNavEntries: [],
+              projectNavEntries: [],
+              getPlugin: (name) =>
+                plugins.find((plugin) => plugin.name === name),
+            }}
+          >
+            <MemoryRouter initialEntries={[at]}>
+              <Link to="/plugins/audit">Open audit</Link>
+              <Link to="/plugins/reports#setting-plugin-ai-tools">
+                Reports AI access
+              </Link>
+              <Back />
+              <Routes>
+                <Route
+                  path="/plugins/:pluginName/*"
+                  element={
+                    <>
+                      <PluginPage />
+                      <Address />
+                    </>
+                  }
+                />
+              </Routes>
+            </MemoryRouter>
+          </PluginsContext.Provider>
+        </AuthContext.Provider>
+      </QueryClientProvider>
+    )
+  }
+  const view = render(tree(hideHeader))
+  return {
+    ...view,
+    api,
+    client,
+    /** The list of plugins read again, with the header hidden or not. */
+    refreshManifest: (hidesHeader: boolean) => view.rerender(tree(hidesHeader)),
+  }
+}
+
+/** The browser's Back button. */
+function Back() {
+  const navigate = useNavigate()
+  return (
+    <button type="button" onClick={() => navigate(-1)}>
+      Browser back
+    </button>
   )
-  return { ...view, api, client }
 }
 
 /** The console's address, as the address bar would show it. */
@@ -156,9 +200,14 @@ test("one plugin's unavailable notice is not shown for the plugin opened next", 
         503
       ),
   })
-  expect(await screen.findByText(/Plugin reports is disabled/)).toBeTruthy()
+  const notice = await screen.findByText(/Plugin reports is disabled/)
   // Nothing of the plugin is framed, not even at its plain address.
   expect(frameOf(container)).toBeNull()
+  // The content box does not scroll for a plugin page, so what replaces the
+  // frame does: an update's Approve button stays reachable on a short screen.
+  const scroller = notice.closest('[data-plugin-unavailable]')
+  expect(scroller?.className).toContain('overflow-y-auto')
+  expect(scroller?.className).toContain('min-h-0')
 
   fireEvent.click(screen.getByText('Open audit'))
 
@@ -193,4 +242,224 @@ test("only the framed page's own messages move the console's address", async () 
       '/plugins/reports/app/21'
     )
   )
+})
+
+test('AI access is a control in the plugin header, not a row of its own', async () => {
+  page(
+    { 'GET /x/plugins/reports/ai-tools': () => jsonResponse(AI_TOOLS) },
+    '/plugins/reports',
+    { role: 'admin' }
+  )
+  const control = await screen.findByRole('button', { name: /AI access/ })
+  expect(await screen.findByText('On')).toBeTruthy()
+  // The same row as the plugin's name.
+  const header = screen.getByRole('heading', { name: 'reports' }).parentElement
+  expect(header?.contains(control)).toBe(true)
+  // Closed until asked for.
+  expect(screen.queryByRole('dialog')).toBeNull()
+})
+
+test('someone who cannot change AI access gets the header without the control', async () => {
+  const { container } = page()
+  await waitFor(() => expect(frameOf(container)).toBeTruthy())
+  expect(screen.getByRole('heading', { name: 'reports' })).toBeTruthy()
+  expect(screen.queryByRole('button', { name: /AI access/ })).toBeNull()
+})
+
+test('a plugin that draws its own header keeps AI access, and only that', async () => {
+  const admin = page(
+    { 'GET /x/plugins/reports/ai-tools': () => jsonResponse(AI_TOOLS) },
+    '/plugins/reports',
+    { role: 'admin', hideHeader: true }
+  )
+  const control = await screen.findByRole('button', { name: /AI access/ })
+  expect(screen.queryByRole('heading')).toBeNull()
+  const strip = control.closest('[data-plugin-header]')
+  expect(strip?.classList.contains('hidden')).toBe(false)
+  admin.unmount()
+  restoreAllMockApis()
+
+  // Without the control the strip has nothing to show, so it is hidden: no
+  // empty row with a rule under it above the plugin.
+  const { container } = page({}, '/plugins/reports', { hideHeader: true })
+  await waitFor(() => expect(frameOf(container)).toBeTruthy())
+  expect(screen.queryByRole('heading')).toBeNull()
+  expect(screen.queryByRole('button', { name: /AI access/ })).toBeNull()
+  expect(
+    container
+      .querySelector('[data-plugin-header]')
+      ?.classList.contains('hidden')
+  ).toBe(true)
+})
+
+test('a version as long as a commit id leaves AI access on a narrow screen', async () => {
+  const version = '0123456789abcdef0123456789abcdef01234567'
+  const { container } = page(
+    { 'GET /x/plugins/reports/ai-tools': () => jsonResponse(AI_TOOLS) },
+    '/plugins/reports',
+    { role: 'admin', version }
+  )
+  const control = await screen.findByRole('button', { name: /AI access/ })
+  // The version gives way: it may shrink to nothing and is cut with an
+  // ellipsis, with the whole of it in its tooltip.
+  const shown = container.querySelector('[data-plugin-version]')
+  expect(shown?.textContent).toBe(`v${version}`)
+  expect(shown?.getAttribute('title')).toBe(`v${version}`)
+  expect(shown?.classList.contains('min-w-0')).toBe(true)
+  expect(shown?.classList.contains('truncate')).toBe(true)
+  // The control and the row it is in do not.
+  expect(control.parentElement?.classList.contains('shrink-0')).toBe(true)
+})
+
+test('a link to the AI access setting opens its dialog', async () => {
+  page(
+    { 'GET /x/plugins/reports/ai-tools': () => jsonResponse(AI_TOOLS) },
+    '/plugins/reports#setting-plugin-ai-tools',
+    { role: 'admin' }
+  )
+  expect(await screen.findByRole('dialog')).toBeTruthy()
+  expect(await screen.findByText('plugin.reports.list')).toBeTruthy()
+})
+
+test('the same link opens the dialog from the plugin page it points at', async () => {
+  // The command palette on an open plugin: the address gains the setting,
+  // and the control that is already in the header opens its dialog.
+  page(
+    { 'GET /x/plugins/reports/ai-tools': () => jsonResponse(AI_TOOLS) },
+    '/plugins/reports',
+    { role: 'admin' }
+  )
+  await screen.findByRole('button', { name: /AI access/ })
+  expect(screen.queryByRole('dialog')).toBeNull()
+
+  fireEvent.click(screen.getByText('Reports AI access'))
+
+  expect(await screen.findByRole('dialog')).toBeTruthy()
+
+  // Closed, the address still names the setting; choosing the command again
+  // is a new navigation to the same address and opens the dialog again.
+  fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Escape' })
+  await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+
+  fireEvent.click(screen.getByText('Reports AI access'))
+
+  expect(await screen.findByRole('dialog')).toBeTruthy()
+})
+
+test('Back from the link closes the dialog the link opened', async () => {
+  const { container } = page(
+    { 'GET /x/plugins/reports/ai-tools': () => jsonResponse(AI_TOOLS) },
+    '/plugins/reports',
+    { role: 'admin' }
+  )
+  await screen.findByRole('button', { name: /AI access/ })
+  await waitFor(() => expect(frameOf(container)).toBeTruthy())
+
+  fireEvent.click(screen.getByText('Reports AI access'))
+  expect(await screen.findByRole('dialog')).toBeTruthy()
+
+  // Back returns to the plugin, not to its page under a dialog.
+  fireEvent.click(screen.getByText('Browser back'))
+  await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+  expect(frameOf(container)).toBeTruthy()
+})
+
+test('a dialog the link opened stays while the plugin reports its route', async () => {
+  // A plugin tells the console where it is when it starts, which replaces
+  // the address and with it the link: that is not the reader leaving.
+  const { container } = page(
+    { 'GET /x/plugins/reports/ai-tools': () => jsonResponse(AI_TOOLS) },
+    '/plugins/reports',
+    { role: 'admin' }
+  )
+  await screen.findByRole('button', { name: /AI access/ })
+  await waitFor(() => expect(frameOf(container)).toBeTruthy())
+  fireEvent.click(screen.getByText('Reports AI access'))
+  expect(await screen.findByRole('dialog')).toBeTruthy()
+
+  act(() => {
+    window.dispatchEvent(
+      new MessageEvent('message', {
+        data: { type: 'temps:route', path: '/app/21' },
+        origin: 'null',
+        source: frameOf(container)?.contentWindow ?? null,
+      })
+    )
+  })
+  await waitFor(() =>
+    expect(screen.getByTestId('address').textContent).toBe(
+      '/plugins/reports/app/21'
+    )
+  )
+  expect(screen.getByRole('dialog')).toBeTruthy()
+
+  // Back is still the reader leaving the link.
+  fireEvent.click(screen.getByText('Browser back'))
+  await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+})
+
+test('Back leaves a dialog opened with the button', async () => {
+  const { container } = page(
+    { 'GET /x/plugins/reports/ai-tools': () => jsonResponse(AI_TOOLS) },
+    '/plugins/reports/app/21',
+    { role: 'admin' }
+  )
+  await waitFor(() => expect(frameOf(container)).toBeTruthy())
+  // The link is followed and its dialog dismissed, which leaves an entry to
+  // go back from.
+  fireEvent.click(screen.getByText('Reports AI access'))
+  expect(await screen.findByRole('dialog')).toBeTruthy()
+  fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Escape' })
+  await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+
+  // Opened again with the button: the reader opened it, the address did not.
+  fireEvent.click(screen.getByRole('button', { name: /AI access/ }))
+  expect(await screen.findByRole('dialog')).toBeTruthy()
+  fireEvent.click(screen.getByText('Browser back'))
+  await waitFor(() =>
+    expect(screen.getByTestId('address').textContent).toBe(
+      '/plugins/reports/app/21'
+    )
+  )
+  expect(screen.getByRole('dialog')).toBeTruthy()
+})
+
+test('a manifest refresh that hides the header keeps the open dialog and its unsaved choice', async () => {
+  const { container, refreshManifest } = page(
+    { 'GET /x/plugins/reports/ai-tools': () => jsonResponse(AI_TOOLS) },
+    '/plugins/reports',
+    { role: 'admin' }
+  )
+  fireEvent.click(await screen.findByRole('button', { name: /AI access/ }))
+  const consent = await screen.findByRole('checkbox')
+  await waitFor(() => expect(consent.getAttribute('aria-checked')).toBe('true'))
+  fireEvent.click(consent)
+  expect(consent.getAttribute('aria-checked')).toBe('false')
+  expect(container.querySelector('h1')).toBeTruthy()
+
+  // The plugin starts drawing its own header: the console's title goes.
+  refreshManifest(true)
+
+  expect(container.querySelector('h1')).toBeNull()
+  // The same dialog, with the choice that was not saved yet.
+  expect(screen.getByRole('checkbox')).toBe(consent)
+  expect(consent.getAttribute('aria-checked')).toBe('false')
+
+  // And back again.
+  refreshManifest(false)
+  expect(container.querySelector('h1')).toBeTruthy()
+  expect(screen.getByRole('checkbox')).toBe(consent)
+  expect(consent.getAttribute('aria-checked')).toBe('false')
+})
+
+test('a plugin that is not added says so in a box that scrolls at any height', async () => {
+  page({}, '/plugins/removed')
+  const heading = await screen.findByText(/Plugin isn.t loaded/)
+  const scroller = heading.closest('[data-plugin-missing]')
+  // The content box clips a plugin page: a minimum height here would put the
+  // buttons below a short screen with nothing to scroll to them.
+  expect(scroller?.className).toContain('overflow-y-auto')
+  expect(scroller?.className).toContain('h-full')
+  expect(scroller?.className).not.toContain('min-h-')
+  expect(screen.getByRole('button', { name: 'Manage plugins' })).toBeTruthy()
 })
