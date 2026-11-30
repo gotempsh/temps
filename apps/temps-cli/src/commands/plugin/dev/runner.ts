@@ -433,12 +433,16 @@ export async function startRunner(options: RunnerOptions) {
               "set-cookie": `temps_dev_session=${cookie}; HttpOnly; SameSite=Strict; Path=/`,
             },
           });
-        const routePrefix = url.pathname.startsWith(`/api${proxyPrefix}/`)
+        const below = (prefix: string) =>
+          url.pathname === prefix || url.pathname.startsWith(`${prefix}/`);
+        const routePrefix = below(`/api${proxyPrefix}`)
           ? `/api${proxyPrefix}`
           : proxyPrefix;
-        if (!url.pathname.startsWith(`${routePrefix}/`))
+        if (!below(routePrefix))
           return new Response("Not found", { status: 404 });
-        const path = url.pathname.slice(routePrefix.length);
+        // The prefix alone is the plugin's root, as it is in Temps: the page
+        // `plugin init` writes asks for it that way.
+        const path = url.pathname.slice(routePrefix.length) || "/";
         let decoded: string;
         try {
           decoded = decodeURIComponent(path);
