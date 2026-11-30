@@ -234,9 +234,12 @@ fn window_increase<G>(
     })
 }
 
-/// A histogram's sum estimated from its buckets (each observation at its
-/// bucket's midpoint; the unbounded buckets at their finite edge), for a
-/// window whose producer omitted the sum.
+/// A histogram's sum estimated from its buckets, for a window whose producer
+/// omitted the sum. Every observation is placed at a value inside its bucket:
+/// a bounded bucket's midpoint; the overflow bucket's finite lower edge; the
+/// first bucket's midpoint of `[0, upper]` when `upper` is positive (the same
+/// zero lower bound [`histogram_quantile`] assumes), otherwise its upper edge,
+/// since `(-inf, upper]` has no other finite point to use.
 fn estimate_sum(bounds: &[f64], bucket_counts: &[u64]) -> f64 {
     bucket_counts
         .iter()
@@ -244,7 +247,8 @@ fn estimate_sum(bounds: &[f64], bucket_counts: &[u64]) -> f64 {
         .map(|(i, count)| {
             let at = match (i.checked_sub(1).and_then(|j| bounds.get(j)), bounds.get(i)) {
                 (Some(lower), Some(upper)) => (lower + upper) / 2.0,
-                (None, Some(upper)) => upper.min(0.0) / 2.0 + upper.max(0.0) / 2.0,
+                (None, Some(upper)) if *upper > 0.0 => upper / 2.0,
+                (None, Some(upper)) => *upper,
                 (Some(lower), None) => *lower,
                 (None, None) => 0.0,
             };
@@ -681,6 +685,20 @@ mod tests {
         let s = &summaries[&(at(5), String::new())];
         // Four observations in (10, 100]: midpoint 55 each.
         assert_eq!((s.count, s.sum), (4, 220.0));
+    }
+
+    #[test]
+    fn an_estimated_sum_keeps_every_observation_inside_its_bucket() {
+        // First bucket with a positive bound: midpoint of [0, upper].
+        assert_eq!(estimate_sum(&[10.0, 100.0], &[2, 0, 0]), 10.0);
+        // First bucket with a negative or zero bound: its upper edge, never a
+        // value above it.
+        assert_eq!(estimate_sum(&[-10.0, 0.0], &[3, 0, 0]), -30.0);
+        assert_eq!(estimate_sum(&[0.0, 5.0], &[4, 0, 0]), 0.0);
+        // Bounded bucket at its midpoint, overflow at its lower edge.
+        assert_eq!(estimate_sum(&[-10.0, 0.0], &[0, 2, 1]), -10.0 + 0.0);
+        // No bounds at all: one bucket with no finite edge.
+        assert_eq!(estimate_sum(&[], &[5]), 0.0);
     }
 
     #[test]
