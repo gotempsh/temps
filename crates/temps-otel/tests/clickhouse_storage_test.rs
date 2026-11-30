@@ -1164,6 +1164,60 @@ fn ch_cumulative_snapshot(
     p
 }
 
+/// DELTA histogram points with different bucket layouts in one bucket are
+/// all counted, on the union of their bounds, and a histogram without bounds
+/// is read as a histogram (see the TimescaleDB twin of this test).
+#[tokio::test]
+async fn query_metrics_delta_histograms_with_different_bounds_are_all_counted() {
+    let Some((storage, _container)) = setup().await else {
+        return; // Docker unavailable — skip gracefully.
+    };
+    let t0 = ch_window_origin();
+    // One export per minute (points with one timestamp and attribute set
+    // are deduplicated by the table's sort key).
+    let point = |minute: i64, bounds: Vec<f64>, counts: Vec<u64>, sum: f64| {
+        let mut p = ch_cumulative_snapshot(7010, t0, t0 + Duration::minutes(minute), [0; 4], &[]);
+        p.temporality = Some(AggregationTemporality::Delta);
+        p.histogram_count = Some(counts.iter().sum());
+        p.histogram_sum = Some(sum);
+        p.histogram_min = None;
+        p.histogram_max = None;
+        p.histogram_bounds = Some(bounds);
+        p.histogram_bucket_counts = Some(counts);
+        p.value = None;
+        p
+    };
+    storage
+        .store_metrics(vec![
+            point(1, vec![10.0, 100.0], vec![3, 0, 1], 200.0),
+            point(2, vec![50.0], vec![2, 2], 150.0),
+            point(3, Vec::new(), vec![4], 40.0),
+        ])
+        .await
+        .expect("store");
+
+    let buckets = storage
+        .query_metrics(MetricQuery {
+            project_id: 7010,
+            metric_name: Some("http.server.duration".into()),
+            start_time: Some(t0),
+            end_time: Some(t0 + Duration::minutes(5)),
+            bucket_interval: Some("5 minutes".into()),
+            aggregation: MetricAggregation::Count,
+            ..Default::default()
+        })
+        .await
+        .expect("count query");
+    assert_eq!(buckets.len(), 1, "{buckets:?}");
+    let b = &buckets[0];
+    assert_eq!((b.count, b.value), (12, 12.0));
+    let summary = b.histogram_summary.as_ref().expect("a histogram window");
+    assert_eq!(summary.sum, 390.0);
+    assert_eq!(summary.bounds, vec![10.0, 50.0, 100.0]);
+    assert_eq!(summary.bucket_counts, vec![3, 2, 0, 7]);
+    assert_eq!((summary.min, summary.max), (None, None));
+}
+
 /// A five-minute-aligned instant two hours back.
 fn ch_window_origin() -> chrono::DateTime<Utc> {
     use chrono::{DurationRound, TimeDelta};

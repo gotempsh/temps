@@ -13,8 +13,9 @@
 //! label filter through these pairs: the key asked for first, then its
 //! counterpart. `http.route` kept its name and needs no alias.
 //!
-//! Only renames that mean the same value are listed. `http.target` (path and
-//! query) is not `url.path` (path only), so they are not aliased.
+//! Only renames that keep the same value are listed. `http.target` (path and
+//! query) is not `url.path` (path only), and `http.flavor` (`"2.0"`) is not
+//! `network.protocol.version` (`"2"`), so neither pair is aliased.
 //!
 //! Every entry is a compile-time constant that passes the label-key
 //! allowlist, so the readers may inline the alias in SQL.
@@ -26,7 +27,6 @@ const RENAMES: &[(&str, &str)] = &[
     ("url.scheme", "http.scheme"),
     ("server.address", "net.host.name"),
     ("server.port", "net.host.port"),
-    ("network.protocol.version", "http.flavor"),
     ("client.address", "http.client_ip"),
     ("user_agent.original", "http.user_agent"),
 ];
@@ -67,6 +67,8 @@ mod tests {
         assert_eq!(label_alias("http.route"), None);
         assert_eq!(label_alias("url.path"), None);
         assert_eq!(label_alias("http.target"), None);
+        assert_eq!(label_alias("http.flavor"), None);
+        assert_eq!(label_alias("network.protocol.version"), None);
         assert_eq!(label_alias("tenant"), None);
     }
 

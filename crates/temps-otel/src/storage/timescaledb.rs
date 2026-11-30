@@ -19,7 +19,7 @@ use temps_core::escape::escape_like;
 use tracing::{debug, error, warn};
 
 use super::histogram_window::{
-    bucket_in_range, histogram_bucket, lookback_start, merge_summary, CumulativeSnapshot,
+    histogram_bucket, lookback_start, merge_summary, snapshot_in_range, CumulativeSnapshot,
     CumulativeWindows,
 };
 use super::label_aliases::label_alias;
@@ -853,15 +853,19 @@ struct HistogramBucketRow {
     hsum: f64,
     hmin: Option<f64>,
     hmax: Option<f64>,
-    hbounds: Option<serde_json::Value>,
     hbuckets: Option<serde_json::Value>,
 }
 
-/// SQL predicate: the row is an explicit-bucket histogram point. Those rows
-/// are read through the histogram windows of `query_metrics`, never through
-/// the scalar `value` column (the mean since the series started).
-const HISTOGRAM_ROW_SQL: &str = "COALESCE(histogram_bucket_counts IS NOT NULL \
-     AND jsonb_array_length(histogram_bounds) > 0, false)";
+/// SQL predicate: the row is an explicit-bucket histogram point, i.e. it has
+/// bucket counts. A histogram with no explicit bounds is valid OTLP (one
+/// bucket holding every observation), so the bounds are not required. Those
+/// rows are read through the histogram windows of `query_metrics`, never
+/// through the scalar `value` column (the mean since the series started).
+const HISTOGRAM_ROW_SQL: &str = "(CASE WHEN jsonb_typeof(histogram_bucket_counts) = 'array' \
+     THEN jsonb_array_length(histogram_bucket_counts) > 0 ELSE false END)";
+
+/// The row's bucket bounds as JSON text, `[]` when it has none.
+const BOUNDS_TEXT_SQL: &str = "COALESCE(histogram_bounds, '[]'::jsonb)::text";
 
 /// Histogram windows keyed like the scalar rows: `(bucket_ms, series_json_key)`
 /// to `(bucket, series_values_json, summary)`.
@@ -921,13 +925,15 @@ impl TimescaleDbStorage {
     /// bucket, group).
     ///
     /// - DELTA (and unspecified) points already hold one export interval's
-    ///   observations: every point in the bucket is added, element-wise.
+    ///   observations: the points of a bucket that share a bucket layout are
+    ///   added element-wise, and layouts are then merged
+    ///   ([`merge_summary`]).
     /// - CUMULATIVE points hold running totals. The latest snapshot of each
     ///   series per bucket is read, starting one bucket (plus a margin) before
     ///   the query so the first bucket has a baseline, and each window is the
-    ///   increase over the series' previous snapshot
-    ///   ([`window_cumulative`]). A series is (deployment, service, attribute
-    ///   set, start time), so replicas and restarts are separate series.
+    ///   increase over the series' previous snapshot ([`CumulativeWindows`]).
+    ///   A series is (metric, deployment, service, attribute set, start
+    ///   time), so replicas and restarts are separate series.
     async fn histogram_windows(
         &self,
         query: &MetricQuery,
@@ -969,10 +975,11 @@ impl TimescaleDbStorage {
         };
         // NULL-safe join between `scalars` and `counts_arr`: a group label
         // absent on some series is NULL on both sides.
-        let hist_join = if group_cols.is_empty() {
-            "USING (bucket)".to_string()
-        } else {
-            let mut conds = vec!["s.bucket = c.bucket".to_string()];
+        let hist_join = {
+            let mut conds = vec![
+                "s.bucket = c.bucket".to_string(),
+                "s.bounds_key = c.bounds_key".to_string(),
+            ];
             for col in &group_cols {
                 conds.push(format!("s.{col} IS NOT DISTINCT FROM c.{col}"));
             }
@@ -991,7 +998,9 @@ impl TimescaleDbStorage {
 
         let mut windows: HistogramWindows = std::collections::HashMap::new();
 
-        // ── DELTA / unspecified: element-wise sum of every point ─────
+        // ── DELTA / unspecified: element-wise sum per bucket layout ──
+        // Points are only added position by position when they share their
+        // bounds; each layout is its own row, merged afterwards.
         let (where_sql, where_values, next) = build_metrics_where(query);
         let (interval_param, first_group_param) = (next, next + 1);
         let limit_param = first_group_param + query.group_by.len() as u32;
@@ -999,32 +1008,38 @@ impl TimescaleDbStorage {
             "WITH picked AS ( \
                  SELECT time_bucket(${interval_param}::interval, timestamp) AS bucket, \
                      {gb_select}\
+                     {BOUNDS_TEXT_SQL} AS bounds_key, \
                      histogram_bucket_counts, histogram_count, histogram_sum, \
-                     histogram_min, histogram_max, histogram_bounds, timestamp \
+                     histogram_min, histogram_max \
                  FROM otel_metrics \
                  WHERE {where_sql} AND {HISTOGRAM_ROW_SQL} \
                    AND COALESCE(temporality, '') <> 'cumulative' \
              ), \
              counts AS ( \
-                 SELECT bucket{gb_csv}, idx, sum(v::numeric)::bigint AS cnt \
+                 SELECT bucket{gb_csv}, bounds_key, idx, sum(v::numeric)::bigint AS cnt \
                  FROM picked, LATERAL jsonb_array_elements_text(histogram_bucket_counts) \
                      WITH ORDINALITY AS e(v, idx) \
-                 GROUP BY bucket{gb_csv}, idx \
+                 GROUP BY bucket{gb_csv}, bounds_key, idx \
              ), \
              counts_arr AS ( \
-                 SELECT bucket{gb_csv}, jsonb_agg(cnt ORDER BY idx) AS hbuckets \
-                 FROM counts GROUP BY bucket{gb_csv} \
+                 SELECT bucket{gb_csv}, bounds_key, jsonb_agg(cnt ORDER BY idx) AS hbuckets \
+                 FROM counts GROUP BY bucket{gb_csv}, bounds_key \
              ), \
              scalars AS ( \
-                 SELECT bucket{gb_csv}, \
+                 SELECT bucket{gb_csv}, bounds_key, \
                      sum(histogram_count)::bigint AS hcount, sum(histogram_sum) AS hsum, \
                      min(histogram_min) AS hmin, max(histogram_max) AS hmax, \
-                     (array_agg(histogram_bounds ORDER BY timestamp DESC))[1] AS hbounds \
-                 FROM picked GROUP BY bucket{gb_csv} \
+                     count(*) FILTER (WHERE histogram_min IS NULL \
+                         AND COALESCE(histogram_count, 0) > 0) AS no_min, \
+                     count(*) FILTER (WHERE histogram_max IS NULL \
+                         AND COALESCE(histogram_count, 0) > 0) AS no_max \
+                 FROM picked GROUP BY bucket{gb_csv}, bounds_key \
              ) \
              SELECT s.bucket AS bucket, {series} AS series_values_json, \
-                    s.hcount AS hcount, s.hsum AS hsum, s.hmin AS hmin, s.hmax AS hmax, \
-                    s.hbounds AS hbounds, c.hbuckets AS hbuckets \
+                    s.hcount AS hcount, s.hsum AS hsum, \
+                    CASE WHEN s.no_min = 0 THEN s.hmin END AS hmin, \
+                    CASE WHEN s.no_max = 0 THEN s.hmax END AS hmax, \
+                    s.bounds_key AS bounds_key, c.hbuckets AS hbuckets \
              FROM scalars s JOIN counts_arr c {hist_join} \
              ORDER BY s.bucket ASC \
              LIMIT ${limit_param}",
@@ -1056,16 +1071,18 @@ impl TimescaleDbStorage {
                         .unwrap_or(0.0),
                     hmin: row.try_get("", "hmin").ok().flatten(),
                     hmax: row.try_get("", "hmax").ok().flatten(),
-                    hbounds: row.try_get("", "hbounds").ok().flatten(),
                     hbuckets: row.try_get("", "hbuckets").ok().flatten(),
                 })
             })() else {
                 continue;
             };
-            let (Some(bounds), Some(bucket_counts)) = (
-                parse_jsonb_f64_array(h.hbounds.as_ref()).filter(|b| !b.is_empty()),
-                parse_jsonb_u64_array(h.hbuckets.as_ref()),
-            ) else {
+            let bounds = row
+                .try_get::<String>("", "bounds_key")
+                .ok()
+                .and_then(|text| serde_json::from_str::<Vec<f64>>(&text).ok());
+            let (Some(bounds), Some(bucket_counts)) =
+                (bounds, parse_jsonb_u64_array(h.hbuckets.as_ref()))
+            else {
                 continue;
             };
             let summary = HistogramSummary {
@@ -1080,7 +1097,12 @@ impl TimescaleDbStorage {
                 h.bucket.timestamp_millis(),
                 series_json_key(&h.series_values_json),
             );
-            windows.insert(key, (h.bucket, h.series_values_json, summary));
+            match windows.get_mut(&key) {
+                Some((_, _, existing)) => merge_summary(existing, summary),
+                None => {
+                    windows.insert(key, (h.bucket, h.series_values_json, summary));
+                }
+            }
         }
 
         // ── CUMULATIVE: latest snapshot per (bucket, series) ─────────
@@ -1098,18 +1120,18 @@ impl TimescaleDbStorage {
         // the range covers. The bucket arrays are read as text and parsed
         // straight into vectors (no intermediate JSON values).
         let cumulative_sql = format!(
-            "SELECT bucket, series, start_time, histogram_count, histogram_sum, \
-                    histogram_bounds::text AS bounds_text, \
-                    histogram_bucket_counts::text AS counts_text, \
+            "SELECT bucket, series, timestamp, start_time, histogram_count, histogram_sum, \
+                    bounds_text, histogram_bucket_counts::text AS counts_text, \
                     {series} AS series_values_json \
              FROM ( \
                  SELECT DISTINCT ON (bucket, series) * FROM ( \
                      SELECT time_bucket(${interval_param}::interval, timestamp) AS bucket, \
                          {gb_select}\
-                         md5(concat_ws('|', COALESCE(deployment_id::text, ''), service_name, \
-                             attributes::text, COALESCE(start_time::text, ''))) AS series, \
+                         md5(concat_ws('|', metric_name, COALESCE(deployment_id::text, ''), \
+                             service_name, attributes::text, \
+                             COALESCE(start_time::text, ''))) AS series, \
                          start_time, timestamp, histogram_count, histogram_sum, \
-                         histogram_bounds, histogram_bucket_counts \
+                         {BOUNDS_TEXT_SQL} AS bounds_text, histogram_bucket_counts \
                      FROM otel_metrics \
                      WHERE {where_sql} AND {HISTOGRAM_ROW_SQL} \
                        AND temporality = 'cumulative' \
@@ -1121,13 +1143,13 @@ impl TimescaleDbStorage {
             series = series_json(""),
         );
         let start = query.start_time;
+        // A snapshot taken before the query start is only a baseline, even
+        // when its bucket overlaps the start.
         let mut fold = CumulativeWindows::new(
             scan_from,
-            |bucket| bucket_in_range(bucket, start, interval_secs),
+            |s: &CumulativeSnapshot<String>| snapshot_in_range(s.timestamp, start),
             usize::try_from(limit).unwrap_or(usize::MAX),
         );
-        let mut group_json: std::collections::HashMap<String, Option<serde_json::Value>> =
-            std::collections::HashMap::new();
         let mut rows = self
             .db
             .stream(Statement::from_sql_and_values(
@@ -1140,9 +1162,6 @@ impl TimescaleDbStorage {
             let series_values: Option<serde_json::Value> =
                 row.try_get("", "series_values_json").ok().flatten();
             let group = series_json_key(&series_values);
-            if !group_json.contains_key(&group) {
-                group_json.insert(group.clone(), series_values);
-            }
             let snapshot = (|| {
                 let bounds: String = row.try_get("", "bounds_text").ok()?;
                 let counts: String = row.try_get("", "counts_text").ok()?;
@@ -1150,6 +1169,7 @@ impl TimescaleDbStorage {
                     series: row.try_get("", "series").ok()?,
                     group,
                     bucket: row.try_get("", "bucket").ok()?,
+                    timestamp: row.try_get("", "timestamp").ok()?,
                     start_time: row.try_get("", "start_time").ok().flatten(),
                     count: row
                         .try_get::<Option<i64>>("", "histogram_count")
@@ -1160,8 +1180,7 @@ impl TimescaleDbStorage {
                     sum: row
                         .try_get::<Option<f64>>("", "histogram_sum")
                         .ok()
-                        .flatten()
-                        .unwrap_or(0.0),
+                        .flatten(),
                     bounds: serde_json::from_str(&bounds).ok()?,
                     bucket_counts: serde_json::from_str(&counts).ok()?,
                 })
@@ -1186,7 +1205,11 @@ impl TimescaleDbStorage {
             match windows.get_mut(&key) {
                 Some((_, _, existing)) => merge_summary(existing, summary),
                 None => {
-                    let series_values = group_json.get(&key.1).cloned().flatten();
+                    // The group key is the group's JSON array, so its label
+                    // values are read back from it rather than kept per group.
+                    let series_values = (!key.1.is_empty())
+                        .then(|| serde_json::from_str(&key.1).ok())
+                        .flatten();
                     windows.insert(key, (bucket, series_values, summary));
                 }
             }
@@ -1601,15 +1624,32 @@ impl OtelStorage for TimescaleDbStorage {
         // Histogram points are excluded from the scalar query above (their
         // `value` is the mean since the series started, which no aggregation
         // should read). Every histogram (bucket, group) is built from the
-        // observations made in that bucket instead.
-        let hist_map = self
+        // observations made in that bucket instead. When that read fails, the
+        // scalar rows already read are still returned (and the failure
+        // logged), so a gauge query never fails on the histogram path; with
+        // nothing to return, the error is reported.
+        let hist_map = match self
             .histogram_windows(
                 &query,
                 &interval,
                 secs,
                 i64::try_from(limit).unwrap_or(i64::MAX),
             )
-            .await?;
+            .await
+        {
+            Ok(windows) => windows,
+            Err(error) if !scalar_rows.is_empty() => {
+                warn!(
+                    project_id = query.project_id,
+                    metric_name = ?query.metric_name,
+                    error = %error,
+                    "query_metrics: histogram windows could not be read; \
+                     returning the scalar series only"
+                );
+                HistogramWindows::new()
+            }
+            Err(error) => return Err(error),
+        };
 
         // ── Assemble MetricBucket results ────────────────────────────
         let group_keys = query.group_by.clone();
@@ -4039,11 +4079,17 @@ fn build_metrics_where(query: &MetricQuery) -> (String, Vec<sea_orm::Value>, u32
 }
 
 /// The value of label `key` (bound as `$param`), falling back to the name the
-/// HTTP semantic conventions renamed it from or to ([`label_alias`]). The
-/// alias is a compile-time constant inside the label-key allowlist.
+/// HTTP semantic conventions renamed it from or to ([`label_alias`]). An empty
+/// value counts as absent, so it falls back to the alias like in ClickHouse
+/// (whose map reads a missing key as `''`), and stays `''` only when neither
+/// name has a value. The alias is a compile-time constant inside the
+/// label-key allowlist.
 fn pg_label_expr(param: u32, key: &str) -> String {
     match label_alias(key) {
-        Some(alias) => format!("COALESCE(attributes->>${param}, attributes->>'{alias}')"),
+        Some(alias) => format!(
+            "COALESCE(NULLIF(attributes->>${param}, ''), attributes->>'{alias}', \
+             attributes->>${param})"
+        ),
         None => format!("attributes->>${param}"),
     }
 }
@@ -4055,19 +4101,6 @@ fn series_json_key(val: &Option<serde_json::Value>) -> String {
         Some(v) if !v.is_null() => v.to_string(),
         _ => String::new(),
     }
-}
-
-/// Decode a nullable JSONB column containing `[1.0, 2.0, …]` into `Vec<f64>`.
-fn parse_jsonb_f64_array(val: Option<&serde_json::Value>) -> Option<Vec<f64>> {
-    let arr = val?.as_array()?;
-    let result: Option<Vec<f64>> = arr
-        .iter()
-        .map(|v| {
-            v.as_f64()
-                .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
-        })
-        .collect();
-    result
 }
 
 /// Decode a nullable JSONB column containing `[1, 2, …]` into `Vec<u64>`.
@@ -5120,18 +5153,6 @@ mod tests {
     // ── parse_jsonb arrays ──────────────────────────────────────────────────
 
     #[test]
-    fn parse_jsonb_f64_array_basic() {
-        let v = serde_json::json!([1.0, 2.5, 10.0]);
-        let result = parse_jsonb_f64_array(Some(&v)).unwrap();
-        assert_eq!(result, vec![1.0, 2.5, 10.0]);
-    }
-
-    #[test]
-    fn parse_jsonb_f64_array_none_input() {
-        assert!(parse_jsonb_f64_array(None).is_none());
-    }
-
-    #[test]
     fn parse_jsonb_u64_array_basic() {
         let v = serde_json::json!([0, 3, 7, 100]);
         let result = parse_jsonb_u64_array(Some(&v)).unwrap();
@@ -5263,7 +5284,8 @@ mod tests {
     fn a_renamed_group_key_reads_either_name() {
         assert_eq!(
             pg_label_expr(4, "http.status_code"),
-            "COALESCE(attributes->>$4, attributes->>'http.response.status_code')"
+            "COALESCE(NULLIF(attributes->>$4, ''), attributes->>'http.response.status_code', \
+             attributes->>$4)"
         );
         assert_eq!(pg_label_expr(4, "http.route"), "attributes->>$4");
     }
@@ -5375,5 +5397,60 @@ mod tests {
             span_query.contains("start_time >= $3") && span_query.contains("start_time <= $4"),
             "fallback query must be bounded to the recent window, got: {span_query}"
         );
+    }
+
+    fn metric_query(project_id: i32) -> MetricQuery {
+        MetricQuery {
+            project_id,
+            metric_name: Some("app.request.duration".into()),
+            bucket_interval: Some("5 minutes".into()),
+            ..Default::default()
+        }
+    }
+
+    /// A failed histogram read keeps the scalar series already read.
+    #[tokio::test]
+    async fn a_failed_histogram_read_still_returns_the_scalar_series() {
+        use sea_orm::{DatabaseBackend, DbErr, MockDatabase};
+        use std::collections::BTreeMap;
+
+        let bucket = chrono::Utc.with_ymd_and_hms(2026, 1, 1, 12, 0, 0).unwrap();
+        let scalar: BTreeMap<&str, sea_orm::Value> = BTreeMap::from([
+            ("bucket", bucket.into()),
+            ("avg_value", 2.0_f64.into()),
+            ("min_value", 1.0_f64.into()),
+            ("max_value", 3.0_f64.into()),
+            ("count", 4_i64.into()),
+            ("agg_value", 2.0_f64.into()),
+        ]);
+        let conn = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![scalar]])
+                .append_query_errors([DbErr::Custom("connection reset".into())])
+                .into_connection(),
+        );
+        let storage = TimescaleDbStorage::new(conn, None);
+
+        let buckets = storage.query_metrics(metric_query(7)).await.unwrap();
+        assert_eq!(buckets.len(), 1);
+        assert_eq!((buckets[0].count, buckets[0].value), (4, 2.0));
+    }
+
+    /// With no scalar series to return, a failed histogram read is an error.
+    #[tokio::test]
+    async fn a_failed_histogram_read_with_nothing_else_is_an_error() {
+        use sea_orm::{DatabaseBackend, DbErr, MockDatabase};
+        use std::collections::BTreeMap;
+
+        let conn = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([Vec::<BTreeMap<&str, sea_orm::Value>>::new()])
+                .append_query_errors([DbErr::Custom("connection reset".into())])
+                .into_connection(),
+        );
+        let storage = TimescaleDbStorage::new(conn, None);
+
+        let err = storage.query_metrics(metric_query(7)).await.unwrap_err();
+        assert!(err.to_string().contains("connection reset"), "{err}");
     }
 }

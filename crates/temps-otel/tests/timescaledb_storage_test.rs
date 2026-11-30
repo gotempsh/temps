@@ -3657,6 +3657,51 @@ fn p95_query(project_id: i32, name: &str, from: DateTime<Utc>, to: DateTime<Utc>
     }
 }
 
+/// DELTA histogram points in one bucket whose bucket layouts differ (a
+/// rollout of new bounds, or a histogram with no bounds at all) are all
+/// counted: each layout is summed on its own, then moved onto the union of
+/// the bounds, and a histogram without bounds is still read as a histogram.
+#[tokio::test]
+async fn delta_histograms_with_different_bounds_are_all_counted() {
+    let Some((_db, storage)) = setup_storage().await else {
+        return;
+    };
+    let project_id = 144;
+    let name = "app.job.duration";
+    let origin = window_origin();
+    let point = |bounds: Vec<f64>, counts: Vec<u64>, sum: f64| {
+        let mut p = histogram_point(project_id, name);
+        p.timestamp = origin + Duration::minutes(1);
+        p.histogram_count = Some(counts.iter().sum());
+        p.histogram_sum = Some(sum);
+        p.histogram_min = None;
+        p.histogram_max = None;
+        p.histogram_bounds = Some(bounds);
+        p.histogram_bucket_counts = Some(counts);
+        p
+    };
+    storage
+        .store_metrics(vec![
+            point(vec![10.0, 100.0], vec![3, 0, 1], 200.0),
+            point(vec![50.0], vec![2, 2], 150.0),
+            point(Vec::new(), vec![4], 40.0),
+        ])
+        .await
+        .unwrap();
+
+    let mut query = p95_query(project_id, name, origin, origin + Duration::minutes(5));
+    query.aggregation = MetricAggregation::Count;
+    let buckets = storage.query_metrics(query).await.unwrap();
+    assert_eq!(buckets.len(), 1, "{buckets:?}");
+    let b = &buckets[0];
+    assert_eq!((b.count, b.value), (12, 12.0));
+    let summary = b.histogram_summary.as_ref().expect("a histogram window");
+    assert_eq!(summary.sum, 390.0);
+    assert_eq!(summary.bounds, vec![10.0, 50.0, 100.0]);
+    // <=10: 3; (10,50]: 2; (50,100]: 0; overflow: 1 + 2 + 4 (no bounds).
+    assert_eq!(summary.bucket_counts, vec![3, 2, 0, 7]);
+}
+
 /// A cumulative histogram is a running total since the series started, so the
 /// p95 of a 5-minute bucket must come from the observations made *in* that
 /// bucket (latest snapshot minus the one before it), not from the lifetime
@@ -3884,8 +3929,11 @@ async fn http_semconv_renames_group_and_filter_under_either_name() {
     };
     let project_id = 143;
     let name = "http.server.requests";
+    // One timestamp for every point, so they share a bucket whatever the
+    // clock reads.
+    let ts = Utc::now() - Duration::seconds(30);
     let point = |attrs: &[(&str, &str)], value: f64| {
-        gauge_point(
+        let mut p = gauge_point(
             project_id,
             name,
             value,
@@ -3893,7 +3941,9 @@ async fn http_semconv_renames_group_and_filter_under_either_name() {
                 .iter()
                 .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
                 .collect(),
-        )
+        );
+        p.timestamp = ts;
+        p
     };
     storage
         .store_metrics(vec![

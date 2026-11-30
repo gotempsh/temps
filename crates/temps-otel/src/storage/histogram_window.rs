@@ -20,27 +20,30 @@
 //! add up. A restart begins a new series; a counter that goes backwards inside
 //! one series (an SDK that does not report a start time) is read as a reset.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeSet, HashMap};
 use std::hash::Hash;
 
 use chrono::{DateTime, Duration, Utc};
-use tracing::debug;
 
 use crate::types::{HistogramSummary, MetricAggregation, MetricBucket};
 
 /// The latest cumulative snapshot of one series within one time bucket.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct CumulativeSnapshot<G> {
-    /// Opaque series identity: deployment, service, attribute set, start time.
+    /// Opaque series identity: metric, deployment, service, attribute set,
+    /// start time.
     pub series: String,
     /// The output group (the `group_by` label values) this series belongs to.
     pub group: G,
     /// Start of the time bucket this snapshot is the latest of.
     pub bucket: DateTime<Utc>,
+    /// When the snapshot was taken (the point's timestamp).
+    pub timestamp: DateTime<Utc>,
     /// The series start time, when the producer reported one.
     pub start_time: Option<DateTime<Utc>>,
     pub count: u64,
-    pub sum: f64,
+    /// Running sum, when the producer reported one (OTLP makes it optional).
+    pub sum: Option<f64>,
     pub bounds: Vec<f64>,
     pub bucket_counts: Vec<u64>,
 }
@@ -57,17 +60,11 @@ pub(crate) fn lookback_start(start: DateTime<Utc>, interval_secs: i64) -> DateTi
     start - Duration::seconds(interval + margin)
 }
 
-/// Whether bucket `bucket` (of width `interval_secs`) overlaps a query that
-/// starts at `start`: the buckets read only as a baseline do not.
-pub(crate) fn bucket_in_range(
-    bucket: DateTime<Utc>,
-    start: Option<DateTime<Utc>>,
-    interval_secs: i64,
-) -> bool {
-    match start {
-        Some(start) => bucket + Duration::seconds(interval_secs.max(1)) > start,
-        None => true,
-    }
+/// Whether a snapshot can be returned for a query starting at `start`. A
+/// snapshot taken before the start only serves as the next window's baseline,
+/// even when its bucket overlaps the start.
+pub(crate) fn snapshot_in_range(timestamp: DateTime<Utc>, start: Option<DateTime<Utc>>) -> bool {
+    start.is_none_or(|start| timestamp >= start)
 }
 
 /// Streams per-(bucket, series) cumulative snapshots into per-(bucket, group)
@@ -77,16 +74,17 @@ pub(crate) fn bucket_in_range(
 /// sort them that way and stream the rows, so memory is bounded by the output
 /// (at most `max_keys` windows), never by the number of snapshots scanned.
 ///
-/// - `scan_from` is the earliest timestamp the store read (the lookback
-///   start), or `None` when the query had no lower bound. A series' first
-///   snapshot has no earlier one to subtract; its whole count belongs to the
-///   window only when the series started inside the scanned range. Otherwise
-///   it is the baseline of the next window and contributes nothing.
-/// - `keep` decides which buckets are returned (the lookback buckets are only
-///   baselines).
-/// - Past `max_keys` windows, the latest bucket is evicted to make room for an
-///   earlier one (the query answers the earliest buckets first, like its row
-///   limit), and [`Self::finish`] reports the truncation.
+/// - A series' first snapshot has no earlier one to subtract. Its whole count
+///   belongs to its bucket only when the series started inside that bucket
+///   (or, for a producer that reports no start time, when the query had no
+///   lower bound, `scan_from == None`). Otherwise it is only the baseline of
+///   the next window.
+/// - `keep` decides which snapshots produce a window (those read before the
+///   query start are only baselines); every snapshot is still a baseline.
+/// - Windows are ranked by `(bucket, group)`. Past `max_keys`, a better key
+///   evicts the worst one and a worse key is refused, so the earliest buckets
+///   are kept (like the query's row limit) and a refused key can never come
+///   back with a partial count. [`Self::finish`] reports the truncation.
 ///
 /// Windowed summaries carry no min/max: a cumulative point's min/max cover the
 /// series' whole lifetime, not the window.
@@ -96,14 +94,14 @@ pub(crate) struct CumulativeWindows<G, F> {
     max_keys: usize,
     prev: Option<CumulativeSnapshot<G>>,
     out: HashMap<(DateTime<Utc>, G), HistogramSummary>,
-    keys_per_bucket: BTreeMap<DateTime<Utc>, usize>,
+    ranked: BTreeSet<(DateTime<Utc>, G)>,
     truncated: bool,
 }
 
 impl<G, F> CumulativeWindows<G, F>
 where
-    G: Clone + Eq + Hash,
-    F: Fn(DateTime<Utc>) -> bool,
+    G: Clone + Eq + Hash + Ord,
+    F: Fn(&CumulativeSnapshot<G>) -> bool,
 {
     pub(crate) fn new(scan_from: Option<DateTime<Utc>>, keep: F, max_keys: usize) -> Self {
         Self {
@@ -112,7 +110,7 @@ where
             max_keys: max_keys.max(1),
             prev: None,
             out: HashMap::new(),
-            keys_per_bucket: BTreeMap::new(),
+            ranked: BTreeSet::new(),
             truncated: false,
         }
     }
@@ -123,7 +121,7 @@ where
             .prev
             .take()
             .filter(|p| p.series == snapshot.series && p.bucket < snapshot.bucket);
-        if (self.keep)(snapshot.bucket) {
+        if (self.keep)(&snapshot) {
             if let Some(increase) = window_increase(prev.as_ref(), &snapshot, self.scan_from) {
                 self.add(snapshot.bucket, snapshot.group.clone(), increase);
             }
@@ -139,16 +137,16 @@ where
         }
         if self.out.len() >= self.max_keys {
             self.truncated = true;
-            let Some(last) = self.keys_per_bucket.keys().next_back().copied() else {
-                return;
-            };
-            if bucket >= last {
-                return;
+            match self.ranked.last() {
+                Some(worst) if key < *worst => {
+                    let worst = worst.clone();
+                    self.ranked.remove(&worst);
+                    self.out.remove(&worst);
+                }
+                _ => return,
             }
-            self.out.retain(|(b, _), _| *b != last);
-            self.keys_per_bucket.remove(&last);
         }
-        *self.keys_per_bucket.entry(bucket).or_default() += 1;
+        self.ranked.insert(key.clone());
         self.out.insert(key, increase);
     }
 
@@ -158,8 +156,7 @@ where
     }
 }
 
-/// [`CumulativeWindows`] over an unordered list, for callers that already hold
-/// the snapshots (and tests).
+/// [`CumulativeWindows`] over an unordered list, for tests.
 #[cfg(test)]
 pub(crate) fn window_cumulative<G, F>(
     mut snapshots: Vec<CumulativeSnapshot<G>>,
@@ -167,8 +164,8 @@ pub(crate) fn window_cumulative<G, F>(
     keep: F,
 ) -> HashMap<(DateTime<Utc>, G), HistogramSummary>
 where
-    G: Clone + Eq + Hash,
-    F: Fn(DateTime<Utc>) -> bool,
+    G: Clone + Eq + Hash + Ord,
+    F: Fn(&CumulativeSnapshot<G>) -> bool,
 {
     snapshots.sort_by(|a, b| a.series.cmp(&b.series).then(a.bucket.cmp(&b.bucket)));
     let mut windows = CumulativeWindows::new(scan_from, keep, usize::MAX);
@@ -187,19 +184,20 @@ fn window_increase<G>(
 ) -> Option<HistogramSummary> {
     let whole = || HistogramSummary {
         count: cur.count,
-        sum: cur.sum,
+        sum: cur
+            .sum
+            .unwrap_or_else(|| estimate_sum(&cur.bounds, &cur.bucket_counts)),
         min: None,
         max: None,
         bounds: cur.bounds.clone(),
         bucket_counts: cur.bucket_counts.clone(),
     };
     let Some(prev) = prev else {
-        let started_in_scan = match (scan_from, cur.start_time) {
-            (None, _) => true,
-            (Some(from), Some(started)) => started >= from,
-            (Some(_), None) => false,
+        let started_in_bucket = match cur.start_time {
+            Some(started) => started >= cur.bucket,
+            None => scan_from.is_none(),
         };
-        return started_in_scan.then(whole);
+        return started_in_bucket.then(whole);
     };
     let comparable = prev.bounds == cur.bounds
         && prev.bucket_counts.len() == cur.bucket_counts.len()
@@ -214,55 +212,112 @@ fn window_increase<G>(
         // the series restarted, and everything it holds now is new.
         return Some(whole());
     }
+    let bucket_counts: Vec<u64> = cur
+        .bucket_counts
+        .iter()
+        .zip(&prev.bucket_counts)
+        .map(|(c, p)| c - p)
+        .collect();
+    let sum = match (cur.sum, prev.sum) {
+        (Some(c), Some(p)) => c - p,
+        // One side has no sum: estimate the window's from its buckets rather
+        // than subtracting a sum that was never reported.
+        _ => estimate_sum(&cur.bounds, &bucket_counts),
+    };
     Some(HistogramSummary {
         count: cur.count - prev.count,
-        sum: cur.sum - prev.sum,
+        sum,
         min: None,
         max: None,
         bounds: cur.bounds.clone(),
-        bucket_counts: cur
-            .bucket_counts
-            .iter()
-            .zip(&prev.bucket_counts)
-            .map(|(c, p)| c - p)
-            .collect(),
+        bucket_counts,
     })
 }
 
-/// Add `other` into `into`. Histograms with different bucket layouts cannot be
-/// added bucket by bucket; the one with more observations is kept.
+/// A histogram's sum estimated from its buckets (each observation at its
+/// bucket's midpoint; the unbounded buckets at their finite edge), for a
+/// window whose producer omitted the sum.
+fn estimate_sum(bounds: &[f64], bucket_counts: &[u64]) -> f64 {
+    bucket_counts
+        .iter()
+        .enumerate()
+        .map(|(i, count)| {
+            let at = match (i.checked_sub(1).and_then(|j| bounds.get(j)), bounds.get(i)) {
+                (Some(lower), Some(upper)) => (lower + upper) / 2.0,
+                (None, Some(upper)) => upper.min(0.0) / 2.0 + upper.max(0.0) / 2.0,
+                (Some(lower), None) => *lower,
+                (None, None) => 0.0,
+            };
+            *count as f64 * at
+        })
+        .sum()
+}
+
+/// Add `other` into `into`, independent of merge order and without dropping
+/// any series' observations.
+///
+/// Count and sum always add up. Bucket counts add up position by position
+/// when both share a layout. When the bounds differ (replicas mid-rollout of
+/// new buckets), both are moved onto the union of their bounds: each bucket's
+/// count lands in the union bucket with the same upper bound, so every
+/// observation stays inside its original bucket and a quantile can read high
+/// within that bucket, never outside it.
+///
+/// An exact min/max survives only if every non-empty side reported one;
+/// otherwise it is left to the estimate from the combined buckets.
 pub(crate) fn merge_summary(into: &mut HistogramSummary, other: HistogramSummary) {
-    if into.bounds != other.bounds || into.bucket_counts.len() != other.bucket_counts.len() {
-        debug!(
-            kept_bounds = into.bounds.len().max(other.bounds.len()),
-            "histogram window: series with different bucket bounds in one group; \
-             keeping the one with more observations"
-        );
-        if other.count > into.count {
-            *into = other;
+    into.min = merged_extremum(into.count, into.min, other.count, other.min, f64::min);
+    into.max = merged_extremum(into.count, into.max, other.count, other.max, f64::max);
+    into.count += other.count;
+    into.sum += other.sum;
+    if into.bounds == other.bounds && into.bucket_counts.len() == other.bucket_counts.len() {
+        for (a, b) in into.bucket_counts.iter_mut().zip(&other.bucket_counts) {
+            *a += b;
         }
         return;
     }
-    into.count += other.count;
-    into.sum += other.sum;
-    into.min = min_option(into.min, other.min);
-    into.max = max_option(into.max, other.max);
-    for (a, b) in into.bucket_counts.iter_mut().zip(&other.bucket_counts) {
+    let mut union: Vec<f64> = into.bounds.iter().chain(&other.bounds).copied().collect();
+    union.sort_by(f64::total_cmp);
+    union.dedup();
+    let mut counts = rebucket(&into.bounds, &into.bucket_counts, &union);
+    for (a, b) in counts
+        .iter_mut()
+        .zip(rebucket(&other.bounds, &other.bucket_counts, &union))
+    {
         *a += b;
     }
+    into.bounds = union;
+    into.bucket_counts = counts;
 }
 
-fn min_option(a: Option<f64>, b: Option<f64>) -> Option<f64> {
-    match (a, b) {
-        (Some(x), Some(y)) => Some(x.min(y)),
-        (x, y) => x.or(y),
+/// Move counts laid out on `bounds` onto `target` (a superset of `bounds`):
+/// bucket `i` goes to the target bucket with the same upper bound, the
+/// overflow bucket to the overflow bucket.
+fn rebucket(bounds: &[f64], bucket_counts: &[u64], target: &[f64]) -> Vec<u64> {
+    let mut out = vec![0_u64; target.len() + 1];
+    for (i, count) in bucket_counts.iter().enumerate() {
+        let at = bounds
+            .get(i)
+            .and_then(|upper| target.iter().position(|t| t == upper))
+            .unwrap_or(target.len());
+        if let Some(slot) = out.get_mut(at) {
+            *slot += count;
+        }
     }
+    out
 }
 
-fn max_option(a: Option<f64>, b: Option<f64>) -> Option<f64> {
-    match (a, b) {
-        (Some(x), Some(y)) => Some(x.max(y)),
-        (x, y) => x.or(y),
+fn merged_extremum(
+    count_a: u64,
+    a: Option<f64>,
+    count_b: u64,
+    b: Option<f64>,
+    pick: fn(f64, f64) -> f64,
+) -> Option<f64> {
+    match (count_a, count_b) {
+        (0, _) => b,
+        (_, 0) => a,
+        _ => Some(pick(a?, b?)),
     }
 }
 
@@ -277,12 +332,9 @@ pub(crate) fn histogram_bucket(
     summary: HistogramSummary,
     aggregation: MetricAggregation,
 ) -> MetricBucket {
-    let avg_value = if summary.count > 0 {
-        summary.sum / summary.count as f64
-    } else {
-        0.0
-    };
-    let (est_min, est_max) = bucket_range(&summary.bounds, &summary.bucket_counts);
+    let mean = (summary.count > 0).then(|| summary.sum / summary.count as f64);
+    let avg_value = mean.unwrap_or(0.0);
+    let (est_min, est_max) = bucket_range(&summary.bounds, &summary.bucket_counts, mean);
     let min_value = summary.min.or(est_min).unwrap_or(0.0);
     let max_value = summary.max.or(est_max).unwrap_or(0.0);
     let value = match aggregation {
@@ -312,20 +364,41 @@ pub(crate) fn histogram_bucket(
     }
 }
 
-/// The value range a histogram's non-empty buckets span: the lower bound of
-/// the first one and the upper bound of the last one (the largest finite
-/// bound when it is the overflow bucket). `None` for an empty histogram.
-fn bucket_range(bounds: &[f64], bucket_counts: &[u64]) -> (Option<f64>, Option<f64>) {
-    let first = bucket_counts.iter().position(|c| *c > 0);
-    let last = bucket_counts.iter().rposition(|c| *c > 0);
-    let lower = first.map(|i| {
-        if i == 0 {
-            bounds.first().map_or(0.0, |b| b.min(0.0))
-        } else {
-            bounds.get(i - 1).copied().unwrap_or(0.0)
+/// Estimated min and max of a window without reported extrema, from its
+/// non-empty buckets and its mean. A finite bucket edge is a true bound; the
+/// unbounded buckets are not, so there the estimate is the tightest value the
+/// data proves: the max is at least the largest finite bound and at least the
+/// mean, the min at most the mean. `None` for an empty histogram.
+fn bucket_range(
+    bounds: &[f64],
+    bucket_counts: &[u64],
+    mean: Option<f64>,
+) -> (Option<f64>, Option<f64>) {
+    let (Some(first), Some(last)) = (
+        bucket_counts.iter().position(|c| *c > 0),
+        bucket_counts.iter().rposition(|c| *c > 0),
+    ) else {
+        return (None, None);
+    };
+    let lower = match first.checked_sub(1).and_then(|i| bounds.get(i)) {
+        Some(edge) => Some(*edge),
+        // The first bucket is unbounded below.
+        None => {
+            let edge = bounds.first().map(|b| b.min(0.0));
+            match (edge, mean) {
+                (Some(e), Some(m)) => Some(e.min(m)),
+                (e, m) => e.or(m),
+            }
         }
-    });
-    let upper = last.and_then(|i| bounds.get(i).or(bounds.last()).copied());
+    };
+    let upper = match bounds.get(last) {
+        Some(edge) => Some(*edge),
+        // The overflow bucket is unbounded above.
+        None => match (bounds.last(), mean) {
+            (Some(e), Some(m)) => Some(e.max(m)),
+            (e, m) => e.copied().or(m),
+        },
+    };
     (lower, upper)
 }
 
@@ -398,9 +471,10 @@ mod tests {
             series: series.to_string(),
             group: String::new(),
             bucket: at(minute),
+            timestamp: at(minute) + Duration::minutes(4),
             start_time: Some(at(-60)),
             count: counts.iter().sum(),
-            sum: counts[0] as f64 * 5.0 + counts[2] as f64 * 300.0,
+            sum: Some(counts[0] as f64 * 5.0 + counts[2] as f64 * 300.0),
             bounds: BOUNDS.to_vec(),
             bucket_counts: counts.to_vec(),
         }
@@ -456,9 +530,9 @@ mod tests {
     }
 
     #[test]
-    fn a_series_that_started_inside_the_scan_counts_whole() {
+    fn a_series_that_started_inside_the_bucket_counts_whole() {
         let mut first = snap("a", 5, [3, 0, 0, 0]);
-        first.start_time = Some(at(2));
+        first.start_time = Some(at(6));
         assert_eq!(
             windows(vec![first], Some(at(-5))),
             vec![(at(5), vec![3, 0, 0, 0])]
@@ -466,11 +540,25 @@ mod tests {
     }
 
     #[test]
-    fn without_a_lower_bound_every_series_counts_from_its_start() {
+    fn a_series_that_started_before_the_bucket_is_only_a_baseline() {
+        // Scanned from 0, the series started at 2 and first exported in the
+        // bucket starting at 10: its observations from before 10 are not
+        // that bucket's, so the first snapshot only anchors the next one.
+        let mut first = snap("a", 10, [100, 0, 0, 0]);
+        first.start_time = Some(at(2));
+        let mut next = snap("a", 15, [130, 0, 0, 0]);
+        next.start_time = Some(at(2));
         assert_eq!(
-            windows(vec![snap("a", 5, [3, 0, 0, 0])], None),
-            vec![(at(5), vec![3, 0, 0, 0])]
+            windows(vec![first, next], Some(at(0))),
+            vec![(at(15), vec![30, 0, 0, 0])]
         );
+    }
+
+    #[test]
+    fn without_a_lower_bound_a_series_without_start_time_counts_whole() {
+        let mut only = snap("a", 5, [3, 0, 0, 0]);
+        only.start_time = None;
+        assert_eq!(windows(vec![only], None), vec![(at(5), vec![3, 0, 0, 0])]);
     }
 
     #[test]
@@ -529,7 +617,7 @@ mod tests {
                 snap("a", 10, [20, 0, 0, 0]),
             ],
             None,
-            |bucket| bucket >= at(10),
+            |s| s.bucket >= at(10),
         )
         .into_iter()
         .map(|((b, _), s)| (b, s.count))
@@ -549,12 +637,61 @@ mod tests {
     }
 
     #[test]
-    fn bucket_in_range_keeps_the_bucket_holding_the_start() {
+    fn only_snapshots_taken_after_the_start_are_returned() {
         let start = at(7);
-        assert!(!bucket_in_range(at(0), Some(start), 300));
-        assert!(bucket_in_range(at(5), Some(start), 300));
-        assert!(bucket_in_range(at(10), Some(start), 300));
-        assert!(bucket_in_range(at(-100), None, 300));
+        assert!(!snapshot_in_range(at(6), Some(start)));
+        assert!(snapshot_in_range(at(7), Some(start)));
+        assert!(snapshot_in_range(at(9), Some(start)));
+        assert!(snapshot_in_range(at(-100), None));
+    }
+
+    #[test]
+    fn a_snapshot_before_the_start_in_the_start_bucket_is_only_a_baseline() {
+        // Query from 7; the bucket at 5 holds a snapshot taken at 6 (before
+        // the start) and series "b"'s at 9. Only "b"'s is returned, but "a"'s
+        // still anchors its next window.
+        let start = Some(at(7));
+        let mut a5 = snap("a", 5, [10, 0, 0, 0]);
+        a5.timestamp = at(6);
+        let mut b5 = snap("b", 5, [3, 0, 0, 0]);
+        b5.timestamp = at(9);
+        b5.start_time = Some(at(8));
+        let mut a10 = snap("a", 10, [16, 0, 0, 0]);
+        a10.timestamp = at(11);
+        let out: Vec<_> = {
+            let mut v: Vec<_> = window_cumulative(vec![a5, b5, a10], Some(at(-5)), |s| {
+                snapshot_in_range(s.timestamp, start)
+            })
+            .into_iter()
+            .map(|((b, _), s)| (b, s.count))
+            .collect();
+            v.sort();
+            v
+        };
+        assert_eq!(out, vec![(at(5), 3), (at(10), 6)]);
+    }
+
+    #[test]
+    fn a_window_without_a_reported_sum_estimates_it_from_its_buckets() {
+        let mut first = snap("a", 0, [10, 0, 0, 0]);
+        first.sum = None;
+        let mut next = snap("a", 5, [10, 4, 0, 0]);
+        next.sum = None;
+        let summaries = window_cumulative(vec![first, next], Some(at(-5)), |_| true);
+        let s = &summaries[&(at(5), String::new())];
+        // Four observations in (10, 100]: midpoint 55 each.
+        assert_eq!((s.count, s.sum), (4, 220.0));
+    }
+
+    #[test]
+    fn a_sum_reported_on_one_side_only_is_not_subtracted() {
+        let first = snap("a", 0, [10, 0, 0, 0]);
+        let mut next = snap("a", 5, [12, 0, 0, 0]);
+        next.sum = None;
+        let summaries = window_cumulative(vec![first, next], Some(at(-5)), |_| true);
+        let s = &summaries[&(at(5), String::new())];
+        // Two observations in [0, 10]: midpoint 5 each, not 0 - 50.
+        assert_eq!((s.count, s.sum), (2, 10.0));
     }
 
     #[test]
@@ -579,13 +716,48 @@ mod tests {
             snap("b", 0, [1, 0, 0, 0]),
             snap("b", 15, [3, 0, 0, 0]),
         ] {
-            windows.push(snapshot);
+            // No start time and no lower bound: every first snapshot counts.
+            windows.push(CumulativeSnapshot {
+                start_time: None,
+                ..snapshot
+            });
         }
         let (out, truncated) = windows.finish();
         let mut buckets: Vec<_> = out.keys().map(|(b, _)| *b).collect();
         buckets.sort();
         assert!(truncated);
         assert_eq!(buckets, vec![at(0), at(5)]);
+    }
+
+    #[test]
+    fn the_cap_evicts_one_key_and_never_readmits_a_refused_one() {
+        let grouped = |series: &str, group: &str, minute, counts| {
+            let mut s = snap(series, minute, counts);
+            s.group = group.to_string();
+            s.start_time = Some(at(minute));
+            s
+        };
+        let mut windows = CumulativeWindows::new(None, |_| true, 2);
+        for snapshot in [
+            grouped("a", "x", 5, [1, 0, 0, 0]),
+            grouped("b", "y", 5, [2, 0, 0, 0]),
+            // A better key evicts only the worst one, (5, "y").
+            grouped("c", "x", 0, [4, 0, 0, 0]),
+            // (5, "y") is now past the cap: refused, not re-added partially.
+            grouped("d", "y", 5, [8, 0, 0, 0]),
+            // (5, "x") is still held and keeps accumulating.
+            grouped("e", "x", 5, [16, 0, 0, 0]),
+        ] {
+            windows.push(snapshot);
+        }
+        let (out, truncated) = windows.finish();
+        let mut got: Vec<_> = out.into_iter().map(|((b, g), s)| (b, g, s.count)).collect();
+        got.sort();
+        assert!(truncated);
+        assert_eq!(
+            got,
+            vec![(at(0), "x".to_string(), 4), (at(5), "x".to_string(), 17)]
+        );
     }
 
     #[test]
@@ -601,14 +773,49 @@ mod tests {
     }
 
     #[test]
-    fn merge_adds_matching_layouts_and_keeps_the_larger_otherwise() {
+    fn merge_adds_matching_layouts_position_by_position() {
         let mut a = histogram_summary(5, &[10.0], vec![3, 2]);
         merge_summary(&mut a, histogram_summary(4, &[10.0], vec![4, 0]));
         assert_eq!((a.count, a.bucket_counts.clone()), (9, vec![7, 2]));
-        merge_summary(&mut a, histogram_summary(20, &[50.0], vec![10, 10]));
-        assert_eq!((a.count, a.bounds.clone()), (20, vec![50.0]));
-        merge_summary(&mut a, histogram_summary(1, &[10.0], vec![1, 0]));
-        assert_eq!(a.count, 20, "a smaller mismatched histogram is ignored");
+    }
+
+    #[test]
+    fn merge_of_different_layouts_keeps_every_observation_in_any_order() {
+        let a = histogram_summary(5, &[10.0], vec![3, 2]);
+        let b = histogram_summary(20, &[50.0], vec![10, 10]);
+        let mut ab = a.clone();
+        merge_summary(&mut ab, b.clone());
+        let mut ba = b;
+        merge_summary(&mut ba, a);
+        let fields =
+            |s: &HistogramSummary| (s.count, s.sum, s.bounds.clone(), s.bucket_counts.clone());
+        assert_eq!(fields(&ab), fields(&ba));
+        assert_eq!(ab.count, 25);
+        assert_eq!(ab.sum, 25.0);
+        assert_eq!(ab.bounds, vec![10.0, 50.0]);
+        // (≤10): 3 from a; (10,50]: 10 from b; overflow: 2 from a + 10 from b.
+        assert_eq!(ab.bucket_counts, vec![3, 10, 12]);
+    }
+
+    #[test]
+    fn merge_keeps_exact_extrema_only_when_every_side_reported_them() {
+        let mut with = histogram_summary(2, &[10.0], vec![2, 0]);
+        with.min = Some(1.0);
+        with.max = Some(4.0);
+        let mut other = with.clone();
+        other.min = Some(0.5);
+        other.max = Some(3.0);
+        let mut both = with.clone();
+        merge_summary(&mut both, other);
+        assert_eq!((both.min, both.max), (Some(0.5), Some(4.0)));
+
+        let mut partial = with.clone();
+        merge_summary(&mut partial, histogram_summary(3, &[10.0], vec![3, 0]));
+        assert_eq!((partial.min, partial.max), (None, None));
+
+        let mut empty_side = with.clone();
+        merge_summary(&mut empty_side, histogram_summary(0, &[10.0], vec![0, 0]));
+        assert_eq!((empty_side.min, empty_side.max), (Some(1.0), Some(4.0)));
     }
 
     fn histogram_summary(count: u64, bounds: &[f64], counts: Vec<u64>) -> HistogramSummary {
@@ -667,11 +874,22 @@ mod tests {
     }
 
     #[test]
-    fn bucket_range_reads_the_overflow_bucket_as_the_last_bound() {
+    fn bucket_range_reads_finite_edges_and_bounds_the_open_ones_by_the_mean() {
         assert_eq!(
-            bucket_range(&[10.0, 50.0], &[0, 2, 1]),
+            bucket_range(&[10.0, 50.0], &[0, 2, 0], Some(30.0)),
             (Some(10.0), Some(50.0))
         );
-        assert_eq!(bucket_range(&[10.0, 50.0], &[0, 0, 0]), (None, None));
+        // Overflow: the max is at least the last bound and at least the mean.
+        assert_eq!(
+            bucket_range(&[10.0, 50.0], &[0, 2, 1], Some(20.0)),
+            (Some(10.0), Some(50.0))
+        );
+        assert_eq!(
+            bucket_range(&[10.0, 50.0], &[0, 0, 3], Some(900.0)),
+            (Some(50.0), Some(900.0))
+        );
+        // No bounds at all: only the mean is known.
+        assert_eq!(bucket_range(&[], &[4], Some(7.0)), (Some(7.0), Some(7.0)));
+        assert_eq!(bucket_range(&[10.0, 50.0], &[0, 0, 0], None), (None, None));
     }
 }
