@@ -1066,61 +1066,14 @@ impl TimescaleDbStorage {
             ))
             .await?;
         for row in &delta_rows {
-            let Some(h) = (|| {
-                Some(HistogramBucketRow {
-                    bucket: row.try_get("", "bucket").ok()?,
-                    series_values_json: row.try_get("", "series_values_json").ok().flatten(),
-                    hcount: row
-                        .try_get::<Option<i64>>("", "hcount")
-                        .ok()
-                        .flatten()
-                        .unwrap_or(0),
-                    hsum: row
-                        .try_get::<Option<f64>>("", "hsum")
-                        .ok()
-                        .flatten()
-                        .unwrap_or(0.0),
-                    hmin: row.try_get("", "hmin").ok().flatten(),
-                    hmax: row.try_get("", "hmax").ok().flatten(),
-                    hbuckets: row.try_get("", "hbuckets").ok().flatten(),
-                })
-            })() else {
+            let Some((bucket, series_values, summary)) = delta_window_row(row) else {
                 continue;
             };
-            let bounds = row
-                .try_get::<String>("", "bounds_key")
-                .ok()
-                .and_then(|text| serde_json::from_str::<Vec<f64>>(&text).ok());
-            let (Some(bounds), Some(bucket_counts)) =
-                (bounds, parse_jsonb_u64_array(h.hbuckets.as_ref()))
-            else {
-                continue;
-            };
-            // Points that omitted their sum (optional in OTLP) are a row of
-            // their own: their sum is estimated from their buckets instead of
-            // being read as zero.
-            let has_sum = row.try_get::<bool>("", "has_sum").unwrap_or(true);
-            let sum = if has_sum {
-                h.hsum
-            } else {
-                estimate_sum(&bounds, &bucket_counts)
-            };
-            let summary = HistogramSummary {
-                count: u64::try_from(h.hcount).unwrap_or(0),
-                sum,
-                min: h.hmin,
-                max: h.hmax,
-                bounds,
-                bucket_counts,
-            };
-            let key = (
-                h.bucket.timestamp_millis(),
-                series_json_key(&h.series_values_json),
-            );
+            let key = (bucket.timestamp_millis(), series_json_key(&series_values));
             match windows.get_mut(&key) {
                 Some((_, _, existing)) => merge_summary(existing, summary),
                 None => {
-                    windows.insert(key, (h.bucket, h.series_values_json, summary));
+                    windows.insert(key, (bucket, series_values, summary));
                 }
             }
         }
@@ -4125,6 +4078,51 @@ fn pg_label_expr(param: u32, key: &str) -> String {
         ),
         None => format!("attributes->>${param}"),
     }
+}
+
+/// One row of the DELTA histogram query: a (bucket, group, layout, has-sum)
+/// sum of points, as the bucket, its group's label values and its summary.
+fn delta_window_row(
+    row: &sea_orm::QueryResult,
+) -> Option<(DateTime<Utc>, Option<serde_json::Value>, HistogramSummary)> {
+    let h = HistogramBucketRow {
+        bucket: row.try_get("", "bucket").ok()?,
+        series_values_json: row.try_get("", "series_values_json").ok().flatten(),
+        hcount: row
+            .try_get::<Option<i64>>("", "hcount")
+            .ok()
+            .flatten()
+            .unwrap_or(0),
+        hsum: row
+            .try_get::<Option<f64>>("", "hsum")
+            .ok()
+            .flatten()
+            .unwrap_or(0.0),
+        hmin: row.try_get("", "hmin").ok().flatten(),
+        hmax: row.try_get("", "hmax").ok().flatten(),
+        hbuckets: row.try_get("", "hbuckets").ok().flatten(),
+    };
+    let bounds_text: String = row.try_get("", "bounds_key").ok()?;
+    let bounds: Vec<f64> = serde_json::from_str(&bounds_text).ok()?;
+    let bucket_counts = parse_jsonb_u64_array(h.hbuckets.as_ref())?;
+    // Points that omitted their sum (optional in OTLP) are a row of their
+    // own: their sum is estimated from their buckets instead of being read
+    // as zero.
+    let has_sum = row.try_get::<bool>("", "has_sum").unwrap_or(true);
+    let sum = if has_sum {
+        h.hsum
+    } else {
+        estimate_sum(&bounds, &bucket_counts)
+    };
+    let summary = HistogramSummary {
+        count: u64::try_from(h.hcount).unwrap_or(0),
+        sum,
+        min: h.hmin,
+        max: h.hmax,
+        bounds,
+        bucket_counts,
+    };
+    Some((h.bucket, h.series_values_json, summary))
 }
 
 /// Canonical string key for the series-values JSON (used as a HashMap key).
