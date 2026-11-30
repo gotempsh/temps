@@ -1972,9 +1972,9 @@ checksum = "9330f8b2ff13f34540b44e946ef35111825727b38d33286ef986142615121801"
 
 [[package]]
 name = "cfg_aliases"
-version = "0.2.1"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "613afe47fcd5fac7ccf1db93babcb082c5994d996f20b8b159f2ad1658eb5724"
+checksum = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
 
 [[package]]
 name = "chacha20"
@@ -3033,7 +3033,7 @@ dependencies = [
  "ip_network",
  "ip_network_table",
  "libc",
- "nix 0.31.3",
+ "nix 0.31.4",
  "parking_lot 0.12.5",
  "rand 0.10.3",
  "ring",
@@ -4334,10 +4334,6 @@ name = "hashbrown"
 version = "0.14.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e5274423e17b7c9fc20b6e7e208532f9b19825d82dfd615708b70edd83df41f1"
-dependencies = [
- "ahash",
- "allocator-api2",
-]
 
 [[package]]
 name = "hashbrown"
@@ -6139,7 +6135,7 @@ dependencies = [
  "microsandbox-runtime",
  "microsandbox-types",
  "microsandbox-utils",
- "nix 0.31.3",
+ "nix 0.31.4",
  "notify",
  "object",
  "rand 0.10.3",
@@ -6177,7 +6173,7 @@ dependencies = [
  "microsandbox-control-client",
  "microsandbox-protocol",
  "microsandbox-protocol-client",
- "nix 0.31.3",
+ "nix 0.31.4",
  "serde",
  "tempfile",
  "thiserror 2.0.21",
@@ -6366,7 +6362,7 @@ dependencies = [
  "microsandbox-types",
  "microsandbox-utils",
  "msb_krun",
- "nix 0.31.3",
+ "nix 0.31.4",
  "rand 0.10.3",
  "sea-orm 2.0.4",
  "serde",
@@ -6793,7 +6789,7 @@ dependencies = [
  "libc",
  "libloading",
  "log",
- "lru 0.16.4",
+ "lru 0.18.4",
  "msb-imago",
  "msb-vm-memory",
  "msb_krun_arch",
@@ -7057,9 +7053,22 @@ dependencies = [
 
 [[package]]
 name = "nix"
-version = "0.31.3"
+version = "0.31.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cf20d2fde8ff38632c426f1165ed7436270b44f199fc55284c38276f9db47c3d"
+checksum = "2bc81ce8148d3b4f3274da811f11cdd824ae661ee4ef732cdb229825cf5be7f7"
+dependencies = [
+ "bitflags 2.13.2",
+ "cfg-if",
+ "cfg_aliases",
+ "libc",
+ "memoffset",
+]
+
+[[package]]
+name = "nix"
+version = "0.32.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77730ed34f01f4990cb2ea67fec715ecebc6fab9a6396cf83c5529b13f581bdc"
 dependencies = [
  "bitflags 2.13.2",
  "cfg-if",
@@ -8363,7 +8372,7 @@ dependencies = [
  "httpdate",
  "libc",
  "log",
- "nix 0.31.3",
+ "nix 0.31.4",
  "once_cell",
  "openssl-probe 0.1.6",
  "parking_lot 0.12.5",
@@ -8464,7 +8473,7 @@ dependencies = [
  "arrayvec",
  "async-channel",
  "flurry",
- "hashbrown 0.14.5",
+ "hashbrown 0.17.1",
  "log",
  "parking_lot 0.13.0",
  "rand 0.8.7",
@@ -9747,7 +9756,7 @@ dependencies = [
  "netlink-packet-route",
  "netlink-proto",
  "netlink-sys",
- "nix 0.31.3",
+ "nix 0.31.4",
  "tokio",
 ]
 
@@ -9829,7 +9838,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3aec6cb630dbe85d72ffd7bcd95f07e1bd69f9f270ee8adfa1afe443a6331438"
 dependencies = [
  "log",
- "nix 0.31.3",
+ "nix 0.31.4",
  "ssh-encoding",
  "windows-sys 0.61.2",
 ]
@@ -12188,7 +12197,7 @@ version = "0.1.0"
 source = "git+https://github.com/gotempsh/agent-runtime-sdk.git?rev=ac661d29974eb020f3bd7bd1a286445d5cb820cd#ac661d29974eb020f3bd7bd1a286445d5cb820cd"
 dependencies = [
  "async-trait",
- "nix 0.31.3",
+ "nix 0.31.4",
  "serde",
  "serde_json",
  "sha2 0.11.1",
@@ -12340,7 +12349,7 @@ dependencies = [
  "futures-util",
  "hex",
  "lopdf",
- "nix 0.31.3",
+ "nix 0.32.0",
  "regex",
  "rustix",
  "sea-orm 1.1.20",
@@ -13259,7 +13268,7 @@ dependencies = [
  "http 1.5.0",
  "hyper-util",
  "ipnet",
- "nix 0.31.3",
+ "nix 0.32.0",
  "num_cpus",
  "regex",
  "reqwest 0.12.28",
@@ -13953,7 +13962,7 @@ dependencies = [
  "http-body-util",
  "jsonwebtoken 11.1.0",
  "mockito",
- "nix 0.31.3",
+ "nix 0.32.0",
  "octocrab",
  "rand 0.10.3",
  "regex",
@@ -13989,7 +13998,7 @@ dependencies = [
 name = "temps-git-credential"
 version = "0.1.0-beta.65"
 dependencies = [
- "nix 0.31.3",
+ "nix 0.32.0",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
@@ -14562,7 +14571,7 @@ dependencies = [
  "libc",
  "netlink-packet-core",
  "netlink-packet-route",
- "nix 0.31.3",
+ "nix 0.32.0",
  "rtnetlink",
  "sea-orm 1.1.20",
  "sea-orm-migration 1.1.20",
@@ -15397,7 +15406,7 @@ dependencies = [
  "clap",
  "futures",
  "libc",
- "nix 0.31.3",
+ "nix 0.32.0",
  "serde",
  "serde_json",
  "tempfile",
@@ -15492,7 +15501,7 @@ dependencies = [
  "async-trait",
  "bollard",
  "futures",
- "nix 0.31.3",
+ "nix 0.32.0",
  "parking_lot 0.13.0",
  "serde",
  "serde_json",
@@ -15997,7 +16006,7 @@ dependencies = [
  "defguard_wireguard_rs",
  "hkdf 0.13.0",
  "hmac 0.13.0",
- "nix 0.31.3",
+ "nix 0.32.0",
  "serde",
  "serde_json",
  "sha2 0.11.1",
@@ -17076,7 +17085,7 @@ version = "2.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "86a801b3cea342a06d468c8710662aa29e5e05e4f5c0d62f00bbb7f2ad7941c2"
 dependencies = [
- "rand 0.9.4",
+ "rand 0.10.3",
 ]
 
 [[package]]
@@ -18537,7 +18546,7 @@ dependencies = [
  "libc",
  "lzma-rust2",
  "memchr",
- "nix 0.31.3",
+ "nix 0.31.4",
  "pbkdf2",
  "ppmd-rust",
  "sha1 0.11.0",
