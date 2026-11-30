@@ -1122,3 +1122,232 @@ async fn metrics_ttl_follows_the_stamped_retention() {
         "the 5-day row must have expired and the 30-day row must remain"
     );
 }
+
+/// One cumulative snapshot of a latency histogram series that started at
+/// `start`, with bounds (0,10] (10,100] (100,500] (500,+Inf).
+fn ch_cumulative_snapshot(
+    project_id: i32,
+    start: chrono::DateTime<Utc>,
+    at: chrono::DateTime<Utc>,
+    counts: [u64; 4],
+    attributes: &[(&str, &str)],
+) -> MetricPoint {
+    let mut p = MetricPoint::skeleton(
+        project_id,
+        Some(9),
+        ResourceInfo {
+            service_name: "api".into(),
+            service_version: Some("1.0.0".into()),
+            deployment_environment: Some("production".into()),
+            attributes: BTreeMap::new(),
+        },
+        "http.server.duration".into(),
+        MetricType::Histogram,
+        "ms".into(),
+        at,
+        attributes
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect(),
+    );
+    let count: u64 = counts.iter().sum();
+    let sum = counts[0] as f64 * 5.0 + counts[1] as f64 * 50.0 + counts[2] as f64 * 300.0;
+    p.start_time = Some(start);
+    p.temporality = Some(AggregationTemporality::Cumulative);
+    p.histogram_count = Some(count);
+    p.histogram_sum = Some(sum);
+    p.histogram_min = Some(1.0);
+    p.histogram_max = Some(450.0);
+    p.histogram_bounds = Some(vec![10.0, 100.0, 500.0]);
+    p.histogram_bucket_counts = Some(counts.to_vec());
+    p.value = Some(sum / count as f64);
+    p
+}
+
+/// A five-minute-aligned instant two hours back.
+fn ch_window_origin() -> chrono::DateTime<Utc> {
+    use chrono::{DurationRound, TimeDelta};
+    Utc::now()
+        .duration_trunc(TimeDelta::minutes(5))
+        .expect("truncating now to five minutes")
+        - Duration::hours(2)
+}
+
+/// The p95 of a 5-minute bucket of a CUMULATIVE histogram comes from the
+/// observations made in that bucket, not the series' lifetime distribution
+/// (see the TimescaleDB twin of this test).
+#[tokio::test]
+async fn query_metrics_cumulative_histogram_p95_is_per_window() {
+    let Some((storage, _container)) = setup().await else {
+        return; // Docker unavailable — skip gracefully.
+    };
+    let t0 = ch_window_origin();
+    let started = t0 - Duration::hours(1);
+    let snap = |minutes: i64, counts: [u64; 4]| {
+        ch_cumulative_snapshot(7007, started, t0 + Duration::minutes(minutes), counts, &[])
+    };
+    storage
+        .store_metrics(vec![
+            snap(-1, [1000, 0, 0, 0]),
+            snap(4, [1100, 0, 0, 0]),
+            snap(9, [1100, 0, 100, 0]),
+            snap(14, [1100, 100, 100, 0]),
+        ])
+        .await
+        .expect("store");
+
+    let buckets = storage
+        .query_metrics(MetricQuery {
+            project_id: 7007,
+            metric_name: Some("http.server.duration".into()),
+            start_time: Some(t0),
+            end_time: Some(t0 + Duration::minutes(15)),
+            bucket_interval: Some("5 minutes".into()),
+            aggregation: MetricAggregation::Quantile(0.95),
+            ..Default::default()
+        })
+        .await
+        .expect("p95 query");
+    let got: Vec<(chrono::DateTime<Utc>, f64, i64)> = buckets
+        .iter()
+        .map(|b| (b.bucket, b.value, b.count))
+        .collect();
+    let want = [
+        (t0, 9.5),
+        (t0 + Duration::minutes(5), 480.0),
+        (t0 + Duration::minutes(10), 95.5),
+    ];
+    assert_eq!(got.len(), 3, "{got:?}");
+    for ((bucket, p95, count), (want_bucket, want_p95)) in got.iter().zip(want) {
+        assert_eq!(*bucket, want_bucket);
+        assert!(
+            (p95 - want_p95).abs() < 0.01,
+            "{bucket}: {p95} != {want_p95} ({got:?})"
+        );
+        assert_eq!(*count, 100);
+    }
+}
+
+/// Valid OpenTelemetry instrument names may contain `/`; ClickHouse stores
+/// them like any other name, and `list_metric_names` lists them.
+#[tokio::test]
+async fn store_metrics_keeps_instrument_names_with_a_slash() {
+    let Some((storage, _container)) = setup().await else {
+        return; // Docker unavailable — skip gracefully.
+    };
+    let mut counter = MetricPoint::skeleton(
+        7008,
+        Some(9),
+        ResourceInfo {
+            service_name: "api".into(),
+            service_version: None,
+            deployment_environment: None,
+            attributes: BTreeMap::new(),
+        },
+        "app/auth.failures".into(),
+        MetricType::Sum,
+        "1".into(),
+        Utc::now(),
+        BTreeMap::new(),
+    );
+    counter.temporality = Some(AggregationTemporality::Cumulative);
+    counter.is_monotonic = Some(true);
+    counter.value = Some(4.0);
+
+    assert_eq!(
+        storage.store_metrics(vec![counter]).await.expect("store"),
+        1
+    );
+    assert_eq!(
+        storage.list_metric_names(7008).await.expect("names"),
+        vec!["app/auth.failures".to_string()]
+    );
+}
+
+/// `http.method` and `http.request.method` are one label under two
+/// semantic-convention versions: grouping or filtering by either sees both.
+#[tokio::test]
+async fn query_metrics_resolves_http_semconv_renames() {
+    let Some((storage, _container)) = setup().await else {
+        return; // Docker unavailable — skip gracefully.
+    };
+    let now = Utc::now() - Duration::seconds(30);
+    let point = |attrs: &[(&str, &str)], value: f64| {
+        let mut p = MetricPoint::skeleton(
+            7009,
+            Some(9),
+            ResourceInfo {
+                service_name: "api".into(),
+                service_version: None,
+                deployment_environment: None,
+                attributes: BTreeMap::new(),
+            },
+            "http.server.requests".into(),
+            MetricType::Gauge,
+            "1".into(),
+            now,
+            attrs
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect(),
+        );
+        p.value = Some(value);
+        p
+    };
+    storage
+        .store_metrics(vec![
+            point(&[("http.method", "GET"), ("http.status_code", "200")], 1.0),
+            point(
+                &[
+                    ("http.request.method", "GET"),
+                    ("http.response.status_code", "200"),
+                ],
+                3.0,
+            ),
+            point(
+                &[
+                    ("http.request.method", "POST"),
+                    ("http.response.status_code", "500"),
+                ],
+                5.0,
+            ),
+        ])
+        .await
+        .expect("store");
+    let base = MetricQuery {
+        project_id: 7009,
+        metric_name: Some("http.server.requests".into()),
+        bucket_interval: Some("1 hour".into()),
+        aggregation: MetricAggregation::Sum,
+        ..Default::default()
+    };
+    for key in ["http.method", "http.request.method"] {
+        let mut series: Vec<(String, f64)> = storage
+            .query_metrics(MetricQuery {
+                group_by: vec![key.into()],
+                ..base.clone()
+            })
+            .await
+            .expect("grouped query")
+            .into_iter()
+            .map(|b| (b.series_key.expect("series key")[0].1.clone(), b.value))
+            .collect();
+        series.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            series,
+            vec![("GET".to_string(), 4.0), ("POST".to_string(), 5.0)],
+            "{key}"
+        );
+    }
+    for key in ["http.status_code", "http.response.status_code"] {
+        let buckets = storage
+            .query_metrics(MetricQuery {
+                label_filters: vec![(key.into(), "200".into())],
+                ..base.clone()
+            })
+            .await
+            .expect("filtered query");
+        assert_eq!(buckets.len(), 1, "{key}");
+        assert_eq!(buckets[0].value, 4.0, "{key}");
+    }
+}

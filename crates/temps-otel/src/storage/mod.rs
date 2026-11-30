@@ -18,6 +18,8 @@ pub mod cloud_routed;
 /// Reads mirrored spans back out of Temps Cloud through its read proxy.
 pub mod cloud_spans;
 pub mod global_traces;
+pub(crate) mod histogram_window;
+pub(crate) mod label_aliases;
 pub mod receipts;
 pub mod timescaledb;
 

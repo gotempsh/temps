@@ -1138,6 +1138,48 @@ async fn a_log_batch_larger_than_one_statement_is_stored_whole() {
     assert_eq!(row.try_get::<i64>("", "n").unwrap(), 4_200);
 }
 
+/// A metrics batch bigger than one statement's 65,535 bind parameters (31
+/// per row, so 2,114 rows) is stored whole. One OTLP export carries every data
+/// point a service collected, so a service with many attribute sets reaches
+/// this in a single request, and before chunking the whole export (custom
+/// counters included) failed with it.
+#[tokio::test]
+async fn a_metric_batch_larger_than_one_statement_is_stored_whole() {
+    let Some((db, storage)) = setup_storage().await else {
+        return;
+    };
+    let points: Vec<MetricPoint> = (0..2_500)
+        .map(|i| {
+            sample_metric(
+                32,
+                if i == 2_499 {
+                    "app.auth.failures"
+                } else {
+                    "http.requests"
+                },
+                i as f64,
+            )
+        })
+        .collect();
+    assert_eq!(storage.store_metrics(points).await.unwrap(), 2_500);
+    use sea_orm::ConnectionTrait;
+    let row = db
+        .db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT COUNT(*)::BIGINT AS n FROM otel_metrics WHERE project_id = 32",
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.try_get::<i64>("", "n").unwrap(), 2_500);
+    assert!(storage
+        .list_metric_names(32)
+        .await
+        .unwrap()
+        .contains(&"app.auth.failures".to_string()));
+}
+
 #[tokio::test]
 async fn duplicate_log_batch_insert_duplicates_rows() {
     let Some((_db, storage)) = setup_storage().await else {
@@ -3538,4 +3580,383 @@ async fn test_get_trace_spans_reads_only_the_first_spans_of_a_trace() {
             .len(),
         5
     );
+}
+
+// ── Windowed percentiles over CUMULATIVE histograms ─────────────────────────
+
+/// Bounds shared by the windowed-histogram fixtures: (0,10] (10,50] (50,100]
+/// (100,500] (500,1000] (1000,+Inf).
+const WINDOW_BOUNDS: [f64; 5] = [10.0, 50.0, 100.0, 500.0, 1000.0];
+
+/// A five-minute-aligned instant two hours back, so every fixture window is a
+/// whole `time_bucket('5 minutes')` and never straddles "now".
+fn window_origin() -> DateTime<Utc> {
+    let now = Utc::now()
+        .with_second(0)
+        .and_then(|t| t.with_nanosecond(0))
+        .expect("second 0 is always valid");
+    let aligned = now - Duration::minutes(i64::from(now.minute() % 5));
+    aligned - Duration::hours(2)
+}
+
+/// One cumulative snapshot of a single `http.server.duration`-style series
+/// that started at `start`.
+fn cumulative_snapshot(
+    project_id: i32,
+    name: &str,
+    start: DateTime<Utc>,
+    at: DateTime<Utc>,
+    bucket_counts: [u64; 6],
+    attributes: &[(&str, &str)],
+) -> MetricPoint {
+    // Each observation sits at the midpoint of its bucket, so `sum` is a
+    // plausible running total for the counts.
+    const MIDPOINTS: [f64; 6] = [5.0, 30.0, 75.0, 300.0, 750.0, 1500.0];
+    let mut p = MetricPoint::skeleton(
+        project_id,
+        Some(1),
+        test_resource(),
+        name.into(),
+        MetricType::Histogram,
+        "ms".into(),
+        at,
+        attributes
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect(),
+    );
+    let count: u64 = bucket_counts.iter().sum();
+    let sum: f64 = bucket_counts
+        .iter()
+        .zip(MIDPOINTS)
+        .map(|(c, m)| *c as f64 * m)
+        .sum();
+    p.start_time = Some(start);
+    p.temporality = Some(AggregationTemporality::Cumulative);
+    p.histogram_count = Some(count);
+    p.histogram_sum = Some(sum);
+    // Lifetime min/max, as an SDK reports them on a cumulative point.
+    p.histogram_min = Some(1.0);
+    p.histogram_max = Some(1200.0);
+    p.histogram_bounds = Some(WINDOW_BOUNDS.to_vec());
+    p.histogram_bucket_counts = Some(bucket_counts.to_vec());
+    // The synthetic lifetime mean the decoder writes as the scalar `value`.
+    p.value = Some(sum / count as f64);
+    p
+}
+
+fn p95_query(project_id: i32, name: &str, from: DateTime<Utc>, to: DateTime<Utc>) -> MetricQuery {
+    MetricQuery {
+        project_id,
+        metric_name: Some(name.into()),
+        start_time: Some(from),
+        end_time: Some(to),
+        bucket_interval: Some("5 minutes".into()),
+        aggregation: MetricAggregation::Quantile(0.95),
+        ..Default::default()
+    }
+}
+
+/// A cumulative histogram is a running total since the series started, so the
+/// p95 of a 5-minute bucket must come from the observations made *in* that
+/// bucket (latest snapshot minus the one before it), not from the lifetime
+/// distribution. The fixture has 1,000 fast requests before the query window,
+/// then 100 fast, 100 slow and 100 medium requests in three windows: the
+/// per-window p95 must follow the distribution (9.5 → 480 → 48), where the
+/// lifetime distribution would keep every window under 10 ms.
+#[tokio::test]
+async fn cumulative_histogram_p95_is_computed_per_window() {
+    let Some((_db, storage)) = setup_storage().await else {
+        return;
+    };
+    let project_id = 140;
+    let name = "http.server.duration";
+    let t0 = window_origin();
+    let started = t0 - Duration::hours(1);
+    let snap = |minutes: i64, counts: [u64; 6]| {
+        cumulative_snapshot(
+            project_id,
+            name,
+            started,
+            t0 + Duration::minutes(minutes),
+            counts,
+            &[],
+        )
+    };
+    storage
+        .store_metrics(vec![
+            // Before the query window: the baseline for the first bucket.
+            snap(-1, [1000, 0, 0, 0, 0, 0]),
+            // [t0, t0+5m): +100 fast (0,10].
+            snap(2, [1050, 0, 0, 0, 0, 0]),
+            snap(4, [1100, 0, 0, 0, 0, 0]),
+            // [t0+5m, t0+10m): +100 slow (100,500].
+            snap(9, [1100, 0, 0, 100, 0, 0]),
+            // [t0+10m, t0+15m): +100 medium (10,50].
+            snap(14, [1100, 100, 0, 100, 0, 0]),
+        ])
+        .await
+        .unwrap();
+
+    let buckets = storage
+        .query_metrics(p95_query(project_id, name, t0, t0 + Duration::minutes(15)))
+        .await
+        .unwrap();
+
+    let windows: Vec<(DateTime<Utc>, f64, i64)> = buckets
+        .iter()
+        .map(|b| (b.bucket, b.value, b.count))
+        .collect();
+    assert_eq!(
+        windows.len(),
+        3,
+        "one bucket per 5-minute window, none for the lookback: {windows:?}"
+    );
+    let expected = [
+        (t0, 9.5),
+        (t0 + Duration::minutes(5), 480.0),
+        (t0 + Duration::minutes(10), 48.0),
+    ];
+    for ((bucket, p95, count), (want_bucket, want_p95)) in windows.iter().zip(expected) {
+        assert_eq!(*bucket, want_bucket);
+        assert!(
+            (p95 - want_p95).abs() < 0.01,
+            "p95 of window {bucket} should be {want_p95}, got {p95} ({windows:?})"
+        );
+        assert_eq!(*count, 100, "each window saw 100 observations");
+    }
+    let first = &buckets[0];
+    let summary = first.histogram_summary.as_ref().expect("histogram summary");
+    assert_eq!(summary.count, 100);
+    assert_eq!(summary.bucket_counts, vec![100, 0, 0, 0, 0, 0]);
+    // Window mean, not the lifetime mean the scalar column carries.
+    assert!(
+        (first.avg_value - 5.0).abs() < 1e-9,
+        "avg {}",
+        first.avg_value
+    );
+}
+
+/// A process restart begins a new cumulative series (a new start time and
+/// counts back near zero). The window holding the restart counts what the new
+/// process observed; it must not subtract the old process's totals (negative)
+/// or add them again.
+#[tokio::test]
+async fn cumulative_histogram_window_survives_a_restart() {
+    let Some((_db, storage)) = setup_storage().await else {
+        return;
+    };
+    let project_id = 141;
+    let name = "http.server.duration";
+    let t0 = window_origin();
+    let first_process = t0 - Duration::hours(1);
+    let second_process = t0 + Duration::minutes(6);
+    storage
+        .store_metrics(vec![
+            cumulative_snapshot(
+                project_id,
+                name,
+                first_process,
+                t0 - Duration::minutes(1),
+                [500, 0, 0, 0, 0, 0],
+                &[],
+            ),
+            cumulative_snapshot(
+                project_id,
+                name,
+                first_process,
+                t0 + Duration::minutes(4),
+                [600, 0, 0, 0, 0, 0],
+                &[],
+            ),
+            // Restarted in the second window; 20 slow requests since.
+            cumulative_snapshot(
+                project_id,
+                name,
+                second_process,
+                t0 + Duration::minutes(9),
+                [0, 0, 0, 20, 0, 0],
+                &[],
+            ),
+        ])
+        .await
+        .unwrap();
+
+    let buckets = storage
+        .query_metrics(p95_query(project_id, name, t0, t0 + Duration::minutes(10)))
+        .await
+        .unwrap();
+    let counts: Vec<(DateTime<Utc>, u64)> = buckets
+        .iter()
+        .map(|b| {
+            (
+                b.bucket,
+                b.histogram_summary.as_ref().map_or(0, |s| s.count),
+            )
+        })
+        .collect();
+    assert_eq!(
+        counts,
+        vec![(t0, 100), (t0 + Duration::minutes(5), 20)],
+        "the restart window counts only the new process's requests"
+    );
+    assert!(
+        (buckets[1].value - 480.0).abs() < 0.01,
+        "p95 {}",
+        buckets[1].value
+    );
+}
+
+/// Two replicas export the same attribute set with different start times. Both
+/// are separate cumulative series, and a window sums their increases.
+#[tokio::test]
+async fn cumulative_histogram_window_sums_replicas_per_group() {
+    let Some((_db, storage)) = setup_storage().await else {
+        return;
+    };
+    let project_id = 142;
+    let name = "http.server.duration";
+    let t0 = window_origin();
+    let a = t0 - Duration::hours(3);
+    let b = t0 - Duration::hours(2);
+    let get = [("http.route", "/items")];
+    storage
+        .store_metrics(vec![
+            cumulative_snapshot(
+                project_id,
+                name,
+                a,
+                t0 - Duration::minutes(1),
+                [10, 0, 0, 0, 0, 0],
+                &get,
+            ),
+            cumulative_snapshot(
+                project_id,
+                name,
+                b,
+                t0 - Duration::minutes(1),
+                [0, 7, 0, 0, 0, 0],
+                &get,
+            ),
+            cumulative_snapshot(
+                project_id,
+                name,
+                a,
+                t0 + Duration::minutes(3),
+                [40, 0, 0, 0, 0, 0],
+                &get,
+            ),
+            cumulative_snapshot(
+                project_id,
+                name,
+                b,
+                t0 + Duration::minutes(3),
+                [0, 17, 0, 0, 0, 0],
+                &get,
+            ),
+        ])
+        .await
+        .unwrap();
+
+    let buckets = storage
+        .query_metrics(MetricQuery {
+            group_by: vec!["http.route".into()],
+            ..p95_query(project_id, name, t0, t0 + Duration::minutes(5))
+        })
+        .await
+        .unwrap();
+    assert_eq!(buckets.len(), 1, "{buckets:?}");
+    let summary = buckets[0].histogram_summary.as_ref().expect("summary");
+    assert_eq!(summary.bucket_counts, vec![30, 10, 0, 0, 0, 0]);
+    assert_eq!(
+        buckets[0].series_key,
+        Some(vec![("http.route".to_string(), "/items".to_string())])
+    );
+}
+
+/// Instrumentations on different HTTP semantic-convention versions record the
+/// same attribute as `http.method` or `http.request.method`. A group-by or a
+/// filter on either name sees both.
+#[tokio::test]
+async fn http_semconv_renames_group_and_filter_under_either_name() {
+    let Some((_db, storage)) = setup_storage().await else {
+        return;
+    };
+    let project_id = 143;
+    let name = "http.server.requests";
+    let point = |attrs: &[(&str, &str)], value: f64| {
+        gauge_point(
+            project_id,
+            name,
+            value,
+            attrs
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect(),
+        )
+    };
+    storage
+        .store_metrics(vec![
+            point(&[("http.method", "GET"), ("http.status_code", "200")], 1.0),
+            point(
+                &[
+                    ("http.request.method", "GET"),
+                    ("http.response.status_code", "200"),
+                ],
+                3.0,
+            ),
+            point(
+                &[
+                    ("http.request.method", "POST"),
+                    ("http.response.status_code", "500"),
+                ],
+                5.0,
+            ),
+        ])
+        .await
+        .unwrap();
+    let base = MetricQuery {
+        project_id,
+        metric_name: Some(name.into()),
+        bucket_interval: Some("1 hour".into()),
+        aggregation: MetricAggregation::Sum,
+        ..Default::default()
+    };
+
+    for key in ["http.method", "http.request.method"] {
+        let mut series: Vec<(String, f64)> = storage
+            .query_metrics(MetricQuery {
+                group_by: vec![key.into()],
+                ..base.clone()
+            })
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|b| (b.series_key.unwrap()[0].1.clone(), b.value))
+            .collect();
+        series.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            series,
+            vec![("GET".to_string(), 4.0), ("POST".to_string(), 5.0)],
+            "group by {key}"
+        );
+    }
+
+    for (key, value) in [
+        ("http.status_code", "200"),
+        ("http.response.status_code", "200"),
+    ] {
+        let buckets = storage
+            .query_metrics(MetricQuery {
+                label_filters: vec![(key.into(), value.into())],
+                ..base.clone()
+            })
+            .await
+            .unwrap();
+        assert_eq!(buckets.len(), 1, "filter {key}");
+        assert_eq!(
+            buckets[0].value, 4.0,
+            "filter {key}={value} matches both names"
+        );
+    }
 }

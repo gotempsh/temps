@@ -37,7 +37,10 @@ export function registerMetricsCommands(program: Command): void {
     )
     .option('--metric-type <type>', 'Filter by metric type: gauge, sum, histogram, exponential_histogram, summary')
     .option('--label-filters <pairs>', 'Comma-separated key=value data-point label filters, e.g. http.method=GET,http.status_code=200')
-    .option('--group-by <keys>', 'Comma-separated label keys to group series by, e.g. http.method,http.route')
+    .option(
+      '--group-by <keys>',
+      'Comma-separated label keys to group series by, e.g. http.method,http.route. Renamed HTTP labels match under either name (http.method = http.request.method, http.status_code = http.response.status_code)'
+    )
     .option('--limit <n>', 'Max buckets to return (default: 500, server cap: 1000)')
     .option('--json', 'Output in JSON format')
     .action(metricsQuery)
