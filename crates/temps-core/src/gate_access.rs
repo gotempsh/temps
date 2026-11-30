@@ -445,7 +445,7 @@ mod tests {
         let hs = jsonwebtoken::encode(
             &header,
             &claims(),
-            &EncodingKey::from_secret(test_key().n.as_bytes()),
+            &EncodingKey::from_secret(test_key().n.as_bytes()).expect("an HMAC key"),
         )
         .expect("sign");
         assert_eq!(

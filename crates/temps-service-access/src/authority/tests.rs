@@ -23,7 +23,7 @@ fn store(db: DatabaseConnection) -> AuthorityStore {
     AuthorityStore::new(Arc::new(db), encryption(), Arc::new(NoopAuditLogger))
 }
 fn identity() -> (WorkerIdentity, SealSecretKey) {
-    let secret = SealSecretKey::random_from_rng(rand08::rngs::OsRng);
+    let secret = SealSecretKey::random();
     (
         WorkerIdentity {
             boot_id: Uuid::new_v4(),
