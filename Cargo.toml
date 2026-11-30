@@ -521,7 +521,7 @@ postcard = { version = "1", default-features = false, features = ["alloc"] }
 prost = "0.14"
 prost-build = "0.14"
 pulldown-cmark = "0.13"
-qrcode = "0.14.1"
+qrcode = "0.15.0"
 quick-xml = { version = "0.42", features = ["serialize"] }
 relay-event-schema = { git = "https://github.com/getsentry/relay", rev = "ca7e20d" }
 relay-protocol = { git = "https://github.com/getsentry/relay", rev = "ca7e20d" }
