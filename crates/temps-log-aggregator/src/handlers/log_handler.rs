@@ -12,7 +12,7 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::IntoResponse;
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use tokio_stream::StreamExt;
 use utoipa::{OpenApi, ToSchema};
@@ -37,6 +37,7 @@ use crate::services::global_search::{
     GlobalLogFacetsRequest, GlobalLogFacetsResponse, GlobalLogLine, GlobalLogSearchRequest,
     GlobalLogSearchResponse,
 };
+use crate::services::search::resolve_search_window;
 use crate::store::{
     resolve_log_access_scope, FacetField, FacetValue, LogAccessScope, LogSourceKind,
 };
@@ -371,9 +372,11 @@ pub struct SearchLogsRequest {
     /// of a project's. `project_id` is ignored in this mode.
     #[serde(default)]
     pub external_service_id: Option<i32>,
-    /// Start of time range (ISO 8601). Defaults to 1 hour ago.
+    /// Start of time range (ISO 8601). Defaults to 1 hour ago, or, with a
+    /// `cursor`, to the start of the window that cursor was issued for.
     pub start_time: Option<String>,
-    /// End of time range (ISO 8601). Defaults to now.
+    /// End of time range (ISO 8601). Defaults to now, or, with a `cursor`,
+    /// to the end of the window that cursor was issued for.
     pub end_time: Option<String>,
     /// Filter by log levels
     #[serde(default)]
@@ -397,7 +400,9 @@ pub struct SearchLogsRequest {
     pub deploy_id: Option<i32>,
     /// Full text search query
     pub text: Option<String>,
-    /// Pagination cursor
+    /// Pagination cursor from a previous reply's `next_cursor`. It remembers
+    /// the window it was issued for, so a continuation may omit
+    /// `start_time`/`end_time`; every other filter must be repeated unchanged.
     pub cursor: Option<String>,
     /// Page size (default: 100, max: 500)
     pub page_size: Option<u32>,
@@ -703,17 +708,17 @@ async fn search_logs(
         }
     };
 
-    let now = Utc::now();
-    let start_time = parse_window_bound(request.start_time.as_deref(), "start_time")?
-        .unwrap_or_else(|| {
-            // Matches the documented default on `SearchLogsRequest::start_time`
-            // and the CLI's `--start-time` help. Keep all three in step.
-            now - Duration::hours(1)
-        });
+    // An omitted bound defaults to the last hour on a first page and to the
+    // cursor's own window on a continuation (see `resolve_search_window`).
     // An inverted or empty window is already a typed validation error from
     // `LogQuery::validate`, which every store caller shares; it is not
     // re-checked here.
-    let end_time = parse_window_bound(request.end_time.as_deref(), "end_time")?.unwrap_or(now);
+    let (start_time, end_time) = resolve_search_window(
+        parse_window_bound(request.start_time.as_deref(), "start_time")?,
+        parse_window_bound(request.end_time.as_deref(), "end_time")?,
+        request.cursor.as_deref(),
+        Utc::now(),
+    )?;
 
     let levels = parse_levels(&request.levels)?;
 
@@ -2306,6 +2311,79 @@ mod tests {
         }
 
         server_handle.abort();
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn test_search_logs_paginates_a_defaulted_window() {
+        // A search that omits start_time/end_time gets "the last hour",
+        // resolved from the clock. The continuation must search the same
+        // hour: the cursor carries the window, so page 2 (also without
+        // bounds) is accepted and walks into older lines. Before, the window
+        // was re-resolved on every request and page 2 was rejected as "a
+        // different log search".
+        let ctx = create_test_context().await;
+        let project_id = next_test_project_id();
+        let now = Utc::now();
+
+        let lines = (0..10)
+            .map(|i| {
+                make_log_line(
+                    project_id,
+                    "api",
+                    "prod",
+                    LogLevel::Info,
+                    &format!("Defaulted window event {}", i),
+                    now - Duration::seconds(30 - i),
+                    "container-default-window",
+                )
+            })
+            .collect();
+        seed_logs(&ctx, lines).await;
+
+        let server = build_test_server(ctx.app_state.clone());
+        let page1 = server
+            .post("/logs/search")
+            .json(&serde_json::json!({ "project_id": project_id, "page_size": 5 }))
+            .await;
+        assert_eq!(page1.status_code(), StatusCode::OK);
+        let page1_body: serde_json::Value = page1.json();
+        assert_eq!(page1_body["lines"].as_array().unwrap().len(), 5);
+        let cursor = page1_body["next_cursor"]
+            .as_str()
+            .expect("10 matches at 5 per page must leave a cursor");
+
+        // Let the clock move so a re-resolved default would differ.
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+        let page2 = server
+            .post("/logs/search")
+            .json(&serde_json::json!({
+                "project_id": project_id,
+                "page_size": 5,
+                "cursor": cursor,
+            }))
+            .await;
+        assert_eq!(
+            page2.status_code(),
+            StatusCode::OK,
+            "a continuation without bounds must reuse the cursor's window: {}",
+            page2.text()
+        );
+        let page2_body: serde_json::Value = page2.json();
+        assert_eq!(page2_body["lines"].as_array().unwrap().len(), 5);
+
+        // A different explicit window is a different search and is refused.
+        let moved = server
+            .post("/logs/search")
+            .json(&serde_json::json!({
+                "project_id": project_id,
+                "page_size": 5,
+                "start_time": (now - Duration::hours(2)).to_rfc3339(),
+                "cursor": cursor,
+            }))
+            .await;
+        assert_eq!(moved.status_code(), StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]
