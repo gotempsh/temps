@@ -150,7 +150,11 @@ function renderProjectSearch(reply: unknown): void {
     )
   }
   if (reply.next_cursor) {
+    // The cursor is a position, not a window: an omitted --start-time is
+    // re-resolved from the clock on every request, so a later page would
+    // search a window that no longer reaches back to the first page's start.
     info(`More lines match. Continue with --cursor ${reply.next_cursor}`)
+    info('Repeat the same --start-time and --end-time when continuing; without them the default window moves with the clock.')
   } else if (lines.length > 0 && !reply.partial) {
     info('End of results for this window.')
   }
