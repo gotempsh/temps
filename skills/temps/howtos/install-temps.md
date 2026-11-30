@@ -15,9 +15,9 @@ a tool for asking the user a question with choices (Claude Code's
 `AskUserQuestion`, for example), use it, with the answers below as the
 options; otherwise ask in chat:
 
-1. What they want Temps for: try it out, run their apps on a server, or
-   deploy a specific project. It decides the target you suggest first and
-   what happens after the install.
+1. What they want Temps for, and their first project: the project in this
+   directory, another path, or nothing yet. It decides the target you suggest
+   first and what you deploy after the install.
 2. Where Temps should run:
    - **This computer**: to try Temps. Apps are reachable only from this
      machine.
@@ -38,9 +38,8 @@ with `-`. Use an SSH config alias for ports, IPv6 or identity files.
 Then draft a short plan from the answers and wait for the user's approval
 before running anything that changes a machine. A few lines: where Temps will
 run, the commands you will run and what each changes on which machine,
-anything that costs money, and what follows the install (connecting this
-agent and the [first-run onboarding](#6-first-run-onboarding), shaped by what
-they want Temps for). Revise it if they ask; do not start until they agree.
+anything that costs money, and the [first project](#6-first-project) you will
+deploy afterwards. Revise it if they ask; do not start until they agree.
 
 ## 2. This computer
 
@@ -158,37 +157,51 @@ gotempsh/temps) is an alternative: the user enters the console URL and a key
 in the extension settings, never in the chat. See
 [the mcp reference](../references/commands/mcp.md).
 
-## 6. First-run onboarding
+## 6. First project
 
-A new install opens the console's welcome flow (`<console URL>/welcome`) with
-four steps. Walk the user through the same steps in the conversation, in this
-order, and record each one on the server so the console shows the same
-progress. Ask before each step; the user may do it now or leave it for later.
+The install is done when the user's first project is live, not when the
+server answers. Do this without a new round of questions about the console's
+welcome steps: the install already covered the machine and the address.
 
-| Step | What to do | Record it |
-|---|---|---|
-| `host` | Report what the machine Temps runs on offers: CPU cores, memory, free disk, Docker, and whether ports 80/443 are free. For a local install, use read-only local checks (`docker info`, `df -h`). For a server install, run the same read-only checks on the server over SSH (`ssh "$ssh_destination" 'nproc; free -m; df -h /; docker info'`), never on this computer. If you cannot read the server, leave the step for later instead of recording this computer's data. | `--done host`, or `--later` with the reason |
-| `reach` | Say how apps are reached now: on this computer only (`temps start`), or at the QuickStart sslip.io or custom domain (`temps setup`). If the user wants public access for a local install, point them to the welcome page's "Reach your apps" step instead of changing networking yourself. | `--done reach`, or `--later` with the reason |
-| `agents` | Ask whether to connect the tool you are running in now. If yes, follow [Connect the AI client](#connect-the-ai-client) with the new install's context; if not, move on. | `--done agents` once connected, or `--later` with the reason |
-| `app` | Offer to deploy the project in the current directory, following [Deploy an application](deploy-application.md), or a template if the directory is empty. | `--done app`, or `--later` with the reason |
+1. Tell the user, in a few lines: the console URL, where to find the first
+   password (the CLI output or `~/.temps/local/state.json` for `start`; the
+   server for `setup`), and where apps will be reachable (this computer only
+   for `start`; the QuickStart sslip.io address or their domain for `setup`).
+2. Deploy their first project, the one they named in
+   [step 1](#1-understand-what-the-user-wants-then-plan):
+   - **A project in this directory, or a path they give.** Follow
+     [Deploy an application](deploy-application.md) with the new install's
+     context. A new install has no Git provider connected yet, so create and
+     deploy from local files: `up --name <name> --manual --yes` builds the
+     image here with Docker and uploads it; `up --name <name> --static
+     --static-dir <dir> --yes` uploads a folder that is already built. Before
+     running it, tell the user the project name, what will be built or
+     uploaded, and the environment variable names and database it needs;
+     run it only after they agree.
+   - **Nothing to deploy yet.** Offer the console's New project page
+     (`<console URL>/projects/new`): templates, a Git repository after they
+     connect a provider, or a Docker image. Do not invent a sample app.
+   Report the deployment URL and request it with a bounded retry; a CLI exit
+   code alone is not proof the app answers.
+3. Offer, once, to connect Temps to the AI tool in use, following
+   [Connect the AI client](#connect-the-ai-client). Do it last: the tool has
+   to restart to load it, which ends this session. Skip it when the user
+   declines; this session already works through the CLI.
+4. Record the result so the console's welcome page does not ask again. Check
+   that the CLI has the command first (`settings onboarding --help`; CLIs
+   before 0.2.0-beta.3 lack it, and then you skip this step and tell the user
+   the welcome page still lists the steps). Then send one update with the
+   new install's context:
 
-Before recording anything, check that the CLI has the commands:
+   ```bash
+   bunx @temps-sdk/cli@beta --target-context "$context" settings onboarding update \
+     --done host --done reach --done app \
+     --later '[{"step":"agents","reason":"Not connected yet"}]' --completed
+   ```
 
-```bash
-bunx @temps-sdk/cli@beta settings onboarding --help
-```
+   Mark `host` and `reach` done: `start` and `setup` check the machine and set
+   the address. Mark `app` done only when a deployment answered, and `agents`
+   only when step 3 connected the tool; leave the others for later with the
+   reason.
 
-If that fails (CLIs before 0.2.0-beta.3), run no `settings onboarding`
-command: walk the same steps and tell the user the welcome page still lists
-them. Otherwise record progress with the new install's explicit context:
-
-```bash
-bunx @temps-sdk/cli@beta --target-context "$context" settings onboarding update --done host
-bunx @temps-sdk/cli@beta --target-context "$context" settings onboarding update \
-  --later '[{"step":"reach","reason":"Apps stay on this computer for now"}]'
-bunx @temps-sdk/cli@beta --target-context "$context" settings onboarding get --json
-```
-
-When every step is done or left for later, mark the flow finished with
-`settings onboarding update --completed` and give the user the console URL and
-the steps they left for later.
+Finish with the console URL, the project URL, and what was left for later.
