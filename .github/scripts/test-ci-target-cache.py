@@ -78,10 +78,50 @@ class TargetCacheTests(unittest.TestCase):
         self.assertEqual(unchanged, cache.OLD)
         self.assertGreater(changed, cache.OLD + 10**8)
 
+    def test_prepare_restamps_directories_so_watching_build_scripts_stay_fresh(self) -> None:
+        # cargo treats a directory named by `rerun-if-changed` as changed when
+        # the directory itself is newer than the last build, and a checkout
+        # creates every directory at checkout time.
+        write(self.root, "crates/b/proto/v1/schema.proto", "message B {}\n")
+        write(self.root, "crates/a/proto/v1/schema.proto", "message A {}\n")
+        write(self.root, "crates/a/proto/v1/removed.proto", "message Gone {}\n")
+        run(self.root, "add", ".")
+        run(self.root, "commit", "-qm", "protos")
+        self.quietly(cache.record, self.target, self.root)
+        recorded = run(self.root, "rev-parse", "HEAD")
+        # One file edited in a nested directory, one deleted, one added.
+        write(self.root, "crates/a/src/nested/deep.rs", "pub fn deep() {}\n")
+        run(self.root, "rm", "-q", "crates/a/proto/v1/removed.proto")
+        run(self.root, "add", ".")
+        run(self.root, "commit", "-qm", "change")
+
+        self.assertEqual(self.quietly(cache.prepare, self.target, self.root), recorded)
+
+        def mtime(path: str) -> float:
+            return os.stat(self.root / path).st_mtime
+
+        for untouched in ("crates/b", "crates/b/src", "crates/b/proto", "crates/b/proto/v1"):
+            with self.subTest(directory=untouched):
+                self.assertEqual(mtime(untouched), cache.OLD)
+        # A deletion changes no remaining file, only its directory.
+        for touched in ("crates", "crates/a", "crates/a/proto", "crates/a/proto/v1",
+                        "crates/a/src", "crates/a/src/nested"):
+            with self.subTest(directory=touched):
+                self.assertGreater(mtime(touched), cache.OLD + 10**8)
+        self.assertEqual(mtime("crates/a/proto/v1/schema.proto"), cache.OLD)
+
+    def test_parent_directories_lists_every_level_but_the_root(self) -> None:
+        self.assertEqual(
+            cache.parent_directories(["a/b/c.rs", "a/d.rs", "top.rs"]),
+            {"a", "a/b"},
+        )
+
     def test_no_recorded_commit_leaves_checkout_times(self) -> None:
         before = os.stat(self.root / "crates/b/src/lib.rs").st_mtime
+        directory = os.stat(self.root / "crates/b/src").st_mtime
         self.assertIsNone(self.quietly(cache.prepare, self.target, self.root))
         self.assertEqual(os.stat(self.root / "crates/b/src/lib.rs").st_mtime, before)
+        self.assertEqual(os.stat(self.root / "crates/b/src").st_mtime, directory)
 
     def test_a_malformed_or_unknown_commit_leaves_checkout_times(self) -> None:
         self.target.mkdir()
