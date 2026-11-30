@@ -57,6 +57,67 @@ const exists = (path: string) =>
     () => false,
   );
 
+/**
+ * Whether Docker leaves `path` out of an image built with this
+ * `.dockerignore`: a line matches it, or a folder above it. A line without a
+ * slash names the top of the project only, which is how Docker reads it.
+ */
+function leftOut(dockerignore: string, path: string): boolean {
+  const patterns = dockerignore.split("\n").filter(Boolean);
+  const parts = path.split("/");
+  return parts.some((_, depth) => {
+    const above = parts.slice(0, depth + 1).join("/");
+    return patterns.some((pattern) => new Bun.Glob(pattern).match(above));
+  });
+}
+
+/**
+ * Runs the workflow's own tag check for a pushed tag, as the runner does,
+ * and answers how it ended and the image tag it gave the later steps.
+ */
+async function checkTag(
+  workflow: string,
+  version: string,
+  pushed: string,
+  directory: string,
+) {
+  const steps = workflow.split("\n");
+  const start = steps.indexOf("      - name: Check the tag names this version");
+  const end = steps.findIndex(
+    (line, at) => at > start && line.startsWith("      - "),
+  );
+  const run = steps.indexOf("        run: |", start);
+  expect(start).toBeGreaterThan(0);
+  expect(run).toBeLessThan(end);
+  const script = steps
+    .slice(run + 1, end)
+    .map((line) => line.slice(10))
+    // The version is given here: reading it is the project's own tooling.
+    .map((line) =>
+      line.startsWith('version="$(') ? 'version="$PROJECT_VERSION"' : line,
+    )
+    .join("\n");
+  expect(script).toContain('version="$PROJECT_VERSION"');
+  const output = join(directory, `output-${crypto.randomUUID()}`);
+  await Bun.write(output, "");
+  const child = Bun.spawn(["bash", "-e", "-c", script], {
+    env: {
+      PATH: process.env.PATH ?? "",
+      PROJECT_VERSION: version,
+      GITHUB_REF_NAME: pushed,
+      GITHUB_OUTPUT: output,
+    },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const said = await new Response(child.stdout).text();
+  return {
+    code: await child.exited,
+    said,
+    output: await Bun.file(output).text(),
+  };
+}
+
 /** The steps of a workflow that run a third-party action. */
 const actions = (workflow: string) =>
   workflow.split("\n").filter((line) => line.includes("uses:"));
@@ -77,8 +138,17 @@ function expectsThePublishWorkflow(workflow: string) {
   expect(workflow).not.toContain('echo "temps plugin');
   // What a catalogue listing names: the image by digest and its commit.
   expect(workflow).toContain(
-    'echo "\\"image\\": \\"${IMAGE}:${GITHUB_REF_NAME}@${DIGEST}\\","',
+    'echo "\\"image\\": \\"${IMAGE}:${TAG}@${DIGEST}\\","',
   );
+  // The image is tagged with what the check made of the Git tag, never with
+  // the Git tag itself: a version's build metadata has a "+", which a
+  // registry refuses.
+  expect(workflow).toContain(
+    "tags: ${{ steps.image.outputs.name }}:${{ steps.version.outputs.tag }}",
+  );
+  expect(workflow).toContain("TAG: ${{ steps.version.outputs.tag }}");
+  expect(workflow).not.toContain("github.ref_name");
+  expect(workflow).not.toContain("${IMAGE}:${GITHUB_REF_NAME}");
   expect(workflow).toContain('echo "\\"commit\\": \\"${GITHUB_SHA}\\""');
   expect(workflow).toContain("A new package on ghcr.io starts private");
   // Nothing GitHub expands is pasted into a script: it arrives as a variable.
@@ -117,11 +187,41 @@ describe("plugin init, TypeScript", () => {
       expect(dockerfile).toContain("/data");
       expect(dockerfile).toContain('CMD ["bun", "run", "src/index.ts"]');
       const ignored = await Bun.file(join(target, ".dockerignore")).text();
-      expect(ignored.split("\n")).toContain("node_modules");
       // Docker copies what Git ignores: a registry token in .npmrc or a
-      // secret in .env must not reach an image others can pull.
-      for (const secret of [".env", ".env.*", ".npmrc"])
-        expect(ignored.split("\n")).toContain(secret);
+      // secret in .env must not reach an image others can pull. `COPY . .`
+      // takes every folder, so they are left out in every folder.
+      for (const secret of [
+        ".env",
+        ".env.local",
+        ".npmrc",
+        "server.pem",
+        "signing.key",
+        "config/.env",
+        "config/.env.local",
+        "packages/helper/.npmrc",
+        "packages/helper/certs/server.pem",
+        "src/keys/signing.key",
+        "node_modules/left-pad/index.js",
+        "packages/helper/node_modules/left-pad/index.js",
+        ".git/config",
+        ".temps-plugin/state.json",
+      ])
+        expect({ secret, leftOut: leftOut(ignored, secret) }).toEqual({
+          secret,
+          leftOut: true,
+        });
+      // What the plugin is made of is still copied.
+      for (const source of [
+        "package.json",
+        "bun.lock",
+        "src/index.ts",
+        "src/environment.ts",
+        "packages/helper/package.json",
+      ])
+        expect({ source, leftOut: leftOut(ignored, source) }).toEqual({
+          source,
+          leftOut: false,
+        });
 
       const workflow = await Bun.file(
         join(target, ".github/workflows/publish-image.yml"),
@@ -158,10 +258,12 @@ describe("plugin init, TypeScript", () => {
       expect(source).toContain('.ui({ entry_js: "/ui/app.js"');
       expect(source).toContain("createEmbeddedUiHandler(assets)");
       expect(source).toContain("embeddedUiAssets: () => assets");
-      expect(source).toContain(
-        "fetch(new URL('../', location.href).pathname.replace(/\\/$/, ''))",
-      );
       expect(source).not.toContain("fetch('../')");
+      // The script is a string in this source, which is a string in the CLI:
+      // an escape is lost on the way, so the script has none.
+      expect(source).toContain(
+        "fetch(new URL('../', location.href).pathname.slice(0, -1))",
+      );
       expect(source).toContain(
         'res.end(JSON.stringify({ message: "Hello from " + pkg.temps.title }))',
       );
@@ -240,6 +342,48 @@ describe("plugin init, TypeScript", () => {
         };
         expect(body.manifest.name).toBe("route-checker");
         expect(body.manifest.version).toBe("0.1.0");
+
+        // The plugin serves its page once Temps has connected to it.
+        const platform = new WebSocket(`ws://127.0.0.1:${port}/_temps/channel`, {
+          headers: { "x-temps-auth-signature": "fixture-secret" },
+        } as unknown as string[]);
+        await new Promise<void>((open, fail) => {
+          platform.addEventListener("open", () => open());
+          platform.addEventListener("error", () =>
+            fail(new Error("the plugin refused the platform channel")),
+          );
+        });
+        // The script the page loads, as a browser gets it: it has to parse,
+        // and it asks the plugin's root, one level above the page.
+        const script = () =>
+          fetch(`${origin}/ui/app.js`, {
+            headers: { "x-temps-auth-signature": "fixture-secret" },
+          });
+        let served = await script();
+        for (let wait = 0; wait < 100 && served.status === 503; wait++) {
+          await Bun.sleep(20);
+          served = await script();
+        }
+        platform.close();
+        expect(served.status).toBe(200);
+        expect(served.headers.get("content-type")).toContain("javascript");
+        const asked: string[] = [];
+        const message = { textContent: "Checking API…" };
+        new Function("fetch", "location", "document", await served.text())(
+          (address: string) => {
+            asked.push(address);
+            return Promise.resolve({
+              ok: true,
+              json: () => Promise.resolve({ message: "Hello" }),
+            });
+          },
+          { href: "https://console.example/api/x/route-checker/~ticket/ui/" },
+          { querySelector: () => message },
+        );
+        expect(asked).toEqual(["/api/x/route-checker/~ticket"]);
+        for (let wait = 0; wait < 50 && message.textContent !== "Hello"; wait++)
+          await Bun.sleep(10);
+        expect(message.textContent).toBe("Hello");
       } finally {
         child.kill();
         await child.exited;
@@ -297,11 +441,28 @@ describe("plugin init --rust", () => {
       );
       expect(dockerfile).toContain("USER plugin");
       expect(dockerfile).toContain("/data");
-      const ignored = (
-        await Bun.file(join(target, ".dockerignore")).text()
-      ).split("\n");
-      for (const entry of ["target", ".env", ".env.*", ".npmrc"])
-        expect(ignored).toContain(entry);
+      const ignored = await Bun.file(join(target, ".dockerignore")).text();
+      expect(ignored.split("\n")).toContain("target");
+      // The image copies `src`, so a secret kept beside the source is left
+      // out there too.
+      for (const secret of [
+        ".env",
+        "src/.env",
+        "src/.env.local",
+        "src/keys/signing.key",
+        "src/certs/server.pem",
+        ".npmrc",
+        "target/release/route-checker",
+      ])
+        expect({ secret, leftOut: leftOut(ignored, secret) }).toEqual({
+          secret,
+          leftOut: true,
+        });
+      for (const source of ["Cargo.toml", "Cargo.lock", "src/main.rs"])
+        expect({ source, leftOut: leftOut(ignored, source) }).toEqual({
+          source,
+          leftOut: false,
+        });
 
       const workflow = await Bun.file(
         join(target, ".github/workflows/publish-image.yml"),
@@ -335,6 +496,11 @@ describe("plugin init --rust", () => {
     expect(source).toContain("async fn hello() -> axum::Json<Greeting>");
     expect(source).not.toContain("serde_json::Value");
     expect(source).toContain(".ui(UiManifest {");
+    // `UiRoute` is named by the path every SDK release has it under. The
+    // prelude of the first release a project can name may not carry it, and
+    // the project has to compile with the SDK version its Cargo.toml names.
+    expect(source).toContain("use temps_plugin_sdk::manifest::UiRoute;");
+    expect(source).toContain("routes: vec![UiRoute {");
     // Everything else is the file the workspace compiles against the SDK.
     const changed = source
       .split("\n")
@@ -423,6 +589,80 @@ describe("plugin init", () => {
       expect(named("0.1.0-beta.70")).toBe("0.1.0-beta.70");
       expect(named("0.1.0")).toBe("0.1.0");
     }
+  });
+
+  // A version with build metadata is a fine version and a Git tag, and no
+  // registry takes its "+" in an image tag.
+  test("the workflow tags the image with a name a registry accepts", async () => {
+    await inTemporaryDirectory(async (directory) => {
+      for (const language of ["typescript", "rust"] as const) {
+        const workflow = scaffold({ language, packageName: "probe" })[
+          ".github/workflows/publish-image.yml"
+        ]!;
+        const tagged = async (version: string, pushed = `v${version}`) =>
+          checkTag(workflow, version, pushed, directory);
+
+        expect(await tagged("1.2.3")).toEqual({
+          code: 0,
+          said: "",
+          output: "tag=v1.2.3\n",
+        });
+        expect(await tagged("1.2.3-beta.4")).toMatchObject({
+          code: 0,
+          output: "tag=v1.2.3-beta.4\n",
+        });
+        expect(await tagged("1.2.3+build.7")).toMatchObject({
+          code: 0,
+          output: "tag=v1.2.3_build.7\n",
+        });
+        expect(await tagged("1.2.3-rc.1+exp.sha.5114f85")).toMatchObject({
+          code: 0,
+          output: "tag=v1.2.3-rc.1_exp.sha.5114f85\n",
+        });
+
+        // A tag that names another version publishes nothing.
+        const other = await tagged("1.2.3", "v1.2.4");
+        expect(other.code).toBe(1);
+        expect(other.said).toContain(
+          "Tag v1.2.4 does not name version 1.2.3",
+        );
+        expect(other.output).toBe("");
+        // Neither does a version no registry tag can be made of.
+        const long = await tagged(`1.0.0-${"a".repeat(130)}`);
+        expect(long.code).toBe(1);
+        expect(long.said).toContain("cannot tag an image");
+        expect(long.output).toBe("");
+        const odd = await tagged("1.0.0~1");
+        expect(odd.code).toBe(1);
+        expect(odd.said).toContain("Version 1.0.0~1 cannot tag an image");
+      }
+    });
+  });
+
+  // The `temps` executable installed from npm refuses plugin commands, so a
+  // command the reference shows has to be one that runs.
+  test("the SDK reference starts the commands it shows with Bun", async () => {
+    const reference = await Bun.file(
+      join(REPOSITORY, "docs/reference/external-plugin-sdk/page.mdx"),
+    ).text();
+    const shown = (command: string) => ({
+      command,
+      shown: reference.includes("`" + command + "`"),
+    });
+    for (const command of [
+      "plugin init my-plugin --name my-plugin",
+      "plugin init my-plugin --name my-plugin --rust",
+      "plugin add --build",
+      "plugin add --image <image>@sha256:<digest>",
+    ]) {
+      const started = `bunx --bun @temps-sdk/cli ${command}`;
+      expect(shown(started)).toEqual({ command: started, shown: true });
+    }
+    for (const command of [
+      "temps plugin init my-plugin --name my-plugin",
+      "temps plugin init my-plugin --name my-plugin --rust",
+    ])
+      expect(shown(command)).toEqual({ command, shown: false });
   });
 
   test("never overwrites an existing directory", async () => {

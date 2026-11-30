@@ -8,6 +8,9 @@
 //! it is compiled here with the SDK it has to keep working against.
 
 use temps_plugin_sdk::prelude::*;
+// Named by the path every SDK release has it under: the prelude of the first
+// release that runs a plugin as a service may not carry it.
+use temps_plugin_sdk::manifest::UiRoute;
 
 /// The name Temps knows this plugin by. Keep it equal to `name` under
 /// `[package.metadata.temps]` in `Cargo.toml`.
@@ -97,7 +100,7 @@ fn escape_html(value: &str) -> String {
 }
 
 /// Asks the plugin's own API, one level above the page.
-const SCRIPT: &str = "fetch(new URL('../', location.href).pathname.replace(/\\/$/, '')).then(r => { if (!r.ok) throw new Error('Unavailable'); return r.json(); }).then(data => { document.querySelector('[data-message]').textContent = data.message; }).catch(() => { document.querySelector('[data-message]').textContent = 'The JSON endpoint is unavailable.'; });";
+const SCRIPT: &str = "fetch(new URL('../', location.href).pathname.slice(0, -1)).then(r => { if (!r.ok) throw new Error('Unavailable'); return r.json(); }).then(data => { document.querySelector('[data-message]').textContent = data.message; }).catch(() => { document.querySelector('[data-message]').textContent = 'The JSON endpoint is unavailable.'; });";
 
 const PAGE: &str = r#"<!doctype html>
 <html lang="en">

@@ -134,7 +134,9 @@ git tag v1.2.0 && git push origin v1.2.0
 The tag must be `v` followed by the version in `package.json` / `Cargo.toml`; the
 workflow refuses any other tag. The **Publish image** workflow builds a
 multi-architecture image (linux/amd64 and linux/arm64), pushes it to
-`ghcr.io/<owner>/<repository>:<tag>`, and prints in the run summary:
+`ghcr.io/<owner>/<repository>:<tag>`, and prints in the run summary (a registry tag has
+no `+`, so a version with build metadata such as `1.2.0+build.7` tags the image
+`v1.2.0_build.7`):
 
 - the line that adds the plugin:
   `bunx --bun @temps-sdk/cli plugin add --image ghcr.io/<owner>/<repository>@sha256:<digest>`

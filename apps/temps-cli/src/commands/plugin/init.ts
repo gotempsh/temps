@@ -105,12 +105,21 @@ function publishWorkflow(version: string, compiled = false): string {
     "        with:",
     "          persist-credentials: false",
     "      - name: Check the tag names this version",
+    "        id: version",
     "        run: |",
     `          version="$(${version})"`,
     '          if [ "v$version" != "$GITHUB_REF_NAME" ]; then',
     '            echo "::error::Tag $GITHUB_REF_NAME does not name version $version. Push the tag v$version, or change the version first."',
     "            exit 1",
     "          fi",
+    '          # A registry tag has no "+": the build metadata of a version',
+    '          # (1.2.0+build.7) is written after "_" in the image\'s tag.',
+    '          tag="${GITHUB_REF_NAME//+/_}"',
+    '          if ! [[ "$tag" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then',
+    '            echo "::error::Version $version cannot tag an image: a registry tag has letters, digits, dots, dashes and underscores, 128 characters at most. Change the version first."',
+    "            exit 1",
+    "          fi",
+    '          echo "tag=$tag" >> "$GITHUB_OUTPUT"',
     "      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0",
     "        with:",
     "          platforms: arm64",
@@ -129,10 +138,11 @@ function publishWorkflow(version: string, compiled = false): string {
     "          context: .",
     "          platforms: linux/amd64,linux/arm64",
     "          push: true",
-    "          tags: ${{ steps.image.outputs.name }}:${{ github.ref_name }}",
+    "          tags: ${{ steps.image.outputs.name }}:${{ steps.version.outputs.tag }}",
     "      - name: Print how to add and list the plugin",
     "        env:",
     "          IMAGE: ${{ steps.image.outputs.name }}",
+    "          TAG: ${{ steps.version.outputs.tag }}",
     "          DIGEST: ${{ steps.build.outputs.digest }}",
     "        run: |",
     "          {",
@@ -145,7 +155,7 @@ function publishWorkflow(version: string, compiled = false): string {
     '            echo "A listing in the plugin catalogue names:"',
     "            echo",
     "            echo '```'",
-    '            echo "\\"image\\": \\"${IMAGE}:${GITHUB_REF_NAME}@${DIGEST}\\","',
+    '            echo "\\"image\\": \\"${IMAGE}:${TAG}@${DIGEST}\\","',
     '            echo "\\"commit\\": \\"${GITHUB_SHA}\\""',
     "            echo '```'",
     "            echo",
@@ -229,17 +239,19 @@ function readme(name: string, title: string, language: ScaffoldLanguage) {
 /**
  * Left out of every image. Docker reads the folder, not Git, so a file Git
  * ignores is still copied unless it is named here: `.npmrc` and `.env` are
- * where registry tokens and secrets are kept.
+ * where registry tokens and secrets are kept. A pattern without a slash only
+ * matches at the top of the project, so each of these names every folder:
+ * `config/.env.local` is left out as well as `.env.local`.
  */
 const DOCKERIGNORE_COMMON = [
   ".git",
   ".github",
   ".temps-plugin",
-  ".env",
-  ".env.*",
-  ".npmrc",
-  "*.pem",
-  "*.key",
+  "**/.env",
+  "**/.env.*",
+  "**/.npmrc",
+  "**/*.pem",
+  "**/*.key",
 ];
 
 function typescriptFiles(
@@ -291,7 +303,7 @@ function typescriptFiles(
         2,
       ) + "\n",
     ".gitignore": lines("node_modules/", ".temps-plugin/", ".env", ".env.*"),
-    ".dockerignore": lines("node_modules", ...DOCKERIGNORE_COMMON),
+    ".dockerignore": lines("**/node_modules", ...DOCKERIGNORE_COMMON),
     Dockerfile: lines(
       "# The image Temps runs this plugin as. `temps plugin add --build` builds it",
       "# from this directory; the publish workflow builds it for a release.",
@@ -476,7 +488,7 @@ export function manifest() {
 
 const assets: EmbeddedAssets = new Map([
   ["index.html", { content: Buffer.from(page(pkg.temps.title)), contentType: "text/html; charset=utf-8", immutable: false }],
-  ["app.js", { content: Buffer.from("fetch(new URL('../', location.href).pathname.replace(/\\/$/, '')).then(r => { if (!r.ok) throw new Error('Unavailable'); return r.json(); }).then(data => { document.querySelector('[data-message]').textContent = data.message; }).catch(() => { document.querySelector('[data-message]').textContent = 'The JSON endpoint is unavailable.'; });"), contentType: "application/javascript; charset=utf-8", immutable: false }],
+  ["app.js", { content: Buffer.from("fetch(new URL('../', location.href).pathname.slice(0, -1)).then(r => { if (!r.ok) throw new Error('Unavailable'); return r.json(); }).then(data => { document.querySelector('[data-message]').textContent = data.message; }).catch(() => { document.querySelector('[data-message]').textContent = 'The JSON endpoint is unavailable.'; });"), contentType: "application/javascript; charset=utf-8", immutable: false }],
 ]);
 
 export function handler(): RequestHandler {
