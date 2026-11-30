@@ -84,7 +84,9 @@ export function parseConfig(value: unknown): PluginConfig {
   if (
     typeof value.version !== "string" ||
     value.version.length > 100 ||
-    !/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/.test(
+    // A version, its prerelease and its build metadata (1.2.0-rc.1+build.7):
+    // what the publish workflow takes, and only characters a path can hold.
+    !/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/.test(
       value.version,
     )
   )
@@ -109,7 +111,8 @@ export function parseConfig(value: unknown): PluginConfig {
       !temps.platforms.length ||
       new Set(temps.platforms).size !== temps.platforms.length ||
       temps.platforms.some(
-        (platform) => !Object.hasOwn(TARGETS, String(platform)),
+        (platform) =>
+          typeof platform !== "string" || !Object.hasOwn(TARGETS, platform),
       ))
   )
     throw new PluginProjectError(
@@ -121,7 +124,9 @@ export function parseConfig(value: unknown): PluginConfig {
 /**
  * Whether this Linux machine runs musl executables and not glibc ones, as
  * Alpine does: its musl loader is there and the glibc one is not. A machine
- * with both (glibc with musl installed beside it) is a glibc machine.
+ * with both is a glibc machine with musl installed beside it, unless it is
+ * Alpine: there the second loader is the compatibility one (`gcompat`), a
+ * file of its own under glibc's name, and the machine still runs musl.
  */
 export function hostIsMusl(
   cpu: string = process.arch,
@@ -131,7 +136,7 @@ export function hostIsMusl(
     cpu === "x64"
       ? ["/lib/ld-musl-x86_64.so.1", "/lib64/ld-linux-x86-64.so.2"]
       : ["/lib/ld-musl-aarch64.so.1", "/lib/ld-linux-aarch64.so.1"];
-  return exists(musl) && !exists(glibc);
+  return exists(musl) && (!exists(glibc) || exists("/etc/alpine-release"));
 }
 
 /** The platform of the machine the CLI runs on, for an executable `plugin dev` can start. */

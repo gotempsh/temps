@@ -26,7 +26,9 @@ bunx --bun @temps-sdk/cli plugin init route-checker --name route-checker --rust 
 
 `--name` is the plugin's name: lowercase letters, digits and inner dashes, 64 characters
 at most. These are the names Temps adds a plugin under, so `plugins` (Temps' own API) and
-a name ending in a dash are refused here instead of after the plugin is deployed. A scoped
+a name ending in a dash are refused here instead of after the plugin is deployed. Two
+dashes in a row are refused as well: Temps takes such a name, the catalogue does not list
+it. A scoped
 npm name (`@your-scope/route-checker`) is also accepted; the plugin is then named after
 its last part and the TypeScript package takes the scoped name. A Rust name must start
 with a letter and cannot be `build`, `deps`, `examples` or `incremental`, which Cargo
@@ -128,11 +130,12 @@ Before the first tag, commit the lockfile (`bun.lock` or `Cargo.lock`) and set
 `repository` in `package.json` or `Cargo.toml`. Then push a tag that names the version:
 
 ```sh
-git tag v1.2.0 && git push origin v1.2.0
+git tag v0.1.0 && git push origin v0.1.0
 ```
 
-The tag must be `v` followed by the version in `package.json` / `Cargo.toml`; the
-workflow refuses any other tag. The **Publish image** workflow builds a
+That is the tag for a new project, whose version is `0.1.0`. The tag must be `v`
+followed by the version in `package.json` / `Cargo.toml`; the workflow refuses any
+other tag, so change the version (and commit the lockfile) before tagging another one. The **Publish image** workflow builds a
 multi-architecture image (linux/amd64 and linux/arm64), pushes it to
 `ghcr.io/<owner>/<repository>:<tag>`, and prints in the run summary (a registry tag has
 no `+`, so a version with build metadata such as `1.2.0+build.7` tags the image

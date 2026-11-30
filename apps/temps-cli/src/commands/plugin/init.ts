@@ -6,7 +6,7 @@
  * as a Temps service and publishes its image when a version tag is pushed.
  */
 import type { Command } from "commander";
-import { mkdir } from "node:fs/promises";
+import { mkdir, rm } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 // The SDK version both scaffolds depend on is the one this CLI was built
 // with: the SDKs and the CLI are released from the same commit.
@@ -55,10 +55,17 @@ export function pluginName(packageName: string): string {
     );
   const name = packageName
     .slice(packageName.indexOf("/") + 1)
-    .replace(/[._]/g, "-");
+    .replace(/[._]+/g, "-");
   if (!validPluginName(name))
     throw new PluginProjectError(
       `"${name}" cannot be a plugin name: use lowercase letters, digits and inner dashes, 64 characters at most. "plugins" is taken by Temps.`,
+    );
+  // Temps adds a plugin under such a name and the catalogue does not list
+  // it, which an author finds out after publishing. A new project has no
+  // name to keep, so it starts with one both accept.
+  if (name.includes("--"))
+    throw new PluginProjectError(
+      `"${name}" has two dashes in a row, and the plugin catalogue lists names with single dashes only. Name it ${name.replace(/-+/g, "-")}.`,
     );
   return name;
 }
@@ -384,7 +391,9 @@ function rustFiles(
       "permissions = []",
       "",
       "[dependencies]",
-      `temps-plugin-sdk = "${sdkVersion}"`,
+      "# The SDK release this project was written for, and no other: a bare version",
+      "# would let Cargo pick a later release on the first build. Raise it to update.",
+      `temps-plugin-sdk = "=${sdkVersion}"`,
       'serde = { version = "1", features = ["derive"] }',
       "",
       "[dev-dependencies]",
@@ -399,10 +408,11 @@ function rustFiles(
       "FROM rust:1-bookworm AS build",
       "WORKDIR /src",
       "# `cargo build` writes Cargo.lock. Commit it: with it, every build compiles",
-      "# the same dependencies.",
+      "# the same dependencies, and fails when it no longer matches Cargo.toml.",
       "COPY Cargo.toml Cargo.lock* ./",
       "COPY src src",
-      "RUN cargo build --release",
+      "RUN if [ -f Cargo.lock ]; then cargo build --release --locked; \\",
+      "    else cargo build --release; fi",
       "",
       "FROM debian:bookworm-slim",
       "# The plugin keeps its files in /data. Mount the service's volume there to",
@@ -459,9 +469,16 @@ export function registerPluginInitCommand(plugin: Command) {
       const files = scaffold({ language, packageName: options.name });
       const path = resolve(dir);
       await mkdir(path); // Never overwrite an existing project.
-      for (const [file, content] of Object.entries(files)) {
-        await mkdir(dirname(join(path, file)), { recursive: true });
-        await Bun.write(join(path, file), content);
+      try {
+        for (const [file, content] of Object.entries(files)) {
+          await mkdir(dirname(join(path, file)), { recursive: true });
+          await Bun.write(join(path, file), content);
+        }
+      } catch (error) {
+        // The directory is this run's own. Half a project would make the
+        // same command fail as "already exists" once the cause is fixed.
+        await rm(path, { recursive: true, force: true });
+        throw error;
       }
       console.log(
         `Created ${path}. In that directory: ${nextSteps(language, pluginName(options.name))}; ${CLI} plugin add --build to try it on a Temps instance. README.md says how to publish it.`,

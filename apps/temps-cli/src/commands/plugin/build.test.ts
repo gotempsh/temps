@@ -185,6 +185,28 @@ describe("plugin build", () => {
       ),
     ).toBe(false);
     expect(hostIsMusl("x64", machine())).toBe(false);
+    // Alpine with its glibc compatibility package: a loader under glibc's
+    // name is there, and the machine still runs musl executables.
+    expect(
+      hostIsMusl(
+        "x64",
+        machine(
+          "/lib/ld-musl-x86_64.so.1",
+          "/lib64/ld-linux-x86-64.so.2",
+          "/etc/alpine-release",
+        ),
+      ),
+    ).toBe(true);
+    expect(
+      hostIsMusl(
+        "arm64",
+        machine(
+          "/lib/ld-musl-aarch64.so.1",
+          "/lib/ld-linux-aarch64.so.1",
+          "/etc/alpine-release",
+        ),
+      ),
+    ).toBe(true);
   });
 
   test("reads what it needs from package.json and nothing about publication", () => {
@@ -203,10 +225,30 @@ describe("plugin build", () => {
       expect(() =>
         parseConfig({ ...config, temps: { ...config.temps, name } }),
       ).toThrow("temps.name");
-    for (const platforms of [[], ["darwin-arm64", "darwin-arm64"], ["plan9"], "all"])
+    for (const platforms of [
+      [],
+      ["darwin-arm64", "darwin-arm64"],
+      ["plan9"],
+      "all",
+      // Not a name, though it reads as one when made into text.
+      [["darwin-arm64"]],
+      [{ toString: () => "darwin-arm64" }],
+    ])
       expect(() =>
         parseConfig({ ...config, temps: { ...config.temps, platforms } }),
       ).toThrow("temps.platforms");
+    // Every version the publish workflow takes is one a local build takes.
+    for (const version of [
+      "1.2.0",
+      "1.2.0-rc.1",
+      "1.2.0+build.7",
+      "1.2.0-rc.1+exp.sha.5114f85",
+    ])
+      expect(parseConfig({ ...config, version }).version).toBe(version);
+    for (const version of ["1.2.0+", "1.2.0+build/7", "1.2.0+a..b", "1.2"])
+      expect(() => parseConfig({ ...config, version })).toThrow(
+        "exact version",
+      );
   });
 
   test.each(["../escape.ts", "src/../../escape.ts", "/tmp/entry.ts"])(

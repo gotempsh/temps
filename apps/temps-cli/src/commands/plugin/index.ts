@@ -93,6 +93,8 @@ export function registerPluginCommands(
   plugin
     .command("publish", { hidden: true })
     .description("Removed: a plugin is published as an image")
+    // Help is printed before any action runs, so it says the same.
+    .addHelpText("after", `\n${PUBLISH_REMOVED}`)
     .allowUnknownOption()
     .allowExcessArguments()
     .action(() => {
@@ -102,4 +104,4 @@ export function registerPluginCommands(
 
 /** What `temps plugin publish` says now that nothing is published from the CLI. */
 export const PUBLISH_REMOVED =
-  "temps plugin publish was removed: a plugin is no longer published as npm packages. Push a version tag (git tag v1.2.0 && git push origin v1.2.0); the Publish image workflow that temps plugin init writes builds the plugin's image and prints the line to share, which adds it: bunx --bun @temps-sdk/cli plugin add --image <image>. For a project made before that workflow existed, copy .github/workflows/publish-image.yml, the Dockerfile and .dockerignore from a new temps plugin init project (without .dockerignore the image would carry local files such as .env), and depend on the @temps-sdk/plugin version that project names: older ones cannot run as a service.";
+  "temps plugin publish was removed: a plugin is no longer published as npm packages. Push a version tag, v followed by the project's version (for version 0.1.0: git tag v0.1.0 && git push origin v0.1.0); the Publish image workflow that temps plugin init writes builds the plugin's image and prints the line to share, which adds it: bunx --bun @temps-sdk/cli plugin add --image <image>. A project made before that workflow existed needs it first: copy .github/workflows/publish-image.yml, the Dockerfile and .dockerignore from a new temps plugin init project (without .dockerignore the image would carry local files such as .env), depend on the @temps-sdk/plugin version that project names (older ones cannot run as a service), and commit that before pushing the tag.";

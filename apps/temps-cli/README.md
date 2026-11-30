@@ -233,8 +233,8 @@ plugin project; add `--rust` for a Rust one. Both include a `Dockerfile` and a
 (`--exec bun -- run src/index.ts`, or `target/debug/my-plugin` after `cargo build`), and
 try it on a Temps instance with `plugin add --build`.
 
-To publish, push a tag that names the version (`git tag v1.2.0 && git push origin
-v1.2.0`). The workflow pushes a multi-architecture image to `ghcr.io` and prints the
+To publish, push a tag that names the version (`git tag v0.1.0 && git push origin
+v0.1.0` for a new project, whose version is `0.1.0`). The workflow pushes a multi-architecture image to `ghcr.io` and prints the
 `bunx --bun @temps-sdk/cli plugin add --image <image>@sha256:<digest>` line to share. `plugin publish` was
 removed: plugins are no longer published as npm packages. The full guide is
 [publishing.md](https://github.com/gotempsh/temps/blob/main/skills/temps-plugin/references/publishing.md).

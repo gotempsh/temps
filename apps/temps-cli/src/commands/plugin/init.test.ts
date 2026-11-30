@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { describe, test, expect } from "bun:test";
+import { describe, test, expect, spyOn } from "bun:test";
 import { mkdtemp, rm, stat } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -48,6 +48,46 @@ async function freePort(): Promise<number> {
       );
     });
   });
+}
+
+/**
+ * Starts a project the way its container starts it (no arguments, the port
+ * and the deployment's secret in the environment) and waits until it answers.
+ * The port is free when it is chosen and can be taken before the service
+ * binds it, so a service that ends, or stays silent, is started again on
+ * another port: three starts at most, so one that cannot start still fails.
+ */
+async function startService(target: string, dataDirectory: string) {
+  for (let start = 1; ; start++) {
+    const port = await freePort();
+    const origin = `http://127.0.0.1:${port}`;
+    const child = Bun.spawn(["bun", "run", "src/index.ts"], {
+      cwd: target,
+      env: {
+        ...process.env,
+        PORT: String(port),
+        TEMPS_PLUGIN_SECRET: "fixture-secret",
+        TEMPS_PLUGIN_DATA_DIR: dataDirectory,
+      },
+      stdout: "ignore",
+      stderr: "pipe",
+    });
+    let status = 0;
+    for (
+      let attempt = 0;
+      attempt < 100 && status === 0 && child.exitCode === null;
+      attempt++
+    ) {
+      status = await fetch(`${origin}/_temps/plugin/hello`).then(
+        (response) => response.status,
+        () => 0,
+      );
+      if (status === 0) await Bun.sleep(50);
+    }
+    if (status !== 0 || start === 3) return { child, port, origin, status };
+    child.kill();
+    await child.exited;
+  }
 }
 
 /** Whether anything is at `path`, file or directory. */
@@ -306,30 +346,11 @@ describe("plugin init, TypeScript", () => {
         problems: "",
       });
 
-      // Started the way its container starts it: no arguments, the port and
-      // the deployment's secret in the environment.
-      const port = await freePort();
-      const origin = `http://127.0.0.1:${port}`;
-      const child = Bun.spawn(["bun", "run", "src/index.ts"], {
-        cwd: target,
-        env: {
-          ...process.env,
-          PORT: String(port),
-          TEMPS_PLUGIN_SECRET: "fixture-secret",
-          TEMPS_PLUGIN_DATA_DIR: join(directory, "data"),
-        },
-        stdout: "ignore",
-        stderr: "pipe",
-      });
+      const { child, port, origin, status } = await startService(
+        target,
+        join(directory, "data"),
+      );
       try {
-        let status = 0;
-        for (let attempt = 0; attempt < 100 && status === 0; attempt++) {
-          status = await fetch(`${origin}/_temps/plugin/hello`).then(
-            (response) => response.status,
-            () => 0,
-          );
-          if (status === 0) await Bun.sleep(50);
-        }
         // Without the secret Temps gave this deployment, nobody is told
         // what the plugin is.
         expect(status).toBe(401);
@@ -423,8 +444,11 @@ describe("plugin init --rust", () => {
       ) as { package: { version: string } };
       const nodeSdk = await Bun.file(join(NODE_SDK, "package.json")).json();
       expect(sdk.package.version).toBe(nodeSdk.version);
+      // Exactly that release, as the TypeScript project names its SDK: a
+      // bare version is a range to Cargo, and the first build would take a
+      // later release the source was not written for.
       expect(cargo.dependencies["temps-plugin-sdk"]).toBe(
-        namedSdk(sdk.package.version),
+        `=${namedSdk(sdk.package.version)}`,
       );
       // What the source uses: a typed response, and JSON only in its tests.
       expect(cargo.dependencies.serde).toEqual({
@@ -436,6 +460,11 @@ describe("plugin init --rust", () => {
 
       const dockerfile = await Bun.file(join(target, "Dockerfile")).text();
       expect(dockerfile).toContain("FROM rust:1-bookworm AS build");
+      // A committed lockfile that no longer matches Cargo.toml fails the
+      // build: the image is never made of other dependencies than it names.
+      expect(dockerfile).toContain(
+        "RUN if [ -f Cargo.lock ]; then cargo build --release --locked; \\\n    else cargo build --release; fi",
+      );
       expect(dockerfile).toContain(
         "COPY --from=build /src/target/release/route-checker /usr/local/bin/plugin",
       );
@@ -501,14 +530,31 @@ describe("plugin init --rust", () => {
     // the project has to compile with the SDK version its Cargo.toml names.
     expect(source).toContain("use temps_plugin_sdk::manifest::UiRoute;");
     expect(source).toContain("routes: vec![UiRoute {");
-    // Everything else is the file the workspace compiles against the SDK.
-    const changed = source
-      .split("\n")
-      .filter((line) => !example.split("\n").includes(line));
-    expect(changed).toEqual([
-      'const NAME: &str = "route-checker";',
-      'const TITLE: &str = "Route checker";',
+    // Everything else is the file the workspace compiles against the SDK,
+    // line for line and in order: only the note about this command is left
+    // out and the two names are the project's.
+    const lines = example.split("\n");
+    const note = lines.indexOf(
+      "//! `temps plugin init --rust` writes this file as the new project's",
+    );
+    expect(note).toBeGreaterThan(0);
+    expect(lines.slice(note - 1, note + 4)).toEqual([
+      "//!",
+      "//! `temps plugin init --rust` writes this file as the new project's",
+      "//! `src/main.rs`, with the two constants below set to the project's name, so",
+      "//! it is compiled here with the SDK it has to keep working against.",
+      "",
     ]);
+    const expected = [...lines.slice(0, note - 1), ...lines.slice(note + 3)].map(
+      (line) =>
+        line === 'const NAME: &str = "my-plugin";'
+          ? 'const NAME: &str = "route-checker";'
+          : line === 'const TITLE: &str = "My plugin";'
+            ? 'const TITLE: &str = "Route checker";'
+            : line,
+    );
+    expect(source.split("\n")).toEqual(expected);
+    expect(source).toContain('.route("/ui/app.js", axum::routing::get(script))');
   });
 
   test("a name a crate cannot have is refused before anything is written", async () => {
@@ -546,6 +592,17 @@ describe("plugin init", () => {
       expect(() => pluginName(name)).toThrow();
     expect(pluginName("a")).toBe("a");
     expect(pluginName("a".repeat(64))).toHaveLength(64);
+    // The catalogue lists names with single dashes only, so a new project
+    // is not started under one it could never be listed with.
+    expect(pluginName("@your-scope/route._checker")).toBe("route-checker");
+    for (const name of ["route--checker", "@your-scope/route.-checker"])
+      expect(() => pluginName(name)).toThrow(
+        "two dashes in a row, and the plugin catalogue lists names with single dashes only. Name it route-checker.",
+      );
+    for (const language of ["typescript", "rust"] as const)
+      expect(() => scaffold({ language, packageName: "a--b" })).toThrow(
+        "Name it a-b.",
+      );
   });
 
   // Temps refuses these when the deployed plugin says its name, which is
@@ -574,11 +631,13 @@ describe("plugin init", () => {
       const named = (sdkVersion: string) => {
         const files = scaffold({ language, packageName: "probe", sdkVersion });
         return language === "rust"
-          ? (
-              Bun.TOML.parse(files["Cargo.toml"]!) as {
-                dependencies: Record<string, unknown>;
-              }
-            ).dependencies["temps-plugin-sdk"]
+          ? String(
+              (
+                Bun.TOML.parse(files["Cargo.toml"]!) as {
+                  dependencies: Record<string, unknown>;
+                }
+              ).dependencies["temps-plugin-sdk"],
+            ).replace(/^=/, "")
           : JSON.parse(files["package.json"]!).dependencies[
               "@temps-sdk/plugin"
             ];
@@ -665,6 +724,34 @@ describe("plugin init", () => {
       expect(shown(command)).toEqual({ command, shown: false });
   });
 
+  // Half a project would make the same command fail as "already exists"
+  // after the cause (a full disk, say) is fixed.
+  test("leaves nothing behind when a file cannot be written", async () => {
+    await inTemporaryDirectory(async (directory) => {
+      const target = join(directory, "plugin");
+      const write = Bun.write;
+      let written = 0;
+      const failing = spyOn(Bun, "write").mockImplementation(((
+        ...args: Parameters<typeof Bun.write>
+      ) => {
+        if (++written === 4) throw new Error("no space left on device");
+        return write(...args);
+      }) as typeof Bun.write);
+      try {
+        await expect(init(target, "--name", "route-checker")).rejects.toThrow(
+          "no space left on device",
+        );
+      } finally {
+        failing.mockRestore();
+      }
+      expect(written).toBe(4);
+      expect(await exists(target)).toBe(false);
+      // The same command works once the cause is gone.
+      await init(target, "--name", "route-checker");
+      expect(await exists(join(target, "src/index.ts"))).toBe(true);
+    });
+  });
+
   test("never overwrites an existing directory", async () => {
     await inTemporaryDirectory(async (directory) => {
       const target = join(directory, "plugin");
@@ -701,6 +788,13 @@ describe("plugin publish", () => {
     }
     expect(requests).toEqual([]);
     expect(PUBLISH_REMOVED).toContain("Push a version tag");
+    // The tag is the project's own version, pushed once the workflow is
+    // committed: a new project is 0.1.0, and a tag for another version, or
+    // for a commit without the workflow, publishes nothing.
+    expect(PUBLISH_REMOVED).toContain("v followed by the project's version");
+    expect(PUBLISH_REMOVED).toContain("git tag v0.1.0 && git push origin v0.1.0");
+    expect(PUBLISH_REMOVED).not.toContain("v1.2.0");
+    expect(PUBLISH_REMOVED).toContain("commit that before pushing the tag");
     expect(PUBLISH_REMOVED).toContain(
       "bunx --bun @temps-sdk/cli plugin add --image",
     );
@@ -712,6 +806,12 @@ describe("plugin publish", () => {
     const plugin = command.commands.find((c) => c.name() === "plugin")!;
     expect(plugin.helpInformation()).not.toMatch(/^\s+publish\b/m);
     expect(plugin.helpInformation()).toMatch(/^\s+init\b/m);
+    // Asking the removed command for help says the same as running it.
+    const publish = plugin.commands.find((c) => c.name() === "publish")!;
+    let help = "";
+    publish.configureOutput({ writeOut: (text) => void (help += text) });
+    publish.outputHelp();
+    expect(help).toContain(PUBLISH_REMOVED);
   });
 
   // The `temps` executable installed from npm runs on Node, where plugin
