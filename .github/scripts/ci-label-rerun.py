@@ -17,9 +17,12 @@ for label events itself, any label would start a run that cancels the one in
 progress, and that run's skipped jobs would report the required checks as
 passing over the results of the run that tested the commit.
 
-ci-labels.yml starts this only for pull requests into the branches Rust Tests
-runs for, which is what ties a pull request to one run: the run is found by
-the head commit, branch and repository.
+Which run. A branch can be the head of two pull requests with different
+bases, and Rust Tests runs for one base only (RUST_TESTS_BASES), so a pull
+request into any other base has no run and is left alone before one is looked
+up; ci-labels.yml does not even start for it. The run is then found by the
+head commit, branch and repository, and where it lists its pull requests this
+one must be among them (a run from a fork lists none).
 
 What happens to the latest Rust Tests run of the pull request's current head:
 
@@ -55,6 +58,9 @@ from datetime import datetime, timedelta
 from typing import Any
 
 WORKFLOW_FILE = "rust-tests.yml"
+# The base branches Rust Tests runs pull requests for. A test pins this, and
+# the trigger of ci-labels.yml, to that workflow's own filter.
+RUST_TESTS_BASES = ("main",)
 # The job and step of rust-tests.yml that read the labels. A test pins both
 # names against the workflow.
 CHANGES_JOB = "Detect code changes"
@@ -89,15 +95,24 @@ def latest_run(runs: list[dict[str, Any]], pull: dict[str, Any]) -> dict[str, An
     """The newest Rust Tests run for this pull request's head, if any.
 
     The runs were already narrowed to the head commit; two pull requests can
-    share one, so the branch and the repository it lives in must match too.
+    share one, so the branch and the repository it lives in must match too,
+    and a run that says which pull requests it belongs to must name this one.
+    A run from a fork names none, and is matched on the rest.
     """
     head = pull["head"]
     repository = (head.get("repo") or {}).get("full_name")
+    number = pull.get("number")
+
+    def names_this_pull_request(run: dict[str, Any]) -> bool:
+        listed = [entry.get("number") for entry in run.get("pull_requests") or []]
+        return not listed or number in listed
+
     mine = [
         run
         for run in runs
         if run.get("head_branch") == head["ref"]
         and (run.get("head_repository") or {}).get("full_name") == repository
+        and names_this_pull_request(run)
     ]
     return max(mine, key=lambda run: parse_time(run["created_at"]), default=None)
 
@@ -172,6 +187,14 @@ def handle(api: Api, pull_number: int, own_run_id: int, log: Callable[[str], Non
     pull = api("GET", f"pulls/{pull_number}")
     if pull.get("state") != "open":
         return Decision(NOTHING, f"pull request {pull_number} is {pull.get('state')}")
+    base = (pull.get("base") or {}).get("ref")
+    if base not in RUST_TESTS_BASES:
+        # Another pull request may share this head; its run is not this one's.
+        return Decision(
+            NOTHING,
+            f"pull request {pull_number} targets {base}, and Rust Tests only runs for pull requests "
+            f"into {', '.join(RUST_TESTS_BASES)}",
+        )
     # This run was created by the label event, so the label is older than it.
     asked_at = parse_time(api("GET", f"actions/runs/{own_run_id}")["created_at"])
     head_sha = pull["head"]["sha"]

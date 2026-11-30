@@ -287,13 +287,15 @@ for them:
 | `ci-full` | All of the above |
 
 - A label only adds suites. No label removes or skips a required check.
-- **The integration groups hold the only tests of some crates.** Tests that need
-  a database or Docker run there, including the library tests of
-  `temps-deployments`, `temps-projects`, `temps-nodes`, `temps-backup` and
-  `temps-migrations`. `python3 scripts/ci_test_coverage.py --on-request` lists
-  every test binary that runs only with `ci-integration`. Run those tests locally
-  (`cargo test --lib -p <crate>`), and ask for the label when your change touches
-  one of those crates.
+- **Some test binaries run only in the integration groups**: the ones that need
+  a database or Docker. `python3 scripts/ci_test_coverage.py --on-request` lists
+  them; they do not run on a pull request without `ci-integration` or `ci-full`.
+  For some crates that is every test binary they have, library tests included
+  (`temps-deployments`, `temps-projects`, `temps-nodes`, `temps-backup`,
+  `temps-migrations`); for others it is only some integration binaries, and the
+  rest of the crate's tests run on every pull request. Run the listed tests
+  locally (`cargo test -p <crate>`), and ask for the label when your change
+  touches a crate on that list.
 - Labels are set by maintainers. If you cannot set one, ask for it in the pull
   request.
 - Adding a label restarts the pull request's **Rust Tests** run so that it picks

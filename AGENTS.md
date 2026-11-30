@@ -327,9 +327,9 @@ regenerate with `bun run scripts/generate-docs.ts --output docs/CLI.md` and
   ([CONTRIBUTING.md](./CONTRIBUTING.md#what-ci-runs-on-a-pull-request)). A label
   only adds jobs; never gate a required check, or a job one waits for, on a
   label. `python3 scripts/ci_test_coverage.py --on-request` lists the test
-  binaries only an integration group selects: a pull request that changes one of
-  those crates has not run that crate's tests until it carries `ci-integration`
-  or `ci-full`.
+  binaries only an integration group selects. Those binaries, not every test of
+  their crates, do not run on a pull request until it carries `ci-integration`
+  or `ci-full`; for some crates they are every test binary the crate has.
 
 
 ```bash

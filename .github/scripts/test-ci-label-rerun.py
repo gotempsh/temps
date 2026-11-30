@@ -79,7 +79,9 @@ def changes_job(read_at: datetime | None, status: str = "completed", attempt: in
 
 
 PULL = {
+    "number": 12,
     "state": "open",
+    "base": {"ref": "main"},
     "head": {"sha": HEAD, "ref": "feature", "repo": {"full_name": "example/project"}},
 }
 
@@ -184,6 +186,20 @@ class RunSelectionTests(unittest.TestCase):
     def test_no_runs_is_no_run(self) -> None:
         self.assertIsNone(rerun.latest_run([], PULL))
 
+    def test_a_run_that_names_another_pull_request_is_never_chosen(self) -> None:
+        # Same commit, branch and repository: only the number tells them apart.
+        theirs = run(id=6, pull_requests=[{"number": 13}])
+        self.assertIsNone(rerun.latest_run([theirs], PULL))
+        ours = run(id=7, pull_requests=[{"number": 13}, {"number": 12}])
+        self.assertEqual(rerun.latest_run([theirs, ours], PULL)["id"], 7)
+
+    def test_a_run_that_names_no_pull_request_is_matched_on_its_head(self) -> None:
+        # What a run for a pull request from a fork looks like.
+        for listed in ([], None):
+            with self.subTest(pull_requests=listed):
+                self.assertEqual(rerun.latest_run([run(id=8, pull_requests=listed)], PULL)["id"], 8)
+        self.assertEqual(rerun.latest_run([run(id=9)], PULL)["id"], 9)
+
 
 class FakeApi:
     """Answers the calls `handle` makes and records the ones that change a run."""
@@ -287,6 +303,32 @@ class HandleTests(unittest.TestCase):
         self.assertEqual(api.calls, [])
         self.assertEqual(api.listed, [])
 
+    def test_a_second_pull_request_on_the_same_head_with_another_base_touches_nothing(self) -> None:
+        # `feature` into `main` has a Rust Tests run; `feature` into `release`
+        # has none, and a label on it must not restart the other one's run,
+        # finished or in progress.
+        other = {**PULL, "number": 13, "base": {"ref": "release"}}
+        for status in ("completed", "in_progress"):
+            api = FakeApi(
+                [run(status, pull_requests=[{"number": 12}])],
+                [changes_job(ASKED - timedelta(minutes=20))],
+                pull=other,
+            )
+            with self.subTest(status=status):
+                decision = self.handle(api)
+                self.assertEqual(decision.action, rerun.NOTHING)
+                self.assertIn("targets release", decision.reason)
+                self.assertEqual(api.calls, [])
+                # Not even looked up.
+                self.assertEqual(api.listed, [])
+
+    def test_a_run_of_another_pull_request_into_the_same_base_is_not_restarted(self) -> None:
+        # The base is right, but the only run on this head names another
+        # pull request: there is nothing of this one's to restart.
+        api = FakeApi([run(pull_requests=[{"number": 13}])], [changes_job(ASKED - timedelta(minutes=20))])
+        self.assertEqual(self.handle(api).action, rerun.NOTHING)
+        self.assertEqual(api.calls, [])
+
     def test_a_refused_rerun_fails_with_the_manual_route(self) -> None:
         # What a pull request from a fork gets: a token that may only read.
         api = FakeApi([run()], [changes_job(ASKED - timedelta(minutes=20))], refuse="/rerun")
@@ -359,6 +401,8 @@ class WorkflowTests(unittest.TestCase):
         # Rust Tests does not run for would restart the other one's run.
         branches = self.rust_tests["on"]["pull_request"]["branches"]
         self.assertEqual(self.labels["on"]["pull_request"]["branches"], branches)
+        # The script refuses any other base itself, whatever started it.
+        self.assertEqual(list(rerun.RUST_TESTS_BASES), branches)
         # With one base, a head has at most one open pull request here. A
         # second base needs the run chosen by more than its head.
         self.assertEqual(len(branches), 1)
