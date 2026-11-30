@@ -53,8 +53,9 @@ observes it at crawl time, not necessarily the original immutable release.
 Networked plugins must validate destinations and each redirect, defend against private-IP
 and DNS rebinding access where only public sites are supported, and bound request time,
 response size, parser depth and discovered URLs. A resource-limit failure means incomplete
-inspection, not proof the target is broken. Native runtime permissions remain those of
-the host OS account regardless of host API grants.
+inspection, not proof the target is broken. Outside the platform API, the plugin can do
+whatever its service's container allows (network egress included), regardless of host API
+grants.
 
 ## Local simulator
 
@@ -66,11 +67,12 @@ do not silently substitute a naked UI server and claim protocol coverage.
 bun install --frozen-lockfile
 bun run check
 bun test
-bun run build
 
-# Use the actual binary path printed by the project's build.
-bunx --bun @temps-sdk/cli plugin dev ./dist/my-plugin --session authoring --grant events_read
+bunx --bun @temps-sdk/cli plugin dev --session authoring --grant events_read --exec bun -- run src/index.ts
 ```
+
+`temps plugin build` compiles the TypeScript plugin into an executable that
+`plugin dev <binary>` can start instead; nothing is deployed from it.
 
 In another terminal:
 
@@ -85,9 +87,10 @@ bunx --bun @temps-sdk/cli plugin dev logs --session authoring --json
 
 The simulator supplies `database_url: null` and `host_data_dir: null`. Plugins whose
 manifest requires either capability cannot complete its handshake. Fixtures and host API
-grants do not supply these launch resources. For such plugins, retain unit/build evidence
-and perform runtime verification on a compatible real development host through that
-language's supported installation path; report simulator coverage as unavailable.
+grants do not supply these launch resources, and Temps refuses such a manifest too: a
+plugin service is never given the control-plane database or the instance data directory.
+Keep the plugin's files in its data directory (`TEMPS_PLUGIN_DATA_DIR`, `/data` by
+default) or a database linked to its service.
 
 Use the runner's printed loopback preview URL; do not invent a port or credentials.
 `--fixtures` supports host/mock-AI data; inspect its schema in the matching CLI source.
@@ -95,16 +98,17 @@ Test `--role reader` as well as admin. Read the report/state after emitting an e
 receipts only prove delivery. Stop the owned runner with Ctrl-C; retain only intended
 plugin data. Keep session auth, fixture secrets and generated databases out of commits.
 
-## Rust development and local testing only
+## Rust
 
-Use a compatible pinned `temps-plugin-sdk` release/revision and the official Rust examples
-in `gotempsh/plugins`. Implement `ExternalPlugin`; let `temps_plugin_sdk::main!` own the
+Start from `plugin init --rust`, whose `src/main.rs` is the SDK example
+`crates/temps-plugin-sdk/examples/service-plugin.rs`, and keep a compatible pinned
+`temps-plugin-sdk` release. Implement `ExternalPlugin`; let `temps_plugin_sdk::main!` own the
 runtime. Do not register duplicate SDK health routes or block a running Tokio executor
 with `block_on`. Follow the SDK's async initialization pattern. Use contextual `thiserror`
 errors, compile the UI before embedding, and check/test the affected crate.
 
-Build and test the crate. If its manifest does not require a database URL or host-data
-path, supply the resulting executable to the same local simulator:
+Build and test the crate, then supply the resulting executable to the same local
+simulator:
 
 ```sh
 cargo check -p your-plugin
@@ -113,23 +117,18 @@ cargo build --release -p your-plugin
 bunx --bun @temps-sdk/cli plugin dev ./target/release/your-plugin --session rust-authoring
 ```
 
-Replace the package/binary names with the actual Cargo configuration. Build required UI
-assets first using that project's documented build process. Simulator verification is local
-runtime evidence, not installation or publication. For Rust plugins requiring database or
-host-data launch resources, this simulator cannot run them: use a compatible real development
-host after arranging the separate supported signed native-package installation. Do not
-remove required capabilities merely to make a simulator test pass, or claim runtime
-verification complete based on a failed handshake.
+Replace the package/binary names with the actual Cargo configuration (`cargo build`
+writes `target/debug/<name>`). Build required UI assets first using that project's
+documented build process; the `Dockerfile` must build or copy them too. Simulator
+verification is local runtime evidence, not installation or publication. Do not claim
+runtime verification complete based on a failed handshake.
 
-Stop this Rust branch of the skill at a tested executable. The GitHub source installer only
-builds TypeScript with Bun; it does not build Cargo projects. Manual copying or symlinking
-of a Rust binary into the Temps plugin directory is not the supported installation path.
-Rust distribution requires native executables packaged into platform-specific npm packages
-and authenticated through the separate signed catalog pipeline. This reference does not
-provide that release procedure. Do not invoke the TypeScript `plugin publish` builder for
-a Cargo project or claim that the GitHub discovery catalog validates its binary release.
-When asked to publish Rust, consult the matching native-package publisher/installer
-instructions and establish that pipeline explicitly as a separate task.
+A Rust plugin is published exactly like a TypeScript one: it runs as a Temps service from
+the image its `Dockerfile` builds, `plugin add --build` tries it on an instance, and a
+version tag makes the Publish image workflow publish it. See
+[publishing.md](publishing.md). Keep `[package.metadata.temps]` in `Cargo.toml` aligned
+with the manifest's name and permissions; the catalogue reads it. Copying or symlinking a
+Rust binary into the Temps plugin directory is not an installation path.
 
 ## Evidence to retain
 
@@ -137,4 +136,4 @@ Record commit and SDK/CLI/host versions, commands and pass/fail results, tested 
 screenshots at mobile/tablet/desktop in light/dark mode, permission and update scenarios,
 and observed job results. Separate local simulation, real host installation, mock external
 services, and real external calls. Review networking, auth, secrets and persistence changes
-before distributing the executable. Cross-compilation alone is not runtime verification.
+before publishing the image. A multi-architecture build alone is not runtime verification.

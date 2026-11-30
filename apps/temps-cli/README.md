@@ -225,29 +225,21 @@ bun run typecheck
 bun run build
 ```
 
-## TypeScript plugin publishing
+## Plugin authoring
 
-Run plugin commands with Bun: `bunx --bun @temps-sdk/cli plugin init`,
-`plugin build --all`, and `plugin publish`. Bun compiles the native platform
-packages; `npm publish` handles npm's interactive browser/2FA approval, with
-lifecycle scripts disabled. Do not substitute a bypass token.
+`bunx --bun @temps-sdk/cli plugin init my-plugin --name my-plugin` writes a TypeScript
+plugin project; add `--rust` for a Rust one. Both include a `Dockerfile` and a
+`Publish image` GitHub workflow. Run it with a simulated host using `plugin dev`
+(`--exec bun -- run src/index.ts`, or `target/debug/my-plugin` after `cargo build`), and
+try it on a Temps instance with `plugin add --build`.
 
-Publication keeps a private, mode-0600 journal in `.temps-plugin/`. Preserve it
-until publication completes; do not commit or share it. Before the first remote
-create, the CLI durably records a metadata digest and random 256-bit recovery
-token. The publisher API must accept `recoveryToken` and replay the same draft,
-expiry, package IDs, and verification codes for that account and exact metadata.
-Different tokens or metadata must fail for an existing release, and another
-account must never retrieve its challenges. Deploy the companion API before
-releasing this CLI; do not retry an older API with the token removed.
+To publish, push a tag that names the version (`git tag v0.1.0 && git push origin
+v0.1.0` for a new project, whose version is `0.1.0`). The workflow pushes a multi-architecture image to `ghcr.io` and prints the
+`bunx --bun @temps-sdk/cli plugin add --image <image>@sha256:<digest>` line to share. `plugin publish` was
+removed: plugins are no longer published as npm packages. The full guide is
+[publishing.md](https://github.com/gotempsh/temps/blob/main/skills/temps-plugin/references/publishing.md).
 
-State writes use Bun file I/O through exclusively opened descriptors, then
-fsync, atomic rename, and directory fsync. Invalid state or mismatched responses
-stop publication instead of creating another draft. Existing valid
-`release.json` files resume without a create call. Orphaned drafts without a
-recovery journal require maintainer assistance or a new version. Publication to
-npm is separate from protected registry signing; check the publisher dashboard
-for catalog publication status.
+## Installation
 
 ```bash
 # npm

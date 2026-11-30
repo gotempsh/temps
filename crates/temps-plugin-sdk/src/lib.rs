@@ -47,7 +47,8 @@
 //! mount the service's volume there) and is never given the control-plane
 //! database or the instance data directory, so a manifest that asks for
 //! either does not start. [`runtime::serve_service`] runs a plugin on a
-//! listener of your own, for tests.
+//! listener of your own, for tests. `examples/service-plugin.rs` is a complete
+//! plugin of this kind, and the project `temps plugin init --rust` writes.
 //!
 //! ## Usage
 //!
@@ -102,7 +103,7 @@ pub use context::PluginContext;
 pub use error::PluginSdkError;
 pub use manifest::{
     NavEntry, NavSection, PluginCapability, PluginEvent, PluginManifest, PluginManifestBuilder,
-    UiManifest, PLUGIN_EVENTS_PATH,
+    UiManifest, UiRoute, PLUGIN_EVENTS_PATH,
 };
 pub use temps_plugin_protocol::channel::{PublishWatchEvent, WatchEventAck};
 
@@ -114,7 +115,7 @@ pub mod prelude {
     pub use crate::context::PluginContext;
     pub use crate::error::PluginSdkError;
     pub use crate::manifest::{
-        NavEntry, NavSection, PluginCapability, PluginEvent, PluginManifest, UiManifest,
+        NavEntry, NavSection, PluginCapability, PluginEvent, PluginManifest, UiManifest, UiRoute,
     };
     pub use crate::ExternalPlugin;
     pub use crate::{PublishWatchEvent, WatchEventAck};

@@ -431,7 +431,7 @@ async fn run_plugin_async<P: ExternalPlugin>(
         .and_then(|schema| serde_json::to_value(&schema).ok());
     let ready_msg = HandshakeMessage::Ready(PluginReady {
         ready: true,
-        has_ui: plugin.ui_assets().is_some(),
+        has_ui: has_ui(plugin.ui_assets(), &manifest),
         protocol_version: EXTERNAL_PLUGIN_PROTOCOL_VERSION,
         openapi: openapi_json,
     });
@@ -522,6 +522,12 @@ async fn shutdown_signal() {
 }
 
 /// Whether `headers` carry the request-assertion secret.
+/// Whether the plugin has a page: assets it bundles, or a UI its manifest
+/// declares and its own routes serve.
+fn has_ui(bundled: Option<&'static [u8]>, manifest: &crate::manifest::PluginManifest) -> bool {
+    bundled.is_some() || manifest.ui.is_some()
+}
+
 fn presents_secret(headers: &HeaderMap, expected_secret: &str) -> bool {
     headers
         .get(crate::protocol::headers::AUTH_SIGNATURE)
@@ -601,7 +607,7 @@ async fn serve<P: ExternalPlugin>(
         let hello = Arc::new(PluginServiceHello {
             protocol_version: EXTERNAL_PLUGIN_PROTOCOL_VERSION,
             manifest: Box::new(manifest.clone()),
-            has_ui: plugin.ui_assets().is_some(),
+            has_ui: has_ui(plugin.ui_assets(), &manifest),
             openapi,
         });
         let expected_secret = auth_secret.clone();

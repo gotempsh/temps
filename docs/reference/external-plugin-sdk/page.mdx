@@ -17,6 +17,7 @@ export const sections = [
   { title: 'Public routes', id: 'public-routes' },
   { title: 'Available operations', id: 'available-operations' },
   { title: 'Compatibility and errors', id: 'compatibility-errors' },
+  { title: 'Publish and list a plugin', id: 'publish-and-list' },
 ]
 
 # External Plugin SDK
@@ -382,3 +383,9 @@ source image, retags it into a generated project/environment namespace, records
 its immutable image ID, and verifies that ID again before deployment. Ordinary
 registry pulls never fall back to an unrelated image already present in the
 shared Docker daemon.
+
+---
+
+## Publish and list a plugin {{ anchor: true, id: 'publish-and-list' }}
+
+A plugin is published as a container image, the same way for the TypeScript and Rust SDKs. `bunx --bun @temps-sdk/cli plugin init my-plugin --name my-plugin` writes a TypeScript project and `bunx --bun @temps-sdk/cli plugin init my-plugin --name my-plugin --rust` a Rust one; both include a `Dockerfile` and a `Publish image` GitHub workflow. In the project, `bunx --bun @temps-sdk/cli plugin add --build` tries it on an instance without a registry. Plugin commands run on Bun: the `temps` executable installed from npm runs on Node and answers them with a request to use Bun, which is why these lines start the CLI with `bunx --bun`. Pushing a tag that names the version (`git tag v0.1.0 && git push origin v0.1.0` for a new project, whose version is `0.1.0`) makes the workflow push a multi-architecture image to `ghcr.io` and print the `bunx --bun @temps-sdk/cli plugin add --image <image>@sha256:<digest>` line to share. To list the plugin in the catalogue under **Settings → Plugins**, open a pull request to `gotempsh/plugins` naming the image by digest and the commit it was built from. The steps are in the [publishing guide](https://github.com/gotempsh/temps/blob/main/skills/temps-plugin/references/publishing.md) and the [catalogue's contribution guide](https://github.com/gotempsh/plugins/blob/main/registry/README.md).

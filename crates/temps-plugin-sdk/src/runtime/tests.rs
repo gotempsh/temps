@@ -137,11 +137,26 @@ struct Probe {
     started: Arc<AtomicBool>,
     /// Whether the start hook fails.
     refuses_to_start: bool,
+    /// Whether the manifest declares a page the plugin's own routes serve.
+    declares_page: bool,
 }
 
 impl ExternalPlugin for Probe {
     fn manifest(&self) -> crate::manifest::PluginManifest {
-        crate::manifest::PluginManifest::builder("probe", "1.2.3").build()
+        let manifest = crate::manifest::PluginManifest::builder("probe", "1.2.3");
+        if !self.declares_page {
+            return manifest.build();
+        }
+        manifest
+            .ui(crate::manifest::UiManifest {
+                entry_js: "/ui/app.js".to_string(),
+                css: Vec::new(),
+                routes: vec![crate::manifest::UiRoute {
+                    path: "/ui/".to_string(),
+                    title: "Probe".to_string(),
+                }],
+            })
+            .build()
     }
 
     fn router(&self, ctx: PluginContext) -> Router {
@@ -343,6 +358,26 @@ async fn a_service_answers_its_hello_only_to_the_platform() {
         get_path(served.address, "/health", None).await,
         (200, "ok".to_string())
     );
+}
+
+/// A plugin that serves its page from its own routes bundles no assets; the
+/// page its manifest declares is what says it has one.
+#[tokio::test]
+async fn a_service_that_declares_its_page_says_it_has_a_ui() {
+    let served = serve_plugin(
+        Probe {
+            declares_page: true,
+            ..Probe::default()
+        },
+        true,
+    )
+    .await;
+
+    let (status, body) = get_path(served.address, PLUGIN_HELLO_PATH, Some(SECRET)).await;
+    assert_eq!(status, 200);
+    let hello: PluginServiceHello = serde_json::from_str(&body).unwrap();
+    assert!(hello.has_ui);
+    assert!(hello.manifest.ui.is_some());
 }
 
 #[tokio::test]
