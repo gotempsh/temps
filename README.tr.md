@@ -5,7 +5,7 @@
   <img alt="7 SaaS aracına para ödemeyi bırakın: Vercel, Sentry, PostHog, Pingdom, Resend, E2B ve Datadog, tek bir kendi sunucunuzda barındırılan Temps ikili dosyasıyla değiştirildi" src="assets/hero/stop-paying-light.svg" width="700">
 </picture>
 
-[Web Sitesi](https://temps.sh/?utm_source=github&utm_medium=repo&utm_content=header_en) · [Belgeler](https://temps.sh/docs?utm_source=github&utm_medium=repo&utm_content=header_en) · [Tartışmalar](https://github.com/gotempsh/temps/discussions)
+[Web Sitesi](https://temps.sh/?utm_source=github&utm_medium=repo&utm_content=header_tr) · [Belgeler](https://temps.sh/docs?utm_source=github&utm_medium=repo&utm_content=header_tr) · [Tartışmalar](https://github.com/gotempsh/temps/discussions)
 
 </div>
 
@@ -21,7 +21,7 @@ curl -fsSL https://temps.sh/deploy.sh | bash
 
 Komutu temiz bir Ubuntu 24.04 veya 22.04 sunucusunda çalıştırın. Eksikse Docker'ı kurar, PostgreSQL'i başlatır, Temps'i otomatik HTTPS ile bir servis olarak yapılandırır ve konsol URL'niz ile yönetici parolanızı yazdırır. Henüz bir alan adınız yok mu? `quick` modunu seçin ve `https://console.<server-ip>.sslip.io` adresini alın.
 
-[Hızlı Başlangıç](https://temps.sh/docs/quickstart?utm_source=github&utm_medium=repo&utm_content=install_en) · [Sunucu seçimi](https://temps.sh/docs/choosing-a-server?utm_source=github&utm_medium=repo&utm_content=install_en) · Sunucu yönetmek istemiyor musunuz? [Temps Cloud](https://temps.sh/pricing?utm_source=github&utm_medium=repo&utm_content=cloud_cta_en)
+[Hızlı Başlangıç](https://temps.sh/docs/quickstart?utm_source=github&utm_medium=repo&utm_content=install_tr) · [Sunucu seçimi](https://temps.sh/docs/choosing-a-server?utm_source=github&utm_medium=repo&utm_content=install_tr) · Sunucu yönetmek istemiyor musunuz? [Temps Cloud](https://temps.sh/pricing?utm_source=github&utm_medium=repo&utm_content=cloud_cta_tr)
 
 <a href="assets/screenshots/dashboard-light.png">
   <picture>
@@ -234,14 +234,14 @@ Gözetimsiz çalışan bir ajan için konsolda **Connect your coding agent** (`/
 
 ## Belgeler
 
-Diğer her şey **[temps.sh/docs](https://temps.sh/docs?utm_source=github&utm_medium=repo&utm_content=docs_en)** adresindeki belgelerde yer alır:
+Diğer her şey **[temps.sh/docs](https://temps.sh/docs?utm_source=github&utm_medium=repo&utm_content=docs_tr)** adresindeki belgelerde yer alır:
 
 - [Temps neler destekler?](https://temps.sh/docs/capabilities) — platformlar ve CPU mimarileri, worker ve builder düğümleri, yükseltmeler, yedeklemeler
 - [İlk dağıtımınız](https://temps.sh/docs/your-first-deployment)
 - [Başka bir platformdan içe aktarma](https://temps.sh/docs/import-existing-platform)
 - [SDK'lar](https://temps.sh/docs/sdks) — analitik, hata takibi, KV ve blob depolama
 - [Üretim kontrol listesi](https://temps.sh/docs/production-checklist) ve [yükseltme](https://temps.sh/docs/upgrade-temps)
-- [Temps karşılaştırması](https://temps.sh/compare?utm_source=github&utm_medium=repo&utm_content=compare_en) — Vercel, Coolify, Dokploy ve diğerleriyle kıyaslama
+- [Temps karşılaştırması](https://temps.sh/compare?utm_source=github&utm_medium=repo&utm_content=compare_tr) — Vercel, Coolify, Dokploy ve diğerleriyle kıyaslama
 
 ## Telemetri
 
@@ -259,7 +259,7 @@ Sorular ve fikirler için [Discussions](https://github.com/gotempsh/temps/discus
 
 <div align="center">
 
-[temps.sh](https://temps.sh/?utm_source=github&utm_medium=repo&utm_content=footer_en) | [Belgeler](https://temps.sh/docs?utm_source=github&utm_medium=repo&utm_content=footer_en) | [GitHub](https://github.com/gotempsh/temps)
+[temps.sh](https://temps.sh/?utm_source=github&utm_medium=repo&utm_content=footer_tr) | [Belgeler](https://temps.sh/docs?utm_source=github&utm_medium=repo&utm_content=footer_tr) | [GitHub](https://github.com/gotempsh/temps)
 
 [English](README.md) | [简体中文](README.zh-CN.md) | [Español](README.es.md) | [Français](README.fr.md) | [Deutsch](README.de.md) | [日本語](README.ja.md) | [Português](README.pt-BR.md) | Türkçe
 
