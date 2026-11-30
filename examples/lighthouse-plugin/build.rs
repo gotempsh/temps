@@ -25,6 +25,12 @@ fn main() {
     let profile = env::var("PROFILE").unwrap_or_default();
     if profile == "debug" && env::var("FORCE_WEB_BUILD").is_err() {
         println!("cargo:warning=Skipping plugin web build in debug mode (use FORCE_WEB_BUILD=1 to build)");
+        // `web/dist` is untracked, so a checkout that restores a build in which
+        // this script already ran has no placeholder and `include_dir!` fails.
+        // Watching the placeholder makes Cargo run the script again when it is
+        // missing. Only this path declares it: the release path rewrites dist/
+        // on every run and would never settle.
+        println!("cargo:rerun-if-changed=web/dist/index.html");
         let _ = std::fs::create_dir_all(&dist_dir);
         let fallback = dist_dir.join("index.html");
         if !fallback.exists() {

@@ -11,12 +11,15 @@ import importlib.util
 import io
 import json
 import os
+import re
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 
 SCRIPTS = Path(__file__).resolve().parent
+REPOSITORY = SCRIPTS.parent.parent
+EMBEDDED_DIRECTORY = re.compile(r'include_dir!\("\$CARGO_MANIFEST_DIR/([^"]+)"\)')
 
 spec = importlib.util.spec_from_file_location("ci_target_cache", SCRIPTS / "ci-target-cache.py")
 assert spec is not None and spec.loader is not None
@@ -158,6 +161,41 @@ class TargetCacheTests(unittest.TestCase):
         messages = Path(self.temp.name) / "messages.json"
         messages.write_text("\n".join([artifact("a", True), artifact("b", True)]), encoding="utf-8")
         self.assertEqual(self.quietly(cache.verify, self.base, [messages], self.root), 0)
+
+
+class UntrackedEmbedTests(unittest.TestCase):
+    """A restored build keeps build scripts fresh, so a script that writes into
+    the checkout has to ask to run again when what it wrote is missing."""
+
+    def embedded_directories(self) -> list[tuple[Path, str]]:
+        found = []
+        for source in run(REPOSITORY, "grep", "-l", "include_dir!(", "--", "*.rs").splitlines():
+            crate = (REPOSITORY / source).parent
+            while not (crate / "Cargo.toml").is_file():
+                crate = crate.parent
+            for directory in EMBEDDED_DIRECTORY.findall((REPOSITORY / source).read_text(encoding="utf-8")):
+                found.append((crate, directory))
+        return found
+
+    def test_a_build_script_reruns_when_its_untracked_embed_is_missing(self) -> None:
+        untracked = [
+            (crate, directory)
+            for crate, directory in self.embedded_directories()
+            if not run(REPOSITORY, "ls-files", "--", str(crate / directory))
+        ]
+        # The console and the example plugins embed a `dist/` nothing tracks.
+        self.assertGreaterEqual(len(untracked), 5, untracked)
+        for crate, directory in untracked:
+            script = (crate / "build.rs").read_text(encoding="utf-8")
+            literal = f"cargo:rerun-if-changed={directory}/index.html"
+            formatted = re.search(
+                r'cargo:rerun-if-changed=\{\}",\s*dist_dir\s*\.join\("index\.html"\)', script
+            )
+            self.assertTrue(
+                literal in script or formatted,
+                f"{crate.relative_to(REPOSITORY)}/build.rs writes a placeholder into {directory}/ "
+                "without watching it, so a restored build embeds a missing directory",
+            )
 
 
 if __name__ == "__main__":
