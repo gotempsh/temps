@@ -33,9 +33,17 @@ const manifest = (name: string): PluginManifest => ({
 const REPORTS_PAGE = '/api/x/reports/~ticket-of-reports/ui/'
 const AUDIT_PAGE = '/api/x/audit/~ticket-of-audit/ui/'
 
+const AI_TOOLS = {
+  actor_id: '00000000-0000-4000-8000-000000000001',
+  installation_revision: 'binary-one',
+  enabled: true,
+  tools: [{ name: 'plugin.reports.list', access: 'read', description: 'List' }],
+}
+
 function page(
   routes: Parameters<typeof mockApi>[0] = {},
-  at = '/plugins/reports'
+  at = '/plugins/reports',
+  { role = 'user', hideHeader = false } = {}
 ) {
   const api = mockApi({
     'GET /x/plugins/reports/ai-tools': () => jsonResponse({ tools: [] }),
@@ -44,11 +52,14 @@ function page(
     'POST /x/plugins/audit/page': () => jsonResponse({ path: AUDIT_PAGE }),
     ...routes,
   })
-  const plugins = [manifest('reports'), manifest('audit')]
+  const plugins = [
+    { ...manifest('reports'), hide_header: hideHeader },
+    manifest('audit'),
+  ]
   const client = new QueryClient()
   const view = render(
     <QueryClientProvider client={client}>
-      <AuthContext.Provider value={{ user: { role: 'user' } } as never}>
+      <AuthContext.Provider value={{ user: { role } } as never}>
         <PluginsContext.Provider
           value={{
             plugins,
@@ -193,4 +204,56 @@ test("only the framed page's own messages move the console's address", async () 
       '/plugins/reports/app/21'
     )
   )
+})
+
+test('AI access is a control in the plugin header, not a row of its own', async () => {
+  page(
+    { 'GET /x/plugins/reports/ai-tools': () => jsonResponse(AI_TOOLS) },
+    '/plugins/reports',
+    { role: 'admin' }
+  )
+  const control = await screen.findByRole('button', { name: /AI access/ })
+  expect(await screen.findByText('On')).toBeTruthy()
+  // The same row as the plugin's name.
+  const header = screen.getByRole('heading', { name: 'reports' }).parentElement
+  expect(header?.contains(control)).toBe(true)
+  // Closed until asked for.
+  expect(screen.queryByRole('dialog')).toBeNull()
+})
+
+test('someone who cannot change AI access gets the header without the control', async () => {
+  const { container } = page()
+  await waitFor(() => expect(frameOf(container)).toBeTruthy())
+  expect(screen.getByRole('heading', { name: 'reports' })).toBeTruthy()
+  expect(screen.queryByRole('button', { name: /AI access/ })).toBeNull()
+})
+
+test('a plugin that draws its own header keeps AI access, and only that', async () => {
+  const admin = page(
+    { 'GET /x/plugins/reports/ai-tools': () => jsonResponse(AI_TOOLS) },
+    '/plugins/reports',
+    { role: 'admin', hideHeader: true }
+  )
+  const control = await screen.findByRole('button', { name: /AI access/ })
+  expect(screen.queryByRole('heading')).toBeNull()
+  const strip = control.parentElement
+  expect(strip?.className).toContain('empty:hidden')
+  admin.unmount()
+  restoreAllMockApis()
+
+  // Without the control the strip has nothing in it, which is what hides it.
+  const { container } = page({}, '/plugins/reports', { hideHeader: true })
+  await waitFor(() => expect(frameOf(container)).toBeTruthy())
+  expect(screen.queryByRole('heading')).toBeNull()
+  expect(container.querySelector('.empty\\:hidden')?.childElementCount).toBe(0)
+})
+
+test('a link to the AI access setting opens its dialog', async () => {
+  page(
+    { 'GET /x/plugins/reports/ai-tools': () => jsonResponse(AI_TOOLS) },
+    '/plugins/reports#setting-plugin-ai-tools',
+    { role: 'admin' }
+  )
+  expect(await screen.findByRole('dialog')).toBeTruthy()
+  expect(await screen.findByText('plugin.reports.list')).toBeTruthy()
 })

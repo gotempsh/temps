@@ -6,6 +6,7 @@ import { PluginUnavailable } from '@/components/plugins/PluginUnavailable'
 import { usePluginsContext } from '@/contexts/PluginsContext'
 import { usePluginPagePath } from '@/hooks/usePlugins'
 import { pluginPageProblem } from '@/lib/plugin-frame'
+import { PLUGIN_AI_TOOLS_ANCHOR } from '@/lib/project-settings-index'
 import { resolvePluginIcon } from '@/lib/pluginIcons'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
@@ -185,7 +186,8 @@ function PluginFrame() {
 
   if (!plugin) {
     return (
-      <div className="flex min-h-[400px] items-center justify-center p-4">
+      // The content box does not scroll for a plugin page, so this does.
+      <div className="flex h-full min-h-[400px] items-center justify-center overflow-y-auto p-4">
         <Card className="w-full max-w-lg">
           <CardContent className="flex flex-col items-center px-6 py-10 text-center">
             <div className="mb-4 flex size-12 items-center justify-center rounded-full bg-muted">
@@ -219,6 +221,13 @@ function PluginFrame() {
   // page it leads to has loaded.
   const opening = pagePath.isFetching || (Boolean(iframeSrc) && isLoading)
 
+  const aiAccess = (
+    <PluginAiTools
+      name={plugin.name}
+      defaultOpen={location.hash === `#${PLUGIN_AI_TOOLS_ANCHOR}`}
+    />
+  )
+
   return (
     // `h-full`, not `h-[calc(100vh-4rem)]`. The old value assumed exactly
     // one 4rem strip of console chrome above; the disk-space and
@@ -227,27 +236,36 @@ function PluginFrame() {
     // lost its last rows — for a chat UI, that is the composer.
     <div className="flex flex-col h-full min-h-0">
       {/* Header, unless the plugin renders its own — see
-          `PluginManifest::hide_header`. */}
-      {!plugin.hide_header && (
+          `PluginManifest::hide_header`. AI access sits at its right, so the
+          plugin keeps the height a row of its own used to take. */}
+      {plugin.hide_header ? (
+        // The plugin draws its own title, so only the control is shown.
+        // `empty:hidden`: it renders nothing for anyone but an administrator,
+        // and an empty strip with a rule under it is not left behind.
+        <div className="flex shrink-0 justify-end border-b px-4 py-1 empty:hidden">
+          {aiAccess}
+        </div>
+      ) : (
         <div className="flex items-center gap-2 px-4 py-2 border-b bg-background shrink-0">
-          <div className="flex h-7 w-7 items-center justify-center rounded-md bg-muted">
+          <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-muted">
             {createElement(resolvePluginIcon(plugin.nav[0]?.icon ?? 'puzzle'), {
               className: 'h-4 w-4',
             })}
           </div>
-          <h1 className="text-sm font-medium">{displayName}</h1>
+          <h1 className="min-w-0 truncate text-sm font-medium">
+            {displayName}
+          </h1>
           <span className="text-xs text-muted-foreground font-mono">
             v{plugin.version}
           </span>
-          {opening && (
-            <Loader2 className="h-3.5 w-3.5 animate-spin text-muted-foreground ml-auto" />
-          )}
+          <div className="ml-auto flex shrink-0 items-center gap-2">
+            {opening && (
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-muted-foreground" />
+            )}
+            {aiAccess}
+          </div>
         </div>
       )}
-
-      <div className="px-4 py-3 border-b shrink-0">
-        <PluginAiTools key={plugin.name} name={plugin.name} />
-      </div>
 
       {/* iframe container */}
       {pagePath.isError && !pagePath.isFetching ? (
