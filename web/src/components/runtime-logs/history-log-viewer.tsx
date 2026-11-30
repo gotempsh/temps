@@ -53,6 +53,7 @@ import { usePageSubject } from '@/components/agent-handoff/page-subject'
 import { useVirtualizer } from '@tanstack/react-virtual'
 import AnsiToHtml from 'ansi-to-html'
 import { RuntimeLogRowLayout } from './runtime-log-row-layout'
+import { StalledSearchState } from './stalled-search-state'
 import {
   AlertCircle,
   AlignVerticalSpaceAround,
@@ -288,53 +289,6 @@ function buildRenderRows(lines: LogSearchLine[]): RenderRow[] {
   }
 
   return rows
-}
-
-/**
- * The first page(s) matched nothing, but only because the server's search
- * budget ran out before reaching the start of the range: a cursor remains.
- * "No logs found" would be wrong here, so say how far the search got and let
- * the user continue it.
- */
-export function StalledSearchState({
-  searchedBackTo,
-  loading,
-  error,
-  onKeepSearching,
-}: {
-  searchedBackTo: string | null
-  loading: boolean
-  error: string | undefined
-  onKeepSearching: () => void
-}) {
-  return (
-    <div className="h-[500px] flex items-center justify-center text-muted-foreground">
-      <div className="text-center">
-        <Search className="h-10 w-10 mx-auto mb-3 opacity-40" />
-        <p className="text-sm">No matches yet</p>
-        <p className="text-xs mt-1">
-          {searchedBackTo
-            ? `Searched back to ${formatSearchedBackTo(searchedBackTo)} before the search time limit.`
-            : 'The search stopped at its time limit before the start of this range.'}
-        </p>
-        {error && <p className="text-xs mt-1 text-destructive">{error}</p>}
-        <Button
-          variant="outline"
-          size="sm"
-          className="mt-3 gap-1.5"
-          disabled={loading}
-          onClick={onKeepSearching}
-        >
-          {loading ? (
-            <Loader2 className="h-3 w-3 animate-spin" />
-          ) : (
-            <ArrowUp className="h-3 w-3" />
-          )}
-          {error ? 'Retry' : 'Keep searching'}
-        </Button>
-      </div>
-    </div>
-  )
 }
 
 function HistoryLogRow({
@@ -1316,7 +1270,7 @@ export default function HistoryLogViewer({
               searchedBackTo={paging.searchedBackTo}
               loading={loadingOlder}
               error={olderError}
-              onKeepSearching={handleLoadOlder}
+              onKeepSearching={() => void handleLoadOlder()}
             />
           ) : lines.length === 0 ? (
             <div className="h-[500px] flex items-center justify-center text-muted-foreground">

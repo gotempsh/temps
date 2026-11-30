@@ -28,6 +28,7 @@ import {
   type LogSearchLine,
   useLogHistoryInfinite,
 } from '@/hooks/useLogHistory'
+import { StalledSearchState } from '@/components/runtime-logs/stalled-search-state'
 import { serviceLogAvailability } from '@/lib/service-log-availability'
 import { formatSearchedBackTo, logPagingState } from '@/lib/log-search-paging'
 import { isVerifiedNotFound } from '@/lib/read-failure'
@@ -553,25 +554,13 @@ export function ServiceLogs() {
             ))}
           </div>
         ) : lines.length === 0 && hasNextPage ? (
-          <div className="rounded-md border border-dashed p-8 text-center text-sm text-muted-foreground">
-            <p>No matches yet</p>
-            <p className="mt-1 text-xs">
-              {paging.searchedBackTo
-                ? `Searched back to ${formatSearchedBackTo(paging.searchedBackTo)} before the search time limit.`
-                : 'The search stopped at its time limit before the start of this range.'}
-            </p>
-            <Button
-              variant="outline"
-              size="sm"
-              className="mt-3"
-              disabled={isFetchingNextPage}
-              onClick={loadOlder}
-            >
-              {isFetchingNextPage && (
-                <Loader2 className="mr-2 h-3 w-3 animate-spin" />
-              )}
-              Keep searching
-            </Button>
+          <div className="rounded-md border border-dashed">
+            <StalledSearchState
+              searchedBackTo={paging.searchedBackTo}
+              loading={isFetchingNextPage}
+              error={undefined}
+              onKeepSearching={loadOlder}
+            />
           </div>
         ) : lines.length === 0 ? (
           <div className="rounded-md border border-dashed p-8 text-center text-sm text-muted-foreground">

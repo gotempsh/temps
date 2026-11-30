@@ -3,7 +3,7 @@
 
 import { expect, test } from 'bun:test'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { StalledSearchState } from './history-log-viewer'
+import { StalledSearchState } from './stalled-search-state'
 
 // An empty first page with a cursor means the server's search budget ran out
 // before a match, not that the range has no logs.
@@ -20,6 +20,9 @@ test('a stalled search says how far it got and offers to keep searching', () => 
   expect(html).toContain('Searched back to')
   expect(html).toContain('Keep searching')
   expect(html).not.toContain('No logs found')
+  // The shared compact empty state, not a 400-500px placeholder of its own.
+  expect(html).toContain('min-h-60')
+  expect(html).not.toContain('h-[500px]')
 })
 
 test('a stalled search without a scan point still explains the stop', () => {
