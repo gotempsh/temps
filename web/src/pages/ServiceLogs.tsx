@@ -205,6 +205,7 @@ export function ServiceLogs() {
     hasNextPage,
     fetchNextPage,
     error,
+    isFetchNextPageError,
   } = useLogHistoryInfinite(
     {
       // projectId is ignored server-side when externalServiceId is set.
@@ -234,6 +235,10 @@ export function ServiceLogs() {
   // that stopped on the server's search budget still has a cursor, and is
   // neither "no logs" nor "the beginning of the range".
   const paging = logPagingState(data?.pages[data.pages.length - 1])
+  // A failed "load older" keeps what is already loaded and offers a retry in
+  // place; only a failed first page replaces the panel with the error.
+  const olderError =
+    isFetchNextPageError && error ? (error as Error).message : undefined
 
   const svc = service?.service
 
@@ -296,10 +301,15 @@ export function ServiceLogs() {
     if (!el) return
     // A stalled walk (empty page on the search budget) waits for "Keep
     // searching" rather than scanning the rest of the range unattended.
-    if (el.scrollTop <= LOAD_OLDER_THRESHOLD && !paging.stalled) {
+    // A failed continuation waits for Retry instead of re-firing on scroll.
+    if (
+      el.scrollTop <= LOAD_OLDER_THRESHOLD &&
+      !paging.stalled &&
+      !olderError
+    ) {
       loadOlder()
     }
-  }, [loadOlder, paging.stalled])
+  }, [loadOlder, paging.stalled, olderError])
 
   function toggleLevel(level: LogLevel) {
     setActiveLevels((prev) =>
@@ -543,7 +553,7 @@ export function ServiceLogs() {
           <div className="rounded-md border border-dashed p-8 text-center text-sm text-muted-foreground">
             Select a start date above to load logs for a custom time range.
           </div>
-        ) : error ? (
+        ) : error && !isFetchNextPageError ? (
           <div className="rounded-md border border-destructive/40 bg-destructive/5 p-4 text-sm text-destructive">
             Failed to load logs: {(error as Error).message}
           </div>
@@ -558,7 +568,7 @@ export function ServiceLogs() {
             <StalledSearchState
               searchedBackTo={paging.searchedBackTo}
               loading={isFetchingNextPage}
-              error={undefined}
+              error={olderError}
               onKeepSearching={loadOlder}
             />
           </div>
@@ -576,7 +586,19 @@ export function ServiceLogs() {
               className="max-h-[calc(100vh-19rem)] overflow-auto [overflow-anchor:none]"
             >
               {/* Top affordance for the "load older" walk. */}
-              {isFetchingNextPage ? (
+              {olderError && !isFetchingNextPage ? (
+                <div className="flex flex-wrap items-center justify-center gap-x-2 py-1 text-xs text-destructive">
+                  {olderError}
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    className="h-7 text-xs"
+                    onClick={loadOlder}
+                  >
+                    Retry
+                  </Button>
+                </div>
+              ) : isFetchingNextPage ? (
                 <div className="flex items-center justify-center gap-2 py-2 text-xs text-muted-foreground">
                   <Loader2 className="h-3 w-3 animate-spin" />
                   Loading older logs…
