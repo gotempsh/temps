@@ -16,14 +16,14 @@ export function registerMetricsCommands(program: Command): void {
   metrics
     .command('names')
     .description('List distinct metric names ingested for a project — start here if you don\'t know what to query')
-    .option('-p, --project <project>', 'Project slug or ID')
+    .option('-p, --project <project>', 'Project slug or numeric project ID (e.g. my-app or 42)')
     .option('--json', 'Output in JSON format')
     .action(metricsNames)
 
   metrics
     .command('query')
     .description('Query a metric with time bucketing and aggregation')
-    .option('-p, --project <project>', 'Project slug or ID')
+    .option('-p, --project <project>', 'Project slug or numeric project ID (e.g. my-app or 42)')
     .option('--metric-name <name>', 'Metric to query (see "temps metrics names")')
     .option('--service-name <name>', 'Filter by service name')
     .option('--environment <name>', 'Filter by deployment environment name')
@@ -45,7 +45,7 @@ export function registerMetricsCommands(program: Command): void {
   metrics
     .command('label-keys')
     .description('List the label keys observed on a metric — powers filter/group-by discovery')
-    .option('-p, --project <project>', 'Project slug or ID')
+    .option('-p, --project <project>', 'Project slug or numeric project ID (e.g. my-app or 42)')
     .requiredOption('--metric-name <name>', 'Metric to inspect')
     .option('--start-time <iso>', 'Window start (RFC 3339); defaults to 24h before end')
     .option('--end-time <iso>', 'Window end (RFC 3339); defaults to now')
@@ -55,7 +55,7 @@ export function registerMetricsCommands(program: Command): void {
   metrics
     .command('label-values')
     .description('List the distinct values seen for a label key on a metric')
-    .option('-p, --project <project>', 'Project slug or ID')
+    .option('-p, --project <project>', 'Project slug or numeric project ID (e.g. my-app or 42)')
     .requiredOption('--metric-name <name>', 'Metric to inspect')
     .requiredOption('--label-key <key>', 'Label key whose values to list')
     .option('--start-time <iso>', 'Window start (RFC 3339); defaults to 24h before end')
@@ -73,6 +73,7 @@ Discovery workflow — find a metric, then narrow it down:
 
 Examples:
   $ temps metrics query -p my-app --metric-name go.goroutine.count --period 24h
+  $ temps metrics query -p 42 --metric-name go.goroutine.count --period 24h   # by project ID
   $ temps metrics query -p my-app --metric-name http.server.duration --aggregation p95 --period 7d
   $ temps metrics query -p my-app --metric-name http.server.duration \\
       --label-filters http.method=GET,http.status_code=200 --group-by http.route
