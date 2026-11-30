@@ -269,7 +269,21 @@ describe('project-scoped secrets', () => {
         { stdin: 'new' },
       )
       expect(run.error?.message).toContain("Secret 'key' not found in instance-wide")
-      expect(run.error?.message).toContain('use --project')
+      expect(run.error?.message).toContain('use --project with its project')
+      expect(run.error?.message).not.toContain('omit --project')
+      expect(run.requests.some((request) => request.startsWith('POST'))).toBe(false)
+    })
+
+    test('with --project it points to the instance-wide secret when only that exists', async () => {
+      const run = await runWithApi(
+        registerSecretsCommands,
+        ['secrets', 'update', '-n', 'key', '--value-stdin', '-p', '7'],
+        { ...post, 'GET /settings/secrets': { items: [row({ project_id: null })], total: 1 } },
+        { stdin: 'new' },
+      )
+      expect(run.error?.message).toContain("Secret 'key' not found in project 7")
+      expect(run.error?.message).toContain('omit --project')
+      expect(run.error?.message).not.toContain('use --project')
       expect(run.requests.some((request) => request.startsWith('POST'))).toBe(false)
     })
 

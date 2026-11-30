@@ -395,7 +395,11 @@ async function updateAction(options: UpdateOptions & { name: string }): Promise<
     const found = sameName.find((s) => (s.project_id ?? null) === (projectId ?? null))
     if (!found) {
       const scope = projectId === undefined ? 'instance-wide' : `project ${projectId}`
-      const elsewhere = sameName.length > 0 ? ' A secret with this name exists in another scope: use --project to choose it.' : ''
+      // None of these is in the requested scope, so say how to reach each one.
+      const hints = []
+      if (sameName.some((s) => s.project_id != null)) hints.push('use --project with its project')
+      if (sameName.some((s) => s.project_id == null)) hints.push('omit --project for the instance-wide one')
+      const elsewhere = hints.length > 0 ? ` A secret with this name exists in another scope: ${hints.join(', or ')}.` : ''
       throw new Error(`Secret '${options.name}' not found in ${scope}.${elsewhere}`)
     }
     return found
