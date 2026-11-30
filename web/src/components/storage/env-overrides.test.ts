@@ -114,8 +114,8 @@ describe('env overrides', () => {
     expect(buildEnvPatch({}, { constructor: 'x' })).toEqual({
       constructor: 'x',
     })
-    expect(Object.keys(readEnvOverrides(JSON.parse('{"__proto__":"v"}')))).toEqual(
-      ['__proto__']
-    )
+    expect(
+      Object.keys(readEnvOverrides(JSON.parse('{"__proto__":"v"}')))
+    ).toEqual(['__proto__'])
   })
 })

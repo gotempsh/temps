@@ -34,7 +34,6 @@ import * as z from 'zod'
 import { getSupportedImages } from './UpgradeServiceDialog'
 import {
   ENV_OVERRIDES_PARAMETER,
-  type EnvOverrides,
   buildEnvPatch,
   formatEnvText,
   envPlaceholder,
@@ -159,10 +158,6 @@ export function EditServiceForm({
     currentParameters?.backend === 'minio'
       ? 'Environment overrides are not available for MinIO services; RustFS and Garage support them.'
       : undefined
-  // The overrides the editor's text was loaded from. A save diffs against
-  // this snapshot, not the latest refetch, so it changes only what the user
-  // edited and never removes a variable added elsewhere in the meantime.
-  const [envBaseline, setEnvBaseline] = useState<EnvOverrides>({})
 
   // Dynamically create the form schema based on parameters
   const formSchema = useMemo(() => {
@@ -230,7 +225,6 @@ export function EditServiceForm({
   useEffect(() => {
     if (!form.getFieldState('envText').isDirty) {
       form.resetField('envText', { defaultValue: formatEnvText(storedEnv) })
-      setEnvBaseline(storedEnv)
     }
   }, [storedEnv, envSchema, form])
 
@@ -314,7 +308,12 @@ export function EditServiceForm({
     if (envSchema && !envUnavailableReason) {
       const parsed = parseEnvText(values.envText)
       if (parsed.ok) {
-        const patch = buildEnvPatch(envBaseline, parsed.overrides)
+        // Diff against the text the editor was loaded with (the field's
+        // default), not the latest refetch: a save changes only what the
+        // user edited and never removes a variable added elsewhere since.
+        const loaded = parseEnvText(form.formState.defaultValues?.envText ?? '')
+        const baseline = loaded.ok ? loaded.overrides : storedEnv
+        const patch = buildEnvPatch(baseline, parsed.overrides)
         if (patch !== undefined) {
           processedParameters[ENV_OVERRIDES_PARAMETER] = patch
         }
@@ -504,8 +503,8 @@ export function EditServiceForm({
                 </FormControl>
                 <FormDescription>
                   One KEY=VALUE per line; quote a value as a JSON string to
-                  include line breaks. {envSchema.description} Saving
-                  recreates the container; data is kept.
+                  include line breaks. {envSchema.description} Saving recreates
+                  the container; data is kept.
                   <span className="mt-1 block text-xs">
                     Secret values show as *** — leave them as *** to keep the
                     stored value, or remove the line to delete it.
