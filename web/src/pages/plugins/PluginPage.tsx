@@ -12,7 +12,14 @@ import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
 import { Loader2, Puzzle } from 'lucide-react'
 import { createElement, useCallback, useEffect, useRef, useState } from 'react'
-import { useLocation, useNavigate, useParams } from 'react-router'
+import { useIsInstanceAdmin } from '@/hooks/useIsInstanceAdmin'
+import { cn } from '@/lib/utils'
+import {
+  useLocation,
+  useNavigate,
+  useNavigationType,
+  useParams,
+} from 'react-router'
 
 /**
  * Renders an external plugin's UI inside an iframe.
@@ -66,6 +73,8 @@ function PluginFrame() {
   const { getPlugin, isLoading: pluginsLoading } = usePluginsContext()
   const navigate = useNavigate()
   const location = useLocation()
+  const navigationType = useNavigationType()
+  const isAdmin = useIsInstanceAdmin()
   const iframeRef = useRef<HTMLIFrameElement>(null)
   const [isLoading, setIsLoading] = useState(true)
   const [hasError, setHasError] = useState(false)
@@ -224,16 +233,9 @@ function PluginFrame() {
   // page it leads to has loaded.
   const opening = pagePath.isFetching || (Boolean(iframeSrc) && isLoading)
 
-  const aiAccess = (
-    <PluginAiTools
-      name={plugin.name}
-      // Each navigation has a key of its own, so following the link again
-      // after closing the dialog opens it again.
-      openForLink={
-        location.hash === `#${PLUGIN_AI_TOOLS_ANCHOR}` ? location.key : null
-      }
-    />
-  )
+  // The plugin draws its own title, so only the control is shown: see
+  // `PluginManifest::hide_header`.
+  const ownHeader = plugin.hide_header === true
 
   return (
     // `h-full`, not `h-[calc(100vh-4rem)]`. The old value assumed exactly
@@ -242,37 +244,63 @@ function PluginFrame() {
     // showed, the frame ran past the bottom of the window and the plugin
     // lost its last rows — for a chat UI, that is the composer.
     <div className="flex flex-col h-full min-h-0">
-      {/* Header, unless the plugin renders its own — see
-          `PluginManifest::hide_header`. AI access sits at its right, so the
-          plugin keeps the height a row of its own used to take. */}
-      {plugin.hide_header ? (
-        // The plugin draws its own title, so only the control is shown.
-        // `empty:hidden`: it renders nothing for anyone but an administrator,
-        // and an empty strip with a rule under it is not left behind.
-        <div className="flex shrink-0 justify-end border-b px-4 py-1 empty:hidden">
-          {aiAccess}
-        </div>
-      ) : (
-        <div className="flex items-center gap-2 px-4 py-2 border-b bg-background shrink-0">
+      {/* One header element for both kinds of plugin, with AI access always
+          the same child of it: a manifest that starts or stops hiding the
+          header while the access dialog is open (the list of plugins is
+          read again when the window gets focus) must not remount the
+          control, which would close the dialog and drop an unsaved choice.
+          AI access sits at the right, so the plugin keeps the height a row
+          of its own used to take. */}
+      <div
+        data-plugin-header
+        className={cn(
+          'flex shrink-0 items-center gap-2 border-b px-4',
+          ownHeader ? 'justify-end py-1' : 'bg-background py-2',
+          // Only an administrator gets the control: without it and without
+          // a title, no empty strip with a rule under it is left behind.
+          ownHeader && !isAdmin && 'hidden'
+        )}
+      >
+        {!ownHeader && (
           <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-muted">
             {createElement(resolvePluginIcon(plugin.nav[0]?.icon ?? 'puzzle'), {
               className: 'h-4 w-4',
             })}
           </div>
+        )}
+        {!ownHeader && (
           <h1 className="min-w-0 truncate text-sm font-medium">
             {displayName}
           </h1>
-          <span className="text-xs text-muted-foreground font-mono">
+        )}
+        {!ownHeader && (
+          // A version can be a full commit id. It gives way before the
+          // control at its right does, so AI access stays on a narrow screen.
+          <span
+            data-plugin-version
+            title={`v${plugin.version}`}
+            className="min-w-0 max-w-[14ch] truncate font-mono text-xs text-muted-foreground sm:max-w-[42ch]"
+          >
             v{plugin.version}
           </span>
-          <div className="ml-auto flex shrink-0 items-center gap-2">
-            {opening && (
-              <Loader2 className="h-3.5 w-3.5 animate-spin text-muted-foreground" />
-            )}
-            {aiAccess}
-          </div>
+        )}
+        <div className="ml-auto flex shrink-0 items-center gap-2">
+          {!ownHeader && opening && (
+            <Loader2 className="h-3.5 w-3.5 animate-spin text-muted-foreground" />
+          )}
+          <PluginAiTools
+            name={plugin.name}
+            // Each navigation has a key of its own, so following the link
+            // again after closing the dialog opens it again.
+            openForLink={
+              location.hash === `#${PLUGIN_AI_TOOLS_ANCHOR}`
+                ? location.key
+                : null
+            }
+            historyStep={navigationType === 'POP' ? location.key : null}
+          />
         </div>
-      )}
+      </div>
 
       {/* iframe container */}
       {pagePath.isError && !pagePath.isFetching ? (

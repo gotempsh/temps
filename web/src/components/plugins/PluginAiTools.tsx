@@ -72,6 +72,7 @@ function accessSummary(
 export function PluginAiTools({
   name,
   openForLink = null,
+  historyStep = null,
   className,
 }: {
   name: string
@@ -82,16 +83,34 @@ export function PluginAiTools({
    * followed while the control is already shown, also after it was closed.
    */
   openForLink?: string | null
+  /**
+   * The navigation that was a step through history (Back or Forward), or
+   * null for any other. A dialog the link opened closes when such a step
+   * leaves the link: Back returns to the plugin, not to its page under the
+   * dialog. One opened with the button stays. So does one whose address
+   * changes in any other way, as when the plugin reports its route while the
+   * dialog is open.
+   */
+  historyStep?: string | null
   className?: string
 }) {
   const isAdmin = useIsInstanceAdmin()
-  const [open, setOpen] = useState(openForLink !== null)
+  // What opened the dialog, or null while it is closed.
+  const [open, setOpen] = useState<'link' | 'button' | null>(
+    openForLink !== null ? 'link' : null
+  )
   // A link followed from the plugin's own page changes the address without
   // remounting this control, so the dialog opens when the link arrives.
   const [followed, setFollowed] = useState(openForLink)
   if (followed !== openForLink) {
     setFollowed(openForLink)
-    if (openForLink !== null) setOpen(true)
+    if (openForLink !== null) setOpen('link')
+  }
+  const [stepped, setStepped] = useState(historyStep)
+  if (stepped !== historyStep) {
+    setStepped(historyStep)
+    if (historyStep !== null && openForLink === null && open === 'link')
+      setOpen(null)
   }
   const client = useQueryClient()
   const queryKey = ['plugin-ai-tools', name]
@@ -170,7 +189,7 @@ export function PluginAiTools({
         size="sm"
         className={cn('h-7 gap-2 px-2.5', className)}
         title={tools.isPending ? undefined : summary.title}
-        onClick={() => setOpen(true)}
+        onClick={() => setOpen('button')}
       >
         <Bot className="size-3.5" aria-hidden="true" />
         <span className="max-sm:sr-only">AI access</span>
@@ -183,7 +202,11 @@ export function PluginAiTools({
           </span>
         )}
       </Button>
-      <Dialog open={open} onOpenChange={setOpen}>
+      <Dialog
+        open={open !== null}
+        // Radix reports only a close here: the dialog has no trigger.
+        onOpenChange={(next) => setOpen(next ? 'button' : null)}
+      >
         <DialogContent className="max-h-[85dvh] overflow-y-auto">
           <DialogHeader>
             <DialogTitle>Plugin AI access</DialogTitle>

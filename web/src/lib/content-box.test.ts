@@ -31,6 +31,12 @@ test('a plugin page is recognised exactly where the router opens one', () => {
     '/plugins/reports',
     '/Plugins/reports',
     '/PLUGINS/Reports/app/21',
+    // The router decodes an address before it matches it.
+    '/pl%75gins/reports',
+    '/%70lugins/reports/app/21',
+    '/plugins/%72eports',
+    '/plugins/%2F',
+    '/plugins/%zz',
     '/plugins/',
     '/plugins',
     '/pluginsx/reports',
@@ -41,5 +47,6 @@ test('a plugin page is recognised exactly where the router opens one', () => {
       opensPlugin(pathname),
     ])
   expect(fillsContentBox('/Plugins/reports')).toBe(true)
+  expect(fillsContentBox('/pl%75gins/reports')).toBe(true)
   expect(fillsContentBox('/plugins/')).toBe(false)
 })
