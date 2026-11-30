@@ -72,6 +72,9 @@ function page(
         >
           <MemoryRouter initialEntries={[at]}>
             <Link to="/plugins/audit">Open audit</Link>
+            <Link to="/plugins/reports#setting-plugin-ai-tools">
+              Reports AI access
+            </Link>
             <Routes>
               <Route
                 path="/plugins/:pluginName/*"
@@ -167,9 +170,14 @@ test("one plugin's unavailable notice is not shown for the plugin opened next", 
         503
       ),
   })
-  expect(await screen.findByText(/Plugin reports is disabled/)).toBeTruthy()
+  const notice = await screen.findByText(/Plugin reports is disabled/)
   // Nothing of the plugin is framed, not even at its plain address.
   expect(frameOf(container)).toBeNull()
+  // The content box does not scroll for a plugin page, so what replaces the
+  // frame does: an update's Approve button stays reachable on a short screen.
+  const scroller = notice.closest('[data-plugin-unavailable]')
+  expect(scroller?.className).toContain('overflow-y-auto')
+  expect(scroller?.className).toContain('min-h-0')
 
   fireEvent.click(screen.getByText('Open audit'))
 
@@ -256,4 +264,20 @@ test('a link to the AI access setting opens its dialog', async () => {
   )
   expect(await screen.findByRole('dialog')).toBeTruthy()
   expect(await screen.findByText('plugin.reports.list')).toBeTruthy()
+})
+
+test('the same link opens the dialog from the plugin page it points at', async () => {
+  // The command palette on an open plugin: the address gains the setting,
+  // and the control that is already in the header opens its dialog.
+  page(
+    { 'GET /x/plugins/reports/ai-tools': () => jsonResponse(AI_TOOLS) },
+    '/plugins/reports',
+    { role: 'admin' }
+  )
+  await screen.findByRole('button', { name: /AI access/ })
+  expect(screen.queryByRole('dialog')).toBeNull()
+
+  fireEvent.click(screen.getByText('Reports AI access'))
+
+  expect(await screen.findByRole('dialog')).toBeTruthy()
 })

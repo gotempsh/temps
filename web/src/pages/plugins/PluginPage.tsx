@@ -269,11 +269,19 @@ function PluginFrame() {
 
       {/* iframe container */}
       {pagePath.isError && !pagePath.isFetching ? (
-        <PluginUnavailable
-          name={plugin.name}
-          problem={pluginPageProblem(pagePath.error)}
-          onRetry={handleRetry}
-        />
+        // The content box does not scroll for a plugin page, so this does:
+        // an update's review, with what it asks for and its Approve button,
+        // can be taller than a short screen.
+        <div
+          data-plugin-unavailable
+          className="flex min-h-0 flex-1 flex-col overflow-y-auto"
+        >
+          <PluginUnavailable
+            name={plugin.name}
+            problem={pluginPageProblem(pagePath.error)}
+            onRetry={handleRetry}
+          />
+        </div>
       ) : !iframeSrc || pagePath.isFetching ? (
         <div className="flex flex-1 items-center justify-center">
           <Loader2 className="h-6 w-6 animate-spin text-muted-foreground" />

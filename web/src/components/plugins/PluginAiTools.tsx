@@ -75,12 +75,22 @@ export function PluginAiTools({
   className,
 }: {
   name: string
-  /** Open the access dialog at once, for a link that points at this setting. */
+  /**
+   * Whether a link points at this setting. The access dialog opens at once,
+   * and again when a link is followed while the control is already shown.
+   */
   defaultOpen?: boolean
   className?: string
 }) {
   const isAdmin = useIsInstanceAdmin()
   const [open, setOpen] = useState(defaultOpen)
+  // A link followed from the plugin's own page changes the address without
+  // remounting this control, so the dialog opens when the link arrives.
+  const [linked, setLinked] = useState(defaultOpen)
+  if (linked !== defaultOpen) {
+    setLinked(defaultOpen)
+    if (defaultOpen) setOpen(true)
+  }
   const client = useQueryClient()
   const queryKey = ['plugin-ai-tools', name]
   const { handleSensitiveActionError, verificationDialog } =
@@ -199,8 +209,8 @@ export function PluginAiTools({
                     Allow AI chat to use these tools
                   </Label>
                   <p className="text-sm text-muted-foreground">
-                    AI chat reads plugin data as the signed-in user, and write
-                    tools ask for approval first. Plugin permissions still
+                    AI chat reads plugin data as the signed-in user. Write tools
+                    use the existing approval flow. Plugin permissions still
                     apply. Updating the plugin turns access off until you allow
                     it again.
                   </p>
