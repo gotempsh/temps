@@ -3386,8 +3386,12 @@ impl OtelStorage for ClickHouseOtelStorage {
         // the series started, so the scalar query skips them and they are read
         // through the per-window histogram queries below instead.
         // A histogram with no explicit bounds is valid OTLP (one bucket holding
-        // every observation), so only the bucket counts are required.
-        const HISTOGRAM_ROW: &str = "notEmpty(histogram_bucket_counts)";
+        // every observation), so only the bucket counts are required, except
+        // for a point with no bounds holding exactly one observation: Sentry
+        // distributions store each sample that way, and its `value` is the
+        // sample itself, so it stays a scalar row with exact quantiles.
+        const HISTOGRAM_ROW: &str = "(notEmpty(histogram_bucket_counts) \
+            AND (notEmpty(histogram_bounds) OR ifNull(histogram_count, 0) != 1))";
 
         // Binds, in placeholder order: the `attributes[?]` group keys of the
         // projection, the WHERE params in clause order (with `start` for the

@@ -3876,6 +3876,47 @@ async fn a_gauge_and_a_histogram_in_one_bucket_are_both_returned() {
     assert_eq!(got, vec![(bucket, 1, false), (bucket, 100, true)]);
 }
 
+/// Distribution samples stored one per point (no bounds, one observation,
+/// `value` = the sample, as Sentry metrics are) stay scalar rows: quantiles
+/// are computed over the samples, not over a one-bucket histogram.
+#[tokio::test]
+async fn single_sample_points_without_bounds_are_scalar_samples() {
+    let Some((_db, storage)) = setup_storage().await else {
+        return;
+    };
+    let project_id = 150;
+    let name = "app.request.size";
+    let origin = window_origin();
+    let points = [1.0, 3.0, 5.0, 7.0, 9.0]
+        .into_iter()
+        .enumerate()
+        .map(|(i, sample)| {
+            let mut p = histogram_point(project_id, name);
+            p.timestamp = origin + Duration::minutes(i as i64 % 4);
+            p.value = Some(sample);
+            p.histogram_count = Some(1);
+            p.histogram_sum = Some(sample);
+            p.histogram_min = Some(sample);
+            p.histogram_max = Some(sample);
+            p.histogram_bounds = Some(Vec::new());
+            p.histogram_bucket_counts = Some(vec![1]);
+            p
+        })
+        .collect();
+    storage.store_metrics(points).await.unwrap();
+
+    let query = p95_query(project_id, name, origin, origin + Duration::minutes(5));
+    let buckets = storage.query_metrics(query.clone()).await.unwrap();
+    assert_eq!(buckets.len(), 1, "{buckets:?}");
+    assert!(buckets[0].histogram_summary.is_none(), "{buckets:?}");
+    assert!((buckets[0].value - 8.6).abs() < 1e-9, "{buckets:?}");
+
+    let mut sum = query;
+    sum.aggregation = MetricAggregation::Sum;
+    let buckets = storage.query_metrics(sum).await.unwrap();
+    assert_eq!((buckets.len(), buckets[0].value), (1, 25.0), "{buckets:?}");
+}
+
 /// The row limit counts (bucket, group) keys in the same group order as the
 /// histogram readers: scalar groups come back in byte order, and a key that
 /// holds both a scalar row and a histogram window keeps both.

@@ -1376,6 +1376,63 @@ async fn query_metrics_returns_a_gauge_and_a_histogram_sharing_a_bucket() {
     assert_eq!(got, vec![(t0, 1, false), (t0, 3, true)]);
 }
 
+/// Distribution samples stored one per point (no bounds, one observation,
+/// `value` = the sample, as Sentry metrics are) stay scalar rows (see the
+/// TimescaleDB twin).
+#[tokio::test]
+async fn query_metrics_keeps_single_sample_points_without_bounds_scalar() {
+    let Some((storage, _container)) = setup().await else {
+        return; // Docker unavailable — skip gracefully.
+    };
+    let t0 = ch_window_origin();
+    let points = [1.0, 3.0, 5.0, 7.0, 9.0]
+        .into_iter()
+        .enumerate()
+        .map(|(i, sample)| {
+            let mut p = ch_cumulative_snapshot(
+                7016,
+                t0,
+                t0 + Duration::minutes(i as i64),
+                [1, 0, 0, 0],
+                &[],
+            );
+            p.temporality = Some(AggregationTemporality::Delta);
+            p.metric_name = "app.request.size".into();
+            p.value = Some(sample);
+            p.histogram_count = Some(1);
+            p.histogram_sum = Some(sample);
+            p.histogram_min = Some(sample);
+            p.histogram_max = Some(sample);
+            p.histogram_bounds = Some(Vec::new());
+            p.histogram_bucket_counts = Some(vec![1]);
+            p
+        })
+        .collect();
+    storage.store_metrics(points).await.expect("store");
+    let query = |aggregation| MetricQuery {
+        project_id: 7016,
+        metric_name: Some("app.request.size".into()),
+        start_time: Some(t0),
+        end_time: Some(t0 + Duration::minutes(5)),
+        bucket_interval: Some("5 minutes".into()),
+        aggregation,
+        ..Default::default()
+    };
+    for (aggregation, expected) in [
+        (MetricAggregation::Count, 5.0),
+        (MetricAggregation::Sum, 25.0),
+        (MetricAggregation::Avg, 5.0),
+    ] {
+        let buckets = storage
+            .query_metrics(query(aggregation))
+            .await
+            .expect("query");
+        assert_eq!(buckets.len(), 1, "{buckets:?}");
+        assert!(buckets[0].histogram_summary.is_none(), "{buckets:?}");
+        assert_eq!(buckets[0].value, expected, "{buckets:?}");
+    }
+}
+
 /// The row limit counts (bucket, group) keys in one group order: scalar
 /// groups come back in order, and a key with both a scalar row and a
 /// histogram window keeps both (see the TimescaleDB twin).

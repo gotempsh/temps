@@ -861,8 +861,17 @@ struct HistogramBucketRow {
 /// bucket holding every observation), so the bounds are not required. Those
 /// rows are read through the histogram windows of `query_metrics`, never
 /// through the scalar `value` column (the mean since the series started).
+///
+/// The exception is a point with no bounds holding exactly one observation:
+/// Sentry distributions store each sample that way, and its `value` is the
+/// sample itself, so it stays a scalar row and keeps exact quantiles over the
+/// samples. A one-bucket point carries no distribution to window anyway.
 const HISTOGRAM_ROW_SQL: &str = "(CASE WHEN jsonb_typeof(histogram_bucket_counts) = 'array' \
-     THEN jsonb_array_length(histogram_bucket_counts) > 0 ELSE false END)";
+     THEN jsonb_array_length(histogram_bucket_counts) > 0 \
+     AND (histogram_count IS DISTINCT FROM 1 \
+     OR (CASE WHEN jsonb_typeof(histogram_bounds) = 'array' \
+     THEN jsonb_array_length(histogram_bounds) > 0 ELSE false END)) \
+     ELSE false END)";
 
 /// The row's bucket bounds as JSON text, `[]` when it has none.
 const BOUNDS_TEXT_SQL: &str = "COALESCE(histogram_bounds, '[]'::jsonb)::text";
