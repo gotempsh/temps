@@ -68,6 +68,40 @@ describe('logs project-search', () => {
     expect(out).not.toContain('"container_id"')
   })
 
+  test('--context-lines output shows the neighbours around each match, in order', async () => {
+    const ctx = (message: string) => ({
+      timestamp: '2026-11-29T21:35:59Z',
+      level: 'INFO',
+      message,
+      line_id: '0',
+      is_match: false,
+      fields: {},
+    })
+    const run = await runWithApi(
+      registerGlobalLogsEndpoints,
+      ['logs', 'project-search', '--project-id', '7', '--context-lines', '1'],
+      {
+        'POST /logs/search': {
+          lines: [
+            { ...line('upstream refused', 'ERROR'), context: { before: [ctx('retrying once')], after: [ctx('giving up')] } },
+          ],
+          next_cursor: null,
+          partial: false,
+        },
+      },
+    )
+    expect(run.error).toBeUndefined()
+    const out = `${run.stdout}\n${run.stderr}`
+    const before = out.indexOf('retrying once')
+    const match = out.indexOf('upstream refused')
+    const after = out.indexOf('giving up')
+    expect(before).toBeGreaterThan(-1)
+    expect(match).toBeGreaterThan(before)
+    expect(after).toBeGreaterThan(match)
+    // The header still counts matches, not matches plus context.
+    expect(out).toContain('1 line')
+  })
+
   test('a partial page is reported as a lower bound, not a total', async () => {
     const run = await runWithApi(
       registerGlobalLogsEndpoints,

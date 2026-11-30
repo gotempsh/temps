@@ -34,6 +34,46 @@ interface ProjectSearchLine {
   service: string
   container_id: string
   message: string
+  /** Set when `--context-lines` was requested; see `LineContext` in the API. */
+  context?: {
+    before?: ProjectSearchContextLine[]
+    after?: ProjectSearchContextLine[]
+  } | null
+}
+
+/** A neighbour of a match; see `ContextLine` in the API. */
+interface ProjectSearchContextLine {
+  timestamp: string
+  level: string
+  message: string
+}
+
+/** A table row: a match, or one of its context lines (rendered muted). */
+type ProjectSearchRow = ProjectSearchLine & { isContext?: boolean }
+
+/**
+ * Interleave each match with the context lines the server returned for it.
+ * The server already merges overlapping windows (a neighbour shared by two
+ * matches is attached to the earlier one only), so rows are emitted as-is.
+ * Context lines carry no service or container; they inherit the match's,
+ * since a context window never crosses containers.
+ */
+export function projectSearchRows(lines: ProjectSearchLine[]): ProjectSearchRow[] {
+  return lines.flatMap((line) => {
+    const asRow = (ctx: ProjectSearchContextLine): ProjectSearchRow => ({
+      timestamp: ctx.timestamp,
+      level: ctx.level,
+      service: line.service,
+      container_id: line.container_id,
+      message: ctx.message,
+      isContext: true,
+    })
+    return [
+      ...(line.context?.before ?? []).map(asRow),
+      line,
+      ...(line.context?.after ?? []).map(asRow),
+    ]
+  })
 }
 
 /** The reply of `POST /logs/search`. */
@@ -71,13 +111,17 @@ function renderProjectSearch(reply: unknown): void {
     info('No log lines matched. Widen --start-time/--end-time or drop a filter.')
   } else {
     newline()
-    const columns: TableColumn<ProjectSearchLine>[] = [
+    const columns: TableColumn<ProjectSearchRow>[] = [
       {
         header: 'Time',
         accessor: (line) => new Date(line.timestamp).toISOString(),
         color: (value) => colors.muted(value),
       },
-      { header: 'Level', key: 'level', color: levelColor },
+      {
+        header: 'Level',
+        key: 'level',
+        color: (value, row) => (row.isContext ? colors.muted(value) : levelColor(value)),
+      },
       { header: 'Service', accessor: (line) => line.service },
       {
         header: 'Container',
@@ -87,9 +131,10 @@ function renderProjectSearch(reply: unknown): void {
       {
         header: 'Message',
         accessor: (line) => (line.message.length > 100 ? `${line.message.slice(0, 100)}\u2026` : line.message),
+        color: (value, row) => (row.isContext ? colors.muted(value) : value),
       },
     ]
-    printTable(lines, columns, { style: 'minimal' })
+    printTable(projectSearchRows(lines), columns, { style: 'minimal' })
   }
 
   newline()
