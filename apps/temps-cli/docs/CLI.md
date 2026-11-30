@@ -2,7 +2,7 @@
 
 > Auto-generated documentation for the Temps CLI.
 >
-> Generated on: 2026-11-29
+> Generated on: 2026-11-30
 
 ## Installation
 
@@ -2594,6 +2594,7 @@ Create a new external service
 | `-t, --type <type>` | Service type (postgres, mongodb, redis, s3) | - | No |
 | `-n, --name <name>` | Service name | - | No |
 | `-s, --set <key=value>` | Set a parameter (repeatable) | `` | No |
+| `-e, --env <KEY=VALUE>` | Container environment override (repeatable, e.g. TZ=Europe/Madrid). Variables Temps manages (credentials, ports, data paths, proxies, TEMPS_*) are refused with the reason | `` | No |
 | `--backend <backend>` | S3 storage engine: rustfs (default) or garage (s3/blob only) | - | No |
 | `--bucket <name>` | Bucket to create (repeatable, s3/blob only; the first is S3_BUCKET) | `` | No |
 | `--node <id>` | Worker node to run the service on (default: the control plane) | - | No |
@@ -2690,6 +2691,9 @@ Update a service
 | `--id <id>` | Service ID | - | Yes |
 | `-n, --name <name>` | Docker image name (e.g., postgres:18-alpine) | - | No |
 | `-s, --set <key=value>` | Set a parameter (repeatable) | `` | No |
+| `-e, --env <KEY=VALUE>` | Set a container environment override (repeatable, e.g. TZ=Europe/Madrid). Recreates the container; data is kept | `` | No |
+| `--unset-env <KEY>` | Remove a container environment override (repeatable) | `` | No |
+| `--clear-env` | Remove every container environment override | - | No |
 
 ### `services upgrade`
 
@@ -5075,7 +5079,7 @@ Label a visitor with your app's user id, as your backend would (browser identify
 
 ## `plugin`
 
-Add a plugin from its image, approve its updates and manage its permissions; create TypeScript plugins
+Add a plugin from its image, approve its updates and manage its permissions; create a plugin project
 
 **Subcommands:**
 
@@ -5092,9 +5096,9 @@ Add a plugin from its image, approve its updates and manage its permissions; cre
 - `enable` - Let a disabled plugin connect again, with the permissions it had
 - `limits` - Show the memory and CPU a plugin's container is limited to: the limits of its service
 - `dev` - Run a plugin with a local simulated host, UI preview, and events (no Temps server)
-- `init` - Create a TypeScript plugin project
-- `build` - Build every platform selected in package.json; --all selects all six supported targets
-- `publish` - Build, publish native npm packages, verify ownership and submit for review; resumes interrupted releases
+- `init` - Create a plugin project (TypeScript, or Rust with --rust) with its Dockerfile and the workflow that publishes its image
+- `build` - Compile a TypeScript plugin into an executable for plugin dev; --all compiles every supported platform
+- `publish` - Removed: a plugin is published as an image
 
 ### `plugin add`
 
@@ -5317,17 +5321,18 @@ Replace all grants or revoke all with --clear
 
 ### `plugin init <directory>`
 
-Create a TypeScript plugin project
+Create a plugin project (TypeScript, or Rust with --rust) with its Dockerfile and the workflow that publishes its image
 
 **Options:**
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--name <name>` | Scoped npm name, e.g. @your-scope/my-plugin | - | Yes |
+| `--name <name>` | Plugin name, e.g. my-plugin; a scoped npm name such as @your-scope/my-plugin also names the TypeScript package | - | Yes |
+| `--rust` | Write a Rust project instead of a TypeScript one | - | No |
 
 ### `plugin build`
 
-Build every platform selected in package.json; --all selects all six supported targets
+Compile a TypeScript plugin into an executable for plugin dev; --all compiles every supported platform
 
 **Options:**
 
@@ -5337,13 +5342,7 @@ Build every platform selected in package.json; --all selects all six supported t
 
 ### `plugin publish`
 
-Build, publish native npm packages, verify ownership and submit for review; resumes interrupted releases
-
-**Options:**
-
-| Flag | Description | Default | Required |
-|------|-------------|---------|----------|
-| `-y, --yes` | Confirm public npm publication non-interactively | - | No |
+Removed: a plugin is published as an image
 
 
 ---

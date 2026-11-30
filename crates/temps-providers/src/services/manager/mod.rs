@@ -12,6 +12,7 @@ mod cluster_lifecycle;
 mod cluster_members;
 mod cluster_provisioning;
 mod crud;
+mod env_overrides;
 mod env_vars;
 mod health;
 mod healthcheck;

@@ -25,6 +25,12 @@ fn main() {
     let profile = env::var("PROFILE").unwrap_or_default();
     if profile == "debug" && env::var("FORCE_WEB_BUILD").is_err() {
         println!("cargo:warning=Skipping plugin web build in debug mode (use FORCE_WEB_BUILD=1 to build)");
+        // `web/dist` is untracked, so a checkout that restores a build in which
+        // this script already ran has no placeholder and `include_dir!` fails.
+        // Watching the placeholder makes Cargo run the script again when it is
+        // missing. Only this path declares it: the release path rewrites dist/
+        // on every run and would never settle.
+        println!("cargo:rerun-if-changed=web/dist/index.html");
         let _ = std::fs::create_dir_all(&dist_dir);
         let fallback = dist_dir.join("index.html");
         if !fallback.exists() {
@@ -40,6 +46,14 @@ fn main() {
 </body>
 </html>"#,
             );
+            // Cargo compares the watched file with the time this script
+            // started, so a placeholder written now would look changed and run
+            // the script, and rebuild the crate, once more. Backdate it.
+            if let Ok(file) = std::fs::File::options().write(true).open(&fallback) {
+                let written_long_ago =
+                    std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(946_684_800);
+                let _ = file.set_modified(written_long_ago);
+            }
         }
         return;
     }

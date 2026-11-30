@@ -291,9 +291,9 @@ fn ensure_placeholder_dist(dist_dir: &std::path::Path) {
     // target directory says this script already ran (CI backdates unchanged
     // sources so cached units stay fresh). Watching the placeholder makes
     // Cargo rerun the script when it is missing. Only the placeholder path
-    // emits this: it writes index.html once, so the script reruns one extra
-    // time and then stays fresh, whereas the release path rewrites dist/ on
-    // every run and would never settle.
+    // emits this: it writes index.html once, backdated, so the script then
+    // stays fresh, whereas the release path rewrites dist/ on every run and
+    // would never settle.
     println!(
         "cargo:rerun-if-changed={}",
         dist_dir.join("index.html").display()
@@ -365,6 +365,14 @@ fn ensure_placeholder_dist(dist_dir: &std::path::Path) {
             eprintln!("Failed to create placeholder index.html: {}", e);
             std::process::exit(1);
         });
+        // Cargo compares the watched file with the time this script started,
+        // so a placeholder written now would look changed and run the script,
+        // and rebuild this crate, once more. Backdate it.
+        if let Ok(file) = fs::File::options().write(true).open(&index_html) {
+            let written_long_ago =
+                std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(946_684_800);
+            let _ = file.set_modified(written_long_ago);
+        }
 
         println!("cargo:warning=Created placeholder index.html for development");
     }

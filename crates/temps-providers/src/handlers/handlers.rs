@@ -1232,6 +1232,8 @@ async fn update_service(
             let mut updated_parameter_names =
                 request.parameters.keys().cloned().collect::<Vec<_>>();
             updated_parameter_names.sort();
+            let (env_override_names, env_overrides_cleared) =
+                ExternalServiceUpdatedAudit::env_override_changes(&request.parameters);
 
             // Create audit log with metadata
             let audit = ExternalServiceUpdatedAudit {
@@ -1244,6 +1246,8 @@ async fn update_service(
                 name: service.name.clone(),
                 service_type: service.service_type.to_string(),
                 updated_parameter_names,
+                env_override_names,
+                env_overrides_cleared,
             };
 
             if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
@@ -1543,6 +1547,8 @@ async fn upgrade_service(
                 name: service.name.clone(),
                 service_type: service.service_type.to_string(),
                 updated_parameter_names: vec!["docker_image".to_string()],
+                env_override_names: Vec::new(),
+                env_overrides_cleared: false,
             };
 
             if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
@@ -3790,6 +3796,8 @@ async fn update_service_resources(
                         "memory_swap_mb".to_string(),
                         "nano_cpus".to_string(),
                     ],
+                    env_override_names: Vec::new(),
+                    env_overrides_cleared: false,
                 };
                 if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
                     error!("Failed to create audit log for resource update: {}", e);

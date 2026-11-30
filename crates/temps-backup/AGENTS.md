@@ -72,10 +72,14 @@ Backups and restores of the control plane and managed services. Adds to
 `cargo test --lib -p temps-backup <name>`; `cargo test -p temps-backup --features
 docker-tests --test workload_job_proof` (or `mariadb_pitr_e2e`).
 
-- `docker-tests` gates only those binaries and two lib tests,
-  `resolve_backup_location_from_s3_finds_mariadb_physical_and_logical_backups`
-  and `bundled_database_stops_retaining_wal_after_the_reconcile`.
+- `docker-tests` gates only those binaries and four lib tests:
+  `resolve_backup_location_from_s3_finds_mariadb_physical_and_logical_backups`,
+  `bundled_database_stops_retaining_wal_after_the_reconcile`, and in
+  `backup/restore.rs` `catalog_readiness_failure_restores_the_live_database` and
+  `staged_catalog_recovers_an_older_base_without_the_live_wal`.
   Those and the `TestDatabase`/RustFS lib tests skip without Docker or a database.
-- CI: `docker-deployments` runs every ungated test. `docker-backups` selects
+- CI: `docker-deployments` runs every ungated test. `docker-serial` selects
   `workload_job_proof` and those lib tests by name; `MariaDB PITR E2E` selects
   `test(mariadb_pitr_full_chain_e2e)`, so a new gated test must match a filter.
+  All three run on `main`, and on a pull request only with the `ci-integration`
+  or `ci-full` label: without one a pull request runs none of this crate's tests.

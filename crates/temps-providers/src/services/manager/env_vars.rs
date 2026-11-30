@@ -1081,6 +1081,27 @@ impl ExternalServiceManager {
             })
             .map(|(name, _)| name.clone())
             .collect();
+        // Container environment overrides are a map inside `env`, whose own
+        // name is not sensitive: check the names in it the same way, and
+        // report them as `env.NAME`. `***` keeps a stored value and `null`
+        // removes one, so neither supplies a credential.
+        if let Some(env) = parameters
+            .get(crate::env_overrides::ENV_OVERRIDES_PARAMETER)
+            .and_then(serde_json::Value::as_object)
+        {
+            names.extend(
+                env.iter()
+                    .filter(|(name, value)| {
+                        (crate::env_overrides::is_secret_env_name(name)
+                            || Self::is_sensitive_parameter(name))
+                            && !temps_providers_core::externalsvc::is_empty_parameter_value(Some(
+                                value,
+                            ))
+                            && value.as_str() != Some(crate::env_overrides::MASKED_ENV_VALUE)
+                    })
+                    .map(|(name, _)| format!("env.{name}")),
+            );
+        }
         names.sort();
         names
     }
@@ -1089,6 +1110,11 @@ impl ExternalServiceManager {
         parameters: &mut HashMap<String, serde_json::Value>,
     ) -> Vec<String> {
         let mut sensitive_parameters = Vec::new();
+        // Secret-like environment overrides are write-only: their values
+        // never leave the server, and `***` sent back keeps them.
+        if let Some(env) = parameters.get_mut(crate::env_overrides::ENV_OVERRIDES_PARAMETER) {
+            crate::env_overrides::mask_secret_values(env);
+        }
         for (name, value) in parameters {
             if Self::is_sensitive_parameter(name) {
                 sensitive_parameters.push(name.clone());
@@ -1315,6 +1341,25 @@ mod tests {
         assert!(!serde_json::to_string(&variables)
             .expect("masked environment variables should serialize")
             .contains("ingest-secret"));
+    }
+
+    /// A credential the assistant nests in the `env` overrides is refused
+    /// like a top-level one, by name only; ordinary variables, removals and
+    /// the `***` keep-marker are not credentials.
+    #[test]
+    fn supplied_sensitive_parameters_checks_env_overrides() {
+        let supplied = ExternalServiceManager::supplied_sensitive_parameters(&HashMap::from([(
+            "env".to_string(),
+            serde_json::json!({
+                "API_TOKEN": "typed-in-chat",
+                "DB_PASSWORD": "***",
+                "SENTRY_DSN": null,
+                "WEBHOOK_URL": "",
+                "TZ": "UTC",
+            }),
+        )]));
+        assert_eq!(supplied, vec!["env.API_TOKEN".to_string()]);
+        assert!(!supplied.join(",").contains("typed-in-chat"));
     }
 
     #[test]

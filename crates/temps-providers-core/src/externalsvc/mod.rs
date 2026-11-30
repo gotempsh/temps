@@ -35,6 +35,103 @@ pub fn exact_named_container<'a>(
     })
 }
 
+/// Outcome of a recreate that applies changed environment overrides during
+/// `init`. When the data-safety guard refused before touching anything (the
+/// replacement would not see the data), keep the existing container and log
+/// why, so `init` does not leave the service without a container. The
+/// refusal is not reported as applied: `start()` sees the same drift, starts
+/// the original and returns the refusal through [`env_recreate_on_start`].
+/// Any other failure is returned as is.
+pub fn keep_original_when_untouched(
+    result: Result<()>,
+    service_name: &str,
+    container_name: &str,
+) -> Result<()> {
+    match result {
+        Err(EngineError::RecreateGuard(guard)) if guard.is_refusal() => {
+            tracing::warn!(
+                service = %service_name,
+                container = %container_name,
+                error = %guard,
+                "Not applying environment overrides; keeping the existing container unchanged"
+            );
+            Ok(())
+        }
+        other => other,
+    }
+}
+
+/// Whether `parameters` (a service's stored parameters) give every one of
+/// `keys` a non-empty value. `start_with_config` loads a stored configuration
+/// only then: an engine's parser generates a missing password or port, and a
+/// container rebuilt from generated values would not match the service.
+pub fn has_stored_values(parameters: &serde_json::Value, keys: &[&str]) -> bool {
+    keys.iter()
+        .all(|key| !is_empty_parameter_value(parameters.get(*key)))
+}
+
+/// What `start()` does after trying to apply changed environment overrides
+/// to a service's existing container.
+#[derive(Debug)]
+pub enum EnvRecreateOnStart {
+    /// The replacement was created and started.
+    Recreated,
+    /// The overrides were not applied, and the original container is in
+    /// place exactly as it was: the guard refused before touching anything,
+    /// or the replacement failed and the rollback restored the original.
+    /// Start it so the service stays up, then return this failure so the
+    /// start does not report the overrides as applied.
+    StartOriginalThenFail(EngineError),
+}
+
+/// Classify the result of a recreate that applies environment overrides on
+/// start. Anything that did not leave the original in place (a rollback that
+/// did not complete, a non-guard error) is returned as is: that state needs
+/// an operator, not a blind start.
+pub fn env_recreate_on_start(
+    result: Result<()>,
+    service_name: &str,
+    container_name: &str,
+) -> Result<EnvRecreateOnStart> {
+    match result {
+        Ok(()) => Ok(EnvRecreateOnStart::Recreated),
+        Err(EngineError::RecreateGuard(guard)) if guard.original_in_place() => {
+            tracing::warn!(
+                service = %service_name,
+                container = %container_name,
+                error = %guard,
+                "Environment overrides were not applied; starting the existing container \
+                 unchanged and reporting why"
+            );
+            Ok(EnvRecreateOnStart::StartOriginalThenFail(
+                env_overrides_not_applied(service_name, container_name, &guard),
+            ))
+        }
+        Err(other) => Err(other),
+    }
+}
+
+/// The error returned after starting a service's original container when
+/// its environment overrides could not be applied: the guard refused to
+/// replace it (`guard` says why, and how to keep the data), or the
+/// replacement failed and was rolled back.
+pub fn env_overrides_not_applied(
+    service_name: &str,
+    container_name: &str,
+    guard: &recreate_guard::RecreateGuardError,
+) -> EngineError {
+    let what = if guard.is_refusal() {
+        "replacing the container was refused to keep its data"
+    } else {
+        "the replacement failed and the original was restored"
+    };
+    EngineError::EnvOverridesNotApplied {
+        service: service_name.to_string(),
+        container: container_name.to_string(),
+        reason: format!("{what}: {guard}"),
+    }
+}
+
 pub mod cluster_role;
 pub mod container_download;
 pub use temps_docker_util::upload as container_upload;
@@ -560,6 +657,83 @@ fn canonical_container_name(names: &[String]) -> Option<&str> {
         .iter()
         .map(|name| name.trim_start_matches('/'))
         .find(|name| !name.is_empty() && !name.contains('/'))
+}
+
+#[cfg(test)]
+mod env_recreate_tests {
+    use super::recreate_guard::{ManagedEngine, RecreateGuardError};
+    use super::*;
+
+    fn refused() -> EngineError {
+        RecreateGuardError::DataInContainerLayer {
+            engine: ManagedEngine::Redis,
+            service: "cache".to_string(),
+            container: "redis-cache".to_string(),
+            operation: "applying its environment overrides".to_string(),
+            data_dir: "/data".to_string(),
+        }
+        .into()
+    }
+
+    fn replacement_failed(original_in_place: bool) -> EngineError {
+        RecreateGuardError::ReplacementFailed {
+            engine: ManagedEngine::Redis,
+            service: "cache".to_string(),
+            container: "redis-cache".to_string(),
+            operation: "applying its environment overrides".to_string(),
+            reason: "container exited with code 1".to_string(),
+            rollback: String::new(),
+            original_in_place,
+        }
+        .into()
+    }
+
+    #[test]
+    fn stored_values_must_all_be_present() {
+        let stored = serde_json::json!({ "port": "6379", "password": "x", "empty": "" });
+        assert!(has_stored_values(&stored, &["port", "password"]));
+        assert!(!has_stored_values(&stored, &["port", "empty"]));
+        assert!(!has_stored_values(&stored, &["port", "missing"]));
+    }
+
+    /// `init` keeps the original on a refusal; `start` then starts it and
+    /// reports the overrides as not applied, with the guard's reason.
+    #[test]
+    fn refusal_keeps_the_original_but_is_reported_on_start() {
+        assert!(keep_original_when_untouched(Err(refused()), "cache", "redis-cache").is_ok());
+        match env_recreate_on_start(Err(refused()), "cache", "redis-cache") {
+            Ok(EnvRecreateOnStart::StartOriginalThenFail(error)) => {
+                let message = error.to_string();
+                assert!(message.contains("not applied"), "{message}");
+                assert!(message.contains("refused"), "{message}");
+                assert!(message.contains("not on any mount"), "{message}");
+            }
+            other => panic!("expected start-then-fail, got {other:?}"),
+        }
+        assert!(matches!(
+            env_recreate_on_start(Ok(()), "cache", "redis-cache"),
+            Ok(EnvRecreateOnStart::Recreated)
+        ));
+    }
+
+    /// A rolled-back replacement starts the original and then reports the
+    /// change as not applied; an incomplete rollback is returned as is.
+    #[test]
+    fn rolled_back_replacement_is_reported_after_starting_the_original() {
+        match env_recreate_on_start(Err(replacement_failed(true)), "cache", "redis-cache") {
+            Ok(EnvRecreateOnStart::StartOriginalThenFail(error)) => {
+                let message = error.to_string();
+                assert!(message.contains("redis-cache"), "{message}");
+                assert!(message.contains("not applied"), "{message}");
+                assert!(message.contains("exited with code 1"), "{message}");
+            }
+            other => panic!("expected start-then-fail, got {other:?}"),
+        }
+        assert!(matches!(
+            env_recreate_on_start(Err(replacement_failed(false)), "cache", "redis-cache"),
+            Err(EngineError::RecreateGuard(_))
+        ));
+    }
 }
 
 #[cfg(test)]
@@ -1157,6 +1331,19 @@ pub trait ExternalService: Send + Sync {
 
     /// Start the service
     async fn start(&self) -> Result<()>;
+
+    /// Start the service with its stored configuration loaded first, so the
+    /// start-time reconciliation of changed environment overrides knows the
+    /// desired specification. A freshly constructed instance (what the
+    /// manager builds for every start) has none until this or `init` loads
+    /// it, and `init` may create or replace the container.
+    ///
+    /// Loading must have no side effects: no container is created, stopped
+    /// or removed, nothing is generated and no port is probed. Engines that
+    /// reconcile overrides on start override this; the default starts as is.
+    async fn start_with_config(&self, _service_config: ServiceConfig) -> Result<()> {
+        self.start().await
+    }
 
     /// Stop the service
     async fn stop(&self) -> Result<()>;

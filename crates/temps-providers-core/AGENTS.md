@@ -76,5 +76,6 @@ and the `S3TestContainer` fixture.
 - `TestDatabase` tests in `readiness.rs` skip only on `is_container_runtime_unavailable`.
 - CI: `unit-a` runs the lib tests without the feature, `docker-providers` with it.
   `query::` tests run in `docker-deployments` instead, since that filter covers
-  every `temps-providers*` crate. `postgres-upgrades` and `docker-backups` select
-  nothing here. There are no integration binaries and no allow-list entry.
+  every `temps-providers*` crate. `docker-serial` selects nothing here. There are no integration binaries and no allow-list entry.
+  Every group but `unit-a` runs on `main`, and on a pull request only with the
+  `ci-integration` or `ci-full` label.

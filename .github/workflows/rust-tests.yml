@@ -73,18 +73,55 @@ jobs:
   # every output is empty and everything runs: a broken classifier costs
   # runner time, never coverage. Jobs skipped through `if:` report success, so
   # required checks still pass. Matrix jobs are the exception -- a skipped
-  # matrix is never expanded, so `Unit Tests (unit-a)` would never report --
-  # which is why unit-tests skips its steps instead.
+  # matrix is never expanded, so its checks would never report -- which is
+  # why the three required unit groups are jobs of their own, not a matrix.
+  #
+  # Runners are what a pull request waits for: GitHub runs a fixed number of
+  # jobs at once for the whole organisation, and one Rust pull request asks
+  # for more than that. Two rules follow, and both are measured in the pull
+  # request that introduced them:
+  #   - no job takes a runner only to report a verdict or to say there was
+  #     nothing to do (`check`, and the unit groups on a change without Rust);
+  #   - the suites no required check depends on (integration, E2E, scenarios,
+  #     upgrade, SDK acceptance) start after the required unit groups have
+  #     passed, so a push that is superseded or fails a unit test never
+  #     starts them, and the required checks of every open pull request get
+  #     runners first.
+  #
+  # Those suites do not run on a pull request unless it carries a label that
+  # asks for them. They were 18 of the 30 jobs of a Rust pull request, against
+  # 20 the organisation may run at once:
+  #   integration  `ci-integration`: integration-tests, mariadb-pitr-e2e,
+  #                sentry-sdk-acceptance
+  #   e2e          `ci-e2e`: e2e, e2e-ui, upgrade-test
+  #   scenarios    `ci-scenarios`: scenario-e2e
+  # `ci-full` asks for all three. Pushes to `main` and the merge queue run all
+  # of them whatever the labels, so a break a pull request did not test is
+  # found on the commit that lands: that run fails, GitHub notifies whoever
+  # merged, and the nightly release refuses a commit whose Rust Tests failed.
+  # A label only adds jobs; no required check reads these outputs.
+  #
+  # The labels are read from the API when `changes` runs, not from the event,
+  # so that re-running a run sees a label added since. ci-labels.yml does that
+  # re-run when one of these labels is added; this workflow does not listen
+  # for label events, so no other label can restart or cancel a run.
   # ---------------------------------------------------------------------------
   changes:
     name: Detect code changes
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      # Read the pull request's labels (see the note on labels above).
+      pull-requests: read
     outputs:
       code: ${{ steps.classify.outputs.code }}
       rust: ${{ steps.classify.outputs.rust }}
       web: ${{ steps.classify.outputs.web }}
       cli: ${{ steps.classify.outputs.cli }}
       console: ${{ steps.classify.outputs.console }}
+      integration: ${{ steps.classify.outputs.integration }}
+      e2e: ${{ steps.classify.outputs.e2e }}
+      scenarios: ${{ steps.classify.outputs.scenarios }}
       release: ${{ steps.classify.outputs.release }}
       tests: ${{ steps.affected.outputs.tests }}
       docker_tests: ${{ steps.affected.outputs.docker_tests }}
@@ -97,16 +134,32 @@ jobs:
           # the base branch tip, so HEAD^1..HEAD is exactly what the PR changes.
           fetch-depth: 2
 
+      # A failed read leaves no file, which the classifier takes as every
+      # suite asked for: a broken lookup costs runner time, never coverage.
+      - name: Read the labels that ask for more suites
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PULL_REQUEST: ${{ github.event.pull_request.number }}
+        run: |
+          gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PULL_REQUEST/labels" --jq '.[].name' \
+            > "$RUNNER_TEMP/labels.partial"
+          mv "$RUNNER_TEMP/labels.partial" "$RUNNER_TEMP/pull-request-labels"
+          echo "Labels on this pull request:"; cat "$RUNNER_TEMP/pull-request-labels"
+
       - name: Classify changed files
         id: classify
         shell: bash
         run: |
           if [[ "$GITHUB_EVENT_NAME" != "pull_request" ]]; then
             echo "Not a pull request ($GITHUB_EVENT_NAME); running every job."
-            printf '%s\n' code=true rust=true web=true cli=true console=true release=true >> "$GITHUB_OUTPUT"
+            printf '%s\n' code=true rust=true web=true cli=true console=true release=true \
+              integration=true e2e=true scenarios=true >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          python3 .github/scripts/classify-ci-changes.py --base HEAD^1 --head HEAD
+          python3 .github/scripts/classify-ci-changes.py --base HEAD^1 --head HEAD \
+            --labels-file "$RUNNER_TEMP/pull-request-labels"
           # A pull request compiles one binary: the debug build that comes
           # out of build-test-binaries. The musl release build and Compose
           # Security, the one suite that needs it, run in the merge queue and
@@ -239,7 +292,9 @@ jobs:
         run: python3 .github/scripts/test_release_select.py
 
       - name: Test CI change classification
-        run: python3 .github/scripts/test-classify-ci-changes.py
+        run: |
+          python3 .github/scripts/test-classify-ci-changes.py
+          python3 .github/scripts/test-ci-label-rerun.py
 
       - name: Test main binary reuse lookup
         run: python3 .github/scripts/test-find-reusable-binary.py
@@ -329,10 +384,14 @@ jobs:
     #
     # In the merge queue and on `main` (`release`) it compiles the musl
     # release binary.
+    #
+    # The reuse serves the console and CLI suites, so it only happens when a
+    # label asked for the one this change can reach.
     if: >-
       ${{ !cancelled() && (needs.changes.outputs.release != 'false'
       || (needs.changes.outputs.rust == 'false'
-      && (needs.changes.outputs.web != 'false' || needs.changes.outputs.cli != 'false'))) }}
+      && ((needs.changes.outputs.web != 'false' && needs.changes.outputs.e2e != 'false')
+      || (needs.changes.outputs.cli != 'false' && needs.changes.outputs.scenarios != 'false')))) }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -588,6 +647,11 @@ jobs:
   #   scenario-e2e  drives the CLI against the API: Rust or apps/temps-cli/
   #   upgrade-test, compose-security  the binary and the install path: Rust
   #
+  # Each of them also waits for the required unit groups and does not start
+  # when one failed: see the note on runners at the top of this file. On a
+  # change without Rust the unit groups are skipped, which is not a failure,
+  # so the console and CLI suites start as soon as the reused binary is there.
+  #
   # Each consumer takes the musl binary when build-binary produced one (main's
   # reused copy, or the release compile in the merge queue and on `main`),
   # and otherwise the debug binary from build-test-binaries. Neither binary carries this checkout's console --
@@ -595,11 +659,14 @@ jobs:
   # console is served from source unless this run compiled the release binary.
   e2e:
     name: E2E
-    needs: [changes, build-binary, build-test-binaries]
+    needs: [changes, build-binary, build-test-binaries, unit-a, unit-b, unit-integration]
     if: >-
       ${{ !cancelled()
       && (needs.build-binary.result == 'success' || needs.build-test-binaries.result == 'success')
-      && (needs.changes.outputs.rust != 'false' || needs.changes.outputs.web != 'false') }}
+      && needs.changes.outputs.e2e != 'false'
+      && (needs.changes.outputs.rust != 'false' || needs.changes.outputs.web != 'false')
+      && needs.unit-a.result != 'failure' && needs.unit-b.result != 'failure'
+      && needs.unit-integration.result != 'failure' }}
     uses: ./.github/workflows/e2e-tests.yml
     with:
       binary-artifact: ${{ needs.build-binary.result == 'success' && 'temps-binary-musl-fast' || 'temps-binary-debug' }}
@@ -620,11 +687,14 @@ jobs:
   # changes and drives the real API through the browser.
   e2e-ui:
     name: E2E UI
-    needs: [changes, build-binary, build-test-binaries]
+    needs: [changes, build-binary, build-test-binaries, unit-a, unit-b, unit-integration]
     if: >-
       ${{ !cancelled()
       && (needs.build-binary.result == 'success' || needs.build-test-binaries.result == 'success')
-      && needs.changes.outputs.console != 'false' }}
+      && needs.changes.outputs.e2e != 'false'
+      && needs.changes.outputs.console != 'false'
+      && needs.unit-a.result != 'failure' && needs.unit-b.result != 'failure'
+      && needs.unit-integration.result != 'failure' }}
     uses: ./.github/workflows/e2e-tests.yml
     with:
       binary-artifact: ${{ needs.build-binary.result == 'success' && 'temps-binary-musl-fast' || 'temps-binary-debug' }}
@@ -636,11 +706,14 @@ jobs:
   # CLI in isolated shards, including the dedicated multinode/mTLS topology.
   scenario-e2e:
     name: Scenario E2E
-    needs: [changes, build-binary, build-test-binaries]
+    needs: [changes, build-binary, build-test-binaries, unit-a, unit-b, unit-integration]
     if: >-
       ${{ !cancelled()
       && (needs.build-binary.result == 'success' || needs.build-test-binaries.result == 'success')
-      && (needs.changes.outputs.rust != 'false' || needs.changes.outputs.cli != 'false') }}
+      && needs.changes.outputs.scenarios != 'false'
+      && (needs.changes.outputs.rust != 'false' || needs.changes.outputs.cli != 'false')
+      && needs.unit-a.result != 'failure' && needs.unit-b.result != 'failure'
+      && needs.unit-integration.result != 'failure' }}
     uses: ./.github/workflows/apps-e2e-tests.yml
     with:
       binary-artifact: ${{ needs.build-binary.result == 'success' && 'temps-binary-musl-fast' || 'temps-binary-debug' }}
@@ -650,11 +723,14 @@ jobs:
   # and a backup-based rollback. Also runs nightly from its own file.
   upgrade-test:
     name: Upgrade
-    needs: [changes, build-binary, build-test-binaries]
+    needs: [changes, build-binary, build-test-binaries, unit-a, unit-b, unit-integration]
     if: >-
       ${{ !cancelled()
       && (needs.build-binary.result == 'success' || needs.build-test-binaries.result == 'success')
-      && needs.changes.outputs.rust != 'false' }}
+      && needs.changes.outputs.e2e != 'false'
+      && needs.changes.outputs.rust != 'false'
+      && needs.unit-a.result != 'failure' && needs.unit-b.result != 'failure'
+      && needs.unit-integration.result != 'failure' }}
     uses: ./.github/workflows/upgrade-tests.yml
     with:
       binary-artifact: ${{ needs.build-binary.result == 'success' && 'temps-binary-musl-fast' || 'temps-binary-debug' }}
@@ -709,32 +785,37 @@ jobs:
           COMPOSE_SECURITY_PREBUILT: "1"
         run: scripts/test-compose-security.sh
 
-  # `Cargo Check` is a required status check, but it no longer compiles
-  # anything. `cargo check --workspace --all-targets` compiled the whole
-  # workspace a third time to prove what two other jobs already prove:
+  # `Cargo Check` is a required status check, but it compiles nothing.
+  # `cargo check --workspace --all-targets` compiled the whole workspace a
+  # third time to prove what two other jobs already prove:
   # build-test-binaries builds every target with default features (a
   # superset of check), and clippy checks every target with all features and
   # also denies warnings. This job reports their verdict under the required
-  # name, so branch protection keeps meaning "the workspace compiles". Its
-  # one unique step, the agent service installer test, now runs in
-  # workflow-contracts.
+  # name, so branch protection keeps meaning "the workspace compiles".
+  #
+  # It only takes a runner to fail. When both jobs succeeded there is nothing
+  # to do, the job is skipped, and a skipped job satisfies a required check.
+  # As a job that always ran, it queued for a runner after the build -- up to
+  # 77 minutes, measured, while the pull request waited on a six-second
+  # step. A cancelled run does not skip it: its jobs report `cancelled`,
+  # which does not satisfy the check.
   check:
     name: Cargo Check
     needs: [changes, build-test-binaries, clippy]
-    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
+    if: >-
+      ${{ !cancelled() && needs.changes.outputs.rust != 'false'
+      && (needs.build-test-binaries.result != 'success' || needs.clippy.result != 'success') }}
     runs-on: ubuntu-latest
     steps:
-      - name: Require the workspace to compile with default and all features
+      - name: Report why the workspace did not compile
         env:
           BUILD_TEST_BINARIES: ${{ needs.build-test-binaries.result }}
           CLIPPY: ${{ needs.clippy.result }}
         run: |
           echo "Build Test Binaries (default features, all targets): $BUILD_TEST_BINARIES"
           echo "Clippy (all features, all targets): $CLIPPY"
-          if [[ "$BUILD_TEST_BINARIES" != success || "$CLIPPY" != success ]]; then
-            echo "::error::The workspace did not compile; see the Build Test Binaries and Clippy jobs."
-            exit 1
-          fi
+          echo "::error::The workspace did not compile; see the Build Test Binaries and Clippy jobs."
+          exit 1
 
   fmt:
     name: Formatting
@@ -869,6 +950,13 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v7.0.1
 
+      # The workflow engine templates' own tests. A step here rather than a
+      # job: it had a runner to itself for a one-minute run with the same
+      # trigger as this job. Before the installs below, so it keeps running on
+      # the runner's own Python, as it did.
+      - name: Test workflow engine templates (authenticated routes, persistent storage)
+        run: python3 -m unittest discover -s examples/workflow-engines -p test_templates.py -v
+
       - name: Install Bun
         uses: oven-sh/setup-bun@v2
         with:
@@ -900,17 +988,6 @@ jobs:
         run: python3 scripts/sdk_release.py build --all --kind pypi --output "$RUNNER_TEMP/sdk-python"
       - name: Test Go SDK races and package module
         run: python3 scripts/sdk_release.py build --all --kind go --output "$RUNNER_TEMP/sdk-go"
-
-  workflow-engine-templates:
-    name: Workflow engine templates
-    needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v7.0.1
-      - name: Test authenticated routes and persistent storage
-        run: python3 -m unittest discover -s examples/workflow-engines -p test_templates.py -v
 
   openapi-canonical:
     name: OpenAPI Spec Format
@@ -984,7 +1061,8 @@ jobs:
   # Build every test binary exactly once, archive it, share across all
   # downstream test jobs.
   # ---------------------------------------------------------------------------
-  # Two archives, not one: `cargo nextest archive --workspace` unifies
+  # Two builds, not one (the default one is then packed into an archive per
+  # reader, see its step): `cargo nextest archive --workspace` unifies
   # features the same way for every crate in a given invocation, so as long
   # as every consumer of an archive selects tests via `-E 'package(...)'`
   # (not `-p`, which nextest rejects alongside --archive-file anyway) against
@@ -1021,9 +1099,21 @@ jobs:
         # checkout and toolchain installs below do not need the space. The
         # cache restore does, so it waits for the marker this writes. This
         # job runs no containers, so there are no images to prune.
+        #
+        # Nothing is deleted on a runner that already has room: the restore,
+        # the build and the archives take about 50 GiB (measured: 37 for the
+        # restore), the runners seen lately have about 100 free of 145, and the
+        # deletion kept the restore waiting 1.3 minutes at the median and 6.3
+        # at worst. The disk guard below still stops a restore that runs out.
         run: |
-          nohup sh -c 'sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL; touch "$RUNNER_TEMP/disk-freed"' \
-            > /dev/null 2>&1 &
+          free_gib=$(df -BG --output=avail / | tail -n 1 | tr -dc '0-9')
+          if [ "${free_gib:-0}" -ge 70 ]; then
+            echo "${free_gib} GiB free: enough for this job, nothing deleted."
+            touch "$RUNNER_TEMP/disk-freed"
+          else
+            nohup sh -c 'sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL; touch "$RUNNER_TEMP/disk-freed"' \
+              > /dev/null 2>&1 &
+          fi
 
       - name: Checkout code
         uses: actions/checkout@v7.0.1
@@ -1118,23 +1208,46 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
 
       - name: Archive default-feature test binaries
-        # Used by unit-tests (both groups) and the docker-deployments
-        # integration group -- none of them need temps-providers/temps-backup's
+        # Used by the unit groups and the integration groups that need no
         # docker-tests feature.
         # `cargo test --no-run` first, for the JSON list of every unit and
-        # whether it was rebuilt (verify and prune below read it); the archive
-        # then runs the same build, all fresh, and packs it.
+        # whether it was rebuilt (verify and prune below read it); each archive
+        # then runs the same build, all fresh, and packs part of it.
+        #
+        # One archive per reader, not one for everybody: the single archive
+        # was 4.7 GB and held 266 binaries, of which a unit group runs about
+        # 50. Each required unit job downloaded and unpacked all of it, which
+        # took from two minutes to twelve depending on where its runner was.
+        # ci_test_coverage.py writes each archive's filterset from the
+        # filtersets of the groups that read it, so a binary a group can
+        # select is always in the archive that group downloads.
+        #
+        # Only suites a label asks for read the `default` archive (2.1 GB), so
+        # it is packed when the integration suite runs.
         run: |
           cargo test --no-run --workspace --all-targets --message-format=json-render-diagnostics \
             > cargo-messages-default.json
-          cargo nextest archive --workspace --all-targets --archive-file test-binaries-default.tar.zst
+          archives=(unit-a unit-b unit-integration)
+          if [[ "$INTEGRATION_SUITE" != false ]]; then archives+=(default); fi
+          for archive in "${archives[@]}"; do
+            also=()
+            # scripts/sentry-acceptance.sh runs this crate from the default archive.
+            if [[ "$archive" == default ]]; then also=(--also 'package(=temps-error-tracking)'); fi
+            binaries=$(python3 scripts/ci_test_coverage.py --archive-filterset "$archive" "${also[@]}")
+            cargo nextest archive --workspace --all-targets -E "$binaries" \
+              --archive-file "test-binaries-$archive.tar.zst"
+          done
+          ls -l test-binaries-*.tar.zst
         env:
           CARGO_INCREMENTAL: 0
+          INTEGRATION_SUITE: ${{ needs.changes.outputs.integration }}
 
       # The archive above builds every target, the `temps` binary included,
       # with the feature set the whole workspace resolves to. Building it on
       # its own (`cargo build -p temps-cli`) resolves different features for
       # shared dependencies and recompiled them: 12 extra minutes, measured.
+      # Always collected and started once, so a binary that cannot start
+      # fails the build; uploaded for its readers, the E2E and scenario suites.
       - name: Collect debug temps binary
         run: |
           mkdir -p ci-prebuilt
@@ -1142,6 +1255,7 @@ jobs:
           ci-prebuilt/temps --version
 
       - name: Upload debug temps binary
+        if: needs.changes.outputs.e2e != 'false' || needs.changes.outputs.scenarios != 'false'
         uses: actions/upload-artifact@v7
         with:
           name: temps-binary-debug
@@ -1149,13 +1263,14 @@ jobs:
           retention-days: 1
 
       - name: Archive docker-tests test binaries
-        # Used by docker-providers/docker-backups/postgres-upgrades and
+        # Used by docker-providers/docker-serial and
         # mariadb-pitr-e2e. `docker-tests` adds no optional deps on any of
         # these crates, so this only recompiles temps-providers, its engine
         # crates and temps-backup themselves on top of the previous step's already-built dependency
         # graph, not the whole workspace again. Still ~5 minutes, so it is
-        # skipped when the change cannot reach either crate.
-        if: needs.changes.outputs.docker_tests != 'false'
+        # skipped when the change cannot reach either crate, and when no label
+        # asked for the suite that reads it.
+        if: needs.changes.outputs.docker_tests != 'false' && needs.changes.outputs.integration != 'false'
         run: |
           cargo test --no-run --package 'temps-providers*' --package temps-backup --all-targets \
             --features temps-providers/docker-tests,temps-backup/docker-tests \
@@ -1195,16 +1310,45 @@ jobs:
             ~/.cargo/git/db
           key: test-target-v1-${{ runner.os }}-${{ steps.cache-key.outputs.os }}-${{ steps.cache-key.outputs.rustc }}-${{ steps.cache-key.outputs.lock }}-${{ github.sha }}
 
+      - name: Upload the unit-a archive
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-binaries-unit-a
+          path: test-binaries-unit-a.tar.zst
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+      - name: Upload the unit-b archive
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-binaries-unit-b
+          path: test-binaries-unit-b.tar.zst
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+      - name: Upload the unit-integration archive
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-binaries-unit-integration
+          path: test-binaries-unit-integration.tar.zst
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
       - name: Upload default-feature archive
+        if: needs.changes.outputs.integration != 'false'
         uses: actions/upload-artifact@v7
         with:
           name: test-binaries-default
           path: test-binaries-default.tar.zst
+          if-no-files-found: error
           compression-level: 0
           retention-days: 1
 
       - name: Upload docker-tests archive
-        if: needs.changes.outputs.docker_tests != 'false'
+        if: needs.changes.outputs.docker_tests != 'false' && needs.changes.outputs.integration != 'false'
         uses: actions/upload-artifact@v7
         with:
           name: test-binaries-docker-tests
@@ -1215,160 +1359,105 @@ jobs:
   # ---------------------------------------------------------------------------
   # Phase 1: Unit tests (fast, no Docker containers needed)
   # ---------------------------------------------------------------------------
-  # Runs all workspace tests WITHOUT the docker-tests feature. Both groups
-  # only download the archive and run it -- no compilation happens here.
+  # Runs all workspace tests WITHOUT the docker-tests feature. The groups only
+  # download the archive and run it -- no compilation happens here.
   #
-  # These three checks are required by branch protection, and a matrix job
-  # skipped through `if:` is never expanded, so `Unit Tests (unit-a)` would
-  # never report and a PR without Rust changes could not merge. On such a PR
-  # (`rust == 'false'`) the job therefore still runs once per group, but every
-  # step is skipped. Otherwise it runs exactly as before: only after
-  # build-test-binaries succeeds.
-  unit-tests:
-    name: "Unit Tests (${{ matrix.group }})"
+  # These three checks are required by branch protection. They are three jobs
+  # and not one matrix because a matrix skipped through `if:` is never
+  # expanded: `Unit Tests (unit-a)` would never report and a pull request
+  # without Rust changes could not merge. As a matrix the job therefore had
+  # to run once per group on such a pull request, with every step skipped,
+  # and each of those three runners was queued for like any other -- for an
+  # hour, measured, on a pull request that changed no Rust. As plain jobs they
+  # are skipped (`rust == 'false'`), which reports each check as passing
+  # without a runner.
+  #
+  # The steps are written once, under `unit-a`, and shared through a YAML
+  # anchor. The group, its nextest filterset and the archive it reads are the
+  # job's `env`; scripts/ci_test_coverage.py reads the selections from there.
+  unit-a:
+    name: Unit Tests (unit-a)
     runs-on: ubuntu-latest
     needs: [changes, build-test-binaries]
-    if: ${{ !cancelled() && (needs.build-test-binaries.result == 'success' || needs.changes.outputs.rust == 'false') }}
-    permissions:
+    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
+    permissions: &unit-test-permissions
       contents: read
       # Read the learned-serial artifact (nextest-apply-learned-serial.sh).
       actions: read
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - group: unit-a
-            # kind(=lib): the old `--lib` flag excluded tests/*.rs integration
-            # test files. Some of those files (e.g. temps-providers' Docker
-            # integration tests) were never run by ANY CI job and aren't
-            # necessarily green -- switching the shared archive to
-            # --all-targets pulled them in by accident once (see PR
-            # discussion), so every group that used to pass --lib keeps that
-            # exact scope here via kind(=lib) instead.
-            #
-            # The temps-external-plugins filter keeps the actor token tests,
-            # which moved there from temps-core. No group runs the rest of
-            # that crate.
-            filter: >-
-              ((package(temps-providers*) and not test(/^query::/)) or package(temps-presets) or
-              package(temps-auth) or package(temps-core) or package(temps-workflows-sdk) or package(libsqlite3-sys) or
-              package(temps-monitoring) or package(temps-kv) or
-              package(temps-analytics-funnels) or package(temps-webhooks) or
-              package(temps-infra) or package(temps-captcha-wasm) or
-              package(temps-geo) or package(temps-environments) or
-              package(temps-audit) or package(temps-analytics-performance) or
-              package(temps-shield) or package(temps-ai) or
-              package(temps-agent-core) or package(temps-ai-cli) or
-              package(temps-service-protocol) or
-              package(temps-agents-mcp-proxy) or package(temps-ai-api-tools) or
-              package(temps-ai-gateway) or package(temps-alarms) or
-              package(temps-analytics-backend) or package(temps-authz) or
-              package(temps-clickhouse) or package(temps-cloud) or
-              package(temps-cloud-client) or package(temps-config-handlers) or
-              package(temps-credential-checks) or package(temps-edge) or
-              package(temps-edge-rules) or package(temps-email-tracking) or
-              package(temps-file-store) or package(temps-flags) or package(temps-service-access) or package(temps-service-access-runtime) or
-              package(temps-surveys) or
-              package(temps-log-aggregator) or package(temps-mcp-server) or
-              package(temps-memory) or package(temps-observability) or
-              package(temps-product-telemetry) or package(temps-project-groups) or
-              package(temps-revenue) or package(temps-signatures) or
-              package(temps-teams) or package(temps-plugin-protocol))
-              and kind(=lib)
-          - group: unit-b
-            # `not (temps-git and *_real_api)`: those tests call the live
-            # github.com / gitlab.com REST APIs unauthenticated, so they share
-            # a per-IP rate limit with every other job on the runner fleet.
-            # They only tolerate `RateLimitExceeded`, but a throttled provider
-            # answers with a body the parser can't decode, which surfaces as
-            # `ApiError("Failed to parse tree: error decoding response body")`
-            # and panics -- turning third-party availability into a red build
-            # on PRs that never touched temps-git. Same reasoning as
-            # temps-auth::oidc_discovery_live, which no group runs. They still
-            # run (and still assert strictly) with `cargo test -p temps-git`.
-            #
-            # `not (temps-vm-agent and a_cursor_...)`: fails on Linux because of a
-            # real bug, not the test. A log cursor names a file by inode alone,
-            # rotation frees an inode and ext4 reuses it at once, so a cursor for a
-            # rotated-out file matches the wrong file and the gap is not reported.
-            # The fix changes the agent's cursor format. Remove this line with it.
-            filter: >-
-              (package(temps-proxy) or package(temps-error-tracking) or
-              package(temps-git) or package(temps-screenshots) or
-              package(temps-routes) or package(temps-entities) or
-              package(temps-cli) or package(temps-status-page) or
-              package(temps-uptime-probe) or
-              package(temps-import) or package(temps-queue) or
-              package(temps-analytics-session-replay) or
-              package(temps-dns) or package(temps-email) or
-              package(temps-analytics) or package(temps-analytics-events) or
-              package(temps-otel) or package(temps-ai-agent-cli) or
-              package(temps-ai-chat) or package(temps-cloud-protocol) or
-              package(temps-docker-capture) or package(temps-external-plugins) or
-              package(temps-git-credential) or package(temps-import-caprover) or
-              package(temps-import-coolify) or package(temps-import-dokploy) or
-              package(temps-import-kamal) or package(temps-import-kubernetes) or
-              package(temps-import-portainer) or package(temps-import-types) or
-              package(temps-ingress) or package(temps-connector-pins) or
-              package(temps-netpol-ebpf-common) or
-              package(temps-netpol-probe) or package(temps-network-policy) or
-              package(temps-node-dns) or package(temps-plugin-sdk) or
-              package(temps-pty-agent) or package(temps-sandbox) or
-              package(temps-vm-agent) or package(temps-wireguard) or
-              package(temps-workload) or package(temps-workload-activator) or
-              package(temps-workload-docker) or package(temps-workload-egress) or
-              package(temps-workload-env) or
-              package(temps-workload-ingress) or package(temps-workload-netpol) or
-              package(temps-workload-node) or package(temps-workload-plane) or
-              package(temps-workload-volumes)) and kind(=lib)
-              and not (package(temps-git) and test(/_real_api$/))
-              and not (package(temps-vm-agent) and test(a_cursor_whose_file_was_rotated_out))
-          - group: unit-integration
-            # The kind(=test) counterpart to the two groups above, plus the
-            # test modules inside binaries and examples: everything that is
-            # not a library test and does not need a Docker build or a
-            # container per test.
-            #
-            # scripts/ci_test_coverage.py fails CI when a test binary is in no
-            # group here and not in scripts/ci-test-coverage-allowlist.toml,
-            # which also says why each excluded binary cannot run here (live
-            # services, KVM, privileged firewall changes).
-            filter: >-
-              ((package(temps-ai-gateway) or package(temps-auth) or
-              package(temps-authz) or package(temps-cli) or
-              package(temps-cloud-client) or package(temps-core) or
-              package(temps-dns) or package(temps-edge-rules) or
-              package(temps-external-plugins) or package(temps-git-credential) or
-              package(temps-memory) or package(temps-monitoring) or
-              package(temps-node-dns) or package(temps-pty-agent) or
-              package(temps-revenue) or package(temps-sandbox) or
-              package(temps-screenshots) or package(temps-shield) or
-              package(temps-workload-ingress) or
-              (package(temps-metrics) and binary(postgres_checkpoint_stats_integration)) or
-              (package(temps-observability) and binary(merge_integration)) or
-              (package(temps-presets) and (binary(preset_scenarios) or binary(starters))) or
-              (package(temps-proxy) and binary(ingress_no_alloc)))
-              and kind(=test)
-              and not binary(oidc_discovery_live)
-              and not binary(cloud_query_proxy_live_test)
-              and not binary(dns_registry_test))
-              or (kind(=bin) and (package(temps-example-plugin) or
-              package(temps-git-credential) or package(temps-google-indexing-plugin) or
-              package(temps-indexnow-plugin) or package(temps-lighthouse-plugin) or
-              package(temps-preview-gateway) or package(temps-pty-agent) or package(temps-vm-agent)))
-              or (kind(=example) and package(temps-plugin-sdk))
-
-    steps:
-      - name: Skip when no Rust input changed
-        if: needs.changes.outputs.rust == 'false'
-        run: echo "No Rust input changed; nothing for ${{ matrix.group }} to test."
+    env:
+      NEXTEST_GROUP: unit-a
+      NEXTEST_ARCHIVE: unit-a
+      # kind(=lib): the old `--lib` flag excluded tests/*.rs integration
+      # test files. Some of those files (e.g. temps-providers' Docker
+      # integration tests) were never run by ANY CI job and aren't
+      # necessarily green -- switching the shared archive to
+      # --all-targets pulled them in by accident once (see PR
+      # discussion), so every group that used to pass --lib keeps that
+      # exact scope here via kind(=lib) instead.
+      #
+      # The temps-external-plugins filter keeps the actor token tests,
+      # which moved there from temps-core. No group runs the rest of
+      # that crate.
+      NEXTEST_FILTER: >-
+        ((package(temps-providers*) and not test(/^query::/)) or package(temps-presets) or
+        package(temps-core) or package(temps-workflows-sdk) or package(libsqlite3-sys) or
+        package(temps-monitoring) or package(temps-kv) or
+        package(temps-analytics-funnels) or package(temps-webhooks) or
+        package(temps-infra) or package(temps-captcha-wasm) or
+        package(temps-geo) or package(temps-environments) or
+        package(temps-audit) or package(temps-analytics-performance) or
+        package(temps-shield) or package(temps-ai) or
+        package(temps-agent-core) or package(temps-ai-cli) or
+        package(temps-service-protocol) or
+        package(temps-agents-mcp-proxy) or package(temps-ai-api-tools) or
+        package(temps-alarms) or
+        package(temps-analytics-backend) or package(temps-authz) or
+        package(temps-clickhouse) or package(temps-cloud) or
+        package(temps-cloud-client) or package(temps-config-handlers) or
+        package(temps-credential-checks) or package(temps-edge) or
+        package(temps-edge-rules) or package(temps-email-tracking) or
+        package(temps-file-store) or package(temps-flags) or package(temps-service-access) or package(temps-service-access-runtime) or
+        package(temps-surveys) or
+        package(temps-log-aggregator) or package(temps-mcp-server) or
+        package(temps-memory) or package(temps-observability) or
+        package(temps-product-telemetry) or
+        package(temps-revenue) or package(temps-signatures) or
+        package(temps-teams) or package(temps-plugin-protocol))
+        and kind(=lib)
+    steps: &unit-test-steps
+      # These checks are required, and the build they test is not: without
+      # this step a failed build would leave the group skipped, which GitHub
+      # counts as passing.
+      - name: Require the test binaries
+        env:
+          BUILD_TEST_BINARIES: ${{ needs.build-test-binaries.result }}
+        run: |
+          if [[ "$BUILD_TEST_BINARIES" != success ]]; then
+            echo "::error::Build Test Binaries did not succeed ($BUILD_TEST_BINARIES), so there are no tests to run. See that job."
+            exit 1
+          fi
 
       - name: Free up disk space
-        if: needs.changes.outputs.rust != 'false'
+        # The directories go in the background: deleting them takes about two
+        # minutes of a required check, and nothing needs the space before the
+        # test archive is downloaded, which waits for the marker this writes.
+        # The image prune stays in the foreground, so it cannot remove the
+        # TimescaleDB image the next steps pull.
+        #
+        # Nothing is deleted on a runner that already has room: a group
+        # unpacks its test binaries (21 GiB at most) and pulls one database
+        # image, and the runners seen lately start with 97 GiB free of 145.
         run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
-          sudo docker image prune --all --force
-          sudo apt-get clean
+          free_gib=$(df -BG --output=avail / | tail -n 1 | tr -dc '0-9')
+          if [ "${free_gib:-0}" -ge 50 ]; then
+            echo "${free_gib} GiB free: enough for this job, nothing deleted."
+            touch "$RUNNER_TEMP/disk-freed"
+          else
+            nohup sh -c 'sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL; touch "$RUNNER_TEMP/disk-freed"' \
+              > /dev/null 2>&1 &
+            sudo docker image prune --all --force
+            sudo apt-get clean
+          fi
           df -h /
 
       # A pull in this job has failed with "no space left on device" on a
@@ -1376,7 +1465,6 @@ jobs:
       # test binaries do not explain that. The samples show how free space
       # moves during the run, including anything removed before it ends.
       - name: Start disk usage samples
-        if: needs.changes.outputs.rust != 'false'
         run: |
           (
             while :; do
@@ -1404,7 +1492,6 @@ jobs:
       # separate processes hitting one shared instance (see
       # run_migrations_with_retry's deadlock-retry logic in test_utils.rs).
       - name: Start TimescaleDB (background workers disabled)
-        if: needs.changes.outputs.rust != 'false'
         run: |
           docker run -d --name timescaledb \
             -e POSTGRES_DB=test_db \
@@ -1416,40 +1503,36 @@ jobs:
             postgres -c timescaledb.max_background_workers=0 -c max_connections=400
 
       - name: Checkout code
-        if: needs.changes.outputs.rust != 'false'
         uses: actions/checkout@v7.0.1
 
       - name: Install Rust toolchain
-        if: needs.changes.outputs.rust != 'false'
         uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable branch; version pinned below
         with:
           # Keep in sync with rust-toolchain.toml.
           toolchain: 1.99.1
 
       - name: Install cargo-nextest
-        if: needs.changes.outputs.rust != 'false'
         uses: taiki-e/install-action@nextest
 
+      - name: Wait for the freed disk space
+        run: timeout 600 sh -c 'until [ -f "$RUNNER_TEMP/disk-freed" ]; do sleep 2; done'; df -h /
+
       - name: Download test binaries
-        if: needs.changes.outputs.rust != 'false'
         uses: actions/download-artifact@v8
         with:
-          name: test-binaries-default
+          name: test-binaries-${{ env.NEXTEST_ARCHIVE }}
 
       - name: Verify TimescaleDB is ready
-        if: needs.changes.outputs.rust != 'false'
         run: |
           timeout 60 bash -c 'until docker exec timescaledb pg_isready -U test_user -d test_db; do sleep 1; done'
           echo "TimescaleDB is ready"
 
       - name: Serialise the tests CI has seen flake
-        if: needs.changes.outputs.rust != 'false'
         env:
           GH_TOKEN: ${{ github.token }}
         run: .github/scripts/nextest-apply-learned-serial.sh
 
       - name: Run unit tests
-        if: needs.changes.outputs.rust != 'false'
         env:
           RUST_BACKTRACE: 1
           TEMPS_TEST_DATABASE_URL: postgresql://test_user:test_password@localhost:5432/test_db
@@ -1467,11 +1550,11 @@ jobs:
         # twice and writes the JUnit report the next two steps read.
         run: >-
           cargo nextest run --profile ci --no-tests=pass
-          --archive-file test-binaries-default.tar.zst --workspace-remap .
-          -E '(${{ matrix.filter }}) and (${{ needs.changes.outputs.tests || 'all()' }})'
+          --archive-file test-binaries-${{ env.NEXTEST_ARCHIVE }}.tar.zst --workspace-remap .
+          -E '(${{ env.NEXTEST_FILTER }}) and (${{ needs.changes.outputs.tests || 'all()' }})'
 
       - name: Report disk usage
-        if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
+        if: ${{ !cancelled() && needs.build-test-binaries.result == 'success' }}
         continue-on-error: true
         run: |
           set +e
@@ -1484,44 +1567,162 @@ jobs:
           sudo du -xsh /var/lib/docker /tmp "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
 
       - name: Report flaky tests
-        if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
+        if: ${{ !cancelled() && needs.build-test-binaries.result == 'success' }}
         # nextest writes it under target/nextest/ci/ of the remapped
         # workspace; found rather than assumed, and copied to one fixed path
         # for the upload.
         run: |
           junit=$(find . -path '*/nextest/ci/junit.xml' -print -quit)
           if [[ -n "$junit" ]]; then cp "$junit" nextest-junit.xml; fi
-          python3 .github/scripts/nextest-flaky.py report --group "${{ matrix.group }}" nextest-junit.xml
+          python3 .github/scripts/nextest-flaky.py report --group "${{ env.NEXTEST_GROUP }}" nextest-junit.xml
 
       - name: Upload JUnit report
-        if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
+        if: ${{ !cancelled() && needs.build-test-binaries.result == 'success' }}
         uses: actions/upload-artifact@v7
         with:
-          name: nextest-junit-${{ matrix.group }}
+          name: nextest-junit-${{ env.NEXTEST_GROUP }}
           path: nextest-junit.xml
           if-no-files-found: ignore
           retention-days: 14
 
+  unit-b:
+    name: Unit Tests (unit-b)
+    runs-on: ubuntu-latest
+    needs: [changes, build-test-binaries]
+    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
+    permissions: *unit-test-permissions
+    env:
+      NEXTEST_GROUP: unit-b
+      NEXTEST_ARCHIVE: unit-b
+      # `not (temps-git and *_real_api)`: those tests call the live
+      # github.com / gitlab.com REST APIs unauthenticated, so they share
+      # a per-IP rate limit with every other job on the runner fleet.
+      # They only tolerate `RateLimitExceeded`, but a throttled provider
+      # answers with a body the parser can't decode, which surfaces as
+      # `ApiError("Failed to parse tree: error decoding response body")`
+      # and panics -- turning third-party availability into a red build
+      # on PRs that never touched temps-git. Same reasoning as
+      # temps-auth::oidc_discovery_live, which no group runs. They still
+      # run (and still assert strictly) with `cargo test -p temps-git`.
+      #
+      # `not (temps-vm-agent and a_cursor_...)`: fails on Linux because of a
+      # real bug, not the test. A log cursor names a file by inode alone,
+      # rotation frees an inode and ext4 reuses it at once, so a cursor for a
+      # rotated-out file matches the wrong file and the gap is not reported.
+      # The fix changes the agent's cursor format. Remove this line with it.
+      NEXTEST_FILTER: >-
+        (package(temps-proxy) or package(temps-error-tracking) or
+        package(temps-git) or package(temps-screenshots) or
+        package(temps-routes) or package(temps-entities) or
+        package(temps-cli) or
+        package(temps-uptime-probe) or
+        package(temps-import) or package(temps-queue) or
+        package(temps-analytics-session-replay) or
+        package(temps-dns) or
+        package(temps-analytics-events) or
+        package(temps-otel) or package(temps-ai-agent-cli) or
+        package(temps-ai-chat) or package(temps-cloud-protocol) or
+        package(temps-docker-capture) or package(temps-external-plugins) or
+        package(temps-git-credential) or package(temps-import-caprover) or
+        package(temps-import-coolify) or package(temps-import-dokploy) or
+        package(temps-import-kamal) or package(temps-import-kubernetes) or
+        package(temps-import-portainer) or package(temps-import-types) or
+        package(temps-ingress) or package(temps-connector-pins) or
+        package(temps-netpol-ebpf-common) or
+        package(temps-netpol-probe) or package(temps-network-policy) or
+        package(temps-node-dns) or package(temps-plugin-sdk) or
+        package(temps-pty-agent) or package(temps-sandbox) or
+        package(temps-vm-agent) or package(temps-wireguard) or
+        package(temps-workload) or package(temps-workload-activator) or
+        package(temps-workload-docker) or package(temps-workload-egress) or
+        package(temps-workload-env) or
+        package(temps-workload-ingress) or package(temps-workload-netpol) or
+        package(temps-workload-node) or package(temps-workload-plane) or
+        package(temps-workload-volumes)) and kind(=lib)
+        and not (package(temps-git) and test(/_real_api$/))
+        and not (package(temps-vm-agent) and test(a_cursor_whose_file_was_rotated_out))
+    steps: *unit-test-steps
+
+  unit-integration:
+    name: Unit Tests (unit-integration)
+    runs-on: ubuntu-latest
+    needs: [changes, build-test-binaries]
+    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
+    permissions: *unit-test-permissions
+    env:
+      NEXTEST_GROUP: unit-integration
+      NEXTEST_ARCHIVE: unit-integration
+      # The kind(=test) counterpart to the two groups above, plus the
+      # test modules inside binaries and examples: everything that is
+      # not a library test and does not need a Docker build or a
+      # container per test.
+      #
+      # scripts/ci_test_coverage.py fails CI when a test binary is in no
+      # group here and not in scripts/ci-test-coverage-allowlist.toml,
+      # which also says why each excluded binary cannot run here (live
+      # services, KVM, privileged firewall changes).
+      #
+      # The last clause is library tests, moved here from the two groups
+      # above to even the three out: this group took 1 minute of test time
+      # against their 8 and 9, and a pull request waits for the slowest of
+      # the three. Measured per package from the groups' JUnit reports: the
+      # six packages are about a third of each of the other groups' time.
+      NEXTEST_FILTER: >-
+        ((package(temps-ai-gateway) or package(temps-auth) or
+        package(temps-authz) or package(temps-cli) or
+        package(temps-cloud-client) or package(temps-core) or
+        package(temps-dns) or package(temps-edge-rules) or
+        package(temps-external-plugins) or package(temps-git-credential) or
+        package(temps-memory) or package(temps-monitoring) or
+        package(temps-node-dns) or package(temps-pty-agent) or
+        package(temps-revenue) or package(temps-sandbox) or
+        package(temps-screenshots) or package(temps-shield) or
+        package(temps-workload-ingress) or
+        (package(temps-metrics) and binary(postgres_checkpoint_stats_integration)) or
+        (package(temps-observability) and binary(merge_integration)) or
+        (package(temps-presets) and (binary(preset_scenarios) or binary(starters))) or
+        (package(temps-proxy) and binary(ingress_no_alloc)))
+        and kind(=test)
+        and not binary(oidc_discovery_live)
+        and not binary(cloud_query_proxy_live_test)
+        and not binary(dns_registry_test))
+        or (kind(=bin) and (package(temps-example-plugin) or
+        package(temps-git-credential) or package(temps-google-indexing-plugin) or
+        package(temps-indexnow-plugin) or package(temps-lighthouse-plugin) or
+        package(temps-preview-gateway) or package(temps-pty-agent) or package(temps-vm-agent)))
+        or (kind(=example) and package(temps-plugin-sdk))
+        or (kind(=lib) and (package(temps-auth) or package(temps-ai-gateway) or
+        package(temps-project-groups) or package(temps-analytics) or
+        package(temps-email) or package(temps-status-page)))
+    steps: *unit-test-steps
+
   # ---------------------------------------------------------------------------
   # Phase 2: Integration tests (Docker + Database required)
   # ---------------------------------------------------------------------------
-  # Runs tests that need Docker daemon and/or a real database. Runs
-  # alongside unit-tests (both only need build-test-binaries), not after it --
-  # nothing here depends on unit-tests' result anymore since a compile
-  # failure would already fail build-test-binaries before either starts.
+  # Runs tests that need Docker daemon and/or a real database. Nothing here
+  # uses what the unit groups produce; it starts after them so that the
+  # required checks get runners first (see `if:` below).
   integration-tests:
     name: "Integration Tests (${{ matrix.group }})"
     runs-on: ubuntu-latest
-    needs: [changes, build-test-binaries]
+    needs: [changes, build-test-binaries, unit-a, unit-b, unit-integration]
     # Not the implicit success(): a failed `changes` must still run these,
     # with every output empty, which reads as "test everything".
-    if: ${{ !cancelled() && needs.build-test-binaries.result == 'success' }}
+    #
+    # After the required unit groups, and not at all when one of them failed:
+    # none of these checks is required, and together they take two thirds of
+    # a pull request's runner time (see the note on runners at the top).
+    if: >-
+      ${{ !cancelled() && needs.build-test-binaries.result == 'success'
+      && needs.changes.outputs.integration != 'false'
+      && needs.unit-a.result != 'failure' && needs.unit-b.result != 'failure'
+      && needs.unit-integration.result != 'failure' }}
     permissions:
       contents: read
       # Read the learned-serial artifact (nextest-apply-learned-serial.sh).
       actions: read
-    # 90 min headroom for the postgres-upgrades group, which can spike past
-    # 45 min when pg17/pg18 image pulls land on a cold runner and several
+    # 90 min headroom for the upgrade tests in docker-serial, which can spike
+    # past 45 min when pg17/pg18 image pulls land on a cold runner and several
     # orchestrator tests recover serially. Other groups still finish well
     # under that — the timeout only kicks in for true outliers.
     timeout-minutes: 90
@@ -1531,9 +1732,8 @@ jobs:
         include:
           - group: docker-providers
             # temps-providers and its engine crates with Docker tests enabled.
-            # NOTE: orchestrator_* tests run in a dedicated `postgres-upgrades`
-            # group, and *_backup_and_restore_to_s3 tests in a dedicated
-            # `docker-backups` group (both serial, long-running, container-heavy).
+            # NOTE: orchestrator_* and *_backup_and_restore_to_s3 tests run in
+            # the `docker-serial` group (serial, long-running, container-heavy).
             # Skip them here so this group stays fast.
             # Two at a time. This group ran at 1 because its tests raced each
             # other in the one shared database (40P01 deadlocks, background-
@@ -1550,19 +1750,30 @@ jobs:
             test_threads: "2"
             # Creates Redis services from the default image.
             redis_image: true
-          - group: docker-backups
+          - group: docker-serial
+            # The two suites that must not share Docker with anything, one test
+            # at a time (--test-threads=1). They had a runner each
+            # (`docker-backups`, `postgres-upgrades`) for 2.5 and 1.6 minutes of
+            # tests, measured with every test selected, on top of 3 minutes of
+            # setup apiece; they are serial either way, so one runner runs both.
+            #
             # Heavyweight S3 backup/restore integration tests
             # (test_{mongodb,postgres,redis,s3}_backup_and_restore_to_s3). Each
             # spins up an S3-compatible container plus a service container and streams a
             # real wal-g/mongodump backup, so running them in parallel saturates
             # Docker and races for host ports (`port is already allocated`),
-            # causing 300s hangs. --test-threads=1 guarantees serial execution.
+            # causing 300s hangs.
+            #
+            # PostgreSQL major-version upgrade orchestrator integration tests
+            # (orchestrator_*). Each test pulls pg17 + pg18 images and runs a
+            # real dump/restore, so they must not contend for Docker.
             archive: docker-tests
             #
             # temps-backup's docker-tests-gated tests that mariadb-pitr-e2e
             # does not run are here for the same reason.
             filter: >-
-              (package(temps-providers*) and kind(=lib) and test(backup_and_restore_to_s3)) or
+              (package(temps-providers*) and kind(=lib) and
+               (test(backup_and_restore_to_s3) or test(orchestrator_))) or
               (package(temps-backup) and (binary(workload_job_proof) or
                (kind(=lib) and (test(resolve_backup_location_from_s3_finds_mariadb) or
                 test(catalog_readiness_failure_restores_the_live_database) or
@@ -1571,15 +1782,6 @@ jobs:
             extra_args: --no-capture
             test_threads: "1"
             redis_image: true
-          - group: postgres-upgrades
-            # PostgreSQL major-version upgrade orchestrator integration tests.
-            # Each test pulls pg17 + pg18 images and runs a real dump/restore,
-            # so they're 2–6 min apiece and must not contend for Docker.
-            # --test-threads=1 guarantees serial execution.
-            archive: docker-tests
-            filter: package(temps-providers*) and kind(=lib) and test(orchestrator_)
-            extra_args: --no-capture
-            test_threads: "1"
           - group: docker-deployments
             # Crates that use TestDatabase and/or Docker, fanned out across one
             # shared TimescaleDB server. Parallel: these deadlocked (40P01) at
@@ -1836,15 +2038,20 @@ jobs:
   # ---------------------------------------------------------------------------
   # Keep this heavyweight single test out of the generic Docker matrix so it can
   # start immediately, and so Actions shows each expensive phase (image pull,
-  # test run, diagnostics) separately. Runs alongside unit-tests/
-  # integration-tests -- only needs build-test-binaries.
+  # test run, diagnostics) separately. Runs alongside integration-tests.
   mariadb-pitr-e2e:
     name: "MariaDB PITR E2E"
     runs-on: ubuntu-latest
-    needs: [changes, build-test-binaries]
+    needs: [changes, build-test-binaries, unit-a, unit-b, unit-integration]
     # Runs the docker-tests archive, which is only built when the change
-    # reaches temps-providers or temps-backup.
-    if: ${{ !cancelled() && needs.build-test-binaries.result == 'success' && needs.changes.outputs.docker_tests != 'false' }}
+    # reaches temps-providers or temps-backup. After the required unit
+    # groups, like integration-tests.
+    if: >-
+      ${{ !cancelled() && needs.build-test-binaries.result == 'success'
+      && needs.changes.outputs.integration != 'false'
+      && needs.changes.outputs.docker_tests != 'false'
+      && needs.unit-a.result != 'failure' && needs.unit-b.result != 'failure'
+      && needs.unit-integration.result != 'failure' }}
     timeout-minutes: 35
 
     services:
@@ -1944,8 +2151,14 @@ jobs:
 
   sentry-sdk-acceptance:
     name: Sentry SDK Acceptance
-    needs: [changes, build-test-binaries]
-    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' && needs.build-test-binaries.result == 'success' }}
+    needs: [changes, build-test-binaries, unit-a, unit-b, unit-integration]
+    # After the required unit groups, like integration-tests.
+    if: >-
+      ${{ !cancelled() && needs.changes.outputs.rust != 'false'
+      && needs.changes.outputs.integration != 'false'
+      && needs.build-test-binaries.result == 'success'
+      && needs.unit-a.result != 'failure' && needs.unit-b.result != 'failure'
+      && needs.unit-integration.result != 'failure' }}
     runs-on: ubuntu-latest
     # The tests themselves take ~5 minutes, but the apt install and the
     # shared test-archive download each vary from seconds to ~10 minutes on

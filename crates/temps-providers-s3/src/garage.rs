@@ -32,7 +32,7 @@ use rand::RngExt;
 use schemars::JsonSchema;
 use sea_orm::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use temps_core::EncryptionService;
@@ -150,6 +150,23 @@ pub struct GarageInputConfig {
     #[serde(default)]
     #[schemars(with = "Option<Vec<String>>")]
     pub buckets: Option<serde_json::Value>,
+
+    /// Extra container environment variables, e.g. `{"RUST_LOG":
+    /// "garage=debug"}`. Variables Temps manages are refused: Garage's RPC
+    /// secret, admin and metrics tokens and config file, loader and proxy
+    /// settings, backup storage (`AWS_*`) and `TEMPS_*`. Values of
+    /// secret-like names (passwords, tokens, keys) are write-only. Applied by
+    /// recreating the container, data kept, when the service is updated.
+    #[serde(default)]
+    #[schemars(
+        with = "Option<BTreeMap<String, String>>",
+        example = garage_env_example()
+    )]
+    pub env: Option<serde_json::Value>,
+}
+
+fn garage_env_example() -> BTreeMap<&'static str, &'static str> {
+    BTreeMap::from([("RUST_LOG", "garage=debug")])
 }
 
 /// Runtime configuration of a Garage service, after defaults and generated
@@ -165,6 +182,10 @@ pub struct GarageConfig {
     pub host: String,
     pub region: String,
     pub docker_image: String,
+    /// Operator environment overrides (the `env` parameter), validated
+    /// against [`crate::env_overrides::GARAGE_ENV_POLICY`] when stored.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env_overrides: BTreeMap<String, String>,
 }
 
 /// Hand-written so a `{:?}` in a log line cannot print a secret.
@@ -180,6 +201,11 @@ impl std::fmt::Debug for GarageConfig {
             .field("host", &self.host)
             .field("region", &self.region)
             .field("docker_image", &self.docker_image)
+            // Names only: override values may be secrets.
+            .field(
+                "env_overrides",
+                &self.env_overrides.keys().collect::<Vec<_>>(),
+            )
             .finish()
     }
 }
@@ -300,6 +326,17 @@ pub(crate) fn garage_toml(service: &str, config: &GarageConfig) -> Result<String
     ))
 }
 
+/// Environment of a Garage container: its secrets, then the operator's
+/// overrides (which never name them: the policy refuses them).
+fn garage_container_env(config: &GarageConfig) -> Vec<String> {
+    let mut env = vec![
+        format!("GARAGE_RPC_SECRET={}", config.rpc_secret),
+        format!("GARAGE_ADMIN_TOKEN={}", config.admin_token),
+    ];
+    crate::env_overrides::apply_to_container_env(&mut env, &config.env_overrides);
+    env
+}
+
 impl GarageConfig {
     /// Fill defaults and generated secrets for a new or re-initialised
     /// service, moving off host ports that are taken.
@@ -322,6 +359,7 @@ impl GarageConfig {
             host: input.host,
             region: input.region,
             docker_image: input.docker_image,
+            env_overrides: crate::env_overrides::stored_overrides(input.env.as_ref()),
         }
     }
 
@@ -369,6 +407,7 @@ impl GarageConfig {
             host: input.host,
             region: input.region,
             docker_image: input.docker_image,
+            env_overrides: crate::env_overrides::stored_overrides(input.env.as_ref()),
         })
     }
 
@@ -999,13 +1038,23 @@ impl GarageService {
             }
             let is_running =
                 container.state == Some(bollard::models::ContainerSummaryStateEnum::RUNNING);
-            if is_running && container.image.as_deref() == Some(config.docker_image.as_str()) {
+            let env_drift = crate::env_overrides::container_drift(
+                docker,
+                &container_name,
+                &config.env_overrides,
+            )
+            .await;
+            if is_running
+                && container.image.as_deref() == Some(config.docker_image.as_str())
+                && env_drift.is_none()
+            {
                 debug!(service = %self.name, "Garage container already running on the requested image");
                 return Ok(());
             }
             info!(
                 service = %self.name,
                 running = is_running,
+                environment_drift = env_drift.as_deref().unwrap_or("none"),
                 "Recreating Garage container (volume is kept)"
             );
             let _ = docker
@@ -1087,6 +1136,7 @@ impl GarageService {
                 format!("{}service_name", temps_core::DOCKER_LABEL_PREFIX),
                 self.name.clone(),
             ),
+            crate::env_overrides::container_label(&config.env_overrides),
         ]);
 
         let mut port_bindings = crate::utils::local_port_binding(
@@ -1129,10 +1179,7 @@ impl GarageService {
                 format!("{GARAGE_S3_PORT}/tcp"),
                 format!("{GARAGE_ADMIN_PORT}/tcp"),
             ]),
-            env: Some(vec![
-                format!("GARAGE_RPC_SECRET={}", config.rpc_secret),
-                format!("GARAGE_ADMIN_TOKEN={}", config.admin_token),
-            ]),
+            env: Some(garage_container_env(config)),
             labels: Some(labels),
             host_config: Some(host_config),
             ..Default::default()
@@ -2060,6 +2107,7 @@ impl ExternalService for GarageService {
                 }
             }
         }
+        crate::env_overrides::insert_string_parameter(&mut parameters, &new_config.env_overrides);
         Ok(super::NewServiceRestoreResult {
             parameters,
             connection_info: format!(
@@ -2148,6 +2196,7 @@ mod tests {
             host: "localhost".to_string(),
             region: "us-east-1".to_string(),
             docker_image: DEFAULT_GARAGE_IMAGE.to_string(),
+            env_overrides: BTreeMap::new(),
         }
     }
 
@@ -2525,12 +2574,37 @@ mod tests {
     fn parameter_schema_documents_ports_image_and_buckets_but_not_secrets() {
         let schema = GarageService::parameter_schema().expect("schema");
         let properties = schema["properties"].as_object().expect("properties");
-        for field in ["port", "admin_port", "docker_image", "region", "buckets"] {
+        for field in [
+            "port",
+            "admin_port",
+            "docker_image",
+            "region",
+            "buckets",
+            "env",
+        ] {
             assert!(properties.contains_key(field), "schema lacks {field}");
         }
         for field in ["admin_token", "rpc_secret"] {
             assert!(!properties.contains_key(field), "schema must hide {field}");
         }
+    }
+
+    #[test]
+    fn stored_overrides_reach_the_container_after_garage_secrets() {
+        let mut parameters = stored_parameters();
+        parameters["env"] = serde_json::json!({ "RUST_LOG": "garage=debug" });
+        let config = GarageConfig::from_stored("media", &parameters).expect("stored config");
+        let env = garage_container_env(&config);
+        assert_eq!(env.len(), 3, "{:?}", config);
+        assert!(env[0].starts_with("GARAGE_RPC_SECRET="));
+        assert!(env[1].starts_with("GARAGE_ADMIN_TOKEN="));
+        assert_eq!(env[2], "RUST_LOG=garage=debug");
+        // Debug output names the override without its value.
+        let debug = format!("{config:?}");
+        assert!(
+            debug.contains("RUST_LOG") && !debug.contains("garage=debug"),
+            "{debug}"
+        );
     }
 
     #[test]

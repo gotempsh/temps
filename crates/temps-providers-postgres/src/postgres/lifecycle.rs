@@ -44,6 +44,22 @@ pub(super) fn host_config_missing_init(host_config: &bollard::models::HostConfig
     host_config.init != POSTGRES_CONTAINER_INIT
 }
 
+/// Environment of a standalone PostgreSQL container: what Temps sets, then
+/// the operator's overrides (which never name a variable Temps sets: the
+/// policy refuses `POSTGRES_*` and `PG*`).
+pub(crate) fn postgres_container_env(config: &PostgresConfig, pgdata_path: &str) -> Vec<String> {
+    let mut env = vec![
+        format!("POSTGRES_USER={}", config.username),
+        format!("POSTGRES_PASSWORD={}", config.password),
+        format!("POSTGRES_DB={}", config.database),
+        format!("PGDATA={}", pgdata_path),
+        // md5 password authentication for better compatibility
+        "POSTGRES_HOST_AUTH_METHOD=md5".to_string(),
+    ];
+    crate::env_overrides::apply_to_container_env(&mut env, &config.env_overrides);
+    env
+}
+
 impl PostgresService {
     pub(super) fn get_container_name(&self) -> String {
         postgres_container_name(&self.name)
@@ -376,6 +392,7 @@ impl PostgresService {
         let mut container_labels = HashMap::from([
             (service_label_key, "postgres".to_string()),
             (name_label_key, self.name.to_string()),
+            crate::env_overrides::container_label(&config.env_overrides),
         ]);
 
         // ADR 093: install the server certificate before the server that
@@ -437,13 +454,7 @@ impl PostgresService {
             )
         })?;
 
-        let env_vars = [
-            format!("POSTGRES_USER={}", config.username),
-            format!("POSTGRES_PASSWORD={}", config.password),
-            format!("POSTGRES_DB={}", config.database),
-            format!("PGDATA={}", pgdata_path),
-            "POSTGRES_HOST_AUTH_METHOD=md5".to_string(), // Use md5 password authentication for better compatibility
-        ];
+        let env_vars = postgres_container_env(config, &pgdata_path);
 
         let mut host_config = bollard::models::HostConfig {
             port_bindings: Some(crate::utils::local_port_binding("5432/tcp", &config.port)),
@@ -480,7 +491,7 @@ impl PostgresService {
         let container_config = bollard::models::ContainerCreateBody {
             image: Some(config.docker_image.clone()),
             exposed_ports: Some(Vec::from(["5432/tcp".to_string()])),
-            env: Some(env_vars.iter().map(|s| s.to_string()).collect()),
+            env: Some(env_vars),
             labels: Some(container_labels),
             // archive_mode is computed from on-disk truth, not stored state:
             // `/var/lib/postgresql/walg.env` exists on the volume iff WAL-G

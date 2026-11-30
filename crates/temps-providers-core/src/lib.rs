@@ -15,6 +15,7 @@
     )
 )]
 pub mod data_import;
+pub mod env_overrides;
 pub mod externalsvc;
 pub mod healthcheck;
 pub mod query;

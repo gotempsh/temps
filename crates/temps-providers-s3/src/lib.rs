@@ -20,4 +20,6 @@ pub(crate) mod s3_mirror;
 // The engine code addresses the contract it implements through these paths.
 pub(crate) use temps_providers_core::externalsvc::*;
 #[allow(unused_imports, reason = "not every engine uses all of them")]
-pub(crate) use temps_providers_core::{data_import, externalsvc, readiness, utils, workload};
+pub(crate) use temps_providers_core::{
+    data_import, env_overrides, externalsvc, readiness, utils, workload,
+};

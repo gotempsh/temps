@@ -76,7 +76,7 @@ const SERVICE_TYPE_DEFAULTS: Record<string, Record<string, unknown>> = {
 
 // JSON Schema → interactive prompt parameters
 interface SchemaProperty {
-  type?: string
+  type?: string | string[]
   description?: string
   default?: unknown
   example?: unknown
@@ -102,20 +102,37 @@ interface PromptParam {
   param_type: string
 }
 
+/**
+ * The scalar type of a schema property: the first non-null entry of a
+ * `["string", "null"]` style union, `string` when untyped.
+ */
+function scalarSchemaType(type: string | string[] | undefined): string {
+  if (Array.isArray(type)) return type.find((t) => t !== 'null') ?? 'string'
+  return type ?? 'string'
+}
+
 export function schemaToPromptParams(schema: JsonSchema): PromptParam[] {
   if (!schema?.properties) return []
   const required = new Set(schema.required ?? [])
   const readonly = new Set(schema.readonly ?? [])
-  return Object.entries(schema.properties).map(([name, prop]) => ({
-    name,
-    label: name.replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase()),
-    description: prop.description,
-    default_value: prop.default ?? prop.example,
-    required: required.has(name),
-    readonly: readonly.has(name),
-    enum_values: prop.enum,
-    param_type: prop.type ?? 'string',
-  }))
+  return (
+    Object.entries(schema.properties)
+      // Object-valued parameters (the `env` overrides map) cannot be answered
+      // with a single text prompt; they have dedicated flags (--env).
+      .filter(([, prop]) => scalarSchemaType(prop.type) !== 'object')
+      .map(([name, prop]) => ({
+        name,
+        label: name.replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase()),
+        description: prop.description,
+        default_value: prop.default ?? prop.example,
+        required: required.has(name),
+        readonly: readonly.has(name),
+        enum_values: prop.enum,
+        // Nullable unions (`["integer", "null"]`) keep being answered as
+        // text, as before; only the object filter above reads through them.
+        param_type: typeof prop.type === 'string' ? prop.type : 'string',
+      }))
+  )
 }
 
 /**
@@ -153,6 +170,7 @@ interface CreateOptions {
   type?: string
   name?: string
   set?: string[]
+  env?: string[]
   backend?: string
   bucket?: string[]
   node?: string
@@ -195,6 +213,59 @@ export function applyS3Flags(
   return result
 }
 
+/**
+ * Build the `env` parameter (container environment overrides) from
+ * repeatable --env KEY=VALUE, --unset-env KEY and --clear-env.
+ *
+ * The server merges `env` into the stored overrides: a value sets a variable,
+ * null removes it, and `env: null` clears every override. Returns undefined
+ * when no flag was given, so the stored overrides are left alone. Values are
+ * always sent as strings (no --set style coercion: `0123` stays `0123`).
+ */
+export function buildEnvOverrides(options: {
+  env?: string[]
+  unsetEnv?: string[]
+  clearEnv?: boolean
+}): Record<string, string | null> | null | undefined {
+  const env = options.env ?? []
+  const unset = options.unsetEnv ?? []
+  if (options.clearEnv) {
+    if (env.length > 0 || unset.length > 0) {
+      throw new Error('--clear-env cannot be combined with --env or --unset-env')
+    }
+    return null
+  }
+  if (env.length === 0 && unset.length === 0) return undefined
+  // Null prototype, so a name such as `__proto__` or `constructor` is an
+  // ordinary own key rather than a prototype lookup or setter.
+  const result: Record<string, string | null> = Object.create(null)
+  // Errors name the argument's position, never its text: a mistyped
+  // `--env API_TOKEN:value` would otherwise print the secret to the
+  // terminal or a CI log.
+  for (const [index, pair] of env.entries()) {
+    const eqIdx = pair.indexOf('=')
+    if (eqIdx === -1) {
+      throw new Error(`Invalid --env #${index + 1}: expected KEY=VALUE`)
+    }
+    const key = pair.slice(0, eqIdx).trim()
+    if (!key) {
+      throw new Error(`Invalid --env #${index + 1}: the key before "=" is empty`)
+    }
+    result[key] = pair.slice(eqIdx + 1)
+  }
+  for (const raw of unset) {
+    const key = raw.trim()
+    if (!key) {
+      throw new Error('--unset-env needs a variable name')
+    }
+    if (Object.hasOwn(result, key)) {
+      throw new Error(`"${key}" is both set with --env and removed with --unset-env`)
+    }
+    result[key] = null
+  }
+  return result
+}
+
 interface ShowOptions {
   id: string
   json?: boolean
@@ -219,6 +290,9 @@ interface UpdateOptions {
   id: string
   name?: string
   set?: string[]
+  env?: string[]
+  unsetEnv?: string[]
+  clearEnv?: boolean
 }
 
 interface UpgradeOptions {
@@ -304,6 +378,12 @@ export function registerServicesCommands(program: Command): void {
     .option('-t, --type <type>', 'Service type (postgres, mongodb, redis, s3)')
     .option('-n, --name <name>', 'Service name')
     .option('-s, --set <key=value>', 'Set a parameter (repeatable)', collectSet, [])
+    .option(
+      '-e, --env <KEY=VALUE>',
+      'Container environment override (repeatable, e.g. TZ=Europe/Madrid). Variables Temps manages (credentials, ports, data paths, proxies, TEMPS_*) are refused with the reason',
+      collectSet,
+      [],
+    )
     .option('--backend <backend>', 'S3 storage engine: rustfs (default) or garage (s3/blob only)')
     .option('--bucket <name>', 'Bucket to create (repeatable, s3/blob only; the first is S3_BUCKET)', collectSet, [])
     .option('--node <id>', 'Worker node to run the service on (default: the control plane)')
@@ -370,6 +450,14 @@ export function registerServicesCommands(program: Command): void {
     .requiredOption('--id <id>', 'Service ID')
     .option('-n, --name <name>', 'Docker image name (e.g., postgres:18-alpine)')
     .option('-s, --set <key=value>', 'Set a parameter (repeatable)', collectSet, [])
+    .option(
+      '-e, --env <KEY=VALUE>',
+      'Set a container environment override (repeatable, e.g. TZ=Europe/Madrid). Recreates the container; data is kept',
+      collectSet,
+      [],
+    )
+    .option('--unset-env <KEY>', 'Remove a container environment override (repeatable)', collectSet, [])
+    .option('--clear-env', 'Remove every container environment override')
     .action(updateServiceAction)
 
   services
@@ -701,10 +789,11 @@ async function createServiceAction(options: CreateOptions): Promise<void> {
 
   const hasSetParams = options.set && options.set.length > 0
   const hasS3Flags = Boolean(options.backend) || (options.bucket?.length ?? 0) > 0
+  const hasEnvFlags = (options.env?.length ?? 0) > 0
 
   // Automation mode: -y with type+name, OR type+name+set (explicit params = no need for -y)
   const isAutomation = (options.yes && options.type && options.name) ||
-    (options.type && options.name && (hasSetParams || hasS3Flags))
+    (options.type && options.name && (hasSetParams || hasS3Flags || hasEnvFlags))
 
   if (isAutomation) {
     // Validate service type
@@ -729,6 +818,10 @@ async function createServiceAction(options: CreateOptions): Promise<void> {
     }
     try {
       parameters = applyS3Flags(serviceType, parameters, options)
+      const env = buildEnvOverrides({ env: options.env })
+      if (env) {
+        parameters.env = env
+      }
     } catch (e) {
       warning((e as Error).message)
       return
@@ -765,6 +858,10 @@ async function createServiceAction(options: CreateOptions): Promise<void> {
     // Get parameters schema for the service type (returns JSON Schema)
     try {
       parameters = applyS3Flags(serviceType, parameters, options)
+      const env = buildEnvOverrides({ env: options.env })
+      if (env) {
+        parameters.env = env
+      }
     } catch (e) {
       warning((e as Error).message)
       return
@@ -1065,7 +1162,7 @@ async function showServiceTypeInfo(type: string): Promise<void> {
 
   // Build a clean output for agents: each parameter with its metadata
   const params: Record<string, {
-    type: string
+    type: string | string[]
     description?: string
     required: boolean
     readonly: boolean
@@ -1150,13 +1247,18 @@ async function updateServiceAction(options: UpdateOptions): Promise<void> {
   }
 
   let parameters: Record<string, unknown> = {}
-  if (options.set && options.set.length > 0) {
-    try {
+  try {
+    if (options.set && options.set.length > 0) {
       parameters = parseSetPairs(options.set)
-    } catch (e) {
-      warning((e as Error).message)
-      return
     }
+    const env = buildEnvOverrides(options)
+    if (env !== undefined) {
+      parameters.env = env
+    }
+  } catch (e) {
+    warning((e as Error).message)
+    process.exitCode = 1
+    return
   }
 
   await withSpinner('Updating service...', async () => {

@@ -11,12 +11,15 @@ import importlib.util
 import io
 import json
 import os
+import re
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 
 SCRIPTS = Path(__file__).resolve().parent
+REPOSITORY = SCRIPTS.parent.parent
+EMBEDDED_DIRECTORY = re.compile(r'include_dir!\("\$CARGO_MANIFEST_DIR/([^"]+)"\)')
 
 spec = importlib.util.spec_from_file_location("ci_target_cache", SCRIPTS / "ci-target-cache.py")
 assert spec is not None and spec.loader is not None
@@ -78,10 +81,50 @@ class TargetCacheTests(unittest.TestCase):
         self.assertEqual(unchanged, cache.OLD)
         self.assertGreater(changed, cache.OLD + 10**8)
 
+    def test_prepare_restamps_directories_so_watching_build_scripts_stay_fresh(self) -> None:
+        # cargo treats a directory named by `rerun-if-changed` as changed when
+        # the directory itself is newer than the last build, and a checkout
+        # creates every directory at checkout time.
+        write(self.root, "crates/b/proto/v1/schema.proto", "message B {}\n")
+        write(self.root, "crates/a/proto/v1/schema.proto", "message A {}\n")
+        write(self.root, "crates/a/proto/v1/removed.proto", "message Gone {}\n")
+        run(self.root, "add", ".")
+        run(self.root, "commit", "-qm", "protos")
+        self.quietly(cache.record, self.target, self.root)
+        recorded = run(self.root, "rev-parse", "HEAD")
+        # One file edited in a nested directory, one deleted, one added.
+        write(self.root, "crates/a/src/nested/deep.rs", "pub fn deep() {}\n")
+        run(self.root, "rm", "-q", "crates/a/proto/v1/removed.proto")
+        run(self.root, "add", ".")
+        run(self.root, "commit", "-qm", "change")
+
+        self.assertEqual(self.quietly(cache.prepare, self.target, self.root), recorded)
+
+        def mtime(path: str) -> float:
+            return os.stat(self.root / path).st_mtime
+
+        for untouched in ("crates/b", "crates/b/src", "crates/b/proto", "crates/b/proto/v1"):
+            with self.subTest(directory=untouched):
+                self.assertEqual(mtime(untouched), cache.OLD)
+        # A deletion changes no remaining file, only its directory.
+        for touched in ("crates", "crates/a", "crates/a/proto", "crates/a/proto/v1",
+                        "crates/a/src", "crates/a/src/nested"):
+            with self.subTest(directory=touched):
+                self.assertGreater(mtime(touched), cache.OLD + 10**8)
+        self.assertEqual(mtime("crates/a/proto/v1/schema.proto"), cache.OLD)
+
+    def test_parent_directories_lists_every_level_but_the_root(self) -> None:
+        self.assertEqual(
+            cache.parent_directories(["a/b/c.rs", "a/d.rs", "top.rs"]),
+            {"a", "a/b"},
+        )
+
     def test_no_recorded_commit_leaves_checkout_times(self) -> None:
         before = os.stat(self.root / "crates/b/src/lib.rs").st_mtime
+        directory = os.stat(self.root / "crates/b/src").st_mtime
         self.assertIsNone(self.quietly(cache.prepare, self.target, self.root))
         self.assertEqual(os.stat(self.root / "crates/b/src/lib.rs").st_mtime, before)
+        self.assertEqual(os.stat(self.root / "crates/b/src").st_mtime, directory)
 
     def test_a_malformed_or_unknown_commit_leaves_checkout_times(self) -> None:
         self.target.mkdir()
@@ -118,6 +161,49 @@ class TargetCacheTests(unittest.TestCase):
         messages = Path(self.temp.name) / "messages.json"
         messages.write_text("\n".join([artifact("a", True), artifact("b", True)]), encoding="utf-8")
         self.assertEqual(self.quietly(cache.verify, self.base, [messages], self.root), 0)
+
+
+class UntrackedEmbedTests(unittest.TestCase):
+    """A restored build keeps build scripts fresh, so a script that writes into
+    the checkout has to ask to run again when what it wrote is missing."""
+
+    def embedded_directories(self) -> list[tuple[Path, str]]:
+        found = []
+        for source in run(REPOSITORY, "grep", "-l", "include_dir!(", "--", "*.rs").splitlines():
+            crate = (REPOSITORY / source).parent
+            while not (crate / "Cargo.toml").is_file():
+                crate = crate.parent
+            for directory in EMBEDDED_DIRECTORY.findall((REPOSITORY / source).read_text(encoding="utf-8")):
+                found.append((crate, directory))
+        return found
+
+    def test_a_build_script_reruns_when_its_untracked_embed_is_missing(self) -> None:
+        untracked = [
+            (crate, directory)
+            for crate, directory in self.embedded_directories()
+            if not run(REPOSITORY, "ls-files", "--", str(crate / directory))
+        ]
+        # The console and the example plugins embed a `dist/` nothing tracks.
+        self.assertGreaterEqual(len(untracked), 5, untracked)
+        for crate, directory in untracked:
+            script = (crate / "build.rs").read_text(encoding="utf-8")
+            literal = f"cargo:rerun-if-changed={directory}/index.html"
+            formatted = re.search(
+                r'cargo:rerun-if-changed=\{\}",\s*dist_dir\s*\.join\("index\.html"\)', script
+            )
+            self.assertTrue(
+                literal in script or formatted,
+                f"{crate.relative_to(REPOSITORY)}/build.rs writes a placeholder into {directory}/ "
+                "without watching it, so a restored build embeds a missing directory",
+            )
+            # Cargo compares a watched file with the time the script started,
+            # so one written during the run looks changed on the next build.
+            self.assertIn(
+                "set_modified(",
+                script,
+                f"{crate.relative_to(REPOSITORY)}/build.rs must backdate the placeholder it writes, "
+                "or the next build reruns the script and rebuilds the crate",
+            )
 
 
 if __name__ == "__main__":

@@ -16,6 +16,7 @@ import {
   isValidComparator,
   isValidSeverity,
   applyS3Flags,
+  buildEnvOverrides,
   serviceEnvironmentEntries,
   linkEnvAliases,
   registerServicesCommands,
@@ -284,6 +285,73 @@ describe('applyS3Flags', () => {
   test('rejects unknown backends and non-S3 service types with context', () => {
     expect(() => applyS3Flags('s3', {}, { backend: 'minio' })).toThrow(/Unknown --backend "minio"/)
     expect(() => applyS3Flags('redis', {}, { bucket: ['a'] })).toThrow(/not "redis"/)
+  })
+})
+
+describe('buildEnvOverrides', () => {
+  test('returns undefined when no env flag is given, leaving stored overrides alone', () => {
+    expect(buildEnvOverrides({})).toBeUndefined()
+    expect(buildEnvOverrides({ env: [], unsetEnv: [] })).toBeUndefined()
+  })
+
+  test('sets values as strings and removes with null', () => {
+    expect(
+      buildEnvOverrides({
+        env: ['RUSTFS_OBS_USE_STDOUT=false', 'RUSTFS_OBS_ENDPOINT=http://collector:4318/a=b', 'RUSTFS_OBS_METER_INTERVAL=030'],
+        unsetEnv: ['RUSTFS_OBS_SAMPLE_RATIO'],
+      }),
+    ).toEqual({
+      RUSTFS_OBS_USE_STDOUT: 'false',
+      RUSTFS_OBS_ENDPOINT: 'http://collector:4318/a=b',
+      RUSTFS_OBS_METER_INTERVAL: '030',
+      RUSTFS_OBS_SAMPLE_RATIO: null,
+    })
+  })
+
+  test('--clear-env sends null and cannot be mixed with other env flags', () => {
+    expect(buildEnvOverrides({ clearEnv: true })).toBeNull()
+    expect(() => buildEnvOverrides({ clearEnv: true, env: ['A=1'] })).toThrow('--clear-env')
+  })
+
+  test('rejects malformed pairs and contradictory flags', () => {
+    expect(() => buildEnvOverrides({ env: ['NOVALUE'] })).toThrow('Invalid --env #1: expected KEY=VALUE')
+    expect(() => buildEnvOverrides({ env: ['A=1', '=x'] })).toThrow('Invalid --env #2: the key before "=" is empty')
+    expect(() => buildEnvOverrides({ env: ['A=1'], unsetEnv: ['A'] })).toThrow('both set')
+  })
+
+  test('never echoes a malformed argument, which may hold a secret', () => {
+    for (const env of [['API_TOKEN:private-value'], ['=private-value']]) {
+      let message = ''
+      try {
+        buildEnvOverrides({ env })
+      } catch (e) {
+        message = (e as Error).message
+      }
+      expect(message).toContain('Invalid --env #1')
+      expect(message).not.toContain('private-value')
+    }
+  })
+
+  test('treats prototype names as ordinary keys', () => {
+    // `constructor` would be found through the prototype of a plain object,
+    // and `__proto__` would replace the prototype instead of being a key.
+    expect(() => buildEnvOverrides({ unsetEnv: ['constructor'] })).not.toThrow()
+    const result = buildEnvOverrides({ env: ['__proto__=x'], unsetEnv: ['toString'] })
+    expect(Object.keys(result ?? {})).toEqual(['__proto__', 'toString'])
+    expect(JSON.parse(JSON.stringify(result))).toEqual(JSON.parse('{"__proto__":"x","toString":null}'))
+  })
+})
+
+describe('schemaToPromptParams with environment overrides', () => {
+  test('skips object-valued parameters such as env, including nullable unions', () => {
+    const params = schemaToPromptParams({
+      properties: {
+        env: { type: ['object', 'null'], example: { RUSTFS_OBS_USE_STDOUT: 'false' } },
+        port: { type: ['string', 'null'] },
+      },
+    })
+    expect(params.map((p) => p.name)).toEqual(['port'])
+    expect(params[0]?.param_type).toBe('string')
   })
 })
 
