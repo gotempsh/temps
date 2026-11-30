@@ -76,6 +76,6 @@ docker-tests --test workload_job_proof` (or `mariadb_pitr_e2e`).
   `resolve_backup_location_from_s3_finds_mariadb_physical_and_logical_backups`
   and `bundled_database_stops_retaining_wal_after_the_reconcile`.
   Those and the `TestDatabase`/RustFS lib tests skip without Docker or a database.
-- CI: `docker-deployments` runs every ungated test. `docker-backups` selects
+- CI: `docker-deployments` runs every ungated test. `docker-serial` selects
   `workload_job_proof` and those lib tests by name; `MariaDB PITR E2E` selects
   `test(mariadb_pitr_full_chain_e2e)`, so a new gated test must match a filter.

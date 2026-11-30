@@ -1175,7 +1175,7 @@ jobs:
           retention-days: 1
 
       - name: Archive docker-tests test binaries
-        # Used by docker-providers/docker-backups/postgres-upgrades and
+        # Used by docker-providers/docker-serial and
         # mariadb-pitr-e2e. `docker-tests` adds no optional deps on any of
         # these crates, so this only recompiles temps-providers, its engine
         # crates and temps-backup themselves on top of the previous step's already-built dependency
@@ -1589,8 +1589,8 @@ jobs:
       contents: read
       # Read the learned-serial artifact (nextest-apply-learned-serial.sh).
       actions: read
-    # 90 min headroom for the postgres-upgrades group, which can spike past
-    # 45 min when pg17/pg18 image pulls land on a cold runner and several
+    # 90 min headroom for the upgrade tests in docker-serial, which can spike
+    # past 45 min when pg17/pg18 image pulls land on a cold runner and several
     # orchestrator tests recover serially. Other groups still finish well
     # under that — the timeout only kicks in for true outliers.
     timeout-minutes: 90
@@ -1600,9 +1600,8 @@ jobs:
         include:
           - group: docker-providers
             # temps-providers and its engine crates with Docker tests enabled.
-            # NOTE: orchestrator_* tests run in a dedicated `postgres-upgrades`
-            # group, and *_backup_and_restore_to_s3 tests in a dedicated
-            # `docker-backups` group (both serial, long-running, container-heavy).
+            # NOTE: orchestrator_* and *_backup_and_restore_to_s3 tests run in
+            # the `docker-serial` group (serial, long-running, container-heavy).
             # Skip them here so this group stays fast.
             # Two at a time. This group ran at 1 because its tests raced each
             # other in the one shared database (40P01 deadlocks, background-
@@ -1619,19 +1618,30 @@ jobs:
             test_threads: "2"
             # Creates Redis services from the default image.
             redis_image: true
-          - group: docker-backups
+          - group: docker-serial
+            # The two suites that must not share Docker with anything, one test
+            # at a time (--test-threads=1). They had a runner each
+            # (`docker-backups`, `postgres-upgrades`) for 2.5 and 1.6 minutes of
+            # tests, measured with every test selected, on top of 3 minutes of
+            # setup apiece; they are serial either way, so one runner runs both.
+            #
             # Heavyweight S3 backup/restore integration tests
             # (test_{mongodb,postgres,redis,s3}_backup_and_restore_to_s3). Each
             # spins up an S3-compatible container plus a service container and streams a
             # real wal-g/mongodump backup, so running them in parallel saturates
             # Docker and races for host ports (`port is already allocated`),
-            # causing 300s hangs. --test-threads=1 guarantees serial execution.
+            # causing 300s hangs.
+            #
+            # PostgreSQL major-version upgrade orchestrator integration tests
+            # (orchestrator_*). Each test pulls pg17 + pg18 images and runs a
+            # real dump/restore, so they must not contend for Docker.
             archive: docker-tests
             #
             # temps-backup's docker-tests-gated tests that mariadb-pitr-e2e
             # does not run are here for the same reason.
             filter: >-
-              (package(temps-providers*) and kind(=lib) and test(backup_and_restore_to_s3)) or
+              (package(temps-providers*) and kind(=lib) and
+               (test(backup_and_restore_to_s3) or test(orchestrator_))) or
               (package(temps-backup) and (binary(workload_job_proof) or
                (kind(=lib) and (test(resolve_backup_location_from_s3_finds_mariadb) or
                 test(catalog_readiness_failure_restores_the_live_database) or
@@ -1640,15 +1650,6 @@ jobs:
             extra_args: --no-capture
             test_threads: "1"
             redis_image: true
-          - group: postgres-upgrades
-            # PostgreSQL major-version upgrade orchestrator integration tests.
-            # Each test pulls pg17 + pg18 images and runs a real dump/restore,
-            # so they're 2–6 min apiece and must not contend for Docker.
-            # --test-threads=1 guarantees serial execution.
-            archive: docker-tests
-            filter: package(temps-providers*) and kind(=lib) and test(orchestrator_)
-            extra_args: --no-capture
-            test_threads: "1"
           - group: docker-deployments
             # Crates that use TestDatabase and/or Docker, fanned out across one
             # shared TimescaleDB server. Parallel: these deadlocked (40P01) at
