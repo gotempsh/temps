@@ -40,10 +40,14 @@ import type { DateRange } from 'react-day-picker'
 import { cn } from '@/lib/utils'
 import {
   ContextLine,
+  fetchLogSearchPage,
   LogLevel,
   LogSearchLine,
+  type LogSearchParams,
+  type SearchLogsResponse,
   useLogHistory,
 } from '@/hooks/useLogHistory'
+import { formatSearchedBackTo, logPagingState } from '@/lib/log-search-paging'
 import { useQuery } from '@tanstack/react-query'
 import { usePageSubject } from '@/components/agent-handoff/page-subject'
 import { useVirtualizer } from '@tanstack/react-virtual'
@@ -286,6 +290,53 @@ function buildRenderRows(lines: LogSearchLine[]): RenderRow[] {
   return rows
 }
 
+/**
+ * The first page(s) matched nothing, but only because the server's search
+ * budget ran out before reaching the start of the range: a cursor remains.
+ * "No logs found" would be wrong here, so say how far the search got and let
+ * the user continue it.
+ */
+export function StalledSearchState({
+  searchedBackTo,
+  loading,
+  error,
+  onKeepSearching,
+}: {
+  searchedBackTo: string | null
+  loading: boolean
+  error: string | undefined
+  onKeepSearching: () => void
+}) {
+  return (
+    <div className="h-[500px] flex items-center justify-center text-muted-foreground">
+      <div className="text-center">
+        <Search className="h-10 w-10 mx-auto mb-3 opacity-40" />
+        <p className="text-sm">No matches yet</p>
+        <p className="text-xs mt-1">
+          {searchedBackTo
+            ? `Searched back to ${formatSearchedBackTo(searchedBackTo)} before the search time limit.`
+            : 'The search stopped at its time limit before the start of this range.'}
+        </p>
+        {error && <p className="text-xs mt-1 text-destructive">{error}</p>}
+        <Button
+          variant="outline"
+          size="sm"
+          className="mt-3 gap-1.5"
+          disabled={loading}
+          onClick={onKeepSearching}
+        >
+          {loading ? (
+            <Loader2 className="h-3 w-3 animate-spin" />
+          ) : (
+            <ArrowUp className="h-3 w-3" />
+          )}
+          {error ? 'Retry' : 'Keep searching'}
+        </Button>
+      </div>
+    </div>
+  )
+}
+
 function HistoryLogRow({
   row,
   columns,
@@ -415,6 +466,11 @@ export default function HistoryLogViewer({
   const [loadingOlder, setLoadingOlder] = useState(false)
   const [olderError, setOlderError] = useState<string | undefined>()
   const [olderExhausted, setOlderExhausted] = useState(false)
+  // The most recent "load older" reply. Its partial/next_cursor state, not
+  // the first page's, is what the paging UI describes once older pages load.
+  const [olderLastPage, setOlderLastPage] = useState<
+    SearchLogsResponse | undefined
+  >()
   // Column visibility — persisted to localStorage so the user's choice
   // survives navigation. Defaults to all visible. The "deployment" column
   // is the per-line service name (container/service that emitted the log).
@@ -500,6 +556,7 @@ export default function HistoryLogViewer({
     setOlderCursor(undefined)
     setOlderExhausted(false)
     setOlderError(undefined)
+    setOlderLastPage(undefined)
   }
 
   const { data: environments } = useQuery({
@@ -625,8 +682,10 @@ export default function HistoryLogViewer({
     }
   }, [fulltextDisabled, searchText, setSearchText])
 
-  const { data, isLoading, isFetching, error } = useLogHistory(
-    {
+  // One filter set for the first page and every "load older" continuation:
+  // a cursor is only valid for the exact filters it was issued for.
+  const searchParams: LogSearchParams = useMemo(
+    () => ({
       projectId: project.id,
       startTime: start,
       endTime: end,
@@ -640,7 +699,25 @@ export default function HistoryLogViewer({
       // Frontend asks for 500 per page; server caps at 2000.
       pageSize: 500,
       contextLines: contextLines > 0 ? contextLines : undefined,
-    },
+    }),
+    [
+      project.id,
+      start,
+      end,
+      selectedLevels,
+      selectedEnv,
+      selectedService,
+      selectedContainer,
+      selectedNode,
+      selectedDeploy,
+      fulltextDisabled,
+      debouncedText,
+      contextLines,
+    ]
+  )
+
+  const { data, isLoading, isFetching, error } = useLogHistory(
+    searchParams,
     !!project.id
   )
 
@@ -773,42 +850,19 @@ export default function HistoryLogViewer({
     setLoadingOlder(true)
     setOlderError(undefined)
     try {
-      const body: Record<string, unknown> = {
-        project_id: project.id,
-        start_time: start,
-        end_time: end,
+      const page = await fetchLogSearchPage({
+        ...searchParams,
         cursor: effectiveNextCursor,
-        page_size: 500,
-      }
-      if (selectedLevels.length > 0) body.levels = selectedLevels
-      if (selectedEnv) body.envs = [selectedEnv]
-      if (selectedService) body.services = [selectedService]
-      if (selectedContainer) body.container_ids = [selectedContainer]
-      if (selectedNode != null) body.node_ids = [selectedNode]
-      if (selectedDeploy != null) body.deploy_id = selectedDeploy
-      if (!fulltextDisabled && debouncedText) body.text = debouncedText
-      if (contextLines > 0) body.context_lines = contextLines
-
-      const res = await fetch('/api/logs/search', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        credentials: 'include',
-        body: JSON.stringify(body),
       })
-      if (!res.ok) {
-        throw new Error(`Server returned ${res.status}`)
+      // An empty page is not the end of the window: when the server's search
+      // budget runs out before a match it returns no lines *and* a cursor to
+      // resume from. Only a missing cursor means the window has been read.
+      if (page.lines.length > 0) {
+        setOlderPages((prev) => [...prev, page.lines])
       }
-      const json = (await res.json()) as {
-        lines: LogSearchLine[]
-        next_cursor: string | null
-      }
-      if (json.lines.length === 0) {
-        setOlderExhausted(true)
-      } else {
-        setOlderPages((prev) => [...prev, json.lines])
-      }
-      setOlderCursor(json.next_cursor ?? undefined)
-      if (!json.next_cursor) {
+      setOlderLastPage(page)
+      setOlderCursor(page.next_cursor ?? undefined)
+      if (!page.next_cursor) {
         setOlderExhausted(true)
       }
     } catch (e) {
@@ -818,25 +872,13 @@ export default function HistoryLogViewer({
     } finally {
       setLoadingOlder(false)
     }
-  }, [
-    effectiveNextCursor,
-    loadingOlder,
-    project.id,
-    start,
-    end,
-    selectedLevels,
-    selectedEnv,
-    selectedService,
-    selectedContainer,
-    selectedNode,
-    selectedDeploy,
-    fulltextDisabled,
-    debouncedText,
-    contextLines,
-  ])
+  }, [effectiveNextCursor, loadingOlder, searchParams])
 
   const showingCount = lines.length
   const canLoadOlder = !!effectiveNextCursor && !olderExhausted
+  // Describes the latest page: the last "load older" reply once there is
+  // one, the first page before that.
+  const paging = logPagingState(olderLastPage ?? data)
 
   // Auto-load older logs when the sentinel enters the scroll viewport.
   // Lines are ASC (newest at the bottom) so "older" lives at the TOP of
@@ -845,6 +887,9 @@ export default function HistoryLogViewer({
   //   - we're already fetching (loadingOlder)
   //   - the cursor is exhausted (canLoadOlder = false)
   //   - the previous attempt errored (olderError) — user must click to retry
+  //   - the last page came back empty on the server's search budget
+  //     (paging.stalled) — the user chooses to keep searching, so an empty
+  //     window is not walked to its start unattended
   // The manual button stays mounted so error-retry and visual progress are
   // both addressable; it just rarely needs to be clicked in practice.
   const sentinelRef = useRef<HTMLDivElement>(null)
@@ -852,7 +897,7 @@ export default function HistoryLogViewer({
     const sentinel = sentinelRef.current
     const root = parentRef.current
     if (!sentinel || !root) return
-    if (!canLoadOlder || loadingOlder || olderError) return
+    if (!canLoadOlder || loadingOlder || olderError || paging.stalled) return
 
     const observer = new IntersectionObserver(
       (entries) => {
@@ -873,7 +918,7 @@ export default function HistoryLogViewer({
     )
     observer.observe(sentinel)
     return () => observer.disconnect()
-  }, [canLoadOlder, loadingOlder, olderError, handleLoadOlder])
+  }, [canLoadOlder, loadingOlder, olderError, paging.stalled, handleLoadOlder])
 
   // Pin scroll to the bottom on the very first page render. After that, the
   // user owns the scroll position — we don't auto-snap on subsequent
@@ -1237,6 +1282,19 @@ export default function HistoryLogViewer({
               {canLoadOlder && (
                 <span className="text-muted-foreground"> · more available</span>
               )}
+              {paging.partial && (
+                <span
+                  className="text-muted-foreground"
+                  title="The server stops each search after a time limit. The count is a lower bound; loading older logs continues from here."
+                >
+                  {' '}
+                  · searched back to{' '}
+                  {paging.searchedBackTo
+                    ? formatSearchedBackTo(paging.searchedBackTo)
+                    : 'part of the range'}{' '}
+                  so far
+                </span>
+              )}
               {contextLines > 0 && (
                 <span className="text-muted-foreground">
                   {' '}
@@ -1253,6 +1311,13 @@ export default function HistoryLogViewer({
             <div className="h-[500px] flex items-center justify-center">
               <Loader2 className="h-6 w-6 animate-spin text-muted-foreground" />
             </div>
+          ) : lines.length === 0 && canLoadOlder ? (
+            <StalledSearchState
+              searchedBackTo={paging.searchedBackTo}
+              loading={loadingOlder}
+              error={olderError}
+              onKeepSearching={handleLoadOlder}
+            />
           ) : lines.length === 0 ? (
             <div className="h-[500px] flex items-center justify-center text-muted-foreground">
               <div className="text-center">
@@ -1298,6 +1363,22 @@ export default function HistoryLogViewer({
                   <span className="flex items-center gap-1.5 text-xs text-muted-foreground">
                     <Loader2 className="h-3 w-3 animate-spin" />
                     Loading older logs...
+                  </span>
+                ) : paging.stalled ? (
+                  <span className="flex flex-wrap items-center justify-center gap-x-2 text-xs text-muted-foreground">
+                    No older matches yet
+                    {paging.searchedBackTo
+                      ? ` (searched back to ${formatSearchedBackTo(paging.searchedBackTo)})`
+                      : ''}
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="h-7 text-xs gap-1.5"
+                      onClick={handleLoadOlder}
+                    >
+                      <ArrowUp className="h-3 w-3" />
+                      Keep searching
+                    </Button>
                   </span>
                 ) : (
                   <Button

@@ -29,6 +29,7 @@ import {
   useLogHistoryInfinite,
 } from '@/hooks/useLogHistory'
 import { serviceLogAvailability } from '@/lib/service-log-availability'
+import { formatSearchedBackTo, logPagingState } from '@/lib/log-search-paging'
 import { isVerifiedNotFound } from '@/lib/read-failure'
 import { PageState } from '@temps-sdk/ds'
 import { useQuery } from '@tanstack/react-query'
@@ -228,6 +229,11 @@ export function ServiceLogs() {
     return [...pages].reverse().flatMap((p) => p.lines)
   }, [data])
 
+  // The latest (oldest) page decides what the paging UI says: an empty page
+  // that stopped on the server's search budget still has a cursor, and is
+  // neither "no logs" nor "the beginning of the range".
+  const paging = logPagingState(data?.pages[data.pages.length - 1])
+
   const svc = service?.service
 
   // ── Scroll management: tail-on-load + preserve-position-on-prepend ──────
@@ -274,19 +280,25 @@ export function ServiceLogs() {
     }
   }, [pageCount])
 
+  const loadOlder = useCallback(() => {
+    if (!hasNextPage || isFetchingNextPage) return
+    const el = scrollRef.current
+    // Snapshot height+top so the prepend effect can restore the anchor.
+    if (el) {
+      pendingRestore.current = { height: el.scrollHeight, top: el.scrollTop }
+    }
+    void fetchNextPage()
+  }, [hasNextPage, isFetchingNextPage, fetchNextPage])
+
   const handleScroll = useCallback(() => {
     const el = scrollRef.current
     if (!el) return
-    if (
-      el.scrollTop <= LOAD_OLDER_THRESHOLD &&
-      hasNextPage &&
-      !isFetchingNextPage
-    ) {
-      // Snapshot height+top so the prepend effect can restore the anchor.
-      pendingRestore.current = { height: el.scrollHeight, top: el.scrollTop }
-      fetchNextPage()
+    // A stalled walk (empty page on the search budget) waits for "Keep
+    // searching" rather than scanning the rest of the range unattended.
+    if (el.scrollTop <= LOAD_OLDER_THRESHOLD && !paging.stalled) {
+      loadOlder()
     }
-  }, [hasNextPage, isFetchingNextPage, fetchNextPage])
+  }, [loadOlder, paging.stalled])
 
   function toggleLevel(level: LogLevel) {
     setActiveLevels((prev) =>
@@ -487,6 +499,16 @@ export function ServiceLogs() {
           <span className="text-xs text-muted-foreground sm:ml-auto">
             {rangeLabel} · {lines.length} line{lines.length === 1 ? '' : 's'}
             {hasNextPage ? '+' : ''}
+            {paging.partial && (
+              <span title="The server stops each search after a time limit. The count is a lower bound; loading older logs continues from here.">
+                {' '}
+                · searched back to{' '}
+                {paging.searchedBackTo
+                  ? formatSearchedBackTo(paging.searchedBackTo)
+                  : 'part of the range'}{' '}
+                so far
+              </span>
+            )}
           </span>
         </div>
 
@@ -530,6 +552,27 @@ export function ServiceLogs() {
               <Skeleton key={i} className="h-5 w-full" />
             ))}
           </div>
+        ) : lines.length === 0 && hasNextPage ? (
+          <div className="rounded-md border border-dashed p-8 text-center text-sm text-muted-foreground">
+            <p>No matches yet</p>
+            <p className="mt-1 text-xs">
+              {paging.searchedBackTo
+                ? `Searched back to ${formatSearchedBackTo(paging.searchedBackTo)} before the search time limit.`
+                : 'The search stopped at its time limit before the start of this range.'}
+            </p>
+            <Button
+              variant="outline"
+              size="sm"
+              className="mt-3"
+              disabled={isFetchingNextPage}
+              onClick={loadOlder}
+            >
+              {isFetchingNextPage && (
+                <Loader2 className="mr-2 h-3 w-3 animate-spin" />
+              )}
+              Keep searching
+            </Button>
+          </div>
         ) : lines.length === 0 ? (
           <div className="rounded-md border border-dashed p-8 text-center text-sm text-muted-foreground">
             No logs found for {rangeLabel.toLowerCase()}. Logs appear here once
@@ -549,9 +592,31 @@ export function ServiceLogs() {
                   <Loader2 className="h-3 w-3 animate-spin" />
                   Loading older logs…
                 </div>
+              ) : hasNextPage && paging.stalled ? (
+                <div className="flex flex-wrap items-center justify-center gap-x-2 py-1 text-xs text-muted-foreground">
+                  No older matches yet
+                  {paging.searchedBackTo
+                    ? ` (searched back to ${formatSearchedBackTo(paging.searchedBackTo)})`
+                    : ''}
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    className="h-7 text-xs"
+                    onClick={loadOlder}
+                  >
+                    Keep searching
+                  </Button>
+                </div>
               ) : hasNextPage ? (
-                <div className="py-1.5 text-center text-xs text-muted-foreground">
-                  Scroll up to load older logs
+                <div className="flex justify-center py-1">
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    className="h-7 text-xs text-muted-foreground"
+                    onClick={loadOlder}
+                  >
+                    Load older
+                  </Button>
                 </div>
               ) : (
                 <div className="py-1.5 text-center text-xs text-muted-foreground">
