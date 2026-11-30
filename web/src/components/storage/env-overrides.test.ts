@@ -71,9 +71,51 @@ describe('env overrides', () => {
     })
   })
 
-  test('no change sends nothing; removing every line clears', () => {
+  test('no change sends nothing; removing every line removes each name', () => {
     expect(buildEnvPatch({ A: '1' }, { A: '1' })).toBeUndefined()
     expect(buildEnvPatch({}, {})).toBeUndefined()
-    expect(buildEnvPatch({ A: '1' }, {})).toBeNull()
+    // Never `env: null`, which would also drop overrides added elsewhere
+    // since the editor loaded.
+    expect(buildEnvPatch({ A: '1', B: '2' }, {})).toEqual({ A: null, B: null })
+  })
+
+  test('keeps spaces around a value as typed', () => {
+    expect(parseEnvText('  GREETING=  hello  ')).toEqual({
+      ok: true,
+      overrides: { GREETING: '  hello  ' },
+    })
+  })
+
+  test('round-trips values a line cannot hold literally', () => {
+    const stored = {
+      MULTI: 'line one\nline two',
+      PADDED: ' x ',
+      QUOTED: '"already quoted"',
+      PLAIN: 'a=b',
+    }
+    const text = formatEnvText(stored)
+    expect(text.split('\n')).toHaveLength(4)
+    expect(text).toContain('MULTI="line one\\nline two"')
+    expect(text).toContain('PLAIN=a=b')
+    expect(parseEnvText(text)).toEqual({ ok: true, overrides: stored })
+    expect(parseEnvText('A="unterminated')).toEqual({
+      ok: false,
+      error: 'Line 1: the quoted value of A is not a valid JSON string',
+    })
+  })
+
+  test('treats prototype names as ordinary variables', () => {
+    const parsed = parseEnvText('constructor=1\n__proto__=2')
+    expect(parsed.ok).toBe(true)
+    const overrides = parsed.ok ? parsed.overrides : {}
+    expect(Object.keys(overrides).sort()).toEqual(['__proto__', 'constructor'])
+    expect(parseEnvText('toString=1').ok).toBe(true)
+    // A name only present on the prototype is not "unchanged".
+    expect(buildEnvPatch({}, { constructor: 'x' })).toEqual({
+      constructor: 'x',
+    })
+    expect(Object.keys(readEnvOverrides(JSON.parse('{"__proto__":"v"}')))).toEqual(
+      ['__proto__']
+    )
   })
 })

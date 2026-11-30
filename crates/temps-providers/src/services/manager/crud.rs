@@ -233,18 +233,7 @@ impl ExternalServiceManager {
         }
 
         // Serialize parameters to JSON and encrypt
-        let config_json = serde_json::to_string(&parameters).map_err(|e| {
-            ExternalServiceError::InternalError {
-                reason: format!("Failed to serialize config to JSON: {}", e),
-            }
-        })?;
-
-        let encrypted_config = self
-            .encryption_service
-            .encrypt_string(&config_json)
-            .map_err(|e| ExternalServiceError::InternalError {
-                reason: format!("Failed to encrypt config: {}", e),
-            })?;
+        let encrypted_config = self.encrypt_parameters(&parameters)?;
 
         let topology = request.topology.clone();
         let topology_for_txn = topology.clone();
@@ -819,18 +808,7 @@ impl ExternalServiceManager {
             })?;
 
         // Update the service configuration in the database with the new Docker image
-        let config_json = serde_json::to_string(&new_parameters).map_err(|e| {
-            ExternalServiceError::InternalError {
-                reason: format!("Failed to serialize config to JSON: {}", e),
-            }
-        })?;
-
-        let encrypted_config = self
-            .encryption_service
-            .encrypt_string(&config_json)
-            .map_err(|e| ExternalServiceError::InternalError {
-                reason: format!("Failed to encrypt config: {}", e),
-            })?;
+        let encrypted_config = self.encrypt_parameters(&new_parameters)?;
 
         // Update service config in database: `running`, or `starting` until
         // the readiness gate confirms the new image can serve a real request.
@@ -933,6 +911,7 @@ impl ExternalServiceManager {
                 service_id,
                 &strategy_key,
                 &service.topology,
+                service.node_id,
                 &mut existing_params,
                 &env_update,
             )?;
@@ -959,18 +938,7 @@ impl ExternalServiceManager {
         }
 
         // Serialize and encrypt the merged parameters
-        let config_json = serde_json::to_string(&existing_params).map_err(|e| {
-            ExternalServiceError::InternalError {
-                reason: format!("Failed to serialize config to JSON: {}", e),
-            }
-        })?;
-
-        let encrypted_config = self
-            .encryption_service
-            .encrypt_string(&config_json)
-            .map_err(|e| ExternalServiceError::InternalError {
-                reason: format!("Failed to encrypt config: {}", e),
-            })?;
+        let encrypted_config = self.encrypt_parameters(&existing_params)?;
 
         // Fail fast on a taken name, before anything is stopped. This is a
         // short transaction that is rolled back before any Docker work: the

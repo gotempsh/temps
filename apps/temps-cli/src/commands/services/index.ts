@@ -236,15 +236,20 @@ export function buildEnvOverrides(options: {
     return null
   }
   if (env.length === 0 && unset.length === 0) return undefined
-  const result: Record<string, string | null> = {}
-  for (const pair of env) {
+  // Null prototype, so a name such as `__proto__` or `constructor` is an
+  // ordinary own key rather than a prototype lookup or setter.
+  const result: Record<string, string | null> = Object.create(null)
+  // Errors name the argument's position, never its text: a mistyped
+  // `--env API_TOKEN:value` would otherwise print the secret to the
+  // terminal or a CI log.
+  for (const [index, pair] of env.entries()) {
     const eqIdx = pair.indexOf('=')
     if (eqIdx === -1) {
-      throw new Error(`Invalid --env "${pair}". Expected format: KEY=VALUE`)
+      throw new Error(`Invalid --env #${index + 1}: expected KEY=VALUE`)
     }
     const key = pair.slice(0, eqIdx).trim()
     if (!key) {
-      throw new Error(`Invalid --env "${pair}". Key cannot be empty`)
+      throw new Error(`Invalid --env #${index + 1}: the key before "=" is empty`)
     }
     result[key] = pair.slice(eqIdx + 1)
   }
@@ -253,7 +258,7 @@ export function buildEnvOverrides(options: {
     if (!key) {
       throw new Error('--unset-env needs a variable name')
     }
-    if (key in result) {
+    if (Object.hasOwn(result, key)) {
       throw new Error(`"${key}" is both set with --env and removed with --unset-env`)
     }
     result[key] = null
@@ -1252,6 +1257,7 @@ async function updateServiceAction(options: UpdateOptions): Promise<void> {
     }
   } catch (e) {
     warning((e as Error).message)
+    process.exitCode = 1
     return
   }
 

@@ -620,18 +620,33 @@ fn adopted_ports_from_inspect(
     Some((host_port("9000/tcp")?, host_port("9001/tcp")?))
 }
 
-/// Host ports this service's own container is bound to, whatever its state
-/// or image.
+/// Host ports this service's own container holds right now.
 ///
-/// Read from the container's *configured* bindings (`HostConfig.PortBindings`,
-/// kept while it is stopped) as well as the published ones. An image-only
-/// update stops the container and runs `init()` again, which re-probes the
-/// stored ports; the probe can still see them taken by the outgoing container
-/// (its bindings, or a port forwarder that has not let go yet), and used to
-/// move the service to a new API port (9002 -> 9939) even though the
-/// replacement takes the port back. A port in this set belongs to the service
-/// and is never relocated.
+/// Only a container that is running (or paused or restarting, which keep
+/// their bindings) holds ports; it is about to be replaced and gives them
+/// back, so the probe must not read them as taken by something else and
+/// move the service to a new API port (9002 -> 9939). Both its configured
+/// bindings (`HostConfig.PortBindings`) and the published ones count, since
+/// the published map can lag the configured one.
+///
+/// A stopped container holds nothing: its configured bindings are history,
+/// and the port may since have been taken by another process. Those ports go
+/// through the normal availability check like any other.
 fn own_host_ports_from_inspect(info: &bollard::models::ContainerInspectResponse) -> HashSet<u16> {
+    use bollard::models::ContainerStateStatusEnum as Status;
+    let holds_ports = info
+        .state
+        .as_ref()
+        .and_then(|state| state.status)
+        .is_some_and(|status| {
+            matches!(
+                status,
+                Status::RUNNING | Status::PAUSED | Status::RESTARTING
+            )
+        });
+    if !holds_ports {
+        return HashSet::new();
+    }
     let configured = info
         .host_config
         .as_ref()
@@ -2352,19 +2367,65 @@ impl ExternalService for RustfsService {
 
     async fn start(&self) -> Result<()> {
         let container_name = self.get_container_name();
-        self.docker
+        // Overrides saved since the container was created take a new
+        // container, through the data-preserving guard (RustFS services are
+        // never imported, so every container here is Temps-managed).
+        let mut deferred_failure = None;
+        let config = self.config.read().await.as_ref().cloned();
+        if let Some(config) = config {
+            if let Some(drift) = crate::env_overrides::container_drift(
+                &self.docker,
+                &container_name,
+                &config.env_overrides,
+            )
+            .await
+            {
+                info!(
+                    "Container {} has environment drift ({}), recreating it",
+                    container_name, drift
+                );
+                let limits = self.resource_limits.read().await.clone();
+                let result = self
+                    .recreate_container_guarded(
+                        &self.docker,
+                        &config,
+                        &limits,
+                        "applying its environment overrides",
+                    )
+                    .await;
+                match super::env_recreate_on_start(result, &self.instance_name(), &container_name)?
+                {
+                    super::EnvRecreateOnStart::Recreated => return Ok(()),
+                    super::EnvRecreateOnStart::StartOriginalThenFail(error) => {
+                        deferred_failure = Some(error);
+                    }
+                }
+            }
+        }
+        match self
+            .docker
             .start_container(
                 &container_name,
                 None::<bollard::query_parameters::StartContainerOptions>,
             )
             .await
-            .map_err(|e| {
-                EngineError::failed(
+        {
+            Ok(()) => {}
+            // Already running (a rollback can restore it running).
+            Err(bollard::errors::Error::DockerResponseServerError {
+                status_code: 304, ..
+            }) => {}
+            Err(e) => {
+                return Err(EngineError::failed(
                     self.instance_name(),
                     format!("Failed to start RustFS container: {}", e),
-                )
-            })?;
-        Ok(())
+                ));
+            }
+        }
+        match deferred_failure {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
     async fn stop(&self) -> Result<()> {
@@ -3471,6 +3532,7 @@ impl ExternalService for RustfsService {
                 }
             }
         }
+        crate::env_overrides::insert_string_parameter(&mut parameters, &new_config.env_overrides);
 
         let connection_info = format!(
             "s3://{}:***@{}:{}",
@@ -4624,15 +4686,10 @@ mod tests {
 
     // ---- #2124: API port stability across image-only updates ----
 
-    /// A stopped container on the outgoing image still names its host ports
-    /// in `HostConfig.PortBindings`; they belong to this service.
-    #[test]
-    fn own_ports_include_configured_bindings_of_a_stopped_container() {
-        let mut info = inspect_response(
-            bollard::models::ContainerStateStatusEnum::EXITED,
-            "rustfs/rustfs:1.0.0-beta.11-preview.1",
-            vec![],
-        );
+    fn with_configured_bindings(
+        status: bollard::models::ContainerStateStatusEnum,
+    ) -> bollard::models::ContainerInspectResponse {
+        let mut info = inspect_response(status, "rustfs/rustfs:1.0.0-beta.11-preview.1", vec![]);
         info.host_config = Some(bollard::models::HostConfig {
             port_bindings: Some(HashMap::from([
                 (
@@ -4652,11 +4709,36 @@ mod tests {
             ])),
             ..Default::default()
         });
+        info
+    }
 
+    /// A running container on the outgoing image holds its configured host
+    /// ports even before they show up as published; they belong to this
+    /// service.
+    #[test]
+    fn own_ports_include_configured_bindings_of_a_running_container() {
         assert_eq!(
-            own_host_ports_from_inspect(&info),
+            own_host_ports_from_inspect(&with_configured_bindings(
+                bollard::models::ContainerStateStatusEnum::RUNNING
+            )),
             HashSet::from([9002, 9003])
         );
+    }
+
+    /// A stopped container holds no port: another process may have taken
+    /// 9002 since, so its old bindings must not skip the availability check.
+    #[test]
+    fn stopped_container_bindings_are_not_owned_ports() {
+        for status in [
+            bollard::models::ContainerStateStatusEnum::EXITED,
+            bollard::models::ContainerStateStatusEnum::CREATED,
+            bollard::models::ContainerStateStatusEnum::DEAD,
+        ] {
+            assert!(
+                own_host_ports_from_inspect(&with_configured_bindings(status)).is_empty(),
+                "{status:?}"
+            );
+        }
     }
 
     #[test]

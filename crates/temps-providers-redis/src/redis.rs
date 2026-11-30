@@ -2619,21 +2619,83 @@ impl ExternalService for RedisService {
                 .await?;
             *self.config.write().await = Some(config);
         } else {
+            // Overrides saved since the container was created take a new
+            // container, through the data-preserving guard. Never for an
+            // imported, operator-owned container.
+            let mut deferred_failure = None;
+            let managed_config = existing_config
+                .as_ref()
+                .filter(|config| config.container_name.is_none());
+            if let Some(config) = managed_config {
+                if let Some(drift) = crate::env_overrides::container_drift(
+                    &self.docker,
+                    &container_name,
+                    &config.env_overrides,
+                )
+                .await
+                {
+                    info!(
+                        "Container {} has environment drift ({}), recreating it",
+                        container_name, drift
+                    );
+                    let limits = self.resource_limits.read().await.clone();
+                    let result = self
+                        .recreate_container_guarded(
+                            &self.docker,
+                            config,
+                            &config.password,
+                            &limits,
+                            ENV_OVERRIDES_OPERATION,
+                        )
+                        .await;
+                    match super::env_recreate_on_start(
+                        result,
+                        &self.instance_name(),
+                        &container_name,
+                    )? {
+                        super::EnvRecreateOnStart::Recreated => {
+                            self.wait_for_container_health(&self.docker, &container_name)
+                                .await?;
+                            info!("Redis container started successfully");
+                            return Ok(());
+                        }
+                        super::EnvRecreateOnStart::StartOriginalThenFail(error) => {
+                            deferred_failure = Some(error);
+                        }
+                    }
+                }
+            }
+            // By ID when the guard did not run; by name once it has, since a
+            // rollback puts the original back under its name.
             let container_id = existing_container
                 .and_then(|container| container.id.as_deref())
+                .filter(|_| deferred_failure.is_none())
                 .unwrap_or(&container_name);
-            self.docker
+            match self
+                .docker
                 .start_container(
                     container_id,
                     None::<bollard::query_parameters::StartContainerOptions>,
                 )
                 .await
-                .map_err(|e| {
-                    EngineError::failed(
+            {
+                Ok(()) => {}
+                // Already running (a rollback can restore it running).
+                Err(bollard::errors::Error::DockerResponseServerError {
+                    status_code: 304, ..
+                }) => {}
+                Err(e) => {
+                    return Err(EngineError::failed(
                         self.instance_name(),
                         format!("Failed to start existing Redis container: {}", e),
-                    )
-                })?;
+                    ));
+                }
+            }
+            if let Some(error) = deferred_failure {
+                self.wait_for_container_health(&self.docker, &container_name)
+                    .await?;
+                return Err(error);
+            }
         }
 
         self.wait_for_container_health(&self.docker, &container_name)
@@ -3238,7 +3300,7 @@ impl ExternalService for RedisService {
             )
         })?;
 
-        let parameters: HashMap<String, String> = config_json
+        let mut parameters: HashMap<String, String> = config_json
             .as_object()
             .map(|obj| {
                 obj.iter()
@@ -3246,6 +3308,10 @@ impl ExternalService for RedisService {
                     .collect()
             })
             .unwrap_or_default();
+        crate::env_overrides::insert_string_parameter(
+            &mut parameters,
+            &new_redis_config.env_overrides,
+        );
 
         let connection_info = if new_redis_config.password.is_empty() {
             format!("redis://localhost:{}", new_redis_config.port)

@@ -326,31 +326,45 @@ pub const IMPORTED_REASON: &str = "the service runs an existing container Temps 
 
 /// Whether a variable's value must be treated as a secret: write-only and
 /// masked in responses. Matched on `_`-separated name segments so that, e.g.,
-/// `RUSTFS_OBS_LOG_KEEP_FILES` is not mistaken for a key.
+/// `RUSTFS_OBS_LOG_KEEP_FILES` or `..._KEYSPACE_...` is not mistaken for a
+/// key. A segment is secret when it is one of the markers, or when it ends in
+/// a secret noun glued to a qualifier (`APIKEY`, `ACCESSTOKEN`,
+/// `CLIENTSECRET`, `DBPASSWORD`), or when the name holds a connection
+/// string (`..._CONNECTION_STRING`, `CONNSTR`), which embeds credentials.
+/// Masking a harmless value is the cheaper mistake, so the rules err that
+/// way.
 pub fn is_secret_env_name(name: &str) -> bool {
+    if name.to_ascii_uppercase().contains("CONNECTION_STRING") {
+        return true;
+    }
     const MARKERS: &[&str] = &[
         "HEADERS",
         "HEADER",
-        "TOKEN",
-        "SECRET",
-        "PASSWORD",
-        "PASSWD",
         "PASS",
         "PWD",
-        "KEY",
-        "CREDENTIAL",
-        "CREDENTIALS",
         "AUTH",
         "AUTHORIZATION",
         "BEARER",
         "DSN",
         "URL",
         "URI",
+        "CONNSTR",
+        "CONNECTIONSTRING",
+    ];
+    const SUFFIXES: &[&str] = &[
+        "TOKEN",
+        "SECRET",
+        "PASSWORD",
+        "PASSWD",
+        "PASSPHRASE",
+        "KEY",
+        "CREDENTIAL",
+        "CREDENTIALS",
     ];
     name.split('_').any(|segment| {
-        MARKERS
-            .iter()
-            .any(|marker| segment.eq_ignore_ascii_case(marker))
+        let upper = segment.to_ascii_uppercase();
+        MARKERS.iter().any(|marker| upper == *marker)
+            || SUFFIXES.iter().any(|suffix| upper.ends_with(suffix))
     })
 }
 
@@ -561,6 +575,17 @@ pub fn stored_overrides(value: Option<&JsonValue>) -> BTreeMap<String, String> {
 /// Replace the value of every secret-like override with [`MASKED_ENV_VALUE`],
 /// for a detail response.
 pub fn mask_secret_values(value: &mut JsonValue) {
+    // Parameters persisted as strings (a service created by a restore) hold
+    // the overrides as a JSON-encoded object. Decode it first, so its secret
+    // values are masked like any other; the response then shows the object.
+    if value.is_string() {
+        *value = JsonValue::Object(
+            stored_overrides(Some(value))
+                .into_iter()
+                .map(|(name, value)| (name, JsonValue::String(value)))
+                .collect(),
+        );
+    }
     if let Some(object) = value.as_object_mut() {
         for (name, value) in object.iter_mut() {
             if is_secret_env_name(name) && !value.is_null() {
@@ -623,6 +648,22 @@ pub fn label_key() -> String {
 /// The `(key, value)` label to put on a container created with `overrides`.
 pub fn container_label(overrides: &BTreeMap<String, String>) -> (String, String) {
     (label_key(), applied_names_label_value(overrides))
+}
+
+/// Record `overrides` in string-valued parameters (what a service created
+/// by a restore persists) as the JSON-encoded `env` parameter, which
+/// [`stored_overrides`] reads back. Nothing is added when there are none.
+pub fn insert_string_parameter(
+    parameters: &mut std::collections::HashMap<String, String>,
+    overrides: &BTreeMap<String, String>,
+) {
+    if overrides.is_empty() {
+        return;
+    }
+    // A map of strings always serialises; nothing to lose if it ever did not.
+    if let Ok(encoded) = serde_json::to_string(overrides) {
+        parameters.insert(ENV_OVERRIDES_PARAMETER.to_string(), encoded);
+    }
 }
 
 /// Read the stored overrides out of a service's raw parameters (the `env`
@@ -999,6 +1040,16 @@ mod tests {
             "SENTRY_DSN",
             "WEBHOOK_URL",
             "redis_pass",
+            "SERVICE_APIKEY",
+            "OAUTH_ACCESSTOKEN",
+            "OIDC_CLIENTSECRET",
+            "TLS_PRIVATEKEY",
+            "BACKUP_PASSPHRASE",
+            "DB_PASSPHRASE",
+            "DATABASE_CONNECTION_STRING",
+            "connection_string",
+            "APP_CONNSTR",
+            "apikey",
         ] {
             assert!(is_secret_env_name(name), "{name}");
         }
@@ -1007,9 +1058,38 @@ mod tests {
             "RUSTFS_OBS_USE_STDOUT",
             "RUSTFS_OBS_ENDPOINT",
             "RUSTFS_OBS_KEYSPACE_THING",
+            "TOKENS_PER_SECOND",
+            "MAX_CONNECTIONS",
+            "CONNECTION_TIMEOUT",
+            "PASSIVE_MODE",
+            "MALLOC_ARENA_MAX",
         ] {
             assert!(!is_secret_env_name(name), "{name}");
         }
+    }
+
+    /// A restored service persists string parameters: its overrides are
+    /// stored JSON-encoded, read back, and still masked in responses.
+    #[test]
+    fn string_parameter_round_trips_and_is_masked() {
+        let overrides = BTreeMap::from([
+            ("TZ".to_string(), "UTC".to_string()),
+            ("DB_PASSWORD".to_string(), "hunter2".to_string()),
+        ]);
+        let mut parameters = std::collections::HashMap::new();
+        insert_string_parameter(&mut parameters, &BTreeMap::new());
+        assert!(parameters.is_empty(), "no overrides, no parameter");
+        insert_string_parameter(&mut parameters, &overrides);
+
+        let mut stored = JsonValue::String(parameters[ENV_OVERRIDES_PARAMETER].clone());
+        assert_eq!(stored_overrides(Some(&stored)), overrides);
+
+        mask_secret_values(&mut stored);
+        assert_eq!(
+            stored,
+            serde_json::json!({ "TZ": "UTC", "DB_PASSWORD": MASKED_ENV_VALUE })
+        );
+        assert!(!stored.to_string().contains("hunter2"));
     }
 
     #[test]

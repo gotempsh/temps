@@ -401,13 +401,18 @@ impl MongodbService {
             .filter(|s| !s.is_empty())
             .is_some()
         {
-            let runtime: MongodbRuntimeConfig = serde_json::from_value(service_config.parameters)
-                .map_err(|e| {
-                EngineError::invalid_input(
-                    &self.name,
-                    format!("Failed to parse MongoDB runtime configuration: {}", e),
-                )
-            })?;
+            // The overrides are stored as the `env` parameter, which the
+            // runtime shape does not name: read them from there, so a
+            // replica-set service applies (and clears) them like any other.
+            let env_overrides = crate::env_overrides::from_parameters(&service_config.parameters);
+            let mut runtime: MongodbRuntimeConfig =
+                serde_json::from_value(service_config.parameters).map_err(|e| {
+                    EngineError::invalid_input(
+                        &self.name,
+                        format!("Failed to parse MongoDB runtime configuration: {}", e),
+                    )
+                })?;
+            runtime.env_overrides = env_overrides;
             return Ok(runtime);
         }
 
@@ -2437,9 +2442,10 @@ impl MongodbService {
                 } else if let Some(b) = v.as_bool() {
                     parameters.insert(k.clone(), b.to_string());
                 }
-                // Skip nested objects (none in MongodbRuntimeConfig).
+                // Nested objects are skipped; the overrides map follows.
             }
         }
+        crate::env_overrides::insert_string_parameter(&mut parameters, &config.env_overrides);
 
         let connection_info = format!(
             "mongodb://{}:***@{}:{}/{}?authSource=admin",
@@ -2905,29 +2911,16 @@ impl ExternalService for MongodbService {
                 .await;
                 match recreated {
                     Ok(_) => {}
-                    // The guard refused before touching anything: the
-                    // overrides are optional, the data is not. Start the
-                    // existing container unchanged.
-                    Err(e) if e.is_refusal() => {
-                        warn!(
-                            service = %self.name,
-                            container = %container_name,
-                            error = %e,
-                            "Not applying environment overrides; starting the existing container unchanged"
-                        );
-                        self.start_existing_container(&container_name).await?;
-                    }
-                    // A verified rollback put the original back: run it, but
-                    // report that the overrides did not apply.
+                    // The original is in place as it was: the guard refused
+                    // before touching anything (the data matters more than
+                    // the overrides), or a verified rollback put it back.
+                    // Run it, but report that the overrides did not apply.
                     Err(e) if e.original_in_place() => {
                         self.start_existing_container(&container_name).await?;
-                        return Err(EngineError::failed(
+                        return Err(super::env_overrides_not_applied(
                             &self.name,
-                            format!(
-                                "The environment overrides of MongoDB service '{}' were not \
-                                 applied; the previous container was restored and is running: {}",
-                                self.name, e
-                            ),
+                            &container_name,
+                            &e,
                         ));
                     }
                     // The rollback did not complete: never start anything
@@ -4599,6 +4592,34 @@ mod tests {
         );
     }
 
+    /// A service restored from one with overrides keeps them: the result's
+    /// string parameters carry them as the JSON-encoded `env` parameter.
+    #[test]
+    fn new_mongodb_service_result_keeps_env_overrides() {
+        let mut config = MongodbRuntimeConfig {
+            host: "localhost".to_string(),
+            port: "27018".to_string(),
+            database: "mydb".to_string(),
+            username: "root".to_string(),
+            password: "secret".to_string(),
+            docker_image: "gotempsh/mongodb-walg:8.0".to_string(),
+            replica_set: None,
+            keyfile_content: None,
+            container_name: None,
+            env_overrides: BTreeMap::new(),
+        };
+        let without = MongodbService::new_mongodb_service_result("svc", &config).unwrap();
+        assert!(!without.parameters.contains_key("env"));
+
+        config.env_overrides = BTreeMap::from([("TZ".to_string(), "UTC".to_string())]);
+        let with = MongodbService::new_mongodb_service_result("svc", &config).unwrap();
+        let stored = serde_json::Value::String(with.parameters["env"].clone());
+        assert_eq!(
+            crate::env_overrides::stored_overrides(Some(&stored)),
+            config.env_overrides
+        );
+    }
+
     #[test]
     fn test_new_mongodb_service_result_no_leaked_password_in_connection_info() {
         let config = MongodbRuntimeConfig {
@@ -5025,6 +5046,59 @@ mod tests {
             Some(original_keyfile.as_str())
         );
         assert_eq!(reloaded.replica_set.as_deref(), Some("rs0"));
+    }
+
+    /// A replica-set service reloads through the runtime path; its
+    /// overrides still come from the stored `env` parameter, and clearing
+    /// `env` clears them even if an older runtime snapshot carried some.
+    #[test]
+    fn runtime_config_reload_reads_env_overrides_from_env() {
+        let docker = match Docker::connect_with_local_defaults() {
+            Ok(d) => Arc::new(d),
+            Err(_) => return,
+        };
+        let service = MongodbService::new("test-env".to_string(), docker);
+        let base = serde_json::json!({
+            "host": "localhost",
+            "port": "27017",
+            "database": "admin",
+            "username": "root",
+            "password": "secret",
+            "docker_image": "gotempsh/mongodb-walg:8.0",
+            "replica_set": "rs0",
+            "keyfile_content": "a2V5ZmlsZQ==",
+            "env_overrides": { "STALE": "1" },
+        });
+        let config_with = |env: Option<serde_json::Value>| {
+            let mut parameters = base.clone();
+            if let Some(env) = env {
+                parameters["env"] = env;
+            }
+            ServiceConfig {
+                name: "test-env".into(),
+                service_type: ServiceType::Mongodb,
+                version: None,
+                parameters,
+            }
+        };
+
+        let reloaded = service
+            .get_mongodb_config(config_with(Some(serde_json::json!({ "TZ": "UTC" }))))
+            .expect("runtime config with env");
+        assert_eq!(
+            reloaded.env_overrides,
+            BTreeMap::from([("TZ".to_string(), "UTC".to_string())])
+        );
+        assert_eq!(reloaded.keyfile_content.as_deref(), Some("a2V5ZmlsZQ=="));
+
+        let cleared = service
+            .get_mongodb_config(config_with(None))
+            .expect("runtime config without env");
+        assert!(
+            cleared.env_overrides.is_empty(),
+            "{:?}",
+            cleared.env_overrides
+        );
     }
 
     #[test]

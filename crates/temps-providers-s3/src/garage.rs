@@ -2107,6 +2107,7 @@ impl ExternalService for GarageService {
                 }
             }
         }
+        crate::env_overrides::insert_string_parameter(&mut parameters, &new_config.env_overrides);
         Ok(super::NewServiceRestoreResult {
             parameters,
             connection_info: format!(

@@ -10,6 +10,7 @@ import { Button } from '@/components/ui/button'
 import {
   Form,
   FormControl,
+  FormDescription,
   FormField,
   FormItem,
   FormLabel,
@@ -33,6 +34,7 @@ import * as z from 'zod'
 import { getSupportedImages } from './UpgradeServiceDialog'
 import {
   ENV_OVERRIDES_PARAMETER,
+  type EnvOverrides,
   buildEnvPatch,
   formatEnvText,
   envPlaceholder,
@@ -150,6 +152,17 @@ export function EditServiceForm({
     () => readEnvOverrides(currentParameters?.[ENV_OVERRIDES_PARAMETER]),
     [currentParameters]
   )
+  // An S3 service on the legacy MinIO backend shares the s3 schema, but the
+  // server refuses overrides for it, so say so instead of offering an editor
+  // whose save would fail.
+  const envUnavailableReason =
+    currentParameters?.backend === 'minio'
+      ? 'Environment overrides are not available for MinIO services; RustFS and Garage support them.'
+      : undefined
+  // The overrides the editor's text was loaded from. A save diffs against
+  // this snapshot, not the latest refetch, so it changes only what the user
+  // edited and never removes a variable added elsewhere in the meantime.
+  const [envBaseline, setEnvBaseline] = useState<EnvOverrides>({})
 
   // Dynamically create the form schema based on parameters
   const formSchema = useMemo(() => {
@@ -212,11 +225,14 @@ export function EditServiceForm({
 
   // Load the stored overrides, but never over an edit in progress: a
   // refetch of the service must not discard what the user typed.
+  // The field is registered once the schema says the type has overrides, so
+  // the schema arriving after the service also reloads it.
   useEffect(() => {
     if (!form.getFieldState('envText').isDirty) {
       form.resetField('envText', { defaultValue: formatEnvText(storedEnv) })
+      setEnvBaseline(storedEnv)
     }
-  }, [storedEnv, form])
+  }, [storedEnv, envSchema, form])
 
   // Set default values for parameters when they are loaded
   // Uses current parameter values as defaults, falling back to empty strings
@@ -295,10 +311,10 @@ export function EditServiceForm({
       Object.assign(processedParameters, values.parameters)
     }
 
-    if (envSchema) {
+    if (envSchema && !envUnavailableReason) {
       const parsed = parseEnvText(values.envText)
       if (parsed.ok) {
-        const patch = buildEnvPatch(storedEnv, parsed.overrides)
+        const patch = buildEnvPatch(envBaseline, parsed.overrides)
         if (patch !== undefined) {
           processedParameters[ENV_OVERRIDES_PARAMETER] = patch
         }
@@ -464,7 +480,13 @@ export function EditServiceForm({
             )
           })}
 
-        {envSchema && (
+        {envSchema && envUnavailableReason && (
+          <p className="text-sm text-muted-foreground">
+            {envUnavailableReason}
+          </p>
+        )}
+
+        {envSchema && !envUnavailableReason && (
           <FormField
             control={form.control}
             name="envText"
@@ -480,14 +502,15 @@ export function EditServiceForm({
                     placeholder={envSchema.placeholder}
                   />
                 </FormControl>
-                <p className="text-sm text-muted-foreground">
-                  One KEY=VALUE per line. {envSchema.description} Saving
+                <FormDescription>
+                  One KEY=VALUE per line; quote a value as a JSON string to
+                  include line breaks. {envSchema.description} Saving
                   recreates the container; data is kept.
-                </p>
-                <p className="text-xs text-muted-foreground">
-                  Secret values show as *** — leave them as *** to keep the
-                  stored value, or remove the line to delete it.
-                </p>
+                  <span className="mt-1 block text-xs">
+                    Secret values show as *** — leave them as *** to keep the
+                    stored value, or remove the line to delete it.
+                  </span>
+                </FormDescription>
                 <FormMessage />
               </FormItem>
             )}

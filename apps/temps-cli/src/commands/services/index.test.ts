@@ -314,9 +314,31 @@ describe('buildEnvOverrides', () => {
   })
 
   test('rejects malformed pairs and contradictory flags', () => {
-    expect(() => buildEnvOverrides({ env: ['NOVALUE'] })).toThrow('Expected format: KEY=VALUE')
-    expect(() => buildEnvOverrides({ env: ['=x'] })).toThrow('Key cannot be empty')
+    expect(() => buildEnvOverrides({ env: ['NOVALUE'] })).toThrow('Invalid --env #1: expected KEY=VALUE')
+    expect(() => buildEnvOverrides({ env: ['A=1', '=x'] })).toThrow('Invalid --env #2: the key before "=" is empty')
     expect(() => buildEnvOverrides({ env: ['A=1'], unsetEnv: ['A'] })).toThrow('both set')
+  })
+
+  test('never echoes a malformed argument, which may hold a secret', () => {
+    for (const env of [['API_TOKEN:private-value'], ['=private-value']]) {
+      let message = ''
+      try {
+        buildEnvOverrides({ env })
+      } catch (e) {
+        message = (e as Error).message
+      }
+      expect(message).toContain('Invalid --env #1')
+      expect(message).not.toContain('private-value')
+    }
+  })
+
+  test('treats prototype names as ordinary keys', () => {
+    // `constructor` would be found through the prototype of a plain object,
+    // and `__proto__` would replace the prototype instead of being a key.
+    expect(() => buildEnvOverrides({ unsetEnv: ['constructor'] })).not.toThrow()
+    const result = buildEnvOverrides({ env: ['__proto__=x'], unsetEnv: ['toString'] })
+    expect(Object.keys(result ?? {})).toEqual(['__proto__', 'toString'])
+    expect(JSON.parse(JSON.stringify(result))).toEqual(JSON.parse('{"__proto__":"x","toString":null}'))
   })
 })
 

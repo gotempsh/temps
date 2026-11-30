@@ -3748,6 +3748,7 @@ impl MariaDbService {
                 }
             }
         }
+        crate::env_overrides::insert_string_parameter(&mut parameters, &config.env_overrides);
         let connection_info = format!(
             "mysql://{}:***@{}:{}/{}",
             config.username, config.host, config.port, config.database
@@ -4179,25 +4180,78 @@ impl ExternalService for MariaDbService {
             self.create_container(&self.docker, &config, &limits)
                 .await?;
         } else {
-            let container = &containers[0];
-            let is_running = matches!(
-                container.state,
-                Some(bollard::models::ContainerSummaryStateEnum::RUNNING)
-            );
-
-            if !is_running {
-                self.docker
-                    .start_container(
-                        &container_name,
-                        None::<bollard::query_parameters::StartContainerOptions>,
+            // Overrides saved since the container was created take a new
+            // container, through the data-preserving guard. Never for an
+            // imported, operator-owned container.
+            let mut deferred_failure = None;
+            let managed_config = existing_config
+                .as_ref()
+                .filter(|config| config.container_name.is_none());
+            if let Some(config) = managed_config {
+                if let Some(drift) = crate::env_overrides::container_drift(
+                    &self.docker,
+                    &container_name,
+                    &config.env_overrides,
+                )
+                .await
+                {
+                    info!(
+                        "Container {} has environment drift ({}), recreating it",
+                        container_name, drift
+                    );
+                    let limits = self.resource_limits.read().await.clone();
+                    let result = super::recreate_guard::recreate_preserving_data(
+                        super::recreate_guard::RecreateRequest {
+                            docker: &self.docker,
+                            engine: super::recreate_guard::ManagedEngine::MariaDb,
+                            service_name: &self.name,
+                            container_name: &container_name,
+                            replacement: self.replacement_storage(),
+                            operation: "applying its environment overrides",
+                        },
+                        || self.create_fresh_container(&self.docker, config, &limits),
                     )
                     .await
-                    .map_err(|e| {
-                        EngineError::failed(
-                            &self.name,
-                            format!("Failed to start MariaDB container: {}", e),
-                        )
-                    })?;
+                    .map(|_| ())
+                    .map_err(EngineError::from);
+                    match super::env_recreate_on_start(result, &self.name, &container_name)? {
+                        super::EnvRecreateOnStart::Recreated => {
+                            self.wait_for_container_health(&self.docker, &container_name)
+                                .await?;
+                            return Ok(());
+                        }
+                        super::EnvRecreateOnStart::StartOriginalThenFail(error) => {
+                            deferred_failure = Some(error);
+                        }
+                    }
+                }
+            }
+
+            // Listed before the guard ran; a rollback can leave the original
+            // running, which Docker answers with 304.
+            match self
+                .docker
+                .start_container(
+                    &container_name,
+                    None::<bollard::query_parameters::StartContainerOptions>,
+                )
+                .await
+            {
+                Ok(()) => {}
+                Err(bollard::errors::Error::DockerResponseServerError {
+                    status_code: 304, ..
+                }) => {}
+                Err(e) => {
+                    return Err(EngineError::failed(
+                        &self.name,
+                        format!("Failed to start MariaDB container: {}", e),
+                    ));
+                }
+            }
+            if let Some(error) = deferred_failure {
+                self.wait_for_container_health(&self.docker, &container_name)
+                    .await?;
+                return Err(error);
             }
         }
 
@@ -6157,6 +6211,35 @@ mod tests {
         let message = error.to_string();
         assert!(message.contains("Refusing to execute MariaDB image"));
         assert!(message.contains("must be immutable"));
+    }
+
+    /// A service restored from one with overrides keeps them: the result's
+    /// string parameters carry them as the JSON-encoded `env` parameter.
+    #[test]
+    fn new_service_result_keeps_env_overrides() {
+        let mut config = MariaDbConfig {
+            host: "localhost".into(),
+            port: "3306".into(),
+            database: "app".into(),
+            username: "app".into(),
+            password: "secretpass".into(),
+            root_password: "rootpass1".into(),
+            docker_image: MARIADB_IMAGE_REFERENCE_EXAMPLE.into(),
+            container_name: None,
+            size_profile: MariaDbSizeProfile::Small,
+            binlog_archive_interval: BinlogArchiveInterval::Min5,
+            env_overrides: BTreeMap::new(),
+        };
+        let without = MariaDbService::new_service_result(&config).expect("result");
+        assert!(!without.parameters.contains_key("env"));
+
+        config.env_overrides = BTreeMap::from([("TZ".to_string(), "UTC".to_string())]);
+        let with = MariaDbService::new_service_result(&config).expect("result");
+        let stored = serde_json::Value::String(with.parameters["env"].clone());
+        assert_eq!(
+            crate::env_overrides::stored_overrides(Some(&stored)),
+            config.env_overrides
+        );
     }
 
     #[test]

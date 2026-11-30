@@ -69,20 +69,41 @@ impl ExternalServiceManager {
     }
 
     /// Merge an `env` update into the stored parameters of `service_id`.
+    ///
+    /// `strategy_key` is the update strategy, which configures a MinIO-backed
+    /// S3 service like any S3 service; the override policy instead follows
+    /// the engine that actually runs, read from the stored `backend`.
+    /// `node_id` tells an imported service (on this server, with the
+    /// operator's `container_name` stamped by import) from a managed service
+    /// on a worker node, whose stored `container_name` is the one the agent
+    /// reported for the container Temps created.
     pub(super) fn apply_env_overrides_update(
         service_id: i32,
         strategy_key: &str,
         topology: &str,
+        node_id: Option<i32>,
         parameters: &mut HashMap<String, serde_json::Value>,
         update: &serde_json::Value,
     ) -> Result<(), ExternalServiceError> {
         let key = crate::env_overrides::ENV_OVERRIDES_PARAMETER;
         let invalid =
             |reason: String| ExternalServiceError::ParameterValidationFailed { service_id, reason };
-        let imported = parameters
-            .get("container_name")
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|name| !name.is_empty());
+        let on_minio = matches!(strategy_key, "s3" | "blob")
+            && parameters
+                .get("backend")
+                .and_then(serde_json::Value::as_str)
+                .and_then(|backend| crate::externalsvc::ManagedS3BackendKind::parse(backend).ok())
+                == Some(crate::externalsvc::ManagedS3BackendKind::Minio);
+        let strategy_key = if on_minio {
+            crate::externalsvc::ManagedS3BackendKind::Minio.as_str()
+        } else {
+            strategy_key
+        };
+        let imported = node_id.is_none()
+            && parameters
+                .get("container_name")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|name| !name.is_empty());
         let policy = if imported {
             Err(crate::env_overrides::EnvOverrideError::NotSupported {
                 service_type: format!("imported {strategy_key}"),
@@ -278,6 +299,7 @@ mod tests {
             7,
             "rustfs",
             "standalone",
+            None,
             &mut parameters,
             &serde_json::json!({
                 "RUSTFS_OBS_ENDPOINT_HEADERS": "***",
@@ -299,6 +321,7 @@ mod tests {
             7,
             "rustfs",
             "standalone",
+            None,
             &mut parameters,
             &serde_json::Value::Null,
         )
@@ -313,6 +336,7 @@ mod tests {
             42,
             "s3",
             "standalone",
+            None,
             &mut parameters,
             &serde_json::json!({ "RUSTFS_ADDRESS": ":9000" }),
         ) {
@@ -327,6 +351,7 @@ mod tests {
                 42,
                 "postgres",
                 "standalone",
+                None,
                 &mut parameters,
                 &serde_json::json!({ "PGDATA": "/x" }),
             ),
@@ -337,6 +362,7 @@ mod tests {
                 42,
                 "postgres",
                 "cluster",
+                None,
                 &mut parameters,
                 &serde_json::json!({ "TZ": "UTC" }),
             ),
@@ -351,6 +377,7 @@ mod tests {
             42,
             "postgres",
             "standalone",
+            None,
             &mut imported,
             &serde_json::json!({ "TZ": "UTC" }),
         ) {
@@ -359,15 +386,50 @@ mod tests {
             }
             other => panic!("expected a validation error, got {other:?}"),
         }
+        // A managed service on a worker node also stores the container name
+        // the agent reported; it is not imported and takes overrides.
+        let mut on_worker = HashMap::from([(
+            "container_name".to_string(),
+            serde_json::json!("postgres-orders"),
+        )]);
+        ExternalServiceManager::apply_env_overrides_update(
+            42,
+            "postgres",
+            "standalone",
+            Some(3),
+            &mut on_worker,
+            &serde_json::json!({ "TZ": "UTC" }),
+        )
+        .expect("a worker service accepts overrides");
+        assert_eq!(on_worker["env"], serde_json::json!({ "TZ": "UTC" }));
         // Clearing nothing on a service without a policy is not an error.
         assert!(ExternalServiceManager::apply_env_overrides_update(
             42,
             "minio",
             "standalone",
+            None,
             &mut parameters,
             &serde_json::Value::Null,
         )
         .is_ok());
+
+        // An S3 service on MinIO is updated with the s3 strategy, but MinIO
+        // takes no overrides: the stored backend decides the policy.
+        let mut on_minio = HashMap::from([("backend".to_string(), serde_json::json!("minio"))]);
+        match ExternalServiceManager::apply_env_overrides_update(
+            42,
+            "s3",
+            "standalone",
+            None,
+            &mut on_minio,
+            &serde_json::json!({ "TZ": "UTC" }),
+        ) {
+            Err(ExternalServiceError::ParameterValidationFailed { reason, .. }) => {
+                assert!(reason.contains("minio"), "{reason}");
+            }
+            other => panic!("expected the MinIO refusal, got {other:?}"),
+        }
+        assert!(!on_minio.contains_key("env"));
     }
 
     /// Secret-like override values are write-only in detail responses.
