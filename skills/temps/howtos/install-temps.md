@@ -169,15 +169,22 @@ welcome steps: the install already covered the machine and the address.
    for `start`; the QuickStart sslip.io address or their domain for `setup`).
 2. Deploy their first project, the one they named in
    [step 1](#1-understand-what-the-user-wants-then-plan):
-   - **A project in this directory, or a path they give.** Follow
-     [Deploy an application](deploy-application.md) with the new install's
-     context. A new install has no Git provider connected yet, so create and
-     deploy from local files: `up --name <name> --manual --yes` builds the
-     image here with Docker and uploads it; `up --name <name> --static
-     --static-dir <dir> --yes` uploads a folder that is already built. Before
-     running it, tell the user the project name, what will be built or
-     uploaded, and the environment variable names and database it needs;
-     run it only after they agree.
+   - **A project in this directory, or a path they give.** A new install
+     has no Git provider connected yet, so deploy it from local files with
+     `drop`: it uploads the source (without `.git`, `node_modules` or `.env`
+     files), the server detects the framework from the files and builds it
+     there, so this computer needs no Docker even for a server install.
+
+     ```bash
+     bunx @temps-sdk/cli@beta --target-context "$context" drop "$project_dir" --name "$project_name"
+     ```
+
+     Before running it, tell the user the project name, what will be
+     uploaded, and the environment variable names and database the project
+     needs (see [Deploy an application](deploy-application.md)); run it only
+     after they agree. Do not use `up --manual` here: it builds from a
+     Dockerfile the server writes without seeing the source, which fails for
+     a project that has none.
    - **Nothing to deploy yet.** Offer the console's New project page
      (`<console URL>/projects/new`): templates, a Git repository after they
      connect a provider, or a Docker image. Do not invent a sample app.
