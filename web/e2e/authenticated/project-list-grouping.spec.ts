@@ -44,16 +44,13 @@ async function mockList(
   await page.route(/\/api\/git-providers(?:\?|$)/, (route) =>
     route.fulfill({ json: [] })
   )
-  // With no services, `/projects` sends the admin to `/welcome` until the
-  // welcome flow is finished or skipped. That state lives on the shared
-  // instance and other specs change it, so answer that it was finished: these
-  // specs are about the list's own empty states, not the redirect.
+  // An admin with no projects is sent to the welcome flow until setup is
+  // finished or skipped. Say it was, so the empty list is what stays on
+  // screen whatever the instance's own setup record says.
   await page.route(/\/api\/settings\/onboarding(?:\?|$)/, (route) =>
-    route.request().method() === 'GET'
-      ? route.fulfill({
-          json: { completed_at: '2026-01-01T00:00:00Z', done: [], later: [] },
-        })
-      : route.fallback()
+    route.fulfill({
+      json: { completed_at: '2026-01-01T00:00:00Z', done: [], later: [] },
+    })
   )
   return serviceRequests
 }

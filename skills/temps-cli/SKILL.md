@@ -120,6 +120,35 @@ Use these routing hints:
 | Manage agent capabilities | `sandbox`, `skills`, `mcp-servers`, `secrets`, `workflow`, `ai` |
 | Administer the platform | `platform`, `settings`, `users`, `audit` |
 
+## Addresses: which one goes where
+
+A Temps server has several addresses, and each works from a different place.
+Pick by who will open it, not by which one answered for you.
+
+| Address | Works from | Use it for | Check |
+|---|---|---|---|
+| External URL (Settings) | Operators, the CLI, and containers | The console and API. Every deployment gets it as `TEMPS_API_URL` (with `/api`), and sends telemetry and error reports there | `platform reach` |
+| An environment's domain | Visitors | Opening a deployed app | The deploy result and its reachability warning |
+| `<environment>.<project>.temps.local`, `<service>.temps.local` | Containers on the same Temps network only | App-to-app and app-to-database calls | Never opens from a laptop or a browser |
+
+- `localhost`, `127.0.0.1` and names under `localho.st` mean the machine a
+  request starts on. Inside a container that is the container itself: never
+  give one to an app as the address of Temps or of another app, and never set
+  one as the external URL of a server that runs deployments.
+- After a deploy, run `platform reach --json`. `state: "not_reachable"` means
+  the check found that containers cannot reach Temps at that address, so apps
+  that use it lose their calls to Temps, their telemetry and their error
+  reports; `reason` and `fix` say why and what to change, `cause` says whether
+  it is the address (`address`) or the network path (`connection`). `unknown`
+  is never a pass: the check has not run yet (also just after the external URL
+  changes), found no running container to try from (which is also what it
+  reports when the container runtime cannot be listed), or could not try a
+  connection from one; `reason` says which. The connection is tried from one
+  container on the control-plane host: `reachable` says nothing about apps on
+  worker nodes.
+- Changing the external URL is a mutation of platform settings: confirm it
+  first, and redeploy the apps that need the new address afterwards.
+
 ## Target contexts
 
 Use one named context per Temps server. Inspect contexts read-only before a

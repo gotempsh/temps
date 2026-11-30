@@ -1455,6 +1455,23 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
             .unwrap_or_else(|| "http://localho.st".to_string()))
     }
 
+    /// The address deployed containers are given to call Temps
+    /// (`TEMPS_API_URL`), with whether it can work from inside a container
+    /// at all: an unset external URL or a name for "this machine" cannot.
+    pub async fn workload_api_address(
+        &self,
+    ) -> Result<temps_core::workload_api_address::WorkloadApiAddress, ConfigServiceError> {
+        let settings = self.get_settings().await?;
+        let configured = settings
+            .external_url
+            .as_deref()
+            .is_some_and(|url| !url.trim().is_empty());
+        let base = settings
+            .external_url
+            .unwrap_or_else(|| "http://localho.st".to_string());
+        Ok(temps_core::workload_api_address::WorkloadApiAddress::from_base_url(&base, configured))
+    }
+
     /// Base URL handed to third parties that call back into Temps (ADR-051):
     /// `public_ingress_url` when set, `external_url` otherwise, the local
     /// default when neither is. No trailing slash.
@@ -7556,6 +7573,55 @@ mod tests {
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }
+    }
+
+    #[tokio::test]
+    async fn workload_api_address_says_whether_containers_can_use_the_external_url() {
+        use temps_core::workload_api_address::WorkloadApiAddressProblem;
+
+        let cases = [
+            (
+                None,
+                "http://localho.st/api",
+                Some(WorkloadApiAddressProblem::NotConfigured),
+            ),
+            (
+                Some("http://localhost:3000"),
+                "http://localhost:3000/api",
+                Some(WorkloadApiAddressProblem::PointsAtItself),
+            ),
+            (
+                Some("https://console.example.com/"),
+                "https://console.example.com/api",
+                None,
+            ),
+        ];
+        for (external, api_url, problem) in cases {
+            let db = MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results(vec![vec![settings_row_with_urls(external, None)]])
+                .into_connection();
+            let svc = ConfigService::new(test_config(), Arc::new(db));
+
+            let address = svc.workload_api_address().await.expect("address");
+
+            assert_eq!(address.api_url, api_url);
+            assert_eq!(address.problem, problem, "external URL {external:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn workload_api_address_reports_unreadable_settings() {
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_errors([sea_orm::DbErr::Custom("connection closed".into())])
+            .into_connection();
+        let svc = ConfigService::new(test_config(), Arc::new(db));
+
+        let error = svc
+            .workload_api_address()
+            .await
+            .expect_err("settings could not be read");
+
+        assert!(error.to_string().contains("connection closed"), "{error}");
     }
 
     // ADR-051 D1: one getter resolves the URL third parties are given.

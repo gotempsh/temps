@@ -29,7 +29,13 @@ import {
 } from '@tanstack/react-query'
 import { getCurrentUserOptions } from '@/api/client/@tanstack/react-query.gen'
 import { lazy, Suspense, useEffect, type ReactNode } from 'react'
-import { BrowserRouter, Route, Routes, useLocation } from 'react-router'
+import {
+  BrowserRouter,
+  Navigate,
+  Route,
+  Routes,
+  useLocation,
+} from 'react-router'
 import { toast, Toaster } from 'sonner'
 import { gitProviderSetupPath, problemSetupPath } from '@/lib/api-problem'
 import { useScrollToLinkedSection } from '@/hooks/useOpenSectionFromHash'
@@ -66,6 +72,7 @@ import {
   PageSkeleton,
 } from './components/layout/AppLoadingScreen'
 import { AcmeContactEmailBanner } from './components/alerts/AcmeContactEmailBanner'
+import { ControlPlaneReachBanner } from './components/alerts/ControlPlaneReachBanner'
 import { ProtectedLayout } from './components/layout/ProtectedLayout'
 import SandboxPreviewAccess from './pages/SandboxPreviewAccess'
 import { SettingsLayout } from './components/settings/SettingsLayout'
@@ -486,11 +493,6 @@ const OidcProviderDetailPage = lazy(() =>
     default: m.OidcProviderDetailPage,
   }))
 )
-const PluginInstallPage = lazy(() =>
-  import('./pages/settings/PluginInstallPage').then((m) => ({
-    default: m.PluginInstallPage,
-  }))
-)
 const PluginsPage = lazy(() =>
   import('./pages/settings/PluginsPage').then((m) => ({
     default: m.PluginsPage,
@@ -680,6 +682,9 @@ const FullAppRoutes = () => {
               {/* HTTPS for environment URLs needs a Let's Encrypt contact; asks
               for it inline while on-demand TLS is on and nothing else blocks. */}
               <AcmeContactEmailBanner />
+              {/* Deployed containers cannot reach this instance: their API
+              calls, telemetry and error reports are being lost. */}
+              <ControlPlaneReachBanner />
               {/* Wrap header with independent error boundary */}
               <ErrorBoundary
                 fallback={(error, _errorInfo, resetError) => (
@@ -1083,7 +1088,9 @@ const FullAppRoutes = () => {
                           <Route path="plugins" element={<PluginsPage />} />
                           <Route
                             path="plugins/install"
-                            element={<PluginInstallPage />}
+                            element={
+                              <Navigate to="/settings/plugins" replace />
+                            }
                           />
                           <Route
                             path="otel-pipeline"

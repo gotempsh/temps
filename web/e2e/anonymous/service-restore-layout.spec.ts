@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { expect, test } from '@playwright/test'
+import { emptyShellBody } from '../fixtures'
 
 test('the restore picker keeps snapshots identifiable and selectable without horizontal scrolling', async ({
   page,
@@ -66,7 +67,9 @@ test('the restore picker keeps snapshots identifiable and selectable without hor
         json: { backups: [], last_updated: created, scan_errors: [] },
       })
     }
-    return route.fulfill({ json: responses[url.pathname] ?? [] })
+    return route.fulfill({
+      json: responses[url.pathname] ?? emptyShellBody(url) ?? [],
+    })
   })
   await page.setViewportSize({ width: 320, height: 900 })
   await page.goto('/storage/7/restore?source=1')
@@ -85,12 +88,7 @@ test('the restore picker keeps snapshots identifiable and selectable without hor
     await expect(
       row.getByText(origin, { exact: true }).filter({ visible: true })
     ).toBeVisible()
-    for (const label of [
-      'completed',
-      'WAL-G',
-      '2.0 KB',
-      'From another server',
-    ]) {
+    for (const label of ['completed', 'WAL-G', '2.0 KB', 'Found in S3']) {
       await expect(
         row.getByText(label, { exact: true }).filter({ visible: true })
       ).toHaveCount(1)

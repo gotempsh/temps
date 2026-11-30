@@ -116,6 +116,16 @@ fn build_router(
     db: Arc<DatabaseConnection>,
     is_secure: bool,
 ) -> axum::Router {
+    behind_middleware(crate::handlers::configure_routes(), state, db, is_secure)
+}
+
+/// `routes` behind the production session/API-key middleware.
+pub(crate) fn behind_middleware(
+    routes: axum::Router<Arc<AuthState>>,
+    state: Arc<AuthState>,
+    db: Arc<DatabaseConnection>,
+    is_secure: bool,
+) -> axum::Router {
     let middleware = Arc::new(crate::temps_middleware::AuthMiddleware::new(
         state.api_key_service.clone(),
         state.auth_service.clone(),
@@ -124,7 +134,7 @@ fn build_router(
         db,
         crate::permission_denial_recorder::PermissionDenialRecorder::new(Arc::new(NoopAudit)),
     ));
-    let routes = crate::handlers::configure_routes().layer(axum::middleware::from_fn(
+    let routes = routes.layer(axum::middleware::from_fn(
         move |request: Request<Body>, next: Next| {
             let middleware = middleware.clone();
             async move { middleware.execute(request, next).await }

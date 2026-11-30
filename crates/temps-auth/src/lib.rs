@@ -40,6 +40,7 @@ pub mod oidc_service;
 mod oidc_types;
 mod permission_denial_recorder;
 mod plugin;
+pub mod plugin_page;
 pub mod rate_limit;
 pub mod sensitive_action;
 pub mod state;

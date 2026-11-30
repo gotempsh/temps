@@ -144,6 +144,29 @@ describe('ProjectCard in a dense list', () => {
     expect(markup).not.toContain('Source upload')
   })
 
+  test('a service that runs a plugin says so and asks its address for nothing', () => {
+    const plugin = renderToStaticMarkup(
+      <MemoryRouter>
+        <ProjectCard
+          project={{ ...project, is_plugin: true }}
+          layout="dense"
+          latestDeploymentMedia={{
+            latest_attempt_status: 'deployed',
+            url: 'https://plugin.example.test',
+            screenshot_location: 'screenshots/plugin.png',
+          }}
+        />
+      </MemoryRouter>
+    )
+    expect(plugin).toContain('>Plugin</')
+    expect(plugin).toContain('data-plugin-mark')
+    expect(plugin).not.toContain('<img')
+
+    const ordinary = render({ is_plugin: false })
+    expect(ordinary).not.toContain('>Plugin</')
+    expect(ordinary).not.toContain('data-plugin-mark')
+  })
+
   test('every row shows it opens its service', () => {
     expect(render({})).toContain('lucide-chevron-right')
   })

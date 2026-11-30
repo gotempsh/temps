@@ -137,7 +137,7 @@ Use this index or search for a top-level command heading to load only the releva
 - [`rollback`](#rollback) - Rollback to a previous deployment
 - [`open`](#open) - Open project URL in browser
 - [`cloud`](#cloud) - Temps Cloud
-- [`plugin`](#plugin) - Create and build TypeScript plugins, or install and manage external plugins
+- [`plugin`](#plugin) - Add a plugin from its image, approve its updates and manage its permissions; create TypeScript plugins
 - [`setup`](#setup) - PoC: install Temps on an existing Linux VPS over SSH and save a client context
 - [`start`](#start) - Run Temps on this computer, sign in the CLI and add the Temps skill for your coding agent
 - [`stop`](#stop) - Stop the Temps server and database started by `temps start`
@@ -16077,13 +16077,13 @@ List, acknowledge, and resolve alarms (container crashes, uptime, metrics, datab
 **Subcommands:**
 
 - `list` (`ls`) - List alarms, newest first
-- `summary` - Show active alarm counts by status, severity, and type
+- `summary` - Show active alarm counts by status, severity, type, and age
 - `ack` (`acknowledge`) - Acknowledge alarms by ID, or every alarm matching the filters with --all
 - `resolve` - Resolve alarms by ID, or every alarm matching the filters with --all
 - `acknowledge-alarm` - Acknowledge a firing alarm (marks it as seen but not resolved)
 - `resolve-alarm` - Resolve an alarm
 - `unsilence` - Lift an alarm's silence before it expires, so the next breach of the same alert notifies again
-- `silence` - Silence an alarm (and future re-fires of the same type/scope) for a chosen duration, without permanently..
+- `silence` - Mute this alarm's scope: new alarms of the same type, deployment, container, service and rule are not raised or notified for the duration. To clear alarms without muting future ones, use `alarms resolve`
 - `system` - System commands
 
 ### `alarms list` (alias: `ls`)
@@ -16102,6 +16102,8 @@ List alarms, newest first
 | `--type <type>` | Filter by alarm type (e.g. container_crash) | - | No |
 | `--environment-id <id>` | Filter by environment ID | - | No |
 | `--deployment-id <id>` | Filter by deployment ID | - | No |
+| `--since <duration>` | Only alarms that fired within this long (e.g. 30m, 24h, 7d, 2w) | - | No |
+| `--older-than <duration>` | Only alarms that fired more than this long ago (e.g. 7d) | - | No |
 | `--service-id <id>` | Only alarms of this external service | - | No |
 | `--page <n>` | Page number (default: 1) | - | No |
 | `--page-size <n>` | Items per page (default: 20, max: 100) | - | No |
@@ -16109,7 +16111,7 @@ List alarms, newest first
 
 ### `alarms summary`
 
-Show active alarm counts by status, severity, and type
+Show active alarm counts by status, severity, type, and age
 
 **Options:**
 
@@ -16118,6 +16120,7 @@ Show active alarm counts by status, severity, and type
 | `-p, --project <slug>` | Project slug (auto-detected from .temps/config.json or TEMPS_PROJECT) | - | No |
 | `--project-id <id>` | Project ID (instead of --project) | - | No |
 | `--system` | Target host-wide system alarms (disk space, worker nodes) instead of a project | - | No |
+| `--since <duration>` | Only count alarms that fired within this long (e.g. 24h, 7d) | - | No |
 | `--json` | Output in JSON format | - | No |
 
 ### `alarms ack` (alias: `acknowledge`)
@@ -16138,6 +16141,8 @@ Acknowledge alarms by ID, or every alarm matching the filters with --all
 | `--type <type>` | Filter by alarm type (e.g. container_crash) | - | No |
 | `--environment-id <id>` | Filter by environment ID | - | No |
 | `--deployment-id <id>` | Filter by deployment ID | - | No |
+| `--since <duration>` | Only alarms that fired within this long (e.g. 30m, 24h, 7d, 2w) | - | No |
+| `--older-than <duration>` | Only alarms that fired more than this long ago (e.g. 7d) | - | No |
 | `--all` | Target every alarm matching the filters instead of explicit IDs | - | No |
 | `--json` | Output in JSON format | - | No |
 
@@ -16159,6 +16164,8 @@ Resolve alarms by ID, or every alarm matching the filters with --all
 | `--type <type>` | Filter by alarm type (e.g. container_crash) | - | No |
 | `--environment-id <id>` | Filter by environment ID | - | No |
 | `--deployment-id <id>` | Filter by deployment ID | - | No |
+| `--since <duration>` | Only alarms that fired within this long (e.g. 30m, 24h, 7d, 2w) | - | No |
+| `--older-than <duration>` | Only alarms that fired more than this long ago (e.g. 7d) | - | No |
 | `--all` | Target every alarm matching the filters instead of explicit IDs | - | No |
 | `--json` | Output in JSON format | - | No |
 
@@ -16204,7 +16211,7 @@ Lift an alarm's silence before it expires, so the next breach of the same alert 
 
 ### `alarms silence`
 
-Silence an alarm (and future re-fires of the same type/scope) for a chosen duration, without permanently..
+Mute this alarm's scope: new alarms of the same type, deployment, container, service and rule are not raised or notified for the duration. To clear alarms without muting future ones, use `alarms resolve`
 
 **Usage:** `alarms silence <alarm-id> [options]`
 
@@ -16213,7 +16220,7 @@ Silence an alarm (and future re-fires of the same type/scope) for a chosen durat
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
-| `--duration-hours <n>` | How long to mute this alarm (and future re-fires of the same type/scope) for, in hours [required] | - | No |
+| `--duration-hours <n>` | Hours (1-168) to suppress new alarms of this scope (same type, deployment, container, service and rule), not only this alarm [required] | - | No |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -16227,7 +16234,7 @@ System commands
 - `acknowledge` - Acknowledge a firing system alarm
 - `resolve` - Resolve a system alarm
 - `unsilence` - Lift a system alarm's silence before it expires
-- `silence` - Silence a system alarm (and future re-fires of the same type/scope) for a chosen duration, without..
+- `silence` - Mute a system alarm's scope: new alarms of the same type and scope are not raised or notified for the duration. To clear alarms without muting future ones, use `alarms resolve --system`
 
 #### `alarms system acknowledge`
 
@@ -16268,7 +16275,7 @@ Lift a system alarm's silence before it expires
 
 #### `alarms system silence`
 
-Silence a system alarm (and future re-fires of the same type/scope) for a chosen duration, without..
+Mute a system alarm's scope: new alarms of the same type and scope are not raised or notified for the duration. To clear alarms without muting future ones, use `alarms resolve --system`
 
 **Usage:** `alarms system silence <alarm-id> [options]`
 
@@ -16276,7 +16283,7 @@ Silence a system alarm (and future re-fires of the same type/scope) for a chosen
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--duration-hours <n>` | How long to mute this alarm (and future re-fires of the same type/scope) for, in hours [required] | - | No |
+| `--duration-hours <n>` | Hours (1-168) to suppress new alarms of this scope (same type, deployment, container, service and rule), not only this alarm [required] | - | No |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -16736,6 +16743,7 @@ View platform and server information
 - `info` - Get platform information
 - `features` - Show which capabilities the server process actually provides
 - `access` - Get access and networking information
+- `reach` - Check whether deployed apps can reach Temps at the address they are given (TEMPS_API_URL). The connection is tried from one container on the control-plane host; apps on worker nodes are not tried
 - `private-ip` - Get the server private IP address
 - `public-ip` - Get the server public IP address
 - `update` - Check for and apply temps releases on the server
@@ -16823,6 +16831,16 @@ Show which capabilities the server process actually provides
 ### `platform access`
 
 Get access and networking information
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+### `platform reach`
+
+Check whether deployed apps can reach Temps at the address they are given (TEMPS_API_URL). The connection is tried from one container on the control-plane host; apps on worker nodes are not tried
 
 **Options:**
 
@@ -24395,64 +24413,47 @@ Get cloud capability
 
 ## `plugin`
 
-Create and build TypeScript plugins, or install and manage external plugins
+Add a plugin from its image, approve its updates and manage its permissions; create TypeScript plugins
 
 **Subcommands:**
 
-- `install` - Install a GitHub TypeScript plugin on the configured Temps server; the server uses its host Git credentials and Docker
-- `update` - Rebuild an installed GitHub plugin from its stored source; keep the current plugin if the update fails
-- `install-local` - Upload and activate a trusted native plugin on the configured Temps host
+- `add` - Deploy a plugin's image as a service and add it as a plugin, in one step; for a plugin that is already added, deploy the image as an update that waits for approval. The image comes from a registry (--image), from your Docker (--local-image) or from a Dockerfile built here (--build)
 - `grants` - Inspect or replace a plugin's host API permissions and AI limits
+- `services` - List the plugins, the service each runs as and whether it is running; also lists plugins that no longer run, with the reason
+- `reserve-service` - Set a service aside for a plugin before its image is first deployed, so the service's deployment token opens nothing from the plugin's first start on; temps plugin add does this itself
+- `release-service` - Give back a service that was set aside for a plugin and did not become one, for example after its image failed to deploy; its deployment tokens work again. A service that runs a plugin is given back with temps plugin remove
+- `add-service` - Make a deployed service a plugin; it starts with no permissions
+- `remove` - Remove a plugin and revoke its permissions; its service and the files it stored are kept
+- `update` - Show the build a plugin is pinned to and the update that waits for approval, with what it asks for
+- `approve-update` - Approve the update of a plugin that waits; an update is never applied without this, and it allows no new permissions
+- `disable` - Cut a plugin off from Temps at once: no requests, no events, no calls from it; its service, permissions and approved build are kept
+- `enable` - Let a disabled plugin connect again, with the permissions it had
+- `limits` - Show the memory and CPU a plugin's container is limited to: the limits of its service
 - `dev` - Run a plugin with a local simulated host, UI preview, and events (no Temps server)
 - `init` - Create a TypeScript plugin project
 - `build` - Build every platform selected in package.json; --all selects all six supported targets
 - `publish` - Build, publish native npm packages, verify ownership and submit for review; resumes interrupted releases
 - `api` - Api commands
 
-### `plugin install`
+### `plugin add`
 
-Install a GitHub TypeScript plugin on the configured Temps server; the server uses its host Git credentials and Docker
-
-**Usage:** `plugin install <repository> [options]`
+Deploy a plugin's image as a service and add it as a plugin, in one step; for a plugin that is already added, deploy the image as an update that waits for approval. The image comes from a registry (--image), from your Docker (--local-image) or from a Dockerfile built here (--build)
 
 **Options:**
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--path <path>` | Plugin subdirectory containing package.json and bun.lock (default: repository root) | - | No |
-| `--name <name>` | Advanced: require this plugin name (otherwise auto-detected) | - | No |
-| `--ref <ref>` | Advanced: branch, tag, or commit (otherwise repository default branch) | - | No |
-| `-y, --yes` | Trust the repository and allow installation without prompting | - | No |
-| `--grant <permissions...>` | Explicitly approve declared host permissions (default: none); e.g. ai_generate projects_read | - | No |
-| `--ai-daily-calls <count>` | Maximum AI attempts per day (0 pauses usage; default: 100) | - | No |
-| `--ai-max-tokens <count>` | Maximum output tokens per AI call (1–4096; default: 1024) | - | No |
-
-### `plugin update`
-
-Rebuild an installed GitHub plugin from its stored source; keep the current plugin if the update fails
-
-**Usage:** `plugin update <name> [options]`
-
-**Options:**
-
-| Flag | Description | Default | Required |
-|------|-------------|---------|----------|
-| `--ref <ref>` | Use a different branch, tag, or commit | - | No |
-| `-y, --yes` | Trust the update without prompting | - | No |
-
-### `plugin install-local`
-
-Upload and activate a trusted native plugin on the configured Temps host
-
-**Usage:** `plugin install-local <file> [options]`
-
-**Options:**
-
-| Flag | Description | Default | Required |
-|------|-------------|---------|----------|
-| `--name <name>` | Expected plugin manifest name | - | Yes |
-| `--plugin-version <version>` | Expected plugin manifest version | - | Yes |
-| `-y, --yes` | Approve execution of this file without prompting | - | No |
+| `--image <image>` | Image of the plugin in a registry the server pulls from, by digest or tag (e.g. registry.example.com/acme/reports:1.2.0) | - | No |
+| `--local-image <image>` | Image of the plugin in your Docker; it is uploaded to the server, no registry needed | - | No |
+| `--build` | Build the plugin's Dockerfile here, then upload the image to the server | - | No |
+| `--dockerfile <path>` | Dockerfile that --build builds (default: Dockerfile in the context) | - | No |
+| `--context <path>` | Directory that --build builds from (default: the current directory) | - | No |
+| `-p, --project <project>` | Slug or id of an existing service to deploy the image to; without it a new service is created | - | No |
+| `--name <name>` | Name of the service to create (default: taken from the image, or from the directory that is built) | - | No |
+| `-e, --environment <env>` | Environment name | `production` | No |
+| `--port <port>` | Port the plugin listens on, for a service that is created | `8080` | No |
+| `--health-check-path <path>` | Path the deployment is checked on; a plugin answers /health unless its manifest says otherwise | `/health` | No |
+| `--timeout <seconds>` | Seconds to wait for the deployment to be live | `300` | No |
 
 ### `plugin grants`
 
@@ -24460,12 +24461,12 @@ Inspect or replace a plugin's host API permissions and AI limits
 
 **Subcommands:**
 
-- `get` - Show current grants, actor identity, and AI availability
+- `get` - Show what a plugin asks for, what it is allowed, and what it can reach
 - `set` - Replace all host grants; --clear revokes all permissions immediately
 
 #### `plugin grants get`
 
-Show current grants, actor identity, and AI availability
+Show what a plugin asks for, what it is allowed, and what it can reach
 
 **Usage:** `plugin grants get <name>`
 
@@ -24482,7 +24483,101 @@ Replace all host grants; --clear revokes all permissions immediately
 | `--grant <permissions...>` | Complete list of permissions to grant | - | No |
 | `--ai-daily-calls <count>` | Daily AI call limit (0–10000) | - | No |
 | `--ai-max-tokens <count>` | Maximum AI output tokens per call (1–4096) | - | No |
+| `--write <areas...>` | With api_write: what may change (projects, environments, deployments). Omitted: nothing | - | No |
+| `--write-project <ids...>` | With api_write: the only services that may change. Omitted: every service | - | No |
 | `--clear` | Revoke all host permissions | - | No |
+
+### `plugin services`
+
+List the plugins, the service each runs as and whether it is running; also lists plugins that no longer run, with the reason
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--page <page>` | Page of the list to show (default: 1) | - | No |
+| `--page-size <size>` | Plugins per page, at most 100 (default: 20) | - | No |
+| `--name <name>` | Only the plugin with this name | - | No |
+
+### `plugin reserve-service`
+
+Set a service aside for a plugin before its image is first deployed, so the service's deployment token opens nothing from the plugin's first start on; temps plugin add does this itself
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--project <id>` | Id of the service the plugin will run as | - | Yes |
+
+### `plugin release-service`
+
+Give back a service that was set aside for a plugin and did not become one, for example after its image failed to deploy; its deployment tokens work again. A service that runs a plugin is given back with temps plugin remove
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--project <id>` | Id of the service to give back | - | Yes |
+
+### `plugin add-service`
+
+Make a deployed service a plugin; it starts with no permissions
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--project <id>` | Id of the service the plugin runs as | - | Yes |
+| `--environment <id>` | Id of the environment whose deployment is the plugin | - | Yes |
+
+### `plugin remove`
+
+Remove a plugin and revoke its permissions; its service and the files it stored are kept
+
+**Usage:** `plugin remove <name>`
+
+### `plugin update`
+
+Show the build a plugin is pinned to and the update that waits for approval, with what it asks for
+
+**Usage:** `plugin update <name> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output as JSON | - | No |
+
+### `plugin approve-update`
+
+Approve the update of a plugin that waits; an update is never applied without this, and it allows no new permissions
+
+**Usage:** `plugin approve-update <name> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--deployment <id>` | Id of the deployment you reviewed, as shown by temps plugin update | - | Yes |
+| `--review <review>` | The review you were shown by temps plugin update: it names the build and what it asks for | - | Yes |
+
+### `plugin disable`
+
+Cut a plugin off from Temps at once: no requests, no events, no calls from it; its service, permissions and approved build are kept
+
+**Usage:** `plugin disable <name>`
+
+### `plugin enable`
+
+Let a disabled plugin connect again, with the permissions it had
+
+**Usage:** `plugin enable <name>`
+
+### `plugin limits`
+
+Show the memory and CPU a plugin's container is limited to: the limits of its service
+
+**Usage:** `plugin limits <name>`
 
 ### `plugin dev`
 

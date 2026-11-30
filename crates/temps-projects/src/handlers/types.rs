@@ -443,6 +443,11 @@ pub struct ProjectResponse {
     /// a connected project may have no clone URL stored at all.
     #[schema(example = "gitlab")]
     pub git_provider_type: Option<String>,
+    /// Whether this service runs a plugin, or was created to run one and has
+    /// not been deployed yet. Temps reaches a plugin inside its container; the
+    /// service's own address is not one people open.
+    #[schema(example = false)]
+    pub is_plugin: bool,
     /// Authoritative repository visibility. A missing connection alone does
     /// not imply that an incompletely configured repository is public.
     pub is_public_repo: bool,
@@ -593,6 +598,7 @@ impl ProjectResponse {
             last_deployment: project.last_deployment,
             git_provider_connection_id: project.git_provider_connection_id,
             git_provider_type: project.git_provider_type,
+            is_plugin: project.is_plugin,
             is_public_repo: project.is_public_repo,
             git_url: project.git_url,
             attack_mode: project.attack_mode,

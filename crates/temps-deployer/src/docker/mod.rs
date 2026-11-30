@@ -24,7 +24,7 @@ pub(crate) mod file_capabilities;
 mod guards;
 mod image_builder;
 mod log_tail;
-mod network;
+pub(crate) mod network;
 mod runtime;
 mod secret_mounts;
 mod static_archive;

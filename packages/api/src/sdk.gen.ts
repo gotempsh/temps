@@ -1565,6 +1565,9 @@ import type {
   GetContainerSecurityData,
   GetContainerSecurityErrors,
   GetContainerSecurityResponses,
+  GetControlPlaneReachData,
+  GetControlPlaneReachErrors,
+  GetControlPlaneReachResponses,
   GetConversationData,
   GetConversationDetailData,
   GetConversationDetailErrors,
@@ -2697,9 +2700,6 @@ import type {
   InspectDropArchiveData,
   InspectDropArchiveErrors,
   InspectDropArchiveResponses,
-  InstallLocalFileData,
-  InstallLocalFileErrors,
-  InstallLocalFileResponses,
   InstantiateTemplateData,
   InstantiateTemplateErrors,
   InstantiateTemplateResponses,
@@ -23936,7 +23936,10 @@ export const listProjectAlarms = <ThrowOnError extends boolean = false>(
 
 /**
  * Acknowledge or resolve many alarms of a project at once — either the
- * explicit `alarm_ids` or every alarm matching `filter`.
+ * explicit `alarm_ids` or every alarm matching `filter`. A filter with
+ * `older_than` (and optionally `alarm_type`) clears a stale backlog without
+ * silencing anything: alarms that fire later are raised and notified as
+ * usual.
  */
 export const bulkUpdateProjectAlarms = <ThrowOnError extends boolean = false>(
   options: Options<BulkUpdateProjectAlarmsData, ThrowOnError>,
@@ -23960,7 +23963,8 @@ export const bulkUpdateProjectAlarms = <ThrowOnError extends boolean = false>(
   });
 
 /**
- * Get alarm counts by status/severity/type for a project (dashboard summary widget).
+ * Get open alarm counts by status/severity/type/age for a project
+ * (dashboard summary widget), optionally only for alarms fired `since` ago.
  */
 export const getProjectAlarmsSummary = <ThrowOnError extends boolean = false>(
   options: Options<GetProjectAlarmsSummaryData, ThrowOnError>,
@@ -24033,8 +24037,12 @@ export const unsilenceAlarm = <ThrowOnError extends boolean = false>(
   });
 
 /**
- * Silence an alarm (and future re-fires of the same type/scope) for a
- * chosen duration, without permanently resolving it.
+ * Silence an alarm's scope: for the chosen duration, new alarms of the same
+ * type, project, deployment, container, service and alert rule are not
+ * raised or notified. This mutes future re-fires, not just this alarm, and
+ * does not resolve it. To clear alarms from the open backlog without muting
+ * new ones, resolve them (`POST .../alarms/bulk` accepts `older_than`);
+ * acknowledged alarms stay open.
  */
 export const silenceAlarm = <ThrowOnError extends boolean = false>(
   options: Options<SilenceAlarmData, ThrowOnError>,
@@ -36524,7 +36532,8 @@ export const bulkUpdateSystemAlarms = <ThrowOnError extends boolean = false>(
   });
 
 /**
- * Get alarm counts by status/severity/type for system alarms (dashboard summary widget).
+ * Get open alarm counts by status/severity/type/age for system alarms
+ * (dashboard summary widget), optionally only for alarms fired `since` ago.
  */
 export const getSystemAlarmsSummary = <ThrowOnError extends boolean = false>(
   options?: Options<GetSystemAlarmsSummaryData, ThrowOnError>,
@@ -36604,8 +36613,12 @@ export const unsilenceSystemAlarm = <ThrowOnError extends boolean = false>(
   });
 
 /**
- * Silence a system alarm (and future re-fires of the same type/scope) for a
- * chosen duration, without permanently resolving it.
+ * Silence a system alarm's scope: for the chosen duration, new alarms of the
+ * same type and scope are not raised or notified. This mutes future
+ * re-fires, not just this alarm, and does not resolve it. To clear alarms
+ * from the open backlog without muting new ones, resolve them
+ * (`POST /system/alarms/bulk` accepts `older_than`); acknowledged alarms
+ * stay open.
  */
 export const silenceSystemAlarm = <ThrowOnError extends boolean = false>(
   options: Options<SilenceSystemAlarmData, ThrowOnError>,
@@ -36626,6 +36639,34 @@ export const silenceSystemAlarm = <ThrowOnError extends boolean = false>(
       "Content-Type": "application/json",
       ...options.headers,
     },
+  });
+
+/**
+ * Whether deployed containers can reach this Temps instance.
+ *
+ * Every deployment is given `TEMPS_API_URL`; its telemetry and error
+ * reports go to the same address. `state` is `not_reachable` when that
+ * address cannot work from a container (no external URL is set, or it is a
+ * name for "this machine") or when a connection tried from inside a
+ * running container did not open; `reason` says which, and `fix` and
+ * `setup_path` say what to change. `unknown` means nothing could be tried
+ * yet, which is normal before the first deployment.
+ */
+export const getControlPlaneReach = <ThrowOnError extends boolean = false>(
+  options?: Options<GetControlPlaneReachData, ThrowOnError>,
+): RequestResult<
+  GetControlPlaneReachResponses,
+  GetControlPlaneReachErrors,
+  ThrowOnError
+> =>
+  (options?.client ?? client).get<
+    GetControlPlaneReachResponses,
+    GetControlPlaneReachErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/system/control-plane-reach",
+    ...options,
   });
 
 export const listTeams = <ThrowOnError extends boolean = false>(
@@ -38871,28 +38912,6 @@ export const appGetWorkflowRun = <ThrowOnError extends boolean = false>(
     security: [{ scheme: "bearer", type: "http" }],
     url: "/workflows/v1/runs/{run_id}",
     ...options,
-  });
-
-export const installLocalFile = <ThrowOnError extends boolean = false>(
-  options: Options<InstallLocalFileData, ThrowOnError>,
-): RequestResult<
-  InstallLocalFileResponses,
-  InstallLocalFileErrors,
-  ThrowOnError
-> =>
-  (options.client ?? client).post<
-    InstallLocalFileResponses,
-    InstallLocalFileErrors,
-    ThrowOnError
-  >({
-    ...formDataBodySerializer,
-    security: [{ scheme: "bearer", type: "http" }],
-    url: "/x/plugins/install/file",
-    ...options,
-    headers: {
-      "Content-Type": null,
-      ...options.headers,
-    },
   });
 
 export const getPluginAiTools = <ThrowOnError extends boolean = false>(

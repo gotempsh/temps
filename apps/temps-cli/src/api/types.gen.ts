@@ -1639,6 +1639,25 @@ export type AiWorkspaceFileLimitsSettings = {
 };
 
 /**
+ * Open (firing or acknowledged) alarms by how long ago they fired. The
+ * buckets are disjoint and add up to `total_active`.
+ */
+export type AlarmAgeBucketsResponse = {
+    /**
+     * Fired between 24 hours and 7 days ago.
+     */
+    from_1d_to_7d: number;
+    /**
+     * Fired less than 24 hours ago.
+     */
+    last_24h: number;
+    /**
+     * Fired 7 days ago or earlier.
+     */
+    older_than_7d: number;
+};
+
+/**
  * Paginated list of alarms.
  */
 export type AlarmListResponse = {
@@ -1689,11 +1708,12 @@ export type AlarmResponse = {
     service_id?: number | null;
     severity: string;
     /**
-     * ISO-8601 UTC timestamp this alarm (and future re-fires of the same
-     * type/scope) are muted until, if currently silenced. Not cleared when
-     * the silence expires — check against the current time, or compare to
-     * `fired_at` on a *new* alarm of the same scope to know a silence has
-     * lapsed.
+     * ISO-8601 UTC timestamp until which new alarms of this alarm's scope
+     * (same type, project, deployment, container, service and alert rule)
+     * are suppressed, if it was silenced. The silence mutes re-fires; it
+     * does not change this alarm's own status. Not cleared when the silence
+     * expires — check against the current time, or compare to `fired_at` on
+     * a *new* alarm of the same scope to know a silence has lapsed.
      */
     silenced_until?: string | null;
     status: string;
@@ -1705,15 +1725,25 @@ export type AlarmResponse = {
 };
 
 /**
- * Re-export AlarmSummary for the OpenAPI schema.
+ * Counts of open (firing or acknowledged) alarms.
  */
 export type AlarmSummaryResponse = {
     acknowledged: number;
+    /**
+     * Open alarms split by age, so a stale backlog is distinguishable from
+     * new problems.
+     */
+    by_age: AlarmAgeBucketsResponse;
     by_type: {
         [key: string]: number;
     };
     critical: number;
     firing: number;
+    /**
+     * ISO-8601 UTC cut-off the counts are restricted to, when `since` was
+     * given.
+     */
+    since?: string | null;
     total_active: number;
     warning: number;
 };
@@ -4969,9 +4999,19 @@ export type BulkAlarmFilter = {
      */
     environment_id?: number | null;
     /**
+     * Only alarms that fired more than this long ago (`7d` clears a stale
+     * backlog without touching new alarms or silencing anything).
+     */
+    older_than?: string | null;
+    /**
      * Filter by severity: `info`, `warning`, or `critical`.
      */
     severity?: string | null;
+    /**
+     * Only alarms that fired within this long before now (`30m`, `24h`,
+     * `7d`, `2w`).
+     */
+    since?: string | null;
     /**
      * Filter by status: `firing` or `acknowledged`.
      */
@@ -8332,6 +8372,57 @@ export type ControlApplicationWorkspaceRequest = {
      */
     runtime?: string | null;
     snapshot_id?: string | null;
+};
+
+/**
+ * Which of the two checks found containers cannot reach Temps.
+ */
+export type ControlPlaneReachCause = 'address' | 'connection';
+
+/**
+ * Whether containers reach Temps.
+ */
+export type ControlPlaneReachState = 'reachable' | 'not_reachable' | 'unknown';
+
+/**
+ * What the console, the CLI and an agent are told.
+ *
+ * It never names the container a connection was tried from: anyone who can
+ * read deployments sees this, and that container may belong to a project
+ * they cannot. The alarm, which only an administrator reads, names it.
+ */
+export type ControlPlaneReachStatus = {
+    /**
+     * The open alarm about it, when one is.
+     */
+    alarm_id?: number | null;
+    /**
+     * What every deployment receives as `TEMPS_API_URL`.
+     */
+    api_url: string;
+    cause?: ControlPlaneReachCause | null;
+    /**
+     * When a connection was last tried. `None` before the first pass and
+     * for a problem with the address itself, which needs no connection.
+     */
+    checked_at?: string | null;
+    /**
+     * What to do, when something is wrong.
+     */
+    fix?: string | null;
+    /**
+     * One or two sentences: what was found.
+     */
+    reason: string;
+    /**
+     * Console path of the page that fixes it.
+     */
+    setup_path?: string | null;
+    /**
+     * Since when that alarm has been open.
+     */
+    since?: string | null;
+    state: ControlPlaneReachState;
 };
 
 /**
@@ -12315,6 +12406,13 @@ export type DeploymentMetadata = {
      * Custom labels/tags for the deployment
      */
     labels?: Array<string>;
+    /**
+     * Docker image ID (sha256:...) a registry image resolved to when this
+     * deployment pulled it. A tag can be moved to other content later; this
+     * is the content this deployment's containers were created from. Absent
+     * when a worker node pulled the image itself.
+     */
+    pulledImageId?: string | null;
     /**
      * ID of the deployment this was rolled back from (if applicable)
      */
@@ -17248,10 +17346,6 @@ export type FileObject = {
     purpose?: string;
 };
 
-export type FileUpload = {
-    file: Blob | File;
-};
-
 export type FillSecretRequest = {
     /**
      * The credential. Stored encrypted; never returned and never shown to the
@@ -21454,23 +21548,6 @@ export type InsightStatus = 'active' | 'resolved';
 export type InsightsResponse = {
     count: number;
     data: Array<Insight>;
-};
-
-export type InstallPluginRequest = {
-    grants?: PluginGrantConfig | null;
-    /**
-     * Validated registry name only. URLs, paths, versions, and hashes are not
-     * accepted from HTTP callers.
-     */
-    name: string;
-};
-
-export type InstallPluginResponse = {
-    message: string;
-    name: string;
-    platform: string;
-    sha256: string;
-    version: string;
 };
 
 /**
@@ -28415,10 +28492,6 @@ export type PlatformFeatures = {
      */
     docker: boolean;
     /**
-     * External plugin binaries and plugin-owned files may be installed.
-     */
-    external_plugins?: boolean;
-    /**
      * Container images can be built by this process. Requires a local Docker
      * daemon; always `false` when `docker` is `false`.
      */
@@ -28504,17 +28577,6 @@ export type PluginAiToolsResponse = {
     installation_revision: string;
     tools: Array<AiToolInfo>;
 };
-
-export type PluginGrantConfig = {
-    ai_daily_call_limit: number;
-    ai_max_output_tokens: number;
-    permissions: Array<PluginHostPermission>;
-};
-
-/**
- * Host-owned permissions granted to one durable external-plugin actor.
- */
-export type PluginHostPermission = 'ai_generate' | 'projects_read' | 'environments_read' | 'deployments_read' | 'api_read' | 'api_write' | 'events_read';
 
 /**
  * Which policy decided a test.
@@ -29788,6 +29850,12 @@ export type ProjectResponse = {
      * system-wide default from settings.
      */
     image_retention_hours?: number | null;
+    /**
+     * Whether this service runs a plugin, or was created to run one and has
+     * not been deployed yet. Temps reaches a plugin inside its container; the
+     * service's own address is not one people open.
+     */
+    is_plugin: boolean;
     /**
      * Authoritative repository visibility. A missing connection alone does
      * not imply that an incompletely configured repository is public.
@@ -32082,23 +32150,6 @@ export type RegisterWireguardMeshResponse = {
     address: string;
     listen_port: number;
     prefix_len: number;
-};
-
-/**
- * The outer envelope signs the decoded bytes in `payload`. Encoding the
- * payload instead of reserializing a JSON object avoids ambiguous map order,
- * whitespace, and number representations.
- */
-export type RegistryEnvelope = {
-    key_id: string;
-    /**
-     * Standard-base64 encoded JSON [`RegistryDocument`].
-     */
-    payload: string;
-    /**
-     * Standard-base64 encoded 64-byte Ed25519 signature over payload bytes.
-     */
-    signature: string;
 };
 
 /**
@@ -37357,8 +37408,12 @@ export type Signal = {
  */
 export type SilenceAlarmRequest = {
     /**
-     * How long to mute this alarm (and future re-fires of the same
-     * type/scope) for, in hours. Must be between 1 and 168 (7 days).
+     * How long, in hours (1 to 168), to suppress new alarms of this alarm's
+     * scope: the same type, project, deployment, container, service and
+     * alert rule. The silence covers future re-fires of that scope, not
+     * only this alarm, and ends early if this alarm is resolved. To clear
+     * alarms from the open backlog without muting future ones, resolve them
+     * (acknowledged alarms stay open).
      */
     duration_hours: number;
 };
@@ -82404,6 +82459,16 @@ export type ListProjectAlarmsData = {
          */
         service_id?: number | null;
         /**
+         * Only alarms that fired within this long before now, as a number and a
+         * unit: `m`, `h`, `d` or `w` (e.g. `30m`, `24h`, `7d`).
+         */
+        since?: string | null;
+        /**
+         * Only alarms that fired more than this long ago (same format as
+         * `since`), e.g. `7d` for a stale backlog.
+         */
+        older_than?: string | null;
+        /**
          * Page number (1-based, default 1).
          */
         page?: number | null;
@@ -82416,6 +82481,10 @@ export type ListProjectAlarmsData = {
 };
 
 export type ListProjectAlarmsErrors = {
+    /**
+     * Invalid filter (alarm_type, status, severity, since or older_than)
+     */
+    400: unknown;
     /**
      * Unauthorized
      */
@@ -82491,11 +82560,21 @@ export type GetProjectAlarmsSummaryData = {
          */
         project_id: number;
     };
-    query?: never;
+    query?: {
+        /**
+         * Only count alarms that fired within this long before now, as a number
+         * and a unit: `m`, `h`, `d` or `w` (e.g. `24h`, `7d`).
+         */
+        since?: string | null;
+    };
     url: '/projects/{project_id}/alarms/summary';
 };
 
 export type GetProjectAlarmsSummaryErrors = {
+    /**
+     * Invalid since
+     */
+    400: unknown;
     /**
      * Unauthorized
      */
@@ -108423,6 +108502,16 @@ export type ListSystemAlarmsData = {
          */
         service_id?: number | null;
         /**
+         * Only alarms that fired within this long before now, as a number and a
+         * unit: `m`, `h`, `d` or `w` (e.g. `30m`, `24h`, `7d`).
+         */
+        since?: string | null;
+        /**
+         * Only alarms that fired more than this long ago (same format as
+         * `since`), e.g. `7d` for a stale backlog.
+         */
+        older_than?: string | null;
+        /**
          * Page number (1-based, default 1).
          */
         page?: number | null;
@@ -108435,6 +108524,10 @@ export type ListSystemAlarmsData = {
 };
 
 export type ListSystemAlarmsErrors = {
+    /**
+     * Invalid filter (alarm_type, status, severity, since or older_than)
+     */
+    400: unknown;
     /**
      * Unauthorized
      */
@@ -108500,11 +108593,21 @@ export type BulkUpdateSystemAlarmsResponse = BulkUpdateSystemAlarmsResponses[key
 export type GetSystemAlarmsSummaryData = {
     body?: never;
     path?: never;
-    query?: never;
+    query?: {
+        /**
+         * Only count alarms that fired within this long before now, as a number
+         * and a unit: `m`, `h`, `d` or `w` (e.g. `24h`, `7d`).
+         */
+        since?: string | null;
+    };
     url: '/system/alarms/summary';
 };
 
 export type GetSystemAlarmsSummaryErrors = {
+    /**
+     * Invalid since
+     */
+    400: unknown;
     /**
      * Unauthorized
      */
@@ -108683,6 +108786,37 @@ export type SilenceSystemAlarmResponses = {
      */
     200: unknown;
 };
+
+export type GetControlPlaneReachData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/system/control-plane-reach';
+};
+
+export type GetControlPlaneReachErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * The instance settings could not be read
+     */
+    500: unknown;
+};
+
+export type GetControlPlaneReachResponses = {
+    /**
+     * Whether deployed containers reach this Temps instance
+     */
+    200: ControlPlaneReachStatus;
+};
+
+export type GetControlPlaneReachResponse = GetControlPlaneReachResponses[keyof GetControlPlaneReachResponses];
 
 export type ListTeamsData = {
     body?: never;
@@ -112912,78 +113046,6 @@ export type AppGetWorkflowRunResponses = {
 };
 
 export type AppGetWorkflowRunResponse = AppGetWorkflowRunResponses[keyof AppGetWorkflowRunResponses];
-
-export type InstallLocalFileData = {
-    body: FileUpload;
-    headers: {
-        /**
-         * Operator approval to execute the file with this SHA-256
-         */
-        'X-Temps-Trust-Sha256': string;
-    };
-    path?: never;
-    query: {
-        name: string;
-        version: string;
-    };
-    url: '/x/plugins/install/file';
-};
-
-export type InstallLocalFileErrors = {
-    /**
-     * Invalid plugin identity, digest header or multipart upload
-     */
-    400: unknown;
-    /**
-     * Authentication required
-     */
-    401: unknown;
-    /**
-     * Administrator permission or sensitive-action authorization required
-     */
-    403: unknown;
-    /**
-     * Upload timed out
-     */
-    408: unknown;
-    /**
-     * Persistent storage is required or the existing installation uses a different source
-     */
-    409: unknown;
-    /**
-     * Executable exceeds the upload limit
-     */
-    413: unknown;
-    /**
-     * Additional verification required for this sensitive action
-     */
-    428: unknown;
-    /**
-     * Another file upload is in progress
-     */
-    429: unknown;
-    /**
-     * Could not stage, activate or persist the installation
-     */
-    500: unknown;
-    /**
-     * Plugin verification or startup failed
-     */
-    502: unknown;
-    /**
-     * Plugin actor activation is unavailable or the service is shutting down
-     */
-    503: unknown;
-};
-
-export type InstallLocalFileResponses = {
-    /**
-     * Plugin verified, installed and started
-     */
-    200: InstallPluginResponse;
-};
-
-export type InstallLocalFileResponse = InstallLocalFileResponses[keyof InstallLocalFileResponses];
 
 export type GetPluginAiToolsData = {
     body?: never;

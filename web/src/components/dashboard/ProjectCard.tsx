@@ -20,6 +20,7 @@ import {
   GitFork,
   Network,
   PackageOpen,
+  Puzzle,
   Radar,
   Users,
 } from 'lucide-react'
@@ -155,12 +156,27 @@ export function ExternalBadge() {
   )
 }
 
+/** The service runs a plugin: Temps manages it from the plugin settings. */
+export function PluginBadge() {
+  return (
+    <Badge
+      variant="outline"
+      className="h-4 shrink-0 gap-1 px-1.5 text-[10px] font-medium text-muted-foreground"
+      title="Runs a plugin. Temps reaches it inside its container; add, update and remove it under Settings, Plugins."
+    >
+      <Puzzle className="size-2.5" aria-hidden />
+      Plugin
+    </Badge>
+  )
+}
+
 function ProjectIdentitySubtitle({ project }: { project: ProjectResponse }) {
   const isServiceTemplate = project.project_type === 'service'
   const isExternal = project.hosting === 'external'
+  const isPlugin = project.is_plugin
   const showSlug = project.slug !== project.name
 
-  if (!showSlug && !isServiceTemplate && !isExternal) return null
+  if (!showSlug && !isServiceTemplate && !isExternal && !isPlugin) return null
 
   return (
     <div className="flex min-w-0 items-center gap-2">
@@ -168,6 +184,7 @@ function ProjectIdentitySubtitle({ project }: { project: ProjectResponse }) {
         <p className="truncate text-xs text-muted-foreground">{project.slug}</p>
       )}
       {isExternal && <ExternalBadge />}
+      {isPlugin && <PluginBadge />}
       {isServiceTemplate && (
         <Badge
           variant="outline"
@@ -340,6 +357,7 @@ export function ProjectCard({
               deploymentUrl={latestDeploymentMedia?.url}
               screenshotLocation={latestDeploymentMedia?.screenshot_location}
               templateImageUrl={project.service_template_image_url}
+              plugin={project.is_plugin}
             />
             <div className="min-w-0 flex-1">
               <div className="flex min-w-0 items-center gap-2">
@@ -416,6 +434,7 @@ export function ProjectCard({
             deploymentUrl={latestDeploymentMedia?.url}
             screenshotLocation={latestDeploymentMedia?.screenshot_location}
             templateImageUrl={project.service_template_image_url}
+            plugin={project.is_plugin}
             className="size-8"
           />
           <div className="min-w-0">

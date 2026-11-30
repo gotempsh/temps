@@ -465,7 +465,7 @@ bunx @temps-sdk/cli environments vars set \
 
 When a service belongs to a [Project](/docs/projects) (a group of services), the project's shared variables are one more layer. For a deployment of the service, from highest to lowest priority:
 
-1. **Values Temps sets for the platform**, such as `SENTRY_DSN`, `TEMPS_API_URL`, `TEMPS_API_TOKEN` and `CRON_SECRET`. A project variable cannot replace them. `HOST` (default `0.0.0.0`) is the exception: a service or project variable can set it.
+1. **Values Temps sets for the platform**, such as `SENTRY_DSN`, `TEMPS_API_URL`, `TEMPS_API_TOKEN`, `CRON_SECRET` and `TEMPS_PLUGIN_SECRET`. A project variable cannot replace them. `HOST` (default `0.0.0.0`) is the exception: a service or project variable can set it.
 2. **The service's own variables** (the environment-level and service-level values above). Where a service variable and a project variable with the same name both apply to the environment, the service's value wins.
 3. **The project's shared variables.** Within the project, a variable scoped to the environment's slug (for example `production`) wins over the project's all-environments variable with the same name.
 4. **Defaults from linked databases and storage**, such as `DATABASE_URL` from a linked PostgreSQL. A project variable overrides them, so one shared value can point every service at the same external database.

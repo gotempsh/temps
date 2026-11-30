@@ -3,12 +3,14 @@
 
 import type { Command } from 'commander'
 import { requireAuth } from '../../config/store.js'
-import { setupClient, client, getErrorMessage } from '../../lib/api-client.js'
+import { setupClient, client, getErrorMessage, getWebUrl } from '../../lib/api-client.js'
+import { controlPlaneReachLabel } from '../../lib/control-plane-reach.js'
 import { settingsWriteBody, settingsWriteError } from '../../lib/settings-revision.js'
 import {
   getPlatformInfo,
   getPlatformFeatures,
   getAccessInfo,
+  getControlPlaneReach,
   getPrivateIp,
   getPublicIp,
   getUpdateCapability,
@@ -48,6 +50,14 @@ export function registerPlatformCommands(program: Command): void {
     .description('Get access and networking information')
     .option('--json', 'Output in JSON format')
     .action(accessInfoAction)
+
+  platform
+    .command('reach')
+    .description(
+      'Check whether deployed apps can reach Temps at the address they are given (TEMPS_API_URL). The connection is tried from one container on the control-plane host; apps on worker nodes are not tried'
+    )
+    .option('--json', 'Output in JSON format')
+    .action(platformReachAction)
 
   platform
     .command('private-ip')
@@ -212,6 +222,53 @@ async function platformFeaturesAction(options: { json?: boolean }): Promise<void
     info(
       'This server runs no workloads of its own. Applications run on worker nodes joined with `temps join`.'
     )
+  }
+  newline()
+}
+
+async function platformReachAction(options: { json?: boolean }): Promise<void> {
+  await requireAuth()
+  await setupClient()
+
+  const reach = await withSpinner('Checking whether deployed apps reach Temps...', async () => {
+    const { data, error } = await getControlPlaneReach({ client })
+    if (error) {
+      throw new Error(getErrorMessage(error))
+    }
+    return data
+  })
+
+  if (!reach) {
+    info('The server did not say whether deployed apps reach Temps')
+    return
+  }
+
+  if (options.json) {
+    json(reach)
+    return
+  }
+
+  const label = controlPlaneReachLabel(reach.state)
+  newline()
+  header(`${icons.globe} Deployed apps → Temps`)
+  keyValue('TEMPS_API_URL', reach.api_url)
+  keyValue(
+    'Status',
+    reach.state === 'reachable'
+      ? colors.success(label)
+      : reach.state === 'not_reachable'
+        ? colors.error(label)
+        : colors.muted(label)
+  )
+  if (reach.checked_at) keyValue('Checked', formatDate(reach.checked_at))
+  if (reach.since) keyValue('Failing since', formatDate(reach.since))
+  newline()
+  if (reach.state === 'not_reachable') {
+    warning(reach.reason)
+    if (reach.fix) info(reach.fix)
+    if (reach.setup_path) info(`Settings: ${getWebUrl()}${reach.setup_path}`)
+  } else {
+    info(reach.reason)
   }
   newline()
 }

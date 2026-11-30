@@ -44,7 +44,7 @@ impl LoadBalancer {
             request_id = %ctx.request_id,
             method = %ctx.method,
             host = %ctx.host,
-            path = %ctx.path,
+            path = %temps_core::plugin_page::path_for_log(&ctx.path),
             user_agent = %ctx.user_agent,
             "Incoming request"
         );

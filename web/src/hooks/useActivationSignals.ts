@@ -16,6 +16,7 @@ import {
   getAiProviderStatusOptions,
   getAiHarnessStatusOptions,
   getPreviewDomainStatusOptions,
+  getControlPlaneReachOptions,
 } from '@/api/client/@tanstack/react-query.gen'
 import { useSettings } from './useSettings'
 import { useIsInstanceAdmin } from './useIsInstanceAdmin'
@@ -23,6 +24,7 @@ import { SIMULATE_EMPTY_INSTALL } from '@/lib/devSimulate'
 import { harnessStatusOf } from '@/lib/ai-onboarding'
 import { hasCompletedDeployment } from '@/lib/first-deploy'
 import { ROUTE_FAILURE_IGNORE } from '@/lib/route-query-failures'
+import { addressNeedsSetting } from '@/lib/control-plane-reach'
 
 export interface ActivationSignals {
   /** An external AI harness authenticated (see `GET /api-keys/ai-harness/status`) */
@@ -38,6 +40,12 @@ export interface ActivationSignals {
    * domain is usable, or a tunnel publishes environment hosts.
    */
   appsReachable: boolean
+  /**
+   * The address deployed apps are given to call Temps (`TEMPS_API_URL`) is
+   * one a container can use: an external URL is set and does not name
+   * "this machine".
+   */
+  appsReachTemps: boolean
   /** At least one project created */
   hasProject: boolean
   /** At least one deployment has completed (an app went live) */
@@ -64,6 +72,8 @@ export interface ActivationSignals {
     externalUrl: boolean
     dnsProviders: boolean
     team: boolean
+    /** The server did not say whether apps reach Temps (role or version). */
+    controlPlaneReach: boolean
   }
   /** True once all signals are loaded (used to avoid flash of incomplete state) */
   isLoaded: boolean
@@ -78,6 +88,7 @@ const NOTHING_UNREADABLE = {
   externalUrl: false,
   dnsProviders: false,
   team: false,
+  controlPlaneReach: false,
 }
 
 export function useActivationSignals(): ActivationSignals {
@@ -145,6 +156,19 @@ export function useActivationSignals(): ActivationSignals {
     staleTime: 60_000,
   })
 
+  // Whether deployed apps can call Temps. Readable by anyone who reads
+  // deployments; shares its cache entry with the app-wide banner.
+  const {
+    data: controlPlaneReach,
+    isLoading: controlPlaneReachLoading,
+    isError: controlPlaneReachUnreadable,
+  } = useQuery({
+    ...getControlPlaneReachOptions(),
+    retry: false,
+    staleTime: 60_000,
+    meta: { routeFailure: ROUTE_FAILURE_IGNORE },
+  })
+
   const { data: aiProviderStatus, isLoading: aiProviderStatusLoading } =
     useQuery({
       ...getAiProviderStatusOptions(),
@@ -172,6 +196,7 @@ export function useActivationSignals(): ActivationSignals {
       gitConnected: false,
       wildcardDomainReady: false,
       appsReachable: false,
+      appsReachTemps: false,
       hasProject: false,
       firstDeploySucceeded: false,
       externalUrlSet: false,
@@ -198,6 +223,7 @@ export function useActivationSignals(): ActivationSignals {
     !backupSchedulesLoading &&
     !dnsProvidersLoading &&
     !previewStatusLoading &&
+    !controlPlaneReachLoading &&
     !usersLoading &&
     !aiProviderStatusLoading &&
     !aiHarnessStatusLoading
@@ -218,6 +244,9 @@ export function useActivationSignals(): ActivationSignals {
     wildcardDomainReady
   )
 
+  const appsReachTemps =
+    !!controlPlaneReach && !addressNeedsSetting(controlPlaneReach)
+
   const hasProject = (projectsData?.projects?.length ?? 0) > 0
   const firstDeploySucceeded = hasCompletedDeployment(projectStatistics)
 
@@ -236,10 +265,19 @@ export function useActivationSignals(): ActivationSignals {
   // active user.
   const teamInvited = (usersData?.length ?? 0) > 1
 
-  const unreadable = isAdmin
-    ? NOTHING_UNREADABLE
-    : { externalUrl: true, dnsProviders: true, team: true }
-  const unreadableCount = Object.values(unreadable).filter(Boolean).length
+  const unreadable = {
+    ...(isAdmin
+      ? NOTHING_UNREADABLE
+      : { externalUrl: true, dnsProviders: true, team: true }),
+    controlPlaneReach: controlPlaneReachUnreadable,
+  }
+  // `controlPlaneReach` backs a checklist step only; it is not one of the
+  // counted signals below.
+  const unreadableCount = [
+    unreadable.externalUrl,
+    unreadable.dnsProviders,
+    unreadable.team,
+  ].filter(Boolean).length
 
   const completed = [
     aiHarnessConfigured,
@@ -261,6 +299,7 @@ export function useActivationSignals(): ActivationSignals {
     gitConnected,
     wildcardDomainReady,
     appsReachable,
+    appsReachTemps,
     hasProject,
     firstDeploySucceeded,
     externalUrlSet,

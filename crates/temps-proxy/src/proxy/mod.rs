@@ -1198,7 +1198,7 @@ impl LoadBalancer {
         debug!(
             request_id = %ctx.request_id,
             host = %ctx.host,
-            path = %ctx.path,
+            path = %temps_core::plugin_page::path_for_log(&ctx.path),
             routing_status,
             "serving console status page"
         );
@@ -1311,7 +1311,7 @@ impl LoadBalancer {
                 Self::traffic_classification(&ctx.path, &ctx.user_agent);
             let proxy_log_request = CreateProxyLogRequest {
                 method: ctx.method.clone(),
-                path: ctx.path.clone(),
+                path: temps_core::plugin_page::path_for_log(&ctx.path).into_owned(),
                 query_string: None,
                 host: ctx.host.clone(),
                 status_code: status_code as i16,
@@ -1854,7 +1854,7 @@ impl LoadBalancer {
                 Self::traffic_classification(&ctx.path, &ctx.user_agent);
             let proxy_log_request = CreateProxyLogRequest {
                 method: ctx.method.clone(),
-                path: ctx.path.clone(),
+                path: temps_core::plugin_page::path_for_log(&ctx.path).into_owned(),
                 query_string: ctx.query_string.clone(),
                 host: ctx.host.clone(),
                 status_code: status_code as i16,
@@ -1922,7 +1922,7 @@ impl LoadBalancer {
             "[{}] {} {} {} - {}ms - {}",
             ctx.method,
             ctx.host,
-            ctx.path,
+            temps_core::plugin_page::path_for_log(&ctx.path),
             upstream_response.status.as_u16(),
             duration.as_millis(),
             ctx.ip_address.clone().unwrap_or_default()
@@ -4231,7 +4231,7 @@ impl ProxyHttp for LoadBalancer {
 
             debug!(
                 "SSE stream response for path={}, setting streaming headers",
-                ctx.path
+                temps_core::plugin_page::path_for_log(&ctx.path)
             );
 
             // Skip visitor tracking and session creation for SSE
@@ -4243,7 +4243,7 @@ impl ProxyHttp for LoadBalancer {
             // WebSocket requires specific upgrade headers - don't modify them
             debug!(
                 "WebSocket upgrade response for path={}, preserving upgrade headers",
-                ctx.path
+                temps_core::plugin_page::path_for_log(&ctx.path)
             );
 
             // Skip visitor tracking and session creation for WebSocket
@@ -4285,7 +4285,10 @@ impl ProxyHttp for LoadBalancer {
         } else {
             debug!(
                 "Skipping visitor creation for: path={}, content_type={:?}, status={}, skip_tracking={}",
-                ctx.path, ctx.content_type, status_code, ctx.skip_tracking
+                temps_core::plugin_page::path_for_log(&ctx.path),
+                ctx.content_type,
+                status_code,
+                ctx.skip_tracking
             );
         }
 
@@ -4720,7 +4723,7 @@ impl ProxyHttp for LoadBalancer {
                     ctx.ip_address.as_deref().unwrap_or("unknown"),
                     ctx.host,
                     ctx.method,
-                    ctx.path
+                    temps_core::plugin_page::path_for_log(&ctx.path)
                 )
             };
         }
