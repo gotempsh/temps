@@ -1165,16 +1165,15 @@ fn ch_cumulative_snapshot(
 }
 
 /// DELTA histogram points with different bucket layouts in one bucket are
-/// all counted, on the union of their bounds, and a histogram without bounds
-/// is read as a histogram (see the TimescaleDB twin of this test).
+/// all counted, on the bounds they share; a histogram without bounds is read
+/// as a histogram; and a limited query reads every layout of the buckets it
+/// returns (see the TimescaleDB twin of this test).
 #[tokio::test]
 async fn query_metrics_delta_histograms_with_different_bounds_are_all_counted() {
     let Some((storage, _container)) = setup().await else {
         return; // Docker unavailable — skip gracefully.
     };
     let t0 = ch_window_origin();
-    // One export per minute (points with one timestamp and attribute set
-    // are deduplicated by the table's sort key).
     let point = |minute: i64, bounds: Vec<f64>, counts: Vec<u64>, sum: f64| {
         let mut p = ch_cumulative_snapshot(7010, t0, t0 + Duration::minutes(minute), [0; 4], &[]);
         p.temporality = Some(AggregationTemporality::Delta);
@@ -1190,32 +1189,55 @@ async fn query_metrics_delta_histograms_with_different_bounds_are_all_counted() 
     storage
         .store_metrics(vec![
             point(1, vec![10.0, 100.0], vec![3, 0, 1], 200.0),
-            point(2, vec![50.0], vec![2, 2], 150.0),
-            point(3, Vec::new(), vec![4], 40.0),
+            point(2, vec![10.0, 50.0, 100.0], vec![2, 1, 1, 0], 150.0),
+            point(6, Vec::new(), vec![4], 40.0),
         ])
         .await
         .expect("store");
 
+    let query = MetricQuery {
+        project_id: 7010,
+        metric_name: Some("http.server.duration".into()),
+        start_time: Some(t0),
+        end_time: Some(t0 + Duration::minutes(10)),
+        bucket_interval: Some("5 minutes".into()),
+        aggregation: MetricAggregation::Count,
+        ..Default::default()
+    };
     let buckets = storage
-        .query_metrics(MetricQuery {
-            project_id: 7010,
-            metric_name: Some("http.server.duration".into()),
-            start_time: Some(t0),
-            end_time: Some(t0 + Duration::minutes(5)),
-            bucket_interval: Some("5 minutes".into()),
-            aggregation: MetricAggregation::Count,
-            ..Default::default()
-        })
+        .query_metrics(query.clone())
         .await
         .expect("count query");
-    assert_eq!(buckets.len(), 1, "{buckets:?}");
-    let b = &buckets[0];
-    assert_eq!((b.count, b.value), (12, 12.0));
-    let summary = b.histogram_summary.as_ref().expect("a histogram window");
-    assert_eq!(summary.sum, 390.0);
-    assert_eq!(summary.bounds, vec![10.0, 50.0, 100.0]);
-    assert_eq!(summary.bucket_counts, vec![3, 2, 0, 7]);
+    assert_eq!(buckets.len(), 2, "{buckets:?}");
+    let first = &buckets[0];
+    assert_eq!((first.count, first.value), (8, 8.0));
+    let summary = first
+        .histogram_summary
+        .as_ref()
+        .expect("a histogram window");
+    assert_eq!(summary.sum, 350.0);
+    assert_eq!(summary.bounds, vec![10.0, 100.0]);
+    assert_eq!(summary.bucket_counts, vec![5, 2, 1]);
     assert_eq!((summary.min, summary.max), (None, None));
+    let no_bounds = buckets[1]
+        .histogram_summary
+        .as_ref()
+        .expect("a histogram window");
+    assert_eq!(buckets[1].count, 4);
+    assert_eq!(
+        (no_bounds.bounds.clone(), no_bounds.bucket_counts.clone()),
+        (Vec::<f64>::new(), vec![4])
+    );
+
+    let limited = storage
+        .query_metrics(MetricQuery {
+            limit: Some(1),
+            ..query
+        })
+        .await
+        .expect("limited count query");
+    assert_eq!(limited.len(), 1, "{limited:?}");
+    assert_eq!(limited[0].count, 8);
 }
 
 /// A five-minute-aligned instant two hours back.

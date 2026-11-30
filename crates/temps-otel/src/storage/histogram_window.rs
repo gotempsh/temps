@@ -262,10 +262,13 @@ fn estimate_sum(bounds: &[f64], bucket_counts: &[u64]) -> f64 {
 ///
 /// Count and sum always add up. Bucket counts add up position by position
 /// when both share a layout. When the bounds differ (replicas mid-rollout of
-/// new buckets), both are moved onto the union of their bounds: each bucket's
-/// count lands in the union bucket with the same upper bound, so every
-/// observation stays inside its original bucket and a quantile can read high
-/// within that bucket, never outside it.
+/// new buckets), both are coarsened onto the bounds they share: every source
+/// bucket lies inside exactly one bucket of the shared layout, so no
+/// observation is placed outside the range it was recorded in; only
+/// resolution is lost. With no shared bound at all, the result is a single
+/// bucket, and a quantile is unavailable (the caller reports the mean, as for
+/// a histogram recorded without bounds) rather than read from a bucket the
+/// observations may not be in. An empty side adopts the other's layout.
 ///
 /// An exact min/max survives only if every non-empty side reported one;
 /// otherwise it is left to the estimate from the combined buckets.
@@ -280,29 +283,41 @@ pub(crate) fn merge_summary(into: &mut HistogramSummary, other: HistogramSummary
         }
         return;
     }
-    let mut union: Vec<f64> = into.bounds.iter().chain(&other.bounds).copied().collect();
-    union.sort_by(f64::total_cmp);
-    union.dedup();
-    let mut counts = rebucket(&into.bounds, &into.bucket_counts, &union);
+    if other.bucket_counts.iter().all(|c| *c == 0) {
+        return;
+    }
+    if into.bucket_counts.iter().all(|c| *c == 0) {
+        into.bounds = other.bounds;
+        into.bucket_counts = other.bucket_counts;
+        return;
+    }
+    let shared: Vec<f64> = into
+        .bounds
+        .iter()
+        .filter(|b| other.bounds.contains(b))
+        .copied()
+        .collect();
+    let mut counts = coarsen(&into.bounds, &into.bucket_counts, &shared);
     for (a, b) in counts
         .iter_mut()
-        .zip(rebucket(&other.bounds, &other.bucket_counts, &union))
+        .zip(coarsen(&other.bounds, &other.bucket_counts, &shared))
     {
         *a += b;
     }
-    into.bounds = union;
+    into.bounds = shared;
     into.bucket_counts = counts;
 }
 
-/// Move counts laid out on `bounds` onto `target` (a superset of `bounds`):
-/// bucket `i` goes to the target bucket with the same upper bound, the
-/// overflow bucket to the overflow bucket.
-fn rebucket(bounds: &[f64], bucket_counts: &[u64], target: &[f64]) -> Vec<u64> {
+/// Move counts laid out on `bounds` onto `target` (a subset of `bounds`):
+/// bucket `(lower, upper]` goes to the first target bucket whose upper bound
+/// is at least `upper`, which contains it; the overflow bucket goes to the
+/// overflow bucket.
+fn coarsen(bounds: &[f64], bucket_counts: &[u64], target: &[f64]) -> Vec<u64> {
     let mut out = vec![0_u64; target.len() + 1];
     for (i, count) in bucket_counts.iter().enumerate() {
         let at = bounds
             .get(i)
-            .and_then(|upper| target.iter().position(|t| t == upper))
+            .and_then(|upper| target.iter().position(|t| t >= upper))
             .unwrap_or(target.len());
         if let Some(slot) = out.get_mut(at) {
             *slot += count;
@@ -799,20 +814,53 @@ mod tests {
 
     #[test]
     fn merge_of_different_layouts_keeps_every_observation_in_any_order() {
-        let a = histogram_summary(5, &[10.0], vec![3, 2]);
-        let b = histogram_summary(20, &[50.0], vec![10, 10]);
-        let mut ab = a.clone();
-        merge_summary(&mut ab, b.clone());
-        let mut ba = b;
-        merge_summary(&mut ba, a);
+        let a = histogram_summary(4, &[10.0, 50.0, 100.0], vec![1, 1, 1, 1]);
+        let b = histogram_summary(6, &[10.0, 100.0], vec![2, 3, 1]);
+        let c = histogram_summary(3, &[10.0, 50.0, 100.0], vec![0, 3, 0, 0]);
         let fields =
             |s: &HistogramSummary| (s.count, s.sum, s.bounds.clone(), s.bucket_counts.clone());
-        assert_eq!(fields(&ab), fields(&ba));
-        assert_eq!(ab.count, 25);
-        assert_eq!(ab.sum, 25.0);
-        assert_eq!(ab.bounds, vec![10.0, 50.0]);
-        // (≤10): 3 from a; (10,50]: 10 from b; overflow: 2 from a + 10 from b.
-        assert_eq!(ab.bucket_counts, vec![3, 10, 12]);
+        let mut abc = a.clone();
+        merge_summary(&mut abc, b.clone());
+        merge_summary(&mut abc, c.clone());
+        let mut cab = c;
+        merge_summary(&mut cab, a);
+        merge_summary(&mut cab, b);
+        assert_eq!(fields(&abc), fields(&cab));
+        assert_eq!((abc.count, abc.sum), (13, 13.0));
+        // Coarsened onto the shared bounds [10, 100]: (10,50] and (50,100]
+        // both lie inside (10,100].
+        assert_eq!(abc.bounds, vec![10.0, 100.0]);
+        // a: [1, 1+1, 1], b: [2, 3, 1], c: [0, 3, 0].
+        assert_eq!(abc.bucket_counts, vec![3, 8, 2]);
+    }
+
+    #[test]
+    fn merging_layouts_never_moves_observations_out_of_their_range() {
+        // 99 observations above 10 on bounds [10], one at or below 1e6 on
+        // bounds [1e6]: nothing is shared, so no bucket can place either
+        // group correctly, and the quantile is unavailable instead of
+        // reading the 99 as 1e6.
+        let mut a = histogram_summary(99, &[10.0], vec![0, 99]);
+        merge_summary(&mut a, histogram_summary(1, &[1_000_000.0], vec![1, 0]));
+        assert_eq!((a.count, a.bounds.clone()), (100, Vec::<f64>::new()));
+        assert_eq!(a.bucket_counts, vec![100]);
+        assert_eq!(histogram_quantile(0.95, &a.bounds, &a.bucket_counts), None);
+    }
+
+    #[test]
+    fn an_empty_side_adopts_the_other_layout() {
+        let mut empty = histogram_summary(0, &[], vec![0]);
+        merge_summary(&mut empty, histogram_summary(2, &[10.0], vec![1, 1]));
+        assert_eq!(
+            (empty.bounds.clone(), empty.bucket_counts.clone()),
+            (vec![10.0], vec![1, 1])
+        );
+        let mut full = histogram_summary(2, &[10.0], vec![1, 1]);
+        merge_summary(&mut full, histogram_summary(0, &[50.0], vec![0, 0]));
+        assert_eq!(
+            (full.bounds.clone(), full.bucket_counts.clone()),
+            (vec![10.0], vec![1, 1])
+        );
     }
 
     #[test]

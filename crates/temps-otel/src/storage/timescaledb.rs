@@ -1000,7 +1000,9 @@ impl TimescaleDbStorage {
 
         // ── DELTA / unspecified: element-wise sum per bucket layout ──
         // Points are only added position by position when they share their
-        // bounds; each layout is its own row, merged afterwards.
+        // bounds; each layout is its own row, merged afterwards. The row
+        // limit counts (bucket, group) keys, not rows, so every layout of a
+        // returned key is read.
         let (where_sql, where_values, next) = build_metrics_where(query);
         let (interval_param, first_group_param) = (next, next + 1);
         let limit_param = first_group_param + query.group_by.len() as u32;
@@ -1035,14 +1037,17 @@ impl TimescaleDbStorage {
                          AND COALESCE(histogram_count, 0) > 0) AS no_max \
                  FROM picked GROUP BY bucket{gb_csv}, bounds_key \
              ) \
-             SELECT s.bucket AS bucket, {series} AS series_values_json, \
-                    s.hcount AS hcount, s.hsum AS hsum, \
-                    CASE WHEN s.no_min = 0 THEN s.hmin END AS hmin, \
-                    CASE WHEN s.no_max = 0 THEN s.hmax END AS hmax, \
-                    s.bounds_key AS bounds_key, c.hbuckets AS hbuckets \
-             FROM scalars s JOIN counts_arr c {hist_join} \
-             ORDER BY s.bucket ASC \
-             LIMIT ${limit_param}",
+             SELECT * FROM ( \
+                 SELECT s.bucket AS bucket, {series} AS series_values_json, \
+                        s.hcount AS hcount, s.hsum AS hsum, \
+                        CASE WHEN s.no_min = 0 THEN s.hmin END AS hmin, \
+                        CASE WHEN s.no_max = 0 THEN s.hmax END AS hmax, \
+                        s.bounds_key AS bounds_key, c.hbuckets AS hbuckets, \
+                        dense_rank() OVER (ORDER BY s.bucket, {series}) AS key_rank \
+                 FROM scalars s JOIN counts_arr c {hist_join} \
+             ) ranked \
+             WHERE key_rank <= ${limit_param} \
+             ORDER BY bucket ASC",
             gb_select = gb_select(first_group_param),
             series = series_json("s."),
         );

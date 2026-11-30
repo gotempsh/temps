@@ -3658,9 +3658,10 @@ fn p95_query(project_id: i32, name: &str, from: DateTime<Utc>, to: DateTime<Utc>
 }
 
 /// DELTA histogram points in one bucket whose bucket layouts differ (a
-/// rollout of new bounds, or a histogram with no bounds at all) are all
-/// counted: each layout is summed on its own, then moved onto the union of
-/// the bounds, and a histogram without bounds is still read as a histogram.
+/// rollout of new bounds) are all counted, coarsened onto the bounds they
+/// share; a histogram with no bounds is still read as a histogram; and the
+/// row limit counts buckets, so a limited query still reads every layout of
+/// the buckets it returns.
 #[tokio::test]
 async fn delta_histograms_with_different_bounds_are_all_counted() {
     let Some((_db, storage)) = setup_storage().await else {
@@ -3669,9 +3670,9 @@ async fn delta_histograms_with_different_bounds_are_all_counted() {
     let project_id = 144;
     let name = "app.job.duration";
     let origin = window_origin();
-    let point = |bounds: Vec<f64>, counts: Vec<u64>, sum: f64| {
+    let point = |minute: i64, bounds: Vec<f64>, counts: Vec<u64>, sum: f64| {
         let mut p = histogram_point(project_id, name);
-        p.timestamp = origin + Duration::minutes(1);
+        p.timestamp = origin + Duration::minutes(minute);
         p.histogram_count = Some(counts.iter().sum());
         p.histogram_sum = Some(sum);
         p.histogram_min = None;
@@ -3682,24 +3683,43 @@ async fn delta_histograms_with_different_bounds_are_all_counted() {
     };
     storage
         .store_metrics(vec![
-            point(vec![10.0, 100.0], vec![3, 0, 1], 200.0),
-            point(vec![50.0], vec![2, 2], 150.0),
-            point(Vec::new(), vec![4], 40.0),
+            point(1, vec![10.0, 100.0], vec![3, 0, 1], 200.0),
+            point(2, vec![10.0, 50.0, 100.0], vec![2, 1, 1, 0], 150.0),
+            point(6, Vec::new(), vec![4], 40.0),
         ])
         .await
         .unwrap();
 
-    let mut query = p95_query(project_id, name, origin, origin + Duration::minutes(5));
+    let mut query = p95_query(project_id, name, origin, origin + Duration::minutes(10));
     query.aggregation = MetricAggregation::Count;
-    let buckets = storage.query_metrics(query).await.unwrap();
-    assert_eq!(buckets.len(), 1, "{buckets:?}");
-    let b = &buckets[0];
-    assert_eq!((b.count, b.value), (12, 12.0));
-    let summary = b.histogram_summary.as_ref().expect("a histogram window");
-    assert_eq!(summary.sum, 390.0);
-    assert_eq!(summary.bounds, vec![10.0, 50.0, 100.0]);
-    // <=10: 3; (10,50]: 2; (50,100]: 0; overflow: 1 + 2 + 4 (no bounds).
-    assert_eq!(summary.bucket_counts, vec![3, 2, 0, 7]);
+    let buckets = storage.query_metrics(query.clone()).await.unwrap();
+    assert_eq!(buckets.len(), 2, "{buckets:?}");
+    let first = &buckets[0];
+    assert_eq!((first.count, first.value), (8, 8.0));
+    let summary = first
+        .histogram_summary
+        .as_ref()
+        .expect("a histogram window");
+    assert_eq!(summary.sum, 350.0);
+    // Shared bounds [10, 100]: (10,50] and (50,100] both lie in (10,100].
+    assert_eq!(summary.bounds, vec![10.0, 100.0]);
+    assert_eq!(summary.bucket_counts, vec![5, 2, 1]);
+    let second = &buckets[1];
+    assert_eq!((second.count, second.value), (4, 4.0));
+    let no_bounds = second
+        .histogram_summary
+        .as_ref()
+        .expect("a histogram window");
+    assert_eq!(
+        (no_bounds.bounds.clone(), no_bounds.bucket_counts.clone()),
+        (Vec::<f64>::new(), vec![4])
+    );
+
+    // A limit of one bucket still reads both layouts of that bucket.
+    query.limit = Some(1);
+    let limited = storage.query_metrics(query).await.unwrap();
+    assert_eq!(limited.len(), 1, "{limited:?}");
+    assert_eq!(limited[0].count, 8);
 }
 
 /// A cumulative histogram is a running total since the series started, so the

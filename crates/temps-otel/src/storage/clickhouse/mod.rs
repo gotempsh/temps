@@ -3455,14 +3455,19 @@ impl OtelStorage for ClickHouseOtelStorage {
         // DELTA (and unspecified) histograms: every point holds one export
         // interval's observations, so a bucket adds the points that share a
         // bucket layout element-wise; layouts are merged afterwards. An exact
-        // min/max survives only if every non-empty point reported one.
+        // min/max survives only if every non-empty point reported one. The
+        // row limit counts (bucket, group) keys, not rows, so every layout of
+        // a returned key is read.
         let delta_sql = format!(
-            "SELECT bucket_ms, series_values, \
+            "SELECT bucket_ms, series_values, hcount, hsum, hmin, hmax, hbounds, hbuckets \
+             FROM ( \
+             SELECT bucket_ms, series_values, \
                  sum(s_count) AS hcount, sum(s_sum) AS hsum, \
                  if(countIf(s_min IS NULL AND s_count > 0) = 0, min(s_min), NULL) AS hmin, \
                  if(countIf(s_max IS NULL AND s_count > 0) = 0, max(s_max), NULL) AS hmax, \
                  s_bounds AS hbounds, \
-                 sumForEach(s_buckets) AS hbuckets \
+                 sumForEach(s_buckets) AS hbuckets, \
+                 dense_rank() OVER (ORDER BY bucket_ms, series_values) AS key_rank \
              FROM ( \
                  SELECT \
                      toInt64(toUnixTimestamp(toStartOfInterval(timestamp, {interval_sql}))) * 1000 AS bucket_ms, \
@@ -3481,8 +3486,9 @@ impl OtelStorage for ClickHouseOtelStorage {
                  GROUP BY bucket_ms, ah, s_bounds \
              ) \
              GROUP BY bucket_ms, series_values, s_bounds \
-             ORDER BY bucket_ms ASC \
-             LIMIT ?"
+             ) \
+             WHERE key_rank <= ? \
+             ORDER BY bucket_ms ASC"
         );
         let delta_rows = bind_filters(self.read.query(&delta_sql), query.start_time)
             .bind(limit)
