@@ -484,7 +484,7 @@ hickory-proto = { version = "0.26", default-features = false }
 hickory-resolver = "0.26"
 hickory-server = { version = "0.26", default-features = false }
 hmac = "0.13"
-htmd = "0.5"
+htmd = "0.6"
 httparse = "1.10"
 hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "tls12", "ring"] }
 hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
