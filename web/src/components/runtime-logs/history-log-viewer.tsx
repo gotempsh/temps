@@ -1332,6 +1332,14 @@ export default function HistoryLogViewer({
                   >
                     Retry — {olderError}
                   </Button>
+                ) : isPlaceholderData ? (
+                  // The previous filters' lines are still on screen while the
+                  // new first page loads; whether older lines exist is not
+                  // known yet, so neither "load older" nor "beginning".
+                  <span className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                    Loading results for the new filters...
+                  </span>
                 ) : olderExhausted || !canLoadOlder ? (
                   <span className="text-xs text-muted-foreground">
                     Beginning of logs in this time range

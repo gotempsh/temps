@@ -161,3 +161,64 @@ test('"Keep searching" cannot send the previous search\'s cursor while the new f
   expect(continuation?.cursor).toBe('filtered')
   expect(continuation?.levels).toEqual(['ERROR'])
 })
+
+test('a populated list says it is loading, not "Beginning of logs", while new filters load', async () => {
+  let releaseFiltered: (() => void) | undefined
+  const line = {
+    timestamp: '2026-11-30T11:30:00Z',
+    level: 'INFO',
+    stream: 'stdout',
+    service: 'web',
+    message: 'request served',
+    fields: null,
+    line_id: '1',
+    deploy_id: null,
+    container_id: 'abcdef0123456789',
+  }
+
+  mockApi({
+    'POST /logs/search': async (request) => {
+      const body = (await request.json()) as SearchBody
+      if (body.levels?.length) {
+        await new Promise<void>((resolve) => {
+          releaseFiltered = resolve
+        })
+        return jsonResponse({ lines: [], next_cursor: null, partial: false })
+      }
+      // More than one page: a cursor remains for the unfiltered search.
+      return jsonResponse({
+        lines: [line],
+        next_cursor: 'first',
+        partial: false,
+        available_sources: [],
+      })
+    },
+  })
+
+  render(
+    <QueryClientProvider
+      client={
+        new QueryClient({ defaultOptions: { queries: { retry: false } } })
+      }
+    >
+      <MemoryRouter>
+        <HistoryLogViewer
+          project={{ id: 17, slug: 'web', name: 'web' } as ProjectResponse}
+        />
+      </MemoryRouter>
+    </QueryClientProvider>
+  )
+
+  await screen.findByRole('button', { name: /Load older/ })
+  fireEvent.click(screen.getByRole('button', { name: 'ERROR' }))
+  await waitFor(() => expect(releaseFiltered).toBeDefined())
+
+  expect(screen.getByText(/Loading results for the new filters/)).toBeTruthy()
+  expect(screen.queryByText(/Beginning of logs in this time range/)).toBeNull()
+  expect(screen.queryByRole('button', { name: /Load older/ })).toBeNull()
+
+  releaseFiltered?.()
+  await waitFor(() =>
+    expect(screen.queryByText(/Loading results for the new filters/)).toBeNull()
+  )
+})
