@@ -28,6 +28,9 @@ It fails when:
   - a selection names a package or binary that does not exist, or selects
     nothing, so a renamed crate cannot silently empty a group.
 
+`--archive-filterset ARCHIVE [--also FILTERSET]` prints the filterset the test
+build packs that archive with: every binary a group reading it can select.
+
 `--measure LIST.json [--docker-tests-list LIST.json]` needs the output of
 `cargo nextest list --workspace --all-targets --message-format json`, which
 means a full test build, and reports per crate and binary how many tests each
@@ -201,6 +204,34 @@ class Filterset:
 
         return walk(self.tree)
 
+    def binary_level(self) -> str:
+        """This filterset without its `test()` predicates, for choosing binaries.
+
+        The result selects every binary this filterset can pick a test from,
+        and possibly more. A `test()` that narrows becomes `all()`; under an
+        odd number of `not` it becomes `none()`, so the exclusion it belongs to
+        removes nothing.
+        """
+
+        def walk(node, narrows: bool) -> str:
+            if node[0] == "predicate":
+                if node[1] == "test":
+                    return "all()" if narrows else "none()"
+                return f"{node[1]}({node[2]})"
+            if node[0] == "not":
+                return f"not ({walk(node[1], not narrows)})"
+            # A chain of one operator is written flat, not nested per operand.
+            operands, pending = [], [node]
+            while pending:
+                current = pending.pop()
+                if current[0] == node[0]:
+                    pending.extend((current[2], current[1]))
+                else:
+                    operands.append(walk(current, narrows))
+            return "(" + f" {node[0]} ".join(operands) + ")"
+
+        return walk(self.tree, True)
+
     def evaluate(self, binary: TestBinary, test: str | None = None) -> bool | None:
         """True or False, or None when the answer depends on an unknown test."""
 
@@ -256,8 +287,17 @@ class Selection:
     ignored: bool = False
 
 
+# A test group written as a job's `env` instead of a matrix entry: the required
+# unit groups are separate jobs, so that skipping one still reports its check.
+JOB_ENV_GROUP = "NEXTEST_GROUP"
+JOB_ENV_KEYS = {"NEXTEST_FILTER": "filter", "NEXTEST_ARCHIVE": "archive"}
+
+
 def _matrix_entries(text: str) -> list[dict[str, str]]:
-    """The `- group:` entries of a workflow, with their `filter` and `archive`.
+    """The test groups of a workflow, with their `filter` and `archive`.
+
+    A group is a `- group:` matrix entry, or a job whose `env` sets
+    `NEXTEST_GROUP` and `NEXTEST_FILTER`.
 
     A line parser so CI needs no PyYAML. It fails closed in `selections`: a
     group without a filter is an error, not an empty selection.
@@ -267,6 +307,7 @@ def _matrix_entries(text: str) -> list[dict[str, str]]:
     index = 0
     current: dict[str, str] | None = None
     item_indent = 0
+    keys = {"filter": "filter", "archive": "archive"}
     while index < len(lines):
         line = lines[index]
         stripped = line.strip()
@@ -276,6 +317,14 @@ def _matrix_entries(text: str) -> list[dict[str, str]]:
             current = {"group": stripped.split(":", 1)[1].strip()}
             entries.append(current)
             item_indent = indent
+            keys = {"filter": "filter", "archive": "archive"}
+            continue
+        if stripped.startswith(f"{JOB_ENV_GROUP}:"):
+            current = {"group": stripped.split(":", 1)[1].strip()}
+            entries.append(current)
+            # The other keys are this line's siblings, not its children.
+            item_indent = indent - 1
+            keys = JOB_ENV_KEYS
             continue
         if current is None or not stripped or stripped.startswith("#"):
             continue
@@ -283,8 +332,9 @@ def _matrix_entries(text: str) -> list[dict[str, str]]:
             current = None
             continue
         key, separator, value = stripped.partition(":")
-        if not separator or key not in {"filter", "archive"}:
+        if not separator or key not in keys:
             continue
+        key = keys[key]
         value = value.strip()
         if value in {">-", ">", "|", "|-"}:
             block: list[str] = []
@@ -379,6 +429,29 @@ def selections(root: Path) -> list[Selection]:
         for filterset, ignored in _cargo_test_runs(text):
             found.append(Selection(f"{source.stem}: {filterset}", Filterset(filterset), "default", ignored))
     return found
+
+
+def archive_filterset(root: Path, archive: str, also: list[str] | None = None) -> str:
+    """A filterset for the binaries the groups reading `archive` can run.
+
+    The test build packs one archive per name a group reads, so a job only
+    downloads and unpacks binaries it may run. `also` adds the filtersets of
+    readers this script cannot see, such as a script that runs the archive.
+    Anything a reader's filterset can select is in, so no test goes missing.
+    """
+    workflow = root / RUST_TESTS_WORKFLOW
+    if not workflow.is_file():
+        raise CoverageError(f"workflow not found: {workflow}")
+    readers = []
+    for group in _matrix_entries(workflow.read_text(encoding="utf-8")):
+        if group.get("archive", "default") != archive:
+            continue
+        if "filter" not in group:
+            raise CoverageError(f"group {group['group']} in {workflow} has no filter")
+        readers.append(group["filter"])
+    if not readers:
+        raise CoverageError(f"no test group in {workflow} reads the {archive} archive")
+    return " or ".join(Filterset(text).binary_level() for text in [*readers, *(also or [])])
 
 
 def load_allowlist(root: Path) -> dict[str, str]:
@@ -558,13 +631,18 @@ def load_nextest_list(path: Path) -> dict:
 def measure(all_selections: list[Selection], lists: dict[str, dict]) -> list[BinaryCoverage]:
     """Per binary, the selections running each test. `lists` is keyed by archive.
 
-    A selection only sees the archive it runs, because a feature-gated test
+    A selection only sees the build its archive is packed from, because a feature-gated test
     exists in one archive and not the other. An ignored test only counts as run
     by a selection that asks for ignored tests.
     """
     merged: dict[str, BinaryCoverage] = {}
     for archive, suites in lists.items():
-        relevant = [selection for selection in all_selections if selection.archive == archive]
+        # Every archive but docker-tests is packed from the default build.
+        relevant = [
+            selection
+            for selection in all_selections
+            if (selection.archive if selection.archive == "docker-tests" else "default") == archive
+        ]
         for binary_id, suite in suites.items():
             binary = TestBinary(suite["package-name"], suite["binary-name"], suite["kind"])
             coverage = merged.setdefault(binary_id, BinaryCoverage(suite["package-name"], binary_id))
@@ -605,8 +683,22 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--measure", type=Path, help="report per test from a `cargo nextest list` JSON file")
     parser.add_argument("--docker-tests-list", type=Path, help="the same list built with the docker-tests features")
     parser.add_argument("--verbose", action="store_true", help="with --measure, name each test that is not run")
+    parser.add_argument(
+        "--archive-filterset",
+        metavar="ARCHIVE",
+        help="print a filterset for the binaries the groups reading this archive can run",
+    )
+    parser.add_argument(
+        "--also",
+        action="append",
+        metavar="FILTERSET",
+        help="with --archive-filterset, another reader's filterset; repeatable",
+    )
     args = parser.parse_args(argv)
     try:
+        if args.archive_filterset:
+            print(archive_filterset(args.root, args.archive_filterset, args.also))
+            return 0
         if args.measure:
             lists = {"default": load_nextest_list(args.measure)}
             if args.docker_tests_list:

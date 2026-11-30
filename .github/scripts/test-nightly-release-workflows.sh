@@ -519,13 +519,18 @@ unless actual_release_permissions == expected_release_permissions
 end
 
 # A full disk in this job must leave evidence of what filled it.
-unit_test_steps = rust_tests.fetch("jobs").fetch("unit-tests").fetch("steps").map { |step| step["name"] }
+# The three unit groups share one list of steps, written under unit-a.
+unit_test_steps = rust_tests.fetch("jobs").fetch("unit-a").fetch("steps").map { |step| step["name"] }
 ["Free up disk space", "Start disk usage samples", "Run unit tests", "Report disk usage"].each_cons(2) do |first, second|
   abort "unit tests must run #{first} before #{second}" unless
     unit_test_steps.index(first) && unit_test_steps.index(second) &&
     unit_test_steps.index(first) < unit_test_steps.index(second)
 end
-unit_test_report = rust_tests.fetch("jobs").fetch("unit-tests").fetch("steps").find { |step| step["name"] == "Report disk usage" }
+%w[unit-b unit-integration].each do |group|
+  abort "#{group} must run the same steps as unit-a" unless
+    rust_tests.fetch("jobs").fetch(group).fetch("steps") == rust_tests.fetch("jobs").fetch("unit-a").fetch("steps")
+end
+unit_test_report = rust_tests.fetch("jobs").fetch("unit-a").fetch("steps").find { |step| step["name"] == "Report disk usage" }
 abort "the unit test disk report must still run after failed tests" unless
   unit_test_report["if"].to_s.include?("!cancelled()")
 abort "the unit test disk report must not fail the job" unless unit_test_report["continue-on-error"] == true

@@ -75,6 +75,6 @@ feature on in core and every engine crate too. Orchestrator tests take minutes:
   API, no Docker. The WAL and binlog binaries skip without Docker.
   `role_reconciler_integration` also skips if `TEMPS_TEST_DATABASE_URL` is non-empty.
 - CI: `unit-a` runs the lib tests without the feature; `docker-providers` with it,
-  minus `orchestrator_`, which run serially in `postgres-upgrades`. `docker-deployments`
+  minus `orchestrator_`, which run serially in `docker-serial`. `docker-deployments`
   runs the integration binaries except `role_reconciler_integration`, which runs in
-  `migrations`. `docker-backups` selects nothing here. No allow-list entry.
+  `migrations`. `docker-serial` selects nothing else here. No allow-list entry.

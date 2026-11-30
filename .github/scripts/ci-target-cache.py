@@ -19,6 +19,16 @@ except files that differ from that commit, which get the current time. Cargo
 then rebuilds exactly the crates whose sources changed, plus their
 dependents, which it tracks itself.
 
+Directories are stamped the same way. A build script that watches a directory
+(`cargo:rerun-if-changed=proto/`) is stale when anything under it is newer
+than its last run, and cargo counts the directories themselves: a checkout
+creates every one of them at checkout time. With only files restamped, the
+crates watching a directory (the migrations, the OTLP protobufs, the eBPF
+sources, the console) re-ran their build scripts on every run and took every
+crate that depends on them along: more than half the workspace, whatever the
+change was. A directory keeps the current time when a file under it was
+changed, added or deleted, so a build script still re-runs for those.
+
 `verify` checks the dangerous direction afterwards: a crate whose `.rs`
 sources changed, but which cargo reported as fresh, means stale code would be
 tested. It fails the job instead.
@@ -91,6 +101,17 @@ def tracked_files(root: Path) -> list[str]:
     return [path for path in out.decode("utf-8").split("\0") if path]
 
 
+def parent_directories(paths: Iterable[str]) -> set[str]:
+    """Every directory above the given repository-relative paths, root excluded."""
+    directories: set[str] = set()
+    for path in paths:
+        parent = os.path.dirname(path)
+        while parent and parent not in directories:
+            directories.add(parent)
+            parent = os.path.dirname(parent)
+    return directories
+
+
 def prepare(target: Path, root: Path = REPO_ROOT) -> str | None:
     """Restamp sources against the cached build; return its commit, or None."""
     sha = recorded_commit(target)
@@ -106,11 +127,21 @@ def prepare(target: Path, root: Path = REPO_ROOT) -> str | None:
         print(f"::warning title=Rebuilding every workspace crate::git diff {sha}..HEAD failed: {error.stderr!r}")
         return None
     now = time.time()
-    for path in tracked_files(root):
+    tracked = tracked_files(root)
+    for path in tracked:
         stamp = now if path in changed else OLD
         try:
             os.utime(root / path, (stamp, stamp), follow_symlinks=False)
         except (FileNotFoundError, NotImplementedError):
+            continue
+    # After the files: on some filesystems writing a file's times is not
+    # guaranteed to leave its directory's alone.
+    touched = parent_directories(changed)
+    for directory in sorted(parent_directories(tracked) | touched):
+        stamp = now if directory in touched else OLD
+        try:
+            os.utime(root / directory, (stamp, stamp), follow_symlinks=False)
+        except (FileNotFoundError, NotADirectoryError, NotImplementedError):
             continue
     print(f"Reusing the build of {sha}: {len(changed)} file(s) changed since, stamped as new.")
     return sha

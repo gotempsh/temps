@@ -283,9 +283,14 @@ class WorkflowWiringTests(unittest.TestCase):
 
     A job skipped through `if:` reports success, so skipping is safe for an
     ordinary required job. A matrix job skipped that way is never expanded:
-    `Unit Tests (unit-a)` would never report and branch protection would block
-    the pull request forever. A gated job that a failed classifier skips would
-    let a pull request merge with nothing tested.
+    its checks would never report and branch protection would block the pull
+    request forever, which is why the required unit groups are jobs of their
+    own. A gated job that a failed classifier skips would let a pull request
+    merge with nothing tested.
+
+    Skipping is how a required check reports without taking a runner, so the
+    other direction is tested too: a check that passes by being skipped must
+    not be skipped when the thing it stands for failed.
     """
 
     WORKFLOW = REPO_ROOT / ".github" / "workflows" / "rust-tests.yml"
@@ -303,20 +308,36 @@ class WorkflowWiringTests(unittest.TestCase):
         "Unit Tests (unit-integration)",
     }
     # Matrix jobs that may be skipped outright when no Rust input changed. None
-    # of their checks is required. A new matrix job has to be added here or
-    # made to run with its steps skipped, the way unit-tests does.
+    # of their checks is required. A new matrix job has to be added here, or
+    # be split into one job per check the way the unit groups are.
     SKIPPABLE_MATRIX_JOBS = {"integration-tests"}
+    # The required test groups: one job each, never a matrix.
+    UNIT_GROUPS = ("unit-a", "unit-b", "unit-integration")
+    # Jobs that take a runner only to fail: skipped, and so passing, when
+    # everything they report on succeeded.
+    VERDICT_JOBS = {"check"}
+    # Suites no required check depends on. They start after the unit groups.
+    AFTER_UNIT_GROUPS = {
+        "integration-tests",
+        "mariadb-pitr-e2e",
+        "sentry-sdk-acceptance",
+        "e2e",
+        "e2e-ui",
+        "scenario-e2e",
+        "upgrade-test",
+    }
     RUST_JOBS = {
         "otel-protobuf-compat",
         "check",
         "clippy",
         "build-test-binaries",
+        *UNIT_GROUPS,
         "integration-tests",
         "mariadb-pitr-e2e",
         "upgrade-test",
         "compose-security",
     }
-    ALWAYS = {"changes", "workflow-contracts", "fmt", "openapi-canonical", "unit-tests"}
+    ALWAYS = {"changes", "workflow-contracts", "fmt", "openapi-canonical"}
     # What `changes` outputs for each kind of pull request, from the classifier
     # itself so the scenarios cannot drift from what it really reports.
     SCENARIOS = {
@@ -487,13 +508,15 @@ class WorkflowWiringTests(unittest.TestCase):
 
     def test_a_failed_classifier_runs_every_job(self) -> None:
         outcome = self.outcome(dict.fromkeys(ALL_OUTPUTS, ""), changes_result="failure")
-        skipped = sorted(job for job, result in outcome.items() if result == "skipped")
-        self.assertEqual(skipped, [])
+        skipped = {job for job, result in outcome.items() if result == "skipped"}
+        self.assertEqual(skipped, self.VERDICT_JOBS)
 
     def test_a_rust_change_runs_every_job_but_the_release_suites(self) -> None:
         # e2e-ui, the non-blocking console report, runs only when web/ changed.
         outcome = self.outcome(self.scenario("rust"))
-        self.assertEqual(self.running(outcome), set(self.jobs) - self.RELEASE_JOBS - {"e2e-ui"})
+        self.assertEqual(
+            self.running(outcome), set(self.jobs) - self.RELEASE_JOBS - self.VERDICT_JOBS - {"e2e-ui"}
+        )
 
     def test_a_rust_change_that_touches_web_runs_the_console_report(self) -> None:
         outputs = self.scenario("rust")
@@ -519,7 +542,7 @@ class WorkflowWiringTests(unittest.TestCase):
     def test_the_merge_queue_and_main_run_every_job(self) -> None:
         outputs = dict.fromkeys(classify.OUTPUTS, "true")
         outputs.update({"tests": "all()", "docker_tests": "true", "release": "true"})
-        self.assertEqual(self.running(self.outcome(outputs)), set(self.jobs))
+        self.assertEqual(self.running(self.outcome(outputs)), set(self.jobs) - self.VERDICT_JOBS)
 
     def test_release_is_false_on_pull_requests_and_true_otherwise(self) -> None:
         self.assertEqual(self.jobs["changes"]["outputs"]["release"], "${{ steps.classify.outputs.release }}")
@@ -533,7 +556,8 @@ class WorkflowWiringTests(unittest.TestCase):
         self.assertNotIn("package(=temps-providers)", outputs["tests"])
         outcome = self.outcome(outputs)
         self.assertEqual(
-            self.running(outcome), set(self.jobs) - self.RELEASE_JOBS - {"mariadb-pitr-e2e", "e2e-ui"}
+            self.running(outcome),
+            set(self.jobs) - self.RELEASE_JOBS - self.VERDICT_JOBS - {"mariadb-pitr-e2e", "e2e-ui"},
         )
 
     def test_docker_tests_archive_steps_follow_docker_tests(self) -> None:
@@ -553,8 +577,10 @@ class WorkflowWiringTests(unittest.TestCase):
                 self.assertIn("env.GROUP_RUNS == 'true'", str(step.get("if", "")))
 
     def test_every_test_run_is_narrowed_retried_and_reported(self) -> None:
-        for job_id in ("unit-tests", "integration-tests"):
+        for job_id in (*self.UNIT_GROUPS, "integration-tests"):
             steps = self.jobs[job_id]["steps"]
+            # A matrix entry's filter, or the job's own (see the unit groups).
+            group_filter = "matrix.filter" if self.is_matrix(self.jobs[job_id]) else "env.NEXTEST_FILTER"
             runs = [step for step in steps if "cargo nextest run" in str(step.get("run", ""))]
             names = [step.get("name") for step in steps]
             with self.subTest(job=job_id):
@@ -563,7 +589,7 @@ class WorkflowWiringTests(unittest.TestCase):
                 self.assertIn("--profile ci", command)
                 self.assertIn("--no-tests=pass", command)
                 self.assertIn(
-                    "-E '(${{ matrix.filter }}) and (${{ needs.changes.outputs.tests || 'all()' }})'",
+                    f"-E '(${{{{ {group_filter} }}}}) and (${{{{ needs.changes.outputs.tests || 'all()' }}}})'",
                     command,
                 )
                 run_at = names.index(runs[0]["name"])
@@ -619,6 +645,94 @@ class WorkflowWiringTests(unittest.TestCase):
                         "success",
                         f"{job_id} is a matrix job; skipping it means {check!r} never reports",
                     )
+
+    def test_required_unit_groups_report_without_a_runner_when_skipped(self) -> None:
+        # Only a job that is not a matrix, with a literal name, reports its
+        # check when skipped. The three share one list of steps.
+        shared = self.jobs[self.UNIT_GROUPS[0]]["steps"]
+        for group in self.UNIT_GROUPS:
+            job = self.jobs[group]
+            with self.subTest(group=group):
+                self.assertFalse(self.is_matrix(job))
+                self.assertEqual(job["name"], f"Unit Tests ({group})")
+                self.assertIn(job["name"], self.REQUIRED_CHECKS)
+                self.assertEqual(self.condition(job), f"!cancelled() && {self.RUST_GATE}")
+                self.assertEqual(job["env"]["NEXTEST_GROUP"], group)
+                self.assertTrue(job["env"]["NEXTEST_FILTER"].strip())
+                self.assertEqual(job["steps"], shared)
+        for name in self.EXPECTED_RUNNING:
+            outcome = self.outcome(self.scenario(name))
+            with self.subTest(scenario=name):
+                self.assertEqual({outcome[group] for group in self.UNIT_GROUPS}, {"skipped"})
+
+    def test_a_failed_build_fails_the_required_unit_groups(self) -> None:
+        # The groups run whenever Rust changed, whatever the build did: were
+        # they skipped after a failed build, the required checks would pass.
+        for group in self.UNIT_GROUPS:
+            job = self.jobs[group]
+            condition = self.condition(job)
+            with self.subTest(group=group):
+                self.assertIn("build-test-binaries", self.needs(job))
+                self.assertNotIn("needs.build-test-binaries.result", condition)
+                first = job["steps"][0]
+                self.assertEqual(first["name"], "Require the test binaries")
+                self.assertNotIn("if", first)
+                self.assertEqual(
+                    first["env"]["BUILD_TEST_BINARIES"], "${{ needs.build-test-binaries.result }}"
+                )
+                self.assertIn('"$BUILD_TEST_BINARIES" != success', first["run"])
+                self.assertIn("exit 1", first["run"])
+
+    def test_cargo_check_takes_a_runner_only_to_fail(self) -> None:
+        job = self.jobs["check"]
+        self.assertEqual(job["name"], "Cargo Check")
+        self.assertFalse(self.is_matrix(job))
+        self.assertEqual(set(self.needs(job)), {"changes", "build-test-binaries", "clippy"})
+        condition = self.condition(job)
+        outputs = self.scenario("rust")
+        results = {"changes": "success", "build-test-binaries": "success", "clippy": "success"}
+        self.assertFalse(self.evaluate("check", condition, outputs, results))
+        for failed in ("build-test-binaries", "clippy"):
+            for result in ("failure", "cancelled", "skipped"):
+                with self.subTest(failed=failed, result=result):
+                    self.assertTrue(
+                        self.evaluate("check", condition, outputs, {**results, failed: result})
+                    )
+        # Its one step fails unconditionally: the job has no passing run.
+        (step,) = job["steps"]
+        self.assertNotIn("if", step)
+        self.assertEqual(step["run"].strip().splitlines()[-1].strip(), "exit 1")
+        # Nothing to report when no Rust input changed.
+        self.assertFalse(
+            self.evaluate("check", condition, self.scenario("web"), {**results, "clippy": "skipped"})
+        )
+
+    def test_suites_without_a_required_check_start_after_the_unit_groups(self) -> None:
+        outputs = dict.fromkeys(classify.OUTPUTS, "true")
+        outputs.update({"tests": "all()", "docker_tests": "true", "release": "true"})
+        for job_id in sorted(self.AFTER_UNIT_GROUPS):
+            job = self.jobs[job_id]
+            condition = self.condition(job)
+            passed = dict.fromkeys(self.needs(job), "success")
+            with self.subTest(job=job_id):
+                self.assertNotIn(job.get("name"), self.REQUIRED_CHECKS)
+                self.assertLessEqual(set(self.UNIT_GROUPS), set(self.needs(job)))
+                self.assertTrue(self.evaluate(job_id, condition, outputs, passed))
+                for group in self.UNIT_GROUPS:
+                    self.assertFalse(
+                        self.evaluate(job_id, condition, outputs, {**passed, group: "failure"}),
+                        f"{job_id} must not start when {group} failed",
+                    )
+                # Skipped is not failed: without Rust changes there are no unit
+                # groups to wait for (see EXPECTED_RUNNING for which suites run).
+                skipped = {**passed, **dict.fromkeys(self.UNIT_GROUPS, "skipped")}
+                self.assertTrue(self.evaluate(job_id, condition, outputs, skipped))
+        # Everything else that reads the unit groups would be a new dependency
+        # on them; list it above.
+        readers = {
+            job_id for job_id, job in self.jobs.items() if set(self.UNIT_GROUPS) & set(self.needs(job))
+        }
+        self.assertEqual(readers, self.AFTER_UNIT_GROUPS)
 
     def test_matrix_jobs_skipped_without_rust_changes_are_not_required(self) -> None:
         for name in self.EXPECTED_RUNNING:
