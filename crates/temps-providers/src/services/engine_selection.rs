@@ -11,7 +11,7 @@
 //! has, so a service on a worker node is addressed from the selection alone.
 
 use super::ExternalServiceError;
-use crate::externalsvc::garage::{garage_container_name, GARAGE_S3_PORT};
+use crate::externalsvc::garage::{garage_container_name, GARAGE_ADMIN_PORT, GARAGE_S3_PORT};
 use crate::externalsvc::naming::{
     mariadb_container_name, mongodb_container_name, postgres_container_name, redis_container_name,
 };
@@ -151,6 +151,20 @@ impl EngineSelection {
             EngineKind::Rustfs => DEFAULT_RUSTFS_API_PORT.to_string(),
             EngineKind::Minio => "9000".to_string(),
             EngineKind::Garage => GARAGE_S3_PORT.to_string(),
+        }
+    }
+
+    /// Other ports a health probe dials on the container, by the parameter
+    /// that stores their published port, with the port inside the container.
+    pub(super) fn extra_internal_ports(&self) -> &'static [(&'static str, u16)] {
+        match self.kind {
+            EngineKind::Garage => &[("admin_port", GARAGE_ADMIN_PORT)],
+            EngineKind::Mariadb
+            | EngineKind::Mongodb
+            | EngineKind::Postgres
+            | EngineKind::Redis
+            | EngineKind::Rustfs
+            | EngineKind::Minio => &[],
         }
     }
 }

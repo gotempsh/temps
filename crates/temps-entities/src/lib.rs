@@ -49,6 +49,7 @@ pub mod agent_secrets;
 pub mod identical_build_mode;
 pub mod identical_builds;
 pub mod image_ownership_identity;
+pub mod import_network_joins;
 pub mod project_agents;
 pub mod project_autofix_settings;
 pub mod project_mcp_definitions;

@@ -56,6 +56,11 @@ impl TempsPlugin for ProvidersPlugin {
             let encryption_service = context.require_service::<temps_core::EncryptionService>();
             // AuditService should already be registered by the audit plugin
             let docker_handle = context.require_service::<temps_core::DockerHandle>();
+            // Imports record their network attachments here before the
+            // service is registered, so a restart can undo an interrupted one.
+            temps_providers_core::externalsvc::import_attach::set_import_join_journal(Arc::new(
+                crate::services::DbImportJoinJournal::new(db.clone()),
+            ));
 
             // Create ExternalServiceManager. The DnsRegistry is constructed
             // here (not pulled from the registry) because it's a thin wrapper
@@ -227,6 +232,9 @@ impl TempsPlugin for ProvidersPlugin {
                 manager_for_startup
                     .spawn_reconcilers_for_existing_clusters()
                     .await;
+                // An import the last stop interrupted may have left a
+                // database attached to the workload network unregistered.
+                manager_for_startup.release_interrupted_import_joins().await;
             });
 
             // Multi-node networking can be enabled or repaired while the

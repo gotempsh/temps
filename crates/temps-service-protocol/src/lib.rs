@@ -1249,6 +1249,12 @@ pub struct WorkloadCreateBody {
     pub secrets: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network: Option<String>,
+    /// `network` names the sender's Temps app network: join this node's own
+    /// Temps app network instead, whose name can differ (each process takes
+    /// it from its own configuration). Unset, the container joins `network`
+    /// exactly as named. Older agents ignore it and use `network` as named.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub node_app_network: bool,
     #[serde(default)]
     pub replace_existing: bool,
 }
@@ -1260,6 +1266,7 @@ impl std::fmt::Debug for WorkloadCreateBody {
             .field("plan", &self.plan)
             .field("secrets", &self.secrets.keys().collect::<Vec<_>>())
             .field("network", &self.network)
+            .field("node_app_network", &self.node_app_network)
             .field("replace_existing", &self.replace_existing)
             .finish()
     }

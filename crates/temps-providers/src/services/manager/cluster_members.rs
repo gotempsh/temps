@@ -104,7 +104,7 @@ impl ExternalServiceManager {
                 ),
             })?;
 
-        let host = if let Some(node_id) = member.node_id {
+        let worker_address = if let Some(node_id) = member.node_id {
             let node = nodes::Entity::find_by_id(node_id)
                 .one(self.db.as_ref())
                 .await
@@ -120,14 +120,23 @@ impl ExternalServiceManager {
                         member.container_name, service_id, node_id
                     ),
                 })?;
-            node.data_address().to_string()
+            Some(node.data_address().to_string())
         } else {
-            // Local members publish their container port on the control-plane
-            // host; Docker-internal names and addresses are not host-routable.
-            LOCAL_CLUSTER_HOST.to_string()
+            None
         };
 
-        Ok((host, port))
+        // A local member publishes its port on the control-plane host; a
+        // control plane that itself runs in a container reaches it on the
+        // Temps network instead (see `member_dial_target`).
+        crate::services::confirmed_member_dial_target(
+            temps_core::runtime::execution_environment_compatibility(),
+            self.docker.get().map(|docker| docker.as_ref()),
+            worker_address.as_deref(),
+            &member.container_name,
+            port,
+        )
+        .await
+        .map_err(|source| ExternalServiceError::ContainerAddressUnconfirmed { service_id, source })
     }
 
     /// Find the live primary among a cluster's members by asking the
@@ -283,33 +292,35 @@ impl ExternalServiceManager {
 
     /// Get the primary data node's connection address for a cluster service.
     ///
-    /// Returns `Some((host, port))` if the service is a cluster with a running primary.
     /// Returns `None` if the service is standalone (not a cluster).
     ///
-    /// For local clusters, `host` is the container name (Docker DNS).
-    /// For remote clusters, `host` is the member's hostname (private/WireGuard IP).
+    /// A member on a worker is reached at the worker's data address and its
+    /// published port, a local member of a native control plane at its
+    /// published port here. A local member of a control plane in a container
+    /// is reached at the address the daemon reports for its container on the
+    /// Temps network ([`ClusterPrimaryAddress::LocalContainer`]): resolving
+    /// its name there would let that network's DNS pick where the
+    /// credentials go, and would refuse an install whose workload subnet is
+    /// not private address space.
     pub async fn get_cluster_primary_address(
         &self,
         service_id: i32,
-    ) -> Result<Option<(String, u16)>, ExternalServiceError> {
-        Ok(self
-            .get_cluster_primary_endpoint(service_id)
-            .await?
-            .map(|(_, host, port)| (host, port)))
-    }
-
-    /// [`Self::get_cluster_primary_address`] plus the primary member's
-    /// container name, which identifies the server across failovers.
-    async fn get_cluster_primary_endpoint(
-        &self,
-        service_id: i32,
-    ) -> Result<Option<(String, String, u16)>, ExternalServiceError> {
+    ) -> Result<Option<crate::services::ClusterPrimaryAddress>, ExternalServiceError> {
         let Some(primary) = self.get_cluster_primary_member(service_id).await? else {
             return Ok(None);
         };
-        self.stored_member_endpoint(service_id, &primary)
-            .await
-            .map(|(host, port)| Some((primary.container_name.clone(), host, port)))
+        let (host, port) = self.stored_member_endpoint(service_id, &primary).await?;
+        primary_address(
+            temps_core::runtime::execution_environment_compatibility(),
+            || self.docker.require().map_err(|error| error.to_string()),
+            service_id,
+            primary.node_id,
+            &primary.container_name,
+            host,
+            port,
+        )
+        .await
+        .map(Some)
     }
 
     /// The member of an HA PostgreSQL cluster that pg_auto_failover currently
@@ -358,24 +369,37 @@ impl ExternalServiceManager {
     /// Connect to an HA PostgreSQL cluster's current primary as its
     /// application user.
     ///
-    /// The primary is the one pg_auto_failover elected, resolved back to its
-    /// stored member endpoint (see [`Self::get_cluster_primary_address`]), and
-    /// is dialled through the private-only TLS ladder: TLS is required, and an
-    /// unverified certificate or cleartext is only ever accepted on a private
-    /// address. Used by the metrics scraper, whose stored `host`/`port` for a
-    /// cluster point at no member.
+    /// The primary is the one pg_auto_failover elected, resolved to where this
+    /// process dials it ([`Self::get_cluster_primary_address`]): a member on a
+    /// worker through the private-only TLS ladder (TLS required; an
+    /// unverified certificate or cleartext only on a private address), a
+    /// local member of a containerized control plane at the address the
+    /// daemon confirms for its container. Used by the metrics scraper, whose
+    /// stored `host`/`port` for a cluster point at no member.
     ///
     /// Returns the client and the primary member's container name.
     pub async fn connect_cluster_primary_client(
         &self,
         service_id: i32,
     ) -> Result<(tokio_postgres::Client, String), ExternalServiceError> {
-        let (member, host, port) = self.get_cluster_primary_endpoint(service_id).await?.ok_or(
+        let primary = self.get_cluster_primary_member(service_id).await?.ok_or(
             ExternalServiceError::ParameterValidationFailed {
                 service_id,
                 reason: format!("Service {service_id} is not a cluster; it has no primary member"),
             },
         )?;
+        let member = primary.container_name.clone();
+        let (stored_host, stored_port) = self.stored_member_endpoint(service_id, &primary).await?;
+        let address = primary_address(
+            temps_core::runtime::execution_environment_compatibility(),
+            || self.docker.require().map_err(|error| error.to_string()),
+            service_id,
+            primary.node_id,
+            &primary.container_name,
+            stored_host,
+            stored_port,
+        )
+        .await?;
         let params = self.get_service_parameters(service_id).await?;
         let param = |key: &str, default: &str| {
             params
@@ -389,11 +413,27 @@ impl ExternalServiceManager {
         let password = param("password", "");
         let database = param("database", "postgres");
 
-        let client = temps_providers_postgres::query::connect_with_private_tls_ladder(
-            &host, port, &user, &password, &database,
-        )
-        .await
-        .map_err(|error| ExternalServiceError::InternalError {
+        let (host, port, connected) = match address {
+            crate::services::ClusterPrimaryAddress::Member { host, port } => {
+                let connected = temps_providers_postgres::query::connect_with_private_tls_ladder(
+                    &host, port, &user, &password, &database,
+                )
+                .await;
+                (host, port, connected)
+            }
+            crate::services::ClusterPrimaryAddress::LocalContainer(local) => {
+                let connected = temps_providers_postgres::query::connect_to_local_container(
+                    local.address,
+                    local.port,
+                    &user,
+                    &password,
+                    &database,
+                )
+                .await;
+                (local.address.to_string(), local.port, connected)
+            }
+        };
+        let client = connected.map_err(|error| ExternalServiceError::InternalError {
             reason: format!(
                 "Failed to connect to the primary of cluster {} ({}) at {}:{} (database '{}'): {}",
                 service_id, member, host, port, database, error
@@ -949,6 +989,7 @@ impl ExternalServiceManager {
                     }],
                     volumes: HashMap::from([(volume_name, plan.member_params.volume_path.clone())]),
                     network: Some(temps_core::NETWORK_NAME.to_string()),
+                    node_app_network: true,
                     command: plan.member_params.command.clone(),
                     resource_limits: limits_for_remote,
                 };
@@ -1819,6 +1860,70 @@ impl temps_metrics::ClusterPrimaryConnector for ExternalServiceManager {
                 reason: e.to_string(),
             })
     }
+}
+
+/// The error for a local cluster primary whose address on the Temps network
+/// the daemon could not confirm.
+fn unconfirmed_primary(service_id: i32, container: &str, reason: String) -> ExternalServiceError {
+    ExternalServiceError::InternalError {
+        reason: format!(
+            "Cannot reach the primary '{}' of cluster {}: its address on the {} network could \
+             not be confirmed with the Docker daemon: {}",
+            container,
+            service_id,
+            temps_core::NETWORK_NAME.as_str(),
+            reason
+        ),
+    }
+}
+
+/// Where the primary in `container` on `node_id`, whose stored endpoint is
+/// `host:port`, is dialled from a control plane running in
+/// `execution_environment`: that endpoint, or, for a local member of a
+/// containerized control plane, the address the daemon reports for its
+/// container ([`local_primary_address`]). `docker` is asked for only then.
+async fn primary_address(
+    execution_environment: temps_core::ExecutionEnvironment,
+    docker: impl FnOnce() -> Result<Arc<bollard::Docker>, String>,
+    service_id: i32,
+    node_id: Option<i32>,
+    container: &str,
+    host: String,
+    port: u16,
+) -> Result<crate::services::ClusterPrimaryAddress, ExternalServiceError> {
+    if !crate::services::dial_target::primary_needs_daemon_address(execution_environment, node_id) {
+        return Ok(crate::services::ClusterPrimaryAddress::Member { host, port });
+    }
+    // The stored endpoint of a local member of a containerized control plane
+    // is already the address the daemon confirmed for it
+    // (`stored_member_endpoint`): no second inspection.
+    if let Ok(address) = host.parse::<std::net::IpAddr>() {
+        return Ok(crate::services::ClusterPrimaryAddress::LocalContainer(
+            crate::services::LocalContainerAddress { address, port },
+        ));
+    }
+    let docker = docker().map_err(|reason| unconfirmed_primary(service_id, container, reason))?;
+    local_primary_address(&docker, service_id, container, port)
+        .await
+        .map(crate::services::ClusterPrimaryAddress::LocalContainer)
+}
+
+/// The address the daemon reports for local cluster primary `container` on
+/// the Temps network, with the port its engine listens on there. Never the
+/// name resolved on that network, whose DNS any workload can add to.
+async fn local_primary_address(
+    docker: &bollard::Docker,
+    service_id: i32,
+    container: &str,
+    port: u16,
+) -> Result<crate::services::LocalContainerAddress, ExternalServiceError> {
+    // The shared lookup also refuses a container that took the name.
+    let address = temps_providers_core::externalsvc::confirmed_dial::confirmed_container_address(
+        docker, container,
+    )
+    .await
+    .map_err(|error| unconfirmed_primary(service_id, container, error.to_string()))?;
+    Ok(crate::services::LocalContainerAddress { address, port })
 }
 
 /// Waits between tries of a short, operator-triggered exec in a member

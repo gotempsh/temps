@@ -189,6 +189,34 @@ fn exec_failure_message(
     ))
 }
 
+/// The Docker network a managed-service container joins on this node.
+///
+/// A control plane asks for *its* Temps app network, but each node has its
+/// own: the name comes from each process's configuration, and a control plane
+/// installed from the Compose package names it differently from a worker's
+/// default. Joining that name as-is fails with "network not found". The
+/// request says when it means the app network (`node_app_network`); then this
+/// node's Temps app network is used. Any other requested network is joined
+/// exactly as named, and no request keeps Docker's default.
+pub(crate) fn node_service_network(
+    requested: Option<&str>,
+    node_app_network: bool,
+    app_network: &str,
+) -> Option<String> {
+    let requested = requested?;
+    if !node_app_network {
+        return Some(requested.to_string());
+    }
+    if requested != app_network {
+        tracing::debug!(
+            requested,
+            app_network,
+            "the control plane named its own Temps network; using this node's"
+        );
+    }
+    Some(app_network.to_string())
+}
+
 /// Make sure the Docker network a managed-service container is asked to join
 /// exists before the container is created.
 ///
@@ -427,9 +455,14 @@ async fn run_service_create(
         );
     }
 
+    let service_network = node_service_network(
+        request.network.as_deref(),
+        request.node_app_network,
+        temps_core::NETWORK_NAME.as_str(),
+    );
     match ensure_service_network(
         docker,
-        request.network.as_deref(),
+        service_network.as_deref(),
         temps_core::NETWORK_NAME.as_str(),
     )
     .await
@@ -463,7 +496,7 @@ async fn run_service_create(
     let mut host_config = bollard::models::HostConfig {
         binds: Some(binds),
         port_bindings: Some(port_bindings),
-        network_mode: request.network.clone(),
+        network_mode: service_network.clone(),
         dns_search: dns_servers
             .as_ref()
             .map(|_| vec!["temps.local".to_string()]),
@@ -990,9 +1023,14 @@ pub async fn create_service_workload(
         }
     }
 
+    let service_network = node_service_network(
+        request.network.as_deref(),
+        request.node_app_network,
+        temps_core::NETWORK_NAME.as_str(),
+    );
     match ensure_service_network(
         docker,
-        request.network.as_deref(),
+        service_network.as_deref(),
         temps_core::NETWORK_NAME.as_str(),
     )
     .await
@@ -1024,7 +1062,7 @@ pub async fn create_service_workload(
         return error_response(StatusCode::INTERNAL_SERVER_ERROR, message).into_response();
     }
 
-    let node = node_attachment(&state, request.network.clone());
+    let node = node_attachment(&state, service_network.clone());
     let attach_overlay: temps_service_protocol::AfterCreate<'_> = Box::new(|id: String| {
         Box::pin(async move {
             if let Err(e) = attach_to_overlay_if_present(docker, &id).await {
@@ -3074,7 +3112,40 @@ mod service_port_binding_tests {
 
 #[cfg(test)]
 mod service_network_tests {
-    use super::ensure_service_network;
+    use super::{ensure_service_network, node_service_network};
+
+    /// Regression: a control plane installed from the Compose package names
+    /// its Temps network `temps-docker-workloads`, a worker keeps the default
+    /// `temps-app-network`, and every managed service placed on the worker
+    /// failed with "network temps-docker-workloads not found". A request that
+    /// marks the network as the app network gets this node's.
+    #[test]
+    fn the_app_network_means_this_nodes_temps_network() {
+        assert_eq!(
+            node_service_network(Some("temps-docker-workloads"), true, "temps-app-network"),
+            Some("temps-app-network".to_string())
+        );
+        assert_eq!(
+            node_service_network(Some("temps-app-network"), true, "temps-app-network"),
+            Some("temps-app-network".to_string())
+        );
+        assert_eq!(node_service_network(None, true, "temps-app-network"), None);
+    }
+
+    /// Any other requested network is joined as named: an isolated bridge is
+    /// never swapped for the shared app network.
+    #[test]
+    fn an_explicitly_requested_network_is_honoured() {
+        assert_eq!(
+            node_service_network(Some("private-bridge"), false, "temps-app-network"),
+            Some("private-bridge".to_string())
+        );
+        assert_eq!(
+            node_service_network(Some("temps-app-network"), false, "temps-app-network"),
+            Some("temps-app-network".to_string())
+        );
+        assert_eq!(node_service_network(None, false, "temps-app-network"), None);
+    }
 
     async fn docker() -> Option<bollard::Docker> {
         let docker = match bollard::Docker::connect_with_local_defaults() {
@@ -3225,6 +3296,7 @@ mod injected_engine_tests {
             plan: serde_json::json!({ "container_name": "temps-db" }),
             secrets: Default::default(),
             network: None,
+            node_app_network: false,
             replace_existing: false,
         }
     }
@@ -3909,6 +3981,7 @@ mod failed_create_cleanup_tests {
             port_mappings: Vec::new(),
             volumes: HashMap::from([(volume.to_string(), "/var/lib/postgresql/data".to_string())]),
             network: None,
+            node_app_network: false,
             command: None,
             resource_limits: None,
         }

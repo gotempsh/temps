@@ -139,15 +139,29 @@ pub fn helper_labels(run_id: i32, service_id: i32) -> HashMap<String, String> {
     ])
 }
 
-/// Where a helper must run to reach `target_container`, and the host name it
-/// uses for it: the Temps workload network by name when the target is on it,
-/// otherwise the target's first network — by name on a user-defined network,
-/// by address on the default bridge, which has no DNS.
+/// Where an import helper reaches its target container.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportTarget {
+    /// The container's immutable ID: a container recreated under the same
+    /// name, even at the same address, is another one.
+    pub container_id: String,
+    /// The network the helper joins.
+    pub network: String,
+    /// The address the daemon reports for the container on that network.
+    pub host: String,
+}
+
+/// Where a helper must run to reach `target_container`, and the host it uses
+/// for it: the Temps workload network when the target is on it, otherwise the
+/// target's first network. The host is always the address the daemon reports
+/// for the target on that network, never its name: the helper sends the
+/// target's credentials, and a network's DNS answers for any endpoint that
+/// registers the name as an alias (the default bridge has no DNS at all).
 pub async fn resolve_target_network(
     docker: &Docker,
     service_id: i32,
     target_container: &str,
-) -> Result<(String, String), DataImportError> {
+) -> Result<ImportTarget, DataImportError> {
     let inspect = tokio::time::timeout(
         DOCKER_API_TIMEOUT,
         docker.inspect_container(target_container, None::<InspectContainerOptions>),
@@ -169,11 +183,21 @@ pub async fn resolve_target_network(
         ),
     })?;
 
+    let container_id = inspect
+        .id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| DataImportError::NotReady {
+            service_id,
+            reason: format!("the daemon reported no ID for container '{target_container}'"),
+        })?
+        .to_string();
     let networks = inspect
         .network_settings
         .and_then(|settings| settings.networks)
         .unwrap_or_default();
-    pick_network(
+    let (network, host) = pick_network(
         &networks,
         temps_core::NETWORK_NAME.as_str(),
         target_container,
@@ -184,33 +208,38 @@ pub async fn resolve_target_network(
             "container '{}' is not attached to any network a helper container can join",
             target_container
         ),
+    })?;
+    Ok(ImportTarget {
+        container_id,
+        network,
+        host,
     })
 }
 
-/// Pure choice behind [`resolve_target_network`].
+/// Pure choice behind [`resolve_target_network`]. `None` when the target has
+/// no address the daemon reports on the chosen network.
 fn pick_network(
     networks: &HashMap<String, bollard::models::EndpointSettings>,
     preferred: &str,
-    target_container: &str,
+    _target_container: &str,
 ) -> Option<(String, String)> {
-    if networks.contains_key(preferred) {
-        return Some((preferred.to_string(), target_container.to_string()));
-    }
-    let mut names: Vec<&String> = networks
-        .keys()
-        .filter(|name| !matches!(name.as_str(), "host" | "none"))
-        .collect();
-    names.sort();
-    let name = names.first()?;
-    if name.as_str() == "bridge" {
-        let ip = networks
-            .get(*name)
-            .and_then(|endpoint| endpoint.ip_address.clone())
-            .filter(|ip| !ip.is_empty())?;
-        Some(((*name).clone(), ip))
+    let name = if networks.contains_key(preferred) {
+        preferred.to_string()
     } else {
-        Some(((*name).clone(), target_container.to_string()))
-    }
+        let mut names: Vec<&String> = networks
+            .keys()
+            .filter(|name| !matches!(name.as_str(), "host" | "none"))
+            .collect();
+        names.sort();
+        (*names.first()?).clone()
+    };
+    let endpoint = networks.get(&name)?;
+    let address = [&endpoint.ip_address, &endpoint.global_ipv6_address]
+        .into_iter()
+        .flatten()
+        .map(|address| address.trim())
+        .find(|address| address.parse::<std::net::IpAddr>().is_ok())?;
+    Some((name, address.to_string()))
 }
 
 /// Make sure `image` is present, pulling it if needed.
@@ -579,26 +608,23 @@ mod tests {
     }
 
     #[test]
-    fn prefers_the_temps_network_by_container_name() {
+    fn prefers_the_temps_network_at_the_targets_address_not_its_name() {
         let networks = HashMap::from([
             ("bridge".to_string(), endpoint("172.17.0.4")),
             ("temps-app-network".to_string(), endpoint("172.20.0.9")),
         ]);
         assert_eq!(
             pick_network(&networks, "temps-app-network", "postgres-orders"),
-            Some((
-                "temps-app-network".to_string(),
-                "postgres-orders".to_string()
-            ))
+            Some(("temps-app-network".to_string(), "172.20.0.9".to_string()))
         );
     }
 
     #[test]
-    fn falls_back_to_a_user_defined_network_by_name_and_bridge_by_address() {
+    fn falls_back_to_another_network_always_by_address() {
         let user_defined = HashMap::from([("legacy_default".to_string(), endpoint("172.30.0.2"))]);
         assert_eq!(
             pick_network(&user_defined, "temps-app-network", "db"),
-            Some(("legacy_default".to_string(), "db".to_string()))
+            Some(("legacy_default".to_string(), "172.30.0.2".to_string()))
         );
 
         let bridge = HashMap::from([("bridge".to_string(), endpoint("172.17.0.4"))]);
@@ -606,6 +632,12 @@ mod tests {
             pick_network(&bridge, "temps-app-network", "db"),
             Some(("bridge".to_string(), "172.17.0.4".to_string()))
         );
+    }
+
+    #[test]
+    fn a_network_without_an_address_for_the_target_is_not_used() {
+        let networks = HashMap::from([("temps-app-network".to_string(), endpoint(""))]);
+        assert_eq!(pick_network(&networks, "temps-app-network", "db"), None);
     }
 
     #[test]

@@ -185,15 +185,41 @@ fn admin_host(config: &RedisConfig) -> &str {
     }
 }
 
-fn redis_admin_url(config: &RedisConfig) -> String {
-    let host = admin_host(config);
+/// Host and port Temps' own connection to the server is opened on.
+///
+/// The stored host and port are the loopback address the container
+/// publishes, which a containerized control plane cannot reach: it connects
+/// over the network it shares with the container instead, at the address the
+/// daemon reports for the container rather than its name, since the
+/// connection carries the password (see `crate::externalsvc::confirmed_dial`).
+/// The host is ready for a URL: an IPv6 address is bracketed.
+async fn admin_address(
+    docker: &Docker,
+    config: &RedisConfig,
+    container_name: &str,
+    execution_environment: temps_core::ExecutionEnvironment,
+) -> std::result::Result<(String, String), crate::externalsvc::confirmed_dial::ConfirmedAddressError>
+{
+    crate::externalsvc::confirmed_dial::confirmed_dial_address_for_environment(
+        docker,
+        execution_environment,
+        admin_host(config),
+        &config.port,
+        container_name,
+        REDIS_INTERNAL_PORT,
+        temps_core::managed_service_address::HostForm::UrlAuthority,
+    )
+    .await
+}
+
+/// The URL of Temps' own connection to `host:port`, with the password.
+fn redis_admin_url(config: &RedisConfig, host: &str, port: &str) -> String {
     if config.password.is_empty() {
-        format!("redis://{host}:{}", config.port)
+        format!("redis://{host}:{port}")
     } else {
         format!(
-            "redis://:{}@{host}:{}",
+            "redis://:{}@{host}:{port}",
             urlencoding::encode(&config.password),
-            config.port
         )
     }
 }
@@ -346,12 +372,21 @@ impl RedisService {
             config.port
         );
 
-        let connection_url = redis_admin_url(&config);
+        let container_name = self.get_live_container_name(&config);
+        let execution_environment = temps_core::runtime::execution_environment_compatibility();
+        let (host, port) = admin_address(
+            &self.docker,
+            &config,
+            &container_name,
+            execution_environment,
+        )
+        .await
+        .map_err(|error| EngineError::connection(self.instance_name(), error.to_string()))?;
+        let connection_url = redis_admin_url(&config, &host, &port);
 
         info!(
             "RedisService::get_connection - creating client for URL (password masked): redis://...@{}:{}",
-            admin_host(&config),
-            config.port
+            host, port
         );
 
         let client = Client::open(connection_url.as_str()).map_err(|e| {
@@ -2324,16 +2359,14 @@ impl ExternalService for RedisService {
             }
         };
 
-        let url = if cfg.password.is_empty() {
-            format!("redis://{}:{}", cfg.host, cfg.port)
-        } else {
-            format!(
-                "redis://:{}@{}:{}",
-                urlencoding::encode(&cfg.password),
-                cfg.host,
-                cfg.port
-            )
-        };
+        let container_name = self.get_live_container_name(&cfg);
+        let execution_environment = temps_core::runtime::execution_environment_compatibility();
+        let (host, port) =
+            match admin_address(&self.docker, &cfg, &container_name, execution_environment).await {
+                Ok(address) => address,
+                Err(error) => return Ok(HealthProbeResult::down(error.to_string())),
+            };
+        let url = redis_admin_url(&cfg, &host, &port);
 
         let start = Instant::now();
 
@@ -2370,13 +2403,13 @@ impl ExternalService for RedisService {
         match tokio::time::timeout(PROBE_TIMEOUT, probe).await {
             Err(_) => Ok(HealthProbeResult::down(format!(
                 "redis probe to {}:{} timed out after {}s",
-                cfg.host,
-                cfg.port,
+                host,
+                port,
                 PROBE_TIMEOUT.as_secs()
             ))),
             Ok(Err(msg)) => Ok(HealthProbeResult::down(format!(
                 "redis probe to {}:{} {}",
-                cfg.host, cfg.port, msg
+                host, port, msg
             ))),
             Ok(Ok(())) => {
                 let elapsed_ms = start.elapsed().as_millis();
@@ -3346,6 +3379,13 @@ impl ExternalService for RedisService {
             .trim_start_matches('/')
             .to_string();
 
+        // Ports the container listens on and publishes, to find the engine
+        // port behind the one the operator entered.
+        let published_ports = container
+            .network_settings
+            .as_ref()
+            .and_then(|settings| settings.ports.clone());
+
         // Extract image name and version
         let image = container.config.and_then(|c| c.image).ok_or_else(|| {
             EngineError::failed(
@@ -3367,83 +3407,69 @@ impl ExternalService for RedisService {
 
         // Extract password if provided
         let password = credentials.get("password").cloned().unwrap_or_default();
+        let service_name_for_errors = self.instance_name();
 
-        // Verify connection to the imported service
-        let connection_url = if password.is_empty() {
-            format!("redis://localhost:{}", port)
-        } else {
-            format!(
-                "redis://:{}@localhost:{}",
-                urlencoding::encode(&password),
-                port
-            )
+        // Verify the credentials where this control plane reaches the
+        // container, attaching it to the Temps network; a failed check leaves
+        // the container's networks as they were. Connects directly with
+        // `.await` on the current runtime — spinning up a nested
+        // `tokio::runtime::Runtime` and calling `block_on` here panics with
+        // "Cannot start a runtime from within a runtime", since this
+        // `async fn` is already driven by one.
+        let imported = crate::externalsvc::import_attach::ImportedContainer {
+            service_name: &service_name_for_errors,
+            engine: "Redis",
+            container_id: &container_id,
+            container_name: &imported_container_name,
+            ports: published_ports.as_ref(),
+            entered_port: &port,
+            default_internal_port: REDIS_INTERNAL_PORT,
         };
-
-        // Connects directly with `.await` on the current runtime — spinning
-        // up a nested `tokio::runtime::Runtime` and calling `block_on` here
-        // panics with "Cannot start a runtime from within a runtime", since
-        // this `async fn` is already driven by one.
-        let client = redis::Client::open(connection_url.as_str()).map_err(|e| {
-            EngineError::invalid_input(
-                self.instance_name(),
-                format!("Invalid Redis connection URL: {}", e),
-            )
-        })?;
-        tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            client.get_multiplexed_async_connection(),
+        crate::externalsvc::import_attach::verify_imported_container(
+            &self.docker,
+            &imported,
+            async |dial_host, dial_port| {
+                let connection_url = if password.is_empty() {
+                    format!("redis://{}:{}", dial_host, dial_port)
+                } else {
+                    format!(
+                        "redis://:{}@{}:{}",
+                        urlencoding::encode(&password),
+                        dial_host,
+                        dial_port
+                    )
+                };
+                let client = redis::Client::open(connection_url.as_str()).map_err(|e| {
+                    EngineError::invalid_input(
+                        &service_name_for_errors,
+                        format!("Invalid Redis connection URL: {}", e),
+                    )
+                })?;
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    client.get_multiplexed_async_connection(),
+                )
+                .await
+                .map_err(|_| {
+                    EngineError::connection(
+                        &service_name_for_errors,
+                        "Redis connection timed out after 5 seconds",
+                    )
+                })?
+                .map_err(|e| {
+                    EngineError::connection(
+                        &service_name_for_errors,
+                        format!(
+                            "Failed to connect to Redis container '{}' at {}:{} with provided credentials: {}",
+                            imported_container_name, dial_host, dial_port, e
+                        ),
+                    )
+                })?;
+                Ok(())
+            },
         )
-        .await
-        .map_err(|_| {
-            EngineError::connection(
-                self.instance_name(),
-                "Redis connection timed out after 5 seconds",
-            )
-        })?
-        .map_err(|e| {
-            EngineError::connection(
-                self.instance_name(),
-                format!(
-                    "Failed to connect to Redis at localhost:{} with provided credentials: {}",
-                    port, e
-                ),
-            )
-        })?;
+        .await?;
         info!("Successfully verified Redis connection for import");
-
-        let network_ready = match ensure_network_exists(&self.docker).await {
-            Ok(()) => true,
-            Err(e) => {
-                warn!(
-                    "Failed to ensure Temps Docker network before Redis import attach: {:?}",
-                    e
-                );
-                false
-            }
-        };
-        if network_ready {
-            let network_name = temps_core::NETWORK_NAME.as_str();
-            let request = bollard::models::NetworkConnectRequest {
-                container: container_id.clone(),
-                ..Default::default()
-            };
-            match self.docker.connect_network(network_name, request).await {
-                Ok(()) => info!(
-                    "Attached imported Redis container '{}' to {}",
-                    imported_container_name, network_name
-                ),
-                Err(bollard::errors::Error::DockerResponseServerError {
-                    status_code: 403, ..
-                }) => debug!(
-                    "Imported Redis container '{}' is already attached to {}",
-                    imported_container_name, network_name
-                ),
-                Err(e) => warn!(
-                    "Failed to attach imported Redis container '{}' to {}: {}",
-                    imported_container_name, network_name, e
-                ),
-            }
-        }
 
         // Build the ServiceConfig for registration
         let config = ServiceConfig {
@@ -4960,34 +4986,96 @@ mod tests {
         assert_eq!(port, "6379"); // Internal port
     }
 
-    /// Temps' own connection follows the configured host, so a worker's
-    /// published address reaches it; a local service keeps `localhost`.
-    #[test]
-    fn the_admin_connection_goes_to_the_configured_host() {
-        let config = |host: &str| RedisConfig {
+    /// A client with no daemon behind it: a call would fail loudly.
+    fn no_daemon() -> Docker {
+        Docker::connect_with_http("http://127.0.0.1:1", 1, bollard::API_DEFAULT_VERSION).unwrap()
+    }
+
+    fn admin_config(host: &str) -> RedisConfig {
+        RedisConfig {
             host: host.to_string(),
             port: "6380".to_string(),
             password: "p@ss".to_string(),
             docker_image: "redis:8".to_string(),
             container_name: None,
-        };
+        }
+    }
+
+    async fn admin_url(
+        docker: &Docker,
+        config: &RedisConfig,
+        environment: temps_core::ExecutionEnvironment,
+    ) -> String {
+        let (host, port) = admin_address(docker, config, "redis-cache", environment)
+            .await
+            .unwrap();
+        redis_admin_url(config, &host, &port)
+    }
+
+    /// Temps' own connection follows the configured host, so a worker's
+    /// published address reaches it; a local service keeps `localhost`.
+    #[tokio::test]
+    async fn the_admin_connection_goes_to_the_configured_host() {
+        let host = temps_core::ExecutionEnvironment::Host;
+        let docker = no_daemon();
         // A worker's agent moves the host to the node's published address.
         assert_eq!(
-            redis_admin_url(&config("10.42.0.22")),
+            admin_url(&docker, &admin_config("10.42.0.22"), host).await,
             "redis://:p%40ss@10.42.0.22:6380"
         );
         // A service on this server keeps connecting to localhost.
         assert_eq!(
-            redis_admin_url(&config("localhost")),
+            admin_url(&docker, &admin_config("localhost"), host).await,
             "redis://:p%40ss@localhost:6380"
         );
         assert_eq!(
-            redis_admin_url(&config(" ")),
+            admin_url(&docker, &admin_config(" "), host).await,
             "redis://:p%40ss@localhost:6380"
         );
-        let mut open = config("localhost");
+        let mut open = admin_config("localhost");
         open.password.clear();
-        assert_eq!(redis_admin_url(&open), "redis://localhost:6380");
+        assert_eq!(
+            admin_url(&docker, &open, host).await,
+            "redis://localhost:6380"
+        );
+    }
+
+    /// A containerized control plane has no route to the port the container
+    /// publishes on the host's loopback. It connects over the network the two
+    /// share, at the address the daemon reports for the container: never at
+    /// the name, which that network's DNS resolves for any endpoint.
+    #[tokio::test]
+    async fn the_admin_connection_of_a_containerized_control_plane_uses_the_daemon_address() {
+        let fake = temps_docker_capture::FakeDocker::start().await.unwrap();
+        fake.respond(
+            temps_docker_capture::Method::GET,
+            "/containers/redis-cache/json",
+            200,
+            serde_json::json!({
+                "Id": "0123456789ab",
+                "Name": "/redis-cache",
+                "NetworkSettings": {
+                    "Networks": {
+                        (temps_core::NETWORK_NAME.as_str()): { "IPAddress": "10.213.0.5" },
+                    },
+                },
+            }),
+        );
+        let docker = temps_core::ExecutionEnvironment::Docker;
+
+        assert_eq!(
+            admin_url(&fake.docker(), &admin_config("localhost"), docker).await,
+            "redis://:p%40ss@10.213.0.5:6379"
+        );
+        assert_eq!(
+            admin_url(&fake.docker(), &admin_config(""), docker).await,
+            "redis://:p%40ss@10.213.0.5:6379"
+        );
+        // An address a worker's agent supplied is not on this daemon: keep it.
+        assert_eq!(
+            admin_url(&no_daemon(), &admin_config("10.42.0.22"), docker).await,
+            "redis://:p%40ss@10.42.0.22:6380"
+        );
     }
 
     /// An imported service is refused before any Docker call. This client has

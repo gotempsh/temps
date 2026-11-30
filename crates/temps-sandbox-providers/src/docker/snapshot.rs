@@ -6,6 +6,106 @@
 
 use super::*;
 
+/// The path recorded at create ([`WORKSPACE_PATH_LABEL`]) for an inspected
+/// sandbox, if any. Not trusted by itself: a container inherits its image's
+/// labels, so a sandbox created before Temps set this one, from an image
+/// that carries it, has whatever path the image names
+/// ([`label_names_the_workspace_mount`]).
+fn workspace_path_label(info: &bollard::models::ContainerInspectResponse) -> Option<PathBuf> {
+    info.config
+        .as_ref()
+        .and_then(|config| config.labels.as_ref())
+        .and_then(|labels| labels.get(WORKSPACE_PATH_LABEL))
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+}
+
+/// Whether `translated`, the daemon's source for the labelled path, is
+/// exactly the workspace mount the sandbox was created with: then the label
+/// names that workspace, as this process sees it.
+fn label_names_the_workspace_mount(
+    info: &bollard::models::ContainerInspectResponse,
+    translated: &temps_core::daemon_mount::DaemonMountSource,
+) -> bool {
+    use temps_core::daemon_mount::DaemonMountSource;
+    let normalized = |subpath: Option<&str>| {
+        subpath
+            .map(|subpath| subpath.trim_matches('/').to_string())
+            .filter(|subpath| !subpath.is_empty())
+    };
+    match (super::workspace_owner::workspace_source(info), translated) {
+        (
+            Some(super::workspace_owner::WorkspaceSource::Bind(bind)),
+            DaemonMountSource::HostPath(path),
+        ) => bind.split(':').next().map(Path::new) == Some(path.as_path()),
+        (
+            Some(super::workspace_owner::WorkspaceSource::Mount(mount)),
+            DaemonMountSource::VolumeSubpath { volume, subpath },
+        ) => {
+            mount.source.as_deref() == Some(volume.as_str())
+                && normalized(
+                    mount
+                        .volume_options
+                        .as_ref()
+                        .and_then(|options| options.subpath.as_deref()),
+                ) == normalized(subpath.as_deref())
+        }
+        _ => false,
+    }
+}
+
+/// The path, in this process, of the workspace a snapshot of `info` archives.
+///
+/// The create-time label when it provably names this sandbox's workspace
+/// mount. Otherwise (a sandbox from before the label, or one whose label came
+/// from its image) the source of its workspace mount, but only where that
+/// daemon path is this process's path too (Temps runs natively): a
+/// containerized Temps would read whatever sits at that path in its own
+/// filesystem. A label that cannot be checked right now fails the snapshot
+/// rather than fall back, so a transient daemon error never selects the
+/// daemon's path.
+async fn snapshot_workspace_path(
+    info: &bollard::models::ContainerInspectResponse,
+    daemon_mounts: &temps_core::daemon_mount::DaemonMounts,
+) -> Result<PathBuf, String> {
+    if let Some(label) = workspace_path_label(info) {
+        match daemon_mounts.resolve(&label).await {
+            Ok(translated) if label_names_the_workspace_mount(info, &translated) => {
+                return Ok(label)
+            }
+            Ok(_) => tracing::warn!(
+                label = %label.display(),
+                "snapshot: the workspace label does not name this sandbox's workspace mount \
+                 (inherited from its image?); using the mount instead"
+            ),
+            Err(error) => {
+                return Err(format!(
+                    "snapshot: could not check that the workspace label '{}' names this \
+                     sandbox's workspace, so nothing was archived; retry the snapshot: {error}",
+                    label.display()
+                ))
+            }
+        }
+    }
+    let source = info
+        .mounts
+        .as_deref()
+        .and_then(workspace_mount_source)
+        .ok_or_else(|| {
+            format!("snapshot: container has no host workspace mounted at '{CONTAINER_WORK_DIR}'")
+        })?;
+    if !daemon_mounts.daemon_paths_are_local() {
+        return Err(format!(
+            "snapshot: this sandbox has no workspace label Temps can trust, and its workspace \
+             mount source '{}' is a path on the Docker host, which this containerized Temps \
+             cannot read as is; nothing was archived. Recreate the sandbox so Temps records \
+             its workspace",
+            source.display()
+        ));
+    }
+    Ok(source)
+}
+
 fn workspace_mount_source(mounts: &[bollard::models::MountPoint]) -> Option<PathBuf> {
     mounts.iter().find_map(|mount| {
         (mount.destination.as_deref() == Some(CONTAINER_WORK_DIR))
@@ -111,6 +211,128 @@ pub(super) fn archive_workspace(
     let file = archive.into_inner()?.inner;
     file.sync_all()?;
     hash_file(destination)
+}
+
+/// Removes `path` when dropped, unless [`Self::keep`] was called.
+struct RemoveOnDrop {
+    path: PathBuf,
+    keep: bool,
+}
+
+impl RemoveOnDrop {
+    fn new(path: PathBuf) -> Self {
+        Self { path, keep: false }
+    }
+
+    fn keep(&mut self) {
+        self.keep = true;
+    }
+}
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        if !self.keep {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// What Docker's archive of the workspace adds beyond its contents: the
+/// directory's own entry and the end-of-archive padding.
+const DAEMON_ARCHIVE_OVERHEAD: u64 = 64 * 1024;
+
+/// Rewrite Docker's archive of the workspace (every entry under
+/// `workspace/`) at `source` into `destination` in [`archive_workspace`]'s
+/// layout (rooted at `.`), within `max_size_bytes`, and hash it.
+pub(super) fn rewrite_daemon_workspace_archive(
+    source: &Path,
+    destination: &Path,
+    max_size_bytes: u64,
+) -> std::io::Result<(String, u64)> {
+    let file = LimitedWriter {
+        inner: std::fs::File::create(destination)?,
+        written: 0,
+        limit: max_size_bytes,
+    };
+    let mut output = tar::Builder::new(file);
+    let mut input = tar::Archive::new(std::fs::File::open(source)?);
+    // Docker's archive starts with the workspace directory's own entry, even
+    // for an empty workspace. One without it (a daemon-side error can end the
+    // archive cleanly before anything is in it) holds no workspace: never
+    // published as one.
+    let mut saw_root = false;
+    for entry in input.entries()? {
+        let mut entry = entry?;
+        let original = entry.path()?.into_owned();
+        let relative = strip_first_component(&original)?;
+        if !saw_root {
+            if relative != Path::new(".") || !entry.header().entry_type().is_dir() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "the daemon's workspace archive starts with '{}', not the workspace \
+                         directory",
+                        original.display()
+                    ),
+                ));
+            }
+            saw_root = true;
+        }
+        let mut header = entry.header().clone();
+        if let Some(link) = entry.link_name()? {
+            let link = link.into_owned();
+            // A hard link names another entry of the archive, so it moves
+            // with them; a symbolic link's target is the workspace's own.
+            let link = if header.entry_type().is_hard_link() {
+                strip_first_component(&link)?
+            } else {
+                link
+            };
+            output.append_link(&mut header, &relative, &link)?;
+        } else {
+            output.append_data(&mut header, &relative, &mut entry)?;
+        }
+    }
+    if !saw_root {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "the daemon's workspace archive is empty: it holds no workspace directory",
+        ));
+    }
+    let file = output.into_inner()?.inner;
+    file.sync_all()?;
+    hash_file(destination)
+}
+
+/// `workspace/a/b` as `./a/b`; `workspace` itself as `.`.
+fn strip_first_component(path: &Path) -> std::io::Result<PathBuf> {
+    let mut components = path.components();
+    match components.next() {
+        Some(std::path::Component::Normal(_)) => {}
+        _ => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "unexpected entry '{}' in the daemon's archive",
+                    path.display()
+                ),
+            ))
+        }
+    }
+    let rest = components.as_path();
+    if rest
+        .components()
+        .any(|component| !matches!(component, std::path::Component::Normal(_)))
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "unexpected entry '{}' in the daemon's archive",
+                path.display()
+            ),
+        ));
+    }
+    Ok(Path::new(".").join(rest))
 }
 
 pub(super) fn restore_workspace_archive(
@@ -457,7 +679,7 @@ impl StagedSnapshot {
     ) -> Result<(String, u64), AgentError> {
         let workspace_source_for_archive = workspace_source.to_path_buf();
         let workspace_tmp_for_archive = self.workspace_tmp_path.clone();
-        let workspace_archive = tokio::task::spawn_blocking(move || {
+        let mut workspace_archive = tokio::task::spawn_blocking(move || {
             archive_workspace(
                 &workspace_source_for_archive,
                 &workspace_tmp_for_archive,
@@ -465,6 +687,16 @@ impl StagedSnapshot {
             )
         })
         .await;
+        // The sandbox's user owns its workspace, and its private files (mode
+        // 0600, directories 0700) are not this process's to read. The daemon
+        // reads them as root: archive the stopped sandbox's workspace
+        // through it instead.
+        if matches!(
+            &workspace_archive,
+            Ok(Err(error)) if error.kind() == std::io::ErrorKind::PermissionDenied
+        ) {
+            workspace_archive = Ok(self.archive_workspace_through_daemon(workspace_limit).await);
+        }
         match workspace_archive {
             Ok(Ok(artifact)) => Ok(artifact),
             Ok(Err(e)) => {
@@ -487,6 +719,74 @@ impl StagedSnapshot {
                 Err(self.failed(format!("snapshot: workspace archive task failed: {}", e)))
             }
         }
+    }
+
+    /// Archive the stopped sandbox's workspace as the daemon reads it (as
+    /// root), in the layout [`archive_workspace`] writes, within `limit`
+    /// bytes. Docker's archive is spooled to a file beside the temp file
+    /// first, then rewritten.
+    async fn archive_workspace_through_daemon(&self, limit: u64) -> std::io::Result<(String, u64)> {
+        use futures::StreamExt;
+        use tokio::io::AsyncWriteExt;
+
+        let spooled = self.workspace_tmp_path.with_extension("daemon.tar");
+        // A snapshot cancelled mid-download (its request dropped) never
+        // reaches the error cleanup: these remove the spool always, and the
+        // archive unless it was written whole.
+        // Both move into the rewrite once it is queued: a snapshot cancelled
+        // while the blocking pool still holds it leaves the job owning them,
+        // so its dropped result removes what it wrote.
+        let mut spool = Some(RemoveOnDrop::new(spooled.clone()));
+        let mut archive = Some(RemoveOnDrop::new(self.workspace_tmp_path.clone()));
+        let result = async {
+            let options = bollard::query_parameters::DownloadFromContainerOptionsBuilder::default()
+                .path(CONTAINER_WORK_DIR)
+                .build();
+            let mut stream = self
+                .docker
+                .download_from_container(&self.container_id, Some(options));
+            let mut file = tokio::fs::File::create(&spooled).await?;
+            // The daemon's archive also carries the workspace directory's
+            // own entry and padding.
+            let spool_limit = limit.saturating_add(DAEMON_ARCHIVE_OVERHEAD);
+            let mut written = 0u64;
+            while let Some(chunk) = stream.next().await {
+                let chunk = chunk.map_err(|error| {
+                    std::io::Error::other(format!(
+                        "download the workspace through the daemon: {error}"
+                    ))
+                })?;
+                written = written.saturating_add(chunk.len() as u64);
+                if written > spool_limit {
+                    return Err(std::io::Error::other(format!(
+                        "snapshot artifact exceeds the {limit} byte limit"
+                    )));
+                }
+                file.write_all(&chunk).await?;
+            }
+            file.flush().await?;
+            drop(file);
+            let spooled_for_rewrite = spooled.clone();
+            let destination = self.workspace_tmp_path.clone();
+            let spool_guard = spool.take();
+            let archive_guard = archive.take();
+            let (rewritten, mut archive_guard) = tokio::task::spawn_blocking(move || {
+                let rewritten =
+                    rewrite_daemon_workspace_archive(&spooled_for_rewrite, &destination, limit);
+                drop(spool_guard);
+                (rewritten, archive_guard)
+            })
+            .await
+            .map_err(|error| std::io::Error::other(format!("rewrite task failed: {error}")))?;
+            if rewritten.is_ok() {
+                if let Some(guard) = archive_guard.as_mut() {
+                    guard.keep();
+                }
+            }
+            rewritten
+        }
+        .await;
+        result
     }
 
     /// Move both temp files to their content-addressed names in
@@ -693,19 +993,9 @@ impl DockerSandboxProvider {
                 )
             })?;
 
-        let workspace_source = container_inspect
-            .mounts
-            .as_deref()
-            .and_then(workspace_mount_source)
-            .ok_or_else(|| {
-                snapshot_failed(
-                    container_id,
-                    format!(
-                        "snapshot: container has no host workspace mounted at '{}'",
-                        CONTAINER_WORK_DIR
-                    ),
-                )
-            })?;
+        let workspace_source = snapshot_workspace_path(&container_inspect, &self.daemon_mounts)
+            .await
+            .map_err(|reason| snapshot_failed(container_id, reason))?;
 
         // Collect env vars set on the container (from the original create call
         // via ContainerCreateBody.env).
@@ -1203,6 +1493,319 @@ mod tests {
     //! temp files, and any artifact this attempt published.
 
     use super::*;
+
+    /// A file the sandbox's user keeps private fails the local archive with
+    /// `PermissionDenied`, the error that sends the archive through the
+    /// daemon instead.
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_workspace_file_is_a_permission_error() {
+        use std::os::unix::fs::PermissionsExt;
+        // Root reads anything: the case cannot arise.
+        if std::fs::metadata("/proc/self")
+            .map(|m| {
+                use std::os::unix::fs::MetadataExt;
+                m.uid() == 0
+            })
+            .unwrap_or(false)
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("ws");
+        std::fs::create_dir(&workspace).unwrap();
+        let private = workspace.join("private.key");
+        std::fs::write(&private, "seeded").unwrap();
+        std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let error = archive_workspace(&workspace, &dir.path().join("out.tar"), 1 << 20)
+            .expect_err("unreadable");
+        std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            error.kind(),
+            std::io::ErrorKind::PermissionDenied,
+            "{error}"
+        );
+    }
+
+    /// The daemon's archive (everything under `workspace/`) is rewritten into
+    /// the layout the local archive has, so a restore reads either the same.
+    #[test]
+    fn the_daemons_workspace_archive_is_rewritten_to_the_local_layout() {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = dir.path().join("daemon.tar");
+        {
+            let mut builder = tar::Builder::new(std::fs::File::create(&daemon).unwrap());
+            let mut directory = tar::Header::new_gnu();
+            directory.set_entry_type(tar::EntryType::Directory);
+            directory.set_mode(0o755);
+            directory.set_size(0);
+            builder
+                .append_data(&mut directory.clone(), "workspace/", std::io::empty())
+                .unwrap();
+            builder
+                .append_data(&mut directory, "workspace/src/", std::io::empty())
+                .unwrap();
+            let mut file = tar::Header::new_gnu();
+            file.set_entry_type(tar::EntryType::Regular);
+            file.set_mode(0o600);
+            file.set_size(6);
+            builder
+                .append_data(&mut file, "workspace/src/main.rs", &b"fn x()"[..])
+                .unwrap();
+            let mut link = tar::Header::new_gnu();
+            link.set_entry_type(tar::EntryType::Symlink);
+            link.set_size(0);
+            builder
+                .append_link(&mut link, "workspace/current", "src/main.rs")
+                .unwrap();
+            builder.finish().unwrap();
+        }
+        let rewritten = dir.path().join("rewritten.tar");
+        rewrite_daemon_workspace_archive(&daemon, &rewritten, 1 << 20).expect("rewritten");
+
+        let restored = dir.path().join("restored");
+        std::fs::create_dir(&restored).unwrap();
+        tar::Archive::new(std::fs::File::open(&rewritten).unwrap())
+            .unpack(&restored)
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(restored.join("src/main.rs")).unwrap(),
+            "fn x()"
+        );
+        assert_eq!(
+            std::fs::read_link(restored.join("current")).unwrap(),
+            std::path::PathBuf::from("src/main.rs")
+        );
+        assert!(!restored.join("workspace").exists(), "no workspace/ prefix");
+
+        assert!(
+            rewrite_daemon_workspace_archive(&daemon, &dir.path().join("small.tar"), 512).is_err(),
+            "the size limit holds"
+        );
+
+        // An archive with no workspace directory (only its end blocks) is no
+        // snapshot of it.
+        let empty = dir.path().join("empty.tar");
+        tar::Builder::new(std::fs::File::create(&empty).unwrap())
+            .finish()
+            .unwrap();
+        let error = rewrite_daemon_workspace_archive(&empty, &dir.path().join("e.tar"), 1 << 20)
+            .expect_err("no workspace");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData, "{error}");
+    }
+
+    /// Dropped (as a cancelled snapshot drops it), the guard removes its
+    /// file; kept, it leaves it.
+    #[test]
+    fn an_unfinished_archive_is_removed_when_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let dropped = dir.path().join("dropped.tar");
+        let kept = dir.path().join("kept.tar");
+        std::fs::write(&dropped, "partial").unwrap();
+        std::fs::write(&kept, "whole").unwrap();
+        drop(RemoveOnDrop::new(dropped.clone()));
+        let mut guard = RemoveOnDrop::new(kept.clone());
+        guard.keep();
+        drop(guard);
+        assert!(!dropped.exists());
+        assert!(kept.exists());
+    }
+
+    /// A sandbox whose workspace is `subpath` of volume `temps_data`, with
+    /// the workspace label `label`.
+    fn sandbox_on_volume(
+        label: Option<&str>,
+        subpath: &str,
+    ) -> bollard::models::ContainerInspectResponse {
+        bollard::models::ContainerInspectResponse {
+            config: Some(bollard::models::ContainerConfig {
+                labels: label.map(|path| {
+                    HashMap::from([(WORKSPACE_PATH_LABEL.to_string(), path.to_string())])
+                }),
+                ..Default::default()
+            }),
+            host_config: Some(bollard::models::HostConfig {
+                mounts: Some(vec![bollard::models::Mount {
+                    typ: Some(bollard::models::MountType::VOLUME),
+                    source: Some("temps_data".to_string()),
+                    target: Some(CONTAINER_WORK_DIR.to_string()),
+                    volume_options: Some(bollard::models::MountVolumeOptions {
+                        subpath: Some(subpath.to_string()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn the_label_is_trusted_only_when_it_names_the_workspace_mount() {
+        use temps_core::daemon_mount::DaemonMountSource;
+        let info = sandbox_on_volume(
+            Some("/app/data/standalone-sandboxes/sbx_7120"),
+            "standalone-sandboxes/sbx_7120",
+        );
+
+        // Created by Temps: the label translates to the sandbox's own mount.
+        assert!(label_names_the_workspace_mount(
+            &info,
+            &DaemonMountSource::VolumeSubpath {
+                volume: "temps_data".to_string(),
+                subpath: Some("standalone-sandboxes/sbx_7120".to_string()),
+            }
+        ));
+        // Inherited from an image: the label names another directory, which
+        // must never be archived into this sandbox's snapshot.
+        assert!(!label_names_the_workspace_mount(
+            &info,
+            &DaemonMountSource::VolumeSubpath {
+                volume: "temps_data".to_string(),
+                subpath: Some("standalone-sandboxes/sbx_other".to_string()),
+            }
+        ));
+        assert!(!label_names_the_workspace_mount(
+            &info,
+            &DaemonMountSource::HostPath(PathBuf::from("/srv/elsewhere"))
+        ));
+    }
+
+    #[test]
+    fn a_bind_workspace_matches_its_host_path_label() {
+        use temps_core::daemon_mount::DaemonMountSource;
+        let info = bollard::models::ContainerInspectResponse {
+            host_config: Some(bollard::models::HostConfig {
+                binds: Some(vec![format!(
+                    "/srv/temps/standalone-sandboxes/sbx_7120:{CONTAINER_WORK_DIR}"
+                )]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        assert!(label_names_the_workspace_mount(
+            &info,
+            &DaemonMountSource::HostPath(PathBuf::from("/srv/temps/standalone-sandboxes/sbx_7120"))
+        ));
+        assert!(!label_names_the_workspace_mount(
+            &info,
+            &DaemonMountSource::HostPath(PathBuf::from("/srv/temps/standalone-sandboxes/other"))
+        ));
+    }
+
+    fn with_workspace_mount_source(
+        mut info: bollard::models::ContainerInspectResponse,
+        source: &str,
+    ) -> bollard::models::ContainerInspectResponse {
+        info.mounts = Some(vec![bollard::models::MountPoint {
+            destination: Some(CONTAINER_WORK_DIR.to_string()),
+            source: Some(source.to_string()),
+            ..Default::default()
+        }]);
+        info
+    }
+
+    /// Temps in a container whose `/app/data` is the `temps_data` volume.
+    fn containerized_view() -> temps_core::daemon_mount::DaemonMounts {
+        use temps_core::daemon_mount::{
+            DaemonFilesystemView, DaemonMounts, OwnMount, OwnMountSource,
+        };
+        DaemonMounts::with_view(DaemonFilesystemView::Container {
+            container: "temps".to_string(),
+            mounts: vec![OwnMount {
+                destination: PathBuf::from("/app/data"),
+                source: OwnMountSource::Volume("temps_data".to_string()),
+                read_only: false,
+            }],
+            volume_subpath_supported: true,
+            api_version: "1.47".to_string(),
+        })
+    }
+
+    #[tokio::test]
+    async fn a_containerized_snapshot_reads_the_labelled_workspace() {
+        let info = with_workspace_mount_source(
+            sandbox_on_volume(
+                Some("/app/data/standalone-sandboxes/sbx_7120"),
+                "standalone-sandboxes/sbx_7120",
+            ),
+            "/var/lib/docker/volumes/temps_data/_data/standalone-sandboxes/sbx_7120",
+        );
+        assert_eq!(
+            snapshot_workspace_path(&info, &containerized_view())
+                .await
+                .unwrap(),
+            PathBuf::from("/app/data/standalone-sandboxes/sbx_7120")
+        );
+    }
+
+    /// Without a trusted label a containerized Temps never reads the
+    /// daemon-side mount source in its own filesystem.
+    #[tokio::test]
+    async fn a_containerized_snapshot_never_reads_the_daemon_path() {
+        let daemon_path = "/var/lib/docker/volumes/temps_data/_data/standalone-sandboxes/sbx_7120";
+        // Inherited label naming another workspace.
+        let inherited = with_workspace_mount_source(
+            sandbox_on_volume(
+                Some("/app/data/standalone-sandboxes/sbx_other"),
+                "standalone-sandboxes/sbx_7120",
+            ),
+            daemon_path,
+        );
+        let reason = snapshot_workspace_path(&inherited, &containerized_view())
+            .await
+            .unwrap_err();
+        assert!(reason.contains(daemon_path), "{reason}");
+        // No label at all (created before Temps recorded it).
+        let unlabelled = with_workspace_mount_source(
+            sandbox_on_volume(None, "standalone-sandboxes/sbx_7120"),
+            daemon_path,
+        );
+        assert!(snapshot_workspace_path(&unlabelled, &containerized_view())
+            .await
+            .is_err());
+    }
+
+    /// A label that cannot be resolved now fails the snapshot instead of
+    /// falling back to the mount source.
+    #[tokio::test]
+    async fn an_unresolvable_label_fails_the_snapshot() {
+        let info = with_workspace_mount_source(
+            sandbox_on_volume(Some("/elsewhere/sbx_7120"), "standalone-sandboxes/sbx_7120"),
+            "/var/lib/docker/volumes/temps_data/_data/standalone-sandboxes/sbx_7120",
+        );
+        let reason = snapshot_workspace_path(&info, &containerized_view())
+            .await
+            .unwrap_err();
+        assert!(reason.contains("/elsewhere/sbx_7120"), "{reason}");
+        assert!(reason.contains("retry"), "{reason}");
+    }
+
+    /// A native Temps shares the daemon's filesystem: the mount source of an
+    /// unlabelled sandbox is its own path.
+    #[tokio::test]
+    async fn a_native_snapshot_of_an_unlabelled_sandbox_reads_its_mount() {
+        let info = with_workspace_mount_source(
+            sandbox_on_volume(None, "standalone-sandboxes/sbx_7120"),
+            "/srv/temps/standalone-sandboxes/sbx_7120",
+        );
+        assert_eq!(
+            snapshot_workspace_path(&info, &temps_core::daemon_mount::DaemonMounts::shared())
+                .await
+                .unwrap(),
+            PathBuf::from("/srv/temps/standalone-sandboxes/sbx_7120")
+        );
+    }
+
+    #[test]
+    fn a_relative_label_is_ignored() {
+        let info = sandbox_on_volume(Some("relative/path"), "standalone-sandboxes/sbx_7120");
+        assert_eq!(workspace_path_label(&info), None);
+    }
+
     use serde_json::{json, Value};
     use std::time::Duration;
     use temps_docker_capture::{Call, FakeDocker, Method};

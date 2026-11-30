@@ -1081,6 +1081,175 @@ async fn test_promote_cluster_member_rejects_not_running() {
     );
 }
 
+fn fake_primary_inspect(fake: &temps_docker_capture::FakeDocker, networks: serde_json::Value) {
+    fake.respond(
+        temps_docker_capture::Method::GET,
+        "/containers/pg-orders-1/json",
+        200,
+        serde_json::json!({
+            "Id": "0123456789ab",
+            "Name": "/pg-orders-1",
+            "NetworkSettings": { "Networks": networks },
+        }),
+    );
+}
+
+/// A local primary is dialled at the address the daemon reports on the Temps
+/// network, even on a workload subnet outside private address space, never
+/// at a name resolved on that network or its address on another network.
+#[tokio::test]
+async fn local_primary_address_is_the_inspected_address_on_the_temps_network() {
+    let fake = temps_docker_capture::FakeDocker::start().await.unwrap();
+    fake_primary_inspect(
+        &fake,
+        serde_json::json!({
+            "bridge": { "IPAddress": "172.17.0.4" },
+            (temps_core::NETWORK_NAME.as_str()): { "IPAddress": "198.20.255.7" },
+        }),
+    );
+
+    let confirmed = local_primary_address(&fake.docker(), 41, "pg-orders-1", 5432)
+        .await
+        .unwrap();
+
+    assert_eq!(confirmed.address.to_string(), "198.20.255.7");
+    assert_eq!(confirmed.port, 5432);
+}
+
+#[tokio::test]
+async fn local_primary_off_the_temps_network_is_an_error_naming_it() {
+    let fake = temps_docker_capture::FakeDocker::start().await.unwrap();
+    fake_primary_inspect(
+        &fake,
+        serde_json::json!({ "bridge": { "IPAddress": "172.17.0.4" } }),
+    );
+
+    let error = local_primary_address(&fake.docker(), 41, "pg-orders-1", 5432)
+        .await
+        .unwrap_err()
+        .to_string();
+
+    assert!(error.contains("pg-orders-1"), "{error}");
+    assert!(error.contains("cluster 41"), "{error}");
+    assert!(error.contains("not attached"), "{error}");
+}
+
+/// A containerized control plane dials a local primary at the address the
+/// daemon reports, not at the stored endpoint (its container name).
+#[tokio::test]
+async fn a_local_primary_from_a_container_is_dialled_at_its_inspected_address() {
+    let fake = temps_docker_capture::FakeDocker::start().await.unwrap();
+    fake_primary_inspect(
+        &fake,
+        serde_json::json!({
+            (temps_core::NETWORK_NAME.as_str()): { "IPAddress": "198.20.255.7" },
+        }),
+    );
+    let docker = Arc::new(fake.docker());
+
+    let address = primary_address(
+        temps_core::ExecutionEnvironment::Docker,
+        || Ok(docker.clone()),
+        41,
+        None,
+        "pg-orders-1",
+        "pg-orders-1".to_string(),
+        5432,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        address,
+        crate::services::ClusterPrimaryAddress::LocalContainer(
+            crate::services::LocalContainerAddress {
+                address: "198.20.255.7".parse().unwrap(),
+                port: 5432,
+            }
+        )
+    );
+}
+
+#[tokio::test]
+async fn a_local_primary_off_the_temps_network_is_not_dialled_by_name() {
+    let fake = temps_docker_capture::FakeDocker::start().await.unwrap();
+    fake_primary_inspect(
+        &fake,
+        serde_json::json!({ "bridge": { "IPAddress": "172.17.0.4" } }),
+    );
+    let docker = Arc::new(fake.docker());
+
+    let error = primary_address(
+        temps_core::ExecutionEnvironment::Docker,
+        || Ok(docker.clone()),
+        41,
+        None,
+        "pg-orders-1",
+        "pg-orders-1".to_string(),
+        5432,
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+
+    assert!(error.contains("not attached"), "{error}");
+}
+
+#[tokio::test]
+async fn a_native_or_worker_primary_keeps_its_stored_endpoint_without_docker() {
+    for (environment, node_id) in [
+        (temps_core::ExecutionEnvironment::Host, None),
+        (temps_core::ExecutionEnvironment::Docker, Some(3)),
+    ] {
+        let address = primary_address(
+            environment,
+            || -> Result<Arc<Docker>, String> { panic!("Docker is not asked") },
+            41,
+            node_id,
+            "pg-orders-1",
+            "10.0.0.5".to_string(),
+            25432,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            address,
+            crate::services::ClusterPrimaryAddress::Member {
+                host: "10.0.0.5".to_string(),
+                port: 25432,
+            }
+        );
+    }
+}
+
+/// The stored endpoint already carries the confirmed address: it is used as
+/// is, without inspecting the container again.
+#[tokio::test]
+async fn a_confirmed_local_primary_address_is_not_inspected_twice() {
+    let address = primary_address(
+        temps_core::ExecutionEnvironment::Docker,
+        || -> Result<Arc<Docker>, String> { panic!("Docker is not asked again") },
+        41,
+        None,
+        "pg-orders-1",
+        "10.213.0.31".to_string(),
+        5432,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        address,
+        crate::services::ClusterPrimaryAddress::LocalContainer(
+            crate::services::LocalContainerAddress {
+                address: "10.213.0.31".parse().unwrap(),
+                port: 5432,
+            }
+        )
+    );
+}
+
 // ── a busy member container ───────────────────────────────────────
 
 fn busy(detail: &str) -> ExternalServiceError {

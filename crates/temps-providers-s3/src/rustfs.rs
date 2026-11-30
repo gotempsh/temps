@@ -1153,8 +1153,25 @@ impl RustfsService {
         Ok(())
     }
 
+    /// Where this process reaches the S3 API: the stored host and published
+    /// port for a native control plane, the container and its own port for a
+    /// containerized one (whose loopback is not the Docker host's), at the
+    /// address the daemon reports for it ([`rustfs_dial_endpoint`]).
+    async fn dial_endpoint(
+        &self,
+        config: &RustfsConfig,
+    ) -> std::result::Result<
+        String,
+        temps_providers_core::externalsvc::confirmed_dial::ConfirmedAddressError,
+    > {
+        rustfs_dial_endpoint(&self.docker, config, &self.get_container_name()).await
+    }
+
     async fn create_s3_client(&self, config: &RustfsConfig) -> Result<Client> {
-        let endpoint = format!("http://{}:{}", config.host, config.port);
+        let endpoint = self
+            .dial_endpoint(config)
+            .await
+            .map_err(|error| EngineError::connection(self.instance_name(), error.to_string()))?;
         let credentials = aws_sdk_s3::config::Credentials::new(
             &config.access_key,
             &config.secret_key,
@@ -1323,11 +1340,20 @@ impl ManagedS3Backend for RustfsService {
                 service: self.instance_name(),
                 reason: format!("'port' value '{}' is not a valid TCP port", stored.port),
             })?;
-        Ok(ManagedS3Endpoint {
-            internal_host: self.get_container_name(),
-            internal_port: DEFAULT_RUSTFS_API_PORT,
-            host: stored.host,
+        let container_name = self.get_container_name();
+        let target = temps_providers_core::externalsvc::dial::control_plane_dial(
+            &stored.host,
             host_port,
+            &container_name,
+            DEFAULT_RUSTFS_API_PORT,
+        );
+        Ok(ManagedS3Endpoint {
+            internal_host: container_name,
+            internal_port: DEFAULT_RUSTFS_API_PORT,
+            host_via_container_network: target.source
+                == temps_core::managed_service_address::DialTargetSource::ContainerNetwork,
+            host: target.host,
+            host_port: target.port,
             region: stored.region,
         })
     }
@@ -1762,7 +1788,71 @@ const RUSTFS_INIT_CONTEXT_SIGNATURES: &[&str] = &[
 /// Readiness gate for one RustFS service: authenticated `ListBuckets` with
 /// the service's own credentials, plus restart and log evidence from its
 /// container. An unauthenticated `/health` 200 is deliberately not enough.
+/// The URL this process dials for a RustFS service running in
+/// `container_name`. See [`temps_providers_core::externalsvc::dial`].
+/// The S3 API URL this process reaches `config`'s service at in container
+/// `container_name`; over the Temps network, at the address the daemon
+/// reports for the container (see
+/// `temps_providers_core::externalsvc::confirmed_dial`).
+async fn rustfs_dial_endpoint(
+    docker: &Docker,
+    config: &RustfsConfig,
+    container_name: &str,
+) -> std::result::Result<
+    String,
+    temps_providers_core::externalsvc::confirmed_dial::ConfirmedAddressError,
+> {
+    let (host, port) = temps_providers_core::externalsvc::confirmed_dial::confirmed_dial_address(
+        docker,
+        &config.host,
+        &config.port,
+        container_name,
+        &DEFAULT_RUSTFS_API_PORT.to_string(),
+        temps_core::managed_service_address::HostForm::UrlAuthority,
+    )
+    .await?;
+    Ok(format!("http://{host}:{port}"))
+}
+
+/// How a probe that first resolves its endpoint went, within one budget.
+#[derive(Debug, PartialEq)]
+enum Budgeted<E, T> {
+    /// Resolving the endpoint (asking Docker) used up the budget.
+    LookupTimedOut,
+    LookupFailed(E),
+    /// The probe used up what the lookup left of the budget.
+    ProbeTimedOut(String),
+    Probed(String, T),
+}
+
+/// Resolve the endpoint with `resolve`, then run `probe` on it, the two
+/// together within `budget`: the time the lookup takes counts against the
+/// probe, so a slow daemon cannot stretch a probe past its budget.
+async fn within_probe_budget<E, T, R, P, F>(
+    budget: Duration,
+    resolve: R,
+    probe: F,
+) -> Budgeted<E, T>
+where
+    R: std::future::Future<Output = std::result::Result<String, E>>,
+    F: FnOnce(String) -> P,
+    P: std::future::Future<Output = T>,
+{
+    let deadline = tokio::time::Instant::now() + budget;
+    let endpoint = match tokio::time::timeout_at(deadline, resolve).await {
+        Err(_) => return Budgeted::LookupTimedOut,
+        Ok(Err(error)) => return Budgeted::LookupFailed(error),
+        Ok(Ok(endpoint)) => endpoint,
+    };
+    match tokio::time::timeout_at(deadline, probe(endpoint.clone())).await {
+        Err(_) => Budgeted::ProbeTimedOut(endpoint),
+        Ok(outcome) => Budgeted::Probed(endpoint, outcome),
+    }
+}
+
 pub(crate) struct RustfsReadinessTarget {
+    /// The URL for a target without a container; one with a container
+    /// resolves its address on every probe, since a restart can change it.
     endpoint: String,
     config: RustfsConfig,
     /// Docker client and container name; `None` skips container evidence.
@@ -1793,15 +1883,35 @@ impl RustfsReadinessTarget {
     }
 
     async fn probe(&self) -> Option<String> {
-        let probe = list_buckets_probe(&self.endpoint, &self.config);
-        match tokio::time::timeout(RUSTFS_PROBE_TIMEOUT, probe).await {
-            Ok(Ok(())) => None,
-            Ok(Err(error)) => Some(format!("rustfs probe to {} {}", self.endpoint, error)),
-            Err(_) => Some(format!(
-                "rustfs probe to {} timed out after {}s",
-                self.endpoint,
+        let resolve = async {
+            match &self.container {
+                Some((docker, name)) => rustfs_dial_endpoint(docker, &self.config, name)
+                    .await
+                    .map_err(|error| error.to_string()),
+                None => Ok(self.endpoint.clone()),
+            }
+        };
+        let config = &self.config;
+        let probed =
+            within_probe_budget(RUSTFS_PROBE_TIMEOUT, resolve, move |endpoint| async move {
+                list_buckets_probe(&endpoint, config).await
+            })
+            .await;
+        match probed {
+            Budgeted::LookupTimedOut => Some(format!(
+                "rustfs probe timed out after {}s asking Docker for the container's address",
                 RUSTFS_PROBE_TIMEOUT.as_secs()
             )),
+            Budgeted::LookupFailed(error) => Some(error),
+            Budgeted::ProbeTimedOut(endpoint) => Some(format!(
+                "rustfs probe to {} timed out after {}s",
+                endpoint,
+                RUSTFS_PROBE_TIMEOUT.as_secs()
+            )),
+            Budgeted::Probed(_, Ok(())) => None,
+            Budgeted::Probed(endpoint, Err(error)) => {
+                Some(format!("rustfs probe to {} {}", endpoint, error))
+            }
         }
     }
 
@@ -2167,25 +2277,45 @@ impl ExternalService for RustfsService {
             }
         };
 
-        let endpoint = format!("http://{}:{}", cfg.host, cfg.port);
+        // One budget and one latency clock for the whole probe, including
+        // asking Docker for the container's address.
         let start = Instant::now();
+        let resolve = async {
+            self.dial_endpoint(&cfg)
+                .await
+                .map_err(|error| error.to_string())
+        };
+        let config = &cfg;
+        let probed = within_probe_budget(PROBE_TIMEOUT, resolve, move |endpoint| async move {
+            list_buckets_probe(&endpoint, config).await
+        })
+        .await;
+        let (endpoint, outcome) = match probed {
+            Budgeted::LookupTimedOut => {
+                return Ok(HealthProbeResult::down(format!(
+                    "rustfs probe timed out after {}s asking Docker for the container's address",
+                    PROBE_TIMEOUT.as_secs()
+                )))
+            }
+            Budgeted::LookupFailed(error) => return Ok(HealthProbeResult::down(error)),
+            Budgeted::ProbeTimedOut(endpoint) => (endpoint, None),
+            Budgeted::Probed(endpoint, outcome) => (endpoint, Some(outcome)),
+        };
 
-        let probe = list_buckets_probe(&endpoint, &cfg);
-
-        match tokio::time::timeout(PROBE_TIMEOUT, probe).await {
-            Err(_) => Ok(HealthProbeResult::down(format!(
+        match outcome {
+            None => Ok(HealthProbeResult::down(format!(
                 "rustfs probe to {} timed out after {}s",
                 endpoint,
                 PROBE_TIMEOUT.as_secs()
             ))),
-            Ok(Err(error)) => {
+            Some(Err(error)) => {
                 let restart_note = self.restart_loop_note().await.unwrap_or_default();
                 Ok(HealthProbeResult::down(format!(
                     "rustfs probe to {} {}{}",
                     endpoint, error, restart_note
                 )))
             }
-            Ok(Ok(())) => {
+            Some(Ok(())) => {
                 let elapsed_ms = start.elapsed().as_millis();
                 let response_time = i32::try_from(elapsed_ms).ok();
                 if elapsed_ms > DEGRADED_MS {
@@ -3404,6 +3534,46 @@ mod tests {
             metrics_ingest_key: None,
             metrics_ingest_url: None,
         }
+    }
+
+    /// A slow Docker lookup counts against the probe's budget: one that
+    /// outlasts it times out as a lookup, and one that uses most of it
+    /// leaves the S3 call only the rest.
+    #[tokio::test]
+    async fn the_address_lookup_counts_against_the_probe_budget() {
+        let budget = Duration::from_millis(300);
+        let slow_lookup = async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            Ok::<_, String>("http://10.213.0.4:9000".to_string())
+        };
+        let started = std::time::Instant::now();
+        let outcome = within_probe_budget(budget, slow_lookup, |_| async {}).await;
+        assert_eq!(outcome, Budgeted::LookupTimedOut);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "bounded by the budget"
+        );
+
+        // 200ms of lookup leaves 100ms: a 200ms S3 call no longer fits,
+        // though it would on its own.
+        let lookup = async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            Ok::<_, String>("http://10.213.0.4:9000".to_string())
+        };
+        let outcome = within_probe_budget(budget, lookup, |_| async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        })
+        .await;
+        assert_eq!(
+            outcome,
+            Budgeted::ProbeTimedOut("http://10.213.0.4:9000".to_string())
+        );
+
+        let fast = async { Ok::<_, String>("http://10.213.0.4:9000".to_string()) };
+        assert_eq!(
+            within_probe_budget(budget, fast, |_| async { 7 }).await,
+            Budgeted::Probed("http://10.213.0.4:9000".to_string(), 7)
+        );
     }
 
     #[tokio::test]

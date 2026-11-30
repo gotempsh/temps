@@ -71,6 +71,8 @@ struct Rule {
     method: Method,
     path_prefix: String,
     query_contains: Option<String>,
+    /// Applies only once a request with this method and path has been made.
+    after: Option<(Method, String)>,
     status: StatusCode,
     body: Value,
 }
@@ -80,6 +82,8 @@ struct State {
     calls: Vec<Call>,
     creates: Vec<CapturedCreate>,
     rules: Vec<Rule>,
+    /// Requests that are recorded and then never answered.
+    stalled: Vec<(Method, String)>,
 }
 
 /// A running fake Engine API. Stops when dropped.
@@ -139,7 +143,29 @@ impl FakeDocker {
     /// (without the `/v1.xx` prefix) with `status` and `body`. Later rules
     /// win over earlier ones and over the defaults.
     pub fn respond(&self, method: Method, path_prefix: &str, status: u16, body: Value) {
-        self.push_rule(method, path_prefix, None, status, body);
+        self.push_rule(method, path_prefix, None, None, status, body);
+    }
+
+    /// Like [`Self::respond`], but only once a `after_method` request to
+    /// exactly `after_path` has been received: for state a call changes (a
+    /// container that is on a network once it was connected).
+    pub fn respond_after(
+        &self,
+        after_method: Method,
+        after_path: &str,
+        method: Method,
+        path_prefix: &str,
+        status: u16,
+        body: Value,
+    ) {
+        self.push_rule(
+            method,
+            path_prefix,
+            None,
+            Some((after_method, after_path.to_string())),
+            status,
+            body,
+        );
     }
 
     /// Like [`Self::respond`], for requests whose raw query string also
@@ -156,6 +182,7 @@ impl FakeDocker {
             method,
             path_prefix,
             Some(query_contains.to_string()),
+            None,
             status,
             body,
         );
@@ -178,6 +205,7 @@ impl FakeDocker {
         method: Method,
         path_prefix: &str,
         query_contains: Option<String>,
+        after: Option<(Method, String)>,
         status: u16,
         body: Value,
     ) {
@@ -186,9 +214,19 @@ impl FakeDocker {
             method,
             path_prefix: path_prefix.to_string(),
             query_contains,
+            after,
             status,
             body,
         });
+    }
+
+    /// Record `method` requests whose path starts with `path_prefix` and
+    /// never answer them, so a test can cancel a caller while that call is
+    /// in flight.
+    pub fn stall(&self, method: Method, path_prefix: &str) {
+        lock(&self.state)
+            .stalled
+            .push((method, path_prefix.to_string()));
     }
 
     /// Every request received, in order.
@@ -299,6 +337,10 @@ fn default_answer(method: &Method, path: &str) -> (StatusCode, Value) {
             StatusCode::INTERNAL_SERVER_ERROR,
             json!({ "message": CAPTURED_MESSAGE }),
         ),
+        // A staged create renames its finished container.
+        ("POST", rename) if rename.starts_with("/containers/") && rename.ends_with("/rename") => {
+            (StatusCode::NO_CONTENT, Value::Null)
+        }
         _ => not_found(path),
     }
 }
@@ -311,7 +353,7 @@ async fn handle(state: Arc<Mutex<State>>, request: Request<Body>) -> Response {
         .await
         .unwrap_or_default();
 
-    let (status, answer) = {
+    let answered = {
         let mut state = lock(&state);
         state.calls.push(Call {
             method: method.to_string(),
@@ -327,22 +369,40 @@ async fn handle(state: Arc<Mutex<State>>, request: Request<Body>) -> Response {
                 body: parsed,
             });
         }
-        let rule = state
-            .rules
+        let stalled = state
+            .stalled
             .iter()
-            .rev()
-            .find(|r| {
-                r.method == method
-                    && path.starts_with(&r.path_prefix)
-                    && r.query_contains
-                        .as_deref()
-                        .is_none_or(|part| query.contains(part))
+            .any(|(m, prefix)| *m == method && path.starts_with(prefix.as_str()));
+        if stalled {
+            None
+        } else {
+            let calls = &state.calls;
+            let rule = state
+                .rules
+                .iter()
+                .rev()
+                .find(|r| {
+                    r.method == method
+                        && path.starts_with(&r.path_prefix)
+                        && r.query_contains
+                            .as_deref()
+                            .is_none_or(|part| query.contains(part))
+                        && r.after.as_ref().is_none_or(|(after_method, after_path)| {
+                            calls.iter().any(|call| {
+                                call.method == after_method.as_str() && &call.path == after_path
+                            })
+                        })
+                })
+                .cloned();
+            Some(match rule {
+                Some(rule) => (rule.status, rule.body),
+                None => default_answer(&method, &path),
             })
-            .cloned();
-        match rule {
-            Some(rule) => (rule.status, rule.body),
-            None => default_answer(&method, &path),
         }
+    };
+    let Some((status, answer)) = answered else {
+        // A stalled call: never answered, until the client gives up.
+        return std::future::pending().await;
     };
 
     let mut response = match answer {
@@ -397,7 +457,12 @@ pub fn golden_value(create: &CapturedCreate) -> Value {
         }
     }
     json!({
-        "name": create.name,
+        // A staged create's name carries a random suffix; the golden shows
+        // the instance name it is renamed to.
+        "name": create.name.as_deref().map(|name| {
+            name.rsplit_once("-creating-")
+                .map_or(name, |(instance, _)| instance)
+        }),
         "platform": create.platform,
         "body": body,
     })

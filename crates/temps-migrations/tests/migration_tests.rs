@@ -11841,3 +11841,70 @@ async fn test_ai_model_catalog_capabilities_become_unknown_and_reverse() -> anyh
     }
     Ok(())
 }
+
+/// The record of imports' network attachments is a new table: `up` creates
+/// it keyed by container ID (a second record of one container is refused),
+/// and `down` drops it.
+#[tokio::test]
+async fn test_import_network_joins_table_up_and_down() -> anyhow::Result<()> {
+    const MIGRATION: &str = "m20261129_000002_create_import_network_joins";
+    const TABLE: &str = "import_network_joins";
+    if external_db_configured() {
+        return Ok(());
+    }
+    let container = match GenericImage::new("timescale/timescaledb-ha", "pg18")
+        .with_wait_for(postgres_ready_wait_for())
+        .with_env_var("POSTGRES_DB", "postgres")
+        .with_env_var("POSTGRES_USER", "postgres")
+        .with_env_var("POSTGRES_PASSWORD", "postgres")
+        .with_env_var("POSTGRES_HOST_AUTH_METHOD", "trust")
+        .with_cmd(vec![
+            "postgres",
+            "-c",
+            "timescaledb.max_background_workers=0",
+        ])
+        .with_startup_timeout(CONTAINER_STARTUP_TIMEOUT)
+        .with_test_labels()
+        .start()
+        .await
+    {
+        Ok(container) => container,
+        Err(error) => {
+            if !temps_test_utils::docker_available().await {
+                eprintln!("Skipping import network joins migration test: Docker unavailable");
+                return Ok(());
+            }
+            return Err(error.into());
+        }
+    };
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+    Migrator::up(&db, None).await?;
+    Migrator::down(&db, Some(steps_back_to(MIGRATION))).await?;
+    assert!(
+        !table_exists(&db, TABLE).await?,
+        "{TABLE} before the migration"
+    );
+
+    Migrator::up(&db, None).await?;
+    assert!(table_exists(&db, TABLE).await?, "{TABLE} after up");
+    db.execute_unprepared(
+        "INSERT INTO import_network_joins (container_id, network) VALUES ('c1', 'workloads')",
+    )
+    .await?;
+    assert!(
+        db.execute_unprepared(
+            "INSERT INTO import_network_joins (container_id, network) VALUES ('c1', 'workloads')"
+        )
+        .await
+        .is_err(),
+        "one record per container"
+    );
+
+    Migrator::down(&db, Some(steps_back_to(MIGRATION))).await?;
+    assert!(!table_exists(&db, TABLE).await?, "{TABLE} after down");
+    Ok(())
+}

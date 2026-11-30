@@ -15,7 +15,7 @@ import {
   globalLogCapabilities,
   globalLogFacetsAttrs,
   globalLogHistogram,
-  ingestLogs,
+  ingestLogsNdjson,
   logIngestBudget,
   purgeProjectLogs,
   searchLogs,
@@ -131,7 +131,7 @@ export function registerGlobalLogsEndpoints(program: Command): void {
     },
   })
 
-  endpoint(group, ingestLogs, {
+  endpoint(group, ingestLogsNdjson, {
     name: "ingest",
     description: "Ingest newline-delimited JSON log lines with a log ingest key",
     body: '@raw',

@@ -15,6 +15,173 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+/// Removing a deployment container keeps its anonymous volumes (an image's
+/// `VOLUME /data` can hold application data an operator recovers) and
+/// removes only the volume its uploaded secrets lived in, when it carries
+/// Temps' secrets label.
+#[tokio::test]
+async fn removal_keeps_data_volumes_and_removes_only_the_secrets_volume() {
+    for (labelled, removed) in [(true, true), (false, false)] {
+        let fake = temps_docker_capture::FakeDocker::start().await.unwrap();
+        fake.respond(
+            temps_docker_capture::Method::GET,
+            "/containers/app-1/json",
+            200,
+            serde_json::json!({
+                "Id": "app-1-id",
+                "Name": "/app-1",
+                "Mounts": [
+                    { "Type": "volume", "Name": "secretsvol", "Destination": "/run/secrets" },
+                    { "Type": "volume", "Name": "datavol", "Destination": "/data" },
+                ],
+            }),
+        );
+        let labels = if labelled {
+            serde_json::json!({ temps_workload_docker::secrets::SECRETS_VOLUME_LABEL: "true" })
+        } else {
+            serde_json::json!({})
+        };
+        fake.respond(
+            temps_docker_capture::Method::GET,
+            "/volumes/secretsvol",
+            200,
+            serde_json::json!({
+                "Name": "secretsvol", "Driver": "local", "Mountpoint": "/x", "Scope": "local",
+                "Labels": labels, "Options": {},
+            }),
+        );
+        fake.respond(
+            temps_docker_capture::Method::DELETE,
+            "/volumes/secretsvol",
+            204,
+            serde_json::Value::Null,
+        );
+        fake.respond(
+            temps_docker_capture::Method::DELETE,
+            "/containers/app-1",
+            204,
+            serde_json::Value::Null,
+        );
+        let runtime =
+            DockerRuntime::new(Arc::new(fake.docker()), false, "test-network".to_string());
+
+        crate::ContainerDeployer::remove_container(&runtime, "app-1")
+            .await
+            .unwrap();
+
+        let calls = fake.calls();
+        let delete = calls
+            .iter()
+            .find(|call| call.method == "DELETE" && call.path == "/containers/app-1")
+            .expect("the container was removed");
+        assert!(!delete.query.contains("v=true"), "{delete}");
+        let deleted: Vec<&str> = calls
+            .iter()
+            .filter(|call| call.method == "DELETE" && call.path.starts_with("/volumes/"))
+            .map(|call| call.path.as_str())
+            .collect();
+        if removed {
+            assert_eq!(deleted, vec!["/volumes/secretsvol"]);
+        } else {
+            assert!(deleted.is_empty(), "{deleted:?}");
+        }
+    }
+}
+
+/// A removal whose inspect fails (other than "no such container") removes
+/// nothing: once the container is gone, nothing names its secrets volume.
+#[tokio::test]
+async fn a_failed_inspect_removes_nothing() {
+    let fake = temps_docker_capture::FakeDocker::start().await.unwrap();
+    fake.respond(
+        temps_docker_capture::Method::GET,
+        "/containers/app-1/json",
+        500,
+        serde_json::json!({ "message": "daemon busy" }),
+    );
+    let runtime = DockerRuntime::new(Arc::new(fake.docker()), false, "test-network".to_string());
+
+    let error = crate::ContainerDeployer::remove_container(&runtime, "app-1")
+        .await
+        .expect_err("not removed");
+
+    assert!(error.to_string().contains("retry the removal"), "{error}");
+    assert!(
+        !fake.calls().iter().any(|call| call.method == "DELETE"),
+        "{:?}",
+        fake.calls()
+    );
+}
+
+/// Removing a deployment also removes the secrets directories its earlier,
+/// interrupted attempts left; never one a container mounts, one written
+/// moments ago, or another deployment's whose name starts with this one's.
+#[tokio::test]
+async fn removal_clears_secret_dirs_interrupted_attempts_left() {
+    let root = tempfile::tempdir().unwrap();
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    let dir = |name: &str, aged: bool| {
+        let path = root.path().join(name);
+        std::fs::create_dir(&path).unwrap();
+        if aged {
+            std::fs::File::open(&path)
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+        path
+    };
+    let stranded = dir("app-1-creating-aa01", true);
+    let mounted = dir("app-1-creating-bb02", true);
+    let fresh = dir("app-1-creating-cc03", false);
+    let other = dir("app-1-creating-worker-creating-dd04", true);
+    // The removed deployment's own secrets, which its container mounts.
+    let own = dir("app-1-creating-ee05", false);
+
+    let fake = temps_docker_capture::FakeDocker::start().await.unwrap();
+    fake.respond(
+        temps_docker_capture::Method::GET,
+        "/containers/app-1/json",
+        200,
+        serde_json::json!({
+            "Id": "app-1-id",
+            "Name": "/app-1",
+            "Mounts": [{ "Type": "bind", "Source": own.display().to_string(), "Destination": "/run/secrets" }],
+        }),
+    );
+    fake.respond(
+        temps_docker_capture::Method::GET,
+        "/containers/json",
+        200,
+        serde_json::json!([{
+            "Id": "another",
+            "Names": ["/app-1-next"],
+            "Mounts": [{ "Source": mounted.display().to_string(), "Destination": "/run/secrets" }],
+        }]),
+    );
+    fake.respond(
+        temps_docker_capture::Method::DELETE,
+        "/containers/app-1",
+        204,
+        serde_json::Value::Null,
+    );
+    let runtime = DockerRuntime::new(Arc::new(fake.docker()), false, "test-network".to_string())
+        .with_secrets_root(root.path());
+
+    crate::ContainerDeployer::remove_container(&runtime, "app-1")
+        .await
+        .unwrap();
+
+    assert!(
+        !stranded.exists(),
+        "the interrupted attempt's directory goes"
+    );
+    assert!(mounted.exists(), "a mounted directory stays");
+    assert!(fresh.exists(), "a directory written moments ago stays");
+    assert!(other.exists(), "another deployment's directory stays");
+    assert!(!own.exists(), "the removed deployment's own secrets go");
+}
+
 /// Only Docker's 404 reports a container as gone. Callers record
 /// `ContainerNotFound` as confirmed removal, so any other inspect failure
 /// has to stay an error.

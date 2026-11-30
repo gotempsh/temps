@@ -375,7 +375,8 @@ impl DataImportEngine for MongodbService {
             "mongodb://{}:{}@{}:{}/?authSource=admin&directConnection=true",
             percent_encode_userinfo(&mongo.username),
             percent_encode_userinfo(&mongo.password),
-            target.host,
+            // An IPv6 address is bracketed in the URI authority.
+            temps_core::node_address::url_host(target.host),
             target.port
         );
         Ok(TransferPlan {
@@ -440,6 +441,51 @@ mod tests {
             .expect("docker client value"),
         );
         MongodbService::new("orders".to_string(), docker)
+    }
+
+    #[tokio::test]
+    async fn an_ipv6_target_address_is_bracketed_in_the_target_uri() {
+        let engine = service();
+        let source = engine
+            .parse_source("mongodb://u:p@a.example.com:27017/shop")
+            .expect("source");
+        let config = ServiceConfig {
+            name: "orders".to_string(),
+            service_type: crate::externalsvc::ServiceType::Mongodb,
+            version: None,
+            parameters: serde_json::json!({
+                "host": "localhost",
+                "port": "27018",
+                "username": "root",
+                "password": "pw",
+                "database": "admin",
+                "docker_image": "mongo:8",
+            }),
+        };
+
+        let plan = engine
+            .transfer_plan(
+                &config,
+                &source,
+                &TransferTarget {
+                    host: "fd00::9",
+                    port: "27017",
+                    database: "shop_production",
+                },
+            )
+            .await
+            .expect("plan");
+
+        let target = plan
+            .env
+            .iter()
+            .find(|e| e.name == "TEMPS_IMPORT_TARGET")
+            .expect("target env");
+        assert!(
+            target.value.contains("@[fd00::9]:27017/"),
+            "{}",
+            target.value
+        );
     }
 
     #[test]

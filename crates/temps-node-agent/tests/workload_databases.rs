@@ -177,6 +177,7 @@ async fn enforce_mode_sends_the_same_create_request_from_both_paths() {
             plan,
             secrets: process.secret_values(),
             network: Some(temps_core::NETWORK_NAME.to_string()),
+            node_app_network: false,
             replace_existing: false,
         })),
     )
@@ -215,6 +216,7 @@ async fn enforce_mode_sends_the_same_create_request_from_both_paths() {
         }],
         volumes: HashMap::from([(format!("{container}_data"), "/data".into())]),
         network: Some(temps_core::NETWORK_NAME.to_string()),
+        node_app_network: false,
         command: Some(vec![
             "redis-server".into(),
             "--requirepass".into(),
@@ -239,6 +241,7 @@ async fn enforce_mode_sends_the_same_create_request_from_both_paths() {
             plan,
             secrets: process.secret_values(),
             network: params.network.clone(),
+            node_app_network: false,
             replace_existing: false,
         })),
     )
@@ -420,6 +423,7 @@ async fn shadow_pass_reports_the_drift_of_each_creation_path() {
         }],
         volumes: HashMap::from([(format!("{}_data", container(&worker)), "/data".into())]),
         network: None,
+        node_app_network: false,
         command: Some(vec![
             "redis-server".into(),
             "--requirepass".into(),
@@ -444,6 +448,7 @@ async fn shadow_pass_reports_the_drift_of_each_creation_path() {
         }],
         volumes: HashMap::from([(format!("{}_data", container(&matching)), "/data".into())]),
         network: None,
+        node_app_network: false,
         command: Some(vec![
             "redis-server".into(),
             "--requirepass".into(),
@@ -470,6 +475,7 @@ async fn shadow_pass_reports_the_drift_of_each_creation_path() {
             plan,
             secrets: process.secret_values(),
             network: None,
+            node_app_network: false,
             replace_existing: false,
         })),
     )
@@ -737,6 +743,7 @@ fn worker_params(engine: DatabaseEngine, name: &str) -> RemoteServiceCreateParam
         }],
         volumes: HashMap::from([(format!("{container}_data"), path.to_string())]),
         network: Some(temps_core::NETWORK_NAME.to_string()),
+        node_app_network: false,
         command,
         resource_limits: None,
     }
@@ -760,6 +767,7 @@ async fn worker_legacy_body(params: &RemoteServiceCreateParams) -> Value {
             .collect(),
         volumes: params.volumes.clone(),
         network: params.network.clone(),
+        node_app_network: false,
         command: params.command.clone(),
         resource_limits: None,
     };
@@ -929,6 +937,7 @@ async fn enforce_mode_sends_the_same_create_request_from_both_paths_for_every_en
                 plan,
                 secrets: process.secret_values(),
                 network: Some(temps_core::NETWORK_NAME.to_string()),
+                node_app_network: false,
                 replace_existing: false,
             })),
         )

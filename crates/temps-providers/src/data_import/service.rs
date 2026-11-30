@@ -287,8 +287,11 @@ impl DataImportService {
 
         let docker = self.docker.require()?;
         let target_container = engine.target_container(&config)?;
-        let (network, target_host) =
-            runner::resolve_target_network(&docker, service_id, &target_container).await?;
+        let runner::ImportTarget {
+            container_id: target_container_id,
+            network,
+            host: target_host,
+        } = runner::resolve_target_network(&docker, service_id, &target_container).await?;
         let target_port = resolved.instance.get_docker_internal_port();
 
         let run = insert_run_locked(
@@ -332,6 +335,8 @@ impl DataImportService {
             source,
             pins,
             network,
+            target_container,
+            target_container_id,
             target_host,
             target_port,
             atomic: spec.atomic,
@@ -958,6 +963,85 @@ async fn linked_environment_resolving_to<C: ConnectionTrait>(
     .transpose()
 }
 
+/// `Err` (why) unless target `container` is still the same container (its
+/// immutable ID), on the network and at the address the run began with
+/// (`resolved`).
+fn target_address_unchanged(
+    container: &str,
+    resolved: &runner::ImportTarget,
+    current: &runner::ImportTarget,
+) -> Result<(), String> {
+    if resolved.container_id != current.container_id {
+        return Err(format!(
+            "The target container '{container}' was replaced during the import (it was \
+             container {}, the name is now container {}), so nothing was transferred to it; run \
+             the import again",
+            resolved.container_id, current.container_id
+        ));
+    }
+    if resolved == current {
+        return Ok(());
+    }
+    Err(format!(
+        "The target container '{container}' changed address during the import (it was at {} on \
+         '{}', it is now at {} on '{}'), so nothing was transferred to it; run the import again",
+        resolved.host, resolved.network, current.host, current.network
+    ))
+}
+
+#[cfg(test)]
+mod target_address_tests {
+    use super::{runner::ImportTarget, target_address_unchanged};
+
+    fn target(id: &str, network: &str, host: &str) -> ImportTarget {
+        ImportTarget {
+            container_id: id.to_string(),
+            network: network.to_string(),
+            host: host.to_string(),
+        }
+    }
+
+    #[test]
+    fn the_helper_starts_only_while_the_target_keeps_its_address() {
+        let resolved = target("c0ffee", "temps-app-network", "10.213.0.7");
+
+        assert!(target_address_unchanged("postgres-orders", &resolved, &resolved).is_ok());
+        let error = target_address_unchanged(
+            "postgres-orders",
+            &resolved,
+            &target("c0ffee", "temps-app-network", "10.213.0.12"),
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("10.213.0.7") && error.contains("10.213.0.12"),
+            "{error}"
+        );
+        assert!(target_address_unchanged(
+            "postgres-orders",
+            &resolved,
+            &target("c0ffee", "legacy_default", "10.213.0.7")
+        )
+        .is_err());
+    }
+
+    /// A replacement under the same name and static IP is another container:
+    /// the helper never sends it the original target's credentials.
+    #[test]
+    fn a_replacement_at_the_same_name_and_address_is_refused() {
+        let resolved = target("c0ffee", "temps-app-network", "10.213.0.7");
+        let error = target_address_unchanged(
+            "postgres-orders",
+            &resolved,
+            &target("decaf0", "temps-app-network", "10.213.0.7"),
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("c0ffee") && error.contains("decaf0") && error.contains("replaced"),
+            "{error}"
+        );
+    }
+}
+
 /// The background half of a run. Owns everything it needs.
 struct ImportJob {
     run_id: i32,
@@ -969,6 +1053,10 @@ struct ImportJob {
     source: ImportSource,
     pins: Vec<PinnedHost>,
     network: String,
+    /// The target's container, re-inspected before the helper starts.
+    target_container: String,
+    /// Its immutable ID when the run began.
+    target_container_id: String,
     target_host: String,
     target_port: String,
     atomic: bool,
@@ -978,6 +1066,24 @@ struct ImportJob {
 }
 
 impl ImportJob {
+    /// `Err` (why) unless the target container is still on the network, at
+    /// the address, the run resolved when it began.
+    async fn target_still_at_its_address(&self) -> Result<(), String> {
+        let current =
+            runner::resolve_target_network(&self.docker, self.service_id, &self.target_container)
+                .await
+                .map_err(|error| error.to_string())?;
+        target_address_unchanged(
+            &self.target_container,
+            &runner::ImportTarget {
+                container_id: self.target_container_id.clone(),
+                network: self.network.clone(),
+                host: self.target_host.clone(),
+            },
+            &current,
+        )
+    }
+
     async fn execute(self) -> JobOutcome {
         let mut creation = TargetCreation::None;
         let mut kept = None;
@@ -1105,6 +1211,14 @@ impl ImportJob {
         if self.cancel_requested().await {
             self.settle_helper(&container_id).await;
             return JobOutcome::cancelled();
+        }
+        // The target's address was resolved when the run began; preparing it
+        // and pulling the helper image take time, and a target recreated
+        // meanwhile can have another address, perhaps reused by another
+        // container. The helper starts only if it is still the same.
+        if let Err(reason) = self.target_still_at_its_address().await {
+            self.settle_helper(&container_id).await;
+            return JobOutcome::failed(scrub_secrets(&reason, &secrets));
         }
         let started = runner::start_and_wait(&self.docker, &container_id, &request).await;
         // The run — and the database lock it holds — is only released once
@@ -1658,6 +1772,14 @@ mod tests {
             .expect("pre-allocate");
 
         let run_base = (std::process::id() as i32 % 10_000) * 10 + 9_100_000;
+        // Where the helper reaches the target, as a run resolves it.
+        let target_endpoint = crate::data_import::runner::resolve_target_network(
+            &docker_arc,
+            service.id,
+            &target.name,
+        )
+        .await
+        .expect("target address");
         let mut attempt = 0;
         let mut run_import = |database: &'static str| {
             attempt += 1;
@@ -1675,8 +1797,10 @@ mod tests {
                 config: config.clone(),
                 source,
                 pins: vec![],
-                network: docker.network.clone(),
-                target_host: target.name.clone(),
+                network: target_endpoint.network.clone(),
+                target_container: target.name.clone(),
+                target_container_id: target_endpoint.container_id.clone(),
+                target_host: target_endpoint.host.clone(),
                 target_port: "6379".to_string(),
                 atomic: false,
                 instance: Box::new(RedisService::new("cache".to_string(), docker_arc.clone())),

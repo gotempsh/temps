@@ -435,8 +435,53 @@ struct GarageAdmin {
     service: String,
 }
 
+/// Where this process reaches `service`'s Garage at `stored_port`, whose
+/// engine listens on `internal_port` in its container. With the daemon in
+/// `docker`, a containerized control plane dials the address it confirms for
+/// the container, never the name (see
+/// `temps_providers_core::externalsvc::confirmed_dial`); without one (no
+/// container to ask about), the stored address rules apply.
+async fn garage_endpoint(
+    docker: Option<&Docker>,
+    service: &str,
+    config: &GarageConfig,
+    stored_port: u16,
+    internal_port: u16,
+) -> Result<(String, u16), ManagedS3Error> {
+    let container = garage_container_name(service);
+    match docker {
+        Some(docker) => temps_providers_core::externalsvc::confirmed_dial::confirmed_endpoint(
+            docker,
+            &config.host,
+            stored_port,
+            &container,
+            internal_port,
+            temps_core::managed_service_address::HostForm::UrlAuthority,
+        )
+        .await
+        .map_err(|error| ManagedS3Error::Docker {
+            backend: BACKEND_NAME,
+            service: service.to_string(),
+            operation: "confirm the container address".to_string(),
+            reason: error.to_string(),
+        }),
+        None => Ok(
+            temps_providers_core::externalsvc::dial::control_plane_endpoint(
+                &config.host,
+                stored_port,
+                &container,
+                internal_port,
+            ),
+        ),
+    }
+}
+
 impl GarageAdmin {
-    fn new(service: &str, config: &GarageConfig) -> Result<Self, ManagedS3Error> {
+    async fn new(
+        docker: Option<&Docker>,
+        service: &str,
+        config: &GarageConfig,
+    ) -> Result<Self, ManagedS3Error> {
         let port = config.admin_port(service)?;
         let http = reqwest::Client::builder()
             .timeout(GARAGE_ADMIN_TIMEOUT)
@@ -447,9 +492,11 @@ impl GarageAdmin {
                 operation: "building the admin API client".to_string(),
                 reason: e.to_string(),
             })?;
+        let (host, port) =
+            garage_endpoint(docker, service, config, port, GARAGE_ADMIN_PORT).await?;
         Ok(Self {
             http,
-            base_url: format!("http://{}:{}", config.host, port),
+            base_url: format!("http://{}:{}", host, port),
             token: config.admin_token.clone(),
             service: service.to_string(),
         })
@@ -740,7 +787,11 @@ impl GarageReadinessTarget {
     async fn probe(&self) -> Option<String> {
         match tokio::time::timeout(
             GARAGE_PROBE_TIMEOUT,
-            authenticated_probe(&self.service, &self.config),
+            authenticated_probe(
+                self.container.as_ref().map(|(docker, _)| docker.as_ref()),
+                &self.service,
+                &self.config,
+            ),
         )
         .await
         {
@@ -790,8 +841,14 @@ impl ReadinessTarget for GarageReadinessTarget {
 /// The two-step end-to-end probe: admin `/health` (quorum, layout applied),
 /// then an authenticated S3 `ListBuckets` with the service key. Errors are
 /// worded for an operator and never contain a secret.
-async fn authenticated_probe(service: &str, config: &GarageConfig) -> Result<(), String> {
-    let admin = GarageAdmin::new(service, config).map_err(|e| e.to_string())?;
+async fn authenticated_probe(
+    docker: Option<&Docker>,
+    service: &str,
+    config: &GarageConfig,
+) -> Result<(), String> {
+    let admin = GarageAdmin::new(docker, service, config)
+        .await
+        .map_err(|e| e.to_string())?;
     match admin.health_status().await {
         Ok(200) => {}
         Ok(503) => {
@@ -809,7 +866,11 @@ async fn authenticated_probe(service: &str, config: &GarageConfig) -> Result<(),
         Err(e) => return Err(e.to_string()),
     }
 
-    let endpoint = format!("http://{}:{}", config.host, config.port);
+    let s3_port = config.s3_port(service).map_err(|e| e.to_string())?;
+    let (host, port) = garage_endpoint(docker, service, config, s3_port, GARAGE_S3_PORT)
+        .await
+        .map_err(|e| e.to_string())?;
+    let endpoint = format!("http://{}:{}", host, port);
     let credentials = aws_sdk_s3::config::Credentials::new(
         config.access_key.clone(),
         config.secret_key.clone(),
@@ -1196,7 +1257,7 @@ impl GarageService {
     /// Wait for the admin API, apply the layout, wait for quorum and import
     /// the service's own key.
     async fn bring_up(&self, config: &GarageConfig) -> Result<(), ManagedS3Error> {
-        let admin = GarageAdmin::new(&self.name, config)?;
+        let admin = GarageAdmin::new(Some(&self.docker), &self.name, config).await?;
         let started = Instant::now();
         let mut last_error = String::from("no attempt completed");
         let mut delay = Duration::from_millis(250);
@@ -1356,11 +1417,20 @@ impl ManagedS3Backend for GarageService {
 
     fn endpoint(&self, config: &ServiceConfig) -> Result<ManagedS3Endpoint, ManagedS3Error> {
         let stored = self.stored_config(config)?;
+        let container_name = self.get_container_name();
+        let target = temps_providers_core::externalsvc::dial::control_plane_dial(
+            &stored.host,
+            stored.s3_port(&self.name)?,
+            &container_name,
+            GARAGE_S3_PORT,
+        );
         Ok(ManagedS3Endpoint {
-            internal_host: self.get_container_name(),
+            internal_host: container_name,
             internal_port: GARAGE_S3_PORT,
-            host: stored.host.clone(),
-            host_port: stored.s3_port(&self.name)?,
+            host_via_container_network: target.source
+                == temps_core::managed_service_address::DialTargetSource::ContainerNetwork,
+            host: target.host,
+            host_port: target.port,
             region: stored.region,
         })
     }
@@ -1387,7 +1457,7 @@ impl ManagedS3Backend for GarageService {
         bucket: &str,
     ) -> Result<(), ManagedS3Error> {
         let stored = self.stored_config(config)?;
-        let admin = GarageAdmin::new(&self.name, &stored)?;
+        let admin = GarageAdmin::new(Some(&self.docker), &self.name, &stored).await?;
         admin
             .ensure_key(&stored.access_key, &stored.secret_key, "temps-service")
             .await?;
@@ -1401,7 +1471,7 @@ impl ManagedS3Backend for GarageService {
         request: &ManagedS3AccessKeyRequest,
     ) -> Result<ManagedS3Grant, ManagedS3Error> {
         let stored = self.stored_config(config)?;
-        let admin = GarageAdmin::new(&self.name, &stored)?;
+        let admin = GarageAdmin::new(Some(&self.docker), &self.name, &stored).await?;
         let grant = derive_grant(
             ManagedS3BackendKind::Garage,
             &stored.secret_key,
@@ -1448,7 +1518,7 @@ impl ManagedS3Backend for GarageService {
         environment_scope: &str,
     ) -> Result<(), ManagedS3Error> {
         let stored = self.stored_config(config)?;
-        let admin = GarageAdmin::new(&self.name, &stored)?;
+        let admin = GarageAdmin::new(Some(&self.docker), &self.name, &stored).await?;
         let scope = super::managed_s3::scope_slug(project_scope, environment_scope);
         let (access_key_id, _) = super::managed_s3::derive_env_credentials(
             ManagedS3BackendKind::Garage,
@@ -1477,7 +1547,7 @@ impl ManagedS3Backend for GarageService {
         let started = Instant::now();
         let probe = tokio::time::timeout(
             GARAGE_PROBE_TIMEOUT,
-            authenticated_probe(&self.name, &stored),
+            authenticated_probe(Some(&self.docker), &self.name, &stored),
         )
         .await;
         let elapsed_ms = started.elapsed().as_millis();
@@ -1528,7 +1598,9 @@ impl ExternalService for GarageService {
     async fn health_check(&self) -> Result<bool> {
         let stored = self.config.read().await.clone();
         match stored {
-            Some(config) => Ok(authenticated_probe(&self.name, &config).await.is_ok()),
+            Some(config) => Ok(authenticated_probe(Some(&self.docker), &self.name, &config)
+                .await
+                .is_ok()),
             None => Ok(false),
         }
     }
@@ -2533,17 +2605,20 @@ mod tests {
         }
     }
 
-    #[test]
-    fn admin_client_urls_use_the_stored_host_and_admin_port() {
-        let admin = GarageAdmin::new("media", &config()).expect("client builds");
+    #[tokio::test]
+    async fn admin_client_urls_use_the_stored_host_and_admin_port() {
+        let admin = GarageAdmin::new(None, "media", &config())
+            .await
+            .expect("client builds");
         assert_eq!(admin.base_url, "http://localhost:39003");
     }
 
-    #[test]
-    fn admin_client_rejects_an_unparseable_admin_port() {
+    #[tokio::test]
+    async fn admin_client_rejects_an_unparseable_admin_port() {
         let mut cfg = config();
         cfg.admin_port = "nope".to_string();
-        let error = GarageAdmin::new("media", &cfg)
+        let error = GarageAdmin::new(None, "media", &cfg)
+            .await
             .err()
             .expect("bad admin port is a configuration error");
         assert!(error.to_string().contains("admin_port"), "{error}");

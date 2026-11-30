@@ -19,6 +19,7 @@ mod healthcheck;
 pub(crate) use healthcheck::HEALTHCHECK_REGISTRY_TEST_LOCK;
 pub(crate) use healthcheck::{HEALTHCHECK_CHANNEL, HEALTHCHECK_WRITES};
 mod import;
+pub mod import_joins;
 mod lifecycle;
 pub mod link_env_aliases;
 mod managed_s3;

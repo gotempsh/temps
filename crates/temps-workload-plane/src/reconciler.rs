@@ -177,6 +177,78 @@ pub(crate) fn handle_of(
     })
 }
 
+/// The key a pending row's handle carries until its create returns.
+const UNCLAIMED_KEY: &str = "unclaimed";
+
+/// The handle a new attempt's row records before its create runs, encoded.
+///
+/// Only the name is reserved then. Until create returns the runtime's own
+/// id, whatever the runtime holds under that name may be another
+/// installation's or an operator's container (two installations sharing a
+/// Docker daemon derive the same names and labels), so the row is marked
+/// and the plane never starts, stops, adopts or removes anything through it
+/// ([`is_unclaimed`]). A node-reconciled driver's row is the desired state
+/// the node acts on, by its own rules, and is left unmarked.
+pub(crate) fn reserved_handle_json(
+    handle: &InstanceHandle,
+    driver: &dyn RuntimeDriver,
+    workload: &str,
+) -> Result<serde_json::Value, PlaneError> {
+    let mut json = serde_json::to_value(handle).map_err(|e| PlaneError::Encode {
+        workload: workload.to_string(),
+        field: "instance handle",
+        reason: e.to_string(),
+    })?;
+    if !driver.reconciled_by_node() {
+        if let Some(object) = json.as_object_mut() {
+            object.insert(UNCLAIMED_KEY.to_string(), serde_json::Value::Bool(true));
+        }
+    }
+    Ok(json)
+}
+
+/// Whether `instance` still holds only the name it reserved: no create of
+/// this attempt ever returned, so nothing behind the name is known to be the
+/// plane's ([`reserved_handle_json`]).
+pub(crate) fn is_unclaimed(instance: &workload_instances::Model) -> bool {
+    instance
+        .handle
+        .get(UNCLAIMED_KEY)
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+}
+
+/// Whether recovery may act on what `driver` finds under `instance`'s name.
+/// Not for an unclaimed row ([`is_unclaimed`]), nor for a pending row an
+/// older version wrote before that marker existed whose handle still holds
+/// only the reserved name: a driver that acts when called records the
+/// runtime's own id once create returns, so that create never did. Whatever
+/// holds the name may be another installation's, an operator's, or a create
+/// the old process left half-configured; none of those is started.
+pub(crate) fn recoverable(
+    instance: &workload_instances::Model,
+    handle: &InstanceHandle,
+    driver: &dyn RuntimeDriver,
+) -> bool {
+    if is_unclaimed(instance) {
+        return false;
+    }
+    driver.reconciled_by_node() || instance.phase != PHASE_PENDING || handle.id != handle.name
+}
+
+/// Why an unclaimed attempt cannot use its name: something already holds it.
+pub(crate) fn name_taken(driver: &dyn RuntimeDriver, name: &str) -> DriverError {
+    DriverError::Runtime {
+        driver: driver.capabilities().name.clone(),
+        operation: "claim the name of",
+        instance: name.to_string(),
+        reason: "a container already holds this name and no create of this attempt ever \
+                 returned, so it is not known to be this attempt's; it is left untouched, and \
+                 the next attempt uses a new name"
+            .to_string(),
+    }
+}
+
 pub(crate) fn driver_error(
     workload_id: i64,
     operation: &'static str,
@@ -469,6 +541,12 @@ impl WorkloadPlane {
             let mut tail = None;
             let attempt = instances.last().map(|i| i.attempt).unwrap_or(0);
             for instance in instances.iter().filter(|i| !is_finished(i)) {
+                if is_unclaimed(instance) {
+                    // Nothing behind its name is known to be the plane's.
+                    self.finish_instance(instance.id, PHASE_FAILED, None, now)
+                        .await?;
+                    continue;
+                }
                 let handle = handle_of(instance)?;
                 match self.driver_of(instance).await {
                     Ok(driver) => {
@@ -565,6 +643,31 @@ impl WorkloadPlane {
                     .inspect(&handle)
                     .await
                     .map_err(driver_error(row.id, "inspect the instance"))?;
+                if !recoverable(&latest, &handle, driver.as_ref())
+                    && observed.state != InstanceState::Missing
+                {
+                    // The previous process stopped before its create
+                    // returned, and something holds the name.
+                    let error = name_taken(driver.as_ref(), &handle.name);
+                    let mut latest = latest;
+                    let mut instances = instances;
+                    self.disclaim(&mut latest, &mut instances).await?;
+                    return self
+                        .launch_failed(
+                            row,
+                            view,
+                            instances,
+                            status,
+                            &latest,
+                            &driver,
+                            None,
+                            "NameTaken",
+                            error,
+                            now,
+                            ttl,
+                        )
+                        .await;
+                }
                 match observed.state {
                     InstanceState::Missing if latest.phase == PHASE_PENDING => {
                         // The row was written but the container never was:
@@ -590,7 +693,7 @@ impl WorkloadPlane {
                                     status,
                                     &latest,
                                     &driver,
-                                    &handle,
+                                    Some(&handle),
                                     "StartFailed",
                                     error,
                                     now,
@@ -760,6 +863,8 @@ impl WorkloadPlane {
             // a run holds one container at a time.
             let handle = handle_of(&latest)?;
             let removed = match self.driver_of(&latest).await {
+                // Nothing behind its name is known to be the plane's.
+                Ok(_) if is_unclaimed(&latest) => Ok(()),
                 Ok(driver) => driver
                     .remove(&handle, true)
                     .await
@@ -977,6 +1082,31 @@ impl WorkloadPlane {
             .inspect(&handle)
             .await
             .map_err(driver_error(row.id, "inspect the instance"))?;
+        if !recoverable(&latest, &handle, driver.as_ref())
+            && observed.state != InstanceState::Missing
+        {
+            // The previous process stopped before its create returned, and
+            // something holds the name.
+            let error = name_taken(driver.as_ref(), &handle.name);
+            let mut latest = latest;
+            let mut instances = instances;
+            self.disclaim(&mut latest, &mut instances).await?;
+            return self
+                .launch_failed(
+                    row,
+                    view,
+                    instances,
+                    status,
+                    &latest,
+                    &driver,
+                    None,
+                    "NameTaken",
+                    error,
+                    now,
+                    ttl,
+                )
+                .await;
+        }
         let poll = Duration::from_std(self.config.resync_interval).unwrap_or(Duration::minutes(5));
         match observed.state {
             InstanceState::Missing if latest.phase == PHASE_PENDING => {
@@ -998,7 +1128,7 @@ impl WorkloadPlane {
                             status,
                             &latest,
                             &driver,
-                            &handle,
+                            Some(&handle),
                             "StartFailed",
                             error,
                             now,
@@ -1243,11 +1373,7 @@ impl WorkloadPlane {
             id: name.clone(),
             name,
         };
-        let handle_json = serde_json::to_value(&handle).map_err(|e| PlaneError::Encode {
-            workload: row.name.clone(),
-            field: "instance handle",
-            reason: e.to_string(),
-        })?;
+        let handle_json = reserved_handle_json(&handle, driver.as_ref(), &row.name)?;
         let instance = workload_instances::ActiveModel {
             workload_id: Set(row.id),
             revision: Set(row.generation),
@@ -1394,7 +1520,9 @@ impl WorkloadPlane {
                         status,
                         &instance,
                         driver,
-                        &handle,
+                        // The create did not return: what holds the name, if
+                        // anything, is not known to be this attempt's.
+                        None,
                         "CreateFailed",
                         error,
                         now,
@@ -1408,15 +1536,28 @@ impl WorkloadPlane {
             field: "instance handle",
             reason: e.to_string(),
         })?;
-        workload_instances::Entity::update_many()
+        let recorded = workload_instances::Entity::update_many()
             .col_expr(
                 workload_instances::Column::Handle,
                 Expr::value(created_json),
             )
             .filter(workload_instances::Column::Id.eq(instance.id))
             .exec(self.db.as_ref())
-            .await
-            .map_err(PlaneError::db("recording the instance handle", row.id))?;
+            .await;
+        if let Err(error) = recorded {
+            // The row would keep only the reserved name, which is never
+            // acted on: remove the container while its id is still known.
+            if let Err(cleanup) = driver.remove(&created, true).await {
+                tracing::warn!(
+                    workload_id = row.id,
+                    instance = %created.name,
+                    "could not remove an instance whose handle was not recorded: {cleanup}"
+                );
+            }
+            return Err(PlaneError::db("recording the instance handle", row.id)(
+                error,
+            ));
+        }
         if let Err(error) = driver.start(&created).await {
             return self
                 .launch_failed(
@@ -1426,7 +1567,7 @@ impl WorkloadPlane {
                     status,
                     &instance,
                     driver,
-                    &created,
+                    Some(&created),
                     "StartFailed",
                     error,
                     now,
@@ -1481,18 +1622,22 @@ impl WorkloadPlane {
         mut status: WorkloadStatus,
         instance: &workload_instances::Model,
         driver: &Arc<dyn RuntimeDriver>,
-        handle: &InstanceHandle,
+        // What this attempt created, to remove; `None` when nothing is known
+        // to be its own (see [`is_unclaimed`]).
+        handle: Option<&InstanceHandle>,
         reason: &str,
         error: DriverError,
         now: DateTime<Utc>,
         ttl: Duration,
     ) -> Result<Option<DateTime<Utc>>, PlaneError> {
-        if let Err(cleanup) = driver.remove(handle, true).await {
-            tracing::warn!(
-                workload_id = row.id,
-                instance = %handle.name,
-                "could not remove an instance that failed to launch: {cleanup}"
-            );
+        if let Some(handle) = handle {
+            if let Err(cleanup) = driver.remove(handle, true).await {
+                tracing::warn!(
+                    workload_id = row.id,
+                    instance = %handle.name,
+                    "could not remove an instance that failed to launch: {cleanup}"
+                );
+            }
         }
         let message = format!("attempt {}: {error}", instance.attempt);
         status.set_condition(
@@ -1747,6 +1892,15 @@ impl WorkloadPlane {
                     continue;
                 }
             };
+            if is_unclaimed(instance) {
+                // Its create never returned: nothing behind its name is
+                // known to be the plane's, so nothing is removed by it.
+                if !is_finished(instance) {
+                    self.finish_instance(instance.id, PHASE_FAILED, None, now)
+                        .await?;
+                }
+                continue;
+            }
             let handle = handle_of(instance)?;
             if tail.is_none() && !row.finalizers.is_empty() && instances.last() == Some(instance) {
                 tail = self.output_tail(&driver, &view, &handle).await;
@@ -1825,13 +1979,15 @@ impl WorkloadPlane {
         view.output_tail = match tail {
             Some(tail) => Some(tail),
             None => match instances.last() {
-                Some(latest) if row.deleted_at.is_none() => match self.driver_of(latest).await {
-                    Ok(driver) => {
-                        let handle = handle_of(latest)?;
-                        self.output_tail(&driver, &view, &handle).await
+                Some(latest) if row.deleted_at.is_none() && !is_unclaimed(latest) => {
+                    match self.driver_of(latest).await {
+                        Ok(driver) => {
+                            let handle = handle_of(latest)?;
+                            self.output_tail(&driver, &view, &handle).await
+                        }
+                        Err(_) => None,
                     }
-                    Err(_) => None,
-                },
+                }
                 _ => None,
             },
         };
@@ -1915,6 +2071,37 @@ impl WorkloadPlane {
             .map_err(PlaneError::db("writing status", row.id))?;
         self.status_tx.send_modify(|seq| *seq += 1);
         Ok(true)
+    }
+
+    /// Mark `instance` unclaimed ([`is_unclaimed`]), in its row and in the
+    /// rows this pass carries on: a row an older version wrote before the
+    /// marker existed, refused because something holds its name, must never
+    /// later have that name's logs read, or be stopped or removed by it, when
+    /// it expires or its workload is deleted.
+    async fn disclaim(
+        &self,
+        instance: &mut workload_instances::Model,
+        instances: &mut [workload_instances::Model],
+    ) -> Result<(), PlaneError> {
+        if let Some(object) = instance.handle.as_object_mut() {
+            object.insert(UNCLAIMED_KEY.to_string(), serde_json::Value::Bool(true));
+        }
+        workload_instances::Entity::update_many()
+            .col_expr(
+                workload_instances::Column::Handle,
+                Expr::value(instance.handle.clone()),
+            )
+            .filter(workload_instances::Column::Id.eq(instance.id))
+            .exec(self.db.as_ref())
+            .await
+            .map_err(PlaneError::db(
+                "marking the instance unclaimed",
+                instance.workload_id,
+            ))?;
+        for row in instances.iter_mut().filter(|row| row.id == instance.id) {
+            row.handle = instance.handle.clone();
+        }
+        Ok(())
     }
 
     pub(crate) async fn finish_instance(
@@ -2697,6 +2884,153 @@ mod tests {
         plane.reconcile_at(Utc::now(), false).await;
         assert_eq!(driver.running(), running, "the same attempt was created");
         assert_eq!(plane.get(id).await.expect("read").attempt, 1);
+    }
+
+    /// The process stopped after reserving an attempt's name and before its
+    /// create returned, and a container that is not the plane's holds the
+    /// name: it is never started, the attempt fails with `NameTaken`, and
+    /// deleting the workload leaves that container in place.
+    #[tokio::test]
+    async fn a_name_held_when_a_reserved_attempt_resumes_is_never_started_or_removed() {
+        let Some(db) = test_db().await else { return };
+        let (plane, driver, _audit) = plane_with(&db);
+        let id = plane
+            .apply(apply_request(18, "name-held", job_spec("app:1")))
+            .await
+            .expect("applied");
+        plane.reconcile_at(Utc::now(), false).await;
+        let name = driver.running()[0].clone();
+        // As if the process died between writing the row and creating the
+        // container, and an operator created one under the name meanwhile.
+        driver.forget(&name);
+        driver.insert_created(&name);
+        let row = workload_instances::Entity::find()
+            .filter(workload_instances::Column::WorkloadId.eq(id))
+            .one(&*db.db)
+            .await
+            .expect("read")
+            .expect("an instance");
+        let reserved = reserved_handle_json(
+            &handle_of(&row).expect("handle"),
+            driver.as_ref(),
+            "name-held",
+        )
+        .expect("encoded");
+        workload_instances::Entity::update_many()
+            .col_expr(
+                workload_instances::Column::Phase,
+                Expr::value(PHASE_PENDING),
+            )
+            .col_expr(workload_instances::Column::Handle, Expr::value(reserved))
+            .filter(workload_instances::Column::WorkloadId.eq(id))
+            .exec(&*db.db)
+            .await
+            .expect("reset");
+
+        plane.reconcile_at(Utc::now(), false).await;
+        let view = plane.get(id).await.expect("read");
+        assert_eq!(view.status.phase, WorkloadPhase::Failed);
+        let running = view
+            .status
+            .condition(ConditionKind::Running)
+            .expect("running condition");
+        assert_eq!(running.reason, "NameTaken", "{}", running.message);
+        assert!(driver.running().is_empty(), "the holder was not started");
+        assert!(driver.exists(&name));
+
+        plane
+            .delete(id, "Replaced", "a newer run replaced this one")
+            .await
+            .expect("deleted");
+        plane.reconcile_at(Utc::now(), false).await;
+        assert!(driver.exists(&name), "deleting the workload leaves it");
+    }
+
+    /// A pending row an older version wrote, before the unclaimed marker
+    /// existed, whose name a container that is not the plane's holds: it is
+    /// refused, marked unclaimed, and deleting the workload leaves that
+    /// container in place.
+    #[tokio::test]
+    async fn a_legacy_reserved_row_whose_name_is_held_is_marked_and_never_removed() {
+        let Some(db) = test_db().await else { return };
+        let (plane, driver, _audit) = plane_with(&db);
+        let id = plane
+            .apply(apply_request(20, "legacy-held", job_spec("app:1")))
+            .await
+            .expect("applied");
+        plane.reconcile_at(Utc::now(), false).await;
+        let name = driver.running()[0].clone();
+        driver.forget(&name);
+        driver.insert_created(&name);
+        // The row as an older version left it: pending, its handle only the
+        // reserved name, no marker.
+        workload_instances::Entity::update_many()
+            .col_expr(
+                workload_instances::Column::Phase,
+                Expr::value(PHASE_PENDING),
+            )
+            .col_expr(
+                workload_instances::Column::Handle,
+                Expr::value(serde_json::json!({ "driver": "fake", "id": name, "name": name })),
+            )
+            .filter(workload_instances::Column::WorkloadId.eq(id))
+            .exec(&*db.db)
+            .await
+            .expect("reset");
+
+        plane.reconcile_at(Utc::now(), false).await;
+        let view = plane.get(id).await.expect("read");
+        assert_eq!(view.status.phase, WorkloadPhase::Failed);
+        let row = workload_instances::Entity::find()
+            .filter(workload_instances::Column::WorkloadId.eq(id))
+            .one(&*db.db)
+            .await
+            .expect("read")
+            .expect("an instance");
+        assert!(is_unclaimed(&row), "{}", row.handle);
+        assert!(driver.running().is_empty(), "the holder was not started");
+
+        plane
+            .delete(id, "Replaced", "a newer run replaced this one")
+            .await
+            .expect("deleted");
+        plane.reconcile_at(Utc::now(), false).await;
+        assert!(driver.exists(&name), "deleting the workload leaves it");
+    }
+
+    /// A create refused because the name is taken removes nothing by that
+    /// name: the attempt's row still holds only its reservation.
+    #[tokio::test]
+    async fn a_create_refused_for_a_taken_name_leaves_its_holder() {
+        let Some(db) = test_db().await else { return };
+        let (plane, driver, _audit) = plane_with(&db);
+        let spec = job_spec("app:1");
+        let kind = spec.owner.kind.as_str().to_string();
+        let id = plane
+            .apply(apply_request(19, "name-taken", spec))
+            .await
+            .expect("applied");
+        let name = instance_name(&plane.config().scope, &kind, id, 1);
+        driver.insert_created(&name);
+
+        plane.reconcile_at(Utc::now(), false).await;
+        let view = plane.get(id).await.expect("read");
+        assert_eq!(view.status.phase, WorkloadPhase::Failed);
+        assert!(driver.exists(&name), "the holder stays");
+        let row = workload_instances::Entity::find()
+            .filter(workload_instances::Column::WorkloadId.eq(id))
+            .one(&*db.db)
+            .await
+            .expect("read")
+            .expect("an instance");
+        assert!(is_unclaimed(&row), "{}", row.handle);
+
+        plane
+            .delete(id, "Replaced", "a newer run replaced this one")
+            .await
+            .expect("deleted");
+        plane.reconcile_at(Utc::now(), false).await;
+        assert!(driver.exists(&name), "deleting the workload leaves it");
     }
 
     #[tokio::test]

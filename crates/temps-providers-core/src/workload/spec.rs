@@ -1112,6 +1112,7 @@ mod tests {
             }],
             volumes: HashMap::from([("redis-orders_data".into(), "/data".into())]),
             network: Some("temps-app-network".into()),
+            node_app_network: false,
             command: Some(vec![
                 "redis-server".into(),
                 "--requirepass".into(),

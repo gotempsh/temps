@@ -9,7 +9,7 @@ use crate::services::*;
 use sea_orm::{ActiveModelTrait, Set};
 use std::collections::BTreeSet;
 use temps_entities::external_services;
-use tracing::debug;
+use tracing::{debug, warn};
 
 impl ExternalServiceManager {
     /// Stop every restore helper container that may still be writing into
@@ -547,8 +547,28 @@ impl ExternalServiceManager {
         active.health_metadata = Set(cleared);
         active.update(self.db.as_ref()).await?;
 
-        // Probe fresh against the new container. Best-effort.
-        let service_config = self.get_service_config(service_id).await?;
+        // Probe fresh against the new container. Best-effort. A containerized
+        // control plane connects at the address the daemon confirms for the
+        // container, never at its name: the probe carries the password.
+        let mut service_config = self.get_service_config(service_id).await?;
+        match self
+            .pin_local_container_address(&service, &mut service_config)
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => {
+                Self::retarget_local_standalone_dial(&service, &mut service_config);
+            }
+            Err(error) => {
+                warn!(
+                    service_id,
+                    "WAL health not refreshed after recreate: the container address could not \
+                     be confirmed, so no credentials were sent: {}",
+                    error
+                );
+                return Ok(());
+            }
+        }
         let Some(conn_str) = postgres_wal_health::build_conn_str(&service_config.parameters) else {
             return Ok(());
         };

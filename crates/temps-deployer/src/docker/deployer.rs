@@ -4,7 +4,7 @@
 //! The `ContainerDeployer` impl of [`DockerRuntime`] and the container
 //! inspection and stats helpers it relies on.
 
-use super::guards::ProbeExecCleanup;
+use super::guards::{CreatedContainerCleanup, ProbeExecCleanup};
 use super::log_tail::{DockerLogTail, MAX_CONTAINER_LOG_BYTES};
 use super::{docker_socket_bind_for, DockerRuntime};
 use crate::traefik_labels::TEMPS_DEPLOY_ID_LABEL;
@@ -372,7 +372,133 @@ fn memory_usage_excluding_cache(mem: &bollard::models::ContainerMemoryStats) -> 
     }
 }
 
+/// Remove `volume`, the one a removed deployment container's uploaded secrets
+/// lived in, when it carries Temps' secrets label
+/// ([`temps_workload_docker::secrets::SECRETS_VOLUME_LABEL`]): a volume an
+/// image declares at `/run/secrets` itself is left. Failure is logged.
+async fn remove_secrets_volume(docker: &Docker, volume: &str) {
+    let labelled = match docker.inspect_volume(volume).await {
+        Ok(inspected) => inspected
+            .labels
+            .contains_key(temps_workload_docker::secrets::SECRETS_VOLUME_LABEL),
+        Err(bollard::errors::Error::DockerResponseServerError {
+            status_code: 404, ..
+        }) => return,
+        Err(error) => {
+            warn!(volume, %error, "Could not inspect the uploaded secrets volume to remove it");
+            return;
+        }
+    };
+    if !labelled {
+        return;
+    }
+    if let Err(error) = docker
+        .remove_volume(
+            volume,
+            None::<bollard::query_parameters::RemoveVolumeOptions>,
+        )
+        .await
+    {
+        warn!(
+            volume,
+            %error,
+            "Could not remove the volume a removed container's uploaded secrets lived in; \
+             remove it with `docker volume rm {volume}`"
+        );
+    }
+}
+
+/// How long a deploy attempt's secrets directory sits untouched before it
+/// counts as stranded: far longer than writing it and creating the container
+/// that mounts it take.
+const STRANDED_SECRETS_AFTER: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
 impl DockerRuntime {
+    /// Remove the secrets directories earlier deploy attempts of
+    /// `container_name` wrote and no container mounts.
+    ///
+    /// Each attempt writes `<name>-creating-<hex>`, and only the container
+    /// that mounts it says which one is in use; an attempt interrupted before
+    /// its create (a crash no guard survives) leaves a directory nothing else
+    /// names. One goes only when its suffix is exactly an attempt's (so
+    /// another deployment whose name merely starts with this one's is never
+    /// matched), no container on the daemon mounts it, and it has been
+    /// untouched for [`STRANDED_SECRETS_AFTER`]: a deploy of the same name may
+    /// be between writing its directory and creating its container right now.
+    /// Failures are logged.
+    async fn remove_stranded_secret_dirs(&self, docker: &Docker, container_name: &str) {
+        let prefix = format!(
+            "{container_name}{}",
+            temps_workload_docker::staging::STAGING_MARKER
+        );
+        // Filesystem work, off the async runtime.
+        let root = self.secrets_root.clone();
+        let candidates = tokio::task::spawn_blocking(move || {
+            let Ok(entries) = std::fs::read_dir(&root) else {
+                return Vec::new();
+            };
+            let stale = |path: &std::path::Path| {
+                std::fs::metadata(path)
+                    .and_then(|meta| meta.modified())
+                    .ok()
+                    .and_then(|modified| modified.elapsed().ok())
+                    .is_some_and(|age| age >= STRANDED_SECRETS_AFTER)
+            };
+            entries
+                .flatten()
+                .filter_map(|entry| {
+                    let name = entry.file_name().into_string().ok()?;
+                    let suffix = name.strip_prefix(&prefix)?;
+                    (!suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_hexdigit()))
+                        .then(|| entry.path())
+                })
+                .filter(|path| path.is_dir() && stale(path))
+                .collect::<Vec<PathBuf>>()
+        })
+        .await
+        .unwrap_or_default();
+        if candidates.is_empty() {
+            return;
+        }
+        let listed = match docker
+            .list_containers(Some(ListContainersOptions {
+                all: true,
+                ..Default::default()
+            }))
+            .await
+        {
+            Ok(listed) => listed,
+            Err(error) => {
+                warn!(
+                    container_name = %container_name,
+                    %error,
+                    "Could not list containers to find stranded secrets directories"
+                );
+                return;
+            }
+        };
+        let mounted: std::collections::HashSet<PathBuf> = listed
+            .iter()
+            .flat_map(|container| container.mounts.iter().flatten())
+            .filter_map(|mount| mount.source.as_deref().map(PathBuf::from))
+            .collect();
+        for dir in candidates.into_iter().filter(|dir| !mounted.contains(dir)) {
+            match std::fs::remove_dir_all(&dir) {
+                Ok(()) => info!(
+                    container_name = %container_name,
+                    dir = %dir.display(),
+                    "Removed a secrets directory an interrupted deploy left"
+                ),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => warn!(
+                    container_name = %container_name,
+                    dir = %dir.display(),
+                    "Failed to remove a secrets directory an interrupted deploy left: {e}"
+                ),
+            }
+        }
+    }
+
     /// Per-container directory that holds plaintext secret files for bind-mounting
     /// into `/run/secrets`. Lives outside `TempDir` because Docker keeps the
     /// directory open for the container lifetime; cleanup happens in
@@ -686,7 +812,12 @@ impl ContainerDeployer for DockerRuntime {
 
         // When secrets are present, materialize them as files in a per-container
         // host directory (mode 0700) and bind-mount that directory into the
-        // container at /run/secrets (read-only). This matches how Docker Swarm
+        // container at /run/secrets (read-only). A containerized control
+        // plane cannot do that — the daemon resolves the bind source on the
+        // host, where the directory does not exist — so it uploads the files
+        // into the created container instead (see `upload_secrets` below).
+        //
+        // The bind matches how Docker Swarm
         // delivers secrets: directory is created by the mount itself, so it
         // works with any image (no requirement that /run/secrets pre-exist),
         // and files are visible from container start (no race with start).
@@ -700,11 +831,17 @@ impl ContainerDeployer for DockerRuntime {
         // restart, forcing a redeploy. The directory is mode 0700
         // root-owned; individual files are mode 0400. Cleanup is handled
         // in `remove_container`.
-        let secrets_bind = if request.secrets.is_empty() {
-            None
+        let (secrets_bind, secrets_dir) = if request.secrets.is_empty() || self.upload_secrets {
+            (None, None)
         } else {
+            // One directory per deploy attempt, not per container name: two
+            // overlapping deploys of one name must never share (and so never
+            // delete) each other's files. Removal finds it from the
+            // container's own `/run/secrets` mount.
             let host_dir = self
-                .secrets_host_dir(&request.container_name)
+                .secrets_host_dir(&temps_workload_docker::staging::staging_name(
+                    &request.container_name,
+                ))
                 .map_err(|e| DeployerError::SecretMountFailed {
                     container_name: request.container_name.clone(),
                     reason: format!("derive host dir: {}", e),
@@ -713,14 +850,21 @@ impl ContainerDeployer for DockerRuntime {
             // the uid that the container will actually run as — otherwise
             // mode-0400 root-owned files are unreadable by nonroot images.
             let owner = self.resolve_image_user(&request.image_name).await;
-            write_secrets_to_host_dir(&host_dir, &request.secrets, Some(owner)).map_err(|e| {
-                DeployerError::SecretMountFailed {
+            if let Err(e) = write_secrets_to_host_dir(&host_dir, &request.secrets, Some(owner)) {
+                // A write that failed partway (a full disk) may have left
+                // some files: nothing else ever names this attempt's
+                // directory, so it goes now.
+                temps_workload_docker::secrets::remove_secrets_dir(&host_dir);
+                return Err(DeployerError::SecretMountFailed {
                     container_name: request.container_name.clone(),
                     reason: format!("write host dir {}: {}", host_dir.display(), e),
-                }
-            })?;
+                });
+            }
             // Docker bind-mount syntax: "<host_path>:<container_path>:<options>"
-            Some(format!("{}:/run/secrets:ro", host_dir.display()))
+            (
+                Some(format!("{}:/run/secrets:ro", host_dir.display())),
+                Some(host_dir),
+            )
         };
 
         let dns_for_container = self.dns_for_container();
@@ -769,7 +913,8 @@ impl ContainerDeployer for DockerRuntime {
                 .iter()
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect(),
-            // Delivered through `secrets_bind`, prepared above.
+            // Delivered through `secrets_bind`, prepared above, or uploaded
+            // once the container exists.
             secret_files: Vec::new(),
             command: request.command.clone(),
             entrypoint: request.entrypoint.clone(),
@@ -829,9 +974,48 @@ impl ContainerDeployer for DockerRuntime {
         // If Docker is unavailable, ensure_network_exists() above already
         // returned DockerUnavailable; this call is the guard for paths that
         // skip network creation (e.g. when it already exists).
-        let docker = self.require_docker()?;
+        let docker = match self.require_docker() {
+            Ok(docker) => docker,
+            Err(error) => {
+                if let Some(dir) = &secrets_dir {
+                    temps_workload_docker::secrets::remove_secrets_dir(dir);
+                }
+                return Err(error);
+            }
+        };
+        // Until this function returns the container, nothing else knows it
+        // or the secrets written for it exist: a deploy cancelled (or a
+        // create failed) from here on deletes them. Nothing between writing
+        // the secrets and here awaits, so a cancelled deploy cannot leave
+        // them unguarded.
+        let mut created = CreatedContainerCleanup::new(docker.clone(), secrets_dir);
+        // With steps after the create (uploaded secrets, extra networks), the
+        // container is built under a staging name and takes its real name
+        // just before it starts: a deploy interrupted in between (a crash no
+        // guard survives) leaves nothing under the name that recovery would
+        // start half-configured (see `temps_workload_docker::staging`).
+        let staged = (self.upload_secrets && !request.secrets.is_empty())
+            || !request.extra_networks.is_empty()
+            || self.overlay_network_name().is_some();
+        let staging_spec;
+        let create_spec = if staged {
+            staging_spec = temps_workload::InstanceSpec {
+                name: temps_workload_docker::staging::staging_name(&request.container_name),
+                ..spec.clone()
+            };
+            &staging_spec
+        } else {
+            &spec
+        };
+        // Uploaded secrets go in a volume of the container's own, never its
+        // writable layer, which `docker commit` and `docker export` carry.
+        let mounts = if self.upload_secrets && !request.secrets.is_empty() {
+            vec![temps_workload_docker::secrets::uploaded_secrets_mount()]
+        } else {
+            Vec::new()
+        };
         let container = temps_workload_docker::DockerDriver::new(docker.as_ref().clone())
-            .create_with_binds(&spec, &attachments, binds)
+            .create_with_mounts(create_spec, &attachments, binds, mounts)
             .await
             .map_err(|e| {
                 let reason = match e {
@@ -840,6 +1024,39 @@ impl ContainerDeployer for DockerRuntime {
                 };
                 DeployerError::DeploymentFailed(format!("Failed to create container: {}", reason))
             })?;
+        created.created(&container.id);
+
+        // Secrets go in before anything can start the container: one that
+        // runs without them is worse than none.
+        if self.upload_secrets && !request.secrets.is_empty() {
+            // The created container can name its user (`USER node`); resolve
+            // it from the container's own account files.
+            let uploaded =
+                match temps_workload_docker::secrets::container_owner(&docker, &container.id).await
+                {
+                    Ok(owner) => {
+                        temps_workload_docker::secrets::upload_secrets(
+                            &docker,
+                            &container.id,
+                            &request.secrets,
+                            owner,
+                        )
+                        .await
+                    }
+                    Err(error) => Err(error),
+                };
+            if let Err(error) = uploaded {
+                return Err(self
+                    .cleanup_created_container_after_error(
+                        &container.id,
+                        DeployerError::SecretMountFailed {
+                            container_name: request.container_name.clone(),
+                            reason: error.to_string(),
+                        },
+                    )
+                    .await);
+            }
+        }
 
         // Write the host-owned receipt before the candidate can be assigned a
         // runtime probe. Failure must not leave an untracked application.
@@ -881,6 +1098,26 @@ impl ContainerDeployer for DockerRuntime {
                 .await);
         }
 
+        if staged {
+            if let Err(error) = temps_workload_docker::staging::rename_to_final(
+                &docker,
+                &container.id,
+                &request.container_name,
+            )
+            .await
+            {
+                return Err(self
+                    .cleanup_created_container_after_error(
+                        &container.id,
+                        DeployerError::DeploymentFailed(format!(
+                            "Cannot give the finished container its name '{}': {error}",
+                            request.container_name
+                        )),
+                    )
+                    .await);
+            }
+        }
+
         // Start container
         if let Err(e) = docker
             .start_container(&container.id, None::<StartContainerOptions>)
@@ -892,6 +1129,13 @@ impl ContainerDeployer for DockerRuntime {
             return Err(self
                 .cleanup_created_container_after_error(&container.id, e)
                 .await);
+        }
+
+        // Only a deployment that binds host secrets can have left a stranded
+        // directory of its own.
+        if !self.upload_secrets && !request.secrets.is_empty() {
+            self.remove_stranded_secret_dirs(&docker, &request.container_name)
+                .await;
         }
 
         // Install overlay peer routes inside the container's netns.
@@ -952,6 +1196,7 @@ impl ContainerDeployer for DockerRuntime {
             requested_host_port
         };
 
+        created.disarm();
         Ok(DeployResult {
             container_id: container.id,
             container_name: request.container_name,
@@ -1013,17 +1258,57 @@ impl ContainerDeployer for DockerRuntime {
     async fn remove_container(&self, container_id: &str) -> Result<(), DeployerError> {
         let docker = self.require_docker()?;
 
-        // Look up the container name before removal so we can clean up its
-        // per-container secrets host directory (if any). Inspect failures are
-        // non-fatal: we still try to remove the container.
-        let inspected = docker
+        // Inspect before removal: only the container's own record names its
+        // secrets volume and secrets directory, and it is gone once the
+        // container is. A container already gone (404) has nothing left to
+        // find; any other failure stops here, so a retry can still find them
+        // rather than leave plaintext secrets behind.
+        let inspected = match docker
             .inspect_container(container_id, None::<InspectContainerOptions>)
             .await
-            .ok();
+        {
+            Ok(inspected) => Some(inspected),
+            Err(bollard::errors::Error::DockerResponseServerError {
+                status_code: 404, ..
+            }) => None,
+            Err(error) => {
+                return Err(DeployerError::Other(format!(
+                    "Cannot remove container '{container_id}' yet: inspecting it first failed, \
+                     and without that its uploaded secrets volume and secrets directory could \
+                     not be found afterwards; retry the removal: {error}"
+                )))
+            }
+        };
         let immutable_id = inspected
             .as_ref()
             .and_then(|container| container.id.clone())
             .unwrap_or_else(|| container_id.to_string());
+        // The secrets directory this container mounts, when it is one of
+        // ours: each deploy attempt writes its own.
+        let mounted_secrets = inspected
+            .as_ref()
+            .and_then(|container| container.mounts.as_ref())
+            .and_then(|mounts| {
+                mounts
+                    .iter()
+                    .find(|mount| mount.destination.as_deref() == Some("/run/secrets"))
+            })
+            .and_then(|mount| mount.source.as_deref())
+            .map(PathBuf::from)
+            .filter(|dir| dir.starts_with(&self.secrets_root) && *dir != self.secrets_root);
+        // The volume its uploaded secrets live in, if any. Only that one goes
+        // with the container: any other anonymous volume (an image's
+        // `VOLUME /data`) may hold application data an operator recovers.
+        let secrets_volume = inspected
+            .as_ref()
+            .and_then(|container| container.mounts.as_ref())
+            .and_then(|mounts| {
+                mounts.iter().find(|mount| {
+                    mount.destination.as_deref() == Some("/run/secrets")
+                        && mount.typ.as_deref() == Some("volume")
+                })
+            })
+            .and_then(|mount| mount.name.clone());
         let container_name = inspected
             .and_then(|container| container.name)
             .map(|name| name.trim_start_matches('/').to_string());
@@ -1050,11 +1335,28 @@ impl ContainerDeployer for DockerRuntime {
             Ok(()) | Err(DeployerError::ContainerNotFound(_))
         );
         if should_cleanup_secrets {
+            if let Some(volume) = &secrets_volume {
+                remove_secrets_volume(&docker, volume).await;
+            }
             crate::runtime_health::forget_creation(
                 &crate::runtime_health::data_root(),
                 &immutable_id,
             );
-            if let Some(name) = container_name {
+            if let (Some(name), Some(_)) = (&container_name, &mounted_secrets) {
+                self.remove_stranded_secret_dirs(&docker, name).await;
+            }
+            if let Some(dir) = mounted_secrets {
+                if let Err(e) = std::fs::remove_dir_all(&dir) {
+                    if e.kind() != std::io::ErrorKind::NotFound {
+                        warn!(
+                            "Failed to clean up secrets host dir {}: {}",
+                            dir.display(),
+                            e
+                        );
+                    }
+                }
+            } else if let Some(name) = container_name {
+                // A container deployed before secrets went per attempt.
                 match self.secrets_host_dir(&name) {
                     Ok(dir) if dir.exists() => {
                         if let Err(e) = std::fs::remove_dir_all(&dir) {

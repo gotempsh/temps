@@ -31,7 +31,7 @@
 //! ```
 
 use async_trait::async_trait;
-use redis::aio::ConnectionManager;
+use redis::aio::MultiplexedConnection;
 use redis::{AsyncCommands, RedisError};
 use std::collections::HashMap;
 use temps_providers_core::query::{
@@ -43,7 +43,7 @@ use tracing::{debug, error};
 
 /// Redis data source implementation
 pub struct RedisSource {
-    connection: ConnectionManager,
+    connection: MultiplexedConnection,
 }
 
 /// Bounds the work performed by the atomic SSCAN/HSCAN admission scripts so a
@@ -99,7 +99,7 @@ impl RedisSource {
     }
 
     async fn scan_set_page(
-        conn: &mut ConnectionManager,
+        conn: &mut MultiplexedConnection,
         key: &str,
         offset: usize,
         limit: usize,
@@ -181,7 +181,7 @@ return {1, estimated, has_more, values}
     }
 
     async fn scan_hash_page(
-        conn: &mut ConnectionManager,
+        conn: &mut MultiplexedConnection,
         key: &str,
         offset: usize,
         limit: usize,
@@ -274,7 +274,7 @@ return {1, estimated, has_more, values}
     }
 
     async fn list_page(
-        conn: &mut ConnectionManager,
+        conn: &mut MultiplexedConnection,
         key: &str,
         offset: usize,
         limit: usize,
@@ -322,7 +322,7 @@ return {1, estimated, has_more, values}
     }
 
     async fn zset_page(
-        conn: &mut ConnectionManager,
+        conn: &mut MultiplexedConnection,
         key: &str,
         offset: usize,
         limit: usize,
@@ -397,10 +397,20 @@ return {1, estimated, has_more, values}
             DataError::ConnectionFailed(format!("Failed to create Redis client: {}", e))
         })?;
 
-        let connection = ConnectionManager::new(client).await.map_err(|e| {
-            error!("Failed to connect to Redis: {}", e);
-            DataError::ConnectionFailed(format!("Failed to connect to Redis: {}", e))
-        })?;
+        // A multiplexed connection, not a `ConnectionManager`: the manager
+        // reconnects on its own, from a detached task, to the address it was
+        // built with, sending the password. Once Docker gives a recreated
+        // service's address to another container that is the wrong peer, and
+        // nothing above can stop it. Without it a dropped connection is an
+        // error, and the query service rebuilds the source at the address
+        // it confirms again.
+        let connection = client
+            .get_multiplexed_async_connection()
+            .await
+            .map_err(|e| {
+                error!("Failed to connect to Redis: {}", e);
+                DataError::ConnectionFailed(format!("Failed to connect to Redis: {}", e))
+            })?;
 
         debug!("Redis client created successfully");
 
@@ -408,7 +418,7 @@ return {1, estimated, has_more, values}
     }
 
     /// Get connection to a specific Redis database
-    async fn get_db_connection(&self, db: i32) -> Result<ConnectionManager> {
+    async fn get_db_connection(&self, db: i32) -> Result<MultiplexedConnection> {
         let mut conn = self.connection.clone();
 
         // Select the database
@@ -418,7 +428,7 @@ return {1, estimated, has_more, values}
             .await
             .map_err(|e: RedisError| {
                 error!("Failed to select database {}: {}", db, e);
-                DataError::QueryFailed(format!("Failed to select database {}: {}", db, e))
+                select_failed(db, &e)
             })?;
 
         Ok(conn)
@@ -1163,8 +1173,43 @@ impl Queryable for RedisSource {
     }
 }
 
+/// Why `SELECT db` failed. Every operation selects its database first on the
+/// shared connection, so a connection that died (Redis restarted, the socket
+/// dropped) fails here: that is reported as a lost connection, which the
+/// query service answers by rebuilding the source at the address it confirms
+/// again. The connection never reconnects on its own (see [`RedisSource::new`]).
+fn select_failed(db: i32, e: &RedisError) -> DataError {
+    if e.is_io_error() || e.is_connection_dropped() || e.is_connection_refusal() || e.is_timeout() {
+        DataError::ConnectionFailed(format!(
+            "connection lost while selecting Redis database {db}: {e}"
+        ))
+    } else {
+        DataError::QueryFailed(format!("Failed to select database {db}: {e}"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    /// A dead connection is a lost connection, so it is rebuilt; a command
+    /// Redis refuses stays a query failure.
+    #[test]
+    fn a_dropped_connection_is_reported_as_lost() {
+        let dropped = RedisError::from(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "broken pipe",
+        ));
+        let DataError::ConnectionFailed(message) = super::select_failed(2, &dropped) else {
+            panic!("a dropped connection is a connection failure");
+        };
+        assert!(message.contains("connection lost"), "{message}");
+
+        let refused = RedisError::from((redis::ErrorKind::InvalidClientConfig, "bad db"));
+        assert!(matches!(
+            super::select_failed(2, &refused),
+            DataError::QueryFailed(_)
+        ));
+    }
+
     use std::collections::HashSet;
 
     use super::*;

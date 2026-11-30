@@ -224,7 +224,7 @@ impl Fixture {
             )
             .await
             .unwrap();
-        let seal_secret = SealSecretKey::random_from_rng(rand08::rngs::OsRng);
+        let seal_secret = SealSecretKey::random();
         let registration = control
             .nodes
             .register_embedded(

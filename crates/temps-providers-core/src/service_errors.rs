@@ -385,6 +385,16 @@ pub enum ExternalServiceError {
         address: String,
     },
 
+    /// A connection that carries a service's credentials was not made: the
+    /// daemon did not confirm the address of its container on the Temps
+    /// network (see `crate::externalsvc::confirmed_dial`).
+    #[error("Cannot reach the container of service {service_id}: {source}")]
+    ContainerAddressUnconfirmed {
+        service_id: i32,
+        #[source]
+        source: crate::externalsvc::confirmed_dial::ConfirmedAddressError,
+    },
+
     /// A cluster's members cannot be given host ports: either its 10-port
     /// block is full, or no free block is left in the cluster port range.
     #[error("Cannot assign host ports for cluster service {service_id}: {reason}")]
@@ -599,6 +609,7 @@ pub fn worker_node_required(error: &ExternalServiceError) -> Option<Problem> {
         | E::NodeBusy { .. }
         | E::ControlPlaneAddressRequired { .. }
         | E::ControlPlaneMemberUnreachable { .. }
+        | E::ContainerAddressUnconfirmed { .. }
         | E::ClusterPortsUnavailable { .. }
         | E::ClusterMemberLimitExceeded { .. }
         | E::InvalidHealthcheck { .. }

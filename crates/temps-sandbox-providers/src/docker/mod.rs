@@ -40,7 +40,7 @@ use super::{
 
 mod create;
 mod service_access;
-pub use service_access::ServiceAccessTarget;
+pub use service_access::{service_access_supported, ServiceAccessTarget};
 mod egress;
 mod exec;
 mod files;
@@ -50,6 +50,7 @@ mod network;
 mod provider;
 mod recover;
 mod snapshot;
+mod workspace_owner;
 
 pub use egress::{
     egress_network_gateway, egress_proxy_endpoints, egress_proxy_sandbox, handed_off_to,
@@ -124,6 +125,10 @@ pub const SANDBOX_NAME_PREFIX: &str = "temps-sandbox-";
 /// `temps-sandbox` share it — so code that must only touch sandboxes (the
 /// worker sandbox API, ADR-048) also requires this label.
 pub const SANDBOX_CONTAINER_LABEL: &str = "sh.temps.sandbox";
+
+/// Label recording a sandbox's workspace as Temps sees it, for snapshots: the
+/// mount source in an inspect is the daemon's path.
+pub(crate) const WORKSPACE_PATH_LABEL: &str = "sh.temps.sandbox.workspace-path";
 
 /// Single-quote a string for safe embedding in a `sh -c` command line.
 /// Handles embedded single quotes via the `'\''` idiom.
@@ -269,6 +274,10 @@ pub struct DockerSandboxProvider {
     capacity: tokio::sync::OnceCell<crate::SandboxHostCapacity>,
     docker: Arc<Docker>,
     config: DockerSandboxConfig,
+    /// How the daemon must be told to mount a sandbox's workspace directory.
+    /// A native process binds the path as it is; a containerized one has to
+    /// name the host path or volume its own container got the directory from.
+    daemon_mounts: temps_core::daemon_mount::DaemonMounts,
     service_access: Option<service_access::AccessMounts>,
     network_lock: tokio::sync::Mutex<()>,
     /// Which sandboxes are being created and which are being reaped, so the
@@ -397,6 +406,7 @@ impl DockerSandboxProvider {
 
     pub fn new(docker: Arc<Docker>, config: DockerSandboxConfig) -> Self {
         Self {
+            daemon_mounts: temps_core::daemon_mount::DaemonMounts::for_process(Arc::clone(&docker)),
             docker,
             config,
             capacity: Default::default(),
@@ -405,6 +415,16 @@ impl DockerSandboxProvider {
             creates_in_flight: std::sync::Mutex::new(SandboxLifecycle::default()),
             image_pulls: Arc::default(),
         }
+    }
+
+    /// Replace how workspace paths are translated for the daemon. The default
+    /// follows the environment this process was started in.
+    pub fn with_daemon_mounts(
+        mut self,
+        daemon_mounts: temps_core::daemon_mount::DaemonMounts,
+    ) -> Self {
+        self.daemon_mounts = daemon_mounts;
+        self
     }
 
     /// Enable host-owned service proxy mounts. The directory is private worker

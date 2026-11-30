@@ -115,7 +115,7 @@ export async function auditScenarioCommand(opts: AuditScenarioOptions): Promise<
           },
         }),
         'listAuditLogs',
-      ) as Array<{ id: number; audit_date: number; data?: unknown; user_id: number; operation_type: string }>
+      ) as Array<{ id: number; audit_date: string; data?: unknown; user_id: number; operation_type: string }>
       const row = findRowForProject(rows, project.id)
       if (!row) {
         throw new Error(
@@ -129,7 +129,13 @@ export async function auditScenarioCommand(opts: AuditScenarioOptions): Promise<
       if (data?.project_slug !== project.slug) {
         throw new Error(`audit row data.project_slug="${data?.project_slug}", expected "${project.slug}"`)
       }
-      if (row.audit_date < beforeCreateMs - 1000 || row.audit_date > Date.now() + 1000) {
+      // ISO 8601 in UTC, per the API.
+      const auditedAtMs = Date.parse(row.audit_date)
+      if (
+        Number.isNaN(auditedAtMs) ||
+        auditedAtMs < beforeCreateMs - 1000 ||
+        auditedAtMs > Date.now() + 1000
+      ) {
         throw new Error(
           `audit row audit_date=${row.audit_date} is outside the expected window [${beforeCreateMs}, ${Date.now()}] -- likely a stale row matched by coincidence`,
         )

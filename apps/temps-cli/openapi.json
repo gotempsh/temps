@@ -14996,6 +14996,13 @@
             "description": "Whether every `docker compose config` option Temps needs is present.",
             "type": "boolean"
           },
+          "unsupported_reason": {
+            "description": "Set when this installation cannot deploy Compose projects at all\n(Temps itself runs in a container), as opposed to a host whose Compose\nCLI is missing or old. `applicable` is false then: there is nothing to\ninstall or upgrade, and clients should explain the limit where a\nCompose project would be created instead of warning about the CLI.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "version": {
             "type": [
               "string",
@@ -21075,7 +21082,7 @@
         "type": "object"
       },
       "CreateProjectSecretRequest": {
-        "description": "Request to create a new project secret.\n\nProject secrets are mounted into the container as files under\n`/run/secrets/<KEY>` as a read-only mount, instead of as environment\nvariables, so they do not appear in `docker inspect`.\nValues are always encrypted at rest and never returned in plaintext from\nthe API after create. Distinct from agent secrets (global `/settings/secrets`).",
+        "description": "Request to create a new project secret.\n\nProject secrets are delivered into the container as files under\n`/run/secrets/<KEY>`, instead of as environment variables, so they do not\nappear in `docker inspect`. When Temps runs on the host they are a\nread-only mount. When Temps itself runs in a container they are copied\ninto a volume of the workload's own at `/run/secrets`, owned by root and\nreadable only by the image's group: a non-root workload cannot change\nthem, a root one can. Either way they are not part of a `docker commit`\nor `docker export` of the container: a workload restored from one gets its\nsecrets from Temps again.\nValues are always encrypted at rest and never returned in plaintext from\nthe API after create. Distinct from agent secrets (global `/settings/secrets`).",
         "properties": {
           "compose_services": {
             "description": "Docker Compose services allowed to read this secret, by compose\nservice name. Empty (the default) delivers it to every service in the\nstack, which is how secrets behaved before scoping existed.\n\nIgnored by non-Compose presets: those deploy a single container, which\nalways receives every secret in scope for its environment.",
@@ -25018,6 +25025,7 @@
           "compose_build_failed",
           "compose_up_failed",
           "compose_unavailable",
+          "compose_unsupported_environment",
           "volume_mount",
           "route_activation",
           "registry_unavailable",
@@ -61250,6 +61258,10 @@
       },
       "PresetResponse": {
         "properties": {
+          "available": {
+            "description": "Whether this instance can deploy projects that use the preset. A\npreset stays in the catalog when it cannot, so a client can show it\nwith the reason instead of hiding it.",
+            "type": "boolean"
+          },
           "default_port": {
             "description": "Default port the application listens on (None for static sites)",
             "example": 3000,
@@ -61279,6 +61291,13 @@
           "slug": {
             "description": "Unique identifier slug for the preset",
             "type": "string"
+          },
+          "unavailable_reason": {
+            "description": "Why the preset cannot be used on this instance, when `available` is\nfalse.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -61286,7 +61305,8 @@
           "label",
           "icon_url",
           "project_type",
-          "description"
+          "description",
+          "available"
         ],
         "type": "object"
       },
@@ -141500,7 +141520,7 @@
     "/logs/ingest": {
       "post": {
         "description": "One JSON object per line; see the logs documentation for the keys read.\nA batch is parsed and charged to the budget whole before anything is\nstored, so a malformed or over-budget batch stores nothing. Storage is\nat least once: if storing fails part-way (a full disk), the lines before\nthe failure are kept and counted against the key, the request fails, and\na collector that resends the batch stores those lines again.",
-        "operationId": "ingest_logs",
+        "operationId": "ingest_logs_ndjson",
         "requestBody": {
           "content": {
             "application/x-ndjson": {

@@ -286,34 +286,16 @@ impl SandboxProvider for LocalSandboxProvider {
     }
 
     async fn recover(&self, run_id: i32) -> Result<Option<SandboxHandle>, AgentError> {
-        // Check if a work directory exists for common patterns
-        let autopilot_dir = std::env::temp_dir().join(format!("autopilot-run-{}", run_id));
-        if autopilot_dir.exists() {
-            return Ok(Some(SandboxHandle {
-                node_id: None,
-                sandbox_id: format!("local-sandbox-{}", run_id),
-                sandbox_name: format!("local-sandbox-{}", run_id),
-                work_dir: autopilot_dir,
-                backend: super::SandboxBackend::Local,
-                image: String::new(),
-                conditions: Vec::new(),
-            }));
-        }
-
-        let autofixer_dir = std::env::temp_dir().join(format!("autofixer-{}", run_id));
-        if autofixer_dir.exists() {
-            return Ok(Some(SandboxHandle {
-                node_id: None,
-                sandbox_id: format!("local-sandbox-{}", run_id),
-                sandbox_name: format!("local-sandbox-{}", run_id),
-                work_dir: autofixer_dir,
-                backend: super::SandboxBackend::Local,
-                image: String::new(),
-                conditions: Vec::new(),
-            }));
-        }
-
-        Ok(None)
+        // Look where runs prepare their workspaces: the temporary directory
+        // natively, the data directory when Temps itself runs in a container,
+        // and then the temporary directory, where a containerized release
+        // before that left them.
+        let current = crate::workspace_root::sandbox_workspace_root();
+        let legacy = std::env::temp_dir();
+        Ok(recover_in_roots(
+            &[current.as_path(), legacy.as_path()],
+            run_id,
+        ))
     }
 
     fn supports_backend(&self, backend: super::SandboxBackend) -> bool {
@@ -337,6 +319,31 @@ impl SandboxProvider for LocalSandboxProvider {
     }
 }
 
+/// [`recover_in`] under the first of `roots` that holds the run's workspace.
+fn recover_in_roots(roots: &[&std::path::Path], run_id: i32) -> Option<SandboxHandle> {
+    roots.iter().find_map(|root| recover_in(root, run_id))
+}
+
+/// The workspace of run `run_id` under `root`, for an agent run
+/// (`autopilot-run-<id>`) or an autofix run (`autofixer-<id>`).
+fn recover_in(root: &std::path::Path, run_id: i32) -> Option<SandboxHandle> {
+    [
+        format!("autopilot-run-{run_id}"),
+        format!("autofixer-{run_id}"),
+    ]
+    .into_iter()
+    .map(|name| root.join(name))
+    .find(|dir| dir.exists())
+    .map(|work_dir| SandboxHandle {
+        node_id: None,
+        sandbox_id: format!("local-sandbox-{run_id}"),
+        sandbox_name: format!("local-sandbox-{run_id}"),
+        work_dir,
+        backend: super::SandboxBackend::Local,
+        image: String::new(),
+        conditions: Vec::new(),
+    })
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -491,6 +498,47 @@ mod tests {
     async fn test_local_provider_name() {
         let provider = LocalSandboxProvider::new();
         assert_eq!(provider.name(), "local");
+    }
+
+    #[test]
+    fn recovery_finds_a_run_under_the_root_runs_prepare_workspaces_in() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("autopilot-run-41")).unwrap();
+        std::fs::create_dir_all(root.path().join("autofixer-42")).unwrap();
+
+        assert_eq!(
+            recover_in(root.path(), 41).map(|handle| handle.work_dir),
+            Some(root.path().join("autopilot-run-41"))
+        );
+        assert_eq!(
+            recover_in(root.path(), 42).map(|handle| handle.work_dir),
+            Some(root.path().join("autofixer-42"))
+        );
+        assert!(recover_in(root.path(), 43).is_none());
+    }
+
+    /// After an upgrade a containerized Temps prepares workspaces under its
+    /// data directory, but a run an earlier release started still has its
+    /// checkout under the temporary directory: recovery finds it there.
+    #[test]
+    fn recovery_falls_back_to_a_checkout_an_earlier_release_left() {
+        let current = tempfile::tempdir().unwrap();
+        let legacy = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(legacy.path().join("autofixer-44")).unwrap();
+        std::fs::create_dir_all(current.path().join("autofixer-45")).unwrap();
+        std::fs::create_dir_all(legacy.path().join("autofixer-45")).unwrap();
+        let roots = [current.path(), legacy.path()];
+
+        assert_eq!(
+            recover_in_roots(&roots, 44).map(|handle| handle.work_dir),
+            Some(legacy.path().join("autofixer-44"))
+        );
+        assert_eq!(
+            recover_in_roots(&roots, 45).map(|handle| handle.work_dir),
+            Some(current.path().join("autofixer-45")),
+            "the current root wins"
+        );
+        assert!(recover_in_roots(&roots, 46).is_none());
     }
 
     #[tokio::test]

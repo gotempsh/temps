@@ -7343,6 +7343,14 @@ export type ComposeHostStatusResponse = {
      * Whether every `docker compose config` option Temps needs is present.
      */
     supported: boolean;
+    /**
+     * Set when this installation cannot deploy Compose projects at all
+     * (Temps itself runs in a container), as opposed to a host whose Compose
+     * CLI is missing or old. `applicable` is false then: there is nothing to
+     * install or upgrade, and clients should explain the limit where a
+     * Compose project would be created instead of warning about the CLI.
+     */
+    unsupported_reason?: string | null;
     version?: string | null;
 };
 
@@ -10355,9 +10363,15 @@ export type CreateProjectRequest = {
 /**
  * Request to create a new project secret.
  *
- * Project secrets are mounted into the container as files under
- * `/run/secrets/<KEY>` as a read-only mount, instead of as environment
- * variables, so they do not appear in `docker inspect`.
+ * Project secrets are delivered into the container as files under
+ * `/run/secrets/<KEY>`, instead of as environment variables, so they do not
+ * appear in `docker inspect`. When Temps runs on the host they are a
+ * read-only mount. When Temps itself runs in a container they are copied
+ * into a volume of the workload's own at `/run/secrets`, owned by root and
+ * readable only by the image's group: a non-root workload cannot change
+ * them, a root one can. Either way they are not part of a `docker commit`
+ * or `docker export` of the container: a workload restored from one gets its
+ * secrets from Temps again.
  * Values are always encrypted at rest and never returned in plaintext from
  * the API after create. Distinct from agent secrets (global `/settings/secrets`).
  */
@@ -12328,7 +12342,7 @@ export type DeploymentEnvironmentResponse = {
  * Allowlisted failure codes. Wire values are `snake_case` and stable; add new
  * variants rather than renaming existing ones.
  */
-export type DeploymentFailureCode = 'out_of_memory' | 'disk_exhausted' | 'timeout' | 'health_check_failed' | 'repository_authentication' | 'repository_not_found' | 'repository_clone' | 'dns_resolution' | 'network_connection' | 'dependency_lockfile_out_of_sync' | 'dependency_resolution' | 'dependency_download' | 'runtime_version_unsupported' | 'missing_build_script' | 'compile_error' | 'dockerfile_invalid' | 'base_image_pull' | 'image_missing' | 'static_output_missing' | 'port_unavailable' | 'permission_denied' | 'invalid_configuration' | 'container_start' | 'build_error' | 'platform_internal' | 'cancelled' | 'build_timeout' | 'source_timeout' | 'image_pull_timeout' | 'health_check_timeout' | 'app_not_listening' | 'container_exited' | 'image_not_found' | 'registry_authentication' | 'registry_rate_limited' | 'image_platform_mismatch' | 'compose_file_invalid' | 'compose_variable_missing' | 'compose_policy_rejected' | 'compose_build_failed' | 'compose_up_failed' | 'compose_unavailable' | 'volume_mount' | 'route_activation' | 'registry_unavailable' | 'image_pull_failed' | 'dockerfile_copy_not_found' | 'static_output_rejected' | 'build_node_unreachable' | 'static_deploy_failed' | 'entrypoint_needs_capability' | 'unknown';
+export type DeploymentFailureCode = 'out_of_memory' | 'disk_exhausted' | 'timeout' | 'health_check_failed' | 'repository_authentication' | 'repository_not_found' | 'repository_clone' | 'dns_resolution' | 'network_connection' | 'dependency_lockfile_out_of_sync' | 'dependency_resolution' | 'dependency_download' | 'runtime_version_unsupported' | 'missing_build_script' | 'compile_error' | 'dockerfile_invalid' | 'base_image_pull' | 'image_missing' | 'static_output_missing' | 'port_unavailable' | 'permission_denied' | 'invalid_configuration' | 'container_start' | 'build_error' | 'platform_internal' | 'cancelled' | 'build_timeout' | 'source_timeout' | 'image_pull_timeout' | 'health_check_timeout' | 'app_not_listening' | 'container_exited' | 'image_not_found' | 'registry_authentication' | 'registry_rate_limited' | 'image_platform_mismatch' | 'compose_file_invalid' | 'compose_variable_missing' | 'compose_policy_rejected' | 'compose_build_failed' | 'compose_up_failed' | 'compose_unavailable' | 'compose_unsupported_environment' | 'volume_mount' | 'route_activation' | 'registry_unavailable' | 'image_pull_failed' | 'dockerfile_copy_not_found' | 'static_output_rejected' | 'build_node_unreachable' | 'static_deploy_failed' | 'entrypoint_needs_capability' | 'unknown';
 
 /**
  * API view of a failed deployment's classification.
@@ -29201,6 +29215,12 @@ export type PresetInfo = {
 
 export type PresetResponse = {
     /**
+     * Whether this instance can deploy projects that use the preset. A
+     * preset stays in the catalog when it cannot, so a client can show it
+     * with the reason instead of hiding it.
+     */
+    available: boolean;
+    /**
      * Default port the application listens on (None for static sites)
      */
     default_port?: number | null;
@@ -29224,6 +29244,11 @@ export type PresetResponse = {
      * Unique identifier slug for the preset
      */
     slug: string;
+    /**
+     * Why the preset cannot be used on this instance, when `available` is
+     * false.
+     */
+    unavailable_reason?: string | null;
 };
 
 /**
@@ -72843,7 +72868,7 @@ export type SearchGlobalLogsResponses = {
 
 export type SearchGlobalLogsResponse = SearchGlobalLogsResponses[keyof SearchGlobalLogsResponses];
 
-export type IngestLogsData = {
+export type IngestLogsNdjsonData = {
     /**
      * One JSON object per line
      */
@@ -72853,7 +72878,7 @@ export type IngestLogsData = {
     url: '/logs/ingest';
 };
 
-export type IngestLogsErrors = {
+export type IngestLogsNdjsonErrors = {
     /**
      * A line is not a JSON object
      */
@@ -72888,16 +72913,16 @@ export type IngestLogsErrors = {
     503: ProblemDetails;
 };
 
-export type IngestLogsError = IngestLogsErrors[keyof IngestLogsErrors];
+export type IngestLogsNdjsonError = IngestLogsNdjsonErrors[keyof IngestLogsNdjsonErrors];
 
-export type IngestLogsResponses = {
+export type IngestLogsNdjsonResponses = {
     /**
      * Lines stored
      */
     202: LogIngestResponse;
 };
 
-export type IngestLogsResponse = IngestLogsResponses[keyof IngestLogsResponses];
+export type IngestLogsNdjsonResponse = IngestLogsNdjsonResponses[keyof IngestLogsNdjsonResponses];
 
 export type LogIngestBudgetData = {
     body?: never;
@@ -78320,7 +78345,7 @@ export type GetTraceResponses = {
 
 export type GetTraceResponse = GetTraceResponses[keyof GetTraceResponses];
 
-export type IngestLogs2Data = {
+export type IngestLogsData = {
     /**
      * OTLP ExportLogsServiceRequest (protobuf, optionally gzip/zstd compressed)
      */
@@ -78330,7 +78355,7 @@ export type IngestLogs2Data = {
     url: '/otel/v1/logs';
 };
 
-export type IngestLogs2Errors = {
+export type IngestLogsErrors = {
     /**
      * Invalid payload
      */
@@ -78353,9 +78378,9 @@ export type IngestLogs2Errors = {
     500: ProblemDetails;
 };
 
-export type IngestLogs2Error = IngestLogs2Errors[keyof IngestLogs2Errors];
+export type IngestLogsError = IngestLogsErrors[keyof IngestLogsErrors];
 
-export type IngestLogs2Responses = {
+export type IngestLogsResponses = {
     /**
      * Logs accepted (OTLP protobuf response)
      */

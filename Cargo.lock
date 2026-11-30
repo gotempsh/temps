@@ -15,7 +15,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d122413f284cf2d62fb1b7db97e02edb8cda96d769b16e443a4f6195e35662b0"
 dependencies = [
  "crypto-common 0.1.7",
- "generic-array 0.14.7",
+ "generic-array",
 ]
 
 [[package]]
@@ -1528,7 +1528,7 @@ version = "0.10.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3078c7629b62d3f0439517fa394996acacc5cbc91c5a20d8c658e77abd503a71"
 dependencies = [
- "generic-array 0.14.7",
+ "generic-array",
 ]
 
 [[package]]
@@ -2642,7 +2642,7 @@ version = "0.5.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0dc92fb57ca44df6db8059111ab3af99a63d5d0f8375d9972e319a379c6bab76"
 dependencies = [
- "generic-array 0.14.7",
+ "generic-array",
  "rand_core 0.6.4",
  "subtle",
  "zeroize",
@@ -2671,7 +2671,7 @@ version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "78c8292055d1c1df0cce5d180393dc8cce0abec0a7102adb6c7b1eef6016d60a"
 dependencies = [
- "generic-array 0.14.7",
+ "generic-array",
  "rand_core 0.6.4",
  "typenum",
 ]
@@ -2794,31 +2794,15 @@ dependencies = [
 
 [[package]]
 name = "curve25519-dalek"
-version = "4.1.3"
+version = "5.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "97fb8b7c4503de7d6ae7b42ab72a5a59857b4c937ec27a3d4539dba95b5ab2be"
-dependencies = [
- "cfg-if",
- "cpufeatures 0.2.17",
- "curve25519-dalek-derive",
- "digest 0.10.7",
- "fiat-crypto 0.2.9",
- "rustc_version",
- "subtle",
- "zeroize",
-]
-
-[[package]]
-name = "curve25519-dalek"
-version = "5.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b5eed333089e2e1c1ac8c6c0398e5e2497b4c9926ca6d0365ed1e099afa5bc23"
+checksum = "94c1aa5a9b7626ed65ac0cf5ea9d4f1547af89017fbac20bd4de40022fff516f"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.3.0",
  "curve25519-dalek-derive",
  "digest 0.11.3",
- "fiat-crypto 0.3.0",
+ "fiat-crypto",
  "rand_core 0.10.1",
  "rustc_version",
  "subtle",
@@ -3040,7 +3024,7 @@ dependencies = [
  "socket2",
  "thiserror 2.0.21",
  "tracing",
- "x25519-dalek 3.0.0",
+ "x25519-dalek",
 ]
 
 [[package]]
@@ -3064,7 +3048,7 @@ dependencies = [
  "thiserror 2.0.21",
  "windows",
  "wireguard-nt",
- "x25519-dalek 3.0.0",
+ "x25519-dalek",
 ]
 
 [[package]]
@@ -3425,18 +3409,8 @@ dependencies = [
  "elliptic-curve 0.14.1",
  "rfc6979 0.6.0",
  "signature 3.0.0",
- "spki 0.8.0",
+ "spki 0.8.1",
  "zeroize",
-]
-
-[[package]]
-name = "ed25519"
-version = "2.2.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "115531babc129696a58c64a4fef0a8bf9e9698629fb97e9e40767d235cfbcd53"
-dependencies = [
- "pkcs8 0.10.2",
- "signature 2.2.0",
 ]
 
 [[package]]
@@ -3451,26 +3425,12 @@ dependencies = [
 
 [[package]]
 name = "ed25519-dalek"
-version = "2.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "70e796c081cee67dc755e1a36a0a172b897fab85fc3f6bc48307991f64e4eca9"
-dependencies = [
- "curve25519-dalek 4.1.3",
- "ed25519 2.2.3",
- "serde",
- "sha2 0.10.9",
- "subtle",
- "zeroize",
-]
-
-[[package]]
-name = "ed25519-dalek"
 version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ebaa1a2bf1290ab3bfe5a7b771d050ebffab2711c19a81691c683a5144a25de"
 dependencies = [
- "curve25519-dalek 5.0.0",
- "ed25519 3.0.0",
+ "curve25519-dalek",
+ "ed25519",
  "rand_core 0.10.1",
  "serde",
  "sha2 0.11.1",
@@ -3516,9 +3476,8 @@ dependencies = [
  "crypto-bigint 0.5.5",
  "digest 0.10.7",
  "ff 0.13.1",
- "generic-array 0.14.7",
+ "generic-array",
  "group 0.13.0",
- "hkdf 0.12.4",
  "pem-rfc7468 0.7.0",
  "pkcs8 0.10.2",
  "rand_core 0.6.4",
@@ -3844,12 +3803,6 @@ dependencies = [
 
 [[package]]
 name = "fiat-crypto"
-version = "0.2.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "28dea519a9695b9977216879a3ebfddf92f1c08c05d984f8996aecd6ecdc811d"
-
-[[package]]
-name = "fiat-crypto"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "64cd1e32ddd350061ae6edb1b082d7c54915b5c672c389143b9a63403a109f24"
@@ -4134,16 +4087,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "generic-array"
-version = "1.4.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fb130435a959a8d525e6bca66ff6c40981a300ee96d70e3ef56f046556d614a3"
-dependencies = [
- "rustversion",
- "typenum",
-]
-
-[[package]]
 name = "gethostname"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4334,10 +4277,6 @@ name = "hashbrown"
 version = "0.14.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e5274423e17b7c9fc20b6e7e208532f9b19825d82dfd615708b70edd83df41f1"
-dependencies = [
- "ahash",
- "allocator-api2",
-]
 
 [[package]]
 name = "hashbrown"
@@ -5137,7 +5076,7 @@ version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "879f10e63c20629ecabbb64a8010319738c66a5cd0c29b02d63d272b03751d01"
 dependencies = [
- "generic-array 0.14.7",
+ "generic-array",
 ]
 
 [[package]]
@@ -5467,24 +5406,23 @@ dependencies = [
 
 [[package]]
 name = "jsonwebtoken"
-version = "11.1.0"
+version = "12.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e75fe14a82d81e5f5af639997db37d8b96045938a7ac6ab18cdbe1c7467e05e1"
+checksum = "f347a975eb5fa8f5c4eadce6c1152c11c326cf32cf839fb64ff12d5cb8f4ce8b"
 dependencies = [
- "base64 0.22.1",
- "ed25519-dalek 2.2.0",
- "getrandom 0.2.17",
- "hmac 0.12.1",
+ "base64 0.23.1",
+ "ed25519-dalek",
+ "getrandom 0.4.2",
+ "hmac 0.13.0",
  "js-sys",
- "p256 0.13.2",
- "p384 0.13.1",
- "pem 3.0.6",
- "rand 0.8.7",
- "rsa 0.9.10",
+ "p256 0.14.0",
+ "p384",
+ "pem 4.0.0",
+ "rsa 0.10.0",
  "serde",
  "serde_json",
- "sha2 0.10.9",
- "signature 2.2.0",
+ "sha2 0.11.1",
+ "signature 3.0.0",
  "simple_asn1",
  "zeroize",
 ]
@@ -6793,7 +6731,7 @@ dependencies = [
  "libc",
  "libloading",
  "log",
- "lru 0.16.4",
+ "lru 0.18.4",
  "msb-imago",
  "msb-vm-memory",
  "msb_krun_arch",
@@ -7515,7 +7453,7 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "dyn-clone",
- "ed25519-dalek 3.0.0",
+ "ed25519-dalek",
  "getrandom 0.4.2",
  "hmac 0.12.1",
  "http 1.5.0",
@@ -7523,7 +7461,7 @@ dependencies = [
  "log",
  "oauth2",
  "p256 0.14.0",
- "p384 0.14.0",
+ "p384",
  "rand 0.8.7",
  "rsa 0.9.10",
  "serde",
@@ -7758,25 +7696,13 @@ dependencies = [
 
 [[package]]
 name = "p384"
-version = "0.13.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fe42f1670a52a47d448f14b6a5c61dd78fce51856e68edaa38f7ae3a46b8d6b6"
-dependencies = [
- "ecdsa 0.16.9",
- "elliptic-curve 0.13.8",
- "primeorder 0.13.6",
- "sha2 0.10.9",
-]
-
-[[package]]
-name = "p384"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d17b851e6b3e378ab4ecb07fa2ed23f4d15f075735f8fec9fa1e7bdce5f8301f"
 dependencies = [
  "ecdsa 0.17.0",
  "elliptic-curve 0.14.1",
- "fiat-crypto 0.3.0",
+ "fiat-crypto",
  "primefield",
  "primeorder 0.14.0",
  "sha2 0.11.1",
@@ -8464,7 +8390,7 @@ dependencies = [
  "arrayvec",
  "async-channel",
  "flurry",
- "hashbrown 0.14.5",
+ "hashbrown 0.17.1",
  "log",
  "parking_lot 0.13.0",
  "rand 0.8.7",
@@ -8563,12 +8489,12 @@ dependencies = [
 
 [[package]]
 name = "pkcs1"
-version = "0.8.0-rc.4"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "986d2e952779af96ea048f160fd9194e1751b4faea78bcf3ceb456efe008088e"
+checksum = "6250dd7321adbe93d12b750aee0ced159fd13e77f625edcdf1cb6f83cd99f650"
 dependencies = [
  "der 0.8.2",
- "spki 0.8.0",
+ "spki 0.8.1",
 ]
 
 [[package]]
@@ -8585,7 +8511,7 @@ dependencies = [
  "rand_core 0.10.1",
  "scrypt",
  "sha2 0.11.1",
- "spki 0.8.0",
+ "spki 0.8.1",
 ]
 
 [[package]]
@@ -8607,7 +8533,7 @@ dependencies = [
  "der 0.8.2",
  "pkcs5",
  "rand_core 0.10.1",
- "spki 0.8.0",
+ "spki 0.8.1",
 ]
 
 [[package]]
@@ -9717,20 +9643,22 @@ dependencies = [
 
 [[package]]
 name = "rsa"
-version = "0.10.0-rc.18"
+version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "30b2aa4ba0d89f73d1e332df05be0eeab8840351c36ca5654341dfdb57bb3caf"
+checksum = "23e77fd77e0dea28b3011fd62d15445b7de7959333b0276d930e03be0f755699"
 dependencies = [
  "const-oid 0.10.2",
  "crypto-bigint 0.7.11",
+ "crypto-common 0.2.2",
  "crypto-primes",
  "digest 0.11.3",
- "pkcs1 0.8.0-rc.4",
+ "hmac 0.13.0",
+ "pkcs1 0.8.0",
  "pkcs8 0.11.0",
  "rand_core 0.10.1",
  "sha2 0.11.1",
  "signature 3.0.0",
- "spki 0.8.0",
+ "spki 0.8.1",
  "zeroize",
 ]
 
@@ -9753,9 +9681,9 @@ dependencies = [
 
 [[package]]
 name = "russh"
-version = "0.65.1"
+version = "0.65.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "94be3d86c71b9ed220a675c405e35c7a02565a009bf8da2e9cc13a700320a5c5"
+checksum = "569d8c45e20c123af2fc5ecb4803fde0a98572449ba4c24ed97741d7b02fedf7"
 dependencies = [
  "aes 0.9.1",
  "aws-lc-rs",
@@ -9767,18 +9695,17 @@ dependencies = [
  "cipher 0.5.2",
  "crypto-bigint 0.7.11",
  "ctr 0.10.1",
- "curve25519-dalek 5.0.0",
+ "curve25519-dalek",
  "data-encoding",
  "delegate",
  "der 0.8.2",
  "digest 0.11.3",
  "ecdsa 0.17.0",
- "ed25519-dalek 3.0.0",
+ "ed25519-dalek",
  "elliptic-curve 0.14.1",
  "enum_dispatch",
  "flate2",
  "futures",
- "generic-array 1.4.2",
  "getrandom 0.4.2",
  "ghash 0.6.0",
  "hex-literal",
@@ -9791,17 +9718,17 @@ dependencies = [
  "module-lattice",
  "num-bigint 0.5.1",
  "p256 0.14.0",
- "p384 0.14.0",
+ "p384",
  "p521",
  "pageant",
  "pbkdf2",
- "pkcs1 0.8.0-rc.4",
+ "pkcs1 0.8.0",
  "pkcs5",
  "pkcs8 0.11.0",
  "polyval 0.7.3",
  "rand 0.10.3",
  "rand_core 0.10.1",
- "rsa 0.10.0-rc.18",
+ "rsa 0.10.0",
  "russh-cryptovec",
  "russh-util",
  "salsa20",
@@ -9811,7 +9738,7 @@ dependencies = [
  "sha2 0.11.1",
  "sha3 0.12.0",
  "signature 3.0.0",
- "spki 0.8.0",
+ "spki 0.8.1",
  "ssh-encoding",
  "ssh-key",
  "subtle",
@@ -10501,7 +10428,7 @@ checksum = "d3e97a565f76233a6003f9f5c54be1d9c5bdfa3eccfb189469f11ec4901c47dc"
 dependencies = [
  "base16ct 0.2.0",
  "der 0.7.10",
- "generic-array 0.14.7",
+ "generic-array",
  "pkcs8 0.10.2",
  "subtle",
  "zeroize",
@@ -11393,9 +11320,9 @@ dependencies = [
 
 [[package]]
 name = "spki"
-version = "0.8.0"
+version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1d9efca8738c78ee9484207732f728b1ef517bbb1833d6fc0879ca898a522f6f"
+checksum = "7ef958a98b9d5da290cfc78946e9f3e61e1e62a18db0d92cac0b83cc161491a9"
 dependencies = [
  "base64ct",
  "der 0.8.2",
@@ -11612,7 +11539,7 @@ dependencies = [
  "futures-core",
  "futures-io",
  "futures-util",
- "generic-array 0.14.7",
+ "generic-array",
  "hex",
  "hkdf 0.12.4",
  "hmac 0.12.1",
@@ -11654,7 +11581,7 @@ dependencies = [
  "either",
  "futures-core",
  "futures-util",
- "generic-array 0.14.7",
+ "generic-array",
  "log",
  "percent-encoding",
  "rust_decimal",
@@ -11839,21 +11766,21 @@ dependencies = [
 
 [[package]]
 name = "ssh-key"
-version = "0.7.0-rc.11"
+version = "0.7.0-rc.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f9a32fae177b74a22aa9c5b01bf7e68b33545be32d9e381e248058d2adc15ce3"
+checksum = "0701b552e6bd8f13a6e07bde25307c32d7daad80a79b65832d110c0416e7b638"
 dependencies = [
  "argon2 0.6.0",
  "bcrypt-pbkdf",
  "ctutils",
- "ed25519-dalek 3.0.0",
+ "ed25519-dalek",
  "hex",
  "hmac 0.13.0",
  "p256 0.14.0",
- "p384 0.14.0",
+ "p384",
  "p521",
  "rand_core 0.10.1",
- "rsa 0.10.0-rc.18",
+ "rsa 0.10.0",
  "sec1 0.8.1",
  "sha1 0.11.0",
  "sha2 0.11.1",
@@ -12829,7 +12756,7 @@ dependencies = [
  "base64 0.23.1",
  "chrono",
  "hex",
- "jsonwebtoken 11.1.0",
+ "jsonwebtoken 12.0.0",
  "rand 0.10.3",
  "reqwest 0.12.28",
  "rsa 0.9.10",
@@ -12996,7 +12923,7 @@ dependencies = [
  "utoipa",
  "utoipa-swagger-ui",
  "uuid",
- "x25519-dalek 3.0.0",
+ "x25519-dalek",
  "x509-parser",
  "yaml_serde",
 ]
@@ -13172,13 +13099,13 @@ dependencies = [
  "bytes",
  "chrono",
  "cookie",
- "ed25519-dalek 3.0.0",
+ "ed25519-dalek",
  "futures-util",
  "hex",
  "hkdf 0.13.0",
  "hmac 0.13.0",
  "ipnet",
- "jsonwebtoken 11.1.0",
+ "jsonwebtoken 12.0.0",
  "once_cell",
  "rand 0.10.3",
  "rcgen",
@@ -13198,7 +13125,7 @@ dependencies = [
  "url",
  "utoipa",
  "uuid",
- "x25519-dalek 3.0.0",
+ "x25519-dalek",
  "x509-parser",
  "yaml_serde",
  "zeroize",
@@ -13613,7 +13540,7 @@ dependencies = [
  "tower",
  "tracing",
  "url",
- "x25519-dalek 3.0.0",
+ "x25519-dalek",
 ]
 
 [[package]]
@@ -13827,7 +13754,7 @@ dependencies = [
  "axum",
  "base64 0.23.1",
  "chrono",
- "ed25519-dalek 3.0.0",
+ "ed25519-dalek",
  "futures",
  "hex",
  "http-body-util",
@@ -13951,7 +13878,7 @@ dependencies = [
  "hex",
  "hmac 0.13.0",
  "http-body-util",
- "jsonwebtoken 11.1.0",
+ "jsonwebtoken 12.0.0",
  "mockito",
  "nix 0.31.3",
  "octocrab",
@@ -14008,7 +13935,7 @@ dependencies = [
  "base64 0.23.1",
  "chrono",
  "include_dir",
- "jsonwebtoken 11.1.0",
+ "jsonwebtoken 12.0.0",
  "mime_guess",
  "reqwest 0.12.28",
  "rsa 0.9.10",
@@ -14675,7 +14602,7 @@ dependencies = [
  "utoipa",
  "utoipa-swagger-ui",
  "uuid",
- "x25519-dalek 3.0.0",
+ "x25519-dalek",
  "x509-parser",
 ]
 
@@ -15275,6 +15202,7 @@ dependencies = [
  "tempfile",
  "temps-core",
  "temps-database",
+ "temps-docker-capture",
  "temps-entities",
  "temps-providers-core",
  "temps-test-containers",
@@ -15308,6 +15236,7 @@ dependencies = [
  "tempfile",
  "temps-core",
  "temps-database",
+ "temps-docker-capture",
  "temps-docker-util",
  "temps-entities",
  "temps-providers-core",
@@ -15664,7 +15593,7 @@ dependencies = [
  "axum",
  "base64 0.23.1",
  "chrono",
- "ed25519-dalek 3.0.0",
+ "ed25519-dalek",
  "rand 0.8.7",
  "rcgen",
  "sea-orm 1.1.20",
@@ -15699,7 +15628,7 @@ dependencies = [
  "async-trait",
  "base64 0.23.1",
  "chrono",
- "ed25519-dalek 3.0.0",
+ "ed25519-dalek",
  "libc",
  "rand 0.8.7",
  "rcgen",
@@ -16005,7 +15934,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
- "x25519-dalek 3.0.0",
+ "x25519-dalek",
 ]
 
 [[package]]
@@ -16017,7 +15946,7 @@ dependencies = [
  "base64 0.23.1",
  "bytes",
  "chrono",
- "ed25519-dalek 3.0.0",
+ "ed25519-dalek",
  "futures",
  "hex",
  "http-body-util",
@@ -16054,7 +15983,7 @@ dependencies = [
  "axum",
  "base64 0.23.1",
  "chrono",
- "ed25519-dalek 3.0.0",
+ "ed25519-dalek",
  "hex",
  "rand 0.10.3",
  "reqwest 0.12.28",
@@ -16102,6 +16031,7 @@ dependencies = [
  "futures",
  "serde",
  "serde_json",
+ "tar",
  "tempfile",
  "temps-docker-capture",
  "temps-docker-util",
@@ -16446,8 +16376,8 @@ dependencies = [
 
 [[package]]
 name = "tokenless-auth"
-version = "0.8.0"
-source = "git+https://github.com/gotempsh/tokenless?rev=b4cd17ce252d162d82eb695fba3d06ee56fae08d#b4cd17ce252d162d82eb695fba3d06ee56fae08d"
+version = "0.10.0"
+source = "git+https://github.com/gotempsh/tokenless?rev=163a347ede791f6ff683f576c585c84cdcfc7686#163a347ede791f6ff683f576c585c84cdcfc7686"
 dependencies = [
  "argon2 0.5.3",
  "base64 0.22.1",
@@ -16466,14 +16396,14 @@ dependencies = [
 
 [[package]]
 name = "tokenless-control"
-version = "0.8.0"
-source = "git+https://github.com/gotempsh/tokenless?rev=b4cd17ce252d162d82eb695fba3d06ee56fae08d#b4cd17ce252d162d82eb695fba3d06ee56fae08d"
+version = "0.10.0"
+source = "git+https://github.com/gotempsh/tokenless?rev=163a347ede791f6ff683f576c585c84cdcfc7686#163a347ede791f6ff683f576c585c84cdcfc7686"
 dependencies = [
  "aes-gcm 0.10.3",
  "async-trait",
  "base64 0.22.1",
  "chrono",
- "ed25519-dalek 3.0.0",
+ "ed25519-dalek",
  "hex",
  "rand 0.8.7",
  "rcgen",
@@ -16489,20 +16419,20 @@ dependencies = [
  "tracing",
  "url",
  "uuid",
- "x25519-dalek 2.0.1",
+ "x25519-dalek",
  "x509-parser",
  "zeroize",
 ]
 
 [[package]]
 name = "tokenless-core"
-version = "0.8.0"
-source = "git+https://github.com/gotempsh/tokenless?rev=b4cd17ce252d162d82eb695fba3d06ee56fae08d#b4cd17ce252d162d82eb695fba3d06ee56fae08d"
+version = "0.10.0"
+source = "git+https://github.com/gotempsh/tokenless?rev=163a347ede791f6ff683f576c585c84cdcfc7686#163a347ede791f6ff683f576c585c84cdcfc7686"
 dependencies = [
  "aes-gcm 0.10.3",
  "base64 0.22.1",
  "chrono",
- "ed25519-dalek 3.0.0",
+ "ed25519-dalek",
  "hkdf 0.12.4",
  "rand 0.8.7",
  "serde",
@@ -16510,15 +16440,15 @@ dependencies = [
  "sha2 0.10.9",
  "thiserror 2.0.21",
  "uuid",
- "x25519-dalek 2.0.1",
+ "x25519-dalek",
  "yaml_serde",
  "zeroize",
 ]
 
 [[package]]
 name = "tokenless-dataplane"
-version = "0.8.0"
-source = "git+https://github.com/gotempsh/tokenless?rev=b4cd17ce252d162d82eb695fba3d06ee56fae08d#b4cd17ce252d162d82eb695fba3d06ee56fae08d"
+version = "0.10.0"
+source = "git+https://github.com/gotempsh/tokenless?rev=163a347ede791f6ff683f576c585c84cdcfc7686#163a347ede791f6ff683f576c585c84cdcfc7686"
 dependencies = [
  "aho-corasick",
  "arc-swap",
@@ -16526,7 +16456,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "chrono",
- "ed25519-dalek 3.0.0",
+ "ed25519-dalek",
  "hex",
  "http 1.5.0",
  "http-body-util",
@@ -16546,7 +16476,7 @@ dependencies = [
  "tokio-rustls",
  "tracing",
  "webpki-roots 1.0.12",
- "x25519-dalek 2.0.1",
+ "x25519-dalek",
  "zeroize",
 ]
 
@@ -17076,7 +17006,7 @@ version = "2.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "86a801b3cea342a06d468c8710662aa29e5e05e4f5c0d62f00bbb7f2ad7941c2"
 dependencies = [
- "rand 0.9.4",
+ "rand 0.10.3",
 ]
 
 [[package]]
@@ -18287,23 +18217,11 @@ dependencies = [
 
 [[package]]
 name = "x25519-dalek"
-version = "2.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c7e468321c81fb07fa7f4c636c3972b9100f0346e5b6a9f2bd0603a52f7ed277"
-dependencies = [
- "curve25519-dalek 4.1.3",
- "rand_core 0.6.4",
- "serde",
- "zeroize",
-]
-
-[[package]]
-name = "x25519-dalek"
 version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e7e8131a03190127fb2263afc72b322ecadae46b6ff8c6f399ff5d02f5559af6"
 dependencies = [
- "curve25519-dalek 5.0.0",
+ "curve25519-dalek",
  "getrandom 0.4.2",
  "rand_core 0.10.1",
  "zeroize",

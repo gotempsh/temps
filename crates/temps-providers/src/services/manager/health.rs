@@ -233,14 +233,16 @@ impl ExternalServiceManager {
         };
 
         // `monitor.port` is the host port the lifecycle hook published.
-        let monitor_host = match control_plane_member_dial_host(
+        let (monitor_host, monitor_port) = match control_plane_member_endpoint(
             self.db.as_ref(),
+            self.docker.get().map(|docker| docker.as_ref()),
             monitor.node_id,
             &monitor.container_name,
+            monitor.port,
         )
         .await
         {
-            Ok(host) => host,
+            Ok(endpoint) => endpoint,
             Err(reason) => {
                 return ClusterProbeResult::down(format!(
                     "Cannot reach the monitor of cluster service {}: {reason}",
@@ -248,7 +250,7 @@ impl ExternalServiceManager {
                 ))
             }
         };
-        let monitor_port = monitor.port.unwrap_or(5432);
+        let monitor_port = i32::from(monitor_port);
 
         // SECURITY: `sslmode=require` prevents tokio-postgres from silently
         // accepting a cleartext socket; `autoctl_node` authenticates with
@@ -422,14 +424,16 @@ impl ExternalServiceManager {
             }
         };
 
-        let monitor_host = match control_plane_member_dial_host(
+        let (monitor_host, monitor_port) = match control_plane_member_endpoint(
             self.db.as_ref(),
+            self.docker.get().map(|docker| docker.as_ref()),
             monitor.node_id,
             &monitor.container_name,
+            monitor.port,
         )
         .await
         {
-            Ok(host) => host,
+            Ok(endpoint) => endpoint,
             Err(reason) => {
                 return ClusterHealthReport {
                     configured_standbys: 0,
@@ -443,7 +447,7 @@ impl ExternalServiceManager {
                 };
             }
         };
-        let monitor_port = monitor.port.unwrap_or(5432);
+        let monitor_port = i32::from(monitor_port);
 
         // SECURITY: keep `sslmode=require`: the self-signed connector may skip
         // certificate authentication, but it must never downgrade this socket
@@ -748,6 +752,30 @@ impl ExternalServiceManager {
                         service.id, node_id, error
                     ),
                 });
+        }
+
+        // A containerized control plane reaches the container over the
+        // shared workload network, where any workload can register a DNS
+        // alias. The probe authenticates with the service's credentials, so
+        // it dials the address the daemon reports for this container rather
+        // than letting that network's DNS choose.
+        let mut service_config = service_config;
+        match self
+            .pin_local_container_address(service, &mut service_config)
+            .await
+        {
+            Ok(_) => {}
+            Err(error) => {
+                warn!(
+                    service_id = service.id,
+                    "Health probe not sent: the container address could not be confirmed: {}",
+                    error
+                );
+                return Ok(crate::externalsvc::HealthProbeResult::down(format!(
+                    "the container address could not be confirmed with the Docker daemon, so \
+                     no credentials were sent: {error}"
+                )));
+            }
         }
 
         let service_instance = self.create_service_instance_for_parameter_value(

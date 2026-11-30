@@ -62,6 +62,37 @@ impl PostgresService {
             .unwrap_or_else(|| self.get_container_name())
     }
 
+    /// Host and port this process connects to the service on.
+    ///
+    /// `config.host` and `config.port` are the stored loopback address the
+    /// container publishes. A containerized control plane cannot reach that,
+    /// so every connection opened here goes through this instead of reading
+    /// those fields (see `crate::externalsvc::dial`).
+    ///
+    /// Over the Temps network that is the address the daemon reports for the
+    /// container, never its name (see
+    /// `crate::externalsvc::confirmed_dial`): every connection opened here
+    /// carries the service's credentials. `form` is how the caller embeds the
+    /// host: bare for a libpq `key=value` string, bracketed for a URL.
+    pub(super) async fn dial_address(
+        &self,
+        config: &PostgresConfig,
+        form: temps_core::managed_service_address::HostForm,
+    ) -> std::result::Result<
+        (String, String),
+        crate::externalsvc::confirmed_dial::ConfirmedAddressError,
+    > {
+        crate::externalsvc::confirmed_dial::confirmed_dial_address(
+            &self.docker,
+            &config.host,
+            &config.port,
+            &self.get_live_container_name(config),
+            POSTGRES_INTERNAL_PORT,
+            form,
+        )
+        .await
+    }
+
     pub(super) fn get_effective_address_for_environment(
         &self,
         service_config: ServiceConfig,
@@ -862,12 +893,19 @@ impl PostgresService {
         Self::validate_database_name(name)?;
 
         let config: PostgresConfig = self.get_postgres_config(service_config)?;
+        let (host, port) = self
+            .dial_address(
+                &config,
+                temps_core::managed_service_address::HostForm::UrlAuthority,
+            )
+            .await
+            .map_err(|error| EngineError::connection(&self.name, error.to_string()))?;
         let connection_string = format!(
             "postgres://{}:{}@{}:{}/postgres?sslmode=disable",
             urlencoding::encode(&config.username),
             urlencoding::encode(&config.password),
-            config.host,
-            config.port
+            host,
+            port
         );
         let pool = sqlx::postgres::PgPoolOptions::new()
             .max_connections(config.max_connections)

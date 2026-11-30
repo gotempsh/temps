@@ -64,11 +64,89 @@ struct DockerResourceLimits {
 }
 
 impl DockerSandboxProvider {
+    /// Remove a previous sandbox named `container_name` (a leftover from a
+    /// crash), but only one Temps created: a name can also belong to an
+    /// unrelated container on this daemon, which must never be removed for a
+    /// sandbox.
+    async fn remove_previous_sandbox(
+        &self,
+        run_id: i32,
+        container_name: &str,
+    ) -> Result<(), AgentError> {
+        match self
+            .docker
+            .inspect_container(
+                container_name,
+                None::<bollard::query_parameters::InspectContainerOptions>,
+            )
+            .await
+        {
+            Ok(info) => {
+                let managed = info
+                    .config
+                    .as_ref()
+                    .and_then(|c| c.labels.as_ref())
+                    .and_then(|l| l.get(SANDBOX_CONTAINER_LABEL))
+                    .is_some_and(|v| v == "true");
+                if !managed {
+                    return Err(AgentError::SandboxCreationFailed {
+                        run_id,
+                        provider: "docker".into(),
+                        reason: format!(
+                            "refuse to replace unmanaged container {container_name}: it is \
+                             not a Temps sandbox (no {SANDBOX_CONTAINER_LABEL} label)"
+                        ),
+                    });
+                }
+                let id = info.id.as_deref().unwrap_or(container_name);
+                self.docker
+                    .remove_container(
+                        id,
+                        Some(bollard::query_parameters::RemoveContainerOptions {
+                            force: true,
+                            ..Default::default()
+                        }),
+                    )
+                    .await
+                    .map_err(|error| AgentError::SandboxCreationFailed {
+                        run_id,
+                        provider: "docker".into(),
+                        reason: format!("remove previous sandbox {id}: {error}"),
+                    })?;
+            }
+            Err(e) if docker_error_is_not_found(&e) => {}
+            Err(error) => {
+                return Err(AgentError::SandboxCreationFailed {
+                    run_id,
+                    provider: "docker".into(),
+                    reason: format!("inspect previous sandbox {container_name}: {error}"),
+                })
+            }
+        }
+        Ok(())
+    }
+
     pub(super) async fn create_inner(
         &self,
         config: SandboxCreateConfig,
     ) -> Result<SandboxHandle, AgentError> {
         config.validate_allow_docker(super::SandboxBackend::Docker)?;
+        let (container_name, home_volume_name) = Self::sandbox_names(&config);
+        // Before anything is asked of the daemon or replaced: a workspace the
+        // daemon cannot mount fails the create outright, with the previous
+        // sandbox (if any) still in place.
+        let workspace = self
+            .daemon_mounts
+            .resolve_writable(&config.host_work_dir)
+            .await
+            .map_err(|error| AgentError::SandboxCreationFailed {
+                run_id: config.run_id,
+                provider: "docker".into(),
+                reason: format!(
+                    "workspace '{}' of sandbox '{container_name}' cannot be mounted: {error}",
+                    config.host_work_dir.display()
+                ),
+            })?;
         let capacity = self.capacity().await?;
         let cpu_limit = capacity.cpu_limit(
             config.run_id,
@@ -80,7 +158,6 @@ impl DockerSandboxProvider {
             config.memory_limit_mb,
             self.config.default_memory_limit_mb,
         )?;
-        let (container_name, home_volume_name) = Self::sandbox_names(&config);
         let _access_operation = self
             .service_access
             .as_ref()
@@ -175,17 +252,8 @@ impl DockerSandboxProvider {
                 }
             }
         } else {
-            // Remove existing container with the same name if any (leftover from crash)
-            let _ = self
-                .docker
-                .remove_container(
-                    &container_name,
-                    Some(bollard::query_parameters::RemoveContainerOptions {
-                        force: true,
-                        ..Default::default()
-                    }),
-                )
-                .await;
+            self.remove_previous_sandbox(config.run_id, &container_name)
+                .await?;
         }
 
         // Resolve image: per-run override > provider config
@@ -199,6 +267,17 @@ impl DockerSandboxProvider {
         // Nothing has been created yet, so a failure up to here needs no
         // rollback. From the network on, every failure rolls back.
         self.ensure_sandbox_image(image, config.run_id).await?;
+        // A non-root Temps hands the workspace back at teardown with a helper
+        // run from the configured image, never this per-run one. Start its
+        // pull now, in the background, so a host that only ever pulled the
+        // per-run image still has it then.
+        if image != default_image
+            && super::workspace_owner::needs_hand_back(super::workspace_owner::process_owner())
+                .is_some()
+            && self.docker.inspect_image(&default_image).await.is_err()
+        {
+            let _ = self.start_image_pull(&default_image);
+        }
         let (uses_daemon, supports_service_access) =
             self.image_protocols(image, config.run_id).await?;
 
@@ -229,6 +308,7 @@ impl DockerSandboxProvider {
             },
             uses_daemon,
         );
+        Self::mount_workspace(&mut container_config, workspace, &home_volume_name);
         if let Some(pending) = &mut access_mount {
             pending.configure(
                 &mut container_config,
@@ -398,6 +478,13 @@ impl DockerSandboxProvider {
         labels.insert(
             "sh.temps.sandbox.run_id".to_string(),
             config.run_id.to_string(),
+        );
+        // The workspace as this process sees it. The mount's source in an
+        // inspect is the daemon's path, which a containerized Temps cannot
+        // read; a snapshot archives the workspace from here instead.
+        labels.insert(
+            WORKSPACE_PATH_LABEL.to_string(),
+            config.host_work_dir.display().to_string(),
         );
 
         bollard::models::ContainerCreateBody {
@@ -820,6 +907,40 @@ impl DockerSandboxProvider {
         ]
     }
 
+    /// Put the workspace at `/workspace` from the source the daemon can
+    /// actually reach.
+    ///
+    /// A host path is bound exactly as [`Self::container_binds`] always did.
+    /// A workspace that lives in a named volume of Temps' own container is
+    /// mounted from that volume, narrowed to the sandbox's directory, so the
+    /// sandbox and Temps keep seeing the same files; binding the path instead
+    /// would hand the sandbox an empty directory the daemon created on the
+    /// host.
+    pub(super) fn mount_workspace(
+        container: &mut bollard::models::ContainerCreateBody,
+        workspace: temps_core::daemon_mount::DaemonMountSource,
+        home_volume_name: &str,
+    ) {
+        use temps_core::daemon_mount::DaemonMountSource;
+
+        let host_config = container.host_config.get_or_insert_with(Default::default);
+        match workspace {
+            DaemonMountSource::HostPath(path) => {
+                host_config.binds = Some(Self::container_binds(
+                    &path.to_string_lossy(),
+                    home_volume_name,
+                ));
+            }
+            volume @ DaemonMountSource::VolumeSubpath { .. } => {
+                host_config.binds = Some(vec![format!("{}:{}", home_volume_name, SANDBOX_HOME)]);
+                host_config
+                    .mounts
+                    .get_or_insert_with(Vec::new)
+                    .push(volume.into_mount(CONTAINER_WORK_DIR, false));
+            }
+        }
+    }
+
     pub(super) fn container_tmpfs() -> HashMap<String, String> {
         let mut tmpfs = HashMap::new();
         tmpfs.insert(
@@ -1116,15 +1237,64 @@ mod tests {
         assert_eq!(host["NanoCpus"], 2_000_000_000);
         assert_eq!(host["Memory"], 4_294_967_296_i64);
         assert_eq!(host["MemorySwap"], host["Memory"]);
-        // The leftover sweep runs first, the labelled home volume right
-        // before the container.
+        // The leftover check runs first (nothing is there to remove), the
+        // labelled home volume right before the container.
         assert_eq!(calls[0].path, "/info");
-        assert_eq!(calls[1].method, "DELETE");
-        assert_eq!(calls[1].path, "/containers/temps-sandbox-7105");
+        assert_eq!(calls[1].method, "GET");
+        assert_eq!(calls[1].path, "/containers/temps-sandbox-7105/json");
         let volume = index_of(&calls, "POST", "/volumes/create");
         let failed_at = index_of(&calls, "POST", "/containers/create");
         assert!(volume < failed_at, "{}", describe(&calls));
         assert_rolled_back_after(&calls, "temps-sandbox-7105", failed_at);
+    }
+
+    #[tokio::test]
+    async fn an_unrelated_container_with_the_sandbox_name_is_never_removed() {
+        let (fake, provider) = fake_provider().await;
+        image_present(&fake, json!({}));
+        fake.respond(
+            Method::GET,
+            "/containers/temps-sandbox-7106/json",
+            200,
+            json!({ "Id": "operator-owned", "Config": { "Labels": { "app": "theirs" } } }),
+        );
+
+        let error = provider
+            .create_inner(config(7106, Some("none")))
+            .await
+            .expect_err("an unmanaged container is not replaced");
+        let (_, reason) = creation_failure(error);
+        assert!(
+            reason.contains("refuse to replace unmanaged container"),
+            "{reason}"
+        );
+        let calls = fake.calls();
+        assert!(
+            !calls.iter().any(|call| call.method == "DELETE"),
+            "{}",
+            describe(&calls)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_leftover_sandbox_with_the_name_is_removed_by_its_id() {
+        let (fake, provider) = fake_provider().await;
+        image_present(&fake, json!({}));
+        fake.respond(
+            Method::GET,
+            "/containers/temps-sandbox-7107/json",
+            200,
+            json!({ "Id": "leftover-7107", "Config": { "Labels": { SANDBOX_CONTAINER_LABEL: "true" } } }),
+        );
+        fake.respond(Method::DELETE, "/containers/leftover-7107", 204, json!({}));
+
+        let _ = provider.create_inner(config(7107, Some("none"))).await;
+
+        assert!(
+            any_call(&fake.calls(), "DELETE", "/containers/leftover-7107"),
+            "{}",
+            describe(&fake.calls())
+        );
     }
 
     #[tokio::test]
@@ -1254,6 +1424,82 @@ mod tests {
             "POST",
             "/containers/fake-restore-container/exec"
         ));
+    }
+
+    /// A containerized Temps keeps sandbox workspaces in its data volume. The
+    /// sandbox must mount that volume narrowed to its own directory; binding
+    /// the path would give it an empty directory on the Docker host.
+    #[tokio::test]
+    async fn a_workspace_in_temps_own_volume_is_mounted_from_that_volume() {
+        use temps_core::daemon_mount::{
+            DaemonFilesystemView, DaemonMounts, OwnMount, OwnMountSource,
+        };
+
+        let (fake, provider) = fake_provider().await;
+        let provider =
+            provider.with_daemon_mounts(DaemonMounts::with_view(DaemonFilesystemView::Container {
+                container: "temps-app".to_string(),
+                mounts: vec![OwnMount {
+                    destination: PathBuf::from("/app/data"),
+                    source: OwnMountSource::Volume("temps_data".to_string()),
+                    read_only: false,
+                }],
+                volume_subpath_supported: true,
+                api_version: "1.47".to_string(),
+            }));
+        image_present(&fake, json!({}));
+        let mut cfg = config(7120, Some("none"));
+        cfg.host_work_dir = PathBuf::from("/app/data/standalone-sandboxes/sbx_7120");
+
+        // The create goes on to steps this fake does not script; only the
+        // container it asked for matters here.
+        let _ = provider.create_inner(cfg).await;
+
+        let creates = fake.creates();
+        let create = creates.last().expect("the sandbox container was requested");
+        let host = &create.body["HostConfig"];
+        let home = DockerSandboxProvider::home_volume_name("temps-sandbox-7120");
+        assert_eq!(host["Binds"], json!([format!("{home}:{SANDBOX_HOME}")]));
+        let mounts = host["Mounts"].as_array().expect("a workspace mount");
+        assert_eq!(mounts.len(), 1, "{mounts:?}");
+        assert_eq!(mounts[0]["Type"], "volume");
+        assert_eq!(mounts[0]["Source"], "temps_data");
+        assert_eq!(mounts[0]["Target"], CONTAINER_WORK_DIR);
+        assert_eq!(
+            mounts[0]["VolumeOptions"]["Subpath"],
+            "standalone-sandboxes/sbx_7120"
+        );
+    }
+
+    /// A workspace outside every mount of Temps' own container cannot reach
+    /// the daemon at all. The create must say so and touch nothing.
+    #[tokio::test]
+    async fn a_workspace_the_daemon_cannot_reach_fails_before_creating_anything() {
+        use temps_core::daemon_mount::{DaemonFilesystemView, DaemonMounts};
+
+        let (fake, provider) = fake_provider().await;
+        let provider =
+            provider.with_daemon_mounts(DaemonMounts::with_view(DaemonFilesystemView::Container {
+                container: "temps-app".to_string(),
+                mounts: Vec::new(),
+                volume_subpath_supported: true,
+                api_version: "1.47".to_string(),
+            }));
+
+        let error = provider
+            .create_inner(config(7121, Some("none")))
+            .await
+            .expect_err("an unreachable workspace must fail the create");
+
+        let (run_id, reason) = creation_failure(error);
+        assert_eq!(run_id, 7121);
+        assert!(
+            reason.contains("workspace '/tmp/temps-create-steps'")
+                && reason.contains("temps-sandbox-7121")
+                && reason.contains("cannot be mounted"),
+            "{reason}"
+        );
+        assert!(fake.calls().is_empty(), "{}", describe(&fake.calls()));
     }
 
     #[tokio::test]

@@ -13,6 +13,7 @@ use sea_orm::{ActiveModelTrait, EntityTrait, Set, TransactionTrait};
 use std::collections::HashMap;
 use std::sync::Arc;
 use temps_entities::external_services;
+use tracing::warn;
 
 impl ExternalServiceManager {
     /// List available Docker containers that can be imported as services
@@ -62,6 +63,21 @@ impl ExternalServiceManager {
 
             // Skip containers that are already managed by Temps
             if managed_services.contains(&container_name_lower) {
+                continue;
+            }
+            // And application containers, sandboxes and other services'
+            // containers: every connection to an imported service refuses
+            // them, so they are never offered for import.
+            let container_name_bare = container_name_raw
+                .strip_prefix('/')
+                .unwrap_or(&container_name_raw);
+            if container.labels.as_ref().is_some_and(|labels| {
+                temps_providers_core::externalsvc::confirmed_dial::other_identity_of(
+                    labels,
+                    container_name_bare,
+                )
+                .is_some()
+            }) {
                 continue;
             }
 
@@ -148,7 +164,29 @@ impl ExternalServiceManager {
             .await
     }
 
+    /// Runs the import on its own task, so a caller that drops the request
+    /// (a closed connection) cannot cancel it halfway: between a container
+    /// joining the Temps network for verification and its service being
+    /// registered, or after a failed registration before the join is undone.
     async fn import_service_with_creator(
+        &self,
+        request: ImportExternalServiceRequest,
+        created_by_user_id: Option<i32>,
+    ) -> Result<ExternalServiceInfo, ExternalServiceError> {
+        let manager = self.clone();
+        let service_name = request.name.clone();
+        tokio::spawn(async move {
+            manager
+                .import_service_to_completion(request, created_by_user_id)
+                .await
+        })
+        .await
+        .map_err(|error| ExternalServiceError::InternalError {
+            reason: format!("The import of service '{service_name}' stopped unexpectedly: {error}"),
+        })?
+    }
+
+    async fn import_service_to_completion(
         &self,
         request: ImportExternalServiceRequest,
         created_by_user_id: Option<i32>,
@@ -185,10 +223,34 @@ impl ExternalServiceManager {
                 .ok_or_else(|| ExternalServiceError::InternalError {
                     reason: "The import container has no immutable Docker identity".to_string(),
                 })?;
+        // The policy every later connection applies to a managed container:
+        // one positively something else (an application container, a
+        // sandbox, another service's container) is refused now, before any
+        // credential is sent, rather than registered and then refused.
+        if let Some(found) = temps_providers_core::externalsvc::confirmed_dial::other_identity(
+            &container,
+            container_name,
+        ) {
+            return Err(
+                temps_providers_core::externalsvc::EngineError::invalid_input(
+                    &request.name,
+                    format!(
+                    "Cannot import container '{container_name}': it is {found}, not a database \
+                     or storage container Temps can manage. Choose the service's own container"
+                ),
+                )
+                .into(),
+            );
+        }
         // Name and ID aliases of the same Docker workload share this lock,
         // even when concurrent callers choose different service names.
         self.reserve_imported_container(&name_transaction, container_id, container_name)
             .await?;
+        // The engines get the immutable ID, never the reference the request
+        // named: a name can move to another container meanwhile, and the
+        // credentials must only ever reach the one reserved here.
+        let container_id = container_id.to_string();
+        let container_name = container_name.to_string();
 
         let _image = container.config.and_then(|c| c.image).ok_or_else(|| {
             ExternalServiceError::InternalError {
@@ -199,222 +261,326 @@ impl ExternalServiceManager {
             }
         })?;
 
-        // Convert request parameters to credentials and additional_config for compatibility
-        // Credentials are typically: username, password
-        // Additional config is: docker_image, port, etc.
-        let mut credentials = HashMap::new();
-        let mut additional_config = serde_json::json!({});
+        let (credentials, additional_config) = split_import_parameters(&request.parameters);
 
-        for (key, value) in &request.parameters {
-            match key.as_str() {
-                // S3/MinIO import reads access_key/secret_key from `credentials`
-                // (not additional_config) — without them here, the S3 provider
-                // rejects every import with "Access key is required".
-                "username" | "password" | "database" | "root_password" | "access_key"
-                | "secret_key" => {
-                    if let Some(str_value) = value.as_str() {
-                        credentials.insert(key.clone(), str_value.to_string());
-                    }
-                }
-                _ => {
-                    if let Some(obj) = additional_config.as_object_mut() {
-                        obj.insert(key.clone(), value.clone());
-                    }
-                }
-            }
-        }
-
-        // Get the appropriate service instance and call import
+        // Get the appropriate service instance and call import. An engine
+        // can fail after its verification joined the container to the Temps
+        // network; that join is undone below with a failed registration's.
         #[allow(deprecated)]
-        let service_config = match request.service_type {
-            ServiceType::Mariadb => {
-                let mariadb = MariaDbService::new(request.name.clone(), Arc::clone(&docker));
-                mariadb
-                    .import_from_container(
-                        request.container_id.clone(),
+        let engine_import = async {
+            Ok::<_, ExternalServiceError>(match request.service_type {
+                ServiceType::Mariadb => {
+                    let mariadb = MariaDbService::new(request.name.clone(), Arc::clone(&docker));
+                    mariadb
+                        .import_from_container(
+                            container_id.clone(),
+                            request.name.clone(),
+                            credentials,
+                            additional_config,
+                        )
+                        .await?
+                }
+                ServiceType::Postgres => {
+                    let postgres = PostgresService::new(request.name.clone(), Arc::clone(&docker));
+                    postgres
+                        .import_from_container(
+                            container_id.clone(),
+                            request.name.clone(),
+                            credentials,
+                            additional_config,
+                        )
+                        .await?
+                }
+                ServiceType::Redis => {
+                    let redis = RedisService::new(request.name.clone(), Arc::clone(&docker));
+                    redis
+                        .import_from_container(
+                            container_id.clone(),
+                            request.name.clone(),
+                            credentials,
+                            additional_config,
+                        )
+                        .await?
+                }
+                ServiceType::Mongodb => {
+                    let mongodb = MongodbService::new(request.name.clone(), Arc::clone(&docker));
+                    mongodb
+                        .import_from_container(
+                            container_id.clone(),
+                            request.name.clone(),
+                            credentials,
+                            additional_config,
+                        )
+                        .await?
+                }
+                // S3 now uses RustFS by default
+                ServiceType::S3 => {
+                    let rustfs = RustfsService::new(
+                        request.name.clone(),
+                        Arc::clone(&docker),
+                        Arc::clone(&self.encryption_service),
+                    );
+                    rustfs
+                        .import_from_container(
+                            container_id.clone(),
+                            request.name.clone(),
+                            credentials,
+                            additional_config,
+                        )
+                        .await?
+                }
+                // Temps KV uses Redis backend
+                ServiceType::Kv => {
+                    let redis = RedisService::new(
+                        managed_instance_name(&request.name, request.service_type),
+                        Arc::clone(&docker),
+                    );
+                    redis
+                        .import_from_container(
+                            container_id.clone(),
+                            request.name.clone(),
+                            credentials,
+                            additional_config,
+                        )
+                        .await?
+                }
+                // Temps Blob uses RustfsService (high-performance S3-compatible storage)
+                ServiceType::Blob => {
+                    let rustfs = RustfsService::new(
+                        managed_instance_name(&request.name, request.service_type),
+                        Arc::clone(&docker),
+                        Arc::clone(&self.encryption_service),
+                    );
+                    rustfs
+                        .import_from_container(
+                            container_id.clone(),
+                            request.name.clone(),
+                            credentials,
+                            additional_config,
+                        )
+                        .await?
+                }
+                // RustFS standalone S3-compatible storage
+                ServiceType::Rustfs => {
+                    let rustfs = RustfsService::new(
+                        request.name.clone(),
+                        Arc::clone(&docker),
+                        Arc::clone(&self.encryption_service),
+                    );
+                    rustfs
+                        .import_from_container(
+                            container_id.clone(),
+                            request.name.clone(),
+                            credentials,
+                            additional_config,
+                        )
+                        .await?
+                }
+                // MinIO (deprecated) - kept for backward compatibility
+                ServiceType::Minio => {
+                    let s3 = S3Service::new(
+                        request.name.clone(),
+                        Arc::clone(&docker),
+                        Arc::clone(&self.encryption_service),
+                    );
+                    s3.import_from_container(
+                        container_id.clone(),
                         request.name.clone(),
                         credentials,
                         additional_config,
                     )
                     .await?
-            }
-            ServiceType::Postgres => {
-                let postgres = PostgresService::new(request.name.clone(), Arc::clone(&docker));
-                postgres
-                    .import_from_container(
-                        request.container_id.clone(),
-                        request.name.clone(),
-                        credentials,
-                        additional_config,
-                    )
-                    .await?
-            }
-            ServiceType::Redis => {
-                let redis = RedisService::new(request.name.clone(), Arc::clone(&docker));
-                redis
-                    .import_from_container(
-                        request.container_id.clone(),
-                        request.name.clone(),
-                        credentials,
-                        additional_config,
-                    )
-                    .await?
-            }
-            ServiceType::Mongodb => {
-                let mongodb = MongodbService::new(request.name.clone(), Arc::clone(&docker));
-                mongodb
-                    .import_from_container(
-                        request.container_id.clone(),
-                        request.name.clone(),
-                        credentials,
-                        additional_config,
-                    )
-                    .await?
-            }
-            // S3 now uses RustFS by default
-            ServiceType::S3 => {
-                let rustfs = RustfsService::new(
-                    request.name.clone(),
-                    Arc::clone(&docker),
-                    Arc::clone(&self.encryption_service),
-                );
-                rustfs
-                    .import_from_container(
-                        request.container_id.clone(),
-                        request.name.clone(),
-                        credentials,
-                        additional_config,
-                    )
-                    .await?
-            }
-            // Temps KV uses Redis backend
-            ServiceType::Kv => {
-                let redis = RedisService::new(
-                    managed_instance_name(&request.name, request.service_type),
-                    Arc::clone(&docker),
-                );
-                redis
-                    .import_from_container(
-                        request.container_id.clone(),
-                        request.name.clone(),
-                        credentials,
-                        additional_config,
-                    )
-                    .await?
-            }
-            // Temps Blob uses RustfsService (high-performance S3-compatible storage)
-            ServiceType::Blob => {
-                let rustfs = RustfsService::new(
-                    managed_instance_name(&request.name, request.service_type),
-                    Arc::clone(&docker),
-                    Arc::clone(&self.encryption_service),
-                );
-                rustfs
-                    .import_from_container(
-                        request.container_id.clone(),
-                        request.name.clone(),
-                        credentials,
-                        additional_config,
-                    )
-                    .await?
-            }
-            // RustFS standalone S3-compatible storage
-            ServiceType::Rustfs => {
-                let rustfs = RustfsService::new(
-                    request.name.clone(),
-                    Arc::clone(&docker),
-                    Arc::clone(&self.encryption_service),
-                );
-                rustfs
-                    .import_from_container(
-                        request.container_id.clone(),
-                        request.name.clone(),
-                        credentials,
-                        additional_config,
-                    )
-                    .await?
-            }
-            // MinIO (deprecated) - kept for backward compatibility
-            ServiceType::Minio => {
-                let s3 = S3Service::new(
-                    request.name.clone(),
-                    Arc::clone(&docker),
-                    Arc::clone(&self.encryption_service),
-                );
-                s3.import_from_container(
-                    request.container_id.clone(),
-                    request.name.clone(),
-                    credentials,
-                    additional_config,
+                }
+            })
+        };
+        let service_config = match engine_import.await {
+            Ok(service_config) => service_config,
+            Err(error) => {
+                temps_providers_core::externalsvc::import_attach::undo_import_attachment(
+                    &docker,
+                    &container_id,
+                    &container_name,
                 )
-                .await?
+                .await;
+                return Err(error);
             }
         };
 
-        // Store in database
-        let config_json = serde_json::to_string(&service_config.parameters).map_err(|e| {
-            ExternalServiceError::InternalError {
-                reason: format!("Failed to serialize config: {}", e),
-            }
-        })?;
-
-        // Encrypt the config
-        let encrypted_config = self
-            .encryption_service
-            .encrypt(config_json.as_bytes())
-            .map_err(|e| ExternalServiceError::InternalError {
-                reason: format!("Failed to encrypt service configuration: {}", e),
+        // The row this import inserted, once its insert returned: a commit
+        // whose reply was lost is recovered by this ID only, never by name,
+        // since a concurrent import can register the same name and
+        // container once this one's transaction rolled back. Sequence values
+        // are never reused, so that import's row has another ID.
+        let mut inserted_id = None;
+        let registered = async {
+            // Store in database
+            let config_json = serde_json::to_string(&service_config.parameters).map_err(|e| {
+                ExternalServiceError::InternalError {
+                    reason: format!("Failed to serialize config: {}", e),
+                }
             })?;
 
-        // Plaintext real container name so the log collector can map the
-        // imported (label-less) container back to this service without
-        // decrypting `config`. Every provider's import_from_container stamps
-        // `container_name` into the parameters.
-        let imported_container_name = service_config
-            .parameters
-            .get("container_name")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
+            // Encrypt the config
+            let encrypted_config = self
+                .encryption_service
+                .encrypt(config_json.as_bytes())
+                .map_err(|e| ExternalServiceError::InternalError {
+                    reason: format!("Failed to encrypt service configuration: {}", e),
+                })?;
 
-        let external_service = external_services::ActiveModel {
-            name: Set(service_config.name.clone()),
-            service_type: Set(service_config.service_type.to_string()),
-            version: Set(service_config.version.clone()),
-            status: Set("running".to_string()),
-            config: Set(Some(encrypted_config)),
-            container_name: Set(imported_container_name),
-            created_by_user_id: Set(created_by_user_id),
-            ..Default::default()
+            // Plaintext real container name so the log collector can map the
+            // imported (label-less) container back to this service without
+            // decrypting `config`. Every provider's import_from_container stamps
+            // `container_name` into the parameters.
+            let imported_container_name = service_config
+                .parameters
+                .get("container_name")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+
+            let external_service = external_services::ActiveModel {
+                name: Set(service_config.name.clone()),
+                service_type: Set(service_config.service_type.to_string()),
+                version: Set(service_config.version.clone()),
+                status: Set("running".to_string()),
+                config: Set(Some(encrypted_config)),
+                container_name: Set(imported_container_name),
+                created_by_user_id: Set(created_by_user_id),
+                ..Default::default()
+            }
+            .insert(&name_transaction)
+            .await
+            .map_err(|e| ExternalServiceError::DatabaseError {
+                reason: format!("Failed to save service to database: {}", e),
+            })?;
+            inserted_id = Some(external_service.id);
+
+            name_transaction.commit().await?;
+            Ok::<_, ExternalServiceError>(external_service)
         }
-        .insert(&name_transaction)
-        .await
-        .map_err(|e| ExternalServiceError::DatabaseError {
-            reason: format!("Failed to save service to database: {}", e),
-        })?;
+        .await;
+        let external_service = match registered {
+            Ok(external_service) => external_service,
+            // A failed COMMIT does not say whether it was applied, and the
+            // rollback released the container's reservation, so a retry may
+            // be importing it now. The cleanup takes the reservation again
+            // before it reads anything back or disconnects anything.
+            Err(error) => {
+                match self
+                    .clean_up_failed_registration(
+                        &docker,
+                        &service_config.name,
+                        inserted_id,
+                        &container_id,
+                        &container_name,
+                        &error,
+                    )
+                    .await
+                {
+                    Some(external_service) => external_service,
+                    None => return Err(error),
+                }
+            }
+        };
+        temps_providers_core::externalsvc::import_attach::settle_import_attachment(&container_id);
+        self.forget_import_join(&container_id).await;
+        imported_service_info(external_service)
+    }
 
-        name_transaction.commit().await?;
-
-        // Return the created service info
-        Ok(ExternalServiceInfo {
-            id: external_service.id,
-            name: external_service.name,
-            service_type: ServiceType::from_str(&external_service.service_type)?,
-            version: external_service.version,
-            status: external_service.status,
-            connection_info: None,
-            created_at: external_service.created_at.to_rfc3339(),
-            updated_at: external_service.updated_at.to_rfc3339(),
-            node_id: external_service.node_id,
-            topology: external_service.topology,
-            members: Vec::new(),
-            error_message: external_service.error_message,
-            metrics_enabled: external_service.metrics_enabled,
-            continuous_archive_s3_source_id: external_service.continuous_archive_s3_source_id,
-            continuous_archive_pinned_at: external_service
-                .continuous_archive_pinned_at
-                .map(|pinned_at| pinned_at.to_rfc3339()),
-            readiness: None,
-        })
+    /// After an import's registration failed: `Some` when it was committed
+    /// after all (its COMMIT reply was lost), otherwise `None` once a join the
+    /// import made is undone. Runs under the container's reservation, so no
+    /// other import of it is between its own reservation and commit
+    /// meanwhile: a retry that registered the container keeps its
+    /// attachment, and a retry in progress waits until this is done.
+    async fn clean_up_failed_registration(
+        &self,
+        docker: &bollard::Docker,
+        name: &str,
+        inserted_id: Option<i32>,
+        container_id: &str,
+        container_name: &str,
+        error: &ExternalServiceError,
+    ) -> Option<external_services::Model> {
+        let keep_attached = |reason: &str| {
+            temps_providers_core::externalsvc::import_attach::settle_import_attachment(
+                container_id,
+            );
+            warn!(
+                service = %name,
+                "The import of container '{}' failed ({}) and {}; the container stays on {}. If no \
+                 service manages it, disconnect it with `docker network disconnect {} {}`",
+                container_name,
+                error,
+                reason,
+                temps_core::NETWORK_NAME.as_str(),
+                temps_core::NETWORK_NAME.as_str(),
+                container_name
+            );
+        };
+        let txn = match self.db.begin().await {
+            Ok(txn) => txn,
+            Err(check) => {
+                keep_attached(&format!("its registration cannot be checked ({check})"));
+                return None;
+            }
+        };
+        match self
+            .reserve_imported_container(&txn, container_id, container_name)
+            .await
+        {
+            // Nothing owns the container and no other import of it is under
+            // way: the join this import made is undone under the lock.
+            Ok(()) => {
+                temps_providers_core::externalsvc::import_attach::undo_import_attachment(
+                    docker,
+                    container_id,
+                    container_name,
+                )
+                .await;
+                None
+            }
+            Err(ExternalServiceError::ServiceContainerConflict { .. }) => {
+                temps_providers_core::externalsvc::import_attach::settle_import_attachment(
+                    container_id,
+                );
+                self.forget_import_join(container_id).await;
+                // On the cleanup's own transaction: a second connection could
+                // be the one the pool no longer has while this holds one.
+                let registration = match inserted_id {
+                    Some(id) => imported_registration(&txn, id).await,
+                    // The insert itself failed: nothing of this import's
+                    // exists, so the owner is another import.
+                    None => Ok(None),
+                };
+                match registration {
+                    Ok(Some(external_service)) => {
+                        warn!(
+                            service = %name,
+                            "The import's commit reported an error but the service is registered: {}",
+                            error
+                        );
+                        Some(external_service)
+                    }
+                    // Another import registered the container: its
+                    // attachment is that service's now.
+                    Ok(None) => None,
+                    Err(check) => {
+                        warn!(
+                            service = %name,
+                            "The import failed ({}) and its registration cannot be read back: {}",
+                            error,
+                            check
+                        );
+                        None
+                    }
+                }
+            }
+            Err(check) => {
+                keep_attached(&format!("its container cannot be reserved again ({check})"));
+                None
+            }
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -431,8 +597,142 @@ impl ExternalServiceManager {
     // -----------------------------------------------------------------------
 }
 
+/// Split an import request's parameters into the engine's credentials
+/// (username, password, database, root password, S3 access and secret keys)
+/// and its additional configuration (image, port, and the rest). S3/MinIO
+/// imports read `access_key`/`secret_key` from the credentials: without them
+/// there, every import is rejected with "Access key is required".
+fn split_import_parameters(
+    parameters: &HashMap<String, serde_json::Value>,
+) -> (HashMap<String, String>, serde_json::Value) {
+    let mut credentials = HashMap::new();
+    let mut additional_config = serde_json::Map::new();
+    for (key, value) in parameters {
+        match key.as_str() {
+            "username" | "password" | "database" | "root_password" | "access_key"
+            | "secret_key" => {
+                if let Some(str_value) = value.as_str() {
+                    credentials.insert(key.clone(), str_value.to_string());
+                }
+            }
+            _ => {
+                additional_config.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    (credentials, serde_json::Value::Object(additional_config))
+}
+
+/// What an import returns for the service it registered.
+fn imported_service_info(
+    external_service: external_services::Model,
+) -> Result<ExternalServiceInfo, ExternalServiceError> {
+    Ok(ExternalServiceInfo {
+        id: external_service.id,
+        name: external_service.name,
+        service_type: ServiceType::from_str(&external_service.service_type)?,
+        version: external_service.version,
+        status: external_service.status,
+        connection_info: None,
+        created_at: external_service.created_at.to_rfc3339(),
+        updated_at: external_service.updated_at.to_rfc3339(),
+        node_id: external_service.node_id,
+        topology: external_service.topology,
+        members: Vec::new(),
+        error_message: external_service.error_message,
+        metrics_enabled: external_service.metrics_enabled,
+        continuous_archive_s3_source_id: external_service.continuous_archive_s3_source_id,
+        continuous_archive_pinned_at: external_service
+            .continuous_archive_pinned_at
+            .map(|pinned_at| pinned_at.to_rfc3339()),
+        readiness: None,
+    })
+}
+
+/// The service row `id` an import inserted, if its registration was
+/// committed after all.
+async fn imported_registration<C: sea_orm::ConnectionTrait>(
+    db: &C,
+    id: i32,
+) -> Result<Option<external_services::Model>, sea_orm::DbErr> {
+    external_services::Entity::find_by_id(id).one(db).await
+}
+
 #[cfg(test)]
 mod tests {
+    /// A registration whose COMMIT reply was lost is recovered only as the
+    /// row this import inserted. When the transaction rolled back and another
+    /// import registered the same name and container meanwhile, that row is
+    /// the other import's: never returned as this one's success.
+    #[tokio::test]
+    async fn a_failed_registration_never_returns_another_imports_row() {
+        use crate::services::test_support::control_plane_manager_with_db;
+        use sea_orm::{ActiveModelTrait, Set};
+        use temps_entities::external_services;
+        use temps_test_utils::{is_container_runtime_unavailable, TestDatabase};
+
+        let test_db = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error) if is_container_runtime_unavailable(&error.to_string()) => {
+                println!("Skipping registration recovery test: {error}");
+                return;
+            }
+            Err(error) => panic!("registration recovery test database setup failed: {error}"),
+        };
+        let manager = control_plane_manager_with_db(test_db.connection_arc());
+        let others = external_services::ActiveModel {
+            name: Set("shop-db".to_string()),
+            service_type: Set("postgres".to_string()),
+            status: Set("running".to_string()),
+            container_name: Set(Some("legacy-db".to_string())),
+            ..Default::default()
+        }
+        .insert(test_db.connection_arc().as_ref())
+        .await
+        .expect("the other import's row");
+        let docker = bollard::Docker::connect_with_http(
+            "http://127.0.0.1:9",
+            1,
+            bollard::API_DEFAULT_VERSION,
+        )
+        .expect("a client that is never dialled");
+        let error = crate::services::ExternalServiceError::DatabaseError {
+            reason: "connection lost during COMMIT".to_string(),
+        };
+
+        for inserted_id in [None, Some(others.id + 1000)] {
+            let recovered = manager
+                .clean_up_failed_registration(
+                    &docker,
+                    "shop-db",
+                    inserted_id,
+                    "legacy-db-id",
+                    "legacy-db",
+                    &error,
+                )
+                .await;
+            assert!(
+                recovered.is_none(),
+                "{inserted_id:?} returned {recovered:?}"
+            );
+        }
+        let recovered = manager
+            .clean_up_failed_registration(
+                &docker,
+                "shop-db",
+                Some(others.id),
+                "legacy-db-id",
+                "legacy-db",
+                &error,
+            )
+            .await;
+        assert_eq!(
+            recovered.map(|row| row.id),
+            Some(others.id),
+            "its own row is"
+        );
+    }
+
     use crate::externalsvc::{AvailableContainer, ServiceType};
     #[cfg(feature = "docker-tests")]
     use crate::services::test_support::*;

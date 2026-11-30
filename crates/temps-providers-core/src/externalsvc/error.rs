@@ -309,7 +309,8 @@ impl From<&EngineError> for Problem {
                 ManagedS3Error::Admin { .. }
                 | ManagedS3Error::NotReady { .. }
                 | ManagedS3Error::Docker { .. }
-                | ManagedS3Error::Mirror { .. },
+                | ManagedS3Error::Mirror { .. }
+                | ManagedS3Error::AddressUnconfirmed { .. },
             ) => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Managed Storage Operation Failed",
@@ -460,6 +461,17 @@ mod tests {
                 service: "orders".into(),
                 operation: "list".into(),
                 reason: "timed out".into(),
+            })),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert_eq!(
+            status(EngineError::from(ManagedS3Error::AddressUnconfirmed {
+                service: "orders".into(),
+                operation: "client for the service".into(),
+                source: super::super::confirmed_dial::ConfirmedAddressError::NotOnNetwork {
+                    container: "garage-orders".into(),
+                    network: "temps-network".into(),
+                },
             })),
             StatusCode::INTERNAL_SERVER_ERROR
         );
