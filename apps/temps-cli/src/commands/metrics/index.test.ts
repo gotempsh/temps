@@ -148,6 +148,19 @@ describe('metrics query table', () => {
     expect(out).toContain('0.8750')
   })
 
+  test('shows n/a for a quantile the server could not locate, not the mean', async () => {
+    buckets = [{ ...bucket, value: 0.1, quantiles: [] }]
+    await run('query', '-p', PROJECT.slug, '--metric-name', 'http.server.duration', '--aggregation', 'p95')
+    const out = printed.join('\n')
+    expect(out).toContain('n/a')
+  })
+
+  test('shows value for a non-quantile aggregation', async () => {
+    buckets = [{ ...bucket, value: 12.5, quantiles: [] }]
+    await run('query', '-p', PROJECT.slug, '--metric-name', 'http.server.duration', '--aggregation', 'sum')
+    expect(printed.join('\n')).toContain('12.5000')
+  })
+
   test('adds no extra column for the default avg', async () => {
     buckets = [bucket]
     await run('query', '-p', PROJECT.slug, '--metric-name', 'http.server.duration')

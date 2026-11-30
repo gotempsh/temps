@@ -114,6 +114,16 @@ export async function metricsQuery(options: QueryOptions): Promise<void> {
   }
 
   const aggregation = (options.aggregation ?? 'avg').trim() || 'avg'
+  // Quantile forms the server accepts: p95, p99.9, q0.95, quantile:0.95.
+  const isQuantile = /^(p\d|q\.?\d|quantile[:(])/i.test(aggregation)
+  // A histogram whose buckets cannot locate the quantile returns no
+  // `quantiles` entry (and the window mean in `value`): show it as n/a
+  // rather than the mean under a quantile header.
+  const aggregated = (b: MetricBucket): string => {
+    if (!isQuantile) return (b.value ?? 0).toFixed(4)
+    const entry = b.quantiles?.[0]
+    return entry ? entry[1].toFixed(4) : 'n/a'
+  }
   const hasSeries = buckets.some((b) => b.series_key && b.series_key.length > 0)
 
   const columns: TableColumn<MetricBucket>[] = [
@@ -122,7 +132,7 @@ export async function metricsQuery(options: QueryOptions): Promise<void> {
     // The requested aggregation (p95, rate, …) lives in `value`; without this
     // column the table would show only the avg/min/max/count fallbacks.
     ...(aggregation !== 'avg'
-      ? [{ header: aggregation, accessor: (b: MetricBucket) => (b.value ?? 0).toFixed(4), align: 'right' as const }]
+      ? [{ header: aggregation, accessor: aggregated, align: 'right' as const }]
       : []),
     { header: 'Avg', accessor: (b) => b.avg_value.toFixed(4), align: 'right' },
     { header: 'Min', accessor: (b) => b.min_value.toFixed(4), align: 'right' },
