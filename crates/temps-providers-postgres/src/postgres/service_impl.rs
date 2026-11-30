@@ -533,6 +533,11 @@ impl ExternalService for PostgresService {
             .await?;
 
         let need_create = containers.is_empty();
+        // An environment override change whose replacement container failed
+        // and was rolled back: the original is started so the database stays
+        // up, then this is returned so the update reports that the change
+        // did not apply instead of claiming success.
+        let mut env_rollback_failure: Option<EngineError> = None;
         if let Some(container) = containers.first() {
             // Inspect the existing CMD. If it disagrees with what we'd emit
             // now, force a recreate by stopping + removing the old container
@@ -577,18 +582,33 @@ impl ExternalService for PostgresService {
                 Some(desired) => self.container_server_tls_differs(container, desired).await,
                 None => false,
             };
-            let drift = archive_drift || preload_drift || init_drift || tls_drift;
+            // Operator environment overrides changed since the container was
+            // created (an update stores them, then restarts the service).
+            let env_drift = match existing_config.as_ref() {
+                Some(config) => {
+                    crate::env_overrides::container_drift(
+                        &self.docker,
+                        &container_name,
+                        &config.env_overrides,
+                    )
+                    .await
+                }
+                None => None,
+            };
+            let drift =
+                archive_drift || preload_drift || init_drift || tls_drift || env_drift.is_some();
             if drift {
                 info!(
                     "Container {} has config drift (archive_mode drift={}, \
                      shared_preload_libraries drift={}, init process drift={}, \
-                     server TLS drift={}, desired archive_mode={}). Recreating to \
-                     apply correct config.",
+                     server TLS drift={}, environment drift={}, desired archive_mode={}). \
+                     Recreating to apply correct config.",
                     container_name,
                     archive_drift,
                     preload_drift,
                     init_drift,
                     tls_drift,
+                    env_drift.as_deref().unwrap_or("none"),
                     desired_enable_archiving
                 );
                 // Without a hydrated config there is nothing to rebuild the
@@ -622,6 +642,12 @@ impl ExternalService for PostgresService {
                             // returned: the original may still be set aside
                             // or a replacement that failed verification may
                             // hold its name, and that needs an operator.
+                            env_rollback_failure = env_change_not_applied(
+                                &self.name,
+                                &container_name,
+                                &e,
+                                env_drift.is_some(),
+                            );
                             warn!(
                                 service = %self.name,
                                 container = %container_name,
@@ -699,7 +725,10 @@ impl ExternalService for PostgresService {
             .await?;
         self.repair_walg_env_on_start(&container_name).await;
 
-        Ok(())
+        match env_rollback_failure {
+            Some(failure) => Err(failure),
+            None => Ok(()),
+        }
     }
 
     /// Hydrate `self.config` from `service_config` (mirroring `init()`, but
@@ -1496,6 +1525,10 @@ impl ExternalService for PostgresService {
                 }
             }
         }
+        crate::env_overrides::insert_string_parameter(
+            &mut parameters,
+            &source_config.env_overrides,
+        );
 
         let connection_info = format!(
             "postgres://{}:***@{}:{}/{}",
@@ -1608,6 +1641,10 @@ impl ExternalService for PostgresService {
                     }
                 }
             }
+            crate::env_overrides::insert_string_parameter(
+                &mut parameters,
+                &source_config.env_overrides,
+            );
 
             let connection_info = format!(
                 "postgres://{}:***@{}:{}/{}",
@@ -1637,6 +1674,26 @@ impl ExternalService for PostgresService {
             .await?;
             Ok(None)
         }
+    }
+}
+
+/// The failure to report after starting the original container when an
+/// environment override change could not be applied: the guard refused to
+/// replace the container, or the replacement failed and was rolled back.
+/// Either way the original runs unchanged and the caller learns why. `None`
+/// when no environment change was involved (other drift is repaired on a
+/// best-effort basis, as before) or the error is not a guard outcome.
+pub(crate) fn env_change_not_applied(
+    service_name: &str,
+    container_name: &str,
+    error: &EngineError,
+    env_drift: bool,
+) -> Option<EngineError> {
+    match error {
+        EngineError::RecreateGuard(guard) if env_drift => Some(
+            crate::externalsvc::env_overrides_not_applied(service_name, container_name, guard),
+        ),
+        _ => None,
     }
 }
 

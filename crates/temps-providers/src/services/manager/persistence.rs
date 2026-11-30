@@ -15,6 +15,23 @@ use std::collections::HashMap;
 use temps_entities::{external_services, service_members};
 
 impl ExternalServiceManager {
+    /// A service's parameters as the encrypted JSON its `config` column
+    /// stores.
+    pub(super) fn encrypt_parameters(
+        &self,
+        parameters: &HashMap<String, serde_json::Value>,
+    ) -> Result<String, ExternalServiceError> {
+        let config_json =
+            serde_json::to_string(parameters).map_err(|e| ExternalServiceError::InternalError {
+                reason: format!("Failed to serialize config to JSON: {}", e),
+            })?;
+        self.encryption_service
+            .encrypt_string(&config_json)
+            .map_err(|e| ExternalServiceError::InternalError {
+                reason: format!("Failed to encrypt config: {}", e),
+            })
+    }
+
     /// Refuse a change that recreates `service`'s local container with
     /// `parameters` when the new container would not see the data the
     /// current one uses. Read-only; a no-op when there is no container yet,
@@ -563,18 +580,7 @@ impl ExternalServiceManager {
         }
 
         // Serialize updated config to JSON and encrypt
-        let config_json = serde_json::to_string(&current_params).map_err(|e| {
-            ExternalServiceError::InternalError {
-                reason: format!("Failed to serialize config to JSON: {}", e),
-            }
-        })?;
-
-        let encrypted_config = self
-            .encryption_service
-            .encrypt_string(&config_json)
-            .map_err(|e| ExternalServiceError::InternalError {
-                reason: format!("Failed to encrypt config: {}", e),
-            })?;
+        let encrypted_config = self.encrypt_parameters(&current_params)?;
 
         // Update service config
         let service = self.get_service(service_id).await?;

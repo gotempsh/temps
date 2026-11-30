@@ -319,7 +319,7 @@ impl ExternalServiceManager {
             _ => *service_type,
         };
 
-        let (image, container_port, env, volume_path, command) = match backend_service_type {
+        let (image, container_port, mut env, volume_path, command) = match backend_service_type {
             ServiceType::Mariadb => {
                 let image = parameters
                     .get("docker_image")
@@ -514,6 +514,14 @@ impl ExternalServiceManager {
                 (image, 9000u16, env, "/data".to_string(), Some(cmd))
             }
         };
+
+        // Operator environment overrides, validated against the engine's
+        // policy when stored (so they never name a variable set above) and
+        // flattened to a JSON string like `resources`.
+        let overrides = parameters
+            .get(crate::env_overrides::ENV_OVERRIDES_PARAMETER)
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok());
+        env.extend(crate::env_overrides::stored_overrides(overrides.as_ref()));
 
         let host_port: u16 = parameters
             .get("port")

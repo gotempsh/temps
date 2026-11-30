@@ -141,6 +141,23 @@ pub enum EngineError {
     #[error(transparent)]
     RecreateGuard(Box<RecreateGuardError>),
 
+    /// Changed environment overrides could not be applied to an existing
+    /// container: the recreate guard refused or rolled the replacement back,
+    /// or the image could not be pulled before anything was touched. The
+    /// original container was started unchanged. Final: a caller never
+    /// retries it by re-initialising, which would attempt the same
+    /// replacement again.
+    #[error(
+        "Environment overrides were not applied to container '{container}' of service \
+         '{service}': {reason}. The original container was started unchanged; remove the \
+         overrides or resolve the cause, then restart the service"
+    )]
+    EnvOverridesNotApplied {
+        service: String,
+        container: String,
+        reason: String,
+    },
+
     #[error(transparent)]
     RestoreCancelled(#[from] RestoreCancelled),
 
@@ -278,6 +295,9 @@ impl From<&EngineError> for Problem {
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Container Replacement Failed",
             ),
+            EngineError::EnvOverridesNotApplied { .. } => {
+                (StatusCode::CONFLICT, "Environment Overrides Not Applied")
+            }
             EngineError::StagedRestoreStillRunning(_) => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Staged Restore Still Running",

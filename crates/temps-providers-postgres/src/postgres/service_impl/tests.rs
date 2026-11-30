@@ -1450,3 +1450,41 @@ async fn test_restore_pitr_rejects_legacy_backup_without_docker_work() {
 // -----------------------------------------------------------------
 // PostgreSQL recovery target formatting
 // -----------------------------------------------------------------
+
+/// An environment change that could not be applied (replacement rolled
+/// back, or refused to keep the data) is reported after the original is
+/// started; drift that does not involve the environment is not.
+#[test]
+fn env_change_not_applied_is_reported_after_starting_the_original() {
+    use crate::externalsvc::recreate_guard::{ManagedEngine, RecreateGuardError};
+    let rolled_back = EngineError::from(RecreateGuardError::ReplacementFailed {
+        engine: ManagedEngine::Postgres,
+        service: "orders".to_string(),
+        container: "postgres-orders".to_string(),
+        operation: "applying configuration drift on start".to_string(),
+        reason: "container exited".to_string(),
+        rollback: "; the original was restored".to_string(),
+        original_in_place: true,
+    });
+    let refused = EngineError::from(RecreateGuardError::DataInContainerLayer {
+        engine: ManagedEngine::Postgres,
+        service: "orders".to_string(),
+        container: "postgres-orders".to_string(),
+        operation: "applying configuration drift on start".to_string(),
+        data_dir: "/var/lib/postgresql/data".to_string(),
+    });
+
+    let failure = env_change_not_applied("orders", "postgres-orders", &rolled_back, true)
+        .expect("a rolled-back environment change is reported");
+    let message = failure.to_string();
+    assert!(message.contains("postgres-orders"), "{message}");
+    assert!(message.contains("not applied"), "{message}");
+    assert!(message.contains("container exited"), "{message}");
+
+    let refusal = env_change_not_applied("orders", "postgres-orders", &refused, true)
+        .expect("a refused environment change is reported");
+    assert!(refusal.to_string().contains("refused"), "{refusal}");
+
+    assert!(env_change_not_applied("orders", "postgres-orders", &rolled_back, false).is_none());
+    assert!(env_change_not_applied("orders", "postgres-orders", &refused, false).is_none());
+}

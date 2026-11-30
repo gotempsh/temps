@@ -217,6 +217,11 @@ impl ExternalServiceManager {
 
         // Auto-generate missing optional parameters
         let mut parameters = request.parameters.clone();
+        Self::normalize_env_overrides_for_creation(
+            &strategy_key,
+            &request.topology,
+            &mut parameters,
+        )?;
         strategy
             .auto_generate_missing(&mut parameters)
             .map_err(|reason| ExternalServiceError::InternalError { reason })?;
@@ -228,18 +233,7 @@ impl ExternalServiceManager {
         }
 
         // Serialize parameters to JSON and encrypt
-        let config_json = serde_json::to_string(&parameters).map_err(|e| {
-            ExternalServiceError::InternalError {
-                reason: format!("Failed to serialize config to JSON: {}", e),
-            }
-        })?;
-
-        let encrypted_config = self
-            .encryption_service
-            .encrypt_string(&config_json)
-            .map_err(|e| ExternalServiceError::InternalError {
-                reason: format!("Failed to encrypt config: {}", e),
-            })?;
+        let encrypted_config = self.encrypt_parameters(&parameters)?;
 
         let topology = request.topology.clone();
         let topology_for_txn = topology.clone();
@@ -814,18 +808,7 @@ impl ExternalServiceManager {
             })?;
 
         // Update the service configuration in the database with the new Docker image
-        let config_json = serde_json::to_string(&new_parameters).map_err(|e| {
-            ExternalServiceError::InternalError {
-                reason: format!("Failed to serialize config to JSON: {}", e),
-            }
-        })?;
-
-        let encrypted_config = self
-            .encryption_service
-            .encrypt_string(&config_json)
-            .map_err(|e| ExternalServiceError::InternalError {
-                reason: format!("Failed to encrypt config: {}", e),
-            })?;
+        let encrypted_config = self.encrypt_parameters(&new_parameters)?;
 
         // Update service config in database: `running`, or `starting` until
         // the readiness gate confirms the new image can serve a real request.
@@ -877,6 +860,11 @@ impl ExternalServiceManager {
             !(Self::is_sensitive_parameter(name)
                 && value.as_str().is_some_and(|value| value == "***"))
         });
+        // Environment overrides follow their own per-type policy and merge
+        // semantics (see `env_overrides::merge_update`; `***` on a secret
+        // keeps it), so they are taken out before the read-only and
+        // updateable-keys checks below.
+        let env_update = update_params.remove(crate::env_overrides::ENV_OVERRIDES_PARAMETER);
         // A client doing read-modify-write sends back every parameter it
         // read, read-only ones included. Sending a read-only value unchanged
         // is not an attempt to change it, so it is dropped here instead of
@@ -918,6 +906,16 @@ impl ExternalServiceManager {
                 service_id,
                 reason,
             })?;
+        if let Some(env_update) = env_update {
+            Self::apply_env_overrides_update(
+                service_id,
+                &strategy_key,
+                &service.topology,
+                service.node_id,
+                &mut existing_params,
+                &env_update,
+            )?;
+        }
         // A new image means a new container. Refuse before saving anything
         // or stopping the service when that container would not see the
         // current one's data (#1415).
@@ -940,18 +938,7 @@ impl ExternalServiceManager {
         }
 
         // Serialize and encrypt the merged parameters
-        let config_json = serde_json::to_string(&existing_params).map_err(|e| {
-            ExternalServiceError::InternalError {
-                reason: format!("Failed to serialize config to JSON: {}", e),
-            }
-        })?;
-
-        let encrypted_config = self
-            .encryption_service
-            .encrypt_string(&config_json)
-            .map_err(|e| ExternalServiceError::InternalError {
-                reason: format!("Failed to encrypt config: {}", e),
-            })?;
+        let encrypted_config = self.encrypt_parameters(&existing_params)?;
 
         // Fail fast on a taken name, before anything is stopped. This is a
         // short transaction that is rolled back before any Docker work: the

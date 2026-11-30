@@ -18,7 +18,7 @@ use bollard::Docker;
 use futures::StreamExt;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::RwLock;
@@ -505,6 +505,25 @@ pub struct MariaDbInputConfig {
     #[serde(default, deserialize_with = "deserialize_optional_non_empty")]
     #[schemars(skip)]
     pub container_name: Option<String>,
+
+    /// Extra container environment variables, e.g.
+    /// `{"MALLOC_ARENA_MAX": "2"}`. Variables Temps manages are refused:
+    /// `MARIADB_*` and `MYSQL_*` (credentials, initialization, client
+    /// settings), `TZ` (pinned to UTC for point-in-time recovery), loader and
+    /// proxy settings, backup storage (`AWS_*`, `WALG_*`) and `TEMPS_*`.
+    /// Values of secret-like names (passwords, tokens, keys) are write-only.
+    /// Applied by recreating the container, data kept, when the service is
+    /// updated.
+    #[serde(default)]
+    #[schemars(
+        with = "Option<BTreeMap<String, String>>",
+        example = mariadb_env_example()
+    )]
+    pub env: Option<serde_json::Value>,
+}
+
+fn mariadb_env_example() -> BTreeMap<&'static str, &'static str> {
+    BTreeMap::from([("MALLOC_ARENA_MAX", "2")])
 }
 
 /// Internal runtime configuration for MariaDB service.
@@ -525,6 +544,30 @@ pub struct MariaDbConfig {
     pub size_profile: MariaDbSizeProfile,
     #[serde(default)]
     pub binlog_archive_interval: BinlogArchiveInterval,
+    /// Operator environment overrides (the `env` parameter), validated
+    /// against [`crate::env_overrides::MARIADB_ENV_POLICY`] when stored.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env_overrides: BTreeMap<String, String>,
+}
+
+/// Environment of a MariaDB container: what Temps sets, then the operator's
+/// overrides (which never name a variable Temps sets: the policy refuses
+/// `MARIADB_*`, `MYSQL_*` and `TZ`).
+fn mariadb_container_env(config: &MariaDbConfig) -> Vec<String> {
+    let mut env = vec![
+        format!("MARIADB_ROOT_PASSWORD={}", config.root_password),
+        format!("MARIADB_DATABASE={}", config.database),
+        format!("MARIADB_USER={}", config.username),
+        format!("MARIADB_PASSWORD={}", config.password),
+        "MARIADB_AUTO_UPGRADE=1".to_string(),
+        // Pin the server timezone to UTC so binlog event timestamps — and
+        // therefore PITR `mysqlbinlog --stop-datetime` targets — are
+        // unambiguous. RecoveryTarget::Time is UTC; without this the
+        // recovery target could be misinterpreted in the host's local TZ.
+        "TZ=UTC".to_string(),
+    ];
+    crate::env_overrides::apply_to_container_env(&mut env, &config.env_overrides);
+    env
 }
 
 impl From<MariaDbInputConfig> for MariaDbConfig {
@@ -544,6 +587,7 @@ impl From<MariaDbInputConfig> for MariaDbConfig {
             container_name: input.container_name,
             size_profile: input.size_profile,
             binlog_archive_interval: input.binlog_archive_interval,
+            env_overrides: crate::env_overrides::stored_overrides(input.env.as_ref()),
         }
     }
 }
@@ -677,6 +721,26 @@ pub struct MariaDbService {
 }
 
 impl MariaDbService {
+    /// Load the stored configuration, side-effect free, so `start()` can
+    /// reconcile changed environment overrides. Only when nothing is loaded
+    /// yet and `init` has stored the port and passwords, which the parser would
+    /// otherwise generate; otherwise `start()` starts the container as is.
+    async fn load_stored_config(&self, service_config: &ServiceConfig) -> Result<()> {
+        let loaded = self.config.read().await.is_some();
+        if !loaded
+            && super::has_stored_values(
+                &service_config.parameters,
+                &["port", "password", "root_password"],
+            )
+        {
+            let limits = ServiceResourceLimits::from_parameters(&service_config.parameters);
+            let config = self.get_mariadb_config(service_config.clone())?;
+            *self.config.write().await = Some(config);
+            *self.resource_limits.write().await = limits;
+        }
+        Ok(())
+    }
+
     pub fn new(name: String, docker: Arc<Docker>) -> Self {
         Self {
             name,
@@ -1067,31 +1131,61 @@ impl MariaDbService {
                 .await
                 .or_else(|| existing.image.clone())
                 .unwrap_or_default();
-            if existing_image == config.docker_image {
+            let same_image = existing_image == config.docker_image;
+            if same_image {
+                // Same image: only changed environment overrides call for a
+                // new container. Never for an imported, operator-owned one.
+                let drift = match config.container_name {
+                    Some(_) => None,
+                    None => {
+                        crate::env_overrides::container_drift(
+                            docker,
+                            &container_name,
+                            &config.env_overrides,
+                        )
+                        .await
+                    }
+                };
+                let Some(drift) = drift else {
+                    info!(
+                        "Container {} already exists with same image",
+                        container_name
+                    );
+                    return Ok(());
+                };
                 info!(
-                    "Container {} already exists with same image",
-                    container_name
+                    "Container {} has environment drift ({}), recreating it",
+                    container_name, drift
                 );
-                return Ok(());
+            } else {
+                info!(
+                    "Container {} already exists with different image (current: {}, requested: {}), recreating it",
+                    container_name, existing_image, config.docker_image
+                );
             }
-
-            info!(
-                "Container {} already exists with different image (current: {}, requested: {}), recreating it",
-                container_name, existing_image, config.docker_image
-            );
-            super::recreate_guard::recreate_preserving_data(
+            let result = super::recreate_guard::recreate_preserving_data(
                 super::recreate_guard::RecreateRequest {
                     docker,
                     engine: super::recreate_guard::ManagedEngine::MariaDb,
                     service_name: &self.name,
                     container_name: &container_name,
                     replacement: self.replacement_storage(),
-                    operation: "changing its image",
+                    operation: if same_image {
+                        "applying its environment overrides"
+                    } else {
+                        "changing its image"
+                    },
                 },
                 || self.create_fresh_container(docker, config, resource_limits),
             )
-            .await?;
-            return Ok(());
+            .await
+            .map(|_| ())
+            .map_err(EngineError::from);
+            return if same_image {
+                super::keep_original_when_untouched(result, &self.name, &container_name)
+            } else {
+                result
+            };
         }
 
         self.create_fresh_container(docker, config, resource_limits)
@@ -1127,20 +1221,10 @@ impl MariaDbService {
         let container_labels = HashMap::from([
             (service_label_key, "mariadb".to_string()),
             (name_label_key, self.name.clone()),
+            crate::env_overrides::container_label(&config.env_overrides),
         ]);
 
-        let env_vars = vec![
-            format!("MARIADB_ROOT_PASSWORD={}", config.root_password),
-            format!("MARIADB_DATABASE={}", config.database),
-            format!("MARIADB_USER={}", config.username),
-            format!("MARIADB_PASSWORD={}", config.password),
-            "MARIADB_AUTO_UPGRADE=1".to_string(),
-            // Pin the server timezone to UTC so binlog event timestamps — and
-            // therefore PITR `mysqlbinlog --stop-datetime` targets — are
-            // unambiguous. RecoveryTarget::Time is UTC; without this the
-            // recovery target could be misinterpreted in the host's local TZ.
-            "TZ=UTC".to_string(),
-        ];
+        let env_vars = mariadb_container_env(config);
 
         let volume_name = format!("mariadb_data_{}", self.name);
         docker
@@ -3684,6 +3768,7 @@ impl MariaDbService {
                 }
             }
         }
+        crate::env_overrides::insert_string_parameter(&mut parameters, &config.env_overrides);
         let connection_info = format!(
             "mysql://{}:***@{}:{}/{}",
             config.username, config.host, config.port, config.database
@@ -3874,6 +3959,7 @@ impl MariaDbService {
                     // picks up a new cadence live; the derived
                     // binlog_expire_logs_seconds takes effect on next recreate.
                     "binlog_archive_interval" => true,
+                    "env" => true,
                     "size_profile" => false,
                     "host" | "database" | "username" | "password" | "root_password" => false,
                     _ => false,
@@ -4080,6 +4166,11 @@ impl ExternalService for MariaDbService {
         Self::parameter_schema()
     }
 
+    async fn start_with_config(&self, service_config: ServiceConfig) -> Result<()> {
+        self.load_stored_config(&service_config).await?;
+        self.start().await
+    }
+
     async fn start(&self) -> Result<()> {
         let existing_config = self.config.read().await.as_ref().cloned();
         let container_name = existing_config
@@ -4114,25 +4205,78 @@ impl ExternalService for MariaDbService {
             self.create_container(&self.docker, &config, &limits)
                 .await?;
         } else {
-            let container = &containers[0];
-            let is_running = matches!(
-                container.state,
-                Some(bollard::models::ContainerSummaryStateEnum::RUNNING)
-            );
-
-            if !is_running {
-                self.docker
-                    .start_container(
-                        &container_name,
-                        None::<bollard::query_parameters::StartContainerOptions>,
+            // Overrides saved since the container was created take a new
+            // container, through the data-preserving guard. Never for an
+            // imported, operator-owned container.
+            let mut deferred_failure = None;
+            let managed_config = existing_config
+                .as_ref()
+                .filter(|config| config.container_name.is_none());
+            if let Some(config) = managed_config {
+                if let Some(drift) = crate::env_overrides::container_drift(
+                    &self.docker,
+                    &container_name,
+                    &config.env_overrides,
+                )
+                .await
+                {
+                    info!(
+                        "Container {} has environment drift ({}), recreating it",
+                        container_name, drift
+                    );
+                    let limits = self.resource_limits.read().await.clone();
+                    let result = super::recreate_guard::recreate_preserving_data(
+                        super::recreate_guard::RecreateRequest {
+                            docker: &self.docker,
+                            engine: super::recreate_guard::ManagedEngine::MariaDb,
+                            service_name: &self.name,
+                            container_name: &container_name,
+                            replacement: self.replacement_storage(),
+                            operation: "applying its environment overrides",
+                        },
+                        || self.create_fresh_container(&self.docker, config, &limits),
                     )
                     .await
-                    .map_err(|e| {
-                        EngineError::failed(
-                            &self.name,
-                            format!("Failed to start MariaDB container: {}", e),
-                        )
-                    })?;
+                    .map(|_| ())
+                    .map_err(EngineError::from);
+                    match super::env_recreate_on_start(result, &self.name, &container_name)? {
+                        super::EnvRecreateOnStart::Recreated => {
+                            self.wait_for_container_health(&self.docker, &container_name)
+                                .await?;
+                            return Ok(());
+                        }
+                        super::EnvRecreateOnStart::StartOriginalThenFail(error) => {
+                            deferred_failure = Some(error);
+                        }
+                    }
+                }
+            }
+
+            // Listed before the guard ran; a rollback can leave the original
+            // running, which Docker answers with 304.
+            match self
+                .docker
+                .start_container(
+                    &container_name,
+                    None::<bollard::query_parameters::StartContainerOptions>,
+                )
+                .await
+            {
+                Ok(()) => {}
+                Err(bollard::errors::Error::DockerResponseServerError {
+                    status_code: 304, ..
+                }) => {}
+                Err(e) => {
+                    return Err(EngineError::failed(
+                        &self.name,
+                        format!("Failed to start MariaDB container: {}", e),
+                    ));
+                }
+            }
+            if let Some(error) = deferred_failure {
+                self.wait_for_container_health(&self.docker, &container_name)
+                    .await?;
+                return Err(error);
             }
         }
 
@@ -5010,6 +5154,7 @@ mod tests {
             container_name: None,
             size_profile: MariaDbSizeProfile::Standard,
             binlog_archive_interval: BinlogArchiveInterval::Min15,
+            env: None,
         });
 
         assert_eq!(config.size_profile, MariaDbSizeProfile::Standard);
@@ -5939,6 +6084,7 @@ mod tests {
             container_name: None,
             size_profile: MariaDbSizeProfile::default(),
             binlog_archive_interval: BinlogArchiveInterval::default(),
+            env: None,
         };
 
         let config: MariaDbConfig = input.into();
@@ -5979,6 +6125,7 @@ mod tests {
             container_name: None,
             size_profile: MariaDbSizeProfile::default(),
             binlog_archive_interval: BinlogArchiveInterval::default(),
+            env: None,
         };
 
         let config: MariaDbConfig = input.into();
@@ -6079,6 +6226,7 @@ mod tests {
             container_name: None,
             size_profile: MariaDbSizeProfile::Small,
             binlog_archive_interval: BinlogArchiveInterval::Min5,
+            env_overrides: BTreeMap::new(),
         };
 
         let error = service
@@ -6088,6 +6236,35 @@ mod tests {
         let message = error.to_string();
         assert!(message.contains("Refusing to execute MariaDB image"));
         assert!(message.contains("must be immutable"));
+    }
+
+    /// A service restored from one with overrides keeps them: the result's
+    /// string parameters carry them as the JSON-encoded `env` parameter.
+    #[test]
+    fn new_service_result_keeps_env_overrides() {
+        let mut config = MariaDbConfig {
+            host: "localhost".into(),
+            port: "3306".into(),
+            database: "app".into(),
+            username: "app".into(),
+            password: "secretpass".into(),
+            root_password: "rootpass1".into(),
+            docker_image: MARIADB_IMAGE_REFERENCE_EXAMPLE.into(),
+            container_name: None,
+            size_profile: MariaDbSizeProfile::Small,
+            binlog_archive_interval: BinlogArchiveInterval::Min5,
+            env_overrides: BTreeMap::new(),
+        };
+        let without = MariaDbService::new_service_result(&config).expect("result");
+        assert!(!without.parameters.contains_key("env"));
+
+        config.env_overrides = BTreeMap::from([("TZ".to_string(), "UTC".to_string())]);
+        let with = MariaDbService::new_service_result(&config).expect("result");
+        let stored = serde_json::Value::String(with.parameters["env"].clone());
+        assert_eq!(
+            crate::env_overrides::stored_overrides(Some(&stored)),
+            config.env_overrides
+        );
     }
 
     #[test]
@@ -6511,5 +6688,61 @@ mod tests {
             serde_json::json!(MARIADB_DEFAULT_IMAGE),
             "docker_image's advertised schema default must match the runtime fallback"
         );
+    }
+}
+
+#[cfg(test)]
+mod start_config_tests {
+    use super::*;
+
+    fn service() -> MariaDbService {
+        MariaDbService::new(
+            "app".to_string(),
+            Arc::new(
+                bollard::Docker::connect_with_http(
+                    "http://127.0.0.1:1",
+                    1,
+                    bollard::API_DEFAULT_VERSION,
+                )
+                .expect("docker client"),
+            ),
+        )
+    }
+
+    fn config(parameters: serde_json::Value) -> ServiceConfig {
+        ServiceConfig {
+            name: "app".to_string(),
+            service_type: ServiceType::Mariadb,
+            version: None,
+            parameters,
+        }
+    }
+
+    /// Start loads the stored configuration, overrides included, without
+    /// touching Docker (this client has no daemon behind it).
+    #[tokio::test]
+    async fn start_loads_the_stored_configuration_with_its_overrides() {
+        let service = service();
+        service
+            .load_stored_config(&config(serde_json::json!({ "port": "3307", "database": "app", "username": "app", "password": "storedpass1", "root_password": "storedroot1", "docker_image": MARIADB_IMAGE_REFERENCE_EXAMPLE, "env": { "TZ": "UTC" } })))
+            .await
+            .expect("stored configuration loads");
+        let loaded = service.config.read().await.clone().expect("loaded");
+        assert_eq!(
+            loaded.env_overrides,
+            std::collections::BTreeMap::from([("TZ".to_string(), "UTC".to_string())])
+        );
+    }
+
+    /// Without the values init stores, nothing is loaded: the parser would
+    /// generate them, and a container rebuilt from those would not match.
+    #[tokio::test]
+    async fn start_loads_nothing_without_the_stored_values() {
+        let service = service();
+        service
+            .load_stored_config(&config(serde_json::json!({ "port": "3307", "password": "storedpass1", "env": { "TZ": "UTC" } })))
+            .await
+            .expect("nothing to load is not an error");
+        assert!(service.config.read().await.is_none());
     }
 }

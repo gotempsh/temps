@@ -5048,6 +5048,7 @@ Create a new external service
 | `-t, --type <type>` | Service type (postgres, mongodb, redis, s3) | - | No |
 | `-n, --name <name>` | Service name | - | No |
 | `-s, --set <key=value>` | Set a parameter (repeatable) | `` | No |
+| `-e, --env <KEY=VALUE>` | Container environment override (repeatable, e.g. TZ=Europe/Madrid). Variables Temps manages (credentials, ports, data paths, proxies, TEMPS_*) are refused with the reason | `` | No |
 | `--backend <backend>` | S3 storage engine: rustfs (default) or garage (s3/blob only) | - | No |
 | `--bucket <name>` | Bucket to create (repeatable, s3/blob only; the first is S3_BUCKET) | `` | No |
 | `--node <id>` | Worker node to run the service on (default: the control plane) | - | No |
@@ -5146,6 +5147,9 @@ Update a service
 | `--id <id>` | Service ID | - | Yes |
 | `-n, --name <name>` | Docker image name (e.g., postgres:18-alpine) | - | No |
 | `-s, --set <key=value>` | Set a parameter (repeatable) | `` | No |
+| `-e, --env <KEY=VALUE>` | Set a container environment override (repeatable, e.g. TZ=Europe/Madrid). Recreates the container; data is kept | `` | No |
+| `--unset-env <KEY>` | Remove a container environment override (repeatable) | `` | No |
+| `--clear-env` | Remove every container environment override | - | No |
 
 ### `services upgrade`
 

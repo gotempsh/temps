@@ -575,7 +575,22 @@ impl ExternalServiceManager {
                 };
                 service_instance.force_recreate(service_config).await
             } else {
-                service_instance.start().await
+                // With the stored configuration loaded, so changed
+                // environment overrides are reconciled on start.
+                let service_config = ServiceConfig {
+                    name: service.name.clone(),
+                    service_type: service_type_enum,
+                    version: service.version.clone(),
+                    parameters: serde_json::to_value(&parameters).map_err(|e| {
+                        ExternalServiceError::InternalError {
+                            reason: format!(
+                                "Failed to serialize parameters of service {}: {}",
+                                service_id, e
+                            ),
+                        }
+                    })?,
+                };
+                service_instance.start_with_config(service_config).await
             };
             match start_result {
                 Ok(()) => {}
@@ -719,11 +734,30 @@ impl ExternalServiceManager {
     /// through `initialize_service`: it stops the container that holds the
     /// name and recreates it again, which is exactly what the guard just
     /// refused or failed to complete safely.
+    ///
+    /// Environment overrides that could not be applied are final too: the
+    /// original container was started unchanged, and re-initialising would
+    /// only attempt the same replacement again and report success.
     fn guard_failure_for_start(
         service_id: i32,
         name: &str,
         error: &EngineError,
     ) -> Option<ExternalServiceError> {
+        if let EngineError::EnvOverridesNotApplied {
+            service,
+            container,
+            reason,
+        } = error
+        {
+            return Some(ExternalServiceError::Engine {
+                service_id: Some(service_id),
+                source: Box::new(EngineError::EnvOverridesNotApplied {
+                    service: service.clone(),
+                    container: container.clone(),
+                    reason: reason.clone(),
+                }),
+            });
+        }
         let EngineError::RecreateGuard(guard) = error else {
             return None;
         };
@@ -1027,6 +1061,24 @@ mod tests {
             ),
             "{failure:?}"
         );
+    }
+
+    /// Overrides that could not be applied leave the original running; the
+    /// start reports it (409) instead of re-initialising, which would try
+    /// the same replacement again and then report success.
+    #[test]
+    fn unapplied_environment_overrides_are_final_on_start() {
+        let error = EngineError::EnvOverridesNotApplied {
+            service: "cache".to_string(),
+            container: "redis-cache".to_string(),
+            reason: "image redis:8 could not be pulled".to_string(),
+        };
+        let failure = ExternalServiceManager::guard_failure_for_start(7, "cache", &error)
+            .expect("unapplied overrides are final");
+        let problem =
+            crate::handlers::handlers::external_service_problem(&failure, "generic".to_string());
+        assert_eq!(problem.status_code, axum::http::StatusCode::CONFLICT);
+        assert!(failure.to_string().contains("redis-cache"), "{failure}");
     }
 
     #[test]

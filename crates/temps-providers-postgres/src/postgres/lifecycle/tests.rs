@@ -50,6 +50,7 @@ fn imported_restore_clone_uses_only_its_new_managed_container() {
         container_name: Some("operator-owned-imported-workload".to_string()),
         server_tls_mode: Default::default(),
         server_tls_material: None,
+        env_overrides: std::collections::BTreeMap::new(),
     };
     let clone = source.clone().for_managed_clone();
     let service = PostgresService::new(
@@ -526,6 +527,7 @@ fn test_upgrade_version_check() {
         container_name: None,
         server_tls_mode: Default::default(),
         server_tls_material: None,
+        env: None,
     };
 
     let downgrade_config = PostgresInputConfig {
@@ -540,6 +542,7 @@ fn test_upgrade_version_check() {
         container_name: None,
         server_tls_mode: Default::default(),
         server_tls_material: None,
+        env: None,
     };
 
     let old_version =
@@ -573,6 +576,7 @@ fn test_postgres_v17_to_v18_upgrade_config() {
         container_name: None,
         server_tls_mode: Default::default(),
         server_tls_material: None,
+        env: None,
     };
 
     let v18_config = PostgresInputConfig {
@@ -587,6 +591,7 @@ fn test_postgres_v17_to_v18_upgrade_config() {
         container_name: None,
         server_tls_mode: Default::default(),
         server_tls_material: None,
+        env: None,
     };
 
     // Convert to runtime configs
@@ -908,6 +913,7 @@ mod recreate_guard_docker {
             container_name: None,
             server_tls_mode: Default::default(),
             server_tls_material: None,
+            env_overrides: std::collections::BTreeMap::new(),
         }
     }
 
@@ -1336,6 +1342,7 @@ mod server_tls {
             container_name: None,
             server_tls_mode: Some(mode),
             server_tls_material: material,
+            env_overrides: std::collections::BTreeMap::new(),
         }
     }
 
@@ -1826,4 +1833,67 @@ async fn test_available_tls_accepts_verified_tls_and_plaintext() {
 
     let _ = service.remove().await;
     result.expect("available-mode TLS round trip");
+}
+
+mod env_override_tests {
+    use super::*;
+
+    fn config_with_overrides(overrides: &[(&str, &str)]) -> PostgresConfig {
+        let input: PostgresInputConfig = serde_json::from_value(serde_json::json!({
+            "database": "app",
+            "username": "app",
+            "password": "pw",
+            "port": "5432",
+            "env": overrides
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), serde_json::json!(v)))
+                .collect::<serde_json::Map<_, _>>(),
+        }))
+        .expect("valid input");
+        PostgresConfig::from(input)
+    }
+
+    #[test]
+    fn env_parameter_reaches_the_container_after_temps_variables() {
+        let config = config_with_overrides(&[("TZ", "Europe/Madrid"), ("MALLOC_ARENA_MAX", "2")]);
+        let env = postgres_container_env(&config, "/var/lib/postgresql/data");
+        assert_eq!(
+            env,
+            vec![
+                "POSTGRES_USER=app",
+                "POSTGRES_PASSWORD=pw",
+                "POSTGRES_DB=app",
+                "PGDATA=/var/lib/postgresql/data",
+                "POSTGRES_HOST_AUTH_METHOD=md5",
+                "MALLOC_ARENA_MAX=2",
+                "TZ=Europe/Madrid",
+            ]
+        );
+    }
+
+    #[test]
+    fn container_without_overrides_keeps_its_environment() {
+        let config = config_with_overrides(&[]);
+        assert!(config.env_overrides.is_empty());
+        assert_eq!(postgres_container_env(&config, "/d").len(), 5);
+    }
+
+    #[test]
+    fn parameter_schema_exposes_an_editable_env_object() {
+        let schema = PostgresService::parameter_schema().expect("schema");
+        let env = &schema["properties"]["env"];
+        assert!(
+            env["type"]
+                .as_array()
+                .is_some_and(|t| t.contains(&serde_json::json!("object"))),
+            "{env}"
+        );
+        assert_eq!(env["x-editable"], serde_json::json!(true));
+        // The console builds its placeholder from the first example.
+        assert_eq!(env["examples"][0]["TZ"], serde_json::json!("Europe/Madrid"));
+        assert!(env["description"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("PG*"));
+    }
 }

@@ -121,6 +121,19 @@ pub struct PostgresInputConfig {
     #[serde(default, rename = "server_tls_material")]
     #[schemars(skip)]
     pub server_tls_material: Option<ServerTlsMaterial>,
+
+    /// Extra container environment variables, e.g. `{"TZ": "Europe/Madrid"}`.
+    /// Variables Temps manages are refused: `POSTGRES_*` and libpq's `PG*`
+    /// (credentials, authentication, data directory), loader and proxy
+    /// settings, backup storage (`AWS_*`, `WALG_*`) and `TEMPS_*`. Values of
+    /// secret-like names (passwords, tokens, keys) are write-only. Applied
+    /// by recreating the container, data kept, when the service is updated.
+    #[serde(default)]
+    #[schemars(
+        with = "Option<std::collections::BTreeMap<String, String>>",
+        example = crate::env_overrides::schema_example()
+    )]
+    pub env: Option<serde_json::Value>,
 }
 
 /// Internal runtime configuration for PostgreSQL service
@@ -149,6 +162,10 @@ pub struct PostgresConfig {
     /// the key can never be written back into stored parameters.
     #[serde(default, skip_serializing)]
     pub server_tls_material: Option<ServerTlsMaterial>,
+    /// Operator environment overrides (the `env` parameter), validated
+    /// against [`crate::env_overrides::POSTGRES_ENV_POLICY`] when stored.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub env_overrides: std::collections::BTreeMap<String, String>,
 }
 
 impl PostgresConfig {
@@ -212,6 +229,7 @@ impl From<PostgresInputConfig> for PostgresConfig {
             container_name: input.container_name,
             server_tls_mode: input.server_tls_mode,
             server_tls_material: input.server_tls_material,
+            env_overrides: crate::env_overrides::stored_overrides(input.env.as_ref()),
         }
     }
 }
@@ -565,6 +583,7 @@ impl PostgresService {
                     "max_connections" => true, // Max connections can be adjusted
                     "ssl_mode" => true,        // SSL mode can be changed
                     "docker_image" => true,    // Docker image can be upgraded
+                    "env" => true,             // Environment overrides can be changed
                     _ => false,
                 };
 
@@ -769,6 +788,7 @@ mod tests {
             container_name: None,
             server_tls_mode: None,
             server_tls_material: None,
+            env: None,
         };
 
         let runtime_config: PostgresConfig = config.into();
@@ -798,6 +818,7 @@ mod tests {
             container_name: None,
             server_tls_mode: None,
             server_tls_material: None,
+            env: None,
         };
 
         let runtime_config: PostgresConfig = config.into();
