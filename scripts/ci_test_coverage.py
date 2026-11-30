@@ -28,6 +28,13 @@ It fails when:
   - a selection names a package or binary that does not exist, or selects
     nothing, so a renamed crate cannot silently empty a group.
 
+Selected is not the same as run on every pull request. Only the required unit
+groups of rust-tests.yml run there unasked; its other groups are a suite a pull
+request runs when it carries a label (`ci-integration` or `ci-full`), and that
+`main` and the merge queue always run. The check prints how many binaries only
+that suite selects, and `--on-request` lists them, so the number cannot grow
+unseen.
+
 `--archive-filterset ARCHIVE [--also FILTERSET]` prints the filterset the test
 build packs that archive with: every binary a group reading it can select.
 
@@ -285,11 +292,17 @@ class Selection:
     archive: str = "default"
     # `cargo test -- --ignored`, or `nextest --run-ignored only`.
     ignored: bool = False
+    # Runs on a pull request only when a label asks for its suite.
+    on_request: bool = False
 
 
 # A test group written as a job's `env` instead of a matrix entry: the required
 # unit groups are separate jobs, so that skipping one still reports its check.
+# They are the groups every pull request runs. Everything else rust-tests.yml
+# selects (its matrix groups and its inline runs) belongs to the suite a pull
+# request runs only with one of these labels.
 JOB_ENV_GROUP = "NEXTEST_GROUP"
+ON_REQUEST_LABELS = ("ci-integration", "ci-full")
 JOB_ENV_KEYS = {"NEXTEST_FILTER": "filter", "NEXTEST_ARCHIVE": "archive"}
 
 
@@ -320,7 +333,7 @@ def _matrix_entries(text: str) -> list[dict[str, str]]:
             keys = {"filter": "filter", "archive": "archive"}
             continue
         if stripped.startswith(f"{JOB_ENV_GROUP}:"):
-            current = {"group": stripped.split(":", 1)[1].strip()}
+            current = {"group": stripped.split(":", 1)[1].strip(), "job": "true"}
             entries.append(current)
             # The other keys are this line's siblings, not its children.
             item_indent = indent - 1
@@ -418,14 +431,22 @@ def selections(root: Path) -> list[Selection]:
     for group in groups:
         if "filter" not in group:
             raise CoverageError(f"group {group['group']} in {workflow} has no filter")
-        found.append(Selection(group["group"], Filterset(group["filter"]), group.get("archive", "default")))
+        found.append(
+            Selection(
+                group["group"],
+                Filterset(group["filter"]),
+                group.get("archive", "default"),
+                on_request="job" not in group,
+            )
+        )
     for source in sorted((root / WORKFLOWS_DIR).glob("*.yml")):
         text = source.read_text(encoding="utf-8")
         # The docker-tests archive only holds temps-providers and temps-backup,
         # the only crates selected this way with that archive.
         for filterset, ignored in _inline_nextest_runs(text):
             archive = "docker-tests" if "test-binaries-docker-tests" in text and "temps-backup" in filterset else "default"
-            found.append(Selection(f"{source.stem}: {filterset}", Filterset(filterset), archive, ignored))
+            on_request = source.name == RUST_TESTS_WORKFLOW.name
+            found.append(Selection(f"{source.stem}: {filterset}", Filterset(filterset), archive, ignored, on_request))
         for filterset, ignored in _cargo_test_runs(text):
             found.append(Selection(f"{source.stem}: {filterset}", Filterset(filterset), "default", ignored))
     return found
@@ -595,6 +616,34 @@ def check(root: Path, metadata: dict | None = None) -> list[str]:
     return problems
 
 
+def on_request(root: Path, metadata: dict | None = None) -> tuple[dict[str, list[str]], int]:
+    """The binaries a pull request runs only with a label, and how many binaries there are.
+
+    Maps each such binary to the groups that select it. A binary a required
+    unit group may select is not one of them, nor is one that only another
+    workflow runs: those have triggers of their own.
+    """
+    metadata = metadata if metadata is not None else load_metadata(root)
+    binaries = binaries_from_metadata(metadata)
+    all_selections = selections(root)
+    found: dict[str, list[str]] = {}
+    for binary in binaries:
+        picking = [selection for selection in all_selections if may_select(selection, binary)]
+        if picking and all(selection.on_request for selection in picking):
+            found[binary.binary_id] = sorted(selection.name for selection in picking)
+    return found, len(binaries)
+
+
+def format_on_request(found: dict[str, list[str]], total: int) -> str:
+    labels = " or ".join(f"`{label}`" for label in ON_REQUEST_LABELS)
+    lines = [
+        f"{len(found)} of {total} test binaries run on a pull request only with the {labels} label, "
+        "and on every push to main:"
+    ]
+    lines += [f"  {binary_id}  ({', '.join(groups)})" for binary_id, groups in sorted(found.items())]
+    return "\n".join(lines)
+
+
 # ---------------------------------------------------------------------------
 # --measure: per test, from `cargo nextest list`
 # ---------------------------------------------------------------------------
@@ -684,6 +733,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--docker-tests-list", type=Path, help="the same list built with the docker-tests features")
     parser.add_argument("--verbose", action="store_true", help="with --measure, name each test that is not run")
     parser.add_argument(
+        "--on-request",
+        action="store_true",
+        help="list the binaries a pull request runs only with a label",
+    )
+    parser.add_argument(
         "--archive-filterset",
         metavar="ARCHIVE",
         help="print a filterset for the binaries the groups reading this archive can run",
@@ -706,6 +760,12 @@ def main(argv: list[str] | None = None) -> int:
             print(format_measure(measure(selections(args.root), lists), args.verbose))
             return 0
         metadata = json.loads(args.metadata.read_text(encoding="utf-8")) if args.metadata else None
+        if metadata is None:
+            metadata = load_metadata(args.root)
+        labelled, total = on_request(args.root, metadata)
+        if args.on_request:
+            print(format_on_request(labelled, total))
+            return 0
         problems = check(args.root, metadata)
     except CoverageError as error:
         print(f"ci_test_coverage: {error}", file=sys.stderr)
@@ -715,6 +775,7 @@ def main(argv: list[str] | None = None) -> int:
     if problems:
         return 1
     print("ci_test_coverage: every test binary is run by a CI group or allow-listed with a reason.")
+    print(f"ci_test_coverage: {format_on_request(labelled, total).splitlines()[0][:-1]} (--on-request lists them).")
     return 0
 
 

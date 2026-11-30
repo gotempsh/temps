@@ -1,0 +1,74 @@
+# SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
+name: CI Labels
+
+# Starts the suites a label asks for, without a new push.
+#
+# Rust Tests runs the integration, E2E and scenario suites on a pull request
+# only when it carries one of the labels below (the note on labels in
+# rust-tests.yml says which label runs what, and CONTRIBUTING.md tells
+# contributors). It reads the labels each time a run starts, so a label added
+# later needs the run started again: that is all this workflow does, through
+# .github/scripts/ci-label-rerun.py.
+#
+# Why a workflow of its own (one more runner, for a few seconds, each time one
+# of these labels is added):
+#   - Rust Tests must not listen for label events. Any label would start a run
+#     there that cancels the one in progress, and a run started by a label
+#     reports every check again, skipped ones as passing.
+#   - Re-running a workflow needs `actions: write`, which no test job should
+#     hold.
+# Any other label skips the job below without taking a runner, and removing a
+# label triggers nothing.
+#
+# Only people with triage rights can add a label. A pull request from a fork
+# gets a read-only token whatever is written here, so the job fails with the
+# manual route: "Re-run all jobs" on the Rust Tests run reads the label too.
+#
+# The base branches are the ones Rust Tests runs for, and must stay so (a test
+# compares the two). A branch can be the head of two pull requests with
+# different bases; Rust Tests runs for one of them only, and a label on the
+# other must not restart that run.
+on:
+  pull_request:
+    types: [labeled]
+    branches: [main]
+
+permissions: {}
+
+# One at a time per pull request: two labels added together must not both
+# restart the same run.
+concurrency:
+  group: ci-labels-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  rerun:
+    name: Run the suites a label asks for
+    # Keep in step with SUITE_LABELS in classify-ci-changes.py (a test does).
+    if: contains(fromJSON('["ci-full", "ci-integration", "ci-e2e", "ci-scenarios"]'), github.event.label.name)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      # Cancel and re-run the pull request's Rust Tests run.
+      actions: write
+      contents: read
+      # Read the pull request's current head.
+      pull-requests: read
+    steps:
+      - name: Checkout the script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+          sparse-checkout-cone-mode: false
+
+      - name: Re-run Rust Tests with the label
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LABEL: ${{ github.event.label.name }}
+          PULL_REQUEST: ${{ github.event.pull_request.number }}
+        run: |
+          python3 .github/scripts/ci-label-rerun.py \
+            --pull-request "$PULL_REQUEST" --label "$LABEL"
