@@ -3548,7 +3548,7 @@ impl OtelStorage for ClickHouseOtelStorage {
         // when its bucket overlaps the start.
         let start = query.start_time;
         let mut fold = histogram_window::CumulativeWindows::new(
-            scan_from,
+            start,
             |s: &histogram_window::CumulativeSnapshot<Vec<String>>| {
                 histogram_window::snapshot_in_range(s.timestamp, start)
             },

@@ -75,10 +75,11 @@ pub(crate) fn snapshot_in_range(timestamp: DateTime<Utc>, start: Option<DateTime
 /// (at most `max_keys` windows), never by the number of snapshots scanned.
 ///
 /// - A series' first snapshot has no earlier one to subtract. Its whole count
-///   belongs to its bucket only when the series started inside that bucket
-///   (or, for a producer that reports no start time, when the query had no
-///   lower bound, `scan_from == None`). Otherwise it is only the baseline of
-///   the next window.
+///   belongs to its bucket only when the series started inside the part of
+///   that bucket the query returns: at or after both the bucket start and
+///   `query_start` (or, for a producer that reports no start time, when the
+///   query had no lower bound). Otherwise it is only the baseline of the
+///   next window.
 /// - `keep` decides which snapshots produce a window (those read before the
 ///   query start are only baselines); every snapshot is still a baseline.
 /// - Windows are ranked by `(bucket, group)`. Past `max_keys`, a better key
@@ -89,7 +90,7 @@ pub(crate) fn snapshot_in_range(timestamp: DateTime<Utc>, start: Option<DateTime
 /// Windowed summaries carry no min/max: a cumulative point's min/max cover the
 /// series' whole lifetime, not the window.
 pub(crate) struct CumulativeWindows<G, F> {
-    scan_from: Option<DateTime<Utc>>,
+    query_start: Option<DateTime<Utc>>,
     keep: F,
     max_keys: usize,
     prev: Option<CumulativeSnapshot<G>>,
@@ -103,9 +104,9 @@ where
     G: Clone + Eq + Hash + Ord,
     F: Fn(&CumulativeSnapshot<G>) -> bool,
 {
-    pub(crate) fn new(scan_from: Option<DateTime<Utc>>, keep: F, max_keys: usize) -> Self {
+    pub(crate) fn new(query_start: Option<DateTime<Utc>>, keep: F, max_keys: usize) -> Self {
         Self {
-            scan_from,
+            query_start,
             keep,
             max_keys: max_keys.max(1),
             prev: None,
@@ -122,7 +123,7 @@ where
             .take()
             .filter(|p| p.series == snapshot.series && p.bucket < snapshot.bucket);
         if (self.keep)(&snapshot) {
-            if let Some(increase) = window_increase(prev.as_ref(), &snapshot, self.scan_from) {
+            if let Some(increase) = window_increase(prev.as_ref(), &snapshot, self.query_start) {
                 self.add(snapshot.bucket, snapshot.group.clone(), increase);
             }
         }
@@ -160,7 +161,7 @@ where
 #[cfg(test)]
 pub(crate) fn window_cumulative<G, F>(
     mut snapshots: Vec<CumulativeSnapshot<G>>,
-    scan_from: Option<DateTime<Utc>>,
+    query_start: Option<DateTime<Utc>>,
     keep: F,
 ) -> HashMap<(DateTime<Utc>, G), HistogramSummary>
 where
@@ -168,7 +169,7 @@ where
     F: Fn(&CumulativeSnapshot<G>) -> bool,
 {
     snapshots.sort_by(|a, b| a.series.cmp(&b.series).then(a.bucket.cmp(&b.bucket)));
-    let mut windows = CumulativeWindows::new(scan_from, keep, usize::MAX);
+    let mut windows = CumulativeWindows::new(query_start, keep, usize::MAX);
     for snapshot in snapshots {
         windows.push(snapshot);
     }
@@ -180,7 +181,7 @@ where
 fn window_increase<G>(
     prev: Option<&CumulativeSnapshot<G>>,
     cur: &CumulativeSnapshot<G>,
-    scan_from: Option<DateTime<Utc>>,
+    query_start: Option<DateTime<Utc>>,
 ) -> Option<HistogramSummary> {
     let whole = || HistogramSummary {
         count: cur.count,
@@ -194,8 +195,11 @@ fn window_increase<G>(
     };
     let Some(prev) = prev else {
         let started_in_bucket = match cur.start_time {
-            Some(started) => started >= cur.bucket,
-            None => scan_from.is_none(),
+            Some(started) => {
+                let returned_from = query_start.map_or(cur.bucket, |q| q.max(cur.bucket));
+                started >= returned_from
+            }
+            None => query_start.is_none(),
         };
         return started_in_bucket.then(whole);
     };
@@ -501,9 +505,9 @@ mod tests {
 
     fn windows(
         snapshots: Vec<CumulativeSnapshot<String>>,
-        scan_from: Option<DateTime<Utc>>,
+        query_start: Option<DateTime<Utc>>,
     ) -> Vec<(DateTime<Utc>, Vec<u64>)> {
-        let mut out: Vec<_> = window_cumulative(snapshots, scan_from, |_| true)
+        let mut out: Vec<_> = window_cumulative(snapshots, query_start, |_| true)
             .into_iter()
             .map(|((bucket, _), s)| (bucket, s.bucket_counts))
             .collect();
@@ -570,6 +574,23 @@ mod tests {
         assert_eq!(
             windows(vec![first, next], Some(at(0))),
             vec![(at(15), vec![30, 0, 0, 0])]
+        );
+    }
+
+    #[test]
+    fn a_first_snapshot_counts_only_from_an_unaligned_query_start() {
+        // Query from 12 (bucket 10 holds the start). A series that started at
+        // 11 has observations from before 12 in its first snapshot: baseline
+        // only. One that started at 13 counts whole.
+        let first = |series: &str, started| {
+            let mut s = snap(series, 10, [5, 0, 0, 0]);
+            s.start_time = Some(at(started));
+            s
+        };
+        assert!(windows(vec![first("a", 11)], Some(at(12))).is_empty());
+        assert_eq!(
+            windows(vec![first("b", 13)], Some(at(12))),
+            vec![(at(10), vec![5, 0, 0, 0])]
         );
     }
 

@@ -1151,7 +1151,7 @@ impl TimescaleDbStorage {
         // A snapshot taken before the query start is only a baseline, even
         // when its bucket overlaps the start.
         let mut fold = CumulativeWindows::new(
-            scan_from,
+            start,
             |s: &CumulativeSnapshot<String>| snapshot_in_range(s.timestamp, start),
             usize::try_from(limit).unwrap_or(usize::MAX),
         );
