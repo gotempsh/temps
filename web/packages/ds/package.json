@@ -33,7 +33,7 @@
     "sonner": "^2.0.8"
   },
   "devDependencies": {
-    "@types/react": "19.3.0",
+    "@types/react": "19.3.3",
     "@types/react-dom": "^19.3.0",
     "lucide-react": "^1.77.0",
     "react": "^19.3.1",
