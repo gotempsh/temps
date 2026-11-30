@@ -1240,6 +1240,105 @@ async fn query_metrics_delta_histograms_with_different_bounds_are_all_counted() 
     assert_eq!(limited[0].count, 8);
 }
 
+/// A DELTA histogram without a sum reports a mean inside its buckets, a
+/// pre-start snapshot is the baseline of the start bucket, and the row limit
+/// keeps one group whole across temporalities (see the TimescaleDB twins).
+#[tokio::test]
+async fn query_metrics_missing_sums_pre_start_baselines_and_limited_groups() {
+    let Some((storage, _container)) = setup().await else {
+        return; // Docker unavailable — skip gracefully.
+    };
+    let t0 = ch_window_origin();
+    let started = t0 - Duration::hours(1);
+    let query = |project_id: i32, from: i64, to: i64, aggregation| MetricQuery {
+        project_id,
+        metric_name: Some("http.server.duration".into()),
+        start_time: Some(t0 + Duration::minutes(from)),
+        end_time: Some(t0 + Duration::minutes(to)),
+        bucket_interval: Some("5 minutes".into()),
+        aggregation,
+        ..Default::default()
+    };
+
+    // Missing delta sum: two observations in (-20, -10], mean -15.
+    let mut no_sum = ch_cumulative_snapshot(7011, t0, t0 + Duration::minutes(1), [0; 4], &[]);
+    no_sum.temporality = Some(AggregationTemporality::Delta);
+    no_sum.histogram_count = Some(2);
+    no_sum.histogram_sum = None;
+    no_sum.histogram_bounds = Some(vec![-20.0, -10.0]);
+    no_sum.histogram_bucket_counts = Some(vec![0, 2, 0]);
+    no_sum.value = None;
+    storage.store_metrics(vec![no_sum]).await.expect("store");
+    let b = storage
+        .query_metrics(query(7011, 0, 5, MetricAggregation::Avg))
+        .await
+        .expect("avg query");
+    assert_eq!(b.len(), 1, "{b:?}");
+    assert_eq!((b[0].count, b[0].avg_value), (2, -15.0));
+
+    // Pre-start baseline: 90 at 4, 100 at 6, 110 at 9; query from 7.
+    let snap = |minutes: i64, fast: u64| {
+        ch_cumulative_snapshot(
+            7012,
+            started,
+            t0 + Duration::minutes(minutes),
+            [fast, 0, 0, 0],
+            &[],
+        )
+    };
+    storage
+        .store_metrics(vec![snap(4, 90), snap(6, 100), snap(9, 110)])
+        .await
+        .expect("store");
+    let got: Vec<_> = storage
+        .query_metrics(query(7012, 7, 15, MetricAggregation::Count))
+        .await
+        .expect("count query")
+        .into_iter()
+        .map(|b| (b.bucket, b.count))
+        .collect();
+    assert_eq!(got, vec![(t0 + Duration::minutes(5), 10)]);
+
+    // Limited groups: "" (no label) and "z", each with both temporalities.
+    let mut points = Vec::new();
+    for attrs in [&[][..], &[("tenant", "z")][..]] {
+        let mut delta =
+            ch_cumulative_snapshot(7013, t0, t0 + Duration::minutes(1), [5, 0, 0, 0], attrs);
+        delta.temporality = Some(AggregationTemporality::Delta);
+        points.push(delta);
+        points.push(ch_cumulative_snapshot(
+            7013,
+            started,
+            t0 - Duration::minutes(1),
+            [10, 0, 0, 0],
+            attrs,
+        ));
+        points.push(ch_cumulative_snapshot(
+            7013,
+            started,
+            t0 + Duration::minutes(2),
+            [17, 0, 0, 0],
+            attrs,
+        ));
+    }
+    storage.store_metrics(points).await.expect("store");
+    let limited = storage
+        .query_metrics(MetricQuery {
+            group_by: vec!["tenant".into()],
+            limit: Some(1),
+            ..query(7013, 0, 5, MetricAggregation::Count)
+        })
+        .await
+        .expect("limited query");
+    assert_eq!(limited.len(), 1, "{limited:?}");
+    // `[""]` orders first; 5 delta + 7 cumulative.
+    assert_eq!(
+        limited[0].series_key,
+        Some(vec![("tenant".to_string(), String::new())])
+    );
+    assert_eq!(limited[0].count, 12);
+}
+
 /// A five-minute-aligned instant two hours back.
 fn ch_window_origin() -> chrono::DateTime<Utc> {
     use chrono::{DurationRound, TimeDelta};

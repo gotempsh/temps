@@ -116,12 +116,16 @@ where
         }
     }
 
-    /// Add the next snapshot, in `(series, bucket)` order.
+    /// Add the next snapshot, in `(series, bucket, timestamp)` order. A
+    /// snapshot taken before the query start may share its bucket with the
+    /// next one (the bucket that holds the start): it is then that bucket's
+    /// baseline, so only what was observed after the start is counted.
     pub(crate) fn push(&mut self, snapshot: CumulativeSnapshot<G>) {
-        let prev = self
-            .prev
-            .take()
-            .filter(|p| p.series == snapshot.series && p.bucket < snapshot.bucket);
+        let prev = self.prev.take().filter(|p| {
+            p.series == snapshot.series
+                && p.bucket <= snapshot.bucket
+                && p.timestamp < snapshot.timestamp
+        });
         if (self.keep)(&snapshot) {
             if let Some(increase) = window_increase(prev.as_ref(), &snapshot, self.query_start) {
                 self.add(snapshot.bucket, snapshot.group.clone(), increase);
@@ -168,7 +172,12 @@ where
     G: Clone + Eq + Hash + Ord,
     F: Fn(&CumulativeSnapshot<G>) -> bool,
 {
-    snapshots.sort_by(|a, b| a.series.cmp(&b.series).then(a.bucket.cmp(&b.bucket)));
+    snapshots.sort_by(|a, b| {
+        a.series
+            .cmp(&b.series)
+            .then(a.bucket.cmp(&b.bucket))
+            .then(a.timestamp.cmp(&b.timestamp))
+    });
     let mut windows = CumulativeWindows::new(query_start, keep, usize::MAX);
     for snapshot in snapshots {
         windows.push(snapshot);
@@ -243,14 +252,16 @@ fn window_increase<G>(
 /// a bounded bucket's midpoint; the overflow bucket's finite lower edge; the
 /// first bucket's midpoint of `[0, upper]` when `upper` is positive (the same
 /// zero lower bound [`histogram_quantile`] assumes), otherwise its upper edge,
-/// since `(-inf, upper]` has no other finite point to use.
-fn estimate_sum(bounds: &[f64], bucket_counts: &[u64]) -> f64 {
+/// since `(-inf, upper]` has no other finite point to use. A histogram with no
+/// bounds has no finite point at all and contributes zero.
+pub(crate) fn estimate_sum(bounds: &[f64], bucket_counts: &[u64]) -> f64 {
     bucket_counts
         .iter()
         .enumerate()
         .map(|(i, count)| {
             let at = match (i.checked_sub(1).and_then(|j| bounds.get(j)), bounds.get(i)) {
-                (Some(lower), Some(upper)) => (lower + upper) / 2.0,
+                // Halved first, so two large finite bounds cannot overflow.
+                (Some(lower), Some(upper)) => lower / 2.0 + upper / 2.0,
                 (None, Some(upper)) if *upper > 0.0 => upper / 2.0,
                 (None, Some(upper)) => *upper,
                 (Some(lower), None) => *lower,
@@ -270,9 +281,9 @@ fn estimate_sum(bounds: &[f64], bucket_counts: &[u64]) -> f64 {
 /// bucket lies inside exactly one bucket of the shared layout, so no
 /// observation is placed outside the range it was recorded in; only
 /// resolution is lost. With no shared bound at all, the result is a single
-/// bucket, and a quantile is unavailable (the caller reports the mean, as for
-/// a histogram recorded without bounds) rather than read from a bucket the
-/// observations may not be in. An empty side adopts the other's layout.
+/// bucket, and a quantile is unavailable ([`histogram_bucket`] leaves
+/// `quantiles` empty) rather than read from a bucket the observations may not
+/// be in. An empty side adopts the other's layout.
 ///
 /// An exact min/max survives only if every non-empty side reported one;
 /// otherwise it is left to the estimate from the combined buckets.
@@ -360,20 +371,21 @@ pub(crate) fn histogram_bucket(
     let (est_min, est_max) = bucket_range(&summary.bounds, &summary.bucket_counts, mean);
     let min_value = summary.min.or(est_min).unwrap_or(0.0);
     let max_value = summary.max.or(est_max).unwrap_or(0.0);
+    // A quantile the buckets cannot locate (no finite bound, e.g. layouts
+    // that share none) is reported as unavailable: `quantiles` stays empty,
+    // and `value`, which the API requires, carries the window mean.
+    let quantile = aggregation.quantile().and_then(|q| {
+        histogram_quantile(q, &summary.bounds, &summary.bucket_counts).map(|v| (q, v))
+    });
     let value = match aggregation {
         MetricAggregation::Sum => summary.sum,
         MetricAggregation::Count => summary.count as f64,
         MetricAggregation::Min => min_value,
         MetricAggregation::Max => max_value,
-        MetricAggregation::Quantile(q) => {
-            histogram_quantile(q, &summary.bounds, &summary.bucket_counts).unwrap_or(avg_value)
-        }
+        MetricAggregation::Quantile(_) => quantile.map_or(avg_value, |(_, v)| v),
         MetricAggregation::Avg | MetricAggregation::RatePerSec => avg_value,
     };
-    let quantiles = match aggregation {
-        MetricAggregation::Quantile(q) => vec![(q, value)],
-        _ => Vec::new(),
-    };
+    let quantiles = quantile.into_iter().collect();
     MetricBucket {
         bucket,
         avg_value,
@@ -735,6 +747,12 @@ mod tests {
         assert_eq!(estimate_sum(&[-10.0, 0.0], &[0, 2, 1]), -10.0 + 0.0);
         // No bounds at all: one bucket with no finite edge.
         assert_eq!(estimate_sum(&[], &[5]), 0.0);
+        // Large finite bounds do not overflow to infinity.
+        let large = estimate_sum(&[1e308, 1.1e308], &[0, 1, 0]);
+        assert!(
+            large.is_finite() && (large / 1.05e308 - 1.0).abs() < 1e-12,
+            "{large}"
+        );
     }
 
     #[test]
@@ -815,6 +833,28 @@ mod tests {
     }
 
     #[test]
+    fn a_pre_start_snapshot_is_the_baseline_of_its_own_bucket() {
+        // Query from 7; bucket 5 holds the start. The series exported 90 at
+        // 4 (bucket 0), 100 at 6 (before the start) and 110 at 9. Only the 10
+        // observed after the start belong to bucket 5.
+        let start = Some(at(7));
+        let point = |bucket, taken, count| {
+            let mut s = snap("a", bucket, [count, 0, 0, 0]);
+            s.timestamp = at(taken);
+            s
+        };
+        let out: Vec<_> = window_cumulative(
+            vec![point(0, 4, 90), point(5, 6, 100), point(5, 9, 110)],
+            Some(at(7)),
+            |s| snapshot_in_range(s.timestamp, start),
+        )
+        .into_iter()
+        .map(|((b, _), s)| (b, s.count))
+        .collect();
+        assert_eq!(out, vec![(at(5), 10)]);
+    }
+
+    #[test]
     fn an_out_of_order_snapshot_is_not_used_as_a_baseline() {
         let mut windows = CumulativeWindows::new(Some(at(-5)), |_| true, usize::MAX);
         windows.push(snap("a", 10, [50, 0, 0, 0]));
@@ -866,6 +906,19 @@ mod tests {
         assert_eq!((a.count, a.bounds.clone()), (100, Vec::<f64>::new()));
         assert_eq!(a.bucket_counts, vec![100]);
         assert_eq!(histogram_quantile(0.95, &a.bounds, &a.bucket_counts), None);
+    }
+
+    #[test]
+    fn a_quantile_the_buckets_cannot_locate_is_reported_unavailable() {
+        let mut merged = histogram_summary(99, &[10.0], vec![0, 99]);
+        merged.sum = 99.0 * 11.0;
+        let mut other = histogram_summary(1, &[1_000_000.0], vec![1, 0]);
+        other.sum = 1_000_000.0;
+        merge_summary(&mut merged, other);
+        let b = histogram_bucket(at(0), None, merged, MetricAggregation::Quantile(0.95));
+        assert!(b.quantiles.is_empty(), "{:?}", b.quantiles);
+        assert_eq!(b.count, 100);
+        assert_eq!(b.value, b.avg_value);
     }
 
     #[test]

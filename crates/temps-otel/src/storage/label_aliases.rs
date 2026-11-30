@@ -13,6 +13,13 @@
 //! label filter through these pairs: the key asked for first, then its
 //! counterpart. `http.route` kept its name and needs no alias.
 //!
+//! Aliasing resolves the key only, never the value. One value change is
+//! known and cannot be undone: under the stable conventions an HTTP method
+//! outside the recognised set is recorded as `_OTHER` in `http.request.method`,
+//! where `http.method` held the method itself (`PROPFIND`). Such points group
+//! and filter as `_OTHER`, separately from legacy points with the original
+//! method, because the original value is not in the stable data.
+//!
 //! Only renames that keep the same value are listed. `http.target` (path and
 //! query) is not `url.path` (path only), and `http.flavor` (`"2.0"`) is not
 //! `network.protocol.version` (`"2"`), so neither pair is aliased.

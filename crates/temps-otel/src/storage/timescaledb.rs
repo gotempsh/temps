@@ -19,8 +19,8 @@ use temps_core::escape::escape_like;
 use tracing::{debug, error, warn};
 
 use super::histogram_window::{
-    histogram_bucket, lookback_start, merge_summary, snapshot_in_range, CumulativeSnapshot,
-    CumulativeWindows,
+    estimate_sum, histogram_bucket, lookback_start, merge_summary, snapshot_in_range,
+    CumulativeSnapshot, CumulativeWindows,
 };
 use super::label_aliases::label_alias;
 use super::{
@@ -979,6 +979,7 @@ impl TimescaleDbStorage {
             let mut conds = vec![
                 "s.bucket = c.bucket".to_string(),
                 "s.bounds_key = c.bounds_key".to_string(),
+                "s.has_sum = c.has_sum".to_string(),
             ];
             for col in &group_cols {
                 conds.push(format!("s.{col} IS NOT DISTINCT FROM c.{col}"));
@@ -1011,6 +1012,7 @@ impl TimescaleDbStorage {
                  SELECT time_bucket(${interval_param}::interval, timestamp) AS bucket, \
                      {gb_select}\
                      {BOUNDS_TEXT_SQL} AS bounds_key, \
+                     (histogram_sum IS NOT NULL) AS has_sum, \
                      histogram_bucket_counts, histogram_count, histogram_sum, \
                      histogram_min, histogram_max \
                  FROM otel_metrics \
@@ -1018,32 +1020,36 @@ impl TimescaleDbStorage {
                    AND COALESCE(temporality, '') <> 'cumulative' \
              ), \
              counts AS ( \
-                 SELECT bucket{gb_csv}, bounds_key, idx, sum(v::numeric)::bigint AS cnt \
+                 SELECT bucket{gb_csv}, bounds_key, has_sum, idx, \
+                     sum(v::numeric)::bigint AS cnt \
                  FROM picked, LATERAL jsonb_array_elements_text(histogram_bucket_counts) \
                      WITH ORDINALITY AS e(v, idx) \
-                 GROUP BY bucket{gb_csv}, bounds_key, idx \
+                 GROUP BY bucket{gb_csv}, bounds_key, has_sum, idx \
              ), \
              counts_arr AS ( \
-                 SELECT bucket{gb_csv}, bounds_key, jsonb_agg(cnt ORDER BY idx) AS hbuckets \
-                 FROM counts GROUP BY bucket{gb_csv}, bounds_key \
+                 SELECT bucket{gb_csv}, bounds_key, has_sum, \
+                     jsonb_agg(cnt ORDER BY idx) AS hbuckets \
+                 FROM counts GROUP BY bucket{gb_csv}, bounds_key, has_sum \
              ), \
              scalars AS ( \
-                 SELECT bucket{gb_csv}, bounds_key, \
+                 SELECT bucket{gb_csv}, bounds_key, has_sum, \
                      sum(histogram_count)::bigint AS hcount, sum(histogram_sum) AS hsum, \
                      min(histogram_min) AS hmin, max(histogram_max) AS hmax, \
                      count(*) FILTER (WHERE histogram_min IS NULL \
                          AND COALESCE(histogram_count, 0) > 0) AS no_min, \
                      count(*) FILTER (WHERE histogram_max IS NULL \
                          AND COALESCE(histogram_count, 0) > 0) AS no_max \
-                 FROM picked GROUP BY bucket{gb_csv}, bounds_key \
+                 FROM picked GROUP BY bucket{gb_csv}, bounds_key, has_sum \
              ) \
              SELECT * FROM ( \
                  SELECT s.bucket AS bucket, {series} AS series_values_json, \
                         s.hcount AS hcount, s.hsum AS hsum, \
                         CASE WHEN s.no_min = 0 THEN s.hmin END AS hmin, \
                         CASE WHEN s.no_max = 0 THEN s.hmax END AS hmax, \
-                        s.bounds_key AS bounds_key, c.hbuckets AS hbuckets, \
-                        dense_rank() OVER (ORDER BY s.bucket, {series}) AS key_rank \
+                        s.bounds_key AS bounds_key, s.has_sum AS has_sum, \
+                        c.hbuckets AS hbuckets, \
+                        dense_rank() OVER (ORDER BY s.bucket, \
+                            ({series})::text COLLATE \"C\") AS key_rank \
                  FROM scalars s JOIN counts_arr c {hist_join} \
              ) ranked \
              WHERE key_rank <= ${limit_param} \
@@ -1090,9 +1096,18 @@ impl TimescaleDbStorage {
             else {
                 continue;
             };
+            // Points that omitted their sum (optional in OTLP) are a row of
+            // their own: their sum is estimated from their buckets instead of
+            // being read as zero.
+            let has_sum = row.try_get::<bool>("", "has_sum").unwrap_or(true);
+            let sum = if has_sum {
+                h.hsum
+            } else {
+                estimate_sum(&bounds, &bucket_counts)
+            };
             let summary = HistogramSummary {
                 count: u64::try_from(h.hcount).unwrap_or(0),
-                sum: h.hsum,
+                sum,
                 min: h.hmin,
                 max: h.hmax,
                 bounds,
@@ -1110,7 +1125,7 @@ impl TimescaleDbStorage {
             }
         }
 
-        // ── CUMULATIVE: latest snapshot per (bucket, series) ─────────
+        // ── CUMULATIVE: latest snapshot per (bucket, series, pre-start) ──
         let scan_from = query
             .start_time
             .map(|start| lookback_start(start, interval_secs));
@@ -1124,26 +1139,37 @@ impl TimescaleDbStorage {
         // memory holds one row and the output windows, however many snapshots
         // the range covers. The bucket arrays are read as text and parsed
         // straight into vectors (no intermediate JSON values).
+        // A snapshot taken before the query start is kept apart from the
+        // latest one of the same bucket (`pre`), so it can be that bucket's
+        // baseline. The start is inlined as an RFC 3339 literal built here.
+        let pre_sql = match query.start_time {
+            Some(start) => format!(
+                "(timestamp < '{}'::timestamptz)",
+                start.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
+            ),
+            None => "false".to_string(),
+        };
         let cumulative_sql = format!(
             "SELECT bucket, series, timestamp, start_time, histogram_count, histogram_sum, \
                     bounds_text, histogram_bucket_counts::text AS counts_text, \
                     {series} AS series_values_json \
              FROM ( \
-                 SELECT DISTINCT ON (bucket, series) * FROM ( \
+                 SELECT DISTINCT ON (bucket, series, pre) * FROM ( \
                      SELECT time_bucket(${interval_param}::interval, timestamp) AS bucket, \
                          {gb_select}\
                          md5(concat_ws('|', metric_name, COALESCE(deployment_id::text, ''), \
                              service_name, attributes::text, \
                              COALESCE(start_time::text, ''))) AS series, \
+                         {pre_sql} AS pre, \
                          start_time, timestamp, histogram_count, histogram_sum, \
                          {BOUNDS_TEXT_SQL} AS bounds_text, histogram_bucket_counts \
                      FROM otel_metrics \
                      WHERE {where_sql} AND {HISTOGRAM_ROW_SQL} \
                        AND temporality = 'cumulative' \
                  ) points \
-                 ORDER BY bucket, series, timestamp DESC \
+                 ORDER BY bucket, series, pre, timestamp DESC \
              ) latest \
-             ORDER BY series ASC, bucket ASC",
+             ORDER BY series ASC, bucket ASC, timestamp ASC",
             gb_select = gb_select(first_group_param),
             series = series_json(""),
         );
@@ -1682,7 +1708,10 @@ impl OtelStorage for TimescaleDbStorage {
                 Some(group_keys.iter().cloned().zip(values).collect())
             };
 
-        let mut buckets: Vec<MetricBucket> = Vec::new();
+        // Each result carries its group key, so the row limit keeps the same
+        // (bucket, group) keys the histogram readers selected: both order
+        // groups by this key's bytes.
+        let mut buckets: Vec<(String, MetricBucket)> = Vec::new();
         for r in scalar_rows {
             let key = (
                 r.bucket.timestamp_millis(),
@@ -1697,33 +1726,32 @@ impl OtelStorage for TimescaleDbStorage {
                 Some(qq) => vec![(qq, agg_value)],
                 None => Vec::new(),
             };
-            buckets.push(MetricBucket {
-                bucket: r.bucket,
-                avg_value: r.avg_value,
-                min_value: r.min_value,
-                max_value: r.max_value,
-                count: r.count,
-                value: agg_value,
-                quantiles,
-                histogram_summary: None,
-                series_key: derive_series_key(&r.series_values_json),
-            });
+            buckets.push((
+                key.1,
+                MetricBucket {
+                    bucket: r.bucket,
+                    avg_value: r.avg_value,
+                    min_value: r.min_value,
+                    max_value: r.max_value,
+                    count: r.count,
+                    value: agg_value,
+                    quantiles,
+                    histogram_summary: None,
+                    series_key: derive_series_key(&r.series_values_json),
+                },
+            ));
         }
-        for (_, (bucket, series_json, summary)) in hist_map {
-            buckets.push(histogram_bucket(
-                bucket,
-                derive_series_key(&series_json),
-                summary,
-                agg,
+        for ((_, group), (bucket, series_json, summary)) in hist_map {
+            buckets.push((
+                group,
+                histogram_bucket(bucket, derive_series_key(&series_json), summary, agg),
             ));
         }
 
-        // Stable order by bucket time (scalar rows already arrived ordered; the
-        // histogram windows are merged in).
-        buckets.sort_by_key(|b| b.bucket);
-        buckets.truncate(limit as usize);
+        buckets.sort_by(|(ga, a), (gb, b)| a.bucket.cmp(&b.bucket).then_with(|| ga.cmp(gb)));
+        buckets.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
 
-        Ok(buckets)
+        Ok(buckets.into_iter().map(|(_, b)| b).collect())
     }
 
     async fn list_metric_names(&self, project_id: i32) -> StorageResult<Vec<String>> {

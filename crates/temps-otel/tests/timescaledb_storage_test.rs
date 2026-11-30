@@ -3722,6 +3722,132 @@ async fn delta_histograms_with_different_bounds_are_all_counted() {
     assert_eq!(limited[0].count, 8);
 }
 
+/// A DELTA histogram point may omit its sum (OTLP recommends it for negative
+/// observations). Its mean is estimated from its buckets, not read as zero.
+#[tokio::test]
+async fn a_delta_histogram_without_a_sum_reports_a_mean_inside_its_buckets() {
+    let Some((_db, storage)) = setup_storage().await else {
+        return;
+    };
+    let project_id = 145;
+    let name = "app.temperature.delta";
+    let origin = window_origin();
+    let mut p = histogram_point(project_id, name);
+    p.timestamp = origin + Duration::minutes(1);
+    p.histogram_count = Some(2);
+    p.histogram_sum = None;
+    p.histogram_min = None;
+    p.histogram_max = None;
+    p.histogram_bounds = Some(vec![-20.0, -10.0]);
+    p.histogram_bucket_counts = Some(vec![0, 2, 0]);
+    storage.store_metrics(vec![p]).await.unwrap();
+
+    let mut query = p95_query(project_id, name, origin, origin + Duration::minutes(5));
+    query.aggregation = MetricAggregation::Avg;
+    let buckets = storage.query_metrics(query).await.unwrap();
+    assert_eq!(buckets.len(), 1, "{buckets:?}");
+    // Both observations are in (-20, -10]: estimated at -15 each.
+    assert_eq!((buckets[0].count, buckets[0].avg_value), (2, -15.0));
+}
+
+/// With an unaligned query start, a snapshot taken before the start in the
+/// bucket that holds it is that bucket's baseline: only what was observed
+/// after it is counted, not everything since the previous bucket.
+#[tokio::test]
+async fn a_pre_start_snapshot_is_the_baseline_of_the_start_bucket() {
+    let Some((_db, storage)) = setup_storage().await else {
+        return;
+    };
+    let project_id = 146;
+    let name = "http.server.duration";
+    let origin = window_origin();
+    let started = origin - Duration::hours(1);
+    let snap = |minutes: i64, fast: u64| {
+        cumulative_snapshot(
+            project_id,
+            name,
+            started,
+            origin + Duration::minutes(minutes),
+            [fast, 0, 0, 0, 0, 0],
+            &[],
+        )
+    };
+    storage
+        .store_metrics(vec![snap(4, 90), snap(6, 100), snap(9, 110)])
+        .await
+        .unwrap();
+
+    let mut query = p95_query(
+        project_id,
+        name,
+        origin + Duration::minutes(7),
+        origin + Duration::minutes(15),
+    );
+    query.aggregation = MetricAggregation::Count;
+    let got: Vec<_> = storage
+        .query_metrics(query)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|b| (b.bucket, b.count))
+        .collect();
+    assert_eq!(got, vec![(origin + Duration::minutes(5), 10)]);
+}
+
+/// The row limit keeps the same (bucket, group) keys in the DELTA query, the
+/// CUMULATIVE fold and the final truncation, so a limited query returns a
+/// group with both of its temporalities rather than half of each of two.
+#[tokio::test]
+async fn the_row_limit_keeps_one_group_whole_across_temporalities() {
+    let Some((_db, storage)) = setup_storage().await else {
+        return;
+    };
+    let project_id = 147;
+    let name = "http.server.duration";
+    let origin = window_origin();
+    let started = origin - Duration::hours(1);
+    let mut points = Vec::new();
+    for attrs in [&[][..], &[("tenant", "z")][..]] {
+        let mut delta = histogram_point(project_id, name);
+        delta.timestamp = origin + Duration::minutes(1);
+        delta.attributes = attrs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        points.push(delta);
+        points.push(cumulative_snapshot(
+            project_id,
+            name,
+            started,
+            origin - Duration::minutes(1),
+            [10, 0, 0, 0, 0, 0],
+            attrs,
+        ));
+        points.push(cumulative_snapshot(
+            project_id,
+            name,
+            started,
+            origin + Duration::minutes(2),
+            [17, 0, 0, 0, 0, 0],
+            attrs,
+        ));
+    }
+    storage.store_metrics(points).await.unwrap();
+
+    let mut query = p95_query(project_id, name, origin, origin + Duration::minutes(5));
+    query.aggregation = MetricAggregation::Count;
+    query.group_by = vec!["tenant".into()];
+    query.limit = Some(1);
+    let buckets = storage.query_metrics(query).await.unwrap();
+    assert_eq!(buckets.len(), 1, "{buckets:?}");
+    // `["z"]` orders before `[null]` byte-wise; 100 delta + 7 cumulative.
+    assert_eq!(
+        buckets[0].series_key,
+        Some(vec![("tenant".to_string(), "z".to_string())])
+    );
+    assert_eq!(buckets[0].count, 107);
+}
+
 /// A cumulative histogram is a running total since the series started, so the
 /// p95 of a 5-minute bucket must come from the observations made *in* that
 /// bucket (latest snapshot minus the one before it), not from the lifetime
