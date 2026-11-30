@@ -292,7 +292,9 @@ jobs:
         run: python3 .github/scripts/test_release_select.py
 
       - name: Test CI change classification
-        run: python3 .github/scripts/test-classify-ci-changes.py
+        run: |
+          python3 .github/scripts/test-classify-ci-changes.py
+          python3 .github/scripts/test-ci-label-rerun.py
 
       - name: Test main binary reuse lookup
         run: python3 .github/scripts/test-find-reusable-binary.py
