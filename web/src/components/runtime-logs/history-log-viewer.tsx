@@ -511,6 +511,10 @@ export default function HistoryLogViewer({
     setOlderExhausted(false)
     setOlderError(undefined)
     setOlderLastPage(undefined)
+    // A continuation still in flight belongs to the previous filters; its
+    // reply is discarded (see handleLoadOlder), so it must not keep the new
+    // search from loading older pages either.
+    setLoadingOlder(false)
   }
 
   const { data: environments } = useQuery({
@@ -801,6 +805,14 @@ export default function HistoryLogViewer({
 
   const handleLoadOlder = useCallback(async () => {
     if (!effectiveNextCursor || loadingOlder) return
+    // The filters this request was made for. If they change before it
+    // returns, the reset above has already cleared the rope, and applying this
+    // reply would restore the previous search's cursor and progress: the next
+    // continuation would then send that cursor with the new filters, which
+    // the server rejects as a different search. Every update below is
+    // dropped when the key no longer matches.
+    const requestKey = filterKey
+    const isCurrent = () => prevFilterKeyRef.current === requestKey
     setLoadingOlder(true)
     setOlderError(undefined)
     try {
@@ -808,6 +820,7 @@ export default function HistoryLogViewer({
         ...searchParams,
         cursor: effectiveNextCursor,
       })
+      if (!isCurrent()) return
       // An empty page is not the end of the window: when the server's search
       // budget runs out before a match it returns no lines *and* a cursor to
       // resume from. Only a missing cursor means the window has been read.
@@ -820,13 +833,14 @@ export default function HistoryLogViewer({
         setOlderExhausted(true)
       }
     } catch (e) {
+      if (!isCurrent()) return
       setOlderError(
         e instanceof Error ? e.message : 'Failed to load older logs'
       )
     } finally {
-      setLoadingOlder(false)
+      if (isCurrent()) setLoadingOlder(false)
     }
-  }, [effectiveNextCursor, loadingOlder, searchParams])
+  }, [effectiveNextCursor, loadingOlder, searchParams, filterKey])
 
   const showingCount = lines.length
   const canLoadOlder = !!effectiveNextCursor && !olderExhausted
