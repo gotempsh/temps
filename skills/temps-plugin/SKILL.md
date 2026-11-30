@@ -104,7 +104,7 @@ record a concrete limitation when that environment is unavailable.
 ## 5. Distribute, list, and maintain plugins
 
 The default workflow, the same for TypeScript and Rust, is **push a version tag → the
-Publish image workflow publishes the image → share the printed `temps plugin add --image`
+Publish image workflow publishes the image → share the printed `plugin add --image`
 line → optional catalog PR**. No npm publication, publisher token, or registry signing key
 is needed. Read [publishing.md](references/publishing.md) for exact metadata and listing
 examples. `plugin publish` was removed; it only prints how a plugin is published.

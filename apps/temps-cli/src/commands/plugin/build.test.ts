@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   TARGETS,
+  hostIsMusl,
   hostPlatform,
   parseConfig,
   type PluginConfig,
@@ -142,11 +143,48 @@ describe("plugin build", () => {
   test("maps this machine to a platform, and says so when it has none", () => {
     expect(hostPlatform("darwin", "arm64")).toBe("darwin-arm64");
     expect(hostPlatform("darwin", "x64")).toBe("darwin-amd64");
-    expect(hostPlatform("linux", "x64")).toBe("linux-amd64-gnu");
-    expect(hostPlatform("linux", "arm64")).toBe("linux-arm64-gnu");
+    expect(hostPlatform("linux", "x64", false)).toBe("linux-amd64-gnu");
+    expect(hostPlatform("linux", "arm64", false)).toBe("linux-arm64-gnu");
     expect(() => hostPlatform("win32", "x64")).toThrow(
       "no target for win32 on x64",
     );
+  });
+
+  // A glibc executable does not start on Alpine: plugin dev could not run
+  // what the default build made there.
+  test("compiles for musl on a machine that runs musl executables", () => {
+    expect(hostPlatform("linux", "x64", true)).toBe("linux-amd64-musl");
+    expect(hostPlatform("linux", "arm64", true)).toBe("linux-arm64-musl");
+    expect(TARGETS[hostPlatform("linux", "x64", true)].target).toBe(
+      "bun-linux-x64-musl-baseline",
+    );
+    // Only Linux has the choice.
+    expect(hostPlatform("darwin", "arm64", true)).toBe("darwin-arm64");
+
+    const machine = (...files: string[]) => (path: string) =>
+      files.includes(path);
+    // Alpine: the musl loader and no glibc one.
+    expect(hostIsMusl("x64", machine("/lib/ld-musl-x86_64.so.1"))).toBe(true);
+    expect(hostIsMusl("arm64", machine("/lib/ld-musl-aarch64.so.1"))).toBe(
+      true,
+    );
+    // A glibc machine, with or without musl installed beside it.
+    expect(hostIsMusl("x64", machine("/lib64/ld-linux-x86-64.so.2"))).toBe(
+      false,
+    );
+    expect(
+      hostIsMusl(
+        "x64",
+        machine("/lib/ld-musl-x86_64.so.1", "/lib64/ld-linux-x86-64.so.2"),
+      ),
+    ).toBe(false);
+    expect(
+      hostIsMusl(
+        "arm64",
+        machine("/lib/ld-musl-aarch64.so.1", "/lib/ld-linux-aarch64.so.1"),
+      ),
+    ).toBe(false);
+    expect(hostIsMusl("x64", machine())).toBe(false);
   });
 
   test("reads what it needs from package.json and nothing about publication", () => {
@@ -161,6 +199,10 @@ describe("plugin build", () => {
     expect(() =>
       parseConfig({ ...config, temps: { ...config.temps, name: "Not Valid" } }),
     ).toThrow("temps.name");
+    for (const name of ["plugins", "pulse-", "-pulse"])
+      expect(() =>
+        parseConfig({ ...config, temps: { ...config.temps, name } }),
+      ).toThrow("temps.name");
     for (const platforms of [[], ["darwin-arm64", "darwin-arm64"], ["plan9"], "all"])
       expect(() =>
         parseConfig({ ...config, temps: { ...config.temps, platforms } }),

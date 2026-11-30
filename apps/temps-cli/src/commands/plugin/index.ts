@@ -12,7 +12,12 @@ import { registerPluginUpdateCommands } from "./updates.js";
 import { registerPluginControlCommands } from "./controls.js";
 import { registerPluginImageCommands } from "./image.js";
 
-export function registerPluginCommands(program: Command) {
+export function registerPluginCommands(
+  program: Command,
+  // Whether the CLI runs on Bun. The `temps` executable installed from npm
+  // runs on Node, where plugin commands are refused or started again on Bun.
+  runtime: { bun: boolean } = { bun: typeof Bun !== "undefined" },
+) {
   const plugin = program
     .command("plugin")
     .description(
@@ -32,7 +37,10 @@ export function registerPluginCommands(program: Command) {
       if (current.name() === "dev") localDev = true;
       current = current.parent;
     }
-    if (typeof Bun === "undefined" && localDev) {
+    // The removed command only says what replaced it, which needs no Bun:
+    // on Node it would otherwise answer "install Bun" and never say so.
+    if (action.name() === "publish" && action.parent === plugin) return;
+    if (!runtime.bun && localDev) {
       const child = spawn("bun", [process.argv[1]!, ...process.argv.slice(2)], {
         stdio: "inherit",
       });
@@ -62,7 +70,7 @@ export function registerPluginCommands(program: Command) {
       }
       process.exit(code);
     }
-    if (typeof Bun === "undefined")
+    if (!runtime.bun)
       throw new PluginProjectError(
         "Plugin commands require Bun. Run bunx --bun @temps-sdk/cli plugin <command>.",
       );
@@ -94,4 +102,4 @@ export function registerPluginCommands(program: Command) {
 
 /** What `temps plugin publish` says now that nothing is published from the CLI. */
 export const PUBLISH_REMOVED =
-  "temps plugin publish was removed: a plugin is no longer published as npm packages. Push a version tag (git tag v1.2.0 && git push origin v1.2.0); the Publish image workflow that temps plugin init writes builds the plugin's image and prints the temps plugin add --image line to share. For a project made before that workflow existed, copy .github/workflows/publish-image.yml, the Dockerfile and .dockerignore from a new temps plugin init project (without .dockerignore the image would carry local files such as .env), and depend on the @temps-sdk/plugin version that project names: older ones cannot run as a service.";
+  "temps plugin publish was removed: a plugin is no longer published as npm packages. Push a version tag (git tag v1.2.0 && git push origin v1.2.0); the Publish image workflow that temps plugin init writes builds the plugin's image and prints the line to share, which adds it: bunx --bun @temps-sdk/cli plugin add --image <image>. For a project made before that workflow existed, copy .github/workflows/publish-image.yml, the Dockerfile and .dockerignore from a new temps plugin init project (without .dockerignore the image would carry local files such as .env), and depend on the @temps-sdk/plugin version that project names: older ones cannot run as a service.";

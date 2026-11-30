@@ -8,12 +8,16 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { Command } from "commander";
 import { registerPluginCommands, PUBLISH_REMOVED } from "./index.js";
-import { pluginName, scaffold } from "./init.js";
+import { FIRST_SERVICE_SDK, pluginName, scaffold } from "./init.js";
 
 const REPOSITORY = resolve(import.meta.dir, "../../../../..");
 const NODE_SDK = join(REPOSITORY, "sdks/node/packages/plugin-sdk");
 const RUST_SDK = join(REPOSITORY, "crates/temps-plugin-sdk");
 const CLI = join(REPOSITORY, "apps/temps-cli");
+
+/** The SDK a new project names: this repository's, once it runs as a service. */
+const namedSdk = (version: string) =>
+  Bun.semver.order(version, FIRST_SERVICE_SDK) < 0 ? FIRST_SERVICE_SDK : version;
 
 async function init(...args: string[]) {
   const command = new Command();
@@ -65,7 +69,12 @@ function expectsThePublishWorkflow(workflow: string) {
   for (const step of actions(workflow))
     expect(step).toMatch(/uses: [a-z0-9-]+\/[a-z0-9-]+@[a-f0-9]{40}( |$)/);
   expect(workflow).toContain("platforms: linux/amd64,linux/arm64");
-  expect(workflow).toContain('echo "temps plugin add --image ${IMAGE}@${DIGEST}"');
+  // The line someone copies starts the CLI with Bun: the `temps` executable
+  // installed from npm runs on Node and refuses plugin commands.
+  expect(workflow).toContain(
+    'echo "bunx --bun @temps-sdk/cli plugin add --image ${IMAGE}@${DIGEST}"',
+  );
+  expect(workflow).not.toContain('echo "temps plugin');
   // What a catalogue listing names: the image by digest and its commit.
   expect(workflow).toContain(
     'echo "\\"image\\": \\"${IMAGE}:${GITHUB_REF_NAME}@${DIGEST}\\","',
@@ -98,7 +107,9 @@ describe("plugin init, TypeScript", () => {
       expect(pkg.temps).not.toHaveProperty("platforms");
       // The SDK the project depends on is the one in this repository.
       const sdk = await Bun.file(join(NODE_SDK, "package.json")).json();
-      expect(pkg.dependencies).toEqual({ "@temps-sdk/plugin": sdk.version });
+      expect(pkg.dependencies).toEqual({
+        "@temps-sdk/plugin": namedSdk(sdk.version),
+      });
 
       const dockerfile = await Bun.file(join(target, "Dockerfile")).text();
       expect(dockerfile).toContain("FROM oven/bun:");
@@ -122,7 +133,12 @@ describe("plugin init, TypeScript", () => {
       const readme = await Bun.file(join(target, "README.md")).text();
       expect(readme).toStartWith("# Route checker\n");
       expect(readme).toContain("plugin dev --exec bun -- run src/index.ts");
-      expect(readme).toContain("temps plugin add --build");
+      expect(readme).toContain("bunx --bun @temps-sdk/cli plugin add --build");
+      expect(readme).toContain(
+        "bunx --bun @temps-sdk/cli plugin add --image ghcr.io/",
+      );
+      // No command in it is one the npm-installed executable refuses.
+      expect(readme).not.toMatch(/^temps plugin/m);
       expect(readme).toContain("registry/route-checker.json");
       expect(await Bun.file(join(target, ".gitignore")).text()).toContain(
         ".temps-plugin/",
@@ -245,6 +261,7 @@ describe("plugin init --rust", () => {
           metadata: { temps: Record<string, unknown> };
         };
         dependencies: Record<string, unknown>;
+        "dev-dependencies": Record<string, unknown>;
       };
       expect(cargo.package.name).toBe("route-checker");
       expect(cargo.package.version).toBe("0.1.0");
@@ -262,7 +279,16 @@ describe("plugin init --rust", () => {
       ) as { package: { version: string } };
       const nodeSdk = await Bun.file(join(NODE_SDK, "package.json")).json();
       expect(sdk.package.version).toBe(nodeSdk.version);
-      expect(cargo.dependencies["temps-plugin-sdk"]).toBe(sdk.package.version);
+      expect(cargo.dependencies["temps-plugin-sdk"]).toBe(
+        namedSdk(sdk.package.version),
+      );
+      // What the source uses: a typed response, and JSON only in its tests.
+      expect(cargo.dependencies.serde).toEqual({
+        version: "1",
+        features: ["derive"],
+      });
+      expect(cargo.dependencies).not.toHaveProperty("serde_json");
+      expect(cargo["dev-dependencies"]).toHaveProperty("serde_json");
 
       const dockerfile = await Bun.file(join(target, "Dockerfile")).text();
       expect(dockerfile).toContain("FROM rust:1-bookworm AS build");
@@ -305,6 +331,10 @@ describe("plugin init --rust", () => {
     expect(source).not.toContain("my-plugin");
     expect(source).not.toContain("temps plugin init");
     expect(source).toContain("temps_plugin_sdk::main!(Plugin);");
+    // The route answers a typed struct, and the manifest declares the page.
+    expect(source).toContain("async fn hello() -> axum::Json<Greeting>");
+    expect(source).not.toContain("serde_json::Value");
+    expect(source).toContain(".ui(UiManifest {");
     // Everything else is the file the workspace compiles against the SDK.
     const changed = source
       .split("\n")
@@ -324,6 +354,22 @@ describe("plugin init --rust", () => {
       expect(await exists(target)).toBe(false);
     });
   });
+
+  test("a name Cargo keeps for its build directories is refused", async () => {
+    await inTemporaryDirectory(async (directory) => {
+      const target = join(directory, "plugin");
+      for (const name of ["build", "deps", "examples", "incremental"]) {
+        await expect(init(target, "--name", name, "--rust")).rejects.toThrow(
+          `"${name}" cannot name a Rust project`,
+        );
+        expect(await exists(target)).toBe(false);
+        // The same name is fine for a TypeScript project.
+        expect(() =>
+          scaffold({ language: "typescript", packageName: name }),
+        ).not.toThrow();
+      }
+    });
+  });
 });
 
 describe("plugin init", () => {
@@ -332,6 +378,51 @@ describe("plugin init", () => {
     expect(pluginName("@your-scope/my.plugin_two")).toBe("my-plugin-two");
     for (const name of ["My Plugin", "", "@scope", "-leading", "a".repeat(65)])
       expect(() => pluginName(name)).toThrow();
+    expect(pluginName("a")).toBe("a");
+    expect(pluginName("a".repeat(64))).toHaveLength(64);
+  });
+
+  // Temps refuses these when the deployed plugin says its name, which is
+  // after the project was written, built and published.
+  test("refuses a name Temps would not add the plugin under", async () => {
+    for (const name of ["plugins", "route-"])
+      expect(() => pluginName(name)).toThrow("inner dashes");
+    // A scoped name is a fine package name whose last part is not.
+    for (const name of ["@your-scope/plugins", "@scope/x_"])
+      expect(() => pluginName(name)).toThrow("cannot be a plugin name");
+    await inTemporaryDirectory(async (directory) => {
+      const target = join(directory, "plugin");
+      for (const language of [[], ["--rust"]]) {
+        await expect(
+          init(target, "--name", "plugins", ...language),
+        ).rejects.toThrow('"plugins" is taken by Temps');
+        expect(await exists(target)).toBe(false);
+      }
+    });
+  });
+
+  // A released SDK older than this only starts on a socket Temps passes it:
+  // its image builds and publishes, then never answers.
+  test("never names an SDK that cannot run as a service", () => {
+    for (const language of ["typescript", "rust"] as const) {
+      const named = (sdkVersion: string) => {
+        const files = scaffold({ language, packageName: "probe", sdkVersion });
+        return language === "rust"
+          ? (
+              Bun.TOML.parse(files["Cargo.toml"]!) as {
+                dependencies: Record<string, unknown>;
+              }
+            ).dependencies["temps-plugin-sdk"]
+          : JSON.parse(files["package.json"]!).dependencies[
+              "@temps-sdk/plugin"
+            ];
+      };
+      expect(named("0.1.0-beta.65")).toBe(FIRST_SERVICE_SDK);
+      expect(named("0.1.0-beta.9")).toBe(FIRST_SERVICE_SDK);
+      expect(named(FIRST_SERVICE_SDK)).toBe(FIRST_SERVICE_SDK);
+      expect(named("0.1.0-beta.70")).toBe("0.1.0-beta.70");
+      expect(named("0.1.0")).toBe("0.1.0");
+    }
   });
 
   test("never overwrites an existing directory", async () => {
@@ -370,7 +461,9 @@ describe("plugin publish", () => {
     }
     expect(requests).toEqual([]);
     expect(PUBLISH_REMOVED).toContain("Push a version tag");
-    expect(PUBLISH_REMOVED).toContain("temps plugin add --image");
+    expect(PUBLISH_REMOVED).toContain(
+      "bunx --bun @temps-sdk/cli plugin add --image",
+    );
     // What an older project needs, so its image carries no local file and
     // starts as a service.
     expect(PUBLISH_REMOVED).toContain(".dockerignore");
@@ -379,5 +472,22 @@ describe("plugin publish", () => {
     const plugin = command.commands.find((c) => c.name() === "plugin")!;
     expect(plugin.helpInformation()).not.toMatch(/^\s+publish\b/m);
     expect(plugin.helpInformation()).toMatch(/^\s+init\b/m);
+  });
+
+  // The `temps` executable installed from npm runs on Node, where plugin
+  // commands answer "run it with Bun". The removed command has to say that it
+  // was removed there too, or its author is sent to install Bun for nothing.
+  test("says so on Node as well, where other plugin commands ask for Bun", async () => {
+    const onNode = () => {
+      const command = new Command();
+      registerPluginCommands(command, { bun: false });
+      return command;
+    };
+    await expect(
+      onNode().parseAsync(["plugin", "publish", "-y"], { from: "user" }),
+    ).rejects.toThrow(PUBLISH_REMOVED);
+    await expect(
+      onNode().parseAsync(["plugin", "build"], { from: "user" }),
+    ).rejects.toThrow("Plugin commands require Bun");
   });
 });

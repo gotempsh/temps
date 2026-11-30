@@ -22,11 +22,28 @@ import {
 
 export type ScaffoldLanguage = "typescript" | "rust";
 
+/**
+ * The first SDK release that runs a plugin as a service. An older one only
+ * starts when Temps passes it a socket, so its image is built and published
+ * and then never answers: a project never names an SDK older than this.
+ */
+export const FIRST_SERVICE_SDK = "0.1.0-beta.66";
+
+/**
+ * How the commands a project prints are written. The `temps` executable
+ * installed from npm runs on Node and refuses plugin commands, so the line
+ * someone copies has to start the CLI with Bun.
+ */
+const CLI = "bunx --bun @temps-sdk/cli";
+
+/** Names Cargo refuses for a binary: its own build directories. */
+const CARGO_RESERVED = ["build", "deps", "examples", "incremental"];
+
 export interface ScaffoldOptions {
   language: ScaffoldLanguage;
   /** The package name: the plugin's name, or a scoped npm name ending in it. */
   packageName: string;
-  /** The SDK version the project depends on. */
+  /** The SDK version the project depends on, when it can run as a service. */
   sdkVersion?: string;
 }
 
@@ -34,14 +51,14 @@ export interface ScaffoldOptions {
 export function pluginName(packageName: string): string {
   if (!validScopedName(packageName) && !validPluginName(packageName))
     throw new PluginProjectError(
-      "Name the plugin with --name: lowercase letters, digits and dashes (my-plugin), or a scoped npm name (@your-scope/my-plugin).",
+      'Name the plugin with --name: lowercase letters, digits and inner dashes (my-plugin), or a scoped npm name (@your-scope/my-plugin). "plugins" is taken by Temps.',
     );
   const name = packageName
     .slice(packageName.indexOf("/") + 1)
     .replace(/[._]/g, "-");
   if (!validPluginName(name))
     throw new PluginProjectError(
-      `"${name}" cannot be a plugin name: use lowercase letters, digits and dashes, 64 characters at most.`,
+      `"${name}" cannot be a plugin name: use lowercase letters, digits and inner dashes, 64 characters at most. "plugins" is taken by Temps.`,
     );
   return name;
 }
@@ -122,7 +139,7 @@ function publishWorkflow(version: string, compiled = false): string {
     '            echo "Add this plugin to a Temps instance:"',
     "            echo",
     "            echo '```'",
-    '            echo "temps plugin add --image ${IMAGE}@${DIGEST}"',
+    `            echo "${CLI} plugin add --image \${IMAGE}@\${DIGEST}"`,
     "            echo '```'",
     "            echo",
     '            echo "A listing in the plugin catalogue names:"',
@@ -173,7 +190,7 @@ function readme(name: string, title: string, language: ScaffoldLanguage) {
       "as a service and adds it as a plugin:",
       "",
       "```sh",
-      "temps plugin add --build",
+      `${CLI} plugin add --build`,
       "```",
       "",
       "A new plugin has no permissions. An administrator grants what it asks for,",
@@ -198,7 +215,7 @@ function readme(name: string, title: string, language: ScaffoldLanguage) {
       "Anyone can add the plugin with the printed line:",
       "",
       "```sh",
-      "temps plugin add --image ghcr.io/<owner>/<repository>@sha256:<digest>",
+      `${CLI} plugin add --image ghcr.io/<owner>/<repository>@sha256:<digest>`,
       "```",
       "",
       "To list it in the catalogue under Settings > Plugins, open a pull request to",
@@ -331,6 +348,10 @@ function rustFiles(
     throw new PluginProjectError(
       `"${name}" cannot name a Rust crate: start the name with a letter.`,
     );
+  if (CARGO_RESERVED.includes(name))
+    throw new PluginProjectError(
+      `"${name}" cannot name a Rust project: Cargo keeps ${CARGO_RESERVED.join(", ")} for its build directories. Choose another name.`,
+    );
   return {
     "Cargo.toml": lines(
       "[package]",
@@ -352,9 +373,10 @@ function rustFiles(
       "",
       "[dependencies]",
       `temps-plugin-sdk = "${sdkVersion}"`,
-      'serde_json = "1"',
+      'serde = { version = "1", features = ["derive"] }',
       "",
       "[dev-dependencies]",
+      'serde_json = "1"',
       'tokio = { version = "1", features = ["macros", "rt"] }',
     ),
     ".gitignore": lines("target/", ".env", ".env.*"),
@@ -393,7 +415,9 @@ function rustFiles(
 export function scaffold(options: ScaffoldOptions): Record<string, string> {
   const name = pluginName(options.packageName);
   const title = titleOf(name);
-  const sdkVersion = options.sdkVersion ?? sdk.version;
+  const built = options.sdkVersion ?? sdk.version;
+  const sdkVersion =
+    Bun.semver.order(built, FIRST_SERVICE_SDK) < 0 ? FIRST_SERVICE_SDK : built;
   return options.language === "rust"
     ? rustFiles(name, title, sdkVersion)
     : typescriptFiles(options.packageName, name, title, sdkVersion);
@@ -402,8 +426,8 @@ export function scaffold(options: ScaffoldOptions): Record<string, string> {
 /** What to run next in a new project, for the closing message. */
 function nextSteps(language: ScaffoldLanguage, name: string): string {
   return language === "rust"
-    ? `cargo build, then temps plugin dev target/debug/${name} to run it here`
-    : "bun install, then temps plugin dev --exec bun -- run src/index.ts to run it here";
+    ? `cargo build, then ${CLI} plugin dev target/debug/${name} to run it here`
+    : `bun install, then ${CLI} plugin dev --exec bun -- run src/index.ts to run it here`;
 }
 
 export function registerPluginInitCommand(plugin: Command) {
@@ -428,7 +452,7 @@ export function registerPluginInitCommand(plugin: Command) {
         await Bun.write(join(path, file), content);
       }
       console.log(
-        `Created ${path}. In that directory: ${nextSteps(language, pluginName(options.name))}; temps plugin add --build to try it on a Temps instance. README.md says how to publish it.`,
+        `Created ${path}. In that directory: ${nextSteps(language, pluginName(options.name))}; ${CLI} plugin add --build to try it on a Temps instance. README.md says how to publish it.`,
       );
     });
 }

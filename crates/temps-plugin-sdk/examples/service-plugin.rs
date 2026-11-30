@@ -33,6 +33,15 @@ impl ExternalPlugin for Plugin {
                 path: format!("/{NAME}"),
                 order: 50,
             })
+            // The page below, which the routes of this plugin serve.
+            .ui(UiManifest {
+                entry_js: "/ui/app.js".into(),
+                css: Vec::new(),
+                routes: vec![UiRoute {
+                    path: "/ui/".into(),
+                    title: TITLE.into(),
+                }],
+            })
             .build()
     }
 
@@ -44,9 +53,17 @@ impl ExternalPlugin for Plugin {
     }
 }
 
+/// What the plugin's root answers.
+#[derive(serde::Serialize)]
+struct Greeting {
+    message: String,
+}
+
 /// The plugin's API, served by Temps under `/api/x/<name>/`.
-async fn hello() -> axum::Json<serde_json::Value> {
-    axum::Json(serde_json::json!({ "message": format!("Hello from {TITLE}") }))
+async fn hello() -> axum::Json<Greeting> {
+    axum::Json(Greeting {
+        message: format!("Hello from {TITLE}"),
+    })
 }
 
 /// The page Temps shows for the plugin's sidebar entry.
@@ -125,6 +142,10 @@ mod tests {
         assert!(!manifest.requires_db);
         assert_eq!(manifest.nav.len(), 1);
         assert_eq!(manifest.nav[0].path, format!("/{NAME}"));
+        // The page is declared, so Temps is told the plugin has one.
+        let ui = manifest.ui.expect("the manifest declares the page");
+        assert_eq!(ui.entry_js, "/ui/app.js");
+        assert_eq!(ui.routes[0].path, "/ui/");
     }
 
     #[test]
@@ -145,7 +166,10 @@ mod tests {
 
     #[tokio::test]
     async fn the_root_answers_json() {
-        let body = hello().await.0;
-        assert_eq!(body["message"], format!("Hello from {TITLE}"));
+        let body = serde_json::to_value(hello().await.0).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({ "message": format!("Hello from {TITLE}") })
+        );
     }
 }

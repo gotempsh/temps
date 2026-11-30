@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { existsSync } from "node:fs";
+
 /** The machines `plugin build` compiles a TypeScript plugin's executable for. */
 export const TARGETS = {
   "linux-amd64-gnu": {
@@ -40,9 +42,17 @@ export class PluginProjectError extends Error {
   }
 }
 
-/** The name Temps knows a plugin by: lowercase letters, digits and dashes. */
+/**
+ * A name Temps adds a plugin under: lowercase letters, digits and inner
+ * dashes, 64 characters at most, and not `plugins`, which is Temps' own API
+ * for managing plugins. The same rules as the server's
+ * (`crates/temps-external-plugins/src/naming.rs`), so a project is never
+ * created under a name its plugin is refused with after it is deployed.
+ */
 export const validPluginName = (value: unknown): value is string =>
-  typeof value === "string" && /^[a-z0-9][a-z0-9-]{0,63}$/.test(value);
+  typeof value === "string" &&
+  /^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/.test(value) &&
+  value !== "plugins";
 
 /** A scoped npm package name, such as `@your-scope/my-plugin`. */
 export const validScopedName = (value: unknown): value is string =>
@@ -83,7 +93,7 @@ export function parseConfig(value: unknown): PluginConfig {
     );
   if (!validPluginName(temps.name))
     throw new PluginProjectError(
-      "temps.name in package.json must be lowercase letters, digits and dashes.",
+      'temps.name in package.json must be lowercase letters, digits and inner dashes, and not "plugins".',
     );
   if (
     typeof temps.entrypoint !== "string" ||
@@ -108,13 +118,31 @@ export function parseConfig(value: unknown): PluginConfig {
   return value as unknown as PluginConfig;
 }
 
+/**
+ * Whether this Linux machine runs musl executables and not glibc ones, as
+ * Alpine does: its musl loader is there and the glibc one is not. A machine
+ * with both (glibc with musl installed beside it) is a glibc machine.
+ */
+export function hostIsMusl(
+  cpu: string = process.arch,
+  exists: (path: string) => boolean = existsSync,
+): boolean {
+  const [musl, glibc] =
+    cpu === "x64"
+      ? ["/lib/ld-musl-x86_64.so.1", "/lib64/ld-linux-x86-64.so.2"]
+      : ["/lib/ld-musl-aarch64.so.1", "/lib/ld-linux-aarch64.so.1"];
+  return exists(musl) && !exists(glibc);
+}
+
 /** The platform of the machine the CLI runs on, for an executable `plugin dev` can start. */
 export function hostPlatform(
   os: string = process.platform,
   cpu: string = process.arch,
+  musl: boolean = os === "linux" && hostIsMusl(cpu),
 ): Platform {
   const arch = cpu === "x64" ? "amd64" : cpu;
-  const platform = os === "linux" ? `linux-${arch}-gnu` : `${os}-${arch}`;
+  const platform =
+    os === "linux" ? `linux-${arch}-${musl ? "musl" : "gnu"}` : `${os}-${arch}`;
   if (!Object.hasOwn(TARGETS, platform))
     throw new PluginProjectError(
       `plugin build has no target for ${os} on ${cpu}. Set temps.platforms in package.json to one of: ${Object.keys(TARGETS).join(", ")}.`,

@@ -24,10 +24,14 @@ bunx --bun @temps-sdk/cli plugin init route-checker --name route-checker        
 bunx --bun @temps-sdk/cli plugin init route-checker --name route-checker --rust   # Rust
 ```
 
-`--name` is the plugin's name: lowercase letters, digits and dashes. A scoped npm name
-(`@your-scope/route-checker`) is also accepted; the plugin is then named after its last
-part and the TypeScript package takes the scoped name. A Rust name must start with a
-letter. The command refuses an existing directory and publishes nothing.
+`--name` is the plugin's name: lowercase letters, digits and inner dashes, 64 characters
+at most. These are the names Temps adds a plugin under, so `plugins` (Temps' own API) and
+a name ending in a dash are refused here instead of after the plugin is deployed. A scoped
+npm name (`@your-scope/route-checker`) is also accepted; the plugin is then named after
+its last part and the TypeScript package takes the scoped name. A Rust name must start
+with a letter and cannot be `build`, `deps`, `examples` or `incremental`, which Cargo
+keeps for its build directories. The command refuses an existing directory and publishes
+nothing.
 
 Both projects contain the source (one JSON route and one page), a `Dockerfile`,
 `.dockerignore`, `.gitignore`, `README.md` and `.github/workflows/publish-image.yml`.
@@ -133,7 +137,9 @@ multi-architecture image (linux/amd64 and linux/arm64), pushes it to
 `ghcr.io/<owner>/<repository>:<tag>`, and prints in the run summary:
 
 - the line that adds the plugin:
-  `temps plugin add --image ghcr.io/<owner>/<repository>@sha256:<digest>`;
+  `bunx --bun @temps-sdk/cli plugin add --image ghcr.io/<owner>/<repository>@sha256:<digest>`
+  (written with `bunx --bun` because the `temps` executable installed from npm runs on
+  Node and refuses plugin commands);
 - the `image` and `commit` values a catalogue listing needs.
 
 A new package on `ghcr.io` starts private. Make it public once, in the package's

@@ -235,7 +235,7 @@ try it on a Temps instance with `plugin add --build`.
 
 To publish, push a tag that names the version (`git tag v1.2.0 && git push origin
 v1.2.0`). The workflow pushes a multi-architecture image to `ghcr.io` and prints the
-`temps plugin add --image <image>@sha256:<digest>` line to share. `plugin publish` was
+`bunx --bun @temps-sdk/cli plugin add --image <image>@sha256:<digest>` line to share. `plugin publish` was
 removed: plugins are no longer published as npm packages. The full guide is
 [publishing.md](https://github.com/gotempsh/temps/blob/main/skills/temps-plugin/references/publishing.md).
 

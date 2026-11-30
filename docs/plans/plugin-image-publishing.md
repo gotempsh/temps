@@ -130,7 +130,9 @@ Repository: this one.
     `[package.metadata.temps]` in `Cargo.toml` so it can be listed. It depends
     on the SDK crate published on crates.io, not on a Git tag or a submodule.
   - Both name the SDK version the CLI was built with; the SDKs and the CLI are
-    released from one commit, so that is the version just published.
+    released from one commit, so that is the version just published. Neither
+    ever names an SDK older than `0.1.0-beta.66`, the first that can run as a
+    service.
   - Each scaffold is kept in step with its SDK. The Rust source is an example
     of the SDK crate, so the workspace compiles and tests it on every change.
     The TypeScript one is typechecked and started as a service, in a test,

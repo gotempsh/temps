@@ -103,7 +103,7 @@ pub use context::PluginContext;
 pub use error::PluginSdkError;
 pub use manifest::{
     NavEntry, NavSection, PluginCapability, PluginEvent, PluginManifest, PluginManifestBuilder,
-    UiManifest, PLUGIN_EVENTS_PATH,
+    UiManifest, UiRoute, PLUGIN_EVENTS_PATH,
 };
 pub use temps_plugin_protocol::channel::{PublishWatchEvent, WatchEventAck};
 
@@ -115,7 +115,7 @@ pub mod prelude {
     pub use crate::context::PluginContext;
     pub use crate::error::PluginSdkError;
     pub use crate::manifest::{
-        NavEntry, NavSection, PluginCapability, PluginEvent, PluginManifest, UiManifest,
+        NavEntry, NavSection, PluginCapability, PluginEvent, PluginManifest, UiManifest, UiRoute,
     };
     pub use crate::ExternalPlugin;
     pub use crate::{PublishWatchEvent, WatchEventAck};
