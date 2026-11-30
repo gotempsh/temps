@@ -280,4 +280,25 @@ test('the same link opens the dialog from the plugin page it points at', async (
   fireEvent.click(screen.getByText('Reports AI access'))
 
   expect(await screen.findByRole('dialog')).toBeTruthy()
+
+  // Closed, the address still names the setting; choosing the command again
+  // is a new navigation to the same address and opens the dialog again.
+  fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Escape' })
+  await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+
+  fireEvent.click(screen.getByText('Reports AI access'))
+
+  expect(await screen.findByRole('dialog')).toBeTruthy()
+})
+
+test('a plugin that is not added says so in a box that scrolls at any height', async () => {
+  page({}, '/plugins/removed')
+  const heading = await screen.findByText(/Plugin isn.t loaded/)
+  const scroller = heading.closest('[data-plugin-missing]')
+  // The content box clips a plugin page: a minimum height here would put the
+  // buttons below a short screen with nothing to scroll to them.
+  expect(scroller?.className).toContain('overflow-y-auto')
+  expect(scroller?.className).toContain('h-full')
+  expect(scroller?.className).not.toContain('min-h-')
+  expect(screen.getByRole('button', { name: 'Manage plugins' })).toBeTruthy()
 })

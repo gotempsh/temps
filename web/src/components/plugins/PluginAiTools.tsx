@@ -8,7 +8,7 @@ import { useForm, useWatch } from 'react-hook-form'
 import { z } from 'zod'
 import { zodResolver } from '@hookform/resolvers/zod'
 import { SaveRow, StatusDot, type StatusTone } from '@temps-sdk/ds'
-import { Switch } from '@/components/ui/switch'
+import { Checkbox } from '@/components/ui/checkbox'
 import { Label } from '@/components/ui/label'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Button } from '@/components/ui/button'
@@ -71,25 +71,27 @@ function accessSummary(
  */
 export function PluginAiTools({
   name,
-  defaultOpen = false,
+  openForLink = null,
   className,
 }: {
   name: string
   /**
-   * Whether a link points at this setting. The access dialog opens at once,
-   * and again when a link is followed while the control is already shown.
+   * The navigation that followed a link to this setting, or null when the
+   * address is not that link. The access dialog opens for each one: at once
+   * when the page is entered by the link, and again every time the link is
+   * followed while the control is already shown, also after it was closed.
    */
-  defaultOpen?: boolean
+  openForLink?: string | null
   className?: string
 }) {
   const isAdmin = useIsInstanceAdmin()
-  const [open, setOpen] = useState(defaultOpen)
+  const [open, setOpen] = useState(openForLink !== null)
   // A link followed from the plugin's own page changes the address without
   // remounting this control, so the dialog opens when the link arrives.
-  const [linked, setLinked] = useState(defaultOpen)
-  if (linked !== defaultOpen) {
-    setLinked(defaultOpen)
-    if (defaultOpen) setOpen(true)
+  const [followed, setFollowed] = useState(openForLink)
+  if (followed !== openForLink) {
+    setFollowed(openForLink)
+    if (openForLink !== null) setOpen(true)
   }
   const client = useQueryClient()
   const queryKey = ['plugin-ai-tools', name]
@@ -203,7 +205,21 @@ export function PluginAiTools({
             </div>
           ) : tools.data ? (
             <div className="space-y-4">
-              <div className="flex items-start justify-between gap-4 rounded-md border p-3">
+              {/* A checkbox, not a switch: this is consent, and it takes
+                  effect with Save, not when it is ticked. */}
+              <div className="flex items-start gap-3 rounded-md border p-3">
+                <Checkbox
+                  id={`plugin-ai-${name}`}
+                  className="mt-0.5"
+                  checked={enabled}
+                  aria-disabled={save.isPending}
+                  onCheckedChange={(value) => {
+                    if (!save.isPending)
+                      form.setValue('enabled', value === true, {
+                        shouldDirty: true,
+                      })
+                  }}
+                />
                 <div className="space-y-1">
                   <Label htmlFor={`plugin-ai-${name}`}>
                     Allow AI chat to use these tools
@@ -221,15 +237,6 @@ export function PluginAiTools({
                     </p>
                   )}
                 </div>
-                <Switch
-                  id={`plugin-ai-${name}`}
-                  checked={enabled}
-                  aria-disabled={save.isPending}
-                  onCheckedChange={(value) => {
-                    if (!save.isPending)
-                      form.setValue('enabled', value, { shouldDirty: true })
-                  }}
-                />
               </div>
               {save.isError && (
                 <div role="alert" className="space-y-2 text-sm">

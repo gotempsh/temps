@@ -186,9 +186,12 @@ function PluginFrame() {
 
   if (!plugin) {
     return (
-      // The content box does not scroll for a plugin page, so this does.
-      <div className="flex h-full min-h-[400px] items-center justify-center overflow-y-auto p-4">
-        <Card className="w-full max-w-lg">
+      // The content box does not scroll for a plugin page, so this does, at
+      // the height there is: a minimum height would be clipped by the box on
+      // a short screen with nothing left to scroll. `m-auto` centres the card
+      // when it fits and leaves its top reachable when it does not.
+      <div data-plugin-missing className="flex h-full overflow-y-auto p-4">
+        <Card className="m-auto w-full max-w-lg">
           <CardContent className="flex flex-col items-center px-6 py-10 text-center">
             <div className="mb-4 flex size-12 items-center justify-center rounded-full bg-muted">
               <Puzzle className="size-6 text-muted-foreground" />
@@ -224,7 +227,11 @@ function PluginFrame() {
   const aiAccess = (
     <PluginAiTools
       name={plugin.name}
-      defaultOpen={location.hash === `#${PLUGIN_AI_TOOLS_ANCHOR}`}
+      // Each navigation has a key of its own, so following the link again
+      // after closing the dialog opens it again.
+      openForLink={
+        location.hash === `#${PLUGIN_AI_TOOLS_ANCHOR}` ? location.key : null
+      }
     />
   )
 

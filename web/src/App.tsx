@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { ASSISTANT_URL } from '@/lib/assistant-entry'
-import { fillsContentBox } from '@/lib/content-box'
+import { fillsContentBox, PLUGIN_PAGE_ROUTE } from '@/lib/content-box'
 import { RedirectWithQuery } from '@/components/routing/RedirectWithQuery'
 import { RetiredAiWorkspaceRedirect } from '@/components/routing/RetiredAiWorkspaceRedirect'
 import { CommandPalette } from '@/components/command/CommandPalette'
@@ -1408,7 +1408,7 @@ const FullAppRoutes = () => {
                         />
                         {/* External plugin routes */}
                         <Route
-                          path="/plugins/:pluginName/*"
+                          path={PLUGIN_PAGE_ROUTE}
                           element={<PluginPage />}
                         />
                         <Route path="*" element={<NotFound />} />

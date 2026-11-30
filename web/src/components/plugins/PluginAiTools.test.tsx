@@ -61,7 +61,10 @@ function mount(open = true, role = 'admin', defaultOpen = false) {
           refetch: () => {},
         }}
       >
-        <PluginAiTools name="reports" defaultOpen={defaultOpen} />
+        <PluginAiTools
+          name="reports"
+          openForLink={defaultOpen ? 'entry' : null}
+        />
       </AuthContext.Provider>
     </QueryClientProvider>
   )
@@ -78,7 +81,7 @@ test('keeps an always-visible compact entry point without opening optional setti
     'AI chat cannot use the 2 tools of this plugin'
   )
   expect(view.queryByRole('dialog')).toBeNull()
-  expect(view.queryByRole('switch')).toBeNull()
+  expect(view.queryByRole('checkbox')).toBeNull()
   fireEvent.click(view.getByRole('button', trigger))
   expect(await view.findByRole('dialog')).toBeTruthy()
   expect(view.getByText('List reports')).toBeTruthy()
@@ -139,10 +142,19 @@ test('lists read/write tools and saves consent with actor identity and success f
   const view = mount()
   expect(await view.findByText('List reports')).toBeTruthy()
   expect(view.getByText('write')).toBeTruthy()
-  const toggle = view.getByRole('switch', {
+  const toggle = view.getByRole('checkbox', {
     name: 'Allow AI chat to use these tools',
   })
   expect(toggle.getAttribute('aria-checked')).toBe('false')
+  // Consent that takes effect with Save is a checkbox, never a switch, which
+  // would look like it had already taken effect.
+  expect(view.queryByRole('switch')).toBeNull()
+  // What is said before consent promises no prompt: in its automatic mode
+  // AI chat can run an ordinary write without asking.
+  expect(
+    view.getByText(/Write tools use the existing approval flow/)
+  ).toBeTruthy()
+  expect(view.queryByText(/ask for approval first/)).toBeNull()
   fireEvent.click(toggle)
   expect(submitted).toBeUndefined()
   fireEvent.click(view.getByRole('button', { name: 'Save' }))
@@ -166,7 +178,7 @@ test('always renders the AI tools section and empty state', async () => {
   ).toBeTruthy()
   // Behind the open dialog, so it is found by its text and not its role.
   expect(view.getByText('AI access')).toBeTruthy()
-  expect(view.getByRole('switch')).toBeTruthy()
+  expect(view.getByRole('checkbox')).toBeTruthy()
 })
 
 test('failed toggle preserves consent and shows an error toast and retry guidance', async () => {
@@ -180,7 +192,7 @@ test('failed toggle preserves consent and shows an error toast and retry guidanc
       ),
   })
   const view = mount()
-  const toggle = await view.findByRole('switch')
+  const toggle = await view.findByRole('checkbox')
   fireEvent.click(toggle)
   fireEvent.click(view.getByRole('button', { name: 'Save' }))
   expect(await view.findByRole('alert')).toBeTruthy()
@@ -229,7 +241,7 @@ test.each(['actor', 'binary'])(
       },
     })
     const view = mount()
-    const toggle = await view.findByRole('switch')
+    const toggle = await view.findByRole('checkbox')
     await waitFor(() =>
       expect(toggle.getAttribute('aria-checked')).toBe('false')
     )
