@@ -19,8 +19,8 @@ use temps_core::escape::escape_like;
 use tracing::{debug, error, warn};
 
 use super::histogram_window::{
-    estimate_sum, histogram_bucket, lookback_start, merge_summary, snapshot_in_range,
-    CumulativeSnapshot, CumulativeWindows,
+    estimate_sum_within, histogram_bucket, lookback_start, merge_summary, snapshot_in_range,
+    truncate_to_keys, CumulativeSnapshot, CumulativeWindows,
 };
 use super::label_aliases::label_alias;
 use super::{
@@ -1560,13 +1560,27 @@ impl OtelStorage for TimescaleDbStorage {
             inner_parts.join(", ")
         );
 
+        // Groups are ordered by the bytes of their JSON text, like the
+        // histogram readers and the final truncation, so every step keeps
+        // the same (bucket, group) keys under the row limit.
+        let group_order = if query.group_by.is_empty() {
+            String::new()
+        } else {
+            let cols: Vec<String> = (0..query.group_by.len())
+                .map(|i| format!("gb_{i}"))
+                .collect();
+            format!(
+                ", (jsonb_build_array({}))::text COLLATE \"C\" ASC",
+                cols.join(", ")
+            )
+        };
         let scalar_sql = format!(
             "SELECT bucket, avg(value) AS avg_value, min(value) AS min_value, \
                     max(value) AS max_value, count(*) AS count, {agg_expr} AS agg_value, \
                     {series_json_expr} \
              FROM ({inner_select}) _inner \
              GROUP BY bucket{group_by_extra} \
-             ORDER BY bucket ASC \
+             ORDER BY bucket ASC{group_order} \
              LIMIT ${limit_param}"
         );
 
@@ -1701,7 +1715,7 @@ impl OtelStorage for TimescaleDbStorage {
         }
 
         buckets.sort_by(|(ga, a), (gb, b)| a.bucket.cmp(&b.bucket).then_with(|| ga.cmp(gb)));
-        buckets.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+        truncate_to_keys(&mut buckets, usize::try_from(limit).unwrap_or(usize::MAX));
 
         Ok(buckets.into_iter().map(|(_, b)| b).collect())
     }
@@ -4111,7 +4125,7 @@ fn delta_window_row(
     let sum = if has_sum {
         h.hsum
     } else {
-        estimate_sum(&bounds, &bucket_counts)
+        estimate_sum_within(&bounds, &bucket_counts, h.hmin, h.hmax)
     };
     let summary = HistogramSummary {
         count: u64::try_from(h.hcount).unwrap_or(0),

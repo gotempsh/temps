@@ -3876,6 +3876,45 @@ async fn a_gauge_and_a_histogram_in_one_bucket_are_both_returned() {
     assert_eq!(got, vec![(bucket, 1, false), (bucket, 100, true)]);
 }
 
+/// The row limit counts (bucket, group) keys in the same group order as the
+/// histogram readers: scalar groups come back in byte order, and a key that
+/// holds both a scalar row and a histogram window keeps both.
+#[tokio::test]
+async fn the_row_limit_counts_keys_in_one_group_order() {
+    let Some((_db, storage)) = setup_storage().await else {
+        return;
+    };
+    let project_id = 149;
+    let origin = window_origin();
+    let tenant = |t: &str| BTreeMap::from([("tenant".to_string(), t.to_string())]);
+    let mut points = Vec::new();
+    for t in ["z", "a"] {
+        let mut gauge = gauge_point(project_id, "app.queue.depth", 1.0, tenant(t));
+        gauge.timestamp = origin + Duration::minutes(1);
+        points.push(gauge);
+    }
+    let mut histogram = histogram_point(project_id, "app.job.duration");
+    histogram.timestamp = origin + Duration::minutes(2);
+    histogram.attributes = tenant("a");
+    points.push(histogram);
+    storage.store_metrics(points).await.unwrap();
+
+    let mut query = p95_query(project_id, "unused", origin, origin + Duration::minutes(5));
+    query.metric_name = None;
+    query.aggregation = MetricAggregation::Count;
+    query.group_by = vec!["tenant".into()];
+    query.limit = Some(1);
+    let got: Vec<_> = storage
+        .query_metrics(query)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|b| (b.series_key, b.count, b.histogram_summary.is_some()))
+        .collect();
+    let a = Some(vec![("tenant".to_string(), "a".to_string())]);
+    assert_eq!(got, vec![(a.clone(), 1, false), (a, 100, true)]);
+}
+
 /// A cumulative histogram is a running total since the series started, so the
 /// p95 of a 5-minute bucket must come from the observations made *in* that
 /// bucket (latest snapshot minus the one before it), not from the lifetime

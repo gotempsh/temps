@@ -1265,6 +1265,8 @@ async fn query_metrics_missing_sums_pre_start_baselines_and_limited_groups() {
     no_sum.temporality = Some(AggregationTemporality::Delta);
     no_sum.histogram_count = Some(2);
     no_sum.histogram_sum = None;
+    no_sum.histogram_min = None;
+    no_sum.histogram_max = None;
     no_sum.histogram_bounds = Some(vec![-20.0, -10.0]);
     no_sum.histogram_bucket_counts = Some(vec![0, 2, 0]);
     no_sum.value = None;
@@ -1372,6 +1374,52 @@ async fn query_metrics_returns_a_gauge_and_a_histogram_sharing_a_bucket() {
         .map(|b| (b.bucket, b.count, b.histogram_summary.is_some()))
         .collect();
     assert_eq!(got, vec![(t0, 1, false), (t0, 3, true)]);
+}
+
+/// The row limit counts (bucket, group) keys in one group order: scalar
+/// groups come back in order, and a key with both a scalar row and a
+/// histogram window keeps both (see the TimescaleDB twin).
+#[tokio::test]
+async fn query_metrics_limit_counts_keys_in_one_group_order() {
+    let Some((storage, _container)) = setup().await else {
+        return; // Docker unavailable — skip gracefully.
+    };
+    let t0 = ch_window_origin();
+    let mut points = Vec::new();
+    for t in ["z", "a"] {
+        let mut gauge = gauge_at(7015, t0 + Duration::minutes(1));
+        gauge.attributes = BTreeMap::from([("tenant".to_string(), t.to_string())]);
+        points.push(gauge);
+    }
+    let mut histogram = ch_cumulative_snapshot(
+        7015,
+        t0,
+        t0 + Duration::minutes(2),
+        [3, 0, 0, 0],
+        &[("tenant", "a")],
+    );
+    histogram.temporality = Some(AggregationTemporality::Delta);
+    histogram.metric_name = "app.job.duration".into();
+    points.push(histogram);
+    storage.store_metrics(points).await.expect("store");
+    let got: Vec<_> = storage
+        .query_metrics(MetricQuery {
+            project_id: 7015,
+            start_time: Some(t0),
+            end_time: Some(t0 + Duration::minutes(5)),
+            bucket_interval: Some("5 minutes".into()),
+            aggregation: MetricAggregation::Count,
+            group_by: vec!["tenant".into()],
+            limit: Some(1),
+            ..Default::default()
+        })
+        .await
+        .expect("limited query")
+        .into_iter()
+        .map(|b| (b.series_key, b.count, b.histogram_summary.is_some()))
+        .collect();
+    let a = Some(vec![("tenant".to_string(), "a".to_string())]);
+    assert_eq!(got, vec![(a.clone(), 1, false), (a, 3, true)]);
 }
 
 /// A five-minute-aligned instant two hours back.

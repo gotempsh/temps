@@ -3438,7 +3438,7 @@ impl OtelStorage for ClickHouseOtelStorage {
              FROM metrics \
              WHERE {where_sql} AND value IS NOT NULL AND NOT {HISTOGRAM_ROW} \
              GROUP BY bucket_ms{group_by_extra} \
-             ORDER BY bucket_ms ASC \
+             ORDER BY bucket_ms ASC, series_values ASC \
              LIMIT ?"
         );
         let rows = bind_filters(self.read.query(&sql), query.start_time)
@@ -3507,7 +3507,7 @@ impl OtelStorage for ClickHouseOtelStorage {
             let sum = if h.has_sum != 0 {
                 h.hsum
             } else {
-                histogram_window::estimate_sum(&h.hbounds, &h.hbuckets)
+                histogram_window::estimate_sum_within(&h.hbounds, &h.hbuckets, h.hmin, h.hmax)
             };
             let summary = HistogramSummary {
                 count: h.hcount,
@@ -3694,7 +3694,10 @@ impl OtelStorage for ClickHouseOtelStorage {
             ));
         }
         buckets.sort_by(|(ga, a), (gb, b)| a.bucket.cmp(&b.bucket).then_with(|| ga.cmp(gb)));
-        buckets.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+        histogram_window::truncate_to_keys(
+            &mut buckets,
+            usize::try_from(limit).unwrap_or(usize::MAX),
+        );
         Ok(buckets.into_iter().map(|(_, b)| b).collect())
     }
 

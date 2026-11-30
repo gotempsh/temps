@@ -272,6 +272,53 @@ pub(crate) fn estimate_sum(bounds: &[f64], bucket_counts: &[u64]) -> f64 {
         .sum()
 }
 
+/// [`estimate_sum`] for points that reported a min and/or max but no sum:
+/// the estimated mean is kept inside the reported extrema, so a window never
+/// reports a mean above its max or below its min.
+pub(crate) fn estimate_sum_within(
+    bounds: &[f64],
+    bucket_counts: &[u64],
+    min: Option<f64>,
+    max: Option<f64>,
+) -> f64 {
+    let estimate = estimate_sum(bounds, bucket_counts);
+    let count: u64 = bucket_counts.iter().sum();
+    if count == 0 {
+        return estimate;
+    }
+    let mut mean = estimate / count as f64;
+    if let Some(min) = min {
+        mean = mean.max(min);
+    }
+    if let Some(max) = max {
+        mean = mean.min(max);
+    }
+    mean * count as f64
+}
+
+/// Keep the rows of the first `limit` distinct `(bucket, group)` keys of a
+/// list sorted by that key, every row of each kept key included: the readers
+/// apply their row limit to keys, and one key can hold both a scalar row and
+/// a histogram window.
+pub(crate) fn truncate_to_keys<G: PartialEq>(rows: &mut Vec<(G, MetricBucket)>, limit: usize) {
+    let mut keys = 0_usize;
+    let mut cut = rows.len();
+    for i in 0..rows.len() {
+        let new_key = match (i.checked_sub(1).and_then(|p| rows.get(p)), rows.get(i)) {
+            (Some((pg, pb)), Some((g, b))) => pb.bucket != b.bucket || pg != g,
+            _ => true,
+        };
+        if new_key {
+            keys += 1;
+            if keys > limit {
+                cut = i;
+                break;
+            }
+        }
+    }
+    rows.truncate(cut);
+}
+
 /// Add `other` into `into`, independent of merge order and without dropping
 /// any series' observations.
 ///
@@ -753,6 +800,58 @@ mod tests {
             large.is_finite() && (large / 1.05e308 - 1.0).abs() < 1e-12,
             "{large}"
         );
+    }
+
+    #[test]
+    fn an_estimated_mean_stays_inside_the_reported_extrema() {
+        // Two observations in (-20, -10], both reported at -19.
+        assert_eq!(
+            estimate_sum_within(&[-20.0, -10.0], &[0, 2, 0], Some(-19.0), Some(-19.0)),
+            -38.0
+        );
+        // Without extrema the midpoint estimate stands.
+        assert_eq!(
+            estimate_sum_within(&[-20.0, -10.0], &[0, 2, 0], None, None),
+            -30.0
+        );
+        // Only a min that the estimate already respects changes nothing.
+        assert_eq!(
+            estimate_sum_within(&[-20.0, -10.0], &[0, 2, 0], Some(-20.0), None),
+            -30.0
+        );
+    }
+
+    #[test]
+    fn truncation_counts_keys_and_keeps_every_row_of_a_kept_key() {
+        let row = |minute, group: &str, count| {
+            (
+                group.to_string(),
+                MetricBucket {
+                    bucket: at(minute),
+                    avg_value: 0.0,
+                    min_value: 0.0,
+                    max_value: 0.0,
+                    count,
+                    value: 0.0,
+                    quantiles: Vec::new(),
+                    histogram_summary: None,
+                    series_key: None,
+                },
+            )
+        };
+        let mut rows = vec![
+            row(0, "a", 1),
+            row(0, "a", 2),
+            row(0, "b", 3),
+            row(5, "a", 4),
+        ];
+        truncate_to_keys(&mut rows, 1);
+        assert_eq!(
+            rows.iter().map(|(_, b)| b.count).collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        truncate_to_keys(&mut rows, 0);
+        assert!(rows.is_empty());
     }
 
     #[test]
