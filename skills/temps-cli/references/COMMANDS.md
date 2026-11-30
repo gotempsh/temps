@@ -15059,7 +15059,7 @@ Search one project's (or one database's) log lines, newest first, with a cursor 
 |------|-------------|---------|----------|
 | `--project-id <n>` | Project ID (0 with --external-service-id searches a database's logs) [required] | - | No |
 | `--external-service-id <n>` | Search this external service's (database's) logs instead | - | No |
-| `--start-time <value>` | Window start (RFC 3339; default: 24 hours ago) | - | No |
+| `--start-time <value>` | Window start (RFC 3339; default: 1 hour ago) | - | No |
 | `--end-time <value>` | Window end (RFC 3339; default: now) | - | No |
 | `--text <value>` | Only lines containing this text | - | No |
 | `--levels <value>` | Only these levels (repeatable) (one of: TRACE, DEBUG, INFO, WARN, ERROR) (repeatable) | - | No |

@@ -329,6 +329,38 @@ pub fn mask_uri_passwords(line: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
+/// Map a numeric JSON `level` field to a [`LogLevel`].
+///
+/// Two numeric scales are in the wild and they run in opposite directions.
+/// Syslog severities go from 0 (emergency) to 7 (debug), so a *smaller*
+/// number is more severe. pino, bunyan and the Node ecosystem that copied
+/// them start at 10 (trace) and count up in tens to 60 (fatal), so a
+/// *larger* number is more severe.
+///
+/// Below 10 the value is read as syslog, 10 and above as pino: the two
+/// ranges do not overlap in practice. Reading a pino 40 on the syslog scale
+/// is what used to store every Node warning as TRACE, where a
+/// `--levels WARN` search could never find it even though a text search
+/// could.
+fn numeric_level(n: u64) -> LogLevel {
+    match n {
+        // RFC 5424: 0 emergency .. 3 error, 4 warning.
+        0..=3 => LogLevel::Error,
+        4 => LogLevel::Warn,
+        5..=6 => LogLevel::Info,
+        7 => LogLevel::Debug,
+        8..=9 => LogLevel::Trace,
+        // pino/bunyan: 10 trace, 20 debug, 30 info, 40 warn, 50 error,
+        // 60 fatal. Custom levels in between bucket down into the band they
+        // sit in, which is how pino itself compares them.
+        10..=19 => LogLevel::Trace,
+        20..=29 => LogLevel::Debug,
+        30..=39 => LogLevel::Info,
+        40..=49 => LogLevel::Warn,
+        _ => LogLevel::Error,
+    }
+}
+
 /// Extract log level from a JSON object by checking known level keys.
 fn extract_level_from_json(map: &serde_json::Map<String, Value>) -> Option<LogLevel> {
     for key in LEVEL_KEYS {
@@ -336,15 +368,8 @@ fn extract_level_from_json(map: &serde_json::Map<String, Value>) -> Option<LogLe
             let level_str = match val {
                 Value::String(s) => s.clone(),
                 Value::Number(n) => {
-                    // Numeric levels (syslog-style): 0-2 = error, 3-4 = warn, 5-6 = info, 7 = debug
                     if let Some(n) = n.as_u64() {
-                        return match n {
-                            0..=2 => Some(LogLevel::Error),
-                            3..=4 => Some(LogLevel::Warn),
-                            5..=6 => Some(LogLevel::Info),
-                            7 => Some(LogLevel::Debug),
-                            _ => Some(LogLevel::Trace),
-                        };
+                        return Some(numeric_level(n));
                     }
                     continue;
                 }
@@ -829,6 +854,52 @@ pub fn well_known(fields: &Value) -> WellKnownAttrs<'_> {
     }
 }
 
+/// Remove ANSI CSI escape sequences (colour, cursor movement) from a line.
+///
+/// Framework output is frequently colourised even when it is not a TTY, and
+/// `\x1b[33mWARN\x1b[39m` used to defeat level detection entirely: the line
+/// was searchable as text but filed under INFO, so `--levels WARN` missed it.
+///
+/// Hot path: this runs for every non-JSON ingested line. A line with no
+/// escape byte is returned **borrowed**, so the overwhelmingly common case
+/// costs one scan for `0x1b` and no allocation. A colourised line allocates
+/// once. No regex, no per-line compilation.
+///
+/// Only the escape bytes are dropped; indices stay on char boundaries
+/// because every byte of a CSI sequence is ASCII.
+fn strip_ansi(line: &str) -> std::borrow::Cow<'_, str> {
+    let bytes = line.as_bytes();
+    if !bytes.contains(&0x1b) {
+        return std::borrow::Cow::Borrowed(line);
+    }
+    let mut out = String::with_capacity(line.len());
+    let mut copied = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != 0x1b {
+            i += 1;
+            continue;
+        }
+        out.push_str(&line[copied..i]);
+        let mut j = i + 1;
+        if j < bytes.len() && bytes[j] == b'[' {
+            // CSI: parameter and intermediate bytes, then a final byte in
+            // 0x40..=0x7e. An unterminated sequence runs to end of line.
+            j += 1;
+            while j < bytes.len() && !(0x40..=0x7e).contains(&bytes[j]) {
+                j += 1;
+            }
+            if j < bytes.len() {
+                j += 1;
+            }
+        }
+        i = j;
+        copied = j;
+    }
+    out.push_str(&line[copied..]);
+    std::borrow::Cow::Owned(out)
+}
+
 /// Detect log level from common text prefixes in non-JSON log lines.
 ///
 /// Patterns matched:
@@ -836,23 +907,41 @@ pub fn well_known(fields: &Value) -> WellKnownAttrs<'_> {
 /// - `[ERROR] ...`, `[WARN] ...`, `[error] ...`
 /// - `level=error ...`, `level=warn ...`
 /// - Timestamps followed by level: `2026-02-25T14:00:00Z ERROR ...`
+/// - A level after any run of leading metadata tokens — a bracketed tag, a
+///   pid, a date, a clock time, an AM/PM marker — which is where framework
+///   output such as `[Svc] 123 - 11/29/2026, 9:36:00 PM  WARN [Ctx] msg`
+///   puts it. See [`try_prefix_level`] for why that cannot match prose.
+/// - Any of the above wrapped in ANSI colour codes (see [`strip_ansi`]).
+///
+/// Lines with no detectable level fall back to INFO **regardless of
+/// stream**: a line on stderr is not promoted to ERROR. Plenty of
+/// well-behaved programs write their entire log to stderr, so inferring the
+/// level from the stream would file ordinary chatter as ERROR and make
+/// `--levels ERROR` useless. `stream` stays a separate filterable column,
+/// so "everything on stderr" is still one query.
+///
+/// Detection runs on an ANSI-stripped copy; the returned message keeps the
+/// caller's bytes, so a colourised line is stored exactly as it arrived.
+/// The `[LEVEL] rest` form drops its bracketed prefix from the message, and
+/// the rest is still cut from the original bytes, not the stripped copy.
 fn detect_level_from_text(line: &str) -> (LogLevel, String) {
     let trimmed = line.trim();
+    let probe = strip_ansi(trimmed);
+    let probe = probe.as_ref().trim();
 
     // Try bracket style: [ERROR], [WARN], etc.
-    if let Some(rest) = try_bracket_level(trimmed) {
-        return rest;
+    if let Some(level) = try_bracket_level(probe) {
+        return (level, after_bracket_prefix(trimmed).to_string());
     }
 
     // Try key=value style: level=error
-    if let Some(rest) = try_kv_level(trimmed) {
-        return rest;
+    if let Some(level) = try_kv_level(probe) {
+        return (level, trimmed.to_string());
     }
 
-    // Try prefix style: ERROR ..., WARN ...
-    // Also handles timestamp prefix: skip ISO8601 timestamp then check level
-    if let Some(rest) = try_prefix_level(trimmed) {
-        return rest;
+    // Try prefix style: ERROR ..., WARN ..., possibly after metadata tokens.
+    if let Some(level) = try_prefix_level(probe) {
+        return (level, trimmed.to_string());
     }
 
     // No level detected — fall back to INFO
@@ -860,42 +949,111 @@ fn detect_level_from_text(line: &str) -> (LogLevel, String) {
 }
 
 /// Try to detect level from `[LEVEL]` or `[level]` prefix.
-fn try_bracket_level(line: &str) -> Option<(LogLevel, String)> {
+fn try_bracket_level(line: &str) -> Option<LogLevel> {
     if !line.starts_with('[') {
         return None;
     }
     let close = line.find(']')?;
-    let inside = &line[1..close];
-    let level = LogLevel::parse(inside.trim())?;
-    let msg = line[close + 1..].trim().to_string();
-    Some((level, msg))
+    LogLevel::parse(line[1..close].trim())
+}
+
+/// The message after a `[LEVEL]` prefix, cut from the original (unstripped)
+/// line so ANSI bytes in the body survive. A CSI colour sequence
+/// (`ESC [ ... m`) never contains `]`, so the first `]` not introduced by an
+/// `ESC` (an OSC sequence) is the one that closes the level bracket. Falls
+/// back to the whole line if no such `]` exists.
+fn after_bracket_prefix(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let close = bytes
+        .iter()
+        .enumerate()
+        .position(|(i, &b)| b == b']' && (i == 0 || bytes[i - 1] != 0x1b));
+    match close {
+        Some(i) => line[i + 1..].trim(),
+        None => line,
+    }
 }
 
 /// Try to detect level from `level=error` style.
-fn try_kv_level(line: &str) -> Option<(LogLevel, String)> {
+fn try_kv_level(line: &str) -> Option<LogLevel> {
     for pattern in &["level=", "LEVEL=", "lvl=", "LVL="] {
         if let Some(pos) = line.find(pattern) {
             let after = &line[pos + pattern.len()..];
             let level_str = after.split_whitespace().next()?;
-            let level = LogLevel::parse(level_str)?;
-            return Some((level, line.to_string()));
+            return LogLevel::parse(level_str);
         }
     }
     None
 }
 
-/// Try to detect level from word prefix, possibly after a timestamp.
-fn try_prefix_level(line: &str) -> Option<(LogLevel, String)> {
-    // Split by whitespace and check each token for a level
-    for (i, word) in line.split_whitespace().enumerate() {
-        // Only check the first 5 tokens (to avoid false matches deep in message)
-        if i > 4 {
-            break;
+/// Hard ceiling on how many leading whitespace tokens [`try_prefix_level`]
+/// inspects before giving up. The metadata walk normally stops long before
+/// this; the cap is what keeps a pathological line (thousands of
+/// punctuation-only tokens) from turning level detection into a scan of the
+/// whole line on the ingest hot path.
+const MAX_PREFIX_TOKENS: usize = 16;
+
+/// Delimiters stripped from a token before it is read as a level, so
+/// `ERROR:`, `-WARN-`, `|INFO|` and `[DEBUG]` all match.
+fn trim_level_delimiters(token: &str) -> &str {
+    token.trim_matches(|c: char| matches!(c, '-' | '|' | ':' | '[' | ']'))
+}
+
+/// Whether a token can legitimately sit between the start of a line and its
+/// level: a bracketed tag (`[Svc]`), a pid, a date, a clock time, a
+/// separator, or an AM/PM marker. Anything else is the start of the message.
+///
+/// This is what lets [`try_prefix_level`] look further than a fixed token
+/// count without matching prose.
+fn is_prefix_metadata(token: &str) -> bool {
+    if token.starts_with('[') && token.ends_with(']') {
+        return true;
+    }
+    if token.eq_ignore_ascii_case("am") || token.eq_ignore_ascii_case("pm") {
+        return true;
+    }
+    // Digits and punctuation only, plus the `T`/`Z` of an RFC 3339 instant.
+    token.chars().all(|c| {
+        c.is_ascii_digit()
+            || matches!(
+                c,
+                '-' | '|'
+                    | ':'
+                    | '.'
+                    | ','
+                    | '/'
+                    | '+'
+                    | '='
+                    | '#'
+                    | '('
+                    | ')'
+                    | '['
+                    | ']'
+                    | '<'
+                    | '>'
+                    | 'T'
+                    | 'Z'
+            )
+    })
+}
+
+/// Try to detect level from a leading token, after any run of metadata.
+///
+/// The walk stops at the first token that is neither a level nor
+/// [`is_prefix_metadata`], so a level *word* appearing in the message
+/// ("will debug later", "no error occurred") is never read as the line's
+/// level. That replaces a fixed five-token window, which both missed
+/// framework formats that put the level at token seven and matched prose
+/// inside the window.
+///
+/// Hot path: at most [`MAX_PREFIX_TOKENS`] tokens, no allocation, no regex.
+fn try_prefix_level(line: &str) -> Option<LogLevel> {
+    for token in line.split_whitespace().take(MAX_PREFIX_TOKENS) {
+        if let Some(level) = LogLevel::parse(trim_level_delimiters(token)) {
+            return Some(level);
         }
-        // Strip common delimiters
-        let clean = word.trim_matches(|c: char| c == '-' || c == '|' || c == ':');
-        if let Some(level) = LogLevel::parse(clean) {
-            return Some((level, line.to_string()));
+        if !is_prefix_metadata(token) {
+            return None;
         }
     }
     None
@@ -1534,5 +1692,172 @@ mod tests {
         let elapsed = start.elapsed();
         let ns_per_line = elapsed.as_nanos() as f64 / f64::from(iterations);
         eprintln!("extract_logfmt_pairs: {ns_per_line:.1} ns/line over {iterations} iterations");
+    }
+
+    // ── Level detection on real-world application output ─────────────────
+    //
+    // A text search finds these lines but a `--levels WARN` filter did not,
+    // because the level never made it into `LogLine.level`.
+
+    fn level_of(raw: &str) -> LogLevel {
+        parse_log_line(raw, Utc::now(), LogStream::Stdout, &test_ctx()).level
+    }
+
+    #[test]
+    fn numeric_json_levels_follow_the_pino_bunyan_scale_above_nine() {
+        // pino/bunyan emit 10/20/30/40/50/60; all of them used to collapse
+        // into TRACE, so a warning was stored as the wrong level entirely.
+        for (n, expected) in [
+            (10, LogLevel::Trace),
+            (20, LogLevel::Debug),
+            (30, LogLevel::Info),
+            (40, LogLevel::Warn),
+            (50, LogLevel::Error),
+            (60, LogLevel::Error),
+        ] {
+            assert_eq!(
+                level_of(&format!(r#"{{"level":{n},"msg":"hi"}}"#)),
+                expected,
+                "pino level {n}"
+            );
+        }
+        // Custom in-between levels bucket down to the band they sit in.
+        assert_eq!(level_of(r#"{"level":35,"msg":"hi"}"#), LogLevel::Info);
+        assert_eq!(level_of(r#"{"level":45,"msg":"hi"}"#), LogLevel::Warn);
+        assert_eq!(level_of(r#"{"level":70,"msg":"hi"}"#), LogLevel::Error);
+    }
+
+    #[test]
+    fn numeric_json_levels_keep_the_syslog_scale_below_ten() {
+        for (n, expected) in [
+            (0, LogLevel::Error),
+            (2, LogLevel::Error),
+            (3, LogLevel::Error),
+            (4, LogLevel::Warn),
+            (5, LogLevel::Info),
+            (6, LogLevel::Info),
+            (7, LogLevel::Debug),
+        ] {
+            assert_eq!(
+                level_of(&format!(r#"{{"level":{n},"msg":"hi"}}"#)),
+                expected,
+                "syslog level {n}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_level_is_found_after_a_run_of_metadata_tokens() {
+        // A popular Node framework's default console format puts the level at
+        // the seventh whitespace token, past the old five-token window.
+        assert_eq!(
+            level_of("[Svc] 123  - 11/29/2026, 9:36:00 PM    WARN [Ctx] cache miss"),
+            LogLevel::Warn
+        );
+        assert_eq!(
+            level_of("[Svc] 123  - 11/29/2026, 9:36:00 PM   ERROR [Ctx] upstream refused"),
+            LogLevel::Error
+        );
+    }
+
+    #[test]
+    fn a_bracketed_level_after_metadata_is_found() {
+        // Pre-forking servers bracket every field, so the level is a
+        // bracketed token several positions in. The leading bracketed date
+        // means `try_bracket_level` (which only reads the *first* bracket)
+        // cannot help, and the level token keeps its brackets.
+        assert_eq!(
+            level_of("[2026-11-29 12:00:00 +0000] [7] [INFO] Listening at: http://0.0.0.0:8000"),
+            LogLevel::Info
+        );
+        assert_eq!(
+            level_of("[2026-11-29 12:00:00 +0000] [7] [ERROR] Worker exited"),
+            LogLevel::Error
+        );
+    }
+
+    #[test]
+    fn a_level_word_inside_a_message_is_not_a_level() {
+        // Scanning further into the line must not start matching prose: the
+        // walk stops at the first token that is neither metadata nor a level.
+        for raw in [
+            "Starting server and then trace the request pipeline",
+            "Updated the user profile, will debug later",
+            "Reconciled 4 records; no error occurred",
+            "fatalities reported by the upstream feed",
+        ] {
+            assert_eq!(level_of(raw), LogLevel::Info, "must not match in: {raw}");
+        }
+    }
+
+    #[test]
+    fn ansi_colour_codes_around_a_level_do_not_hide_it() {
+        assert_eq!(
+            level_of("\u{1b}[33mWARN\u{1b}[39m disk nearly full"),
+            LogLevel::Warn
+        );
+        assert_eq!(
+            level_of("\u{1b}[31mERROR\u{1b}[0m upstream refused"),
+            LogLevel::Error
+        );
+        assert_eq!(
+            level_of("[\u{1b}[31mERROR\u{1b}[0m] upstream refused"),
+            LogLevel::Error
+        );
+        assert_eq!(
+            level_of("2026-02-25T14:00:00Z \u{1b}[1;33mwarn\u{1b}[0m retrying"),
+            LogLevel::Warn
+        );
+        // The stored message keeps the raw bytes; only detection strips them.
+        let line = parse_log_line(
+            "\u{1b}[33mWARN\u{1b}[39m disk nearly full",
+            Utc::now(),
+            LogStream::Stdout,
+            &test_ctx(),
+        );
+        assert!(line.msg.contains('\u{1b}'), "raw message is preserved");
+
+        // The `[LEVEL] rest` form drops the prefix but keeps the body's bytes,
+        // including when the bracket itself is colourised.
+        for raw in [
+            "[ERROR] \u{1b}[31mconnection refused\u{1b}[0m",
+            "[\u{1b}[31mERROR\u{1b}[0m] \u{1b}[31mconnection refused\u{1b}[0m",
+        ] {
+            let line = parse_log_line(raw, Utc::now(), LogStream::Stdout, &test_ctx());
+            assert_eq!(line.level, LogLevel::Error, "{raw:?}");
+            assert_eq!(line.msg, "\u{1b}[31mconnection refused\u{1b}[0m", "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn a_stderr_line_with_no_level_stays_info() {
+        // Deliberate: plenty of well-behaved programs write their whole log
+        // to stderr, so inferring ERROR from the stream would make every
+        // `--levels ERROR` search useless. The stream is kept as its own
+        // filterable column instead.
+        let line = parse_log_line(
+            "Starting server on port 3000",
+            Utc::now(),
+            LogStream::Stderr,
+            &test_ctx(),
+        );
+        assert_eq!(line.level, LogLevel::Info);
+        assert_eq!(line.stream, LogStream::Stderr);
+    }
+
+    #[test]
+    fn strip_ansi_borrows_when_there_is_nothing_to_strip() {
+        // Hot path: every ingested line goes through this, so a line with no
+        // escape byte must not allocate.
+        let plain = "GET /healthz 200 1ms";
+        assert!(matches!(strip_ansi(plain), std::borrow::Cow::Borrowed(_)));
+        assert!(matches!(
+            strip_ansi("\u{1b}[33mWARN\u{1b}[39m x"),
+            std::borrow::Cow::Owned(_)
+        ));
+        assert_eq!(strip_ansi("\u{1b}[33mWARN\u{1b}[39m x").as_ref(), "WARN x");
+        // A lone ESC with no terminated sequence must not panic or hang.
+        assert_eq!(strip_ansi("a\u{1b}").as_ref(), "a");
+        assert_eq!(strip_ansi("a\u{1b}[").as_ref(), "a");
     }
 }

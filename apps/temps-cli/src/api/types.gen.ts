@@ -72294,6 +72294,10 @@ export type TailLogsData = {
 
 export type TailLogsErrors = {
     /**
+     * Invalid level filter
+     */
+    400: ProblemDetails;
+    /**
      * Unauthorized
      */
     401: ProblemDetails;

@@ -141794,6 +141794,16 @@
           "200": {
             "description": "SSE stream of log lines"
           },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Invalid level filter"
+          },
           "401": {
             "content": {
               "application/json": {

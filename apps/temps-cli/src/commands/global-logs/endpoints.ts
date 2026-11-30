@@ -23,6 +23,143 @@ import {
   updateSavedSearch,
 } from '../../api/sdk.gen.js'
 import { endpoint, topGroup } from '../../lib/endpoint.js'
+import { colors, header, icons, info, newline, warning } from '../../ui/output.js'
+import { printTable, type TableColumn } from '../../ui/table.js'
+import { levelColor } from './index.js'
+
+/** One line of `POST /logs/search`; see `LogSearchLine` in the API. */
+interface ProjectSearchLine {
+  timestamp: string
+  level: string
+  service: string
+  container_id: string
+  message: string
+  /** Set when `--context-lines` was requested; see `LineContext` in the API. */
+  context?: {
+    before?: ProjectSearchContextLine[]
+    after?: ProjectSearchContextLine[]
+  } | null
+}
+
+/** A neighbour of a match; see `ContextLine` in the API. */
+interface ProjectSearchContextLine {
+  timestamp: string
+  level: string
+  message: string
+}
+
+/** A table row: a match, or one of its context lines (rendered muted). */
+type ProjectSearchRow = ProjectSearchLine & { isContext?: boolean }
+
+/**
+ * Interleave each match with the context lines the server returned for it.
+ * The server already merges overlapping windows (a neighbour shared by two
+ * matches is attached to the earlier one only), so rows are emitted as-is.
+ * Context lines carry no service or container; they inherit the match's,
+ * since a context window never crosses containers.
+ */
+export function projectSearchRows(lines: ProjectSearchLine[]): ProjectSearchRow[] {
+  return lines.flatMap((line) => {
+    const asRow = (ctx: ProjectSearchContextLine): ProjectSearchRow => ({
+      timestamp: ctx.timestamp,
+      level: ctx.level,
+      service: line.service,
+      container_id: line.container_id,
+      message: ctx.message,
+      isContext: true,
+    })
+    return [
+      ...(line.context?.before ?? []).map(asRow),
+      line,
+      ...(line.context?.after ?? []).map(asRow),
+    ]
+  })
+}
+
+/** The reply of `POST /logs/search`. */
+interface ProjectSearchReply {
+  lines?: ProjectSearchLine[]
+  next_cursor?: string | null
+  partial?: boolean
+  scanned_back_to?: string | null
+}
+
+function isProjectSearchReply(value: unknown): value is ProjectSearchReply {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+/**
+ * Print a page of project log lines, and say so when it is only a page.
+ *
+ * The generic field dump printed `lines` as one long JSON string and left
+ * `next_cursor` in the noise, so a full page read as the complete answer: a
+ * search that returned the page size exactly, with a cursor for more, was
+ * reported as the total. Here the paging state is the last thing on screen
+ * and is never omitted.
+ */
+function renderProjectSearch(reply: unknown): void {
+  if (!isProjectSearchReply(reply)) {
+    info('No reply body.')
+    return
+  }
+  const lines = reply.lines ?? []
+  newline()
+  header(`${icons.info} Log lines (${lines.length} ${lines.length === 1 ? 'line' : 'lines'}, oldest first)`)
+
+  if (lines.length === 0) {
+    newline()
+    info('No log lines matched. Widen --start-time/--end-time or drop a filter.')
+  } else {
+    newline()
+    const columns: TableColumn<ProjectSearchRow>[] = [
+      {
+        header: 'Time',
+        accessor: (line) => new Date(line.timestamp).toISOString(),
+        color: (value) => colors.muted(value),
+      },
+      {
+        header: 'Level',
+        key: 'level',
+        color: (value, row) => (row.isContext ? colors.muted(value) : levelColor(value)),
+      },
+      { header: 'Service', accessor: (line) => line.service },
+      {
+        header: 'Container',
+        accessor: (line) => line.container_id.slice(0, 12),
+        color: (value) => colors.muted(value),
+      },
+      {
+        header: 'Message',
+        accessor: (line) => (line.message.length > 100 ? `${line.message.slice(0, 100)}\u2026` : line.message),
+        color: (value, row) => (row.isContext ? colors.muted(value) : value),
+      },
+    ]
+    printTable(projectSearchRows(lines), columns, { style: 'minimal' })
+  }
+
+  newline()
+  if (reply.partial) {
+    // The store's time/byte budget ran out before this page could be proven
+    // complete, so the count above is a lower bound. Two runs of the same
+    // closed window can stop at different points; only the cursor walk is
+    // guaranteed to cover the window.
+    warning(
+      reply.scanned_back_to
+        ? `Partial result: searched back to ${reply.scanned_back_to} before the server's search budget ran out. The count above is a lower bound, not the total.`
+        : "Partial result: the server's search budget ran out. The count above is a lower bound, not the total.",
+    )
+  }
+  if (reply.next_cursor) {
+    // The cursor is a position, not a window: an omitted --start-time is
+    // re-resolved from the clock on every request, so a later page would
+    // search a window that no longer reaches back to the first page's start.
+    info(`More lines match. Continue with --cursor ${reply.next_cursor}`)
+    info('Repeat the same --start-time and --end-time when continuing; without them the default window moves with the clock.')
+  } else if (lines.length > 0 && !reply.partial) {
+    info('End of results for this window.')
+  }
+  newline()
+}
 
 export function registerGlobalLogsEndpoints(program: Command): void {
   const group = topGroup(program, 'logs', "logs")
@@ -170,7 +307,7 @@ export function registerGlobalLogsEndpoints(program: Command): void {
     body: {
       project_id: { kind: 'int!', help: "Project ID (0 with --external-service-id searches a database's logs)" },
       external_service_id: { kind: 'int', help: "Search this external service's (database's) logs instead" },
-      start_time: { kind: 'string', help: "Window start (RFC 3339; default: 24 hours ago)" },
+      start_time: { kind: 'string', help: "Window start (RFC 3339; default: 1 hour ago)" },
       end_time: { kind: 'string', help: "Window end (RFC 3339; default: now)" },
       text: { kind: 'string', help: "Only lines containing this text" },
       levels: { kind: 'strings', help: "Only these levels (repeatable)", values: ["TRACE","DEBUG","INFO","WARN","ERROR"] },
@@ -183,6 +320,7 @@ export function registerGlobalLogsEndpoints(program: Command): void {
       page_size: { kind: 'int', help: "Lines per page" },
       cursor: { kind: 'string', help: "Resume from a previous next_cursor" },
     },
+    render: renderProjectSearch,
   })
 
   endpoint(group, getSavedSearch, {

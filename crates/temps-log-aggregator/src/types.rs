@@ -79,22 +79,45 @@ pub enum LogLevel {
     Error,
 }
 
+/// Every spelling [`LogLevel::parse`] accepts, per level.
+///
+/// A table rather than a `match` on an uppercased copy of the input: matching
+/// in place keeps the parser's per-token level check free of allocation.
+const LEVEL_SPELLINGS: &[(LogLevel, &[&str])] = &[
+    (
+        LogLevel::Error,
+        &["ERROR", "ERR", "FATAL", "CRITICAL", "CRIT"],
+    ),
+    (LogLevel::Warn, &["WARN", "WARNING"]),
+    (LogLevel::Info, &["INFO", "INFORMATION"]),
+    (LogLevel::Debug, &["DEBUG", "DBG"]),
+    (LogLevel::Trace, &["TRACE", "TRC"]),
+];
+
 impl LogLevel {
     /// Returns true if this level should be indexed in the log_events hypertable
     pub fn is_indexable(&self) -> bool {
         matches!(self, LogLevel::Error | LogLevel::Warn)
     }
 
-    /// Parse a log level from a string, case-insensitive
+    /// Parse a log level from a string, case-insensitive (ASCII).
+    ///
+    /// Accepted spellings are [`LEVEL_SPELLINGS`]: `ERROR`, `ERR`, `FATAL`,
+    /// `CRITICAL`, `CRIT`, `WARN`, `WARNING`, `INFO`, `INFORMATION`, `DEBUG`,
+    /// `DBG`, `TRACE`, `TRC`. Anything else is `None` — callers decide whether
+    /// that is a rejected filter (the handlers return 400) or simply "this
+    /// token is not a level" (the line parser keeps looking).
+    ///
+    /// Hot path: the line parser calls this once per leading token of every
+    /// non-JSON ingested line, so it compares in place with
+    /// `eq_ignore_ascii_case` (which short-circuits on length) instead of
+    /// allocating an uppercased `String` per call, as it used to. Every level
+    /// name is ASCII, so ASCII-only folding accepts exactly the same spellings.
     pub fn parse(s: &str) -> Option<LogLevel> {
-        match s.to_uppercase().as_str() {
-            "ERROR" | "ERR" | "FATAL" | "CRITICAL" | "CRIT" => Some(LogLevel::Error),
-            "WARN" | "WARNING" => Some(LogLevel::Warn),
-            "INFO" | "INFORMATION" => Some(LogLevel::Info),
-            "DEBUG" | "DBG" => Some(LogLevel::Debug),
-            "TRACE" | "TRC" => Some(LogLevel::Trace),
-            _ => None,
-        }
+        LEVEL_SPELLINGS
+            .iter()
+            .find(|(_, spellings)| spellings.iter().any(|n| s.eq_ignore_ascii_case(n)))
+            .map(|(level, _)| *level)
     }
 }
 
@@ -430,6 +453,37 @@ mod tests {
         assert_eq!(LogLevel::parse("DEBUG"), Some(LogLevel::Debug));
         assert_eq!(LogLevel::parse("TRACE"), Some(LogLevel::Trace));
         assert_eq!(LogLevel::parse("unknown"), None);
+    }
+
+    #[test]
+    fn every_level_spelling_parses_in_any_ascii_case() {
+        // The table is the contract: the handlers quote it in their 400s and
+        // the line parser tries it per token, so a dropped spelling silently
+        // changes what a level filter means.
+        for (level, spellings) in LEVEL_SPELLINGS {
+            for spelling in *spellings {
+                assert_eq!(LogLevel::parse(spelling), Some(*level), "{spelling}");
+                assert_eq!(
+                    LogLevel::parse(&spelling.to_lowercase()),
+                    Some(*level),
+                    "{spelling} lowercased"
+                );
+                // Mixed case, and a near miss that must not match.
+                assert_eq!(
+                    LogLevel::parse(&format!("{spelling}N")),
+                    None,
+                    "{spelling}N"
+                );
+            }
+        }
+        assert_eq!(LogLevel::parse("Warning"), Some(LogLevel::Warn));
+        assert_eq!(LogLevel::parse("wArN"), Some(LogLevel::Warn));
+        assert_eq!(LogLevel::parse(""), None);
+        assert_eq!(
+            LogLevel::parse("  WARN  "),
+            None,
+            "callers trim, parse does not"
+        );
     }
 
     #[test]
