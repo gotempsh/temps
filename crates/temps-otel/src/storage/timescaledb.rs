@@ -9,8 +9,9 @@
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use futures::TryStreamExt;
 use sea_orm::{
-    ConnectionTrait, DatabaseBackend, DatabaseConnection, FromQueryResult, Statement,
+    ConnectionTrait, DatabaseBackend, DatabaseConnection, FromQueryResult, Statement, StreamTrait,
     TransactionTrait,
 };
 use std::sync::Arc;
@@ -18,8 +19,8 @@ use temps_core::escape::escape_like;
 use tracing::{debug, error, warn};
 
 use super::histogram_window::{
-    bucket_in_range, histogram_bucket, lookback_start, merge_summary, truncate_to_whole_buckets,
-    window_cumulative, CumulativeSnapshot, MAX_CUMULATIVE_SNAPSHOT_ROWS,
+    bucket_in_range, histogram_bucket, lookback_start, merge_summary, CumulativeSnapshot,
+    CumulativeWindows,
 };
 use super::label_aliases::label_alias;
 use super::{
@@ -977,12 +978,14 @@ impl TimescaleDbStorage {
             }
             format!("ON {}", conds.join(" AND "))
         };
-        let bind_tail = |mut values: Vec<sea_orm::Value>, row_limit: i64| {
+        let bind_tail = |mut values: Vec<sea_orm::Value>, row_limit: Option<i64>| {
             values.push(interval.to_string().into());
             for k in &query.group_by {
                 values.push(k.clone().into());
             }
-            values.push(row_limit.into());
+            if let Some(row_limit) = row_limit {
+                values.push(row_limit.into());
+            }
             values
         };
 
@@ -1033,7 +1036,7 @@ impl TimescaleDbStorage {
             .query_all(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
                 &delta_sql,
-                bind_tail(where_values, limit),
+                bind_tail(where_values, Some(limit)),
             ))
             .await?;
         for row in &delta_rows {
@@ -1090,10 +1093,15 @@ impl TimescaleDbStorage {
         };
         let (where_sql, where_values, next) = build_metrics_where(&scan_query);
         let (interval_param, first_group_param) = (next, next + 1);
-        let limit_param = first_group_param + query.group_by.len() as u32;
+        // Rows are streamed in (series, bucket) order into the window fold, so
+        // memory holds one row and the output windows, however many snapshots
+        // the range covers. The bucket arrays are read as text and parsed
+        // straight into vectors (no intermediate JSON values).
         let cumulative_sql = format!(
             "SELECT bucket, series, start_time, histogram_count, histogram_sum, \
-                    histogram_bounds, histogram_bucket_counts, {series} AS series_values_json \
+                    histogram_bounds::text AS bounds_text, \
+                    histogram_bucket_counts::text AS counts_text, \
+                    {series} AS series_values_json \
              FROM ( \
                  SELECT DISTINCT ON (bucket, series) * FROM ( \
                      SELECT time_bucket(${interval_param}::interval, timestamp) AS bucket, \
@@ -1108,33 +1116,36 @@ impl TimescaleDbStorage {
                  ) points \
                  ORDER BY bucket, series, timestamp DESC \
              ) latest \
-             ORDER BY bucket ASC \
-             LIMIT ${limit_param}",
+             ORDER BY series ASC, bucket ASC",
             gb_select = gb_select(first_group_param),
             series = series_json(""),
         );
-        let cumulative_rows = self
-            .db
-            .query_all(Statement::from_sql_and_values(
-                DatabaseBackend::Postgres,
-                &cumulative_sql,
-                bind_tail(where_values, MAX_CUMULATIVE_SNAPSHOT_ROWS as i64),
-            ))
-            .await?;
+        let start = query.start_time;
+        let mut fold = CumulativeWindows::new(
+            scan_from,
+            |bucket| bucket_in_range(bucket, start, interval_secs),
+            usize::try_from(limit).unwrap_or(usize::MAX),
+        );
         let mut group_json: std::collections::HashMap<String, Option<serde_json::Value>> =
             std::collections::HashMap::new();
-        let mut snapshots: Vec<CumulativeSnapshot<String>> =
-            Vec::with_capacity(cumulative_rows.len());
-        for row in &cumulative_rows {
+        let mut rows = self
+            .db
+            .stream(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                &cumulative_sql,
+                bind_tail(where_values, None),
+            ))
+            .await?;
+        while let Some(row) = rows.try_next().await? {
+            let series_values: Option<serde_json::Value> =
+                row.try_get("", "series_values_json").ok().flatten();
+            let group = series_json_key(&series_values);
+            if !group_json.contains_key(&group) {
+                group_json.insert(group.clone(), series_values);
+            }
             let snapshot = (|| {
-                let series_values: Option<serde_json::Value> =
-                    row.try_get("", "series_values_json").ok().flatten();
-                let group = series_json_key(&series_values);
-                group_json.entry(group.clone()).or_insert(series_values);
-                let bounds: Option<serde_json::Value> =
-                    row.try_get("", "histogram_bounds").ok().flatten();
-                let counts: Option<serde_json::Value> =
-                    row.try_get("", "histogram_bucket_counts").ok().flatten();
+                let bounds: String = row.try_get("", "bounds_text").ok()?;
+                let counts: String = row.try_get("", "counts_text").ok()?;
                 Some(CumulativeSnapshot {
                     series: row.try_get("", "series").ok()?,
                     group,
@@ -1151,27 +1162,25 @@ impl TimescaleDbStorage {
                         .ok()
                         .flatten()
                         .unwrap_or(0.0),
-                    bounds: parse_jsonb_f64_array(bounds.as_ref())?,
-                    bucket_counts: parse_jsonb_u64_array(counts.as_ref())?,
+                    bounds: serde_json::from_str(&bounds).ok()?,
+                    bucket_counts: serde_json::from_str(&counts).ok()?,
                 })
             })();
             if let Some(snapshot) = snapshot {
-                snapshots.push(snapshot);
+                fold.push(snapshot);
             }
         }
-        if truncate_to_whole_buckets(&mut snapshots, MAX_CUMULATIVE_SNAPSHOT_ROWS) {
+        drop(rows);
+        let (cumulative, truncated) = fold.finish();
+        if truncated {
             warn!(
                 project_id = query.project_id,
                 metric_name = ?query.metric_name,
-                cap = MAX_CUMULATIVE_SNAPSHOT_ROWS,
-                "query_metrics: cumulative histogram snapshots reached the row cap; \
-                 later buckets are omitted (narrow the time range or widen the bucket)"
+                limit,
+                "query_metrics: cumulative histogram windows exceed the row limit; \
+                 the latest buckets are omitted (narrow the time range or widen the bucket)"
             );
         }
-        let start = query.start_time;
-        let cumulative = window_cumulative(snapshots, scan_from, |bucket| {
-            bucket_in_range(bucket, start, interval_secs)
-        });
         for ((bucket, group), summary) in cumulative {
             let key = (bucket.timestamp_millis(), group);
             match windows.get_mut(&key) {

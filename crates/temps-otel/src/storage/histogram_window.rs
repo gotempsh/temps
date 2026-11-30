@@ -20,19 +20,13 @@
 //! add up. A restart begins a new series; a counter that goes backwards inside
 //! one series (an SDK that does not report a start time) is read as a reset.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::hash::Hash;
 
 use chrono::{DateTime, Duration, Utc};
 use tracing::debug;
 
 use crate::types::{HistogramSummary, MetricAggregation, MetricBucket};
-
-/// Upper bound on the cumulative snapshot rows one query reads: one row per
-/// (time bucket, series). At ~1 KiB per decoded row this caps the transient
-/// memory of a histogram query at roughly 50 MiB. A query that reaches it is
-/// truncated at a whole time bucket (see [`truncate_to_whole_buckets`]).
-pub(crate) const MAX_CUMULATIVE_SNAPSHOT_ROWS: usize = 50_000;
 
 /// The latest cumulative snapshot of one series within one time bucket.
 #[derive(Debug, Clone, PartialEq)]
@@ -76,35 +70,97 @@ pub(crate) fn bucket_in_range(
     }
 }
 
-/// Drop the last time bucket of a snapshot list that hit `cap`: rows arrive
-/// ordered by bucket, so the bucket the cap cut through may be missing some
-/// series and would read as a dip. Returns whether anything was truncated.
-pub(crate) fn truncate_to_whole_buckets<G>(
-    rows: &mut Vec<CumulativeSnapshot<G>>,
-    cap: usize,
-) -> bool {
-    if rows.len() < cap {
-        return false;
-    }
-    if let Some(last) = rows.iter().map(|r| r.bucket).max() {
-        rows.retain(|r| r.bucket < last);
-    }
-    true
-}
-
-/// Turn per-(bucket, series) cumulative snapshots into per-(bucket, group)
-/// window increases.
+/// Streams per-(bucket, series) cumulative snapshots into per-(bucket, group)
+/// window increases, holding only the previous snapshot and the output.
+///
+/// Snapshots must arrive ordered by `(series, bucket)`; the stores' queries
+/// sort them that way and stream the rows, so memory is bounded by the output
+/// (at most `max_keys` windows), never by the number of snapshots scanned.
 ///
 /// - `scan_from` is the earliest timestamp the store read (the lookback
 ///   start), or `None` when the query had no lower bound. A series' first
 ///   snapshot has no earlier one to subtract; its whole count belongs to the
 ///   window only when the series started inside the scanned range. Otherwise
-///   it is used as the baseline of the next window and contributes nothing.
+///   it is the baseline of the next window and contributes nothing.
 /// - `keep` decides which buckets are returned (the lookback buckets are only
 ///   baselines).
+/// - Past `max_keys` windows, the latest bucket is evicted to make room for an
+///   earlier one (the query answers the earliest buckets first, like its row
+///   limit), and [`Self::finish`] reports the truncation.
 ///
 /// Windowed summaries carry no min/max: a cumulative point's min/max cover the
 /// series' whole lifetime, not the window.
+pub(crate) struct CumulativeWindows<G, F> {
+    scan_from: Option<DateTime<Utc>>,
+    keep: F,
+    max_keys: usize,
+    prev: Option<CumulativeSnapshot<G>>,
+    out: HashMap<(DateTime<Utc>, G), HistogramSummary>,
+    keys_per_bucket: BTreeMap<DateTime<Utc>, usize>,
+    truncated: bool,
+}
+
+impl<G, F> CumulativeWindows<G, F>
+where
+    G: Clone + Eq + Hash,
+    F: Fn(DateTime<Utc>) -> bool,
+{
+    pub(crate) fn new(scan_from: Option<DateTime<Utc>>, keep: F, max_keys: usize) -> Self {
+        Self {
+            scan_from,
+            keep,
+            max_keys: max_keys.max(1),
+            prev: None,
+            out: HashMap::new(),
+            keys_per_bucket: BTreeMap::new(),
+            truncated: false,
+        }
+    }
+
+    /// Add the next snapshot, in `(series, bucket)` order.
+    pub(crate) fn push(&mut self, snapshot: CumulativeSnapshot<G>) {
+        let prev = self
+            .prev
+            .take()
+            .filter(|p| p.series == snapshot.series && p.bucket < snapshot.bucket);
+        if (self.keep)(snapshot.bucket) {
+            if let Some(increase) = window_increase(prev.as_ref(), &snapshot, self.scan_from) {
+                self.add(snapshot.bucket, snapshot.group.clone(), increase);
+            }
+        }
+        self.prev = Some(snapshot);
+    }
+
+    fn add(&mut self, bucket: DateTime<Utc>, group: G, increase: HistogramSummary) {
+        let key = (bucket, group);
+        if let Some(existing) = self.out.get_mut(&key) {
+            merge_summary(existing, increase);
+            return;
+        }
+        if self.out.len() >= self.max_keys {
+            self.truncated = true;
+            let Some(last) = self.keys_per_bucket.keys().next_back().copied() else {
+                return;
+            };
+            if bucket >= last {
+                return;
+            }
+            self.out.retain(|(b, _), _| *b != last);
+            self.keys_per_bucket.remove(&last);
+        }
+        *self.keys_per_bucket.entry(bucket).or_default() += 1;
+        self.out.insert(key, increase);
+    }
+
+    /// The windows, and whether `max_keys` truncated them.
+    pub(crate) fn finish(self) -> (HashMap<(DateTime<Utc>, G), HistogramSummary>, bool) {
+        (self.out, self.truncated)
+    }
+}
+
+/// [`CumulativeWindows`] over an unordered list, for callers that already hold
+/// the snapshots (and tests).
+#[cfg(test)]
 pub(crate) fn window_cumulative<G, F>(
     mut snapshots: Vec<CumulativeSnapshot<G>>,
     scan_from: Option<DateTime<Utc>>,
@@ -115,28 +171,11 @@ where
     F: Fn(DateTime<Utc>) -> bool,
 {
     snapshots.sort_by(|a, b| a.series.cmp(&b.series).then(a.bucket.cmp(&b.bucket)));
-
-    let mut out: HashMap<(DateTime<Utc>, G), HistogramSummary> = HashMap::new();
-    let mut previous: Option<&CumulativeSnapshot<G>> = None;
-    for snapshot in &snapshots {
-        let prev = previous.filter(|p| p.series == snapshot.series);
-        previous = Some(snapshot);
-        let Some(increase) = window_increase(prev, snapshot, scan_from) else {
-            continue;
-        };
-        if !keep(snapshot.bucket) {
-            continue;
-        }
-        match out.entry((snapshot.bucket, snapshot.group.clone())) {
-            std::collections::hash_map::Entry::Occupied(mut entry) => {
-                merge_summary(entry.get_mut(), increase);
-            }
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                entry.insert(increase);
-            }
-        }
+    let mut windows = CumulativeWindows::new(scan_from, keep, usize::MAX);
+    for snapshot in snapshots {
+        windows.push(snapshot);
     }
-    out
+    windows.finish().0
 }
 
 /// What one series observed between `prev` (the latest snapshot of an earlier
@@ -529,18 +568,36 @@ mod tests {
     }
 
     #[test]
-    fn truncation_drops_the_bucket_the_cap_cut_through() {
-        let mut rows = vec![
-            snap("a", 0, [1, 0, 0, 0]),
+    fn past_the_cap_the_latest_buckets_give_way_to_earlier_ones() {
+        let mut windows = CumulativeWindows::new(None, |_| true, 2);
+        // Series "a" fills both slots with buckets 5 and 10; series "b" then
+        // brings bucket 0, which evicts the latest bucket (10), and bucket 15,
+        // which no longer fits.
+        for snapshot in [
+            snap("a", 5, [1, 0, 0, 0]),
+            snap("a", 10, [2, 0, 0, 0]),
             snap("b", 0, [1, 0, 0, 0]),
-            snap("a", 5, [2, 0, 0, 0]),
-        ];
-        assert!(truncate_to_whole_buckets(&mut rows, 3));
-        assert_eq!(
-            rows.iter().map(|r| r.bucket).collect::<Vec<_>>(),
-            vec![at(0), at(0)]
-        );
-        assert!(!truncate_to_whole_buckets(&mut rows, 3));
+            snap("b", 15, [3, 0, 0, 0]),
+        ] {
+            windows.push(snapshot);
+        }
+        let (out, truncated) = windows.finish();
+        let mut buckets: Vec<_> = out.keys().map(|(b, _)| *b).collect();
+        buckets.sort();
+        assert!(truncated);
+        assert_eq!(buckets, vec![at(0), at(5)]);
+    }
+
+    #[test]
+    fn an_out_of_order_snapshot_is_not_used_as_a_baseline() {
+        let mut windows = CumulativeWindows::new(Some(at(-5)), |_| true, usize::MAX);
+        windows.push(snap("a", 10, [50, 0, 0, 0]));
+        // Earlier bucket after a later one: no baseline, and the series
+        // started before the scan, so nothing is counted for it.
+        windows.push(snap("a", 5, [40, 0, 0, 0]));
+        let (out, truncated) = windows.finish();
+        assert!(out.is_empty());
+        assert!(!truncated);
     }
 
     #[test]

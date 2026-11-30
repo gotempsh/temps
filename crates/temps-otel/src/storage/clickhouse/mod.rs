@@ -3511,47 +3511,50 @@ impl OtelStorage for ClickHouseOtelStorage {
              FROM metrics \
              WHERE {where_sql} AND {HISTOGRAM_ROW} AND temporality = 'cumulative' \
              GROUP BY bucket_ms, series \
-             ORDER BY bucket_ms ASC \
-             LIMIT ?"
+             ORDER BY series ASC, bucket_ms ASC"
         );
-        let cumulative_rows = bind_filters(self.read.query(&cumulative_sql), scan_from)
-            .bind(histogram_window::MAX_CUMULATIVE_SNAPSHOT_ROWS as u64)
-            .fetch_all::<ChCumulativeSnapshotRow>()
-            .await
+        // Streamed in (series, bucket) order into the window fold: memory
+        // holds one row and the output windows, not every snapshot scanned.
+        let start = query.start_time;
+        let mut fold = histogram_window::CumulativeWindows::new(
+            scan_from,
+            |bucket| histogram_window::bucket_in_range(bucket, start, secs),
+            usize::try_from(limit).unwrap_or(usize::MAX),
+        );
+        let mut cursor = bind_filters(self.read.query(&cumulative_sql), scan_from)
+            .fetch::<ChCumulativeSnapshotRow>()
             .map_err(|e| ch_query_err("query_metrics histogram (cumulative)", e))?;
-        let mut snapshots: Vec<histogram_window::CumulativeSnapshot<Vec<String>>> = cumulative_rows
-            .into_iter()
-            .filter_map(|r| {
-                Some(histogram_window::CumulativeSnapshot {
-                    series: r.series,
-                    group: r.series_values,
-                    bucket: chrono::Utc.timestamp_millis_opt(r.bucket_ms).single()?,
-                    start_time: (r.start_ms >= 0)
-                        .then(|| chrono::Utc.timestamp_millis_opt(r.start_ms).single())
-                        .flatten(),
-                    count: r.hcount,
-                    sum: r.hsum,
-                    bounds: r.hbounds,
-                    bucket_counts: r.hbuckets,
-                })
-            })
-            .collect();
-        if histogram_window::truncate_to_whole_buckets(
-            &mut snapshots,
-            histogram_window::MAX_CUMULATIVE_SNAPSHOT_ROWS,
-        ) {
+        while let Some(r) = cursor
+            .next()
+            .await
+            .map_err(|e| ch_query_err("query_metrics histogram (cumulative)", e))?
+        {
+            let Some(bucket) = chrono::Utc.timestamp_millis_opt(r.bucket_ms).single() else {
+                continue;
+            };
+            fold.push(histogram_window::CumulativeSnapshot {
+                series: r.series,
+                group: r.series_values,
+                bucket,
+                start_time: (r.start_ms >= 0)
+                    .then(|| chrono::Utc.timestamp_millis_opt(r.start_ms).single())
+                    .flatten(),
+                count: r.hcount,
+                sum: r.hsum,
+                bounds: r.hbounds,
+                bucket_counts: r.hbuckets,
+            });
+        }
+        let (windows, truncated) = fold.finish();
+        if truncated {
             tracing::warn!(
                 project_id = query.project_id,
                 metric_name = ?query.metric_name,
-                cap = histogram_window::MAX_CUMULATIVE_SNAPSHOT_ROWS,
-                "query_metrics: cumulative histogram snapshots reached the row cap; \
-                 later buckets are omitted (narrow the time range or widen the bucket)"
+                limit,
+                "query_metrics: cumulative histogram windows exceed the row limit; \
+                 the latest buckets are omitted (narrow the time range or widen the bucket)"
             );
         }
-        let start = query.start_time;
-        let windows = histogram_window::window_cumulative(snapshots, scan_from, |bucket| {
-            histogram_window::bucket_in_range(bucket, start, secs)
-        });
         for ((bucket, group), summary) in windows {
             let key = (bucket.timestamp_millis(), group);
             match hist_map.get_mut(&key) {
