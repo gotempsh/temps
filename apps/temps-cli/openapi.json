@@ -74472,7 +74472,7 @@
             ]
           },
           "cursor": {
-            "description": "Pagination cursor",
+            "description": "Pagination cursor from a previous reply's `next_cursor`. It remembers\nthe window it was issued for, so a continuation may omit\n`start_time`/`end_time`; every other filter must be repeated unchanged.",
             "type": [
               "string",
               "null"
@@ -74487,7 +74487,7 @@
             ]
           },
           "end_time": {
-            "description": "End of time range (ISO 8601). Defaults to now.",
+            "description": "End of time range (ISO 8601). Defaults to now, or, with a `cursor`,\nto the end of the window that cursor was issued for.",
             "type": [
               "string",
               "null"
@@ -74545,7 +74545,7 @@
             "type": "array"
           },
           "start_time": {
-            "description": "Start of time range (ISO 8601). Defaults to 1 hour ago.",
+            "description": "Start of time range (ISO 8601). Defaults to 1 hour ago, or, with a\n`cursor`, to the start of the window that cursor was issued for.",
             "type": [
               "string",
               "null"
