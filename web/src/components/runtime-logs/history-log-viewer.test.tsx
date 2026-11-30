@@ -139,10 +139,10 @@ test('"Keep searching" cannot send the previous search\'s cursor while the new f
   fireEvent.click(screen.getByRole('button', { name: 'ERROR' }))
   await waitFor(() => expect(releaseFiltered).toBeDefined())
 
-  // The previous page is still shown, but its cursor must not be usable.
-  const pending = screen.getByRole('button', { name: /Keep searching/ })
-  expect(pending.hasAttribute('disabled')).toBe(true)
-  fireEvent.click(pending)
+  // The previous search's empty page is a placeholder: no continuation of
+  // it is offered, and its progress is not shown under the new filters.
+  expect(screen.queryByRole('button', { name: /Keep searching/ })).toBeNull()
+  expect(screen.queryByText(/searched back to/)).toBeNull()
   await new Promise((resolve) => setTimeout(resolve, 20))
   expect(bodies.some((b) => b.cursor === 'first')).toBe(false)
 
@@ -221,4 +221,49 @@ test('a populated list says it is loading, not "Beginning of logs", while new fi
   await waitFor(() =>
     expect(screen.queryByText(/Loading results for the new filters/)).toBeNull()
   )
+})
+
+test('an empty previous page is not shown as "No logs found" while new filters load', async () => {
+  let releaseFiltered: (() => void) | undefined
+  mockApi({
+    'POST /logs/search': async (request) => {
+      const body = (await request.json()) as SearchBody
+      if (body.levels?.length) {
+        await new Promise<void>((resolve) => {
+          releaseFiltered = resolve
+        })
+      }
+      return jsonResponse({
+        lines: [],
+        next_cursor: null,
+        partial: false,
+        available_sources: [],
+      })
+    },
+  })
+
+  render(
+    <QueryClientProvider
+      client={
+        new QueryClient({ defaultOptions: { queries: { retry: false } } })
+      }
+    >
+      <MemoryRouter>
+        <HistoryLogViewer
+          project={{ id: 17, slug: 'web', name: 'web' } as ProjectResponse}
+        />
+      </MemoryRouter>
+    </QueryClientProvider>
+  )
+
+  await screen.findByText(/No logs found for the selected filters/)
+  fireEvent.click(screen.getByRole('button', { name: 'ERROR' }))
+  await waitFor(() => expect(releaseFiltered).toBeDefined())
+  // Still waiting on the new search: not "empty".
+  expect(
+    screen.queryByText(/No logs found for the selected filters/)
+  ).toBeNull()
+
+  releaseFiltered?.()
+  await screen.findByText(/No logs found for the selected filters/)
 })

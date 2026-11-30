@@ -852,7 +852,13 @@ export default function HistoryLogViewer({
   const canLoadOlder = !!effectiveNextCursor && !olderExhausted
   // Describes the latest page: the last "load older" reply once there is
   // one, the first page before that.
-  const paging = logPagingState(olderLastPage ?? data)
+  //
+  // While new filters' first page loads, `data` is the previous search's page
+  // kept as a placeholder: its progress and cursor say nothing about the new
+  // search, so the paging state is unknown until that page arrives.
+  const paging = logPagingState(
+    isPlaceholderData ? undefined : (olderLastPage ?? data)
+  )
 
   // Auto-load older logs when the sentinel enters the scroll viewport.
   // Lines are ASC (newest at the bottom) so "older" lives at the TOP of
@@ -1281,17 +1287,17 @@ export default function HistoryLogViewer({
 
         {/* Log lines */}
         <div className="border rounded-lg bg-background">
-          {isLoading && !data ? (
+          {(isLoading && !data) || (lines.length === 0 && isPlaceholderData) ? (
+            // An empty placeholder page is the previous search's answer, not
+            // this one's: keep loading rather than claim "no logs" or offer
+            // to continue a search that is being replaced.
             <div className="h-[500px] flex items-center justify-center">
               <Loader2 className="h-6 w-6 animate-spin text-muted-foreground" />
             </div>
-          ) : lines.length === 0 &&
-            (canLoadOlder || (isPlaceholderData && !!data?.next_cursor)) ? (
-            // Placeholder data from the previous filters keeps the stalled
-            // state on screen, busy, until the new first page arrives.
+          ) : lines.length === 0 && canLoadOlder ? (
             <StalledSearchState
               searchedBackTo={paging.searchedBackTo}
-              loading={loadingOlder || isPlaceholderData}
+              loading={loadingOlder}
               error={olderError}
               onKeepSearching={() => void handleLoadOlder()}
             />
