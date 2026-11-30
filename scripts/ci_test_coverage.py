@@ -256,8 +256,17 @@ class Selection:
     ignored: bool = False
 
 
+# A test group written as a job's `env` instead of a matrix entry: the required
+# unit groups are separate jobs, so that skipping one still reports its check.
+JOB_ENV_GROUP = "NEXTEST_GROUP"
+JOB_ENV_KEYS = {"NEXTEST_FILTER": "filter", "NEXTEST_ARCHIVE": "archive"}
+
+
 def _matrix_entries(text: str) -> list[dict[str, str]]:
-    """The `- group:` entries of a workflow, with their `filter` and `archive`.
+    """The test groups of a workflow, with their `filter` and `archive`.
+
+    A group is a `- group:` matrix entry, or a job whose `env` sets
+    `NEXTEST_GROUP` and `NEXTEST_FILTER`.
 
     A line parser so CI needs no PyYAML. It fails closed in `selections`: a
     group without a filter is an error, not an empty selection.
@@ -267,6 +276,7 @@ def _matrix_entries(text: str) -> list[dict[str, str]]:
     index = 0
     current: dict[str, str] | None = None
     item_indent = 0
+    keys = {"filter": "filter", "archive": "archive"}
     while index < len(lines):
         line = lines[index]
         stripped = line.strip()
@@ -276,6 +286,14 @@ def _matrix_entries(text: str) -> list[dict[str, str]]:
             current = {"group": stripped.split(":", 1)[1].strip()}
             entries.append(current)
             item_indent = indent
+            keys = {"filter": "filter", "archive": "archive"}
+            continue
+        if stripped.startswith(f"{JOB_ENV_GROUP}:"):
+            current = {"group": stripped.split(":", 1)[1].strip()}
+            entries.append(current)
+            # The other keys are this line's siblings, not its children.
+            item_indent = indent - 1
+            keys = JOB_ENV_KEYS
             continue
         if current is None or not stripped or stripped.startswith("#"):
             continue
@@ -283,8 +301,9 @@ def _matrix_entries(text: str) -> list[dict[str, str]]:
             current = None
             continue
         key, separator, value = stripped.partition(":")
-        if not separator or key not in {"filter", "archive"}:
+        if not separator or key not in keys:
             continue
+        key = keys[key]
         value = value.strip()
         if value in {">-", ">", "|", "|-"}:
             block: list[str] = []

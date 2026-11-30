@@ -119,6 +119,54 @@ class WorkflowParsingTests(unittest.TestCase):
         self.assertEqual(entries[0]["filter"], "(package(temps-a) or package(temps-b)) and kind(=lib)")
         self.assertEqual(entries[1]["archive"], "docker-tests")
 
+    def test_groups_written_as_job_env_are_read(self) -> None:
+        text = workflow(
+            """\
+            unit-a:
+              name: Unit Tests (unit-a)
+              env:
+                NEXTEST_GROUP: unit-a
+                # A comment naming package(nothing).
+                NEXTEST_FILTER: >-
+                  (package(temps-a) or
+                  package(temps-b))
+                  and kind(=lib)
+              steps: &steps
+                - name: Run
+                  run: echo filter: not-a-filter
+            unit-b:
+              env:
+                NEXTEST_GROUP: unit-b
+                NEXTEST_ARCHIVE: docker-tests
+                NEXTEST_FILTER: package(temps-c) and kind(=lib)
+              steps: *steps
+            other:
+              strategy:
+                matrix:
+                  include:
+                    - group: docker
+                      filter: package(temps-d)
+            """
+        )
+        entries = coverage._matrix_entries(text)
+        self.assertEqual([entry["group"] for entry in entries], ["unit-a", "unit-b", "docker"])
+        self.assertEqual(entries[0]["filter"], "(package(temps-a) or package(temps-b)) and kind(=lib)")
+        self.assertEqual(entries[1], {"group": "unit-b", "archive": "docker-tests", "filter": "package(temps-c) and kind(=lib)"})
+        self.assertEqual(entries[2]["filter"], "package(temps-d)")
+
+    def test_a_job_env_group_does_not_take_a_matrix_key_for_its_filter(self) -> None:
+        # `filter:` belongs to matrix entries; under a job's env it is some
+        # other setting, and the group must be reported as having no filter.
+        text = workflow(
+            """\
+            unit-a:
+              env:
+                NEXTEST_GROUP: unit-a
+                filter: package(temps-a)
+            """
+        )
+        self.assertEqual(coverage._matrix_entries(text), [{"group": "unit-a"}])
+
     def test_cargo_test_lines_become_selections(self) -> None:
         text = textwrap.dedent(
             """\
