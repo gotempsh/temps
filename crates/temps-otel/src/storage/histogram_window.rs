@@ -119,7 +119,11 @@ where
     /// Add the next snapshot, in `(series, bucket, timestamp)` order. A
     /// snapshot taken before the query start may share its bucket with the
     /// next one (the bucket that holds the start): it is then that bucket's
-    /// baseline, so only what was observed after the start is counted.
+    /// baseline, so the bucket counts what was observed since that snapshot.
+    /// That is an approximation: a cumulative snapshot does not say when each
+    /// observation happened, so observations made between the baseline and
+    /// the query start are counted too. They are kept rather than dropped,
+    /// since dropping them would also drop the ones made after the start.
     pub(crate) fn push(&mut self, snapshot: CumulativeSnapshot<G>) {
         let prev = self.prev.take().filter(|p| {
             p.series == snapshot.series
@@ -212,37 +216,53 @@ fn window_increase<G>(
         };
         return started_in_bucket.then(whole);
     };
-    let comparable = prev.bounds == cur.bounds
-        && prev.bucket_counts.len() == cur.bucket_counts.len()
-        && cur.count >= prev.count
-        && cur
-            .bucket_counts
-            .iter()
-            .zip(&prev.bucket_counts)
-            .all(|(c, p)| c >= p);
+    // A series that changed its bucket bounds without restarting is the same
+    // stream (bounds are not part of a cumulative series' identity): both
+    // snapshots are compared on the bounds they share, so only the
+    // observations since `prev` are counted. With no shared bound the window
+    // is one bucket, and its quantile is unavailable.
+    let (bounds, prev_counts, cur_counts) =
+        if prev.bounds == cur.bounds && prev.bucket_counts.len() == cur.bucket_counts.len() {
+            (
+                cur.bounds.clone(),
+                prev.bucket_counts.clone(),
+                cur.bucket_counts.clone(),
+            )
+        } else {
+            let shared: Vec<f64> = cur
+                .bounds
+                .iter()
+                .filter(|b| prev.bounds.contains(b))
+                .copied()
+                .collect();
+            let prev_counts = coarsen(&prev.bounds, &prev.bucket_counts, &shared);
+            let cur_counts = coarsen(&cur.bounds, &cur.bucket_counts, &shared);
+            (shared, prev_counts, cur_counts)
+        };
+    let comparable =
+        cur.count >= prev.count && cur_counts.iter().zip(&prev_counts).all(|(c, p)| c >= p);
     if !comparable {
-        // The running total went backwards (or the bucket layout changed):
-        // the series restarted, and everything it holds now is new.
+        // The running total went backwards: the series restarted, and
+        // everything it holds now is new.
         return Some(whole());
     }
-    let bucket_counts: Vec<u64> = cur
-        .bucket_counts
+    let bucket_counts: Vec<u64> = cur_counts
         .iter()
-        .zip(&prev.bucket_counts)
+        .zip(&prev_counts)
         .map(|(c, p)| c - p)
         .collect();
     let sum = match (cur.sum, prev.sum) {
         (Some(c), Some(p)) => c - p,
         // One side has no sum: estimate the window's from its buckets rather
         // than subtracting a sum that was never reported.
-        _ => estimate_sum(&cur.bounds, &bucket_counts),
+        _ => estimate_sum(&bounds, &bucket_counts),
     };
     Some(HistogramSummary {
         count: cur.count - prev.count,
         sum,
         min: None,
         max: None,
-        bounds: cur.bounds.clone(),
+        bounds,
         bucket_counts,
     })
 }
@@ -677,11 +697,47 @@ mod tests {
     }
 
     #[test]
-    fn changed_bounds_are_a_reset() {
-        let mut later = snap("a", 5, [200, 0, 0, 0]);
+    fn changed_bounds_continue_the_series_on_shared_bounds() {
+        // Bounds [10, 100, 500] -> [10, 50, 500] without a restart: compared
+        // on [10, 500], only the 10 new observations in (10, 500] count.
+        let mut later = snap("a", 5, [100, 5, 5, 0]);
+        later.bounds = vec![10.0, 50.0, 500.0];
+        let summaries = window_cumulative(
+            vec![snap("a", 0, [100, 0, 0, 0]), later],
+            Some(at(-5)),
+            |_| true,
+        );
+        let s = &summaries[&(at(5), String::new())];
+        assert_eq!(s.count, 10);
+        assert_eq!(s.bounds, vec![10.0, 500.0]);
+        assert_eq!(s.bucket_counts, vec![0, 10, 0]);
+    }
+
+    #[test]
+    fn changed_bounds_with_fewer_observations_are_a_reset() {
+        let mut later = snap("a", 5, [20, 0, 0, 0]);
         later.bounds = vec![5.0, 50.0, 500.0];
         let out = windows(vec![snap("a", 0, [100, 0, 0, 0]), later], Some(at(-5)));
-        assert_eq!(out, vec![(at(5), vec![200, 0, 0, 0])]);
+        assert_eq!(out, vec![(at(5), vec![20, 0, 0, 0])]);
+    }
+
+    #[test]
+    fn changed_bounds_with_nothing_shared_keep_count_and_drop_the_quantile() {
+        let mut later = snap("a", 5, [100, 0, 0, 0]);
+        later.count = 130;
+        later.bucket_counts = vec![100, 30];
+        later.bounds = vec![7.0];
+        let summaries = window_cumulative(
+            vec![snap("a", 0, [100, 0, 0, 0]), later],
+            Some(at(-5)),
+            |_| true,
+        );
+        let s = &summaries[&(at(5), String::new())];
+        assert_eq!(
+            (s.count, s.bounds.clone(), s.bucket_counts.clone()),
+            (30, vec![], vec![30])
+        );
+        assert_eq!(histogram_quantile(0.95, &s.bounds, &s.bucket_counts), None);
     }
 
     #[test]
