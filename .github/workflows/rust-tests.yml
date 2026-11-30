@@ -1010,7 +1010,8 @@ jobs:
   # Build every test binary exactly once, archive it, share across all
   # downstream test jobs.
   # ---------------------------------------------------------------------------
-  # Two archives, not one: `cargo nextest archive --workspace` unifies
+  # Two builds, not one (the default one is then packed into an archive per
+  # reader, see its step): `cargo nextest archive --workspace` unifies
   # features the same way for every crate in a given invocation, so as long
   # as every consumer of an archive selects tests via `-E 'package(...)'`
   # (not `-p`, which nextest rejects alongside --archive-file anyway) against
@@ -1156,16 +1157,31 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
 
       - name: Archive default-feature test binaries
-        # Used by unit-tests (both groups) and the docker-deployments
-        # integration group -- none of them need temps-providers/temps-backup's
+        # Used by the unit groups and the integration groups that need no
         # docker-tests feature.
         # `cargo test --no-run` first, for the JSON list of every unit and
-        # whether it was rebuilt (verify and prune below read it); the archive
-        # then runs the same build, all fresh, and packs it.
+        # whether it was rebuilt (verify and prune below read it); each archive
+        # then runs the same build, all fresh, and packs part of it.
+        #
+        # One archive per reader, not one for everybody: the single archive
+        # was 4.7 GB and held 266 binaries, of which a unit group runs about
+        # 50. Each required unit job downloaded and unpacked all of it, which
+        # took from two minutes to twelve depending on where its runner was.
+        # ci_test_coverage.py writes each archive's filterset from the
+        # filtersets of the groups that read it, so a binary a group can
+        # select is always in the archive that group downloads.
         run: |
           cargo test --no-run --workspace --all-targets --message-format=json-render-diagnostics \
             > cargo-messages-default.json
-          cargo nextest archive --workspace --all-targets --archive-file test-binaries-default.tar.zst
+          for archive in unit-a unit-b unit-integration default; do
+            also=()
+            # scripts/sentry-acceptance.sh runs this crate from the default archive.
+            if [[ "$archive" == default ]]; then also=(--also 'package(=temps-error-tracking)'); fi
+            binaries=$(python3 scripts/ci_test_coverage.py --archive-filterset "$archive" "${also[@]}")
+            cargo nextest archive --workspace --all-targets -E "$binaries" \
+              --archive-file "test-binaries-$archive.tar.zst"
+          done
+          ls -l test-binaries-*.tar.zst
         env:
           CARGO_INCREMENTAL: 0
 
@@ -1233,11 +1249,39 @@ jobs:
             ~/.cargo/git/db
           key: test-target-v1-${{ runner.os }}-${{ steps.cache-key.outputs.os }}-${{ steps.cache-key.outputs.rustc }}-${{ steps.cache-key.outputs.lock }}-${{ github.sha }}
 
+      - name: Upload the unit-a archive
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-binaries-unit-a
+          path: test-binaries-unit-a.tar.zst
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+      - name: Upload the unit-b archive
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-binaries-unit-b
+          path: test-binaries-unit-b.tar.zst
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+      - name: Upload the unit-integration archive
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-binaries-unit-integration
+          path: test-binaries-unit-integration.tar.zst
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
       - name: Upload default-feature archive
         uses: actions/upload-artifact@v7
         with:
           name: test-binaries-default
           path: test-binaries-default.tar.zst
+          if-no-files-found: error
           compression-level: 0
           retention-days: 1
 
@@ -1267,8 +1311,8 @@ jobs:
   # without a runner.
   #
   # The steps are written once, under `unit-a`, and shared through a YAML
-  # anchor. The group and its nextest filterset are the job's `env`;
-  # scripts/ci_test_coverage.py reads the selections from there.
+  # anchor. The group, its nextest filterset and the archive it reads are the
+  # job's `env`; scripts/ci_test_coverage.py reads the selections from there.
   unit-a:
     name: Unit Tests (unit-a)
     runs-on: ubuntu-latest
@@ -1280,6 +1324,7 @@ jobs:
       actions: read
     env:
       NEXTEST_GROUP: unit-a
+      NEXTEST_ARCHIVE: unit-a
       # kind(=lib): the old `--lib` flag excluded tests/*.rs integration
       # test files. Some of those files (e.g. temps-providers' Docker
       # integration tests) were never run by ANY CI job and aren't
@@ -1413,7 +1458,7 @@ jobs:
       - name: Download test binaries
         uses: actions/download-artifact@v8
         with:
-          name: test-binaries-default
+          name: test-binaries-${{ env.NEXTEST_ARCHIVE }}
 
       - name: Verify TimescaleDB is ready
         run: |
@@ -1443,7 +1488,7 @@ jobs:
         # twice and writes the JUnit report the next two steps read.
         run: >-
           cargo nextest run --profile ci --no-tests=pass
-          --archive-file test-binaries-default.tar.zst --workspace-remap .
+          --archive-file test-binaries-${{ env.NEXTEST_ARCHIVE }}.tar.zst --workspace-remap .
           -E '(${{ env.NEXTEST_FILTER }}) and (${{ needs.changes.outputs.tests || 'all()' }})'
 
       - name: Report disk usage
@@ -1486,6 +1531,7 @@ jobs:
     permissions: *unit-test-permissions
     env:
       NEXTEST_GROUP: unit-b
+      NEXTEST_ARCHIVE: unit-b
       # `not (temps-git and *_real_api)`: those tests call the live
       # github.com / gitlab.com REST APIs unauthenticated, so they share
       # a per-IP rate limit with every other job on the runner fleet.
@@ -1543,6 +1589,7 @@ jobs:
     permissions: *unit-test-permissions
     env:
       NEXTEST_GROUP: unit-integration
+      NEXTEST_ARCHIVE: unit-integration
       # The kind(=test) counterpart to the two groups above, plus the
       # test modules inside binaries and examples: everything that is
       # not a library test and does not need a Docker build or a
