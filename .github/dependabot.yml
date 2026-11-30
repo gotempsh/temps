@@ -3,6 +3,22 @@
 
 version: 2
 
+# When and how many: every pull request opened here runs the whole CI suite,
+# and each one merged runs it again on `main`. Opened one per dependency at
+# 11:00 UTC on a Monday, a week's updates were 10 to 13 pull requests inside
+# one hour of the working day, more jobs than GitHub runs at once, and every
+# other pull request queued behind them for two hours (measured). So:
+#
+#   - the schedule is 05:00 UTC, the quietest hours CI has, and the first
+#     runs are over before anyone is waiting for a runner;
+#   - every ecosystem opens at most two pull requests, one for minor and
+#     patch updates and one for majors (three for web/, where React keeps a
+#     group of its own). Fewer pull requests also means fewer of them rebased,
+#     and re-run, each time one is merged.
+#
+# A major update that needs a code change holds back the other majors in its
+# group. Fix it in that pull request, or comment `@dependabot ignore <name>
+# major version` there to drop it from the group.
 updates:
   # Rust workspace (51 crates under a single Cargo.lock at the repo root).
   - package-ecosystem: "cargo"
@@ -10,8 +26,8 @@ updates:
     schedule:
       interval: "weekly"
       day: "monday"
-      time: "06:00"
-      timezone: "America/New_York"
+      time: "05:00"
+      timezone: "Etc/UTC"
     open-pull-requests-limit: 10
     labels:
       - "dependencies"
@@ -57,13 +73,18 @@ updates:
           - "version-update:semver-major"
     groups:
       # Patch/minor bumps are low-risk and numerous across 51 crates; batching
-      # them into one PR keeps the review queue sane. Majors are left
-      # ungrouped so each gets its own PR and full CI signal, since majors
-      # are the ones most likely to need an actual code change.
+      # them into one PR keeps the review queue sane.
       cargo-minor-patch:
         update-types:
           - "minor"
           - "patch"
+      # Majors share one pull request too (see the note at the top of this
+      # file). They used to get one each for a CI signal of their own: six to
+      # eight full runs every Monday, plus a rebase and re-run of the rest
+      # after each merge, since they all change Cargo.lock.
+      cargo-major:
+        update-types:
+          - "major"
 
   # Web frontend (web/). Package manager is bun (web/bun.lock present, no
   # package-lock.json/yarn.lock/pnpm-lock.yaml) per CLAUDE.md, which is why
@@ -73,8 +94,8 @@ updates:
     schedule:
       interval: "weekly"
       day: "monday"
-      time: "06:00"
-      timezone: "America/New_York"
+      time: "05:00"
+      timezone: "Etc/UTC"
     open-pull-requests-limit: 10
     labels:
       - "dependencies"
@@ -121,6 +142,16 @@ updates:
         update-types:
           - "minor"
           - "patch"
+      web-major:
+        patterns:
+          - "*"
+        exclude-patterns:
+          - "react"
+          - "react-dom"
+          - "@types/react"
+          - "@types/react-dom"
+        update-types:
+          - "major"
 
   # GitHub Actions used across .github/workflows/*.yml (including this PR's
   # new dependency-scan.yml).
@@ -129,8 +160,8 @@ updates:
     schedule:
       interval: "weekly"
       day: "monday"
-      time: "06:00"
-      timezone: "America/New_York"
+      time: "05:00"
+      timezone: "Etc/UTC"
     open-pull-requests-limit: 10
     labels:
       - "dependencies"
@@ -140,3 +171,6 @@ updates:
         update-types:
           - "minor"
           - "patch"
+      github-actions-major:
+        update-types:
+          - "major"
