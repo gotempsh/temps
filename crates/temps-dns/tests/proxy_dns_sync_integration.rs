@@ -396,7 +396,7 @@ async fn readiness_rejects_mismatched_or_non_authoritative_dns_answers() {
             response.add_answer(Record::from_rdata(
                 name,
                 0,
-                RData::TXT(TXT::new(vec![value.into()])),
+                RData::TXT(TXT::try_from(value.to_string()).expect("a valid TXT value")),
             ));
             match invalid {
                 "id" => response.metadata.id = response.metadata.id.wrapping_add(1),
