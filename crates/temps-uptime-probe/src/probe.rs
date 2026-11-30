@@ -759,10 +759,8 @@ mod tests {
             expected: vec![normalize_dns_value("site-verification=AbC123")],
             timeout_ms: None,
         };
-        let answer = dns_answer(&RData::TXT(TXT::new(vec![
-            "site-verification=AbC123".to_string()
-        ])))
-        .expect("a TXT answer");
+        let txt = TXT::try_from("site-verification=AbC123".to_string()).expect("a valid TXT value");
+        let answer = dns_answer(&RData::TXT(txt)).expect("a TXT answer");
         assert_eq!(
             judge_dns(&check, "example.com", &[answer], FAST).status,
             ProbeStatus::Operational
