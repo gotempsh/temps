@@ -272,10 +272,12 @@ Docker-dependent tests run as part of the normal test suite and skip gracefully 
 
 ### What CI runs on a pull request
 
-Every pull request runs the required checks: formatting, Clippy, the build, the
-three unit test groups, the web type check and the workflow contracts. The
-slower suites, which no required check depends on, run on every push to `main`
-and on a pull request only when it carries a label that asks for them:
+Every pull request runs the checks a merge waits for, and the fast ones:
+formatting, Clippy and the test build (reported together as **Cargo Check**), the
+three unit test groups, the web type check, the OpenAPI spec format and the
+workflow contracts. The slower suites, which no required check depends on, run on
+every push to `main` and on a pull request only when it carries a label that asks
+for them:
 
 | Label | Runs on the pull request |
 |---|---|
