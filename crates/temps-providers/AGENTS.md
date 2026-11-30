@@ -79,4 +79,4 @@ feature on in core and every engine crate too. Orchestrator tests take minutes:
   runs the integration binaries except `role_reconciler_integration`, which runs in
   `migrations`. `docker-serial` selects nothing else here. No allow-list entry.
   Every group but `unit-a` runs on `main`, and on a pull request only with the
-  `ci-integration` label.
+  `ci-integration` or `ci-full` label.

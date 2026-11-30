@@ -78,4 +78,4 @@ It does not own:
 (`services/node_service.rs`, `handlers/nodes.rs`) skips when both are missing and
 panics on a failed setup; the others skip on any setup error. CI runs the crate
 in **docker-deployments** only, through `package(temps-nodes)`: on `main`, and
-on a pull request only with the `ci-integration` label.
+on a pull request only with the `ci-integration` or `ci-full` label.

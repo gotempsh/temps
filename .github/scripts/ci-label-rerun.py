@@ -17,6 +17,10 @@ for label events itself, any label would start a run that cancels the one in
 progress, and that run's skipped jobs would report the required checks as
 passing over the results of the run that tested the commit.
 
+ci-labels.yml starts this only for pull requests into the branches Rust Tests
+runs for, which is what ties a pull request to one run: the run is found by
+the head commit, branch and repository.
+
 What happens to the latest Rust Tests run of the pull request's current head:
 
   no run yet, or `changes` has not read the labels yet   nothing: it will
@@ -103,11 +107,19 @@ def labels_read_at(run: dict[str, Any], jobs: list[dict[str, Any]]) -> tuple[str
 
     Returns ("pending", None) while it has not, ("read", time) once the step
     has started, and ("unknown", None) when the attempt went by without it.
+
+    "Re-run failed jobs" starts an attempt that reuses the earlier attempt's
+    change detection instead of running it again, so that attempt decided on
+    the labels the earlier one read. The job of this attempt counts when there
+    is one; otherwise the newest earlier one does, and its read time says
+    whether it saw the label. Should that be a full re-run whose own jobs are
+    not listed yet, the cost is one more restart, never a missed label.
     """
     attempt = run.get("run_attempt")
+    candidates = [job for job in jobs if job.get("name") == CHANGES_JOB]
     job = next(
-        (job for job in jobs if job.get("name") == CHANGES_JOB and job.get("run_attempt") == attempt),
-        None,
+        (job for job in candidates if job.get("run_attempt") == attempt),
+        max(candidates, key=lambda job: job.get("run_attempt") or 0, default=None),
     )
     finished = run.get("status") == "completed"
     if job is None:

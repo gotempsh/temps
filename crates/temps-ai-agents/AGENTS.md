@@ -79,4 +79,4 @@ tests use local Docker and skip without it or the node sandbox image:
 `test_executor_happy_path_clones_pushes_creates_pr` is ignored as known broken.
 CI: `docker-deployments` (`kind(=lib)`); no `tests/` binary or allow-list entry.
 That group runs on `main`, and on a pull request only with the `ci-integration`
-label.
+or `ci-full` label.

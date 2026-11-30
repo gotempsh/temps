@@ -78,4 +78,4 @@ four TimescaleDB binaries in `tests/`. All but `test_pgvector_extension` pass ea
 when `TEMPS_TEST_DATABASE_URL` is non-empty (empty counts as unset). Most skip
 without Docker, but 12 in `migration_tests.rs`, including `test_migration_up`,
 panic. CI: the `migrations` group runs every target with that variable emptied,
-on `main` and on a pull request only with the `ci-integration` label.
+on `main` and on a pull request only with the `ci-integration` or `ci-full` label.

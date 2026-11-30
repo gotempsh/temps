@@ -328,7 +328,8 @@ regenerate with `bun run scripts/generate-docs.ts --output docs/CLI.md` and
   only adds jobs; never gate a required check, or a job one waits for, on a
   label. `python3 scripts/ci_test_coverage.py --on-request` lists the test
   binaries only an integration group selects: a pull request that changes one of
-  those crates has not run that crate's tests until it carries `ci-integration`.
+  those crates has not run that crate's tests until it carries `ci-integration`
+  or `ci-full`.
 
 
 ```bash

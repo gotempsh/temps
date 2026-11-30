@@ -25,9 +25,15 @@ name: CI Labels
 # Only people with triage rights can add a label. A pull request from a fork
 # gets a read-only token whatever is written here, so the job fails with the
 # manual route: "Re-run all jobs" on the Rust Tests run reads the label too.
+#
+# The base branches are the ones Rust Tests runs for, and must stay so (a test
+# compares the two). A branch can be the head of two pull requests with
+# different bases; Rust Tests runs for one of them only, and a label on the
+# other must not restart that run.
 on:
   pull_request:
     types: [labeled]
+    branches: [main]
 
 permissions: {}
 

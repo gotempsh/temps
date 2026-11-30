@@ -119,11 +119,35 @@ class DecisionTests(unittest.TestCase):
         jobs = [changes_job(ASKED + rerun.CLOCK_MARGIN)]
         self.assertEqual(rerun.decide(run(), jobs, ASKED).action, rerun.NOTHING)
 
-    def test_only_the_current_attempt_counts(self) -> None:
-        # A re-run that is still queued lists no jobs of its own yet; the
-        # previous attempt's change detection says nothing about it.
-        previous = [changes_job(ASKED - timedelta(minutes=20), attempt=1)]
-        self.assertEqual(rerun.decide(run("queued", attempt=2), previous, ASKED).action, rerun.NOTHING)
+    def test_a_partial_rerun_that_reuses_change_detection_is_restarted(self) -> None:
+        # "Re-run failed jobs": attempt 2 runs the failed jobs and reuses
+        # attempt 1's change detection, which read the labels before this one.
+        reused = [
+            changes_job(ASKED - timedelta(minutes=20), attempt=1),
+            {"name": "Unit Tests (unit-a)", "status": "in_progress", "run_attempt": 2, "steps": []},
+        ]
+        self.assertEqual(
+            rerun.decide(run("in_progress", attempt=2), reused, ASKED).action, rerun.CANCEL_THEN_RERUN
+        )
+        self.assertEqual(rerun.decide(run("completed", attempt=2), reused, ASKED).action, rerun.RERUN)
+
+    def test_a_full_rerun_is_judged_by_its_own_change_detection(self) -> None:
+        # Both attempts are listed: the current one's job decides.
+        earlier = changes_job(ASKED - timedelta(minutes=20), attempt=1)
+        for current, expected in (
+            (changes_job(None, status="queued", attempt=2), rerun.NOTHING),
+            (changes_job(ASKED + timedelta(minutes=1), status="in_progress", attempt=2), rerun.NOTHING),
+            (changes_job(ASKED - timedelta(minutes=1), attempt=2), rerun.CANCEL_THEN_RERUN),
+        ):
+            for jobs in ([earlier, current], [current, earlier]):
+                with self.subTest(current=current["status"], first=jobs[0]["run_attempt"]):
+                    self.assertEqual(rerun.decide(run("in_progress", attempt=2), jobs, ASKED).action, expected)
+
+    def test_a_reused_change_detection_that_read_the_label_is_left_alone(self) -> None:
+        # The label was added, the run restarted and read it, then failed
+        # jobs were re-run: nothing is missing.
+        reused = [changes_job(ASKED + timedelta(minutes=2), attempt=2)]
+        self.assertEqual(rerun.decide(run("in_progress", attempt=3), reused, ASKED).action, rerun.NOTHING)
 
     def test_a_finished_run_that_never_read_the_labels_is_rerun(self) -> None:
         for jobs in (
@@ -326,7 +350,20 @@ class WorkflowTests(unittest.TestCase):
 
     def test_only_an_added_label_starts_it(self) -> None:
         # Removing a label must not restart, and so cancel, anything.
-        self.assertEqual(self.labels["on"], {"pull_request": {"types": ["labeled"]}})
+        self.assertEqual(list(self.labels["on"]), ["pull_request"])
+        self.assertEqual(self.labels["on"]["pull_request"]["types"], ["labeled"])
+
+    def test_it_runs_for_the_pull_requests_rust_tests_runs_for(self) -> None:
+        # One branch can be the head of two pull requests with different
+        # bases. The run is found by its head, so a label on a pull request
+        # Rust Tests does not run for would restart the other one's run.
+        branches = self.rust_tests["on"]["pull_request"]["branches"]
+        self.assertEqual(self.labels["on"]["pull_request"]["branches"], branches)
+        # With one base, a head has at most one open pull request here. A
+        # second base needs the run chosen by more than its head.
+        self.assertEqual(len(branches), 1)
+        self.assertNotIn("branches-ignore", self.labels["on"]["pull_request"])
+        self.assertNotIn("branches-ignore", self.rust_tests["on"]["pull_request"])
 
     def test_rust_tests_does_not_listen_for_labels(self) -> None:
         # A run started by a label event cancels the run in progress and
