@@ -27,13 +27,13 @@ time.workspace = true
 arc-swap.workspace = true
 rand08 = { package = "rand", version = "0.8" }
 ed25519-dalek = "3"
-tokenless-core = { git = "https://github.com/gotempsh/tokenless", rev = "b4cd17ce252d162d82eb695fba3d06ee56fae08d" }
-tokenless-dataplane = { git = "https://github.com/gotempsh/tokenless", rev = "b4cd17ce252d162d82eb695fba3d06ee56fae08d" }
+tokenless-core = { git = "https://github.com/gotempsh/tokenless", rev = "163a347ede791f6ff683f576c585c84cdcfc7686" }
+tokenless-dataplane = { git = "https://github.com/gotempsh/tokenless", rev = "163a347ede791f6ff683f576c585c84cdcfc7686" }
 
 [dev-dependencies]
 base64.workspace = true
 rustls-pemfile.workspace = true
-tokenless-control = { git = "https://github.com/gotempsh/tokenless", rev = "b4cd17ce252d162d82eb695fba3d06ee56fae08d" }
+tokenless-control = { git = "https://github.com/gotempsh/tokenless", rev = "163a347ede791f6ff683f576c585c84cdcfc7686" }
 tokio = { workspace = true, features = ["test-util"] }
 
 [lints]

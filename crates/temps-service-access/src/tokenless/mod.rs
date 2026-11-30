@@ -25,7 +25,7 @@ use crate::{error::AccessError, types::SandboxAccessPolicy};
 
 /// The immutable SDK contract this adapter is compiled against. Upgrading the
 /// dependency does not by itself enable live access.
-pub const SDK_REVISION: &str = "b4cd17ce252d162d82eb695fba3d06ee56fae08d";
+pub const SDK_REVISION: &str = "163a347ede791f6ff683f576c585c84cdcfc7686";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IntegrationBlocker {
