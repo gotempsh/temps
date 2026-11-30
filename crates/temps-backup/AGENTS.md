@@ -81,3 +81,5 @@ docker-tests --test workload_job_proof` (or `mariadb_pitr_e2e`).
 - CI: `docker-deployments` runs every ungated test. `docker-serial` selects
   `workload_job_proof` and those lib tests by name; `MariaDB PITR E2E` selects
   `test(mariadb_pitr_full_chain_e2e)`, so a new gated test must match a filter.
+  All three run on `main`, and on a pull request only with the `ci-integration`
+  label: without it a pull request runs none of this crate's tests.

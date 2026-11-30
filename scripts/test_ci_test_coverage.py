@@ -194,9 +194,19 @@ class ArchiveFiltersetTests(unittest.TestCase):
     def test_the_build_packs_and_uploads_every_archive_a_group_reads(self) -> None:
         text = (coverage.REPO_ROOT / coverage.RUST_TESTS_WORKFLOW).read_text(encoding="utf-8")
         read = {group.get("archive", "default") for group in coverage._matrix_entries(text)} - {"docker-tests"}
-        packed = re.search(r"for archive in ([a-z -]+); do", text)
-        self.assertIsNotNone(packed, "the build no longer loops over the archives")
-        self.assertEqual(set(packed.group(1).split()), read)
+        # The archives the required groups read are always packed; the one
+        # only label-gated suites read is added when a label asks for them.
+        always = re.search(r"^\s+archives=\(([a-z -]+)\)$", text, re.MULTILINE)
+        self.assertIsNotNone(always, "the build no longer lists the archives it packs")
+        on_request = re.findall(r"then archives\+=\(([a-z-]+)\); fi$", text, re.MULTILINE)
+        self.assertIn('for archive in "${archives[@]}"; do', text)
+        self.assertEqual(set(always.group(1).split()) | set(on_request), read)
+        required = {
+            group["archive"]
+            for group in coverage._matrix_entries(text)
+            if group["group"].startswith("unit-")
+        }
+        self.assertEqual(set(always.group(1).split()), required)
         uploaded = set(re.findall(r"^\s+path: test-binaries-([a-z-]+)\.tar\.zst$", text, re.MULTILINE))
         self.assertEqual(uploaded - {"docker-tests"}, read)
         # A unit job downloads and runs the archive its own `env` names.
@@ -257,7 +267,10 @@ class WorkflowParsingTests(unittest.TestCase):
         entries = coverage._matrix_entries(text)
         self.assertEqual([entry["group"] for entry in entries], ["unit-a", "unit-b", "docker"])
         self.assertEqual(entries[0]["filter"], "(package(temps-a) or package(temps-b)) and kind(=lib)")
-        self.assertEqual(entries[1], {"group": "unit-b", "archive": "docker-tests", "filter": "package(temps-c) and kind(=lib)"})
+        self.assertEqual(
+            entries[1],
+            {"group": "unit-b", "job": "true", "archive": "docker-tests", "filter": "package(temps-c) and kind(=lib)"},
+        )
         self.assertEqual(entries[2]["filter"], "package(temps-d)")
 
     def test_a_job_env_group_does_not_take_a_matrix_key_for_its_filter(self) -> None:
@@ -271,7 +284,7 @@ class WorkflowParsingTests(unittest.TestCase):
                 filter: package(temps-a)
             """
         )
-        self.assertEqual(coverage._matrix_entries(text), [{"group": "unit-a"}])
+        self.assertEqual(coverage._matrix_entries(text), [{"group": "unit-a", "job": "true"}])
 
     def test_cargo_test_lines_become_selections(self) -> None:
         text = textwrap.dedent(
@@ -439,6 +452,100 @@ class CheckTests(unittest.TestCase):
         self.workspace.write_allowlist("[[binary]\n")
         with self.assertRaisesRegex(coverage.CoverageError, "cannot parse"):
             self.workspace.check()
+
+
+class OnRequestTests(unittest.TestCase):
+    """Which binaries a pull request runs only when a label asks."""
+
+    JOB_GROUP = """\
+        jobs:
+          unit-a:
+            env:
+              NEXTEST_GROUP: unit-a
+              NEXTEST_FILTER: {unit}
+          integration:
+            strategy:
+              matrix:
+                include:
+                  - group: docker
+                    filter: {docker}
+        """
+
+    def setUp(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.workspace = Workspace(Path(temp.name))
+        self.workspace.add_package("temps-a", [("lib", "temps-a", TEST_SOURCE), ("test", "it_one", TEST_SOURCE)])
+        self.workspace.add_package("temps-b", [("lib", "temps-b", TEST_SOURCE)])
+
+    def on_request(self, unit: str, docker: str) -> dict[str, list[str]]:
+        self.workspace.write_workflow(textwrap.dedent(self.JOB_GROUP).format(unit=unit, docker=docker))
+        metadata = {
+            "packages": self.workspace.packages,
+            "workspace_members": [package["id"] for package in self.workspace.packages],
+        }
+        found, total = coverage.on_request(self.workspace.root, metadata)
+        self.assertEqual(total, 3)
+        return found
+
+    def test_a_binary_only_a_matrix_group_selects_needs_a_label(self) -> None:
+        found = self.on_request("package(temps-a) and kind(=lib)", "package(temps-a) or package(temps-b)")
+        self.assertEqual(found, {"temps-a::it_one": ["docker"], "temps-b": ["docker"]})
+
+    def test_a_binary_a_required_group_may_select_needs_none(self) -> None:
+        # Some of its tests may run only in the other group, but it runs.
+        found = self.on_request("package(temps-a) or package(temps-b)", "package(temps-a)")
+        self.assertEqual(found, {})
+
+    def test_a_run_in_another_workflow_is_not_behind_a_label(self) -> None:
+        self.workspace.write_workflow("run: cargo test -p temps-b --lib\n", "other.yml")
+        found = self.on_request("package(temps-a) and kind(=lib)", "package(temps-a) or package(temps-b)")
+        self.assertEqual(found, {"temps-a::it_one": ["docker"]})
+
+    def test_an_inline_run_of_rust_tests_is_behind_a_label(self) -> None:
+        self.workspace.write_workflow(
+            textwrap.dedent(self.JOB_GROUP).format(unit="package(temps-a)", docker="package(temps-a)")
+            + "    steps:\n      - run: cargo nextest run --archive-file a.tar.zst -E 'package(temps-b)'\n"
+        )
+        metadata = {
+            "packages": self.workspace.packages,
+            "workspace_members": [package["id"] for package in self.workspace.packages],
+        }
+        found, _ = coverage.on_request(self.workspace.root, metadata)
+        self.assertEqual(found, {"temps-b": ["rust-tests: package(temps-b)"]})
+
+    def test_the_report_names_the_labels_and_every_binary(self) -> None:
+        text = coverage.format_on_request({"temps-b": ["docker"], "temps-a::it_one": ["docker", "serial"]}, 9)
+        first, *rest = text.splitlines()
+        self.assertEqual(
+            first,
+            "2 of 9 test binaries run on a pull request only with the `ci-integration` or `ci-full` label, "
+            "and on every push to main:",
+        )
+        self.assertEqual(rest, ["  temps-a::it_one  (docker, serial)", "  temps-b  (docker)"])
+
+    def test_the_labels_named_are_the_ones_ci_reads(self) -> None:
+        classifier = (coverage.REPO_ROOT / ".github/scripts/classify-ci-changes.py").read_text(encoding="utf-8")
+        for label in coverage.ON_REQUEST_LABELS:
+            with self.subTest(label=label):
+                self.assertIn(f'"{label}": ', classifier)
+
+    def test_the_required_groups_of_the_real_workflow_are_the_unit_groups(self) -> None:
+        # Everything else rust-tests.yml selects waits for a label on a pull
+        # request; test-classify-ci-changes.py pins the jobs to that.
+        ours = [
+            selection
+            for selection in coverage.selections(coverage.REPO_ROOT)
+            if ":" not in selection.name or selection.name.startswith("rust-tests:")
+        ]
+        self.assertEqual(
+            {selection.name for selection in ours if not selection.on_request},
+            {"unit-a", "unit-b", "unit-integration"},
+        )
+        self.assertEqual(
+            {selection.name for selection in ours if selection.on_request and ":" not in selection.name},
+            {"docker-providers", "docker-serial", "docker-deployments", "migrations", "otel-clickhouse"},
+        )
 
 
 class MeasureTests(unittest.TestCase):

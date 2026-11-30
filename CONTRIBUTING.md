@@ -270,6 +270,40 @@ cd web && bun run test
 
 Docker-dependent tests run as part of the normal test suite and skip gracefully when Docker is unavailable.
 
+### What CI runs on a pull request
+
+Every pull request runs the required checks: formatting, Clippy, the build, the
+three unit test groups, the web type check and the workflow contracts. The
+slower suites, which no required check depends on, run on every push to `main`
+and on a pull request only when it carries a label that asks for them:
+
+| Label | Runs on the pull request |
+|---|---|
+| `ci-integration` | The Docker and database test groups (`docker-providers`, `docker-serial`, `docker-deployments`, `migrations`, `otel-clickhouse`), the MariaDB point-in-time recovery test and the Sentry SDK acceptance test |
+| `ci-e2e` | The browser smoke suite, the console UI report and the upgrade test |
+| `ci-scenarios` | The scenario suites that drive the CLI against a real server |
+| `ci-full` | All of the above |
+
+- A label only adds suites. No label removes or skips a required check.
+- **The integration groups hold the only tests of some crates.** Tests that need
+  a database or Docker run there, including the library tests of
+  `temps-deployments`, `temps-projects`, `temps-nodes`, `temps-backup` and
+  `temps-migrations`. `python3 scripts/ci_test_coverage.py --on-request` lists
+  every test binary that runs only with `ci-integration`. Run those tests locally
+  (`cargo test --lib -p <crate>`), and ask for the label when your change touches
+  one of those crates.
+- Labels are set by maintainers. If you cannot set one, ask for it in the pull
+  request.
+- Adding a label restarts the pull request's **Rust Tests** run so that it picks
+  the label up; the required checks report again when that run finishes. A label
+  stays on the pull request, so later pushes run the same suites. Removing it
+  restarts nothing.
+- On a pull request from a fork the restart is not allowed to happen by itself:
+  a maintainer adds the label and presses **Re-run all jobs** on the Rust Tests
+  run.
+- A suite that fails on `main` after a merge shows as a failed **Rust Tests** run
+  on that commit, and the nightly release skips a commit whose Rust Tests failed.
+
 ## Pull Request Process
 
 1. **Fork** the repository and create a branch from `main`.

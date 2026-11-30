@@ -69,7 +69,8 @@ mounts their routes and `services/mod.rs` re-exports them, so
 ## Testing
 
 See [`README.md`](./README.md). No feature flag. CI runs it all in the
-`docker-deployments` group, with a shared `TEMPS_TEST_DATABASE_URL`.
+`docker-deployments` group, with a shared `TEMPS_TEST_DATABASE_URL`: on `main`,
+and on a pull request only with the `ci-integration` label.
 
 - `TestDatabase::with_migrations` needs Docker or that URL. Guarded tests skip; an
   unguarded `with_migrations().await?` fails.

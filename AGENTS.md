@@ -321,6 +321,14 @@ regenerate with `bun run scripts/generate-docs.ts --output docs/CLI.md` and
 - Preserve required checks and test coverage when consolidating jobs; update
   coverage mappings and coordinate required-status changes rather than silently
   removing validation.
+- A pull request runs the required checks. The suites no required check depends
+  on (integration groups, E2E, scenarios) run on `main`, and on a pull request
+  only with a label: `ci-integration`, `ci-e2e`, `ci-scenarios` or `ci-full`
+  ([CONTRIBUTING.md](./CONTRIBUTING.md#what-ci-runs-on-a-pull-request)). A label
+  only adds jobs; never gate a required check, or a job one waits for, on a
+  label. `python3 scripts/ci_test_coverage.py --on-request` lists the test
+  binaries only an integration group selects: a pull request that changes one of
+  those crates has not run that crate's tests until it carries `ci-integration`.
 
 
 ```bash
