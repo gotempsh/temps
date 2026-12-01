@@ -98,6 +98,15 @@ pub trait CertificateRepository: Send + Sync {
         status: &str,
         error: Option<String>,
     ) -> Result<(), RepositoryError>;
+    /// Set the status and authorizations of the order at `order_url`, never
+    /// creating it. `false` when no such order exists any more (cancelled or
+    /// replaced meanwhile).
+    async fn update_acme_order_authorizations(
+        &self,
+        order_url: &str,
+        status: &str,
+        authorizations: Option<serde_json::Value>,
+    ) -> Result<bool, RepositoryError>;
     async fn delete_acme_order(&self, order_url: &str) -> Result<(), RepositoryError>;
 
     // TLS ACME certificate operations (for TLS-ALPN challenges)
@@ -870,6 +879,31 @@ impl CertificateRepository for DefaultCertificateRepository {
         Ok(())
     }
 
+    async fn update_acme_order_authorizations(
+        &self,
+        order_url: &str,
+        status: &str,
+        authorizations: Option<serde_json::Value>,
+    ) -> Result<bool, RepositoryError> {
+        use temps_entities::acme_orders;
+
+        let updated = acme_orders::Entity::update_many()
+            .col_expr(acme_orders::Column::Status, Expr::value(status))
+            .col_expr(
+                acme_orders::Column::Authorizations,
+                Expr::value(authorizations),
+            )
+            .col_expr(
+                acme_orders::Column::UpdatedAt,
+                Expr::current_timestamp().into(),
+            )
+            .filter(acme_orders::Column::OrderUrl.eq(order_url))
+            .exec(self.db.as_ref())
+            .await?;
+
+        Ok(updated.rows_affected > 0)
+    }
+
     async fn delete_acme_order(&self, order_url: &str) -> Result<(), RepositoryError> {
         use temps_entities::acme_orders;
 
@@ -1151,6 +1185,15 @@ pub mod test_utils {
             Ok(())
         }
 
+        async fn update_acme_order_authorizations(
+            &self,
+            _order_url: &str,
+            _status: &str,
+            _authorizations: Option<serde_json::Value>,
+        ) -> Result<bool, RepositoryError> {
+            Ok(true)
+        }
+
         async fn delete_acme_order(&self, _order_url: &str) -> Result<(), RepositoryError> {
             Ok(())
         }
@@ -1335,6 +1378,90 @@ pub mod test_utils {
             assert_eq!(row.on_demand_backoff_until, None);
             assert_eq!(row.on_demand_failure_streak, 0);
             assert_eq!(row.on_demand_last_failure_at, None);
+        }
+
+        /// Saving a DNS cleanup receipt updates the order in place and
+        /// never brings back an order that was cancelled meanwhile.
+        #[tokio::test]
+        async fn updating_order_authorizations_never_recreates_a_deleted_order() {
+            use sea_orm::{ActiveModelTrait, Set};
+            use temps_entities::domains;
+
+            let test_db = match temps_test_utils::TestDatabase::with_migrations().await {
+                Ok(db) => db,
+                Err(error)
+                    if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+                {
+                    println!("Docker not available, skipping test: {error}");
+                    return;
+                }
+                Err(error) => panic!("test database setup failed: {error}"),
+            };
+            let db = test_db.db.clone();
+            let domain = domains::ActiveModel {
+                domain: Set("receipt.example.com".to_string()),
+                status: Set("pending_dns".to_string()),
+                is_wildcard: Set(false),
+                verification_method: Set("dns-01".to_string()),
+                ..Default::default()
+            }
+            .insert(db.as_ref())
+            .await
+            .unwrap();
+            let encryption_service = Arc::new(
+                temps_core::EncryptionService::new(
+                    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                )
+                .unwrap(),
+            );
+            let repo = DefaultCertificateRepository::new(db.clone(), encryption_service);
+            let now = Utc::now();
+            let order_url = "https://acme.example.com/order/receipt";
+            repo.save_acme_order(AcmeOrder {
+                id: 0,
+                order_url: order_url.to_string(),
+                domain_id: domain.id,
+                email: "acme@example.com".to_string(),
+                status: "pending".to_string(),
+                identifiers: serde_json::json!([]),
+                authorizations: Some(serde_json::json!({"challenge_type": "dns-01"})),
+                finalize_url: None,
+                certificate_url: None,
+                error: None,
+                error_type: None,
+                token: Some("order-token".to_string()),
+                key_authorization: None,
+                created_at: now,
+                updated_at: now,
+                expires_at: None,
+            })
+            .await
+            .unwrap();
+
+            let receipt = serde_json::json!({"challenge_type": "dns-01", "receipt": true});
+            assert!(repo
+                .update_acme_order_authorizations(order_url, "pending", Some(receipt.clone()))
+                .await
+                .unwrap());
+            let stored = repo
+                .find_acme_order_by_url(order_url)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(stored.authorizations, Some(receipt.clone()));
+            assert_eq!(stored.token.as_deref(), Some("order-token"));
+
+            // Cancelled meanwhile: the update reports it and creates nothing.
+            repo.delete_acme_order(order_url).await.unwrap();
+            assert!(!repo
+                .update_acme_order_authorizations(order_url, "pending", Some(receipt))
+                .await
+                .unwrap());
+            assert!(repo
+                .find_acme_order_by_url(order_url)
+                .await
+                .unwrap()
+                .is_none());
         }
 
         #[tokio::test]

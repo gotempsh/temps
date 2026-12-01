@@ -9,7 +9,8 @@
 //! (`PEBBLE_VA_ALWAYS_VALID=0`), pebble-challtestsrv as the zone's
 //! authoritative DNS, Temps' Pebble DNS provider writing to it through its
 //! management API, a migrated Postgres, and the production
-//! `DnsAutomationGateSlot` with no policy plugin claiming it. The only
+//! `DnsAutomationGateSlot` holding the default policy startup installs when
+//! no policy plugin claims it. The only
 //! stand-in is the propagation check, which asks challtestsrv instead of the
 //! public resolvers (they cannot see a test zone).
 //!
@@ -54,7 +55,9 @@ struct ChalltestsrvDns {
 }
 
 impl ChalltestsrvDns {
-    async fn txt_values(&self, name: &str) -> Vec<String> {
+    /// The TXT values served at `name`: empty when the name has none, an
+    /// error when the server could not be asked.
+    async fn txt_values(&self, name: &str) -> Result<Vec<String>, String> {
         let mut connection = ConnectionConfig::tcp();
         connection.port = self.port;
         let mut config = ResolverConfig::default();
@@ -70,9 +73,9 @@ impl ChalltestsrvDns {
         let resolver = Resolver::builder_with_config(config, TokioRuntimeProvider::default())
             .with_options(options)
             .build()
-            .expect("build a resolver for challtestsrv");
+            .map_err(|error| format!("build a resolver for challtestsrv: {error}"))?;
         match resolver.txt_lookup(name).await {
-            Ok(lookup) => lookup
+            Ok(lookup) => Ok(lookup
                 .answers()
                 .iter()
                 .filter_map(|record| match &record.data {
@@ -84,8 +87,10 @@ impl ChalltestsrvDns {
                     ),
                     _ => None,
                 })
-                .collect(),
-            Err(_) => Vec::new(),
+                .collect()),
+            // NODATA or NXDOMAIN: the name holds no TXT record.
+            Err(error) if error.is_no_records_found() => Ok(Vec::new()),
+            Err(error) => Err(format!("TXT lookup of {name} at challtestsrv: {error}")),
         }
     }
 }
@@ -98,9 +103,11 @@ impl Dns01PropagationCheck for ChalltestsrvDns {
             .unwrap()
             .push((name.to_string(), values.len()));
         for _ in 0..20 {
-            let served = self.txt_values(name).await;
-            if values.iter().all(|value| served.contains(value)) {
-                return true;
+            // A lookup that failed is not visibility; ask again.
+            if let Ok(served) = self.txt_values(name).await {
+                if values.iter().all(|value| served.contains(value)) {
+                    return true;
+                }
             }
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
@@ -234,10 +241,13 @@ async fn scheduled_wildcard_dns01_renewal_through_the_zone_provider_end_to_end()
     // ── Temps: database, ACME client, DNS provider, services ───────────────
     let test_db = match temps_test_utils::TestDatabase::with_migrations().await {
         Ok(db) => db,
-        Err(e) => {
+        // Skip only when there is no container runtime; any other setup
+        // failure is a broken test environment and must fail loudly.
+        Err(e) if temps_test_utils::is_container_runtime_unavailable(&e.to_string()) => {
             println!("Test database not available, skipping the DNS-01 auto-renewal E2E test: {e}");
             return;
         }
+        Err(e) => panic!("set up the test database for the DNS-01 auto-renewal E2E test: {e}"),
     };
     let db = test_db.db.clone();
     let encryption = Arc::new(temps_core::EncryptionService::new_from_password(
@@ -325,8 +335,12 @@ async fn scheduled_wildcard_dns01_renewal_through_the_zone_provider_end_to_end()
         .with_config_service(config_service)
         .with_domain_service(domain_service.clone())
         .with_dns_provider_service(dns_providers)
-        // As `DomainsPlugin` wires it: no policy plugin claims the slot.
-        .with_dns_automation_gate(Arc::new(temps_core::DnsAutomationGateSlot::new()))
+        // As startup leaves it when no policy plugin claims the slot.
+        .with_dns_automation_gate({
+            let slot = Arc::new(temps_core::DnsAutomationGateSlot::new());
+            assert!(slot.install_default());
+            slot
+        })
         .with_audit_logger(Arc::new(temps_core::NoopAuditLogger));
 
     // ── The scheduled run, nobody in the console ───────────────────────────
@@ -363,8 +377,9 @@ async fn scheduled_wildcard_dns01_renewal_through_the_zone_provider_end_to_end()
 
     // The challenge records are gone from the zone, and the order holds no
     // receipt of records left behind.
-    assert!(
-        dns.txt_values(CHALLENGE_NAME).await.is_empty(),
+    assert_eq!(
+        dns.txt_values(CHALLENGE_NAME).await,
+        Ok(Vec::new()),
         "challenge TXT records were left in the zone"
     );
     let order = repository

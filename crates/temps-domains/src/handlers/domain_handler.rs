@@ -90,11 +90,26 @@ impl<T> DnsCleanupReceiptStore for T
 where
     T: crate::CertificateRepository + Send + Sync + ?Sized,
 {
+    /// Updates the order in place. An order that no longer exists was
+    /// cancelled or replaced meanwhile and is not recreated: a receipt would
+    /// bring a cancelled order back as pending.
     async fn save_cleanup_order(
         &self,
         order: crate::tls::models::AcmeOrder,
     ) -> Result<(), RepositoryError> {
-        self.save_acme_order(order).await.map(|_| ())
+        let order_url = order.order_url;
+        if self
+            .update_acme_order_authorizations(&order_url, &order.status, order.authorizations)
+            .await?
+        {
+            Ok(())
+        } else {
+            Err(RepositoryError::NotFound(format!(
+                "ACME order {order_url} (domain ID {}) no longer exists; it was cancelled or \
+                 replaced, so its DNS cleanup receipt was not saved",
+                order.domain_id
+            )))
+        }
     }
 
     async fn delete_cleanup_order(&self, order_url: &str) -> Result<(), RepositoryError> {
@@ -650,10 +665,11 @@ fn start_dns01_automation(
     if challenge.challenge_type != "dns-01" || challenge.status != "pending" {
         return;
     }
-    if !app_state
-        .domain_service
-        .spawn_dns01_order_automation(domain_id, user_email)
-    {
+    if !app_state.domain_service.spawn_dns01_order_automation(
+        domain_id,
+        &challenge.token,
+        user_email,
+    ) {
         debug!(
             "DNS-01 automation is not wired; domain {} waits for its TXT records to be set by hand",
             domain_id
@@ -2903,6 +2919,22 @@ fn load_dns_cleanup_plan(
         .transpose()
 }
 
+/// Whether `provider_type` gives each TXT value its own record ID, so Temps
+/// can remove exactly the values an ACME order published (see
+/// [`cleanup_dns_txt_records`]). The others store every value at a name as
+/// one shared record set.
+pub(crate) fn supports_exact_txt_cleanup(
+    provider_type: temps_dns::providers::DnsProviderType,
+) -> bool {
+    matches!(
+        provider_type,
+        temps_dns::providers::DnsProviderType::Cloudflare
+            | temps_dns::providers::DnsProviderType::DigitalOcean
+            | temps_dns::providers::DnsProviderType::PowerDns
+            | temps_dns::providers::DnsProviderType::Pebble
+    )
+}
+
 /// Remove the exact provider record IDs returned when this ACME order created
 /// its TXT values. Providers can have multiple values at the same name during
 /// wildcard issuance, so a later name-only lookup is unsafe and can also miss
@@ -2922,13 +2954,7 @@ async fn cleanup_dns_txt_records(
     // delete_record implementation could remove a sibling ACME order's value
     // even after our exact-value filter succeeds.
     let provider_type = provider.provider_type();
-    if !matches!(
-        provider_type,
-        temps_dns::providers::DnsProviderType::Cloudflare
-            | temps_dns::providers::DnsProviderType::DigitalOcean
-            | temps_dns::providers::DnsProviderType::PowerDns
-            | temps_dns::providers::DnsProviderType::Pebble
-    ) {
+    if !supports_exact_txt_cleanup(provider_type) {
         return Err(DnsCleanupError::SharedRecordSet {
             provider: provider_type,
         });
@@ -3024,10 +3050,28 @@ where
     };
 
     if outcome.errors.is_empty() {
-        receipt_store
-            .delete_cleanup_order(&order.order_url)
-            .await
-            .map_err(|source| DnsCleanupProgressError::Delete { source })?;
+        if order.status == "valid" {
+            // Issued: the order only existed to keep this receipt.
+            receipt_store
+                .delete_cleanup_order(&order.order_url)
+                .await
+                .map_err(|source| DnsCleanupProgressError::Delete { source })?;
+        } else {
+            // Not issued (validation failed, or was never asked for): the
+            // operator may still complete or cancel the order, so only the
+            // receipt goes. One cancelled meanwhile stays gone.
+            if let Some(object) = order
+                .authorizations
+                .as_mut()
+                .and_then(|authorizations| authorizations.as_object_mut())
+            {
+                object.remove(DNS_CLEANUP_PLAN_KEY);
+            }
+            match receipt_store.save_cleanup_order(order).await {
+                Ok(()) | Err(RepositoryError::NotFound(_)) => {}
+                Err(source) => return Err(DnsCleanupProgressError::Save { source }),
+            }
+        }
         return Ok(DnsCleanupResolution::Complete {
             deleted: outcome.deleted,
         });
@@ -4312,7 +4356,8 @@ mod tests {
         let provider =
             MockDnsProvider::seed(vec![txt_record("1", "_acme-challenge", "issued-token")]);
         let store = RecordingCleanupReceiptStore::default();
-        let order = test_acme_order(None);
+        let mut order = test_acme_order(None);
+        order.status = "valid".to_string();
         let order_url = order.order_url.clone();
         let plan = dns_cleanup_plan(
             42,
@@ -4337,6 +4382,44 @@ mod tests {
         assert_eq!(store.deleted.lock().unwrap().as_slice(), &[order_url]);
     }
 
+    /// Removing the records of an order that was not issued (a failed or
+    /// abandoned automated run) keeps the order for the operator and drops
+    /// only its receipt.
+    #[tokio::test]
+    async fn cleanup_of_an_unissued_order_keeps_the_order_without_its_receipt() {
+        let provider =
+            MockDnsProvider::seed(vec![txt_record("1", "_acme-challenge", "pending-token")]);
+        let store = RecordingCleanupReceiptStore::default();
+        let plan = dns_cleanup_plan(
+            42,
+            "example.com",
+            vec![DnsCleanupRecord {
+                name: "_acme-challenge".to_string(),
+                value: "pending-token".to_string(),
+                record_id: "1".to_string(),
+            }],
+        );
+        let mut order = test_acme_order(None);
+        store_dns_cleanup_plan(&mut order, &plan).expect("store the receipt");
+        assert_eq!(order.status, "pending");
+
+        let resolution = execute_dns_cleanup(&provider, &store, order.clone(), plan)
+            .await
+            .expect("cleanup of a pending order succeeds");
+
+        assert!(matches!(
+            resolution,
+            DnsCleanupResolution::Complete { deleted: 1 }
+        ));
+        assert!(provider.record_names().is_empty());
+        assert!(store.deleted.lock().unwrap().is_empty());
+        let saved = store.saved.lock().unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].order_url, order.order_url);
+        assert_eq!(saved[0].status, "pending");
+        assert_eq!(load_dns_cleanup_plan(&saved[0]).expect("decode"), None);
+    }
+
     #[tokio::test]
     async fn cleanup_workflow_persists_only_failures_then_retries_to_completion() {
         let first_provider = MockDnsProvider::seed(vec![
@@ -4345,7 +4428,9 @@ mod tests {
         ])
         .failing_delete("2");
         let store = RecordingCleanupReceiptStore::default();
-        let order = test_acme_order(None);
+        // Finalize marks the order issued before it cleans up.
+        let mut order = test_acme_order(None);
+        order.status = "valid".to_string();
         let plan = dns_cleanup_plan(
             42,
             "example.com",

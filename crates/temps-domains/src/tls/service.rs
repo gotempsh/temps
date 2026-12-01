@@ -1918,6 +1918,13 @@ mod tests {
         }
     }
 
+    /// The policy slot as startup leaves it when no plugin claims it.
+    fn default_policy_slot() -> Arc<temps_core::DnsAutomationGateSlot> {
+        let slot = Arc::new(temps_core::DnsAutomationGateSlot::new());
+        assert!(slot.install_default());
+        slot
+    }
+
     /// A Pebble challtestsrv management API that accepts every call.
     async fn pebble_dns_server() -> wiremock::MockServer {
         use wiremock::matchers::method;
@@ -2695,8 +2702,8 @@ mod tests {
         .with_config_service(fixture.config_service.clone())
         .with_domain_service(domain_service.clone())
         .with_dns_provider_service(fixture.dns_provider_service.clone())
-        // What `DomainsPlugin` installs when no policy plugin claims it.
-        .with_dns_automation_gate(Arc::new(temps_core::DnsAutomationGateSlot::new()))
+        // What startup leaves in the slot when no policy plugin claims it.
+        .with_dns_automation_gate(default_policy_slot())
         .with_audit_logger(audit.clone());
 
         std::env::set_var("TEMPS_ALLOW_PEBBLE_PROVIDER", "1");
@@ -2758,7 +2765,7 @@ mod tests {
         .with_config_service(fixture.config_service.clone())
         .with_domain_service(domain_service.clone())
         .with_dns_provider_service(fixture.dns_provider_service.clone())
-        .with_dns_automation_gate(Arc::new(temps_core::DnsAutomationGateSlot::new()));
+        .with_dns_automation_gate(default_policy_slot());
 
         let report = service
             .check_and_renew_certificates(30)
@@ -2801,7 +2808,7 @@ mod tests {
         let dns_server = pebble_dns_server().await;
         fixture.add_zone("example.com", dns_server.uri()).await;
         let audit = Arc::new(RecordingAuditLogger::default());
-        let gate = temps_core::DnsAutomationGateSlot::new();
+        let gate = default_policy_slot();
         let domain_service = fixture.domain_service();
         let domain = domain_service
             .create_domain("*.preview.example.com", "dns-01")
@@ -2812,21 +2819,36 @@ mod tests {
             .await
             .expect("create the order, as the console does");
         assert_eq!(challenge.status, "pending");
+        let automation = crate::Dns01Automation {
+            providers: fixture.dns_provider_service.as_ref(),
+            policy: crate::Dns01Policy::Unattended(Some(gate.as_ref())),
+            audit: Some(audit.as_ref()),
+            report_telemetry: false,
+        };
 
         std::env::set_var("TEMPS_ALLOW_PEBBLE_PROVIDER", "1");
+        // A task started for an order that was replaced since leaves the
+        // domain's current order alone.
+        let stale = domain_service
+            .complete_dns01_order_through_provider(
+                domain.id,
+                "token-of-a-replaced-order",
+                "acme@example.com",
+                &automation,
+            )
+            .await;
         let outcome = domain_service
             .complete_dns01_order_through_provider(
                 domain.id,
+                &challenge.token,
                 "acme@example.com",
-                &crate::Dns01Automation {
-                    providers: fixture.dns_provider_service.as_ref(),
-                    policy: crate::Dns01Policy::Unattended(Some(&gate)),
-                    audit: Some(audit.as_ref()),
-                    report_telemetry: false,
-                },
+                &automation,
             )
             .await;
         std::env::remove_var("TEMPS_ALLOW_PEBBLE_PROVIDER");
+
+        let stale = stale.expect_err("another order's task must not publish");
+        assert!(stale.to_string().contains("replaced"), "{stale}");
 
         assert_eq!(
             outcome.expect("complete the order"),

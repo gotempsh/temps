@@ -100,6 +100,8 @@ import {
 } from '@tanstack/react-query'
 import { formatDistanceToNowStrict } from 'date-fns'
 import {
+  renewalAttemptOutcomeLabel,
+  renewalAttemptOutcomeVariant,
   renewalAttemptStageLabel,
   renewalAttemptTone,
 } from '@/lib/renewal-attempts'
@@ -1823,6 +1825,12 @@ function RenewalAttemptsTimeline({ domainName }: { domainName: string }) {
                     <span className="text-sm font-medium">
                       {renewalAttemptStageLabel(attempt.stage)}
                     </span>
+                    <Badge
+                      variant={renewalAttemptOutcomeVariant(attempt.outcome)}
+                      className="text-xs"
+                    >
+                      {renewalAttemptOutcomeLabel(attempt.outcome)}
+                    </Badge>
                     <Badge variant="outline" className="text-xs">
                       {attempt.verification_method}
                     </Badge>

@@ -34,6 +34,12 @@ pub(super) async fn initialize_plugins(
     }
     debug!("All plugins initialized successfully");
 
+    // Every plugin has had its chance to claim the DNS automation policy
+    // slot. One nobody claimed gets the default policy (a zone the operator
+    // put under automatic DNS may have its ACME DNS-01 records written
+    // unattended); until now the slot denied all automation.
+    install_default_dns_automation_policy(plugin_manager);
+
     // `project_ip_gate_slot` (see the security guardrail comment on
     // `ConsoleApiParams::project_ip_gate_slot`) is fully resolved at this
     // exact point: `ProxyPlugin::initialize` -- which claims the slot from
@@ -60,6 +66,22 @@ pub(super) async fn initialize_plugins(
     }
 
     Ok(())
+}
+
+/// Resolve the DNS automation policy slot: keep a policy a plugin claimed,
+/// otherwise install the zone opt-in default.
+fn install_default_dns_automation_policy(plugin_manager: &PluginManager) {
+    let Some(slot) = plugin_manager
+        .service_context()
+        .get_service::<temps_core::DnsAutomationGateSlot>()
+    else {
+        return;
+    };
+    if slot.install_default() {
+        debug!("No plugin claimed the DNS automation policy; installed the zone opt-in default");
+    } else {
+        debug!("Keeping the DNS automation policy a plugin installed");
+    }
 }
 
 #[cfg(test)]
@@ -102,6 +124,41 @@ mod tests {
         receiver
             .await
             .expect("ready_signal fires after a successful init");
+    }
+
+    fn acme_request() -> temps_core::DnsAutomationRequest {
+        temps_core::DnsAutomationRequest {
+            purpose: temps_core::DnsAutomationPurpose::AcmeDns01,
+            domain: "*.example.com".to_string(),
+            zone: "example.com".to_string(),
+            provider_id: 1,
+            provider_name: "example-dns".to_string(),
+            mutations: vec![],
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unclaimed_dns_automation_slot_gets_the_default_policy() {
+        use temps_core::DnsAutomationGate;
+
+        let mut plugin_manager = PluginManager::new();
+        let slot = Arc::new(temps_core::DnsAutomationGateSlot::new());
+        plugin_manager
+            .service_context()
+            .register_service(slot.clone());
+        assert!(matches!(
+            slot.authorize(&acme_request()).await.unwrap(),
+            temps_core::DnsAutomationDecision::Deny { .. }
+        ));
+
+        initialize_plugins(&mut plugin_manager, None)
+            .await
+            .expect("an empty plugin set initialises");
+
+        assert_eq!(
+            slot.authorize(&acme_request()).await.unwrap(),
+            temps_core::DnsAutomationDecision::Allow
+        );
     }
 
     #[tokio::test]

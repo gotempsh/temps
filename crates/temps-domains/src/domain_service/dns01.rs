@@ -34,7 +34,7 @@ use super::{cleanup_receipt_of, DomainLookup, DomainService, DomainServiceError}
 use crate::dns_provider::DnsPropagationChecker;
 use crate::handlers::domain_handler::{
     authorize_dns_automation_request, clean_up_dns01_challenge, publish_dns01_challenge,
-    Dns01Cleanup, DnsAutomationAuthorization,
+    supports_exact_txt_cleanup, Dns01Cleanup, DnsAutomationAuthorization,
 };
 use crate::tls::ChallengeType;
 
@@ -163,6 +163,18 @@ pub enum Dns01ManualReason {
         provider: String,
         detail: String,
     },
+    #[error(
+        "DNS provider {provider} ({provider_type}) stores every TXT value at a name as one shared \
+         record set, so Temps cannot {why} without risking another challenge's value. Temps \
+         created no DNS-01 TXT records for {domain}: add them by hand, then remove them once \
+         the certificate is issued"
+    )]
+    SharedRecordSet {
+        domain: String,
+        provider: String,
+        provider_type: temps_dns::providers::DnsProviderType,
+        why: &'static str,
+    },
 }
 
 impl Dns01ManualReason {
@@ -173,6 +185,7 @@ impl Dns01ManualReason {
             Self::ProviderLookup { .. } => "dns_provider_lookup_failed",
             Self::NotAuthorized { .. } => "dns_automation_denied",
             Self::ProviderUnavailable { .. } => "dns_provider_unavailable",
+            Self::SharedRecordSet { .. } => "dns_provider_shared_record_set",
         }
     }
 }
@@ -360,11 +373,14 @@ impl DomainService {
         .await
     }
 
-    /// Complete the pending DNS-01 order of domain `domain_id`, the one a
-    /// console request just created, through its zone's DNS provider.
+    /// Complete the pending DNS-01 order of domain `domain_id` whose
+    /// challenge token is `order_token` (the one a console request just
+    /// created) through its zone's DNS provider. A different order (created
+    /// for the domain meanwhile) is left alone.
     pub async fn complete_dns01_order_through_provider(
         &self,
         domain_id: i32,
+        order_token: &str,
         user_email: &str,
         automation: &Dns01Automation<'_>,
     ) -> Result<Dns01Outcome, DomainServiceError> {
@@ -380,6 +396,13 @@ impl DomainService {
                     domain.domain
                 ))
             })?;
+        if order.token.as_deref() != Some(order_token) {
+            return Err(DomainServiceError::Challenge(format!(
+                "The ACME order of {} (ID {domain_id}) was replaced by {} before Temps could \
+                 publish its DNS-01 records, so Temps left the newer order alone",
+                domain.domain, order.order_url
+            )));
+        }
         let records = unpublished_dns01_records(&order).ok_or_else(|| {
             DomainServiceError::Challenge(format!(
                 "The ACME order {} for {} (ID {domain_id}) is not a pending DNS-01 order with \
@@ -400,7 +423,8 @@ impl DomainService {
         .await
     }
 
-    /// Complete domain `domain_id`'s pending DNS-01 order through its zone's
+    /// Complete domain `domain_id`'s pending DNS-01 order (the one with
+    /// challenge token `order_token`) through its zone's
     /// DNS provider in the background, so the console request that created
     /// it answers at once. Returns `false` when DNS-01 automation is not
     /// wired. Every call the task makes is bounded (provider calls, the
@@ -408,6 +432,7 @@ impl DomainService {
     pub fn spawn_dns01_order_automation(
         self: &Arc<Self>,
         domain_id: i32,
+        order_token: &str,
         user_email: &str,
     ) -> bool {
         let Some(wiring) = self.dns01_wiring.clone() else {
@@ -415,6 +440,7 @@ impl DomainService {
         };
         let service = Arc::clone(self);
         let email = user_email.to_string();
+        let order_token = order_token.to_string();
         tokio::spawn(async move {
             let automation = Dns01Automation {
                 providers: wiring.providers.as_ref(),
@@ -423,7 +449,7 @@ impl DomainService {
                 report_telemetry: true,
             };
             match service
-                .complete_dns01_order_through_provider(domain_id, &email, &automation)
+                .complete_dns01_order_through_provider(domain_id, &order_token, &email, &automation)
                 .await
             {
                 Ok(Dns01Outcome::Issued) => info!(
@@ -817,6 +843,21 @@ impl Dns01Steps for LiveSteps<'_> {
                 return Err(reason);
             }
         };
+        if let Some(why) = shared_record_set_conflict(
+            supports_exact_txt_cleanup(client.provider_type()),
+            self.unattended(),
+            records,
+        ) {
+            let reason = Dns01ManualReason::SharedRecordSet {
+                domain: self.domain.to_string(),
+                provider: self.provider.name.clone(),
+                provider_type: client.provider_type(),
+                why,
+            };
+            self.audit("unsupported_provider", Some(reason.to_string()), records)
+                .await;
+            return Err(reason);
+        }
         let _ = self
             .client
             .set(BoundedDnsProvider::new(client, &self.provider.name));
@@ -843,9 +884,12 @@ impl Dns01Steps for LiveSteps<'_> {
             records,
         )
         .await;
+        // A provider's error text may quote the value it was sent; the
+        // audit log and the renewal timeline get it without the value.
         let published = match published {
             Ok(published) => published,
             Err(e) => {
+                let e = redact_error(e, records);
                 self.audit("publish_failed", Some(e.to_string()), records)
                     .await;
                 return Err(e);
@@ -855,11 +899,14 @@ impl Dns01Steps for LiveSteps<'_> {
             let error = DomainServiceError::Dns01Provider {
                 domain: self.domain.to_string(),
                 provider: self.provider.name.clone(),
-                detail: format!(
-                    "created {} of {} record(s): {}",
-                    published.created,
-                    published.total,
-                    published.failures.join("; ")
+                detail: redact_values(
+                    &format!(
+                        "created {} of {} record(s): {}",
+                        published.created,
+                        published.total,
+                        published.failures.join("; ")
+                    ),
+                    records,
                 ),
             };
             self.audit("publish_failed", Some(error.to_string()), records)
@@ -958,6 +1005,66 @@ impl Dns01Steps for LiveSteps<'_> {
             ),
         }
     }
+}
+
+/// `text` with every ACME TXT value in `records` replaced: the values are
+/// proofs of control and are never written to logs or history.
+fn redact_values(text: &str, records: &[(String, String)]) -> String {
+    records
+        .iter()
+        .filter(|(_, value)| !value.is_empty())
+        .fold(text.to_string(), |text, (_, value)| {
+            text.replace(value.as_str(), "[REDACTED]")
+        })
+}
+
+/// `error` with its free-text detail passed through [`redact_values`].
+fn redact_error(error: DomainServiceError, records: &[(String, String)]) -> DomainServiceError {
+    match error {
+        DomainServiceError::Dns01Provider {
+            domain,
+            provider,
+            detail,
+        } => DomainServiceError::Dns01Provider {
+            domain,
+            provider,
+            detail: redact_values(&detail, records),
+        },
+        DomainServiceError::Dns01Receipt {
+            domain,
+            records_may_have_changed,
+            detail,
+        } => DomainServiceError::Dns01Receipt {
+            domain,
+            records_may_have_changed,
+            detail: redact_values(&detail, records),
+        },
+        DomainServiceError::Challenge(detail) => {
+            DomainServiceError::Challenge(redact_values(&detail, records))
+        }
+        other => other,
+    }
+}
+
+/// Why a provider without per-value TXT record IDs cannot take `records`,
+/// or `None` when it can. Such a provider (Azure, Google Cloud DNS, Route 53,
+/// Namecheap) writes the whole record set at a name: a second value at the
+/// same name (a wildcard and its apex) conflicts with the first, and removing
+/// one value afterwards could remove a concurrent order's. A person who
+/// starts the run is told to remove the records by hand; nobody would see
+/// that for an unattended run, which would leave them in the zone.
+fn shared_record_set_conflict(
+    exact_cleanup: bool,
+    unattended: bool,
+    records: &[(String, String)],
+) -> Option<&'static str> {
+    if exact_cleanup {
+        return None;
+    }
+    if by_name(records).values().any(|values| values.len() > 1) {
+        return Some("publish two values at one name");
+    }
+    unattended.then_some("remove the records again once the certificate is issued")
 }
 
 /// Every value expected at each record name: a wildcard and its apex share
@@ -1282,11 +1389,85 @@ mod tests {
                 },
                 "dns_provider_unavailable",
             ),
+            (
+                Dns01ManualReason::SharedRecordSet {
+                    domain: domain.clone(),
+                    provider: "example-dns".into(),
+                    provider_type: temps_dns::providers::DnsProviderType::Azure,
+                    why: "publish two values at one name",
+                },
+                "dns_provider_shared_record_set",
+            ),
         ];
         for (reason, kind) in reasons {
             assert_eq!(reason.kind(), kind);
             assert!(reason.to_string().contains(&domain), "{reason}");
         }
+    }
+
+    /// A provider error quoting the value it was sent reaches the audit log
+    /// and the renewal timeline without it.
+    #[test]
+    fn provider_failures_never_carry_the_challenge_value() {
+        let records = vec![
+            (
+                "_acme-challenge.example.com".to_string(),
+                "synthetic-proof-value-1".to_string(),
+            ),
+            (
+                "_acme-challenge.example.com".to_string(),
+                "synthetic-proof-value-2".to_string(),
+            ),
+        ];
+        let error = redact_error(
+            DomainServiceError::Dns01Receipt {
+                domain: "*.example.com".into(),
+                records_may_have_changed: true,
+                detail: "provider rejected TXT \"synthetic-proof-value-1\" and \
+                         synthetic-proof-value-2: quota"
+                    .into(),
+            },
+            &records,
+        );
+        let text = error.to_string();
+        assert!(!text.contains("synthetic-proof-value"), "{text}");
+        assert!(
+            text.contains("[REDACTED]") && text.contains("quota"),
+            "{text}"
+        );
+        assert!(text.contains("*.example.com"), "{text}");
+        assert!(matches!(
+            error,
+            DomainServiceError::Dns01Receipt {
+                records_may_have_changed: true,
+                ..
+            }
+        ));
+    }
+
+    /// A provider that stores TXT values as one record set at a name can
+    /// take neither a wildcard's two values nor an unattended run's records
+    /// (nobody would remove them); a person may still publish one value.
+    #[test]
+    fn a_shared_record_set_provider_is_refused_where_it_would_leave_records() {
+        let wildcard = vec![
+            ("_acme-challenge.example.com".to_string(), "a".to_string()),
+            ("_acme-challenge.example.com".to_string(), "b".to_string()),
+        ];
+        let single = vec![(
+            "_acme-challenge.app.example.com".to_string(),
+            "a".to_string(),
+        )];
+
+        assert_eq!(
+            shared_record_set_conflict(false, false, &wildcard),
+            Some("publish two values at one name")
+        );
+        assert!(shared_record_set_conflict(false, true, &wildcard).is_some());
+        assert!(shared_record_set_conflict(false, true, &single).is_some());
+        assert_eq!(shared_record_set_conflict(false, false, &single), None);
+        // Per-value record IDs: always fine.
+        assert_eq!(shared_record_set_conflict(true, true, &wildcard), None);
     }
 
     /// The automation's provider lookup ignores the wildcard label and walks

@@ -25,3 +25,29 @@ export function renewalAttemptTone(
   if (outcome === 'manual') return 'manual'
   return 'failed'
 }
+
+/** Outcome of an entry in words, so it never relies on colour alone. */
+export function renewalAttemptOutcomeLabel(outcome: string): string {
+  switch (renewalAttemptTone(outcome)) {
+    case 'success':
+      return 'Succeeded'
+    case 'manual':
+      return 'Manual action needed'
+    default:
+      return 'Failed'
+  }
+}
+
+/** Badge variant of an entry's outcome. */
+export function renewalAttemptOutcomeVariant(
+  outcome: string
+): 'success-subtle' | 'warning-subtle' | 'destructive-subtle' {
+  switch (renewalAttemptTone(outcome)) {
+    case 'success':
+      return 'success-subtle'
+    case 'manual':
+      return 'warning-subtle'
+    default:
+      return 'destructive-subtle'
+  }
+}

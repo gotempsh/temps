@@ -11,9 +11,13 @@
 //! DNS for it (`dns_managed_domains.auto_manage`, which takes the
 //! `dns_automation:write` permission). Callers only resolve a provider for
 //! such a zone, and check that the batch is exactly the ACME DNS-01 TXT
-//! records of the domain inside that zone, before they ask the gate. Without a
-//! policy plugin the gate applies that opt-in as the whole policy and allows
-//! the request; a plugin may install a stricter gate that denies it.
+//! records of the domain inside that zone, before they ask the gate.
+//!
+//! The gate is fail-closed until startup resolves it: a policy plugin may
+//! claim it, and once every plugin has had that chance the server installs
+//! [`ZoneOptInPolicy`] in a slot nobody claimed
+//! ([`DnsAutomationGateSlot::install_default`]), which takes that opt-in as
+//! the whole policy.
 
 use std::sync::{Arc, OnceLock};
 
@@ -98,9 +102,9 @@ pub trait DnsAutomationGate: Send + Sync {
 ///
 /// Core services are constructed before optional plugins register. They keep
 /// this slot, while a policy plugin may claim it later. An unclaimed slot
-/// applies the built-in policy ([`ZoneOptInPolicy`]): the zone's automatic DNS
-/// opt-in is the authorization, so a missing plugin never strands a DNS-01
-/// renewal on records a person must publish by hand.
+/// denies automation, so nothing is allowed before policy registration has
+/// finished; startup then installs the default policy with
+/// [`Self::install_default`] when no plugin claimed the slot.
 #[derive(Default)]
 pub struct DnsAutomationGateSlot {
     gate: OnceLock<Arc<dyn DnsAutomationGate>>,
@@ -116,6 +120,13 @@ impl DnsAutomationGateSlot {
     pub fn set(&self, gate: Arc<dyn DnsAutomationGate>) -> Result<(), Arc<dyn DnsAutomationGate>> {
         self.gate.set(gate)
     }
+
+    /// Install [`ZoneOptInPolicy`] unless a plugin claimed the slot. Call once
+    /// every plugin has registered and initialised. Returns whether the
+    /// default was installed.
+    pub fn install_default(&self) -> bool {
+        self.gate.set(Arc::new(ZoneOptInPolicy)).is_ok()
+    }
 }
 
 #[async_trait]
@@ -124,14 +135,17 @@ impl DnsAutomationGate for DnsAutomationGateSlot {
         &self,
         request: &DnsAutomationRequest,
     ) -> Result<DnsAutomationDecision, DnsAutomationError> {
-        match self.gate.get() {
-            Some(gate) => gate.authorize(request).await,
-            None => ZoneOptInPolicy.authorize(request).await,
-        }
+        let Some(gate) = self.gate.get() else {
+            return Ok(DnsAutomationDecision::Deny {
+                reason: "the DNS automation policy is not installed yet".to_string(),
+            });
+        };
+
+        gate.authorize(request).await
     }
 }
 
-/// The policy used when no plugin installs one: an ACME DNS-01 request is
+/// The policy installed when no plugin claims the slot: an ACME DNS-01 request is
 /// allowed, because its caller resolved the provider through a zone the
 /// operator put under automatic DNS management and validated that the batch
 /// holds only that domain's `_acme-challenge` TXT records.
@@ -194,21 +208,30 @@ mod tests {
         }
     }
 
-    /// Regression: an unclaimed slot used to deny every request, and nothing
-    /// in this repository claims it, so DNS-01 renewals never used the DNS
-    /// provider of an auto-managed zone.
     #[tokio::test]
-    async fn unclaimed_slot_allows_acme_dns01_for_an_opted_in_zone() {
+    async fn unclaimed_slot_denies_automation() {
         let slot = DnsAutomationGateSlot::new();
         let decision = slot.authorize(&request()).await.unwrap();
 
-        assert_eq!(decision, DnsAutomationDecision::Allow);
+        assert!(matches!(decision, DnsAutomationDecision::Deny { .. }));
     }
 
     #[tokio::test]
-    async fn a_claimed_stricter_policy_overrides_the_default() {
+    async fn the_default_policy_allows_acme_dns01_for_an_opted_in_zone() {
+        let slot = DnsAutomationGateSlot::new();
+        assert!(slot.install_default());
+
+        assert_eq!(
+            slot.authorize(&request()).await.unwrap(),
+            DnsAutomationDecision::Allow
+        );
+    }
+
+    #[tokio::test]
+    async fn the_default_never_replaces_a_claimed_stricter_policy() {
         let slot = DnsAutomationGateSlot::new();
         assert!(slot.set(Arc::new(DenyGate)).is_ok());
+        assert!(!slot.install_default());
 
         assert!(matches!(
             slot.authorize(&request()).await.unwrap(),
