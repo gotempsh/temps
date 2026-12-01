@@ -77,6 +77,37 @@ export function toggleDatabaseSelection(
   }
 }
 
+export interface CreatedDatabaseSelection {
+  selectedServiceIds: number[]
+  /** Selected databases of the same type the new one takes the place of. */
+  replaced: TemplateServiceReference[]
+}
+
+/**
+ * Select a database the user just created. It takes the place of any
+ * selected database of the same type: the user created it for this project,
+ * and two of one type would publish the same variables (see
+ * `toggleDatabaseSelection`).
+ */
+export function selectCreatedDatabase(
+  selectedServiceIds: number[],
+  created: TemplateServiceReference,
+  availableServices: TemplateServiceReference[]
+): CreatedDatabaseSelection {
+  const createdType = normalizeTemplateServiceType(created.service_type)
+  const replaced = availableServices.filter(
+    (service) =>
+      service.id !== created.id &&
+      selectedServiceIds.includes(service.id) &&
+      normalizeTemplateServiceType(service.service_type) === createdType
+  )
+  const replacedIds = new Set(replaced.map((service) => service.id))
+  const kept = selectedServiceIds.filter(
+    (id) => id !== created.id && !replacedIds.has(id)
+  )
+  return { selectedServiceIds: [...kept, created.id], replaced }
+}
+
 export function getTemplateServiceRequirements(
   requiredServiceTypes: string[],
   availableServices: TemplateServiceReference[],
