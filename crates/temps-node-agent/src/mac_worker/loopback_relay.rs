@@ -29,8 +29,9 @@ use std::collections::HashMap;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
-use temps_runtime_health::ProbeDialer;
-use tokio::net::TcpListener;
+use temps_runtime_health::{ProbeConnection, ProbeDialer};
+use tokio::io::AsyncWriteExt;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, Semaphore};
 
 /// Relayed connections open at once, across every relay. Each one is a
@@ -41,6 +42,15 @@ const MAX_RELAYED_CONNECTIONS: usize = 32;
 /// Pause after a failed `accept`, usually a process out of file
 /// descriptors, so the loop does not spin while it lasts.
 const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(200);
+/// How long the service may still answer once the relay's client has closed
+/// its side of the connection, before the relay closes it.
+///
+/// Closing the exec's stdin does not reach `socat` through `docker exec`, so
+/// the service never learns the client left and never closes its side
+/// either. A database client that sends its terminate message and hangs up
+/// gets no answer, so waiting for the service to finish would hold the
+/// connection, and one of [`MAX_RELAYED_CONNECTIONS`], forever.
+const CLIENT_CLOSED_GRACE: Duration = Duration::from_secs(10);
 
 #[derive(Debug, thiserror::Error)]
 pub enum LoopbackRelayError {
@@ -159,7 +169,7 @@ impl LoopbackRelays {
         let connections = Arc::clone(&self.connections);
         tokio::spawn(async move {
             loop {
-                let mut inbound = match listener.accept().await {
+                let inbound = match listener.accept().await {
                     Ok((inbound, _)) => inbound,
                     Err(error) => {
                         tracing::warn!(%target, %error, "Loopback relay accept failed");
@@ -179,9 +189,9 @@ impl LoopbackRelays {
                 tokio::spawn(async move {
                     let _permit = permit;
                     match dialer.connect(target).await {
-                        Ok(mut upstream) => {
+                        Ok(upstream) => {
                             if let Err(error) =
-                                tokio::io::copy_bidirectional(&mut inbound, &mut upstream).await
+                                relay_connection(inbound, upstream, CLIENT_CLOSED_GRACE).await
                             {
                                 tracing::debug!(%target, %error, "Loopback relay connection ended");
                             }
@@ -195,6 +205,43 @@ impl LoopbackRelays {
                 });
             }
         });
+    }
+}
+
+/// Copy one relayed connection both ways until it is over: the service
+/// closed its side, or the client closed its side and the service has had
+/// `grace` to finish answering (see [`CLIENT_CLOSED_GRACE`]). Returning drops
+/// `upstream`, which kills its exec and closes the connection in the VM.
+async fn relay_connection(
+    inbound: TcpStream,
+    upstream: Box<dyn ProbeConnection>,
+    grace: Duration,
+) -> std::io::Result<()> {
+    let (mut client_read, mut client_write) = inbound.into_split();
+    let (mut service_read, mut service_write) = tokio::io::split(upstream);
+    let to_service = async {
+        let copied = tokio::io::copy(&mut client_read, &mut service_write).await;
+        // Passed on where the connection can; through `docker exec` it is not.
+        let _ = service_write.shutdown().await;
+        copied
+    };
+    let to_client = async {
+        let copied = tokio::io::copy(&mut service_read, &mut client_write).await;
+        let _ = client_write.shutdown().await;
+        copied
+    };
+    tokio::pin!(to_service, to_client);
+    tokio::select! {
+        answered = &mut to_client => answered.map(drop),
+        sent = &mut to_service => {
+            let answered = tokio::time::timeout(grace, &mut to_client).await;
+            sent?;
+            match answered {
+                Ok(answered) => answered.map(drop),
+                // The service is still open: the client left, so it is done.
+                Err(_) => Ok(()),
+            }
+        }
     }
 }
 
@@ -338,5 +385,105 @@ mod tests {
             matches!(error, LoopbackRelayError::UnsupportedTarget { .. }),
             "{error}"
         );
+    }
+
+    /// A service that never closes its side, as one behind `docker exec` does
+    /// not: it answers `pong` to the first read, then holds the connection.
+    async fn holding_server() -> SocketAddr {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 16];
+                    if stream.read(&mut buf).await.unwrap_or(0) > 0 {
+                        let _ = stream.write_all(b"pong").await;
+                    }
+                    std::future::pending::<()>().await;
+                    drop(stream);
+                });
+            }
+        });
+        address
+    }
+
+    /// One relayed connection: the client's end, and the relay's task.
+    async fn relayed_to(
+        service: SocketAddr,
+        grace: Duration,
+    ) -> (TcpStream, tokio::task::JoinHandle<std::io::Result<()>>) {
+        let front = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let client = TcpStream::connect(front.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (inbound, _) = front.accept().await.unwrap();
+        let upstream: Box<dyn ProbeConnection> =
+            Box::new(TcpStream::connect(service).await.unwrap());
+        let relay = tokio::spawn(relay_connection(inbound, upstream, grace));
+        (client, relay)
+    }
+
+    // A client that hangs up must not hold the connection open forever when
+    // the service never closes its side: each one held a relay slot, and 32
+    // finished clients refused every later connection.
+    #[tokio::test]
+    async fn a_client_that_hangs_up_ends_the_connection_though_the_service_never_closes() {
+        let (mut client, relay) =
+            relayed_to(holding_server().await, Duration::from_millis(200)).await;
+
+        client.write_all(b"ping").await.unwrap();
+        let mut reply = [0u8; 4];
+        client.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"pong");
+        drop(client);
+
+        tokio::time::timeout(Duration::from_secs(5), relay)
+            .await
+            .expect("the relay ends once the client has gone")
+            .unwrap()
+            .unwrap();
+    }
+
+    // A client that half-closes and then reads still gets the answer the
+    // service sends within the grace period.
+    #[tokio::test]
+    async fn an_answer_after_the_client_stops_sending_still_reaches_it() {
+        let (mut client, relay) = relayed_to(echo_server().await, Duration::from_secs(5)).await;
+
+        client.write_all(b"ping").await.unwrap();
+        client.shutdown().await.unwrap();
+        let mut reply = Vec::new();
+        client.read_to_end(&mut reply).await.unwrap();
+
+        assert_eq!(reply, b"ping");
+        tokio::time::timeout(Duration::from_secs(5), relay)
+            .await
+            .expect("the echo server closes once the client has stopped sending")
+            .unwrap()
+            .unwrap();
+    }
+
+    // The service closing its side ends the connection at once, without the
+    // client closing first.
+    #[tokio::test]
+    async fn the_service_closing_ends_the_connection() {
+        let service = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let address = service.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = service.accept().await {
+                let _ = stream.write_all(b"bye").await;
+            }
+        });
+        let (mut client, relay) = relayed_to(address, Duration::from_secs(3600)).await;
+
+        let mut reply = Vec::new();
+        client.read_to_end(&mut reply).await.unwrap();
+
+        assert_eq!(reply, b"bye");
+        tokio::time::timeout(Duration::from_secs(5), relay)
+            .await
+            .expect("the relay ends when the service closes")
+            .unwrap()
+            .unwrap();
     }
 }
