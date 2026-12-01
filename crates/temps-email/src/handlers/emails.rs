@@ -658,7 +658,7 @@ fn parse_json_map(value: serde_json::Value) -> Option<std::collections::HashMap<
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     #[test]
@@ -769,7 +769,7 @@ mod tests {
         Arc::new(temps_core::EncryptionService::new(key).unwrap())
     }
 
-    fn test_request_metadata() -> RequestMetadata {
+    pub(in crate::handlers) fn test_request_metadata() -> RequestMetadata {
         RequestMetadata {
             ip_address: "127.0.0.1".to_string(),
             user_agent: "test-agent".to_string(),
@@ -783,7 +783,7 @@ mod tests {
         }
     }
 
-    fn test_user() -> users::Model {
+    pub(in crate::handlers) fn test_user() -> users::Model {
         users::Model {
             id: 1,
             name: "Test User".to_string(),
@@ -903,7 +903,7 @@ mod tests {
         Some((db, app_state))
     }
 
-    async fn setup_test_env() -> Option<(TestDatabase, Arc<AppState>)> {
+    pub(in crate::handlers) async fn setup_test_env() -> Option<(TestDatabase, Arc<AppState>)> {
         setup_test_env_with_audit(Arc::new(MockAuditLogger)).await
     }
 
@@ -950,7 +950,9 @@ mod tests {
         domain.insert(db.as_ref()).await.unwrap()
     }
 
-    async fn create_test_project(db: &Arc<sea_orm::DatabaseConnection>) -> i32 {
+    pub(in crate::handlers) async fn create_test_project(
+        db: &Arc<sea_orm::DatabaseConnection>,
+    ) -> i32 {
         let slug = format!("email-handler-test-{}", uuid::Uuid::new_v4());
         let row = db
             .query_one(Statement::from_string(

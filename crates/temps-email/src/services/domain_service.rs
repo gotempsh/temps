@@ -18,6 +18,8 @@ use crate::providers::{
 };
 use crate::services::ProviderService;
 
+mod project_scoped;
+
 /// Trigger the provider's own check, then read back per-record verification
 /// details. A free function taking `&dyn EmailProvider` (rather than a
 /// `DomainService` method) so it can be unit-tested against
@@ -146,7 +148,16 @@ impl DomainService {
             ..Default::default()
         };
 
-        let result = domain.insert(self.db.as_ref()).await?;
+        let result = domain.insert(self.db.as_ref()).await.map_err(|e| {
+            if is_unique_violation(&e) {
+                EmailError::DomainAlreadyExists {
+                    domain: request.domain.clone(),
+                    provider_id: request.provider_id,
+                }
+            } else {
+                EmailError::from(e)
+            }
+        })?;
 
         info!(
             "Created email domain {} with id: {}",

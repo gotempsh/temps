@@ -403,7 +403,7 @@ fn domain_change_audit_problem() -> Problem {
 /// cookies, but it is not same-origin. Bearer-authenticated API/CLI clients do
 /// not use ambient credentials and therefore do not need browser origin
 /// headers.
-fn require_same_origin_session(
+pub(super) fn require_same_origin_session(
     auth: &temps_authz::AuthContext,
     metadata: &RequestMetadata,
 ) -> Result<(), Problem> {
