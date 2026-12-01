@@ -5826,6 +5826,18 @@ mod tests {
         .map(IntoResponse::into_response)
     }
 
+    /// Every statement the refused call sent: none may delete or unlink.
+    fn assert_nothing_deleted(db: Arc<sea_orm::DatabaseConnection>) {
+        let Ok(db) = Arc::try_unwrap(db) else {
+            panic!("the handler state still holds the mock database");
+        };
+        let statements = format!("{:?}", db.into_transaction_log());
+        assert!(
+            !statements.to_ascii_uppercase().contains("DELETE"),
+            "a refused delete must not unlink or delete anything: {statements}"
+        );
+    }
+
     /// Before: deleting needed zero links, so a linked service could only be
     /// removed in two steps, the second reachable only by its creator or an
     /// administrator. After: `unlink=true` does both, but only for a caller
@@ -5841,7 +5853,8 @@ mod tests {
             // The projects the delete would unlink.
             .append_query_results([links])
             .into_connection();
-        let state = preview_state(Arc::new(db), encryption_service, vec![99]);
+        let db = Arc::new(db);
+        let state = preview_state(db.clone(), encryption_service, vec![99]);
 
         let Err(problem) = delete_with_unlink(state, service_deleter_key()).await else {
             panic!("a key without access to project 100 must not unlink it");
@@ -5851,6 +5864,7 @@ mod tests {
             axum::http::StatusCode::FORBIDDEN,
             "{problem:?}"
         );
+        assert_nothing_deleted(db);
     }
 
     /// A key scoped to one project cannot unlink a service from another one,
@@ -5864,7 +5878,8 @@ mod tests {
             .append_query_results([links])
             .append_query_results([vec![service]])
             .into_connection();
-        let state = preview_state(Arc::new(db), encryption_service, vec![99, 100]);
+        let db = Arc::new(db);
+        let state = preview_state(db.clone(), encryption_service, vec![99, 100]);
         let key = service_deleter_key().with_api_key_scope(Some(temps_auth::ApiKeyScope {
             project_id: 99,
             environment_id: None,
@@ -5886,6 +5901,7 @@ mod tests {
                 .is_some_and(|t| t.ends_with("cross-project-access-denied")),
             "{problem:?}"
         );
+        assert_nothing_deleted(db);
     }
 
     /// A key without `external_services:delete` is refused before anything
