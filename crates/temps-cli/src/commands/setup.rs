@@ -614,7 +614,8 @@ async fn verify_cloudflare_token(token: &str) -> anyhow::Result<bool> {
         Ok(false) => Err(anyhow::anyhow!(
             "Cloudflare API token is invalid or does not have required permissions.\n\
              Ensure the token has 'Zone:DNS:Edit' permission for your domain.\n\
-             Create one at: https://dash.cloudflare.com/profile/api-tokens"
+             Create one with the permissions already filled in: {}",
+            temps_ingress::reachability::plan::cloudflare_dns_token_url()
         )),
         Err(e) => Err(anyhow::anyhow!("Failed to verify Cloudflare token: {}", e)),
     }
