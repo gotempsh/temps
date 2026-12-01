@@ -14,7 +14,9 @@ name: Upgrade Tests
 #   `fast` binary its `build-binary` job already compiled.
 # - Nightly (and manual runs): upgrades to the newest published nightly
 #   build, so the release-to-release path is exercised even on days without
-#   a code change to the test itself.
+#   a code change to the test itself. A manual run can name the release to
+#   upgrade to instead (`candidate-version`), which is how a release
+#   candidate is checked before it is promoted.
 #
 # Which release it starts from (`previous-channel`, chosen by version, never
 # by publication date -- see .github/scripts/release_select.py):
@@ -25,11 +27,11 @@ name: Upgrade Tests
 #   testers take (manual runs).
 # Only published, non-draft releases that ship `temps-linux-amd64.tar.gz`
 # are candidates, so `test-v*` smoke-test releases and asset-less releases
-# are never picked. Releases below v0.1.0 are not candidates either: they
-# predate `temps migrate`, which the test drives on the old binary, so the
-# stable default uses the beta fallback until v0.1.0 ships. A leftover
-# v0.0.x stable tag would otherwise be chosen and fail at the first step.
-# `previous-version` overrides the choice with a tag.
+# are never picked. Releases below v0.1.0 are not chosen automatically: the
+# stable default uses the beta fallback until v0.1.0 ships, so the daily run
+# keeps testing the path beta testers take rather than a v0.0.x stable tag.
+# `previous-version` overrides the choice with a tag, v0.0.8 included: the
+# test seeds a release that predates `temps migrate` with `temps setup`.
 on:
   workflow_call:
     inputs:
@@ -50,6 +52,10 @@ on:
     inputs:
       previous-version:
         description: "Release tag to upgrade from (overrides previous-channel)"
+        required: false
+        type: string
+      candidate-version:
+        description: "Release tag to upgrade to (default: the newest nightly)"
         required: false
         type: string
       previous-channel:
@@ -90,6 +96,7 @@ jobs:
       TEMPS_TELEMETRY: "0"
       GH_TOKEN: ${{ github.token }}
       PREVIOUS_VERSION: ${{ github.event.inputs.previous-version }}
+      CANDIDATE_VERSION: ${{ github.event.inputs.candidate-version }}
       # `inputs` covers workflow_call and workflow_dispatch; a scheduled run
       # has neither and takes the stable default.
       PREVIOUS_CHANNEL: ${{ inputs.previous-channel || 'stable' }}
@@ -105,15 +112,19 @@ jobs:
           name: ${{ inputs.binary-artifact }}
           path: candidate
 
-      - name: Download candidate binary (latest nightly release)
+      - name: Download candidate binary (published release)
         if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         run: |
           set -euo pipefail
-          # Published, non-draft releases that ship the tarball, highest
-          # nightly by version.
-          tag=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
-            --jq '.[] | select(.draft | not) | select(any(.assets[]; .name == "temps-linux-amd64.tar.gz")) | .tag_name' |
-            python3 .github/scripts/release_select.py --channel nightly)
+          tag="${CANDIDATE_VERSION:-}"
+          if [ -z "$tag" ]; then
+            # Published, non-draft releases that ship the tarball, highest
+            # nightly by version.
+            tag=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+              --jq '.[] | select(.draft | not) | select(any(.assets[]; .name == "temps-linux-amd64.tar.gz")) | .tag_name' |
+              python3 .github/scripts/release_select.py --channel nightly)
+          fi
+          test -n "$tag"
           echo "Candidate: $tag"
           mkdir -p candidate
           gh release download "$tag" --repo "$GITHUB_REPOSITORY" \

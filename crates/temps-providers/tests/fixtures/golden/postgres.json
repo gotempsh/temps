@@ -85,6 +85,7 @@
       },
       "Image": "gotempsh/postgres-walg:18-bookworm",
       "Labels": {
+        "temps.env_overrides": "",
         "temps.service_name": "golden",
         "temps.service_type": "postgres"
       },

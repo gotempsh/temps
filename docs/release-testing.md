@@ -48,13 +48,19 @@ candidate results unless the reviewer explicitly documents why evidence applies.
 
 Use the existing `scripts/first-run/run-first-run.sh` and
 `scripts/test-upgrade-from-release.sh` as executable starting points; inspect their
-prerequisites before running. The upgrade harness expects the previous binary
-to expose `migrate`; the checksum-verified macOS arm64 v0.0.8 binary does **not**
-(`temps migrate --help` rejects the subcommand). Therefore this harness cannot
-qualify v0.0.8 unchanged. Adapt its old-version bootstrap/seeding path, or define
-and verify an explicit supported intermediate upgrade route, before using it as
-evidence for #1195. Set `OLD_BIN` to the verified previous binary and `NEW_BIN`
-to the candidate only after establishing command/API compatibility. Use a
+prerequisites before running. v0.0.8 does **not** expose `migrate` (`temps
+migrate --help` rejects the subcommand), has no `/readyz`, and its service
+import endpoint fails. The upgrade harness detects such a previous binary and
+seeds it the way its operators did: `temps setup` creates the schema and the
+admin, and the seeded service is a managed Redis that release creates itself,
+whose container must keep running with the same ID and data through the
+upgrade. The seven steps that follow are the same as for any other release. Set
+`OLD_BIN` to the verified previous binary and `NEW_BIN` to the candidate. On
+Linux amd64, `gh workflow run upgrade-tests.yml -f previous-version=v0.0.8 -f
+candidate-version=<candidate tag>` runs it against the published archives. The
+v0.0.8 Linux binary needs glibc 2.38 or newer (Ubuntu 24.04), so it does not
+start on Debian 12 or Ubuntu 22.04. A run is evidence for #1195 only when the
+candidate is the release candidate itself. Use a
 dedicated test database container/engine and unused database names. Never stop,
 remove or mutate operator-owned Docker resources. Additional feature-specific scenarios below remain required
 for shipped scope; automation definitions alone do not count as successful runs.

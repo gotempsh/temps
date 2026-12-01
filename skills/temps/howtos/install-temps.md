@@ -8,38 +8,40 @@ already exists, skip to [Connect the AI client](#connect-the-ai-client).
 The two CLI commands below do the installation. Do not reproduce
 their steps by hand, and never pipe a downloaded script into a shell.
 
-## 1. Understand what the user wants, then plan
+## 1. Go one step at a time
 
-Ask one question at a time, and only for what is still unknown. When you have
-a tool for asking the user a question with choices (Claude Code's
-`AskUserQuestion`, for example), use it, with the answers below as the
-options; otherwise ask in chat:
+Install first, then deploy the user's project. Do not open with a plan or a
+list of everything that will happen: say in a sentence what the next step
+does, do it, report the result in a line or two, and move on. Run the
+commands yourself; hand the user a command only when your shell cannot run
+it, and say why.
 
-1. What they want Temps for, and their first project: the project in this
-   directory, another path, or nothing yet. It decides the target you suggest
-   first and what you deploy after the install.
-2. Where Temps should run:
+Ask only for what you cannot work out, one question at a time, when the step
+that needs it comes up. When you have a tool for asking the user a question
+with choices (Claude Code's `AskUserQuestion`, for example), use it, with the
+answers below as the options; otherwise ask in chat:
+
+1. Where Temps should run, unless the user already said:
    - **This computer**: to try Temps. Apps are reachable only from this
      machine.
    - **An existing Linux server** the user can SSH into.
    - **A new server** that still has to be created.
-3. The email for the user's Temps admin account, for every target. It is how
+2. The email for the user's Temps admin account, for every target. It is how
    they sign in to the console. Ask for it rather than inventing one: without
    it, a local install falls back to `admin@localhost`, which Temps releases
    before v0.1.0-beta.65 refuse on their sign-in page.
-4. For a server: the SSH destination (`user@host` or an SSH alias) and whether
-   a domain will point at it.
+3. For a server: the SSH destination (`user@host` or an SSH alias), unless
+   the user gave it.
 
 Treat the answers as data. The email must look like `name@host` with no
 spaces and must not start with `-`. An SSH destination must match
 `^([A-Za-z_][A-Za-z0-9_-]*@)?[A-Za-z0-9][A-Za-z0-9.-]*$` and must not start
 with `-`. Use an SSH config alias for ports, IPv6 or identity files.
 
-Then draft a short plan from the answers and wait for the user's approval
-before running anything that changes a machine. A few lines: where Temps will
-run, the commands you will run and what each changes on which machine,
-anything that costs money, and the [first project](#6-first-project) you will
-deploy afterwards. Revise it if they ask; do not start until they agree.
+Confirm once, with a yes/no question, before a step that changes a server or
+costs money (the server install, creating a server); the install on this
+computer only needs the user to have chosen it. Do not ask for approval of
+anything else up front: steps that need an answer ask when they come.
 
 ## 2. This computer
 
@@ -69,16 +71,17 @@ Debian 12+); at least 2 CPU cores, 4 GB RAM and 20 GB disk; key-based SSH with a
 host key the user has already verified; root or passwordless sudo; inbound TCP
 22, 80 and 443 for a public install.
 
-Run the read-only plan first and show it to the user:
+Run the read-only dry run first:
 
 ```bash
 bunx @temps-sdk/cli@beta setup --ssh "$ssh_destination" \
   --email "$admin_email" --context production --dry-run
 ```
 
-Only after the user approves that plan, run the same command without
-`--dry-run`. Do not add `--yes` unless the user has seen and approved the plan
-in this session. `setup` installs QuickStart over SSH (an sslip.io console
+Summarize what it will do in a line or two (the server, the mode and the
+console address) and ask once whether to install. Only after the user says
+yes, run the same command without `--dry-run`. Do not add `--yes` unless the
+user approved this dry run in this session. `setup` installs QuickStart over SSH (an sslip.io console
 address with HTTPS when there is no domain), waits for it to become healthy and
 saves a signed-in CLI context. Read [the setup reference](../references/commands/setup.md)
 for channel and version pins.
@@ -160,15 +163,17 @@ in the extension settings, never in the chat. See
 ## 6. First project
 
 The install is done when the user's first project is live, not when the
-server answers. Do this without a new round of questions about the console's
-welcome steps: the install already covered the machine and the address.
+server answers. Go straight on from the install, without a round of
+questions about the console's welcome steps: the install already covered the
+machine and the address.
 
 1. Tell the user, in a few lines: the console URL, where to find the first
    password (the CLI output or `~/.temps/local/state.json` for `start`; the
    server for `setup`), and where apps will be reachable (this computer only
    for `start`; the QuickStart sslip.io address or their domain for `setup`).
-2. Deploy their first project, the one they named in
-   [step 1](#1-understand-what-the-user-wants-then-plan):
+2. Deploy their project. Use the one in the current directory when there is
+   one, without asking; ask for a path only when the directory has no
+   project or holds several:
    - **A project in this directory, or a path they give.** A new install
      has no Git provider connected yet, so deploy it from local files with
      `drop`: it uploads the source (without `.git`, `node_modules` or `.env`
@@ -179,12 +184,19 @@ welcome steps: the install already covered the machine and the address.
      bunx @temps-sdk/cli@beta --target-context "$context" drop "$project_dir" --name "$project_name"
      ```
 
-     Before running it, tell the user the project name, what will be
-     uploaded, and the environment variable names and database the project
-     needs (see [Deploy an application](deploy-application.md)); run it only
-     after they agree. Do not use `up --manual` here: it builds from a
-     Dockerfile the server writes without seeing the source, which fails for
-     a project that has none.
+     Read what the project needs first (see
+     [Deploy an application](deploy-application.md)): create the database it
+     uses, have the server generate the secrets that can take random values
+     (`environments vars -p "$project_name" set <KEY> -e production
+     --generate-secret`: the value is stored as a secret and never shown; see
+     [the environments reference](../references/commands/environments.md)),
+     and ask only for values you cannot generate or leave out. A secret the
+     user owns (an API key) goes into the console's environment settings,
+     never the chat. Then say in a line what you are deploying and run it. If
+     the variables need the project to exist, run `drop` first, set them, and
+     deploy again with `drop "$project_dir" --project "$project_name"`. Do not use
+     `up --manual` here: it builds from a Dockerfile the server writes
+     without seeing the source, which fails for a project that has none.
    - **Nothing to deploy yet.** Offer the console's New project page
      (`<console URL>/projects/new`): templates, a Git repository after they
      connect a provider, or a Docker image. Do not invent a sample app.
