@@ -337,7 +337,10 @@ impl ContainerEngine for Docker {
 /// this process brought up, and again after every interface rebuild (anything
 /// Docker tried to start while the interface was gone failed the same way).
 /// An address counts as scanned only once a scan's Docker listing succeeded,
-/// and a second scan never runs alongside the first.
+/// and a second scan never runs alongside the first: a rebuild while one
+/// runs replaces it, since a scan inspects every container afresh and the
+/// sync loop may not call again soon (no tick reconciles the mesh while the
+/// control plane is unreachable).
 #[derive(Debug, Default)]
 pub(crate) struct StrandedScan {
     /// The mesh address the last successful scan covered.
@@ -359,12 +362,14 @@ impl StrandedScan {
         self.rebuild_pending |= rebuilt;
         if let Some((scanned, handle)) = self.running.take() {
             if !handle.is_finished() {
-                if scanned == address {
+                if scanned == address && !self.rebuild_pending {
                     self.running = Some((scanned, handle));
                     return;
                 }
-                // Still waiting for Docker, for an address this node no
-                // longer has: scan for the new one instead.
+                // For an address this node no longer has, or begun before
+                // the interface was rebuilt, so it may have listed before
+                // Docker failed new starts: scan afresh instead. What it
+                // left half done is found again by the new scan.
                 handle.abort();
             } else if handle.await.unwrap_or(false) {
                 // Finished, so this does not wait. A panicked scan counts as
@@ -854,30 +859,34 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn no_second_scan_runs_alongside_one_and_a_rebuild_meanwhile_is_kept() {
+    async fn no_second_scan_runs_alongside_one_and_a_rebuild_replaces_it() {
         let mut scan = StrandedScan::default();
-        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let (_release, released) = tokio::sync::oneshot::channel::<()>();
         scan.on_mesh_ready(MESH, false, move |_| {
             tokio::spawn(async move { released.await.is_ok() })
         })
         .await;
         assert!(scan.running.is_some());
 
-        // Still listing: neither another tick nor a rebuild starts a second
-        // scan.
+        // Still listing: another tick does not start a second scan.
         let mut launched = false;
-        scan.on_mesh_ready(MESH, true, |address| {
+        scan.on_mesh_ready(MESH, false, |address| {
             launched = true;
             finished(true)(address)
         })
         .await;
         assert!(!launched);
 
-        release.send(()).expect("scan still waiting");
+        // A rebuild replaces it at once, without waiting for another tick
+        // (none comes while the control plane is unreachable).
+        let mut launched = false;
+        scan.on_mesh_ready(MESH, true, |address| {
+            launched = true;
+            finished(true)(address)
+        })
+        .await;
+        assert!(launched);
         settle(&scan).await;
-        // The first scan covered the address, but the rebuild seen while it
-        // ran happened after its listing could have started: scan again.
-        assert!(ready(&mut scan, MESH, false, true).await);
         assert!(!ready(&mut scan, MESH, false, true).await);
     }
 
