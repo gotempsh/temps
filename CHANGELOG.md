@@ -5,6 +5,53 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.0-beta.67] - 2026-12-01
+
+### Added
+
+- **web:** Move a plugin's AI access into its header and fill the page edge to edge ([#2144](https://github.com/gotempsh/temps/issues/2144))
+- **providers:** Per-type container environment overrides for managed services ([#2136](https://github.com/gotempsh/temps/issues/2136))
+- **cli:** Scaffold image-published plugins in TypeScript or Rust and remove plugin publish ([#2143](https://github.com/gotempsh/temps/issues/2143)) [**BREAKING**]: `temps plugin publish` is removed, with the npm packaging, ownership check and review submission only it used. Running it publishes nothing and says how a plugin is published now: push a version tag and let the project's Publish image workflow build the image.
+- **skills:** Finish an agent install with the user's first project live ([#2150](https://github.com/gotempsh/temps/issues/2150))
+- **skills:** Install Temps then deploy the project one step at a time ([#2159](https://github.com/gotempsh/temps/issues/2159))
+
+### CI
+
+- Give runners to the required checks first and stop rebuilding half the workspace ([#2148](https://github.com/gotempsh/temps/issues/2148))
+- Run the integration, E2E and scenario suites on a pull request only with a label ([#2151](https://github.com/gotempsh/temps/issues/2151))
+
+### Documentation
+
+- **tr:** Tag Turkish README links with utm_content *_tr ([#2145](https://github.com/gotempsh/temps/issues/2145))
+- **release:** Draft the v0.1.0 release notes and publish them with the release ([#2163](https://github.com/gotempsh/temps/issues/2163))
+
+### Fixed
+
+- **cli:** Make secrets update scope-aware ([#2133](https://github.com/gotempsh/temps/issues/2133))
+- **logs:** Reject unparseable search params and recognise more log level formats ([#2147](https://github.com/gotempsh/temps/issues/2147))
+- **otel:** Windowed histogram percentiles and semconv-aware labels ([#2146](https://github.com/gotempsh/temps/issues/2146))
+- **logs:** Keep a search cursor's window and stop log viewers treating partial pages as the end ([#2149](https://github.com/gotempsh/temps/issues/2149))
+- **deps:** Drop curve25519-dalek copies affected by RUSTSEC-2026-0620 ([#2155](https://github.com/gotempsh/temps/issues/2155))
+- **sandbox:** Keep sandboxes on an unavailable backend instead of treating them as gone ([#2157](https://github.com/gotempsh/temps/issues/2157))
+- **web:** Pin cross-spawn to 7.1.2 for GHSA-ghv9-86vm-4v8m ([#2158](https://github.com/gotempsh/temps/issues/2158))
+- **cli:** Say how to recover when an unfinished setup locked the server's channel ([#2164](https://github.com/gotempsh/temps/issues/2164))
+- **cli:** Name a source build after the server release tag, not a libraries tag ([#2166](https://github.com/gotempsh/temps/issues/2166))
+- **funnels:** Expire a metrics cache entry at its expiry time, not one clock tick later ([#2167](https://github.com/gotempsh/temps/issues/2167))
+- **sandbox:** Report an upload link that leaves the allowed directory as outside it, not as a loop ([#2161](https://github.com/gotempsh/temps/issues/2161))
+- **upgrade:** Resolve the upgrade test's work directory before starting a v0.0.x release ([#2165](https://github.com/gotempsh/temps/issues/2165))
+
+### Miscellaneous
+
+- **release:** Prepare SDKs for libraries/v0.1.0-beta.66 ([#2142](https://github.com/gotempsh/temps/issues/2142))
+- **deps-dev:** Bump @types/react in /web in the react group ([#2130](https://github.com/gotempsh/temps/issues/2130))
+- **release:** Prepare SDKs for v0.1.0-beta.67 ([#2172](https://github.com/gotempsh/temps/issues/2172))
+
+### Testing
+
+- **providers:** Expect the env-overrides label in the golden container fixtures ([#2160](https://github.com/gotempsh/temps/issues/2160))
+- **upgrade:** Run the upgrade and rollback test from v0.0.8 ([#2162](https://github.com/gotempsh/temps/issues/2162))
+- **egress:** Skip Linux-only egress assertions on other hosts ([#2168](https://github.com/gotempsh/temps/issues/2168))
+
 ## [0.1.0-beta.65] - 2026-11-28
 
 ### Added
