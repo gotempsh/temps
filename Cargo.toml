@@ -494,7 +494,7 @@ indicatif = "0.18"
 ipnet = "2.10"
 ipnetwork = "0.21"
 js-sys = "0.3"
-jsonwebtoken = { version = "11.0.0", features = ["rust_crypto"] }
+jsonwebtoken = { version = "12.0.0", features = ["rust_crypto"] }
 lol_html = "3"
 lopdf = { version = "0.47", default-features = false }
 maplit = "1.0"
@@ -699,8 +699,9 @@ debug = false
 #    - Title: Marvin Attack: potential key recovery through timing sidechannels
 #    - Dependency paths (keep in sync with the ignore justification in
 #      .github/workflows/dependency-scan.yml):
-#        jsonwebtoken 10 <- octocrab, and jsonwebtoken 11 direct in temps-git
-#          (GitHub App JWT RS256 signing)
+#        jsonwebtoken 10 <- octocrab, and jsonwebtoken 12 (rsa 0.10.0) direct in
+#          temps-git (GitHub App JWT RS256 signing), temps-core and
+#          temps-ci-tokens (RS256 JWT verification)
 #        jsonwebtoken <- openidconnect <- temps-auth (OIDC id_token verification)
 #        rsa direct usage in crates/temps-dns/src/providers/gcp.rs
 #          (GCP Cloud DNS service-account JWT signing, sign_rs256())
@@ -718,7 +719,7 @@ debug = false
 #      signing timing unobservable. No exploitability measurement or independent
 #      review is recorded here; this remains a dependency exception requiring
 #      maintainer risk review, not a security assurance. russh also pulls
-#      rsa 0.10.0-rc.18 for SSH enrollment signatures/verification; the advisory
+#      rsa 0.10.0 for SSH enrollment signatures/verification; the advisory
 #      still lists no patched release for either locked version.
 #    - Follow-up: monitor upstream `rsa` for a constant-time release; evaluate
 #      ring/aws-lc-rs-backed signing as a replacement for both paths.

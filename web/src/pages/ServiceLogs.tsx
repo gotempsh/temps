@@ -28,7 +28,9 @@ import {
   type LogSearchLine,
   useLogHistoryInfinite,
 } from '@/hooks/useLogHistory'
+import { StalledSearchState } from '@/components/runtime-logs/stalled-search-state'
 import { serviceLogAvailability } from '@/lib/service-log-availability'
+import { formatSearchedBackTo, logPagingState } from '@/lib/log-search-paging'
 import { isVerifiedNotFound } from '@/lib/read-failure'
 import { PageState } from '@temps-sdk/ds'
 import { useQuery } from '@tanstack/react-query'
@@ -203,6 +205,7 @@ export function ServiceLogs() {
     hasNextPage,
     fetchNextPage,
     error,
+    isFetchNextPageError,
   } = useLogHistoryInfinite(
     {
       // projectId is ignored server-side when externalServiceId is set.
@@ -227,6 +230,15 @@ export function ServiceLogs() {
     const pages = data?.pages ?? []
     return [...pages].reverse().flatMap((p) => p.lines)
   }, [data])
+
+  // The latest (oldest) page decides what the paging UI says: an empty page
+  // that stopped on the server's search budget still has a cursor, and is
+  // neither "no logs" nor "the beginning of the range".
+  const paging = logPagingState(data?.pages[data.pages.length - 1])
+  // A failed "load older" keeps what is already loaded and offers a retry in
+  // place; only a failed first page replaces the panel with the error.
+  const olderError =
+    isFetchNextPageError && error ? (error as Error).message : undefined
 
   const svc = service?.service
 
@@ -274,19 +286,30 @@ export function ServiceLogs() {
     }
   }, [pageCount])
 
+  const loadOlder = useCallback(() => {
+    if (!hasNextPage || isFetchingNextPage) return
+    const el = scrollRef.current
+    // Snapshot height+top so the prepend effect can restore the anchor.
+    if (el) {
+      pendingRestore.current = { height: el.scrollHeight, top: el.scrollTop }
+    }
+    void fetchNextPage()
+  }, [hasNextPage, isFetchingNextPage, fetchNextPage])
+
   const handleScroll = useCallback(() => {
     const el = scrollRef.current
     if (!el) return
+    // A stalled walk (empty page on the search budget) waits for "Keep
+    // searching" rather than scanning the rest of the range unattended.
+    // A failed continuation waits for Retry instead of re-firing on scroll.
     if (
       el.scrollTop <= LOAD_OLDER_THRESHOLD &&
-      hasNextPage &&
-      !isFetchingNextPage
+      !paging.stalled &&
+      !olderError
     ) {
-      // Snapshot height+top so the prepend effect can restore the anchor.
-      pendingRestore.current = { height: el.scrollHeight, top: el.scrollTop }
-      fetchNextPage()
+      loadOlder()
     }
-  }, [hasNextPage, isFetchingNextPage, fetchNextPage])
+  }, [loadOlder, paging.stalled, olderError])
 
   function toggleLevel(level: LogLevel) {
     setActiveLevels((prev) =>
@@ -487,6 +510,16 @@ export function ServiceLogs() {
           <span className="text-xs text-muted-foreground sm:ml-auto">
             {rangeLabel} · {lines.length} line{lines.length === 1 ? '' : 's'}
             {hasNextPage ? '+' : ''}
+            {paging.partial && (
+              <span title="The server stops each search after a time limit. The count is a lower bound; loading older logs continues from here.">
+                {' '}
+                · searched back to{' '}
+                {paging.searchedBackTo
+                  ? formatSearchedBackTo(paging.searchedBackTo)
+                  : 'part of the range'}{' '}
+                so far
+              </span>
+            )}
           </span>
         </div>
 
@@ -520,7 +553,7 @@ export function ServiceLogs() {
           <div className="rounded-md border border-dashed p-8 text-center text-sm text-muted-foreground">
             Select a start date above to load logs for a custom time range.
           </div>
-        ) : error ? (
+        ) : error && !isFetchNextPageError ? (
           <div className="rounded-md border border-destructive/40 bg-destructive/5 p-4 text-sm text-destructive">
             Failed to load logs: {(error as Error).message}
           </div>
@@ -529,6 +562,15 @@ export function ServiceLogs() {
             {Array.from({ length: 12 }).map((_, i) => (
               <Skeleton key={i} className="h-5 w-full" />
             ))}
+          </div>
+        ) : lines.length === 0 && hasNextPage ? (
+          <div className="rounded-md border border-dashed">
+            <StalledSearchState
+              searchedBackTo={paging.searchedBackTo}
+              loading={isFetchingNextPage}
+              error={olderError}
+              onKeepSearching={loadOlder}
+            />
           </div>
         ) : lines.length === 0 ? (
           <div className="rounded-md border border-dashed p-8 text-center text-sm text-muted-foreground">
@@ -544,14 +586,48 @@ export function ServiceLogs() {
               className="max-h-[calc(100vh-19rem)] overflow-auto [overflow-anchor:none]"
             >
               {/* Top affordance for the "load older" walk. */}
-              {isFetchingNextPage ? (
+              {olderError && !isFetchingNextPage ? (
+                <div className="flex flex-wrap items-center justify-center gap-x-2 py-1 text-xs text-destructive">
+                  {olderError}
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    className="h-7 text-xs"
+                    onClick={loadOlder}
+                  >
+                    Retry
+                  </Button>
+                </div>
+              ) : isFetchingNextPage ? (
                 <div className="flex items-center justify-center gap-2 py-2 text-xs text-muted-foreground">
                   <Loader2 className="h-3 w-3 animate-spin" />
                   Loading older logs…
                 </div>
+              ) : hasNextPage && paging.stalled ? (
+                <div className="flex flex-wrap items-center justify-center gap-x-2 py-1 text-xs text-muted-foreground">
+                  No older matches yet
+                  {paging.searchedBackTo
+                    ? ` (searched back to ${formatSearchedBackTo(paging.searchedBackTo)})`
+                    : ''}
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    className="h-7 text-xs"
+                    onClick={loadOlder}
+                  >
+                    Keep searching
+                  </Button>
+                </div>
               ) : hasNextPage ? (
-                <div className="py-1.5 text-center text-xs text-muted-foreground">
-                  Scroll up to load older logs
+                <div className="flex justify-center py-1">
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    className="h-7 text-xs text-muted-foreground"
+                    onClick={loadOlder}
+                  >
+                    Load older
+                  </Button>
                 </div>
               ) : (
                 <div className="py-1.5 text-center text-xs text-muted-foreground">

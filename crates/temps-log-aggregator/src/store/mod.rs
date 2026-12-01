@@ -121,6 +121,24 @@ struct CursorPayload {
     /// valid for the exact filter set that produced it.
     s: String,
     k: LogLineKey,
+    /// The resolved search window the cursor was issued for, when the caller
+    /// may omit it on continuation (project search defaults an omitted bound
+    /// from the clock). Optional, so cursors issued without it still decode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    w: Option<CursorWindow>,
+}
+
+/// The resolved `[start, end]` window a search cursor belongs to.
+///
+/// A cursor is a position, and a position only means something inside the
+/// window it was found in. When a search defaults its window from the clock
+/// ("the last hour"), re-resolving that default on the next page would move
+/// the window, so the cursor carries the window it was issued for and a
+/// continuation that omits the bounds reuses it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CursorWindow {
+    pub start: DateTime<Utc>,
+    pub end: DateTime<Utc>,
 }
 
 /// Encode a keyset position as an opaque, versioned, scope-bound cursor.
@@ -128,21 +146,38 @@ struct CursorPayload {
 /// The value is base64url of a private JSON payload: callers must treat it as
 /// an opaque token, never parse it, and never construct one.
 pub fn encode_cursor(key: &LogLineKey, scope_hash: &str) -> Result<String, LogAggregatorError> {
-    use base64::Engine as _;
-    let payload = serde_json::to_vec(&CursorPayload {
+    encode_payload(&CursorPayload {
         v: CURSOR_VERSION,
         s: scope_hash.to_string(),
         k: key.clone(),
-    })?;
-    Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload))
+        w: None,
+    })
 }
 
-/// Decode an opaque cursor, verifying its version and scope binding.
-///
-/// Every failure mode — malformed, oversized, wrong version, different filter
-/// set — produces the same actionable validation error rather than a partially
-/// trusted key.
-pub fn decode_cursor(raw: &str, scope_hash: &str) -> Result<LogLineKey, LogAggregatorError> {
+/// [`encode_cursor`], also recording the resolved window the page was searched
+/// in; [`cursor_window`] reads it back.
+pub fn encode_cursor_with_window(
+    key: &LogLineKey,
+    scope_hash: &str,
+    window: CursorWindow,
+) -> Result<String, LogAggregatorError> {
+    encode_payload(&CursorPayload {
+        v: CURSOR_VERSION,
+        s: scope_hash.to_string(),
+        k: key.clone(),
+        w: Some(window),
+    })
+}
+
+fn encode_payload(payload: &CursorPayload) -> Result<String, LogAggregatorError> {
+    use base64::Engine as _;
+    let bytes = serde_json::to_vec(payload)?;
+    Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes))
+}
+
+/// Decode the payload of an opaque cursor, checking only that it is
+/// well-formed and of the current version. Scope binding is the caller's job.
+fn decode_payload(raw: &str) -> Result<CursorPayload, LogAggregatorError> {
     use base64::Engine as _;
     let reject = || LogAggregatorError::InvalidCursor {
         cursor: format!("{}…", raw.chars().take(16).collect::<String>()),
@@ -153,7 +188,28 @@ pub fn decode_cursor(raw: &str, scope_hash: &str) -> Result<LogLineKey, LogAggre
     let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(raw)
         .map_err(|_| reject())?;
-    let payload: CursorPayload = serde_json::from_slice(&bytes).map_err(|_| reject())?;
+    serde_json::from_slice(&bytes).map_err(|_| reject())
+}
+
+/// The window a cursor was issued for, if it recorded one.
+///
+/// Read *before* the scope hash is known, to fill a bound the continuation
+/// omitted. It grants nothing: the window only narrows a search within the
+/// caller's already-resolved access scope, and the scope hash check in
+/// [`decode_cursor`] still rejects the cursor if the resulting filter differs
+/// from the one it was issued for. A malformed cursor is the same error here
+/// as there.
+pub fn cursor_window(raw: &str) -> Result<Option<CursorWindow>, LogAggregatorError> {
+    Ok(decode_payload(raw)?.w)
+}
+
+/// Decode an opaque cursor, verifying its version and scope binding.
+///
+/// Every failure mode — malformed, oversized, wrong version, different filter
+/// set — produces the same actionable validation error rather than a partially
+/// trusted key.
+pub fn decode_cursor(raw: &str, scope_hash: &str) -> Result<LogLineKey, LogAggregatorError> {
+    let payload = decode_payload(raw)?;
     if payload.v != CURSOR_VERSION || payload.s != scope_hash {
         return Err(LogAggregatorError::Validation {
             message: "This cursor belongs to a different log search. Re-run the search."
@@ -639,6 +695,34 @@ mod tests {
             error.to_string().contains("Re-run the search"),
             "a cursor from another filter set must say what to do: {error}"
         );
+    }
+
+    #[test]
+    fn cursor_carries_the_window_it_was_issued_for() {
+        let window = CursorWindow {
+            start: "2026-01-01T11:00:00Z".parse().unwrap(),
+            end: "2026-01-01T12:00:00Z".parse().unwrap(),
+        };
+        let encoded = encode_cursor_with_window(&key(), "scope-a", window).unwrap();
+        assert_eq!(cursor_window(&encoded).unwrap(), Some(window));
+        // The window does not loosen the scope binding.
+        assert_eq!(decode_cursor(&encoded, "scope-a").unwrap(), key());
+        assert!(decode_cursor(&encoded, "scope-b").is_err());
+    }
+
+    #[test]
+    fn cursor_without_a_window_still_decodes() {
+        let encoded = encode_cursor(&key(), "scope-a").unwrap();
+        assert_eq!(cursor_window(&encoded).unwrap(), None);
+        assert_eq!(decode_cursor(&encoded, "scope-a").unwrap(), key());
+    }
+
+    #[test]
+    fn cursor_window_rejects_a_malformed_cursor() {
+        assert!(matches!(
+            cursor_window("not-base64!!"),
+            Err(LogAggregatorError::InvalidCursor { .. })
+        ));
     }
 
     #[test]

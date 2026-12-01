@@ -35494,7 +35494,9 @@ export type SearchLogsRequest = {
      */
     context_lines?: number | null;
     /**
-     * Pagination cursor
+     * Pagination cursor from a previous reply's `next_cursor`. It remembers
+     * the window it was issued for, so a continuation may omit
+     * `start_time`/`end_time`; every other filter must be repeated unchanged.
      */
     cursor?: string | null;
     /**
@@ -35502,7 +35504,8 @@ export type SearchLogsRequest = {
      */
     deploy_id?: number | null;
     /**
-     * End of time range (ISO 8601). Defaults to now.
+     * End of time range (ISO 8601). Defaults to now, or, with a `cursor`,
+     * to the end of the window that cursor was issued for.
      */
     end_time?: string | null;
     /**
@@ -35536,7 +35539,8 @@ export type SearchLogsRequest = {
      */
     services?: Array<string>;
     /**
-     * Start of time range (ISO 8601). Defaults to 1 hour ago.
+     * Start of time range (ISO 8601). Defaults to 1 hour ago, or, with a
+     * `cursor`, to the start of the window that cursor was issued for.
      */
     start_time?: string | null;
     /**

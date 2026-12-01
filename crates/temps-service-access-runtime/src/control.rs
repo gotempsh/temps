@@ -77,7 +77,7 @@ pub struct WorkerControl {
 
 impl WorkerControl {
     pub fn new(audit: Arc<dyn AuditShipper>) -> Self {
-        let seal_secret = SealSecretKey::random_from_rng(rand08::rngs::OsRng);
+        let seal_secret = SealSecretKey::random();
         Self {
             identity: WorkerIdentity {
                 boot_id: Uuid::new_v4(),

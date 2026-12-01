@@ -9,14 +9,20 @@
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use futures::TryStreamExt;
 use sea_orm::{
-    ConnectionTrait, DatabaseBackend, DatabaseConnection, FromQueryResult, Statement,
+    ConnectionTrait, DatabaseBackend, DatabaseConnection, FromQueryResult, Statement, StreamTrait,
     TransactionTrait,
 };
 use std::sync::Arc;
 use temps_core::escape::escape_like;
 use tracing::{debug, error, warn};
 
+use super::histogram_window::{
+    estimate_sum_within, histogram_bucket, lookback_start, merge_summary, snapshot_in_range,
+    truncate_to_keys, CumulativeSnapshot, CumulativeWindows,
+};
+use super::label_aliases::label_alias;
 use super::{
     clamp_ingest_error_limit, truncate_sample_message, BaselinePoint, DeployEvent, MinuteAggregate,
     OtelStorage, StorageResult, INGEST_ERROR_WINDOW_DAYS,
@@ -304,12 +310,27 @@ impl TimescaleDbStorage {
         db: &C,
         points: &[MetricPoint],
     ) -> StorageResult<u64> {
+        // One OTLP export carries every point a service collected, which can
+        // exceed one statement's bind parameters: insert it in chunks (the
+        // caller wraps several in a transaction).
+        let mut stored = 0;
+        for chunk in points.chunks(METRIC_ROWS_PER_STATEMENT) {
+            stored += self.insert_metric_rows(db, chunk).await?;
+        }
+        Ok(stored)
+    }
+
+    /// One `INSERT` of at most [`METRIC_ROWS_PER_STATEMENT`] metric rows.
+    async fn insert_metric_rows<C: ConnectionTrait>(
+        &self,
+        db: &C,
+        points: &[MetricPoint],
+    ) -> StorageResult<u64> {
         if points.is_empty() {
             return Ok(0);
         }
 
-        // 31 columns total (17 legacy + 14 new full-fidelity columns).
-        const COLS_PER_ROW: u32 = 31;
+        const COLS_PER_ROW: u32 = METRIC_COLUMNS as u32;
 
         let mut sql = String::from(
             "INSERT INTO otel_metrics (
@@ -832,9 +853,35 @@ struct HistogramBucketRow {
     hsum: f64,
     hmin: Option<f64>,
     hmax: Option<f64>,
-    hbounds: Option<serde_json::Value>,
     hbuckets: Option<serde_json::Value>,
 }
+
+/// SQL predicate: the row is an explicit-bucket histogram point, i.e. it has
+/// bucket counts. A histogram with no explicit bounds is valid OTLP (one
+/// bucket holding every observation), so the bounds are not required. Those
+/// rows are read through the histogram windows of `query_metrics`, never
+/// through the scalar `value` column (the mean since the series started).
+///
+/// The exception is a point with no bounds holding exactly one observation:
+/// Sentry distributions store each sample that way, and its `value` is the
+/// sample itself, so it stays a scalar row and keeps exact quantiles over the
+/// samples. A one-bucket point carries no distribution to window anyway.
+const HISTOGRAM_ROW_SQL: &str = "(CASE WHEN jsonb_typeof(histogram_bucket_counts) = 'array' \
+     THEN jsonb_array_length(histogram_bucket_counts) > 0 \
+     AND (histogram_count IS DISTINCT FROM 1 \
+     OR (CASE WHEN jsonb_typeof(histogram_bounds) = 'array' \
+     THEN jsonb_array_length(histogram_bounds) > 0 ELSE false END)) \
+     ELSE false END)";
+
+/// The row's bucket bounds as JSON text, `[]` when it has none.
+const BOUNDS_TEXT_SQL: &str = "COALESCE(histogram_bounds, '[]'::jsonb)::text";
+
+/// Histogram windows keyed like the scalar rows: `(bucket_ms, series_json_key)`
+/// to `(bucket, series_values_json, summary)`.
+type HistogramWindows = std::collections::HashMap<
+    (i64, String),
+    (DateTime<Utc>, Option<serde_json::Value>, HistogramSummary),
+>;
 
 #[derive(Debug, FromQueryResult)]
 struct MetricNameRow {
@@ -882,6 +929,288 @@ struct P95Row {
 
 // ── OtelStorage implementation ──────────────────────────────────────
 
+impl TimescaleDbStorage {
+    /// Per-window explicit-bucket histograms for `query_metrics`, per (time
+    /// bucket, group).
+    ///
+    /// - DELTA (and unspecified) points already hold one export interval's
+    ///   observations: the points of a bucket that share a bucket layout are
+    ///   added element-wise, and layouts are then merged
+    ///   ([`merge_summary`]).
+    /// - CUMULATIVE points hold running totals. The latest snapshot of each
+    ///   series per bucket is read, starting one bucket (plus a margin) before
+    ///   the query so the first bucket has a baseline, and each window is the
+    ///   increase over the series' previous snapshot ([`CumulativeWindows`]).
+    ///   A series is (metric, deployment, service, attribute set, start
+    ///   time), so replicas and restarts are separate series.
+    async fn histogram_windows(
+        &self,
+        query: &MetricQuery,
+        interval: &str,
+        interval_secs: i64,
+        limit: i64,
+    ) -> StorageResult<HistogramWindows> {
+        let group_cols: Vec<String> = (0..query.group_by.len())
+            .map(|i| format!("gb_{i}"))
+            .collect();
+        // `, gb_0, gb_1` suffix reused in every GROUP BY / SELECT.
+        let gb_csv = if group_cols.is_empty() {
+            String::new()
+        } else {
+            format!(", {}", group_cols.join(", "))
+        };
+        // `attributes->>$N AS gb_i, ` projections, with the group-key params
+        // starting at `first_param`.
+        let gb_select = |first_param: u32| -> String {
+            query
+                .group_by
+                .iter()
+                .enumerate()
+                .map(|(i, key)| {
+                    format!("{} AS gb_{i}, ", pg_label_expr(first_param + i as u32, key))
+                })
+                .collect()
+        };
+        let series_json = |qualifier: &str| -> String {
+            if group_cols.is_empty() {
+                "NULL::jsonb".to_string()
+            } else {
+                let cols: Vec<String> = group_cols
+                    .iter()
+                    .map(|c| format!("{qualifier}{c}"))
+                    .collect();
+                format!("jsonb_build_array({})", cols.join(", "))
+            }
+        };
+        // NULL-safe join between `scalars` and `counts_arr`: a group label
+        // absent on some series is NULL on both sides.
+        let hist_join = {
+            let mut conds = vec![
+                "s.bucket = c.bucket".to_string(),
+                "s.bounds_key = c.bounds_key".to_string(),
+                "s.has_sum = c.has_sum".to_string(),
+            ];
+            for col in &group_cols {
+                conds.push(format!("s.{col} IS NOT DISTINCT FROM c.{col}"));
+            }
+            format!("ON {}", conds.join(" AND "))
+        };
+        let bind_tail = |mut values: Vec<sea_orm::Value>, row_limit: Option<i64>| {
+            values.push(interval.to_string().into());
+            for k in &query.group_by {
+                values.push(k.clone().into());
+            }
+            if let Some(row_limit) = row_limit {
+                values.push(row_limit.into());
+            }
+            values
+        };
+
+        let mut windows: HistogramWindows = std::collections::HashMap::new();
+
+        // ── DELTA / unspecified: element-wise sum per bucket layout ──
+        // Points are only added position by position when they share their
+        // bounds; each layout is its own row, merged afterwards. The row
+        // limit counts (bucket, group) keys, not rows, so every layout of a
+        // returned key is read.
+        let (where_sql, where_values, next) = build_metrics_where(query);
+        let (interval_param, first_group_param) = (next, next + 1);
+        let limit_param = first_group_param + query.group_by.len() as u32;
+        let delta_sql = format!(
+            "WITH picked AS ( \
+                 SELECT time_bucket(${interval_param}::interval, timestamp) AS bucket, \
+                     {gb_select}\
+                     {BOUNDS_TEXT_SQL} AS bounds_key, \
+                     (histogram_sum IS NOT NULL) AS has_sum, \
+                     histogram_bucket_counts, histogram_count, histogram_sum, \
+                     histogram_min, histogram_max \
+                 FROM otel_metrics \
+                 WHERE {where_sql} AND {HISTOGRAM_ROW_SQL} \
+                   AND COALESCE(temporality, '') <> 'cumulative' \
+             ), \
+             counts AS ( \
+                 SELECT bucket{gb_csv}, bounds_key, has_sum, idx, \
+                     sum(v::numeric)::bigint AS cnt \
+                 FROM picked, LATERAL jsonb_array_elements_text(histogram_bucket_counts) \
+                     WITH ORDINALITY AS e(v, idx) \
+                 GROUP BY bucket{gb_csv}, bounds_key, has_sum, idx \
+             ), \
+             counts_arr AS ( \
+                 SELECT bucket{gb_csv}, bounds_key, has_sum, \
+                     jsonb_agg(cnt ORDER BY idx) AS hbuckets \
+                 FROM counts GROUP BY bucket{gb_csv}, bounds_key, has_sum \
+             ), \
+             scalars AS ( \
+                 SELECT bucket{gb_csv}, bounds_key, has_sum, \
+                     sum(histogram_count)::bigint AS hcount, sum(histogram_sum) AS hsum, \
+                     min(histogram_min) AS hmin, max(histogram_max) AS hmax, \
+                     count(*) FILTER (WHERE histogram_min IS NULL \
+                         AND COALESCE(histogram_count, 0) > 0) AS no_min, \
+                     count(*) FILTER (WHERE histogram_max IS NULL \
+                         AND COALESCE(histogram_count, 0) > 0) AS no_max \
+                 FROM picked GROUP BY bucket{gb_csv}, bounds_key, has_sum \
+             ) \
+             SELECT * FROM ( \
+                 SELECT s.bucket AS bucket, {series} AS series_values_json, \
+                        s.hcount AS hcount, s.hsum AS hsum, \
+                        CASE WHEN s.no_min = 0 THEN s.hmin END AS hmin, \
+                        CASE WHEN s.no_max = 0 THEN s.hmax END AS hmax, \
+                        s.bounds_key AS bounds_key, s.has_sum AS has_sum, \
+                        c.hbuckets AS hbuckets, \
+                        dense_rank() OVER (ORDER BY s.bucket, \
+                            ({series})::text COLLATE \"C\") AS key_rank \
+                 FROM scalars s JOIN counts_arr c {hist_join} \
+             ) ranked \
+             WHERE key_rank <= ${limit_param} \
+             ORDER BY bucket ASC",
+            gb_select = gb_select(first_group_param),
+            series = series_json("s."),
+        );
+        let delta_rows = self
+            .db
+            .query_all(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                &delta_sql,
+                bind_tail(where_values, Some(limit)),
+            ))
+            .await?;
+        for row in &delta_rows {
+            let Some((bucket, series_values, summary)) = delta_window_row(row) else {
+                continue;
+            };
+            let key = (bucket.timestamp_millis(), series_json_key(&series_values));
+            match windows.get_mut(&key) {
+                Some((_, _, existing)) => merge_summary(existing, summary),
+                None => {
+                    windows.insert(key, (bucket, series_values, summary));
+                }
+            }
+        }
+
+        // ── CUMULATIVE: latest snapshot per (bucket, series, pre-start) ──
+        let scan_from = query
+            .start_time
+            .map(|start| lookback_start(start, interval_secs));
+        let scan_query = MetricQuery {
+            start_time: scan_from,
+            ..query.clone()
+        };
+        let (where_sql, where_values, next) = build_metrics_where(&scan_query);
+        let (interval_param, first_group_param) = (next, next + 1);
+        // Rows are streamed in (series, bucket) order into the window fold, so
+        // memory holds one row and the output windows, however many snapshots
+        // the range covers. The bucket arrays are read as text and parsed
+        // straight into vectors (no intermediate JSON values).
+        // A snapshot taken before the query start is kept apart from the
+        // latest one of the same bucket (`pre`), so it can be that bucket's
+        // baseline. The start is inlined as an RFC 3339 literal built here.
+        let pre_sql = match query.start_time {
+            Some(start) => format!(
+                "(timestamp < '{}'::timestamptz)",
+                start.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
+            ),
+            None => "false".to_string(),
+        };
+        let cumulative_sql = format!(
+            "SELECT bucket, series, timestamp, start_time, histogram_count, histogram_sum, \
+                    bounds_text, histogram_bucket_counts::text AS counts_text, \
+                    {series} AS series_values_json \
+             FROM ( \
+                 SELECT DISTINCT ON (bucket, series, pre) * FROM ( \
+                     SELECT time_bucket(${interval_param}::interval, timestamp) AS bucket, \
+                         {gb_select}\
+                         md5(concat_ws('|', metric_name, COALESCE(deployment_id::text, ''), \
+                             service_name, attributes::text, \
+                             COALESCE(start_time::text, ''))) AS series, \
+                         {pre_sql} AS pre, \
+                         start_time, timestamp, histogram_count, histogram_sum, \
+                         {BOUNDS_TEXT_SQL} AS bounds_text, histogram_bucket_counts \
+                     FROM otel_metrics \
+                     WHERE {where_sql} AND {HISTOGRAM_ROW_SQL} \
+                       AND temporality = 'cumulative' \
+                 ) points \
+                 ORDER BY bucket, series, pre, timestamp DESC \
+             ) latest \
+             ORDER BY series ASC, bucket ASC, timestamp ASC",
+            gb_select = gb_select(first_group_param),
+            series = series_json(""),
+        );
+        let start = query.start_time;
+        // A snapshot taken before the query start is only a baseline, even
+        // when its bucket overlaps the start.
+        let mut fold = CumulativeWindows::new(
+            start,
+            |s: &CumulativeSnapshot<String>| snapshot_in_range(s.timestamp, start),
+            usize::try_from(limit).unwrap_or(usize::MAX),
+        );
+        let mut rows = self
+            .db
+            .stream(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                &cumulative_sql,
+                bind_tail(where_values, None),
+            ))
+            .await?;
+        while let Some(row) = rows.try_next().await? {
+            let series_values: Option<serde_json::Value> =
+                row.try_get("", "series_values_json").ok().flatten();
+            let group = series_json_key(&series_values);
+            let snapshot = (|| {
+                let bounds: String = row.try_get("", "bounds_text").ok()?;
+                let counts: String = row.try_get("", "counts_text").ok()?;
+                Some(CumulativeSnapshot {
+                    series: row.try_get("", "series").ok()?,
+                    group,
+                    bucket: row.try_get("", "bucket").ok()?,
+                    timestamp: row.try_get("", "timestamp").ok()?,
+                    start_time: row.try_get("", "start_time").ok().flatten(),
+                    count: row
+                        .try_get::<Option<i64>>("", "histogram_count")
+                        .ok()
+                        .flatten()
+                        .and_then(|c| u64::try_from(c).ok())
+                        .unwrap_or(0),
+                    sum: row
+                        .try_get::<Option<f64>>("", "histogram_sum")
+                        .ok()
+                        .flatten(),
+                    bounds: serde_json::from_str(&bounds).ok()?,
+                    bucket_counts: serde_json::from_str(&counts).ok()?,
+                })
+            })();
+            if let Some(snapshot) = snapshot {
+                fold.push(snapshot);
+            }
+        }
+        drop(rows);
+        let (cumulative, truncated) = fold.finish();
+        if truncated {
+            warn!(
+                project_id = query.project_id,
+                metric_name = ?query.metric_name,
+                limit,
+                "query_metrics: cumulative histogram windows exceed the row limit; \
+                 the latest buckets are omitted (narrow the time range or widen the bucket)"
+            );
+        }
+        for ((bucket, group), summary) in cumulative {
+            let key = (bucket.timestamp_millis(), group);
+            match windows.get_mut(&key) {
+                Some((_, _, existing)) => merge_summary(existing, summary),
+                None => {
+                    // The group key is the group's JSON array, so its label
+                    // values are read back from it rather than kept per group.
+                    let series_values = (!key.1.is_empty())
+                        .then(|| serde_json::from_str(&key.1).ok())
+                        .flatten();
+                    windows.insert(key, (bucket, series_values, summary));
+                }
+            }
+        }
+        Ok(windows)
+    }
+}
+
 #[async_trait]
 impl OtelStorage for TimescaleDbStorage {
     async fn global_lifetime_summaries_ready(&self) -> StorageResult<bool> {
@@ -896,7 +1225,14 @@ impl OtelStorage for TimescaleDbStorage {
     }
     async fn store_metrics(&self, points: Vec<MetricPoint>) -> StorageResult<u64> {
         if !points.iter().any(|r| r.ingest_identity.is_some()) {
-            return self.batch_insert_metrics(self.db.as_ref(), &points).await;
+            if points.len() <= METRIC_ROWS_PER_STATEMENT {
+                return self.batch_insert_metrics(self.db.as_ref(), &points).await;
+            }
+            // Several statements: one transaction, so the batch is whole.
+            let tx = self.db.begin().await?;
+            let stored = self.batch_insert_metrics(&tx, &points).await?;
+            tx.commit().await?;
+            return Ok(stored);
         }
         let tx = self.db.begin().await?;
         let indices = super::receipts::claim(
@@ -1219,26 +1555,41 @@ impl OtelStorage for TimescaleDbStorage {
             "value".to_string(),
             "temporality".to_string(),
         ];
-        for (i, _) in query.group_by.iter().enumerate() {
+        for (i, key) in query.group_by.iter().enumerate() {
             inner_parts.push(format!(
-                "attributes->>${} AS gb_{i}",
-                first_group_key_param + i as u32
+                "{} AS gb_{i}",
+                pg_label_expr(first_group_key_param + i as u32, key)
             ));
         }
 
-        let scalar_where = format!("{base_where_sql} AND value IS NOT NULL");
+        let scalar_where =
+            format!("{base_where_sql} AND value IS NOT NULL AND NOT {HISTOGRAM_ROW_SQL}");
         let inner_select = format!(
             "SELECT {} FROM otel_metrics WHERE {scalar_where}",
             inner_parts.join(", ")
         );
 
+        // Groups are ordered by the bytes of their JSON text, like the
+        // histogram readers and the final truncation, so every step keeps
+        // the same (bucket, group) keys under the row limit.
+        let group_order = if query.group_by.is_empty() {
+            String::new()
+        } else {
+            let cols: Vec<String> = (0..query.group_by.len())
+                .map(|i| format!("gb_{i}"))
+                .collect();
+            format!(
+                ", (jsonb_build_array({}))::text COLLATE \"C\" ASC",
+                cols.join(", ")
+            )
+        };
         let scalar_sql = format!(
             "SELECT bucket, avg(value) AS avg_value, min(value) AS min_value, \
                     max(value) AS max_value, count(*) AS count, {agg_expr} AS agg_value, \
                     {series_json_expr} \
              FROM ({inner_select}) _inner \
              GROUP BY bucket{group_by_extra} \
-             ORDER BY bucket ASC \
+             ORDER BY bucket ASC{group_order} \
              LIMIT ${limit_param}"
         );
 
@@ -1275,205 +1626,37 @@ impl OtelStorage for TimescaleDbStorage {
             })
             .collect();
 
-        // NOTE: do NOT early-return when scalar_rows is empty — histogram-only
-        // metrics (data points with no scalar `value`) produce no scalar rows but
-        // DO have histogram buckets, so the histogram query below must still run.
-
-        // ── Histogram query ──────────────────────────────────────────
+        // ── Histogram windows ────────────────────────────────────────
         //
-        // Mirrors the CH inner/outer structure:
-        // - Inner: collapse each (bucket, series) by temporality
-        // - Outer: sum across series, element-wise sum bucket counts
-        //
-        // Element-wise JSONB array summation is done via a CTE that unnests
-        // both arrays together, sums values by ordinal, and re-aggregates.
-
-        let hist_where = format!("{base_where_sql} AND histogram_bucket_counts IS NOT NULL");
-
-        // Group-by label projections for the histogram CTE: one `attributes->>$N`
-        // per key, carried through as gb_0, gb_1, …. Same param positions as the
-        // scalar query (base_values, then interval, then group keys, then LIMIT).
-        let hist_gb_select_csv = if query.group_by.is_empty() {
-            String::new()
-        } else {
-            let parts: Vec<String> = query
-                .group_by
-                .iter()
-                .enumerate()
-                .map(|(i, _)| {
-                    format!(
-                        "attributes->>${} AS gb_{i}",
-                        first_group_key_param + i as u32
-                    )
-                })
-                .collect();
-            format!("{}, ", parts.join(", "))
-        };
-        // `, gb_0, gb_1` suffix reused in every GROUP BY / USING / SELECT.
-        let hist_gb_csv = if group_by_cols.is_empty() {
-            String::new()
-        } else {
-            format!(", {}", group_by_cols.join(", "))
-        };
-        // Qualify with `s.` — the final join keeps both `s.gb_N` and `c.gb_N`
-        // in scope (an `ON` join doesn't merge the columns the way `USING`
-        // does), so a bare `gb_N` here would be ambiguous.
-        let hist_series_json_expr = if group_by_cols.is_empty() {
-            "NULL::jsonb".to_string()
-        } else {
-            let qualified: Vec<String> = group_by_cols.iter().map(|c| format!("s.{c}")).collect();
-            format!("jsonb_build_array({})", qualified.join(", "))
-        };
-        // NULL-safe join between the `scalars` and `counts_arr` CTEs. A group
-        // label that is absent on some series is NULL on BOTH sides; a plain
-        // `USING`/`=` equi-join would drop those rows (`NULL = NULL` is not true),
-        // so compare the group columns with `IS NOT DISTINCT FROM`. (`bucket` is
-        // never NULL, so it stays an equi-join.)
-        let hist_join = if group_by_cols.is_empty() {
-            "USING (bucket)".to_string()
-        } else {
-            let mut conds = vec!["s.bucket = c.bucket".to_string()];
-            for col in &group_by_cols {
-                conds.push(format!("s.{col} IS NOT DISTINCT FROM c.{col}"));
-            }
-            format!("ON {}", conds.join(" AND "))
-        };
-
-        // Temporality-aware histogram reconstruction (vanilla Postgres, no
-        // TimescaleDB-specific aggregates other than time_bucket):
-        //  1. `contributing` — per data point: its bucket + the recency rank
-        //     (latest first) within (bucket, attribute-set).
-        //  2. `picked` — keep ALL delta/unspecified rows but only the LATEST
-        //     snapshot of each cumulative series (a cumulative bucket-count is a
-        //     running total; only the newest snapshot should contribute).
-        //  3. `counts` — element-wise sum the bucket-count arrays across picked
-        //     rows, per bucket index, via WITH ORDINALITY so `idx` is the position
-        //     WITHIN each array (a global row_number would break alignment).
-        //  4. `scalars` — sum count/sum, min/max, and pick one bounds array.
-        // Joined back per (bucket, group keys).
-        let hist_sql = format!(
-            "WITH contributing AS ( \
-                 SELECT \
-                     time_bucket(${interval_param}::interval, timestamp) AS bucket, \
-                     {hist_gb_select_csv}\
-                     histogram_bucket_counts, histogram_count, histogram_sum, \
-                     histogram_min, histogram_max, histogram_bounds, timestamp, \
-                     (COALESCE(temporality, '') = 'cumulative') AS is_cum, \
-                     row_number() OVER ( \
-                         PARTITION BY time_bucket(${interval_param}::interval, timestamp), md5(attributes::text) \
-                         ORDER BY timestamp DESC \
-                     ) AS rn \
-                 FROM otel_metrics WHERE {hist_where} \
-             ), \
-             picked AS (SELECT * FROM contributing WHERE NOT is_cum OR rn = 1), \
-             counts AS ( \
-                 SELECT bucket{hist_gb_csv}, idx, sum(v::numeric)::bigint AS cnt \
-                 FROM picked, LATERAL jsonb_array_elements_text(histogram_bucket_counts) \
-                     WITH ORDINALITY AS e(v, idx) \
-                 GROUP BY bucket{hist_gb_csv}, idx \
-             ), \
-             counts_arr AS ( \
-                 SELECT bucket{hist_gb_csv}, jsonb_agg(cnt ORDER BY idx) AS hbuckets \
-                 FROM counts GROUP BY bucket{hist_gb_csv} \
-             ), \
-             scalars AS ( \
-                 SELECT bucket{hist_gb_csv}, \
-                     sum(histogram_count)::bigint AS hcount, sum(histogram_sum) AS hsum, \
-                     min(histogram_min) AS hmin, max(histogram_max) AS hmax, \
-                     (array_agg(histogram_bounds ORDER BY timestamp DESC))[1] AS hbounds \
-                 FROM picked GROUP BY bucket{hist_gb_csv} \
-             ) \
-             SELECT s.bucket AS bucket, {hist_series_json_expr} AS series_values_json, \
-                    s.hcount AS hcount, s.hsum AS hsum, s.hmin AS hmin, s.hmax AS hmax, \
-                    s.hbounds AS hbounds, c.hbuckets AS hbuckets \
-             FROM scalars s JOIN counts_arr c {hist_join} \
-             WHERE s.hbounds IS NOT NULL \
-             ORDER BY s.bucket ASC \
-             LIMIT ${limit_param}"
-        );
-
-        // Same bind order as the scalar query: base_values, interval, group keys, LIMIT.
-        let mut hist_values: Vec<sea_orm::Value> = base_values.clone();
-        hist_values.push(interval.clone().into());
-        for k in &query.group_by {
-            hist_values.push(k.clone().into());
-        }
-        hist_values.push((limit as i64).into());
-
-        let hist_results = self
-            .db
-            .query_all(Statement::from_sql_and_values(
-                DatabaseBackend::Postgres,
-                &hist_sql,
-                hist_values,
-            ))
+        // Histogram points are excluded from the scalar query above (their
+        // `value` is the mean since the series started, which no aggregation
+        // should read). Every histogram (bucket, group) is built from the
+        // observations made in that bucket instead. When that read fails, the
+        // scalar rows already read are still returned (and the failure
+        // logged), so a gauge query never fails on the histogram path; with
+        // nothing to return, the error is reported.
+        let hist_map = match self
+            .histogram_windows(
+                &query,
+                &interval,
+                secs,
+                i64::try_from(limit).unwrap_or(i64::MAX),
+            )
             .await
-            .unwrap_or_else(|e| {
-                // Histogram reconstruction is best-effort: on any failure (e.g. a
-                // pre-migration schema missing the new columns) degrade to
-                // scalar-only results rather than failing the whole query.
-                debug!(
-                    error = %e,
-                    "query_metrics: histogram sub-query failed, returning scalar-only"
+        {
+            Ok(windows) => windows,
+            Err(error) if !scalar_rows.is_empty() => {
+                warn!(
+                    project_id = query.project_id,
+                    metric_name = ?query.metric_name,
+                    error = %error,
+                    "query_metrics: histogram windows could not be read; \
+                     returning the scalar series only"
                 );
-                Vec::new()
-            });
-
-        // Parse histogram rows.
-        let hist_rows: Vec<HistogramBucketRow> = hist_results
-            .iter()
-            .filter_map(|row| {
-                Some(HistogramBucketRow {
-                    bucket: row.try_get("", "bucket").ok()?,
-                    series_values_json: row.try_get("", "series_values_json").ok().flatten(),
-                    hcount: row.try_get("", "hcount").ok()?,
-                    hsum: row.try_get("", "hsum").ok()?,
-                    hmin: row.try_get("", "hmin").ok().flatten(),
-                    hmax: row.try_get("", "hmax").ok().flatten(),
-                    hbounds: row.try_get("", "hbounds").ok().flatten(),
-                    hbuckets: row.try_get("", "hbuckets").ok().flatten(),
-                })
-            })
-            .collect();
-
-        // Map keyed by (bucket_ms, series_json_string) → (bucket, series_json,
-        // summary). The bucket time + series_json are retained so histogram-only
-        // metrics (whose data points carry no scalar `value`, so the scalar query
-        // yields no rows for them) can still produce result buckets driven by the
-        // histogram query alone.
-        type HistEntry = (
-            chrono::DateTime<chrono::Utc>,
-            Option<serde_json::Value>,
-            HistogramSummary,
-        );
-        let mut hist_map: std::collections::HashMap<(i64, String), HistEntry> =
-            std::collections::HashMap::new();
-        for h in hist_rows {
-            let bounds = match parse_jsonb_f64_array(h.hbounds.as_ref()) {
-                Some(b) if !b.is_empty() => b,
-                _ => continue,
-            };
-            let bucket_counts = match parse_jsonb_u64_array(h.hbuckets.as_ref()) {
-                Some(c) => c,
-                None => continue,
-            };
-            let series_key = series_json_key(&h.series_values_json);
-            hist_map.insert(
-                (h.bucket.timestamp_millis(), series_key),
-                (
-                    h.bucket,
-                    h.series_values_json.clone(),
-                    HistogramSummary {
-                        count: h.hcount as u64,
-                        sum: h.hsum,
-                        min: h.hmin,
-                        max: h.hmax,
-                        bounds,
-                        bucket_counts,
-                    },
-                ),
-            );
-        }
+                HistogramWindows::new()
+            }
+            Err(error) => return Err(error),
+        };
 
         // ── Assemble MetricBucket results ────────────────────────────
         let group_keys = query.group_by.clone();
@@ -1501,86 +1684,49 @@ impl OtelStorage for TimescaleDbStorage {
                 Some(group_keys.iter().cloned().zip(values).collect())
             };
 
-        let mut buckets: Vec<MetricBucket> = Vec::new();
-        let mut covered: std::collections::HashSet<(i64, String)> =
-            std::collections::HashSet::new();
-
+        // Each result carries its group key, so the row limit keeps the same
+        // (bucket, group) keys the histogram readers selected: both order
+        // groups by this key's bytes. Scalar rows never include histogram
+        // points, so a scalar row and a histogram window with the same key
+        // (a query over several metrics) are different data and both are
+        // returned, scalar first.
+        let mut buckets: Vec<(String, MetricBucket)> = Vec::new();
         for r in scalar_rows {
             let key = (
                 r.bucket.timestamp_millis(),
                 series_json_key(&r.series_values_json),
             );
-            covered.insert(key.clone());
-            let histogram_summary = hist_map.get(&key).map(|(_, _, s)| s.clone());
             let agg_value = r.agg_value;
             let quantiles = match agg.quantile() {
                 Some(qq) => vec![(qq, agg_value)],
                 None => Vec::new(),
             };
-            buckets.push(MetricBucket {
-                bucket: r.bucket,
-                avg_value: r.avg_value,
-                min_value: r.min_value,
-                max_value: r.max_value,
-                count: r.count,
-                value: agg_value,
-                quantiles,
-                histogram_summary,
-                series_key: derive_series_key(&r.series_values_json),
-            });
+            buckets.push((
+                key.1,
+                MetricBucket {
+                    bucket: r.bucket,
+                    avg_value: r.avg_value,
+                    min_value: r.min_value,
+                    max_value: r.max_value,
+                    count: r.count,
+                    value: agg_value,
+                    quantiles,
+                    histogram_summary: None,
+                    series_key: derive_series_key(&r.series_values_json),
+                },
+            ));
+        }
+        for ((_, group), (bucket, series_json, summary)) in hist_map {
+            buckets.push((
+                group,
+                histogram_bucket(bucket, derive_series_key(&series_json), summary, agg),
+            ));
         }
 
-        // Histogram-only metrics: a histogram data point carries no scalar
-        // `value`, so the scalar query produced no row for it. Emit those buckets
-        // from the histogram summary, deriving the scalar fields from it.
-        for (key, (bucket, series_json, summary)) in &hist_map {
-            if covered.contains(key) {
-                continue;
-            }
-            let count = summary.count as i64;
-            let avg_value = if summary.count > 0 {
-                summary.sum / summary.count as f64
-            } else {
-                0.0
-            };
-            let min_value = summary.min.unwrap_or(0.0);
-            let max_value = summary.max.unwrap_or(0.0);
-            let value = match agg {
-                MetricAggregation::Sum => summary.sum,
-                MetricAggregation::Count => summary.count as f64,
-                MetricAggregation::Min => min_value,
-                MetricAggregation::Max => max_value,
-                // p50/p95/p99 over a histogram: interpolate from the bucket
-                // counts rather than returning the mean. Falls back to the mean
-                // only if the histogram is empty/malformed.
-                MetricAggregation::Quantile(qq) => {
-                    histogram_quantile(qq, &summary.bounds, &summary.bucket_counts)
-                        .unwrap_or(avg_value)
-                }
-                MetricAggregation::Avg | MetricAggregation::RatePerSec => avg_value,
-            };
-            let quantiles = match agg {
-                MetricAggregation::Quantile(qq) => vec![(qq, value)],
-                _ => Vec::new(),
-            };
-            buckets.push(MetricBucket {
-                bucket: *bucket,
-                avg_value,
-                min_value,
-                max_value,
-                count,
-                value,
-                quantiles,
-                histogram_summary: Some(summary.clone()),
-                series_key: derive_series_key(series_json),
-            });
-        }
+        buckets.sort_by(|(ga, a), (gb, b)| a.bucket.cmp(&b.bucket).then_with(|| ga.cmp(gb)));
+        truncate_to_keys(&mut buckets, usize::try_from(limit).unwrap_or(usize::MAX));
 
-        // Stable order by bucket time (scalar rows already arrived ordered; the
-        // histogram-only additions are merged in).
-        buckets.sort_by_key(|b| b.bucket);
-
-        Ok(buckets)
+        Ok(buckets.into_iter().map(|(_, b)| b).collect())
     }
 
     async fn list_metric_names(&self, project_id: i32) -> StorageResult<Vec<String>> {
@@ -3896,22 +4042,35 @@ fn build_metrics_where(query: &MetricQuery) -> (String, Vec<sea_orm::Value>, u32
         param_idx += 1;
     }
     // label_filters: use JSONB containment @> so the GIN index applies.
-    // Build one JSONB object from all (key, value) pairs.
+    // Build one JSONB object from all (key, value) pairs; a key renamed by the
+    // HTTP semantic conventions matches under either name (an OR of two
+    // containments, still GIN-indexable).
     if !query.label_filters.is_empty() {
         // Construct the JSONB literal via jsonb_build_object($k1,$v1,$k2,$v2,…).
         let mut kv_params: Vec<String> = Vec::with_capacity(query.label_filters.len() * 2);
         for (k, v) in &query.label_filters {
-            kv_params.push(format!("${param_idx}"));
+            let key_param = param_idx;
             values.push(k.clone().into());
-            param_idx += 1;
-            kv_params.push(format!("${param_idx}"));
+            let value_param = param_idx + 1;
             values.push(v.clone().into());
-            param_idx += 1;
+            param_idx += 2;
+            match label_alias(k) {
+                Some(alias) => where_clauses.push(format!(
+                    "(attributes @> jsonb_build_object(${key_param}, ${value_param}) \
+                      OR attributes @> jsonb_build_object('{alias}', ${value_param}))"
+                )),
+                None => {
+                    kv_params.push(format!("${key_param}"));
+                    kv_params.push(format!("${value_param}"));
+                }
+            }
         }
-        where_clauses.push(format!(
-            "attributes @> jsonb_build_object({})",
-            kv_params.join(", ")
-        ));
+        if !kv_params.is_empty() {
+            where_clauses.push(format!(
+                "attributes @> jsonb_build_object({})",
+                kv_params.join(", ")
+            ));
+        }
     }
     if let Some(start) = query.start_time {
         where_clauses.push(format!("timestamp >= ${param_idx}"));
@@ -3927,6 +4086,67 @@ fn build_metrics_where(query: &MetricQuery) -> (String, Vec<sea_orm::Value>, u32
     (where_clauses.join(" AND "), values, param_idx)
 }
 
+/// The value of label `key` (bound as `$param`), falling back to the name the
+/// HTTP semantic conventions renamed it from or to ([`label_alias`]). An empty
+/// value counts as absent, so it falls back to the alias like in ClickHouse
+/// (whose map reads a missing key as `''`), and stays `''` only when neither
+/// name has a value. The alias is a compile-time constant inside the
+/// label-key allowlist.
+fn pg_label_expr(param: u32, key: &str) -> String {
+    match label_alias(key) {
+        Some(alias) => format!(
+            "COALESCE(NULLIF(attributes->>${param}, ''), attributes->>'{alias}', \
+             attributes->>${param})"
+        ),
+        None => format!("attributes->>${param}"),
+    }
+}
+
+/// One row of the DELTA histogram query: a (bucket, group, layout, has-sum)
+/// sum of points, as the bucket, its group's label values and its summary.
+fn delta_window_row(
+    row: &sea_orm::QueryResult,
+) -> Option<(DateTime<Utc>, Option<serde_json::Value>, HistogramSummary)> {
+    let h = HistogramBucketRow {
+        bucket: row.try_get("", "bucket").ok()?,
+        series_values_json: row.try_get("", "series_values_json").ok().flatten(),
+        hcount: row
+            .try_get::<Option<i64>>("", "hcount")
+            .ok()
+            .flatten()
+            .unwrap_or(0),
+        hsum: row
+            .try_get::<Option<f64>>("", "hsum")
+            .ok()
+            .flatten()
+            .unwrap_or(0.0),
+        hmin: row.try_get("", "hmin").ok().flatten(),
+        hmax: row.try_get("", "hmax").ok().flatten(),
+        hbuckets: row.try_get("", "hbuckets").ok().flatten(),
+    };
+    let bounds_text: String = row.try_get("", "bounds_key").ok()?;
+    let bounds: Vec<f64> = serde_json::from_str(&bounds_text).ok()?;
+    let bucket_counts = parse_jsonb_u64_array(h.hbuckets.as_ref())?;
+    // Points that omitted their sum (optional in OTLP) are a row of their
+    // own: their sum is estimated from their buckets instead of being read
+    // as zero.
+    let has_sum = row.try_get::<bool>("", "has_sum").unwrap_or(true);
+    let sum = if has_sum {
+        h.hsum
+    } else {
+        estimate_sum_within(&bounds, &bucket_counts, h.hmin, h.hmax)
+    };
+    let summary = HistogramSummary {
+        count: u64::try_from(h.hcount).unwrap_or(0),
+        sum,
+        min: h.hmin,
+        max: h.hmax,
+        bounds,
+        bucket_counts,
+    };
+    Some((h.bucket, h.series_values_json, summary))
+}
+
 /// Canonical string key for the series-values JSON (used as a HashMap key).
 /// `None` / `Null` → empty string (ungrouped series).
 fn series_json_key(val: &Option<serde_json::Value>) -> String {
@@ -3934,19 +4154,6 @@ fn series_json_key(val: &Option<serde_json::Value>) -> String {
         Some(v) if !v.is_null() => v.to_string(),
         _ => String::new(),
     }
-}
-
-/// Decode a nullable JSONB column containing `[1.0, 2.0, …]` into `Vec<f64>`.
-fn parse_jsonb_f64_array(val: Option<&serde_json::Value>) -> Option<Vec<f64>> {
-    let arr = val?.as_array()?;
-    let result: Option<Vec<f64>> = arr
-        .iter()
-        .map(|v| {
-            v.as_f64()
-                .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
-        })
-        .collect();
-    result
 }
 
 /// Decode a nullable JSONB column containing `[1, 2, …]` into `Vec<u64>`.
@@ -3961,56 +4168,6 @@ fn parse_jsonb_u64_array(val: Option<&serde_json::Value>) -> Option<Vec<u64>> {
         })
         .collect();
     result
-}
-
-/// Estimate the `q`-th quantile (`0.0..=1.0`) from an explicit-bucket histogram
-/// via linear interpolation within the bucket containing the q-th observation —
-/// the Prometheus `histogram_quantile` model.
-///
-/// `bounds` are the inclusive upper bounds of the first N buckets (OTLP
-/// `explicit_bounds`); `bucket_counts` has N+1 entries (one per bucket plus the
-/// final `+Inf` overflow bucket), though a missing overflow bucket is tolerated.
-/// Returns `None` for an empty/malformed histogram so the caller can fall back
-/// to the arithmetic mean.
-fn histogram_quantile(q: f64, bounds: &[f64], bucket_counts: &[u64]) -> Option<f64> {
-    if bounds.is_empty() || bucket_counts.is_empty() {
-        return None;
-    }
-    let total: u64 = bucket_counts.iter().sum();
-    if total == 0 {
-        return None;
-    }
-    let q = q.clamp(0.0, 1.0);
-    let rank = q * total as f64;
-
-    let mut cum_before = 0.0_f64;
-    for (i, &count) in bucket_counts.iter().enumerate() {
-        let cum_after = cum_before + count as f64;
-        if cum_after < rank {
-            cum_before = cum_after;
-            continue;
-        }
-        // The q-th observation falls in bucket `i` = (lower, upper].
-        let upper = match bounds.get(i) {
-            Some(&u) => u,
-            // Overflow (+Inf) bucket: no finite upper bound to interpolate to —
-            // report the largest finite bound.
-            None => return bounds.last().copied(),
-        };
-        // First bucket with a non-positive upper bound: no sensible lower bound
-        // to interpolate from (Prometheus convention) — report the upper bound.
-        if i == 0 && upper <= 0.0 {
-            return Some(upper);
-        }
-        let lower = if i == 0 { 0.0 } else { *bounds.get(i - 1)? };
-        if count == 0 {
-            return Some(upper);
-        }
-        let frac = (rank - cum_before) / count as f64;
-        return Some(lower + (upper - lower) * frac);
-    }
-    // rank == total (e.g. q == 1.0) → top of the distribution.
-    bounds.last().copied()
 }
 
 // ── Like-pattern helpers ────────────────────────────────────────────────────
@@ -4613,6 +4770,13 @@ fn parse_health_summary_row(row: &sea_orm::QueryResult) -> Result<HealthSummary,
     })
 }
 
+/// Columns each `otel_metrics` row binds (17 legacy + 14 full-fidelity).
+const METRIC_COLUMNS: usize = 31;
+/// Rows per metric insert statement: PostgreSQL's 65,535 bind parameters over
+/// the columns each row binds. A bigger statement fails as a whole.
+pub(crate) const METRIC_ROWS_PER_STATEMENT: usize = 65_535 / METRIC_COLUMNS;
+const _: () = assert!(METRIC_ROWS_PER_STATEMENT * METRIC_COLUMNS <= 65_535);
+
 /// Records per log insert statement: PostgreSQL's 65,535 bind parameters
 /// over the 16 columns each row binds.
 pub(crate) const LOG_ROWS_PER_STATEMENT: usize = 65_535 / 16;
@@ -4640,6 +4804,7 @@ fn archivable_logs(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::histogram_window::histogram_quantile;
     use crate::types::{
         ResourceInfo, SpanKind, SpanRecord, SpanStatusCode, TraceQuery, TraceSortField,
     };
@@ -5041,18 +5206,6 @@ mod tests {
     // ── parse_jsonb arrays ──────────────────────────────────────────────────
 
     #[test]
-    fn parse_jsonb_f64_array_basic() {
-        let v = serde_json::json!([1.0, 2.5, 10.0]);
-        let result = parse_jsonb_f64_array(Some(&v)).unwrap();
-        assert_eq!(result, vec![1.0, 2.5, 10.0]);
-    }
-
-    #[test]
-    fn parse_jsonb_f64_array_none_input() {
-        assert!(parse_jsonb_f64_array(None).is_none());
-    }
-
-    #[test]
     fn parse_jsonb_u64_array_basic() {
         let v = serde_json::json!([0, 3, 7, 100]);
         let result = parse_jsonb_u64_array(Some(&v)).unwrap();
@@ -5152,6 +5305,42 @@ mod tests {
             sql.contains("jsonb_build_object"),
             "expected jsonb_build_object in: {sql}"
         );
+    }
+
+    #[test]
+    fn a_renamed_label_filter_matches_either_name() {
+        let query = crate::types::MetricQuery {
+            project_id: 1,
+            label_filters: vec![
+                ("http.method".to_string(), "GET".to_string()),
+                ("http.route".to_string(), "/items".to_string()),
+            ],
+            ..Default::default()
+        };
+        let (sql, values, next) = build_metrics_where(&query);
+        assert!(
+            sql.contains(
+                "(attributes @> jsonb_build_object($2, $3) \
+                 OR attributes @> jsonb_build_object('http.request.method', $3))"
+            ),
+            "{sql}"
+        );
+        assert!(
+            sql.contains("attributes @> jsonb_build_object($4, $5)"),
+            "{sql}"
+        );
+        assert_eq!(values.len(), 5);
+        assert_eq!(next, 6);
+    }
+
+    #[test]
+    fn a_renamed_group_key_reads_either_name() {
+        assert_eq!(
+            pg_label_expr(4, "http.status_code"),
+            "COALESCE(NULLIF(attributes->>$4, ''), attributes->>'http.response.status_code', \
+             attributes->>$4)"
+        );
+        assert_eq!(pg_label_expr(4, "http.route"), "attributes->>$4");
     }
 
     #[test]
@@ -5261,5 +5450,60 @@ mod tests {
             span_query.contains("start_time >= $3") && span_query.contains("start_time <= $4"),
             "fallback query must be bounded to the recent window, got: {span_query}"
         );
+    }
+
+    fn metric_query(project_id: i32) -> MetricQuery {
+        MetricQuery {
+            project_id,
+            metric_name: Some("app.request.duration".into()),
+            bucket_interval: Some("5 minutes".into()),
+            ..Default::default()
+        }
+    }
+
+    /// A failed histogram read keeps the scalar series already read.
+    #[tokio::test]
+    async fn a_failed_histogram_read_still_returns_the_scalar_series() {
+        use sea_orm::{DatabaseBackend, DbErr, MockDatabase};
+        use std::collections::BTreeMap;
+
+        let bucket = chrono::Utc.with_ymd_and_hms(2026, 1, 1, 12, 0, 0).unwrap();
+        let scalar: BTreeMap<&str, sea_orm::Value> = BTreeMap::from([
+            ("bucket", bucket.into()),
+            ("avg_value", 2.0_f64.into()),
+            ("min_value", 1.0_f64.into()),
+            ("max_value", 3.0_f64.into()),
+            ("count", 4_i64.into()),
+            ("agg_value", 2.0_f64.into()),
+        ]);
+        let conn = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![scalar]])
+                .append_query_errors([DbErr::Custom("connection reset".into())])
+                .into_connection(),
+        );
+        let storage = TimescaleDbStorage::new(conn, None);
+
+        let buckets = storage.query_metrics(metric_query(7)).await.unwrap();
+        assert_eq!(buckets.len(), 1);
+        assert_eq!((buckets[0].count, buckets[0].value), (4, 2.0));
+    }
+
+    /// With no scalar series to return, a failed histogram read is an error.
+    #[tokio::test]
+    async fn a_failed_histogram_read_with_nothing_else_is_an_error() {
+        use sea_orm::{DatabaseBackend, DbErr, MockDatabase};
+        use std::collections::BTreeMap;
+
+        let conn = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([Vec::<BTreeMap<&str, sea_orm::Value>>::new()])
+                .append_query_errors([DbErr::Custom("connection reset".into())])
+                .into_connection(),
+        );
+        let storage = TimescaleDbStorage::new(conn, None);
+
+        let err = storage.query_metrics(metric_query(7)).await.unwrap_err();
+        assert!(err.to_string().contains("connection reset"), "{err}");
     }
 }
