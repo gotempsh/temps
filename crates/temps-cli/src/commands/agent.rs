@@ -213,8 +213,7 @@ impl AgentCommand {
 
             #[cfg(target_os = "macos")]
             if let Some(worker) = mac_worker.clone() {
-                wait_for_mac_sidecar(worker.clone()).await;
-                tokio::spawn(repair_mac_service_containers(worker));
+                wait_for_mac_sidecar(worker).await;
             }
 
             let docker = bollard::Docker::connect_with_defaults()
@@ -939,65 +938,6 @@ async fn wait_for_mac_sidecar(worker: temps_node_agent::mac_worker::MacWorker) {
         }
         tokio::time::sleep(delay).await;
         delay = (delay * 2).min(std::time::Duration::from_secs(60));
-    }
-}
-
-/// How often the agent checks for service containers a restart of the
-/// Docker app's VM left broken.
-#[cfg(target_os = "macos")]
-const MAC_SERVICE_REPAIR_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
-
-/// Keep the managed service containers in the Docker app's VM attached to
-/// their network and running after the VM restarts (see
-/// `temps_node_agent::mac_worker::repair_service_containers`). Runs for the
-/// agent's lifetime, since the VM can be restarted under a running agent.
-#[cfg(target_os = "macos")]
-async fn repair_mac_service_containers(worker: temps_node_agent::mac_worker::MacWorker) {
-    let mut interval = tokio::time::interval(MAC_SERVICE_REPAIR_INTERVAL);
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    // Starts a repair still owes, carried from one pass to the next.
-    let pending = std::sync::Arc::new(std::sync::Mutex::new(
-        temps_node_agent::mac_worker::PendingStarts::default(),
-    ));
-    loop {
-        interval.tick().await;
-        let attempt = worker.clone();
-        let owed = std::sync::Arc::clone(&pending);
-        let outcomes = match tokio::task::spawn_blocking(move || {
-            // Only this loop locks it, one pass at a time; a poisoned lock
-            // still holds a usable set.
-            let mut owed = owed
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            temps_node_agent::mac_worker::repair_service_containers(&attempt, &mut owed)
-        })
-        .await
-        {
-            Ok(Ok(outcomes)) => outcomes,
-            Ok(Err(error)) => {
-                tracing::debug!(%error, "could not check service containers in the Docker app's VM");
-                continue;
-            }
-            Err(error) => {
-                tracing::warn!(%error, "service container repair panicked; retrying");
-                continue;
-            }
-        };
-        for outcome in outcomes {
-            match outcome.result {
-                Ok(()) => tracing::info!(
-                    container = outcome.repair.container(),
-                    repair = ?outcome.repair,
-                    "repaired a service container the Docker app's VM restart left broken"
-                ),
-                Err(error) => tracing::warn!(
-                    container = outcome.repair.container(),
-                    repair = ?outcome.repair,
-                    %error,
-                    "could not repair a service container after the Docker app's VM restarted"
-                ),
-            }
-        }
     }
 }
 

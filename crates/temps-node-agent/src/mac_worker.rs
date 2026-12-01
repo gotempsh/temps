@@ -42,12 +42,8 @@ pub use temps_wireguard::vm::{DockerEndpoint, SIDECAR_CONTAINER};
 
 mod loopback_relay;
 mod probe_dialer;
-mod service_recovery;
 pub use loopback_relay::{LoopbackRelayError, LoopbackRelays};
 pub use probe_dialer::{probe_exec_args, relay_exec_args, SidecarProbeDialer};
-pub use service_recovery::{
-    repair_service_containers, PendingStarts, RepairOutcome, ServiceRepair,
-};
 
 /// File in the agent data directory holding [`MacWorker`].
 pub const CONFIG_FILE: &str = "mac-worker.json";
