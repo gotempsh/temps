@@ -29,6 +29,15 @@
 #   7. NEW_BIN without the flag (the default) upgrades that rolled-back
 #      database without taking a backup and serves the seeded data.
 #
+# A release older than v0.1.0 (v0.0.8) has no `temps migrate`, no /readyz and
+# no first-boot admin variables, and its service import endpoint panics. The
+# test detects such an OLD_BIN and seeds it the way its operators did: `temps
+# setup` creates the schema and the admin, the server runs from a directory
+# holding the GeoIP database, and the seeded service is a managed Redis that
+# release created itself. Its container must keep running, with the same ID
+# and the same data, through the upgrade. That release has no write-only
+# secrets either, so the "secret" variable stays readable before and after.
+#
 # Required environment:
 #   OLD_BIN, NEW_BIN    previous release and candidate `temps` binaries
 #   PG_CONTAINER        Docker container running the TimescaleDB server; its
@@ -38,6 +47,8 @@
 #   DB_NAME [unique run name]  ROLLBACK_DB_NAME [${DB_NAME}_rollback]
 #   WORK_DIR [mktemp -d]  HTTP_PORT [18690]  CONSOLE_PORT [18691]
 #   TLS_PORT [18693]  ADMIN_EMAIL [admin@localho.st]
+#   LEGACY_SERVICE_PORT [CONSOLE_PORT+200]  host port of the managed Redis a
+#                       release without `temps migrate` creates
 #   KEEP_DATABASES [unset: both databases are dropped on exit]
 #
 # Both database names must be unused. The test refuses existing databases and
@@ -74,9 +85,22 @@ REDIS_CONTAINER="temps-upgrade-test-redis-${RUN_ID}"
 PREVIEW_CONTAINER="temps-upgrade-test-preview-${RUN_ID}"
 REDIS_PASSWORD="upgrade-test-redis-pass"
 SERVER_PID=""
+SERVER_BIN=""
+LEGACY_SERVICE_PORT=${LEGACY_SERVICE_PORT:-$((CONSOLE_PORT + 200))}
+SERVICE_NAME="upgrade-redis"
+SERVICE_CONTAINER=""
+SERVICE_VOLUME=""
 
 mkdir -p "$DATA_DIR" "$LOG_DIR"
 chmod 700 "$WORK_DIR" "$DATA_DIR"
+
+# Absolute, so a server started from another directory still finds them.
+OLD_BIN=$(cd "$(dirname "$OLD_BIN")" && pwd)/$(basename "$OLD_BIN")
+NEW_BIN=$(cd "$(dirname "$NEW_BIN")" && pwd)/$(basename "$NEW_BIN")
+# Releases before v0.1.0 predate `temps migrate`; see the header.
+OLD_HAS_MIGRATE=1
+"$OLD_BIN" migrate --help >/dev/null 2>&1 || OLD_HAS_MIGRATE=0
+is_legacy() { [ "$1" = "$OLD_BIN" ] && [ "$OLD_HAS_MIGRATE" = 0 ]; }
 
 log() { printf '\n==> %s\n' "$*"; }
 fail() {
@@ -126,6 +150,9 @@ cleanup() {
   local status=$?
   stop_server
   docker rm -f "$REDIS_CONTAINER" "$PREVIEW_CONTAINER" "$PREVIEW_CONTAINER-relay" >/dev/null 2>&1 || true
+  # The managed Redis a pre-`migrate` release created; both names carry RUN_ID.
+  if [ -n "$SERVICE_CONTAINER" ]; then docker rm -f "$SERVICE_CONTAINER" >/dev/null 2>&1 || true; fi
+  if [ -n "$SERVICE_VOLUME" ]; then docker volume rm "$SERVICE_VOLUME" >/dev/null 2>&1 || true; fi
   if [ -z "${KEEP_DATABASES:-}" ]; then
     if [ "$DATABASE_CREATED" = 1 ]; then
       psql_admin -c "DROP DATABASE IF EXISTS \"$DB_NAME\" WITH (FORCE)" >/dev/null 2>&1 || true
@@ -141,21 +168,39 @@ trap 'fail "command failed at line $LINENO: $BASH_COMMAND"' ERR
 
 # Start `temps serve` in the background. Usage: start_server BIN DB_URL LOG [extra args]
 start_server() {
-  local bin=$1 db_url=$2 logfile=$3
+  local bin=$1 db_url=$2 logfile=$3 run_dir=$PWD
   shift 3
-  TEMPS_DATABASE_URL="$db_url" \
-    TEMPS_DATA_DIR="$DATA_DIR" \
-    TEMPS_ADMIN_EMAIL="$ADMIN_EMAIL" \
-    TEMPS_ADMIN_PASSWORD_FILE="$WORK_DIR/admin_password" \
-    TEMPS_TELEMETRY=0 \
-    "$bin" serve \
-    --address "127.0.0.1:${HTTP_PORT}" \
-    --tls-address "127.0.0.1:${TLS_PORT}" \
-    --console-address "127.0.0.1:${CONSOLE_PORT}" \
-    --disable-https-redirect \
-    --screenshot-provider noop \
-    "$@" >"$logfile" 2>&1 &
+  # A pre-`migrate` release reads the GeoIP database from its working directory.
+  if is_legacy "$bin"; then run_dir=$WORK_DIR; fi
+  (
+    cd "$run_dir"
+    TEMPS_DATABASE_URL="$db_url" \
+      TEMPS_DATA_DIR="$DATA_DIR" \
+      TEMPS_ADMIN_EMAIL="$ADMIN_EMAIL" \
+      TEMPS_ADMIN_PASSWORD_FILE="$WORK_DIR/admin_password" \
+      TEMPS_TELEMETRY=0 \
+      exec "$bin" serve \
+      --address "127.0.0.1:${HTTP_PORT}" \
+      --tls-address "127.0.0.1:${TLS_PORT}" \
+      --console-address "127.0.0.1:${CONSOLE_PORT}" \
+      --disable-https-redirect \
+      --screenshot-provider noop \
+      "$@"
+  ) >"$logfile" 2>&1 &
   SERVER_PID=$!
+  SERVER_BIN=$bin
+}
+
+# Whether the running server answers. A pre-`migrate` release has no /readyz:
+# its API rejecting an unauthenticated request is the signal.
+server_ready() {
+  if is_legacy "$SERVER_BIN"; then
+    local code
+    code=$(curl -s -o /dev/null -m 3 -w '%{http_code}' "$API/projects" 2>/dev/null || true)
+    [ "$code" = "401" ]
+  else
+    curl -fsS -o /dev/null -m 3 "http://127.0.0.1:${CONSOLE_PORT}/readyz" 2>/dev/null
+  fi
 }
 
 wait_ready() {
@@ -164,7 +209,7 @@ wait_ready() {
     if ! kill -0 "$SERVER_PID" 2>/dev/null; then
       fail "server exited before becoming ready (see $logfile)"
     fi
-    if curl -fsS -o /dev/null -m 3 "http://127.0.0.1:${CONSOLE_PORT}/readyz" 2>/dev/null; then
+    if server_ready; then
       return 0
     fi
     sleep 2
@@ -218,7 +263,7 @@ start_on_newer_schema() {
       NEWER_SCHEMA_OUTCOME=refused
       return 0
     fi
-    if curl -fsS -o /dev/null -m 3 "http://127.0.0.1:${CONSOLE_PORT}/readyz" 2>/dev/null; then
+    if server_ready; then
       grep -q "$pattern" "$logfile" ||
         fail "$bin started on a newer schema without warning about it ('$pattern' not found in $logfile)"
       NEWER_SCHEMA_OUTCOME=started
@@ -258,13 +303,32 @@ create_database "$DB_NAME"
 
 # ---------------------------------------------------------------------------
 log "1. Seed with the previous release"
-# Initialize only this new database before booting background services. Older
-# releases do not understand the preview gateway's enabled flag, but support
-# its container name: isolate their reconciler from any other local instance.
-TEMPS_DATABASE_URL="$DATABASE_URL" "$OLD_BIN" migrate --yes >"$LOG_DIR/0-old-schema.log" 2>&1
-psql_db "$DB_NAME" -c "INSERT INTO settings (id,data,created_at,updated_at)
+# Older releases do not understand the preview gateway's enabled flag, but
+# support its container name: isolate their reconciler from any other local
+# instance.
+isolate_preview_gateway() {
+  psql_db "$1" -c "INSERT INTO settings (id,data,created_at,updated_at)
   VALUES (1, '{\"preview_gateway\":{\"enabled\":false,\"container_name\":\"$PREVIEW_CONTAINER\",\"host_port\":$((CONSOLE_PORT+100))}}'::jsonb, now(), now())
   ON CONFLICT (id) DO UPDATE SET data=jsonb_set(settings.data::jsonb,'{preview_gateway}',EXCLUDED.data::jsonb->'preview_gateway')"
+}
+if [ "$OLD_HAS_MIGRATE" = 1 ]; then
+  # Initialize only this new database before booting background services.
+  TEMPS_DATABASE_URL="$DATABASE_URL" "$OLD_BIN" migrate --yes >"$LOG_DIR/0-old-schema.log" 2>&1
+  isolate_preview_gateway "$DB_NAME"
+else
+  echo "previous release has no \`temps migrate\`: seeding it with \`temps setup\`"
+  [ -f "$DATA_DIR/GeoLite2-City.mmdb" ] ||
+    fail "a release without \`temps migrate\` needs crates/temps-cli/GeoLite2-City.mmdb; run this from the repository root"
+  cp "$DATA_DIR/GeoLite2-City.mmdb" "$WORK_DIR/GeoLite2-City.mmdb"
+  # Its output can repeat the admin password, so that never reaches the log.
+  SETUP_STATUS=0
+  SETUP_OUTPUT=$(cd "$WORK_DIR" && TEMPS_DATABASE_URL="$DATABASE_URL" TEMPS_DATA_DIR="$DATA_DIR" \
+    TEMPS_ADMIN_PASSWORD="$ADMIN_PASSWORD" TEMPS_TELEMETRY=0 "$OLD_BIN" setup \
+    --admin-email "$ADMIN_EMAIL" --non-interactive --skip-git --skip-ssl --skip-dns-records \
+    --skip-geolite2-download --wildcard-domain '*.localho.st' --server-ip 127.0.0.1 2>&1) || SETUP_STATUS=$?
+  printf '%s\n' "${SETUP_OUTPUT//"$ADMIN_PASSWORD"/<redacted>}" >"$LOG_DIR/0-old-setup.log"
+  [ "$SETUP_STATUS" = 0 ] || fail "\`temps setup\` of the previous release failed (see $LOG_DIR/0-old-setup.log)"
+fi
 start_server "$OLD_BIN" "$DATABASE_URL" "$LOG_DIR/1-old-seed.log"
 wait_ready "$LOG_DIR/1-old-seed.log"
 
@@ -290,15 +354,35 @@ SECRET_VAR_ID=$(api POST "/projects/$PROJECT_ID/env-vars" -H 'Content-Type: appl
   -d "{\"key\":\"UPGRADE_SECRET\",\"value\":\"secret-${RUN_ID}\",\"environment_ids\":[$PROD_ENV_ID],\"is_secret\":true}" | jq -r .id)
 [ "$PLAIN_VAR_ID" != "null" ] && [ "$SECRET_VAR_ID" != "null" ] || fail "env vars were not created"
 
-docker run -d --name "$REDIS_CONTAINER" -p 127.0.0.1::6379 \
-  --entrypoint redis-server gotempsh/redis-walg:8-bookworm \
-  --requirepass "$REDIS_PASSWORD" >/dev/null
-REDIS_PORT=$(docker port "$REDIS_CONTAINER" 6379/tcp | head -n1 | awk -F: '{print $NF}')
-SERVICE_ID=$(api POST /external-services/import -H 'Content-Type: application/json' -d "{
-  \"name\": \"upgrade-redis\", \"service_type\": \"redis\", \"container_id\": \"$REDIS_CONTAINER\",
-  \"parameters\": {\"host\": \"localhost\", \"port\": \"$REDIS_PORT\", \"password\": \"$REDIS_PASSWORD\"}
-}" | jq -r .id)
-[ "$SERVICE_ID" != "null" ] || fail "external service was not imported"
+SERVICE_MARKER="upgrade-key-${RUN_ID}"
+service_redis() {
+  docker exec "$SERVICE_CONTAINER" redis-cli -a "$REDIS_PASSWORD" --no-auth-warning "$@"
+}
+if [ "$OLD_HAS_MIGRATE" = 1 ]; then
+  docker run -d --name "$REDIS_CONTAINER" -p 127.0.0.1::6379 \
+    --entrypoint redis-server gotempsh/redis-walg:8-bookworm \
+    --requirepass "$REDIS_PASSWORD" >/dev/null
+  REDIS_PORT=$(docker port "$REDIS_CONTAINER" 6379/tcp | head -n1 | awk -F: '{print $NF}')
+  SERVICE_ID=$(api POST /external-services/import -H 'Content-Type: application/json' -d "{
+    \"name\": \"$SERVICE_NAME\", \"service_type\": \"redis\", \"container_id\": \"$REDIS_CONTAINER\",
+    \"parameters\": {\"host\": \"localhost\", \"port\": \"$REDIS_PORT\", \"password\": \"$REDIS_PASSWORD\"}
+  }" | jq -r .id)
+  [ "$SERVICE_ID" != "null" ] || fail "external service was not imported"
+else
+  # The release creates the container (and pulls its image) before answering.
+  SERVICE_NAME="upgrade-redis-${RUN_ID}"
+  SERVICE_CONTAINER="redis-${SERVICE_NAME}"
+  SERVICE_VOLUME="redis_data_${SERVICE_NAME}"
+  SERVICE_ID=$(curl -fsS -m 600 -X POST "$API/external-services" -H "Authorization: Bearer $API_KEY" \
+    -H 'Content-Type: application/json' -d "{
+    \"name\": \"$SERVICE_NAME\", \"service_type\": \"redis\",
+    \"parameters\": {\"port\": \"$LEGACY_SERVICE_PORT\", \"password\": \"$REDIS_PASSWORD\"}
+  }" | jq -r .id)
+  [ "$SERVICE_ID" != "null" ] || fail "managed Redis was not created by the previous release"
+  SERVICE_CONTAINER_ID=$(docker inspect --format '{{.Id}}' "$SERVICE_CONTAINER") ||
+    fail "the previous release did not create container $SERVICE_CONTAINER"
+  [ "$(service_redis set upgrade:marker "$SERVICE_MARKER")" = "OK" ] || fail "could not seed the managed Redis"
+fi
 api POST "/external-services/$SERVICE_ID/projects" -H 'Content-Type: application/json' \
   -d "{\"project_id\":$PROJECT_ID}" >/dev/null
 
@@ -350,13 +434,26 @@ verify_data() {
   secret_status=$(curl -sS -m 30 -o /dev/null -w '%{http_code}' \
     "$API/projects/$PROJECT_ID/env-vars/UPGRADE_SECRET/value?environment_id=$PROD_ENV_ID" \
     -H "Authorization: Bearer $API_KEY")
-  [ "$secret_status" = "403" ] || fail "[$stage] write-only secret became readable"
+  if [ "$OLD_HAS_MIGRATE" = 1 ]; then
+    [ "$secret_status" = "403" ] || fail "[$stage] write-only secret became readable"
+  else
+    # No write-only secrets before v0.1.0: the upgrade keeps it a plain variable.
+    local secret
+    secret=$(api GET "/projects/$PROJECT_ID/env-vars/UPGRADE_SECRET/value?environment_id=$PROD_ENV_ID" | jq -r .value)
+    [ "$secret" = "secret-${RUN_ID}" ] || fail "[$stage] the second env var no longer decrypts (HTTP $secret_status)"
+  fi
 
   local service
   service=$(api GET "/external-services/$SERVICE_ID" | jq -r '(.service // .) | "\(.name)/\(.service_type)"')
-  [ "$service" = "upgrade-redis/redis" ] || fail "[$stage] external service changed: $service"
+  [ "$service" = "$SERVICE_NAME/redis" ] || fail "[$stage] external service changed: $service"
   api GET "/external-services/$SERVICE_ID/projects" | jq -e "[.[] | (.project.id // .project_id // .id)] | index($PROJECT_ID) != null" >/dev/null ||
     fail "[$stage] external service is no longer linked to project $PROJECT_ID"
+  if [ -n "$SERVICE_CONTAINER" ]; then
+    [ "$(docker inspect --format '{{.Id}} {{.State.Running}}' "$SERVICE_CONTAINER" 2>/dev/null)" = "$SERVICE_CONTAINER_ID true" ] ||
+      fail "[$stage] the managed Redis container was stopped or replaced"
+    [ "$(service_redis get upgrade:marker)" = "$SERVICE_MARKER" ] ||
+      fail "[$stage] the managed Redis lost its data"
+  fi
 
   local status
   status=$(api GET "/projects/$PROJECT_ID/deployments/$DEPLOYMENT_ID" | jq -r .status)
@@ -374,6 +471,10 @@ verify_data() {
 
 verify_data "previous release, before upgrade"
 stop_server
+if [ "$OLD_HAS_MIGRATE" = 0 ]; then
+  # The release never read this key; set it before the candidate first starts.
+  isolate_preview_gateway "$DB_NAME"
+fi
 [ "$(count_backups)" = "0" ] || fail "a pre-migration backup exists before the upgrade"
 
 # ---------------------------------------------------------------------------
