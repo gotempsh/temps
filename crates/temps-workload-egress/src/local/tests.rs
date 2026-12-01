@@ -144,9 +144,10 @@ async fn the_table_holds_every_served_kind_and_survives_a_failed_refresh() {
     assert_eq!(owner("172.18.0.9"), Some(WorkloadKind::Deployment));
     recorder.set_serving(WorkloadKind::Deployment, Err("stopped".into()));
     recorder.report_capability();
+    // Recording is reported as available on Linux only, whatever is served.
     assert_eq!(
         *capability.0.lock().unwrap(),
-        vec![true, false],
+        vec![cfg!(target_os = "linux"), false],
         "node 0 can record exactly while something is served"
     );
 }
