@@ -43,7 +43,7 @@ pub use temps_wireguard::vm::{DockerEndpoint, SIDECAR_CONTAINER};
 mod loopback_relay;
 mod probe_dialer;
 pub use loopback_relay::{LoopbackRelayError, LoopbackRelays};
-pub use probe_dialer::{probe_exec_args, SidecarProbeDialer};
+pub use probe_dialer::{probe_exec_args, relay_exec_args, SidecarProbeDialer};
 
 /// File in the agent data directory holding [`MacWorker`].
 pub const CONFIG_FILE: &str = "mac-worker.json";
@@ -395,7 +395,7 @@ pub fn loopback_relays() -> Option<&'static LoopbackRelays> {
     static RELAYS: std::sync::OnceLock<LoopbackRelays> = std::sync::OnceLock::new();
     let (_, endpoint) = RUNNING.get()?;
     Some(RELAYS.get_or_init(|| {
-        LoopbackRelays::new(std::sync::Arc::new(SidecarProbeDialer::new(
+        LoopbackRelays::new(std::sync::Arc::new(SidecarProbeDialer::for_relay(
             endpoint.clone(),
         )))
     }))
