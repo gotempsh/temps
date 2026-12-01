@@ -10098,6 +10098,21 @@ export type CreateProjectAccessRequest = {
 };
 
 /**
+ * Request body for registering a new sender domain for one project.
+ */
+export type CreateProjectEmailDomainRequest = {
+    /**
+     * Domain name, registered for this project only (e.g., "updates.example.com")
+     */
+    domain: string;
+    /**
+     * Provider that registers the domain. Optional when exactly one active
+     * provider is configured.
+     */
+    provider_id?: number | null;
+};
+
+/**
  * Request to create a project from a template
  *
  * Supports three deploy modes:
@@ -10251,6 +10266,37 @@ export type CreateProjectGroupRequest = {
     slug?: string | null;
 };
 
+/**
+ * A managed service (a database, a cache, object storage) to create with a
+ * new project and link to it, so one request sets up the project and what
+ * it needs. If any part of the request fails, the project and every service
+ * it created are removed.
+ */
+export type CreateProjectManagedService = {
+    /**
+     * Variable aliases for the service's link: app name → injected name,
+     * such as `{"DATABASE_URL": "POSTGRES_URL"}`.
+     */
+    env_aliases?: {
+        [key: string]: string;
+    };
+    /**
+     * Name of the new service; no other service may have it.
+     */
+    name: string;
+    /**
+     * Service-type-specific configuration, as for
+     * `POST /external-services`. Read
+     * `GET /external-services/types/{service_type}/parameters` for the
+     * schema; credentials it marks as generated may be left out.
+     */
+    parameters?: {
+        [key: string]: unknown;
+    };
+    service_type: CreatableServiceTypeRoute;
+    version?: string | null;
+};
+
 export type CreateProjectRequest = {
     automatic_deploy?: boolean | null;
     /**
@@ -10313,6 +10359,16 @@ export type CreateProjectRequest = {
     is_public_repo?: boolean | null;
     is_web_app?: boolean | null;
     main_branch?: string;
+    /**
+     * Managed services to create with the project and link to it, in one
+     * all-or-nothing request: if a service fails to start, or a variable or
+     * link cannot be written, the project and every service created for it
+     * are removed. Needs `external_services:create` and
+     * `external_services:write`. Standalone services on this server only;
+     * create a cluster or a service on a worker node on its own and link it
+     * with `storage_service_ids`. Only accepted on creation.
+     */
+    managed_services?: Array<CreateProjectManagedService>;
     name: string;
     /**
      * Build output directory; the same setting as `preset_config.outputDir`.
@@ -28711,6 +28767,11 @@ export type PlatformInfo = {
      * List of supported platforms in "os/arch" format (e.g., ["linux/amd64"])
      */
     platforms: Array<string>;
+    /**
+     * Version of the Temps server answering (e.g., "0.1.0-beta.67"), so a
+     * client can check "is this server new enough" with any key.
+     */
+    version: string;
 };
 
 export type PluginActorInfo = {
@@ -34378,9 +34439,18 @@ export type RuntimeHealthSummary = {
 export type RuntimeProbeDisplay = {
     description: string;
     desired_replicas: number;
+    /**
+     * Status an HTTP probe expects. `None` unless `kind` is `http`.
+     */
+    expected_status?: number | null;
     failure_threshold: number;
     interval_seconds: number;
     kind: string;
+    /**
+     * Path an HTTP probe requests, without its query string (a query can
+     * carry a token, so it is never returned). `None` unless `kind` is `http`.
+     */
+    path?: string | null;
     recovery_threshold: number;
     required_healthy: number;
     source: string;
@@ -46779,10 +46849,6 @@ export type GetPlatformInfoErrors = {
      * Unauthorized
      */
     401: unknown;
-    /**
-     * Insufficient permissions
-     */
-    403: unknown;
     /**
      * Docker daemon unavailable in this profile
      */
@@ -62170,7 +62236,7 @@ export type SendEmailErrors = {
      */
     401: unknown;
     /**
-     * Insufficient permissions
+     * Insufficient permissions, or a deployment token sending from a domain not granted to its project while an email provider is configured
      */
     403: unknown;
     /**
@@ -62185,7 +62251,7 @@ export type SendEmailErrors = {
 
 export type SendEmailResponses = {
     /**
-     * Email sent successfully
+     * Email sent, or captured without delivery (`status` says which; with no email provider configured every email is captured)
      */
     201: SendEmailResponseBody;
 };
@@ -63081,15 +63147,31 @@ export type DeleteServiceData = {
          */
         id: number;
     };
-    query?: never;
+    query?: {
+        /**
+         * Also unlink the service from every project it is linked to, in the
+         * same transaction. Needs `external_services:write` on each of those
+         * projects (what unlinking one requires). Without it a linked service
+         * is refused with 400.
+         */
+        unlink?: boolean;
+    };
     url: '/external-services/{id}';
 };
 
 export type DeleteServiceErrors = {
     /**
-     * Cannot delete: service is still linked to projects
+     * Cannot delete: service is still linked to projects (pass unlink=true)
      */
     400: unknown;
+    /**
+     * Authentication required
+     */
+    401: unknown;
+    /**
+     * Insufficient permission to delete this service, or to unlink it from a linked project
+     */
+    403: unknown;
     /**
      * Service not found
      */
@@ -80242,15 +80324,15 @@ export type CreateProjectData = {
 
 export type CreateProjectErrors = {
     /**
-     * Invalid input
+     * Invalid input, including an invalid managed service or variable; nothing was created
      */
     400: unknown;
     /**
-     * Insufficient permissions, or the slug is reserved for host Docker access and only an instance admin may claim it (ADR 045)
+     * Insufficient permissions: `projects:create`, plus `environments:create` for variables, `external_services:write` for linked services and `external_services:create` for managed services; or the slug is reserved for host Docker access and only an instance admin may claim it (ADR 045)
      */
     403: unknown;
     /**
-     * Expected project slug is already in use
+     * Expected project slug, or a managed service name, is already in use
      */
     409: unknown;
     /**
@@ -80258,14 +80340,14 @@ export type CreateProjectErrors = {
      */
     428: unknown;
     /**
-     * Internal server error
+     * Internal server error. A failure after the project was inserted removes it and every service the request created; the detail says if anything could not be removed
      */
     500: unknown;
 };
 
 export type CreateProjectResponses = {
     /**
-     * Project created successfully
+     * Project created successfully, with its variables, service links and any managed services it asked for
      */
     200: ProjectResponse;
 };
@@ -80445,7 +80527,7 @@ export type DeleteProjectErrors = {
      */
     404: unknown;
     /**
-     * Project still has CDN delivery bindings, or containers on a node that can't be reached right now; remove the bindings, or bring the node back or remove it, and retry
+     * Project still has CDN delivery bindings, containers on a node that can't be reached right now, or concurrent work that kept conflicting with the final delete (nothing was removed); remove the bindings, or bring the node back or remove it, and retry
      */
     409: unknown;
     /**
@@ -80505,7 +80587,7 @@ export type UpdateProjectData = {
 
 export type UpdateProjectErrors = {
     /**
-     * Invalid update, such as storage variable aliases, which are set on the service link
+     * Invalid update, such as storage variable aliases, which are set on the service link, or managed services, which are only created with a new project
      */
     400: unknown;
     /**
@@ -88342,6 +88424,98 @@ export type UpdateEdgeRuleResponses = {
 };
 
 export type UpdateEdgeRuleResponse = UpdateEdgeRuleResponses[keyof UpdateEdgeRuleResponses];
+
+export type CreateProjectEmailDomainData = {
+    body: CreateProjectEmailDomainRequest;
+    path: {
+        /**
+         * Project that may send from the new domain
+         */
+        project_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/email-domains';
+};
+
+export type CreateProjectEmailDomainErrors = {
+    /**
+     * Invalid domain name, or no provider_id while zero or several active providers are configured
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions, a credential scoped to another project, or a cross-origin browser request
+     */
+    403: unknown;
+    /**
+     * Project or provider not found
+     */
+    404: unknown;
+    /**
+     * Domain already registered in Temps
+     */
+    409: unknown;
+    /**
+     * Provider or database failure
+     */
+    500: unknown;
+};
+
+export type CreateProjectEmailDomainResponses = {
+    /**
+     * Domain registered and granted to the project
+     */
+    201: EmailDomainWithDnsResponse;
+};
+
+export type CreateProjectEmailDomainResponse = CreateProjectEmailDomainResponses[keyof CreateProjectEmailDomainResponses];
+
+export type VerifyProjectEmailDomainData = {
+    body?: never;
+    path: {
+        /**
+         * Project the domain is granted to
+         */
+        project_id: number;
+        /**
+         * Email domain ID
+         */
+        domain_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/email-domains/{domain_id}/verify';
+};
+
+export type VerifyProjectEmailDomainErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions, a credential scoped to another project, a cross-origin browser request, or a domain whose provider cannot check that the project controls it (an SMTP relay)
+     */
+    403: unknown;
+    /**
+     * Domain not granted to this project
+     */
+    404: unknown;
+    /**
+     * Provider or database failure
+     */
+    500: unknown;
+};
+
+export type VerifyProjectEmailDomainResponses = {
+    /**
+     * Domain verification result with DNS records
+     */
+    200: EmailDomainWithDnsResponse;
+};
+
+export type VerifyProjectEmailDomainResponse = VerifyProjectEmailDomainResponses[keyof VerifyProjectEmailDomainResponses];
 
 export type GetEnvironmentVariablesData = {
     body?: never;

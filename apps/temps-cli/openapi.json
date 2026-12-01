@@ -20653,6 +20653,28 @@
         ],
         "type": "object"
       },
+      "CreateProjectEmailDomainRequest": {
+        "description": "Request body for registering a new sender domain for one project.",
+        "properties": {
+          "domain": {
+            "description": "Domain name, registered for this project only (e.g., \"updates.example.com\")",
+            "example": "updates.example.com",
+            "type": "string"
+          },
+          "provider_id": {
+            "description": "Provider that registers the domain. Optional when exactly one active\nprovider is configured.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "domain"
+        ],
+        "type": "object"
+      },
       "CreateProjectFromTemplateRequest": {
         "description": "Request to create a project from a template\n\nSupports three deploy modes:\n  * **Native image service mode** — curated service templates deploy a\n    digest-pinned container image and retain their template release identity,\n    runtime configuration, and managed-service bindings.\n  * **Fork mode** — when `git_provider_connection_id` is set, the template\n    repo is cloned into a new repository under the user's Git account and the\n    project tracks that fork (git-push deploys, automatic deploy on push).\n  * **One-click public-repo mode** — when `git_provider_connection_id` is\n    omitted, the project deploys directly from the template's public source\n    repository (no fork, no Git account required). This is the activation\n    path: a brand-new user with no Git provider connected can still deploy a\n    demo in one click. `repository_name` / `repository_owner` are ignored in\n    this mode, and automatic-deploy-on-push is unavailable (there is no fork\n    to receive webhooks).",
         "properties": {
@@ -20880,6 +20902,48 @@
         ],
         "type": "object"
       },
+      "CreateProjectManagedService": {
+        "description": "A managed service (a database, a cache, object storage) to create with a\nnew project and link to it, so one request sets up the project and what\nit needs. If any part of the request fails, the project and every service\nit created are removed.",
+        "properties": {
+          "env_aliases": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Variable aliases for the service's link: app name → injected name,\nsuch as `{\"DATABASE_URL\": \"POSTGRES_URL\"}`.",
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "name": {
+            "description": "Name of the new service; no other service may have it.",
+            "example": "shop-db",
+            "type": "string"
+          },
+          "parameters": {
+            "additionalProperties": {},
+            "description": "Service-type-specific configuration, as for\n`POST /external-services`. Read\n`GET /external-services/types/{service_type}/parameters` for the\nschema; credentials it marks as generated may be left out.",
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "service_type": {
+            "$ref": "#/components/schemas/CreatableServiceTypeRoute"
+          },
+          "version": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "name",
+          "service_type"
+        ],
+        "type": "object"
+      },
       "CreateProjectRequest": {
         "properties": {
           "automatic_deploy": {
@@ -20988,6 +21052,13 @@
           },
           "main_branch": {
             "type": "string"
+          },
+          "managed_services": {
+            "description": "Managed services to create with the project and link to it, in one\nall-or-nothing request: if a service fails to start, or a variable or\nlink cannot be written, the project and every service created for it\nare removed. Needs `external_services:create` and\n`external_services:write`. Standalone services on this server only;\ncreate a cluster or a service on a worker node on its own and link it\nwith `storage_service_ids`. Only accepted on creation.",
+            "items": {
+              "$ref": "#/components/schemas/CreateProjectManagedService"
+            },
+            "type": "array"
           },
           "name": {
             "type": "string"
@@ -60910,9 +60981,14 @@
               "type": "string"
             },
             "type": "array"
+          },
+          "version": {
+            "description": "Version of the Temps server answering (e.g., \"0.1.0-beta.67\"), so a\nclient can check \"is this server new enough\" with any key.",
+            "type": "string"
           }
         },
         "required": [
+          "version",
           "os_type",
           "architecture",
           "platforms"
@@ -72170,6 +72246,15 @@
             "minimum": 0,
             "type": "integer"
           },
+          "expected_status": {
+            "description": "Status an HTTP probe expects. `None` unless `kind` is `http`.",
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "failure_threshold": {
             "format": "int32",
             "minimum": 0,
@@ -72182,6 +72267,13 @@
           },
           "kind": {
             "type": "string"
+          },
+          "path": {
+            "description": "Path an HTTP probe requests, without its query string (a query can\ncarry a token, so it is never returned). `None` unless `kind` is `http`.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "recovery_threshold": {
             "format": "int32",
@@ -97987,6 +98079,7 @@
   "paths": {
     "/.well-known/temps.json": {
       "get": {
+        "description": "Readable by any authenticated caller, whatever its permissions: a tool\nthat only needs to know \"is this server new enough\" must not need a\npermission that reads instance settings. It carries the version, OS and\narchitecture, nothing per-tenant.",
         "operationId": "get_platform_info",
         "responses": {
           "200": {
@@ -98002,9 +98095,6 @@
           "401": {
             "description": "Unauthorized"
           },
-          "403": {
-            "description": "Insufficient permissions"
-          },
           "409": {
             "description": "Docker daemon unavailable in this profile"
           },
@@ -98017,7 +98107,7 @@
             "bearer_auth": []
           }
         ],
-        "summary": "Get platform information",
+        "summary": "Get platform compatibility information, including the server version",
         "tags": [
           "Platform"
         ]
@@ -124699,7 +124789,7 @@
                 }
               }
             },
-            "description": "Email sent successfully"
+            "description": "Email sent, or captured without delivery (`status` says which; with no email provider configured every email is captured)"
           },
           "400": {
             "description": "Invalid request or domain not verified"
@@ -124708,7 +124798,7 @@
             "description": "Unauthorized"
           },
           "403": {
-            "description": "Insufficient permissions"
+            "description": "Insufficient permissions, or a deployment token sending from a domain not granted to its project while an email provider is configured"
           },
           "409": {
             "description": "Idempotency key was already used with a different payload"
@@ -126046,6 +126136,7 @@
     },
     "/external-services/{id}": {
       "delete": {
+        "description": "A linked service is refused unless `unlink=true`, which removes its\nproject links in the same transaction as the service and needs\n`external_services:write` on every linked project.",
         "operationId": "delete_service",
         "parameters": [
           {
@@ -126057,6 +126148,15 @@
               "format": "int32",
               "type": "integer"
             }
+          },
+          {
+            "description": "Also unlink the service from every project it is linked to, in the\nsame transaction. Needs `external_services:write` on each of those\nprojects (what unlinking one requires). Without it a linked service\nis refused with 400.",
+            "in": "query",
+            "name": "unlink",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
           }
         ],
         "responses": {
@@ -126064,7 +126164,13 @@
             "description": "Service deleted successfully"
           },
           "400": {
-            "description": "Cannot delete: service is still linked to projects"
+            "description": "Cannot delete: service is still linked to projects (pass unlink=true)"
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "403": {
+            "description": "Insufficient permission to delete this service, or to unlink it from a linked project"
           },
           "404": {
             "description": "Service not found"
@@ -154298,22 +154404,22 @@
                 }
               }
             },
-            "description": "Project created successfully"
+            "description": "Project created successfully, with its variables, service links and any managed services it asked for"
           },
           "400": {
-            "description": "Invalid input"
+            "description": "Invalid input, including an invalid managed service or variable; nothing was created"
           },
           "403": {
-            "description": "Insufficient permissions, or the slug is reserved for host Docker access and only an instance admin may claim it (ADR 045)"
+            "description": "Insufficient permissions: `projects:create`, plus `environments:create` for variables, `external_services:write` for linked services and `external_services:create` for managed services; or the slug is reserved for host Docker access and only an instance admin may claim it (ADR 045)"
           },
           "409": {
-            "description": "Expected project slug is already in use"
+            "description": "Expected project slug, or a managed service name, is already in use"
           },
           "428": {
             "description": "The reserved slug requires a recently MFA-verified session; complete step-up verification and retry (ADR 045)"
           },
           "500": {
-            "description": "Internal server error"
+            "description": "Internal server error. A failure after the project was inserted removes it and every service the request created; the detail says if anything could not be removed"
           }
         },
         "security": [
@@ -154555,7 +154661,7 @@
             "description": "Project not found"
           },
           "409": {
-            "description": "Project still has CDN delivery bindings, or containers on a node that can't be reached right now; remove the bindings, or bring the node back or remove it, and retry"
+            "description": "Project still has CDN delivery bindings, containers on a node that can't be reached right now, or concurrent work that kept conflicting with the final delete (nothing was removed); remove the bindings, or bring the node back or remove it, and retry"
           },
           "500": {
             "description": "Internal server error"
@@ -154645,7 +154751,7 @@
             "description": "Project updated successfully"
           },
           "400": {
-            "description": "Invalid update, such as storage variable aliases, which are set on the service link"
+            "description": "Invalid update, such as storage variable aliases, which are set on the service link, or managed services, which are only created with a new project"
           },
           "401": {
             "description": "Unauthorized"
@@ -167384,6 +167490,134 @@
         "summary": "Change an edge rule",
         "tags": [
           "Edge Rules"
+        ]
+      }
+    },
+    "/projects/{project_id}/email-domains": {
+      "post": {
+        "description": "Creates the domain with the email provider and grants it to this project\nonly, so the project's deployments may send from it once it is verified.\nA domain already registered in Temps is refused with 409: an administrator\ngrants an existing domain to further projects. A project-scoped API key may\ncall this for its own project.",
+        "operationId": "create_project_email_domain",
+        "parameters": [
+          {
+            "description": "Project that may send from the new domain",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateProjectEmailDomainRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EmailDomainWithDnsResponse"
+                }
+              }
+            },
+            "description": "Domain registered and granted to the project"
+          },
+          "400": {
+            "description": "Invalid domain name, or no provider_id while zero or several active providers are configured"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions, a credential scoped to another project, or a cross-origin browser request"
+          },
+          "404": {
+            "description": "Project or provider not found"
+          },
+          "409": {
+            "description": "Domain already registered in Temps"
+          },
+          "500": {
+            "description": "Provider or database failure"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Register a new sender domain for this project",
+        "tags": [
+          "Email Domains"
+        ]
+      }
+    },
+    "/projects/{project_id}/email-domains/{domain_id}/verify": {
+      "post": {
+        "description": "Checks the domain's DNS records with its provider. A domain not granted to\nthis project answers 404. A project-scoped API key may call this for its\nown project. A domain on an SMTP relay, which cannot check DNS, answers\n403: only an administrator verifies it, after confirming its owner.",
+        "operationId": "verify_project_email_domain",
+        "parameters": [
+          {
+            "description": "Project the domain is granted to",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Email domain ID",
+            "in": "path",
+            "name": "domain_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EmailDomainWithDnsResponse"
+                }
+              }
+            },
+            "description": "Domain verification result with DNS records"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions, a credential scoped to another project, a cross-origin browser request, or a domain whose provider cannot check that the project controls it (an SMTP relay)"
+          },
+          "404": {
+            "description": "Domain not granted to this project"
+          },
+          "500": {
+            "description": "Provider or database failure"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Verify a sender domain granted to this project",
+        "tags": [
+          "Email Domains"
         ]
       }
     },
