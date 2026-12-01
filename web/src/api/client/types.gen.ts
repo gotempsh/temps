@@ -10361,9 +10361,10 @@ export type CreateProjectRequest = {
     main_branch?: string;
     /**
      * Managed services to create with the project and link to it, in one
-     * all-or-nothing request: if a service fails to start, or a variable or
-     * link cannot be written, the project and every service created for it
-     * are removed. Needs `external_services:create` and
+     * request: if a service fails to start, or a variable or link cannot be
+     * written, the project and every service created for it are removed. If
+     * a removal fails as well, the error names each project or service left
+     * behind, to delete before retrying. Needs `external_services:create` and
      * `external_services:write`. Standalone services on this server only;
      * create a cluster or a service on a worker node on its own and link it
      * with `storage_service_ids`. Only accepted on creation.

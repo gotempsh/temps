@@ -21054,7 +21054,7 @@
             "type": "string"
           },
           "managed_services": {
-            "description": "Managed services to create with the project and link to it, in one\nall-or-nothing request: if a service fails to start, or a variable or\nlink cannot be written, the project and every service created for it\nare removed. Needs `external_services:create` and\n`external_services:write`. Standalone services on this server only;\ncreate a cluster or a service on a worker node on its own and link it\nwith `storage_service_ids`. Only accepted on creation.",
+            "description": "Managed services to create with the project and link to it, in one\nrequest: if a service fails to start, or a variable or link cannot be\nwritten, the project and every service created for it are removed. If\na removal fails as well, the error names each project or service left\nbehind, to delete before retrying. Needs `external_services:create` and\n`external_services:write`. Standalone services on this server only;\ncreate a cluster or a service on a worker node on its own and link it\nwith `storage_service_ids`. Only accepted on creation.",
             "items": {
               "$ref": "#/components/schemas/CreateProjectManagedService"
             },
