@@ -55,12 +55,11 @@ struct Fixture {
     routes: Arc<CachedPeerTable>,
 }
 
-fn mock_db() -> Arc<DatabaseConnection> {
+fn mock_db(app_settings: temps_config::AppSettings) -> Arc<DatabaseConnection> {
     let now = chrono::Utc::now();
     let row = settings::Model {
         id: 1,
-        data: serde_json::to_value(temps_config::AppSettings::default())
-            .expect("settings serialize"),
+        data: serde_json::to_value(app_settings).expect("settings serialize"),
         created_at: now,
         updated_at: now,
     };
@@ -72,7 +71,11 @@ fn mock_db() -> Arc<DatabaseConnection> {
 }
 
 fn fixture_with(config: ProxyConfig) -> Fixture {
-    let db = mock_db();
+    fixture_with_settings(config, temps_config::AppSettings::default())
+}
+
+fn fixture_with_settings(config: ProxyConfig, app_settings: temps_config::AppSettings) -> Fixture {
+    let db = mock_db(app_settings);
     let server_config = temps_config::ServerConfig::new(
         "127.0.0.1:3000".to_string(),
         "postgresql://test@localhost/test".to_string(),
@@ -342,7 +345,7 @@ impl Fixture {
         self.lb.gate = Some(Arc::new(crate::handler::gate::ProxyGate::new(
             self.routes.clone(),
             Arc::new(temps_routes::gate::GateService::new(
-                mock_db(),
+                mock_db(temps_config::AppSettings::default()),
                 Arc::new(temps_core::EncryptionService::new_from_password(
                     "gate-test",
                 )),
@@ -1666,6 +1669,84 @@ async fn the_admin_gate_hands_a_denied_client_to_the_public_only_listener() {
     let reply = send(&lb, &get("/"), CLEAN_IP).await;
     reply.assert_forwarded("no_project");
     assert!(reply.ctx.public_surface_only);
+}
+
+// ── Unrouted application hosts ──────────────────────────────────────────────
+
+const APP_DOMAIN: &str = "apps.example.test";
+const CONSOLE_HOST: &str = "temps.apps.example.test";
+
+fn app_domain_fixture() -> Fixture {
+    fixture_with_settings(
+        ProxyConfig::default(),
+        temps_config::AppSettings {
+            external_url: Some(format!("https://{CONSOLE_HOST}")),
+            preview_domain: format!("*.{APP_DOMAIN}"),
+            ..temps_config::AppSettings::default()
+        },
+    )
+}
+
+/// A name under the application domain that routes to nothing is a 404, not
+/// the console, and without any admin gate configured.
+#[tokio::test]
+async fn an_unrouted_host_under_the_application_domain_is_a_404() {
+    let f = app_domain_fixture();
+    for host in ["gone.apps.example.test", "a.b.apps.example.test"] {
+        let reply = send(&f.lb, &get_on(host, "/"), CLEAN_IP).await;
+        reply.assert_answered("unrouted_application_host", "404");
+        assert!(
+            reply.head.contains("Cache-Control: no-store"),
+            "{}",
+            reply.head
+        );
+        assert!(!reply.ctx.public_surface_only);
+    }
+}
+
+/// First access by IP, the console's own host (even under the application
+/// domain), the domain's apex, the host containers use to reach Temps and
+/// any host outside the domain keep reaching the console.
+#[tokio::test]
+async fn hosts_that_are_not_application_hosts_still_reach_the_console() {
+    let f = app_domain_fixture();
+    for host in [
+        "203.0.113.10",
+        CONSOLE_HOST,
+        APP_DOMAIN,
+        "host.docker.internal",
+        "other.example.test",
+    ] {
+        send(&f.lb, &get_on(host, "/"), CLEAN_IP)
+            .await
+            .assert_forwarded("no_project");
+    }
+}
+
+/// Public ingest under `/api/_temps` works from any host, as it does through
+/// the admin gate.
+#[tokio::test]
+async fn public_ingest_paths_are_not_refused_on_an_unrouted_application_host() {
+    let f = app_domain_fixture();
+    send(
+        &f.lb,
+        &get_on("gone.apps.example.test", "/api/_temps/event"),
+        CLEAN_IP,
+    )
+    .await
+    .assert_forwarded("no_project");
+}
+
+/// A routed application host is forwarded to its application.
+#[tokio::test]
+async fn a_routed_host_under_the_application_domain_is_forwarded() {
+    let f = app_domain_fixture();
+    let host = "shop-production.apps.example.test";
+    f.routes
+        .insert_route_for_test(host, route_for(ENVIRONMENT, |_, _| {}));
+    send(&f.lb, &get_on(host, "/"), CLEAN_IP)
+        .await
+        .assert_forwarded("routed");
 }
 
 #[tokio::test]

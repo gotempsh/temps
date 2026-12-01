@@ -3018,6 +3018,29 @@ impl AppSettings {
             .to_ascii_lowercase();
         temps_core::route_policy::is_at_or_below(&host, &preview)
     }
+
+    /// True when `host` is a name under the application (preview) domain
+    /// that only an application could own: strictly below the domain, and
+    /// not the console, public ingress host or apex. Such a host that routes
+    /// to nothing must not fall through to the console.
+    ///
+    /// Bare IPs, the apex and hosts outside the domain are never application
+    /// hosts, so first access by IP and the setup wizard keep the console.
+    pub fn is_application_host(&self, host: &str) -> bool {
+        let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+        if host.is_empty() || host.starts_with("*.") || self.is_reserved_hostname(&host) {
+            return false;
+        }
+        let preview = self
+            .preview_domain
+            .trim()
+            .trim_start_matches("*.")
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        !preview.is_empty()
+            && host != preview
+            && temps_core::route_policy::is_at_or_below(&host, &preview)
+    }
 }
 
 #[cfg(test)]
@@ -3081,6 +3104,36 @@ mod platform_hostname_tests {
         let settings = settings("", Some("https://console.example.com"));
         assert!(settings.is_platform_hostname("console.example.com"));
         assert!(!settings.is_platform_hostname("other.example.com"));
+    }
+
+    #[test]
+    fn application_hosts_are_names_below_the_domain_the_platform_does_not_own() {
+        let mut settings = settings("*.apps.example.com", Some("https://temps.apps.example.com"));
+        settings.public_ingress_url = Some("https://hooks.apps.example.com".to_string());
+        for host in [
+            "shop-production.apps.example.com",
+            "Shop-Production.Apps.Example.Com.",
+            "a.b.apps.example.com",
+        ] {
+            assert!(settings.is_application_host(host), "{host}");
+        }
+        for host in [
+            // The console and public ingress hosts, even under the domain.
+            "temps.apps.example.com",
+            "hooks.apps.example.com",
+            // The apex, hosts elsewhere, addresses and wildcards.
+            "apps.example.com",
+            "shop.example.com",
+            "myapps.example.com",
+            "203.0.113.10",
+            "localhost",
+            "host.docker.internal",
+            "*.apps.example.com",
+            "",
+        ] {
+            assert!(!settings.is_application_host(host), "{host}");
+        }
+        assert!(!self::settings("", None).is_application_host("shop.example.com"));
     }
 }
 

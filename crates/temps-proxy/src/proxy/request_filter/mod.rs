@@ -44,7 +44,10 @@
 //!     headers for the request log, set the trusted forwarded headers.
 //! 13. ACME and the domain redirect again, static files, persisted assets,
 //!     stale chunks.
-//! 14. Admin gate (ADR-051), last: it only decides requests about to fall
+//! 14. A host under the application domain that routes to nothing: 404,
+//!     not the console. The console and public ingress hosts, the apex and
+//!     hosts outside the domain (bare IPs included) are not refused.
+//! 15. Admin gate (ADR-051), last: it only decides requests about to fall
 //!     through to the console.
 
 /// Runs one stage: anything but `Continue` ends the stages around it.
@@ -167,6 +170,8 @@ impl LoadBalancer {
         stage!(self.persisted_asset_stage(session, ctx));
 
         stage!(self.stale_chunk_stage(session, ctx));
+
+        stage!(self.unrouted_application_host_stage(session, ctx));
 
         self.admin_gate_stage(session, ctx).await
     }
