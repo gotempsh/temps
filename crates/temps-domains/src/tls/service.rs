@@ -9,10 +9,8 @@ use hickory_resolver::config::{
 use hickory_resolver::net::runtime::TokioRuntimeProvider;
 use hickory_resolver::Resolver;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use serde::Serialize;
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
-use temps_core::{AuditLogger, AuditOperation};
+use temps_core::AuditLogger;
 use temps_monitoring::alarm_service::{AlarmService, AlarmSeverity, AlarmType, FireAlarmRequest};
 use tracing::{error, info, warn};
 
@@ -23,61 +21,6 @@ use super::repository::CertificateRepository;
 
 /// Type alias for the Tokio-based DNS resolver
 type TokioResolver = Resolver<TokioRuntimeProvider>;
-
-#[derive(Debug, Serialize)]
-struct DnsAutomationAudit {
-    domain: String,
-    zone: String,
-    provider_id: i32,
-    provider_name: String,
-    outcome: String,
-    reason: Option<String>,
-    #[serde(serialize_with = "serialize_redacted_mutations")]
-    mutations: Vec<temps_core::DnsAutomationMutation>,
-}
-
-fn serialize_redacted_mutations<S>(
-    mutations: &[temps_core::DnsAutomationMutation],
-    serializer: S,
-) -> Result<S::Ok, S::Error>
-where
-    S: serde::Serializer,
-{
-    #[derive(Serialize)]
-    struct RedactedMutation<'a> {
-        record_type: &'a str,
-        name: &'a str,
-        value: &'static str,
-    }
-
-    mutations
-        .iter()
-        .map(|mutation| RedactedMutation {
-            record_type: &mutation.record_type,
-            name: &mutation.name,
-            value: "[REDACTED]",
-        })
-        .collect::<Vec<_>>()
-        .serialize(serializer)
-}
-
-impl AuditOperation for DnsAutomationAudit {
-    fn operation_type(&self) -> String {
-        "DNS_AUTOMATION_ACME_DNS01".to_string()
-    }
-    fn user_id(&self) -> Option<i32> {
-        None
-    }
-    fn ip_address(&self) -> Option<String> {
-        None
-    }
-    fn user_agent(&self) -> &str {
-        "temps-certificate-renewal-scheduler"
-    }
-    fn serialize(&self) -> temps_core::AuditResult<String> {
-        temps_core::serialize_audit_operation(self)
-    }
-}
 
 fn certificate_policy_due(
     expires_at: chrono::DateTime<Utc>,
@@ -142,7 +85,6 @@ pub struct TlsService {
     /// provider management is governed independently by API permissions.
     dns_automation_gate: Option<Arc<dyn temps_core::DnsAutomationGate>>,
     audit_logger: Option<Arc<dyn AuditLogger>>,
-    dns_propagation_delay: Duration,
 }
 
 impl TlsService {
@@ -183,7 +125,6 @@ impl TlsService {
             dns_provider_service: None,
             dns_automation_gate: None,
             audit_logger: None,
-            dns_propagation_delay: Duration::from_secs(30),
         })
     }
 
@@ -224,19 +165,6 @@ impl TlsService {
     pub fn with_audit_logger(mut self, audit_logger: Arc<dyn AuditLogger>) -> Self {
         self.audit_logger = Some(audit_logger);
         self
-    }
-
-    async fn audit_dns_automation(&self, audit: DnsAutomationAudit) {
-        let Some(logger) = &self.audit_logger else {
-            warn!(
-                "DNS automation audit logger is unavailable; outcome={}",
-                audit.outcome
-            );
-            return;
-        };
-        if let Err(error) = logger.create_audit_log(&audit).await {
-            error!("Failed to persist DNS automation audit event: {error}");
-        }
     }
 
     pub fn with_domain_service(mut self, domain_service: Arc<crate::DomainService>) -> Self {
@@ -929,19 +857,19 @@ impl TlsService {
         self.send_manual_renewal_notification(cert).await;
     }
 
-    /// Order-based DNS-01 auto-renewal, attempted only when a verified, `auto_manage`
-    /// DNS provider covers the certificate's base domain (see
-    /// `DnsProviderService::find_provider_for_domain`). Mirrors
-    /// `handle_http01_renewal_order_based`: `request_challenge` creates and persists a
-    /// fresh ACME order, the DNS provider auto-publishes the `_acme-challenge` TXT
-    /// record(s) (same helper the manual "Setup DNS" endpoint uses), then
-    /// `complete_challenge` accepts the challenge and finalizes. On any failure the
-    /// order is left in place for a manual "Verify & finalize" retry from the UI.
+    /// DNS-01 auto-renewal through the DNS provider whose verified,
+    /// `auto_manage` zone covers the certificate's domain
+    /// (`DomainService::renew_dns01_through_provider`): a fresh ACME order,
+    /// its `_acme-challenge` TXT record(s) published through the provider,
+    /// a wait until public resolvers see them, validation, then the records
+    /// removed again. The automation gate authorizes each unattended change.
     ///
-    /// Returns `true` once a DNS provider was found for this domain (success or
-    /// failure is recorded on `report` either way) so the caller does not also send
-    /// the manual-renewal notification. Returns `false` when no provider manages the
-    /// domain, so the caller falls back to that manual flow.
+    /// Returns `true` once the attempt ran (success or failure is recorded on
+    /// `report`) so the caller does not also send the manual-renewal
+    /// notification. Returns `false` when no provider can be used (none
+    /// covers the zone, the policy refused, the credentials are unusable):
+    /// the reason is on the domain's renewal timeline and the caller falls
+    /// back to the manual flow.
     async fn try_dns01_renewal_with_provider(
         &self,
         cert: &Certificate,
@@ -949,264 +877,34 @@ impl TlsService {
         dns_provider_service: &Arc<temps_dns::services::DnsProviderService>,
         report: &mut RenewalReport,
     ) -> bool {
-        let (provider, managed_domain) = match dns_provider_service
-            .find_provider_for_domain(&cert.domain)
-            .await
-        {
-            Ok(Some(found)) => found,
-            Ok(None) => return false,
-            Err(e) => {
-                warn!("Failed to look up DNS provider for {}: {}", cert.domain, e);
-                return false;
-            }
-        };
-
-        let authoritative_zone = managed_domain.domain;
-
-        info!(
-            "🔄 Auto-renewing DNS-01 certificate for {} via DNS provider {}",
-            cert.domain, provider.name
-        );
-
         let email = self.get_acme_email().await;
-
-        // Step 1: Persist a new ACME order while keeping any usable certificate active.
-        let challenge = match domain_service
-            .request_challenge_unreported(&cert.domain, &email, ChallengeType::Dns01)
-            .await
-        {
-            Ok(challenge) => challenge,
-            Err(e) => {
-                error!(
-                    "❌ Failed to initiate DNS-01 renewal for {}: {}",
-                    cert.domain, e
-                );
-                report.renewal_failed.push(RenewalFailure {
-                    domain: cert.domain.clone(),
-                    error: e.to_string(),
-                    verification_method: cert.verification_method.clone(),
-                });
-                self.send_renewal_failure_notification(
-                    &cert.domain,
-                    &e.to_string(),
-                    &cert.verification_method,
-                )
-                .await;
-                return true;
-            }
+        let automation = crate::Dns01Automation {
+            providers: dns_provider_service.as_ref(),
+            policy: crate::Dns01Policy::Unattended(self.dns_automation_gate.as_deref()),
+            audit: self.audit_logger.as_deref(),
+            report_telemetry: false,
         };
-
-        // A cached/valid authorization can yield a certificate immediately.
-        if challenge.status == "completed" {
-            info!("✅ Successfully renewed certificate for {}", cert.domain);
-            report.auto_renewed.push(cert.domain.clone());
-            report
-                .renewed_verification_methods
-                .push(cert.verification_method.clone());
-            return true;
-        }
-
-        if challenge.txt_records.is_empty() {
-            let error_msg = "ACME order did not return any DNS TXT records".to_string();
-            error!(
-                "❌ DNS-01 renewal for {} failed: {}",
-                cert.domain, error_msg
-            );
-            report.renewal_failed.push(RenewalFailure {
-                domain: cert.domain.clone(),
-                error: error_msg.clone(),
-                verification_method: cert.verification_method.clone(),
-            });
-            self.send_renewal_failure_notification(
-                &cert.domain,
-                &error_msg,
-                &cert.verification_method,
-            )
-            .await;
-            return true;
-        }
-
-        // Step 2: Auto-publish the TXT record(s) via the configured DNS provider (same
-        // helper used by the manual "Setup DNS" endpoint).
-        let dns_txt_records: Vec<(String, String)> = challenge
-            .txt_records
-            .iter()
-            .map(|record| (record.name.clone(), record.value.clone()))
-            .collect();
-
-        let mutations = dns_txt_records
-            .iter()
-            .map(|(name, value)| temps_core::DnsAutomationMutation {
-                record_type: "TXT".to_string(),
-                name: name.clone(),
-                value: value.clone(),
-            })
-            .collect::<Vec<_>>();
-        let authorization_request = temps_core::DnsAutomationRequest {
-            purpose: temps_core::DnsAutomationPurpose::AcmeDns01,
-            domain: cert.domain.clone(),
-            zone: authoritative_zone.clone(),
-            provider_id: provider.id,
-            provider_name: provider.name.clone(),
-            mutations: mutations.clone(),
-        };
-        let Some(gate) = &self.dns_automation_gate else {
-            self.audit_dns_automation(DnsAutomationAudit {
-                domain: cert.domain.clone(),
-                zone: authoritative_zone.clone(),
-                provider_id: provider.id,
-                provider_name: provider.name.clone(),
-                outcome: "denied".to_string(),
-                reason: Some("no automation gate is configured".to_string()),
-                mutations,
-            })
-            .await;
-            return false;
-        };
-        match crate::handlers::domain_handler::authorize_dns_automation_request(
-            gate.as_ref(),
-            &authorization_request,
-            provider.id,
-        )
-        .await
-        {
-            crate::handlers::domain_handler::DnsAutomationAuthorization::Allowed => {}
-            crate::handlers::domain_handler::DnsAutomationAuthorization::Denied(reason) => {
-                self.audit_dns_automation(DnsAutomationAudit {
-                    domain: cert.domain.clone(),
-                    zone: authoritative_zone.clone(),
-                    provider_id: provider.id,
-                    provider_name: provider.name.clone(),
-                    outcome: "denied".to_string(),
-                    reason: Some(reason.clone()),
-                    mutations: mutations.clone(),
-                })
-                .await;
-                info!(
-                    "Unattended DNS-01 renewal is not authorized for {} via provider {}: {}",
-                    cert.domain, provider.name, reason
-                );
-                return false;
-            }
-            crate::handlers::domain_handler::DnsAutomationAuthorization::AuthorizationError(
-                reason,
-            ) => {
-                self.audit_dns_automation(DnsAutomationAudit {
-                    domain: cert.domain.clone(),
-                    zone: authoritative_zone.clone(),
-                    provider_id: provider.id,
-                    provider_name: provider.name.clone(),
-                    outcome: "authorization_error".to_string(),
-                    reason: Some(reason.clone()),
-                    mutations: mutations.clone(),
-                })
-                .await;
-                warn!(
-                    "Failed to authorize unattended DNS-01 renewal for {} via provider {}: {}",
-                    cert.domain, provider.name, reason
-                );
-                return false;
-            }
-        }
-
-        // Provider construction decrypts credentials, so it must happen only
-        // after the unattended mutation policy has explicitly allowed this
-        // exact provider, zone, domain, and record batch.
-        let provider_instance = match dns_provider_service.create_provider_instance(&provider) {
-            Ok(instance) => instance,
-            Err(error) => {
-                warn!(
-                    "Failed to initialize DNS provider {} for {} after automation authorization: {}",
-                    provider.name, cert.domain, error
-                );
-                return false;
-            }
-        };
-        let (results, records_created) = crate::handlers::domain_handler::setup_dns_txt_records(
-            provider_instance.as_ref(),
-            &authoritative_zone,
-            &dns_txt_records,
-        )
-        .await;
-
-        if (records_created as usize) < dns_txt_records.len() {
-            let failed_detail = results
-                .iter()
-                .filter(|result| !result.success)
-                .map(|result| format!("{}: {}", result.name, result.message))
-                .collect::<Vec<_>>()
-                .join("; ");
-            let error_msg = format!(
-                "Failed to publish {} of {} DNS TXT record(s) via provider {}: {}",
-                dns_txt_records.len() - records_created as usize,
-                dns_txt_records.len(),
-                provider.name,
-                failed_detail
-            );
-            error!(
-                "❌ DNS-01 renewal for {} failed: {}",
-                cert.domain, error_msg
-            );
-            report.renewal_failed.push(RenewalFailure {
-                domain: cert.domain.clone(),
-                error: error_msg.clone(),
-                verification_method: cert.verification_method.clone(),
-            });
-            self.send_renewal_failure_notification(
-                &cert.domain,
-                &error_msg,
-                &cert.verification_method,
-            )
-            .await;
-            self.audit_dns_automation(DnsAutomationAudit {
-                domain: cert.domain.clone(),
-                zone: authoritative_zone.clone(),
-                provider_id: provider.id,
-                provider_name: provider.name.clone(),
-                outcome: "publish_failed".to_string(),
-                reason: Some(error_msg),
-                mutations: authorization_request.mutations.clone(),
-            })
-            .await;
-            return true;
-        }
-
-        self.audit_dns_automation(DnsAutomationAudit {
-            domain: cert.domain.clone(),
-            zone: authoritative_zone.clone(),
-            provider_id: provider.id,
-            provider_name: provider.name.clone(),
-            outcome: "published".to_string(),
-            reason: None,
-            mutations: authorization_request.mutations.clone(),
-        })
-        .await;
-
-        // Step 3: Give DNS a moment to propagate before asking Let's Encrypt to validate.
-        info!(
-            "Waiting for DNS propagation before validating DNS-01 challenge for {}...",
-            cert.domain
-        );
-        tokio::time::sleep(self.dns_propagation_delay).await;
-
-        // Step 4: Accept the challenge and finalize the persisted order.
         match domain_service
-            .complete_challenge_unreported(&cert.domain, &email)
+            .renew_dns01_through_provider(&cert.domain, &email, &automation)
             .await
         {
-            Ok(_renewed) => {
+            Ok(crate::Dns01Outcome::Issued) => {
                 info!("✅ Successfully renewed certificate for {}", cert.domain);
                 report.auto_renewed.push(cert.domain.clone());
                 report
                     .renewed_verification_methods
                     .push(cert.verification_method.clone());
+                true
+            }
+            Ok(crate::Dns01Outcome::Manual(reason)) => {
+                info!(
+                    "DNS-01 certificate for {} cannot renew through a DNS provider: {}",
+                    cert.domain, reason
+                );
+                false
             }
             Err(e) => {
-                // The order remains persisted (pending) and recoverable from the UI.
-                error!(
-                    "❌ Failed to complete DNS-01 renewal for {} (order left pending for manual retry): {}",
-                    cert.domain, e
-                );
+                error!("❌ DNS-01 renewal for {} failed: {}", cert.domain, e);
                 report.renewal_failed.push(RenewalFailure {
                     domain: cert.domain.clone(),
                     error: e.to_string(),
@@ -1218,10 +916,9 @@ impl TlsService {
                     &cert.verification_method,
                 )
                 .await;
+                true
             }
         }
-
-        true
     }
 
     async fn send_renewal_summary(&self, report: &RenewalReport) {
@@ -2004,29 +1701,6 @@ mod tests {
         assert!(renewal_telemetry_events(&report).is_empty());
     }
 
-    #[test]
-    fn dns_automation_audit_redacts_acme_values() {
-        let audit = DnsAutomationAudit {
-            domain: "example.com".to_string(),
-            zone: "example.com".to_string(),
-            provider_id: 7,
-            provider_name: "production-dns".to_string(),
-            outcome: "published".to_string(),
-            reason: None,
-            mutations: vec![temps_core::DnsAutomationMutation {
-                record_type: "TXT".to_string(),
-                name: "_acme-challenge.example.com".to_string(),
-                value: "super-secret-acme-token".to_string(),
-            }],
-        };
-
-        let serialized = AuditOperation::serialize(&audit).unwrap();
-
-        assert!(!serialized.contains("super-secret-acme-token"));
-        assert!(serialized.contains("[REDACTED]"));
-        assert!(serialized.contains("_acme-challenge.example.com"));
-    }
-
     #[derive(Default)]
     struct DenyingDnsAutomationGate {
         requests: Mutex<Vec<temps_core::DnsAutomationRequest>>,
@@ -2091,6 +1765,225 @@ mod tests {
         }
     }
 
+    /// Public resolvers stand-in: every published record is visible at once.
+    /// Records which names were awaited and with how many values.
+    #[derive(Default)]
+    struct VisibleAtOnce {
+        awaited: Mutex<Vec<(String, usize)>>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::Dns01PropagationCheck for VisibleAtOnce {
+        async fn wait_visible(&self, name: &str, values: &[String]) -> bool {
+            self.awaited
+                .lock()
+                .unwrap()
+                .push((name.to_string(), values.len()));
+            true
+        }
+    }
+
+    /// A database, the fake CA and the services a DNS-01 renewal needs.
+    struct DnsAutomationFixture {
+        _test_db: TestDatabase,
+        db: Arc<sea_orm::DatabaseConnection>,
+        repository: Arc<DefaultCertificateRepository>,
+        certificate_provider: Arc<DnsRenewalCertificateProvider>,
+        propagation: Arc<VisibleAtOnce>,
+        dns_provider_service: Arc<temps_dns::services::DnsProviderService>,
+        config_service: Arc<temps_config::ConfigService>,
+        config_dir: std::path::PathBuf,
+    }
+
+    impl DnsAutomationFixture {
+        async fn new(label: &str) -> Option<Self> {
+            use sea_orm::{ActiveModelTrait, ActiveValue::Set};
+            let test_db = match TestDatabase::with_migrations().await {
+                Ok(db) => db,
+                Err(error)
+                    if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+                {
+                    eprintln!("Docker unavailable; skipping DNS-01 automation test: {error}");
+                    return None;
+                }
+                Err(error) => panic!("failed to create test database: {error}"),
+            };
+            let db = test_db.db.clone();
+            let encryption = Arc::new(temps_core::EncryptionService::new_from_password(label));
+            let mut app_settings = temps_config::AppSettings::default();
+            app_settings.letsencrypt.email = Some("acme@example.com".to_string());
+            temps_entities::settings::ActiveModel {
+                id: Set(1),
+                data: Set(serde_json::to_value(app_settings).unwrap()),
+                ..Default::default()
+            }
+            .insert(db.as_ref())
+            .await
+            .expect("insert ACME settings");
+            let config_dir =
+                std::env::temp_dir().join(format!("temps-{label}-config-{}", uuid::Uuid::new_v4()));
+            let config_service = Arc::new(temps_config::ConfigService::new(
+                Arc::new(dns_renewal_test_server_config(config_dir.clone())),
+                db.clone(),
+            ));
+            Some(Self {
+                repository: Arc::new(DefaultCertificateRepository::new(
+                    db.clone(),
+                    encryption.clone(),
+                )),
+                certificate_provider: Arc::new(DnsRenewalCertificateProvider {
+                    completion_calls: AtomicUsize::new(0),
+                }),
+                propagation: Arc::new(VisibleAtOnce::default()),
+                dns_provider_service: Arc::new(temps_dns::services::DnsProviderService::new(
+                    db.clone(),
+                    encryption,
+                )),
+                config_service,
+                config_dir,
+                db,
+                _test_db: test_db,
+            })
+        }
+
+        fn domain_service(&self) -> crate::DomainService {
+            crate::DomainService::new(
+                self.db.clone(),
+                self.certificate_provider.clone(),
+                self.repository.clone(),
+                Arc::new(temps_core::EncryptionService::new_from_password("unused")),
+            )
+            .with_dns01_propagation(self.propagation.clone())
+        }
+
+        /// A Pebble DNS provider whose verified, auto-managed zone is `zone`.
+        async fn add_zone(&self, zone: &str, management_url: String) {
+            use sea_orm::{ActiveModelTrait, ActiveValue::Set};
+            use temps_dns::providers::{DnsProviderType, PebbleCredentials, ProviderCredentials};
+            use temps_dns::services::{AddManagedDomainRequest, CreateProviderRequest};
+            let provider = self
+                .dns_provider_service
+                .create(CreateProviderRequest {
+                    name: "example-dns".to_string(),
+                    provider_type: DnsProviderType::Pebble,
+                    credentials: ProviderCredentials::Pebble(PebbleCredentials { management_url }),
+                    description: None,
+                })
+                .await
+                .expect("create provider");
+            let managed = self
+                .dns_provider_service
+                .add_managed_domain(
+                    provider.id,
+                    AddManagedDomainRequest {
+                        domain: zone.to_string(),
+                        auto_manage: true,
+                        proxied_by_default: false,
+                        generated_hostname_mode: None,
+                        sync_generated_records: false,
+                    },
+                )
+                .await
+                .expect("add managed zone");
+            let mut managed: temps_entities::dns_managed_domains::ActiveModel = managed.into();
+            managed.verified = Set(true);
+            managed
+                .update(self.db.as_ref())
+                .await
+                .expect("verify managed zone");
+        }
+
+        /// The domain's DNS-01 certificate, about to expire.
+        async fn expiring_certificate(&self, domain_id: i32, domain: &str) {
+            self.repository
+                .save_certificate(Certificate {
+                    id: domain_id,
+                    domain: domain.to_string(),
+                    certificate_pem: "old-certificate".to_string(),
+                    private_key_pem: "old-private-key".to_string(),
+                    expiration_time: chrono::Utc::now() + chrono::Duration::days(14),
+                    last_renewed: None,
+                    is_wildcard: domain.starts_with("*."),
+                    verification_method: "dns-01".to_string(),
+                    status: CertificateStatus::Active,
+                })
+                .await
+                .expect("persist expiring DNS-01 certificate");
+        }
+    }
+
+    impl Drop for DnsAutomationFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.config_dir);
+        }
+    }
+
+    /// The policy slot as startup leaves it when no plugin claims it.
+    fn default_policy_slot() -> Arc<temps_core::DnsAutomationGateSlot> {
+        let slot = Arc::new(temps_core::DnsAutomationGateSlot::new());
+        assert!(slot.install_default());
+        slot
+    }
+
+    /// A Pebble challtestsrv management API that accepts every call.
+    async fn pebble_dns_server() -> wiremock::MockServer {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    /// `(path, host, value)` of every call the DNS server received, in order.
+    async fn pebble_calls(server: &wiremock::MockServer) -> Vec<(String, String, Option<String>)> {
+        server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|request| {
+                let body: serde_json::Value =
+                    serde_json::from_slice(&request.body).unwrap_or_default();
+                (
+                    request.url.path().to_string(),
+                    body["host"].as_str().unwrap_or_default().to_string(),
+                    body["value"].as_str().map(str::to_string),
+                )
+            })
+            .collect()
+    }
+
+    /// Both values of a wildcard order were published, then removed after
+    /// validation.
+    fn assert_published_then_removed(calls: &[(String, String, Option<String>)], host: &str) {
+        let published: Vec<_> = calls
+            .iter()
+            .filter(|(path, _, _)| path == "/set-txt")
+            .map(|(_, name, value)| (name.as_str(), value.as_deref()))
+            .collect();
+        assert_eq!(
+            published,
+            [
+                (host, Some("secret-acme-proof")),
+                (host, Some("secret-acme-proof-apex"))
+            ],
+            "{calls:?}"
+        );
+        let last_publish = calls
+            .iter()
+            .rposition(|(path, _, _)| path == "/set-txt")
+            .unwrap();
+        assert!(
+            calls[last_publish..]
+                .iter()
+                .any(|(path, name, _)| path == "/clear-txt" && name == host),
+            "the published records were not removed: {calls:?}"
+        );
+    }
+
     struct DnsRenewalCertificateProvider {
         completion_calls: AtomicUsize,
     }
@@ -2133,18 +2026,29 @@ mod tests {
             _email: &str,
         ) -> Result<ProvisioningResult, ProviderError> {
             assert_eq!(challenge, ChallengeType::Dns01);
+            // A wildcard order authorizes the wildcard and its apex: two
+            // values under one `_acme-challenge` name, as Let's Encrypt does.
+            let base = domain.trim_start_matches("*.");
+            let mut values = vec!["secret-acme-proof"];
+            if domain.starts_with("*.") {
+                values.push("secret-acme-proof-apex");
+            }
             Ok(ProvisioningResult::Challenge(ChallengeData {
                 challenge_type: ChallengeType::Dns01,
                 domain: domain.to_string(),
                 token: "order-token".to_string(),
                 key_authorization: "key-authorization".to_string(),
                 validation_url: Some("https://acme.test/challenge/1".to_string()),
-                dns_txt_records: vec![crate::tls::models::DnsTxtRecord {
-                    name: format!("_acme-challenge.{domain}"),
-                    value: "secret-acme-proof".to_string(),
-                    validation_url: "https://acme.test/challenge/1".to_string(),
-                }],
-                order_url: Some("https://acme.test/order/1".to_string()),
+                dns_txt_records: values
+                    .into_iter()
+                    .map(|value| crate::tls::models::DnsTxtRecord {
+                        name: format!("_acme-challenge.{base}"),
+                        value: value.to_string(),
+                        validation_url: "https://acme.test/challenge/1".to_string(),
+                    })
+                    .collect(),
+                // One order per domain, as a CA would issue.
+                order_url: Some(format!("https://acme.test/order/{domain}")),
             }))
         }
 
@@ -2278,7 +2182,12 @@ mod tests {
         let encryption = Arc::new(temps_core::EncryptionService::new_from_password(
             "dns-policy-ordering-test",
         ));
-        let repository = Arc::new(MockCertificateRepository::new());
+        // The DNS-01 flow reads back the order it created, so the repository
+        // must store it.
+        let repository = Arc::new(DefaultCertificateRepository::new(
+            db.clone(),
+            encryption.clone(),
+        ));
         let certificate_provider = Arc::new(DnsRenewalCertificateProvider {
             completion_calls: AtomicUsize::new(0),
         });
@@ -2605,13 +2514,15 @@ mod tests {
             Err(error) => panic!("failed to create test database: {error}"),
         };
         let dns_server = MockServer::start().await;
+        // Once for a stale value before publishing, once to remove the
+        // published record after validation.
         Mock::given(method("POST"))
             .and(path("/clear-txt"))
             .and(body_json(serde_json::json!({
                 "host": "_acme-challenge.app.example.com."
             })))
             .respond_with(ResponseTemplate::new(200))
-            .expect(1)
+            .expect(2)
             .mount(&dns_server)
             .await;
         Mock::given(method("POST"))
@@ -2636,12 +2547,15 @@ mod tests {
         let certificate_provider = Arc::new(DnsRenewalCertificateProvider {
             completion_calls: AtomicUsize::new(0),
         });
-        let domain_service = Arc::new(crate::DomainService::new(
-            db.clone(),
-            certificate_provider.clone(),
-            repository.clone(),
-            encryption.clone(),
-        ));
+        let domain_service = Arc::new(
+            crate::DomainService::new(
+                db.clone(),
+                certificate_provider.clone(),
+                repository.clone(),
+                encryption.clone(),
+            )
+            .with_dns01_propagation(Arc::new(VisibleAtOnce::default())),
+        );
         let domain = domain_service
             .create_domain("app.example.com", "dns-01")
             .await
@@ -2701,12 +2615,11 @@ mod tests {
             .expect("verify managed zone");
 
         let audit = Arc::new(RecordingAuditLogger::default());
-        let mut service = TlsService::new(repository, certificate_provider.clone())
+        let service = TlsService::new(repository, certificate_provider.clone())
             .unwrap()
             .with_config_service(config_service)
             .with_dns_automation_gate(Arc::new(AllowingDnsAutomationGate))
             .with_audit_logger(audit.clone());
-        service.dns_propagation_delay = tokio::time::Duration::ZERO;
         let certificate = Certificate {
             id: domain.id,
             domain: domain.domain,
@@ -2757,6 +2670,201 @@ mod tests {
         assert!(!operations[0].1.contains("secret-acme-proof"));
 
         let _ = std::fs::remove_dir_all(config_dir);
+    }
+
+    /// Regression: a wildcard DNS-01 certificate whose zone a DNS provider
+    /// manages was never renewed through it, because the production gate
+    /// slot (claimed by no plugin) denied every unattended change. The order
+    /// waited on the console for a person to click Auto-create.
+    #[tokio::test]
+    #[serial_test::serial(dns_renewal_db)]
+    async fn test_scheduled_wildcard_renewal_publishes_through_the_zone_provider() {
+        let Some(fixture) = DnsAutomationFixture::new("dns01-wildcard-renewal").await else {
+            return;
+        };
+        let dns_server = pebble_dns_server().await;
+        // Two labels above the wildcard: the lookup walks up to the zone.
+        fixture.add_zone("example.com", dns_server.uri()).await;
+        let domain_service = Arc::new(fixture.domain_service());
+        let domain = domain_service
+            .create_domain("*.preview.example.com", "dns-01")
+            .await
+            .expect("create wildcard domain");
+        fixture
+            .expiring_certificate(domain.id, "*.preview.example.com")
+            .await;
+        let audit = Arc::new(RecordingAuditLogger::default());
+        let service = TlsService::new(
+            fixture.repository.clone(),
+            fixture.certificate_provider.clone(),
+        )
+        .unwrap()
+        .with_config_service(fixture.config_service.clone())
+        .with_domain_service(domain_service.clone())
+        .with_dns_provider_service(fixture.dns_provider_service.clone())
+        // What startup leaves in the slot when no policy plugin claims it.
+        .with_dns_automation_gate(default_policy_slot())
+        .with_audit_logger(audit.clone());
+
+        std::env::set_var("TEMPS_ALLOW_PEBBLE_PROVIDER", "1");
+        let report = service.check_and_renew_certificates(30).await;
+        std::env::remove_var("TEMPS_ALLOW_PEBBLE_PROVIDER");
+        let report = report.expect("run scheduled certificate renewal");
+
+        assert_eq!(report.auto_renewed, vec!["*.preview.example.com"]);
+        assert!(report.manual_action_needed.is_empty(), "{report:?}");
+        assert!(report.renewal_failed.is_empty(), "{report:?}");
+        assert_eq!(
+            fixture
+                .certificate_provider
+                .completion_calls
+                .load(AtomicOrdering::SeqCst),
+            1
+        );
+        assert_published_then_removed(
+            &pebble_calls(&dns_server).await,
+            "_acme-challenge.preview.example.com.",
+        );
+        // Validation waited until both values were visible under one name.
+        assert_eq!(
+            *fixture.propagation.awaited.lock().unwrap(),
+            [("_acme-challenge.preview.example.com".to_string(), 2)]
+        );
+        let operations = audit.operations.lock().unwrap();
+        assert_eq!(operations.len(), 1);
+        assert!(operations[0].1.contains("\"outcome\":\"published\""));
+        assert!(operations[0].1.contains("\"zone\":\"example.com\""));
+        assert!(!operations[0].1.contains("secret-acme-proof"));
+    }
+
+    /// Without a provider for the zone the scheduler creates no order, falls
+    /// back to the manual notification, and says why on the domain's
+    /// renewal timeline.
+    #[tokio::test]
+    #[serial_test::serial(dns_renewal_db)]
+    async fn test_scheduled_dns01_renewal_without_a_zone_provider_records_why() {
+        let Some(fixture) = DnsAutomationFixture::new("dns01-no-provider").await else {
+            return;
+        };
+        let dns_server = pebble_dns_server().await;
+        // A provider for another zone must not be picked.
+        fixture.add_zone("example.org", dns_server.uri()).await;
+        let domain_service = Arc::new(fixture.domain_service());
+        let domain = domain_service
+            .create_domain("*.preview.example.com", "dns-01")
+            .await
+            .expect("create wildcard domain");
+        fixture
+            .expiring_certificate(domain.id, "*.preview.example.com")
+            .await;
+        let service = TlsService::new(
+            fixture.repository.clone(),
+            fixture.certificate_provider.clone(),
+        )
+        .unwrap()
+        .with_config_service(fixture.config_service.clone())
+        .with_domain_service(domain_service.clone())
+        .with_dns_provider_service(fixture.dns_provider_service.clone())
+        .with_dns_automation_gate(default_policy_slot());
+
+        let report = service
+            .check_and_renew_certificates(30)
+            .await
+            .expect("run scheduled certificate renewal");
+
+        assert!(report.auto_renewed.is_empty());
+        assert_eq!(report.manual_action_needed.len(), 1);
+        assert!(pebble_calls(&dns_server).await.is_empty());
+        assert!(fixture
+            .repository
+            .find_acme_order_by_domain(domain.id)
+            .await
+            .expect("query order")
+            .is_none());
+        let (attempts, _) = domain_service
+            .list_renewal_attempts(domain.id, 1, 20)
+            .await
+            .expect("list renewal attempts");
+        let attempt = attempts
+            .iter()
+            .find(|attempt| attempt.stage == "dns_automation")
+            .expect("the fallback reason is recorded");
+        assert_eq!(attempt.outcome, "manual");
+        assert_eq!(attempt.error_type.as_deref(), Some("no_dns_provider"));
+        let error = attempt.error.as_deref().unwrap_or_default();
+        assert!(error.contains("*.preview.example.com"), "{error}");
+        assert!(error.contains("automatic DNS"), "{error}");
+    }
+
+    /// First issuance and the console's renew create the order in the
+    /// request; Temps then completes that order through the zone's provider
+    /// instead of leaving it for Auto-create.
+    #[tokio::test]
+    #[serial_test::serial(dns_renewal_db)]
+    async fn test_console_dns01_order_completes_through_the_zone_provider() {
+        let Some(fixture) = DnsAutomationFixture::new("dns01-console-order").await else {
+            return;
+        };
+        let dns_server = pebble_dns_server().await;
+        fixture.add_zone("example.com", dns_server.uri()).await;
+        let audit = Arc::new(RecordingAuditLogger::default());
+        let gate = default_policy_slot();
+        let domain_service = fixture.domain_service();
+        let domain = domain_service
+            .create_domain("*.preview.example.com", "dns-01")
+            .await
+            .expect("create wildcard domain");
+        let challenge = domain_service
+            .request_challenge("*.preview.example.com", "acme@example.com")
+            .await
+            .expect("create the order, as the console does");
+        assert_eq!(challenge.status, "pending");
+        let automation = crate::Dns01Automation {
+            providers: fixture.dns_provider_service.as_ref(),
+            policy: crate::Dns01Policy::Unattended(Some(gate.as_ref())),
+            audit: Some(audit.as_ref()),
+            report_telemetry: false,
+        };
+
+        std::env::set_var("TEMPS_ALLOW_PEBBLE_PROVIDER", "1");
+        // A task started for an order that was replaced since leaves the
+        // domain's current order alone.
+        let stale = domain_service
+            .complete_dns01_order_through_provider(
+                domain.id,
+                "token-of-a-replaced-order",
+                "acme@example.com",
+                &automation,
+            )
+            .await;
+        let outcome = domain_service
+            .complete_dns01_order_through_provider(
+                domain.id,
+                &challenge.token,
+                "acme@example.com",
+                &automation,
+            )
+            .await;
+        std::env::remove_var("TEMPS_ALLOW_PEBBLE_PROVIDER");
+
+        let stale = stale.expect_err("another order's task must not publish");
+        assert!(stale.to_string().contains("replaced"), "{stale}");
+
+        assert_eq!(
+            outcome.expect("complete the order"),
+            crate::Dns01Outcome::Issued
+        );
+        assert_published_then_removed(
+            &pebble_calls(&dns_server).await,
+            "_acme-challenge.preview.example.com.",
+        );
+        let renewed = domain_service
+            .get_domain("*.preview.example.com")
+            .await
+            .expect("read domain")
+            .expect("domain exists");
+        assert_eq!(renewed.status, "active");
+        assert_eq!(audit.operations.lock().unwrap().len(), 1);
     }
     use crate::tls::errors::ProviderError;
     use crate::tls::models::{

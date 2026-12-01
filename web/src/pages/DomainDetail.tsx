@@ -100,6 +100,12 @@ import {
 } from '@tanstack/react-query'
 import { formatDistanceToNowStrict } from 'date-fns'
 import {
+  renewalAttemptOutcomeLabel,
+  renewalAttemptOutcomeVariant,
+  renewalAttemptStageLabel,
+  renewalAttemptTone,
+} from '@/lib/renewal-attempts'
+import {
   AlertTriangle,
   ArrowLeft,
   ArrowRightLeft,
@@ -1756,6 +1762,17 @@ function DnsAutoProvision({
 
 const RENEWAL_ATTEMPTS_PAGE_SIZE = 10
 
+function RenewalAttemptIcon({ outcome }: { outcome: string }) {
+  switch (renewalAttemptTone(outcome)) {
+    case 'success':
+      return <CheckCircle className="size-4 text-green-600 mt-0.5 shrink-0" />
+    case 'manual':
+      return <Info className="size-4 text-muted-foreground mt-0.5 shrink-0" />
+    default:
+      return <XCircle className="size-4 text-destructive mt-0.5 shrink-0" />
+  }
+}
+
 function RenewalAttemptsTimeline({ domainName }: { domainName: string }) {
   const [page, setPage] = useState(1)
 
@@ -1802,18 +1819,18 @@ function RenewalAttemptsTimeline({ domainName }: { domainName: string }) {
                 key={attempt.id}
                 className="flex items-start gap-3 px-4 py-3"
               >
-                {attempt.outcome === 'success' ? (
-                  <CheckCircle className="size-4 text-green-600 mt-0.5 shrink-0" />
-                ) : (
-                  <XCircle className="size-4 text-destructive mt-0.5 shrink-0" />
-                )}
+                <RenewalAttemptIcon outcome={attempt.outcome} />
                 <div className="flex-1 min-w-0 space-y-0.5">
                   <div className="flex items-center gap-2 flex-wrap">
                     <span className="text-sm font-medium">
-                      {attempt.stage === 'request_challenge'
-                        ? 'Order creation'
-                        : 'Challenge completion'}
+                      {renewalAttemptStageLabel(attempt.stage)}
                     </span>
+                    <Badge
+                      variant={renewalAttemptOutcomeVariant(attempt.outcome)}
+                      className="text-xs"
+                    >
+                      {renewalAttemptOutcomeLabel(attempt.outcome)}
+                    </Badge>
                     <Badge variant="outline" className="text-xs">
                       {attempt.verification_method}
                     </Badge>
@@ -1827,7 +1844,13 @@ function RenewalAttemptsTimeline({ domainName }: { domainName: string }) {
                     )}
                   </div>
                   {attempt.error && (
-                    <p className="text-xs text-destructive break-words">
+                    <p
+                      className={
+                        renewalAttemptTone(attempt.outcome) === 'manual'
+                          ? 'text-xs text-muted-foreground break-words'
+                          : 'text-xs text-destructive break-words'
+                      }
+                    >
                       {attempt.error}
                     </p>
                   )}

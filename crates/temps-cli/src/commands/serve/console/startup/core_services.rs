@@ -109,8 +109,10 @@ pub(super) async fn register_core_services(
     );
     service_context.register_service(sensitive_action_authorizer);
     // Background DNS mutation is fail-closed until an optional policy plugin
-    // claims this slot. DomainsPlugin captures the slot before later plugins
-    // register, so the indirection must exist before plugin initialization.
+    // claims this slot, or `initialize_plugins` installs the zone opt-in
+    // default once no plugin did. DomainsPlugin captures the slot before later
+    // plugins register, so the indirection must exist before plugin
+    // initialization.
     let dns_automation_gate_slot = Arc::new(temps_core::DnsAutomationGateSlot::new());
     service_context.register_service(dns_automation_gate_slot);
     // Pre-registered before any plugin runs so ProxyPlugin uses this exact
