@@ -41,7 +41,13 @@ pub const MAX_DATA_OPERATIONS: usize = 2;
 /// Upper bound of one backup or restore; the control plane waits as long.
 pub const DATA_OPERATION_DEADLINE: Duration = Duration::from_secs(6 * 3600);
 
-pub(crate) static DATA_OPERATIONS: Semaphore = Semaphore::const_new(MAX_DATA_OPERATIONS);
+pub(crate) static DATA_OPERATIONS: Semaphore = Semaphore::const_new(DATA_OPERATION_SLOTS);
+
+/// The slots of [`DATA_OPERATIONS`]. Unit tests run as threads of one
+/// process and share it, so with the node's limit two handler tests running
+/// at once would refuse a third with 429; they get room for all of them.
+/// The limit itself is tested with a semaphore of its own (see `admit`).
+const DATA_OPERATION_SLOTS: usize = if cfg!(test) { 64 } else { MAX_DATA_OPERATIONS };
 
 /// A slot among the node's [`MAX_DATA_OPERATIONS`], or `None` when every
 /// slot is taken and the request is refused as [`busy`].
