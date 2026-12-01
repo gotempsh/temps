@@ -124,12 +124,14 @@ with `sudo -n`.
      -e POSTGRES_USER=temps -e POSTGRES_PASSWORD="$pw" -e POSTGRES_DB=temps \
      -p 127.0.0.1:5432:5432 -v temps-db-data:/home/postgres/pgdata/data \
      timescale/timescaledb-ha:pg18 >/dev/null
-   printf 'TEMPS_DATABASE_URL="postgresql://temps:%s@127.0.0.1:5432/temps?sslmode=disable"\n' "$pw" \
-     > /etc/temps/temps.env
+   # The password is filled in here on the server and only ever lands in this file.
+   printf 'TEMPS_DATABASE_URL="%s://%s:%s@127.0.0.1:%s/temps?sslmode=disable"\n' \
+     postgresql temps "$pw" 5432 > /etc/temps/temps.env
    chmod 600 /etc/temps/temps.env
    ```
 
-   If 5432 is taken, use the first free port from 5433 to 5452 in both places.
+   If 5432 is taken, use the first free port from 5433 to 5452 in both places
+   (the `-p` mapping and the last `printf` argument).
    When reusing an existing `temps-timescaledb` with no `/etc/temps/temps.env`,
    write the file from the container's `POSTGRES_PASSWORD`
    (`docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}'`) and its
@@ -185,7 +187,7 @@ with `sudo -n`.
 The console is `https://console.<domain>` and apps are reachable at
 `https://<app>.<domain>`. Connect this computer with `login` as in
 [Connect the AI client](#connect-the-ai-client), using `--context production`.
-The admin password is in `/root/.temps/admin-password` on the server: tell the
+The server keeps the admin password in `/root/.temps/admin-password`: tell the
 user to read it there (`ssh <destination> cat /root/.temps/admin-password`).
 Never read, print or copy it, the database password or an API key, and never
 stop, replace or delete a service that already runs on the server without the
