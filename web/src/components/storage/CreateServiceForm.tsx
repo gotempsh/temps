@@ -204,7 +204,14 @@ export function CreateServiceForm({
   const [isAdvancedOpen, setIsAdvancedOpen] = useState(false)
   // Where the database runs. Without it a control plane that runs no
   // workloads has nowhere to put it, and the create is rejected.
-  const { placement, workers, choose } = useServicePlacement()
+  const {
+    placement,
+    workers,
+    workersLoad,
+    retryWorkers,
+    retryingWorkers,
+    choose,
+  } = useServicePlacement()
 
   // Fetch parameters for the selected service type
   const { data: parametersResponse, isLoading: isLoadingParameters } = useQuery(
@@ -528,6 +535,9 @@ export function CreateServiceForm({
         <ServicePlacementField
           placement={placement}
           workers={workers}
+          workersLoad={workersLoad}
+          onRetryWorkers={retryWorkers}
+          retryingWorkers={retryingWorkers}
           onChange={choose}
           disabled={createServiceMut.isPending}
         />

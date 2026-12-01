@@ -3,6 +3,7 @@
 
 import type { NodeInfoResponse } from '@/api/client/types.gen'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
+import { Button } from '@/components/ui/button'
 import { Label } from '@/components/ui/label'
 import {
   Select,
@@ -11,16 +12,23 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select'
+import { Skeleton } from '@/components/ui/skeleton'
 import {
   CONTROL_PLANE_PLACEMENT,
+  placementFieldView,
   type StandalonePlacement,
+  type WorkerListLoad,
 } from '@/lib/service-placement'
-import { Server } from 'lucide-react'
+import { Loader2, Server } from 'lucide-react'
 import { Link } from 'react-router'
 
 interface ServicePlacementFieldProps {
   placement: StandalonePlacement
   workers: readonly NodeInfoResponse[]
+  /** Where the worker list stands; "no machine" is only said once it loaded. */
+  workersLoad: WorkerListLoad
+  onRetryWorkers: () => void
+  retryingWorkers: boolean
   onChange: (value: string) => void
   disabled?: boolean
 }
@@ -33,10 +41,48 @@ interface ServicePlacementFieldProps {
 export function ServicePlacementField({
   placement,
   workers,
+  workersLoad,
+  onRetryWorkers,
+  retryingWorkers,
   onChange,
   disabled,
 }: ServicePlacementFieldProps) {
-  if (placement.noTarget) {
+  const view = placementFieldView(placement, workers.length, workersLoad)
+  if (view === 'hidden') return null
+  if (view === 'loading') {
+    return (
+      <div className="space-y-2">
+        <Skeleton className="h-4 w-16" />
+        <Skeleton className="h-9 w-full" />
+      </div>
+    )
+  }
+  if (view === 'load-error') {
+    return (
+      <Alert variant="destructive">
+        <AlertTitle>Could not load the worker nodes</AlertTitle>
+        <AlertDescription className="space-y-2">
+          <p>
+            This control plane runs no services itself, so the database needs a
+            worker node.
+          </p>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={onRetryWorkers}
+            disabled={retryingWorkers}
+          >
+            {retryingWorkers && (
+              <Loader2 className="mr-2 h-3 w-3 animate-spin" />
+            )}
+            Retry
+          </Button>
+        </AlertDescription>
+      </Alert>
+    )
+  }
+  if (view === 'no-target') {
     return (
       <Alert variant="destructive">
         <AlertTitle>No machine can run this database</AlertTitle>
@@ -51,8 +97,6 @@ export function ServicePlacementField({
       </Alert>
     )
   }
-  if (placement.offerControlPlane && workers.length === 0) return null
-
   return (
     <div className="space-y-2">
       <Label htmlFor="service-placement">Runs on</Label>

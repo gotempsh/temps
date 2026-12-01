@@ -4,7 +4,10 @@
 import { adminListNodesOptions } from '@/api/client/@tanstack/react-query.gen'
 import type { NodeInfoResponse } from '@/api/client/types.gen'
 import { useNodeCapability } from '@/hooks/useNodeCapability'
-import { standalonePlacement } from '@/lib/service-placement'
+import {
+  standalonePlacement,
+  type WorkerListLoad,
+} from '@/lib/service-placement'
 import { useQuery } from '@tanstack/react-query'
 import { useMemo, useState } from 'react'
 
@@ -24,10 +27,11 @@ export function activeWorkers(
  */
 export function useServicePlacement() {
   const [chosen, setChosen] = useState<string | null>(null)
-  const { data: nodesResponse } = useQuery({
+  const nodes = useQuery({
     ...adminListNodesOptions(),
     retry: false,
   })
+  const nodesResponse = nodes.data
   const workers = useMemo(
     () => activeWorkers(nodesResponse?.nodes),
     [nodesResponse]
@@ -42,5 +46,18 @@ export function useServicePlacement() {
       ),
     [chosen, capability.data?.local_workloads, workers]
   )
-  return { placement, workers, choose: setChosen }
+  // A list already loaded stays usable while a refetch fails.
+  const workersLoad: WorkerListLoad = nodesResponse
+    ? 'loaded'
+    : nodes.isError
+      ? 'error'
+      : 'pending'
+  return {
+    placement,
+    workers,
+    workersLoad,
+    retryWorkers: () => void nodes.refetch(),
+    retryingWorkers: nodes.isFetching,
+    choose: setChosen,
+  }
 }
