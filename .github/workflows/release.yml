@@ -125,6 +125,14 @@ jobs:
           REF_TYPE: ${{ github.ref_type }}
         run: .github/scripts/validate-release-ref.sh "$DRY_RUN" "$REF_TYPE" "$REF_NAME"
 
+      # docs/release-notes/<tag>.md is published with the release. Refuse a
+      # tag whose notes are still a draft here, before anything is built.
+      - name: Refuse release notes still marked as a draft
+        if: github.ref_type == 'tag'
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: .github/scripts/release-notes-intro.sh "$RELEASE_TAG" >/dev/null
+
       # A libraries-only release reserves a server beta number: a server tag and
       # a libraries tag of the same version would publish the SDKs twice under it.
       - name: Refuse a release number another release already took
@@ -1166,6 +1174,9 @@ jobs:
           DRY_RUN: ${{ inputs.dry_run }}
         run: |
           {
+            # The hand-written introduction (upgrade path, support policy,
+            # feature maturity), when docs/release-notes/ has one for this tag.
+            .github/scripts/release-notes-intro.sh "$RELEASE_TAG"
             echo "## Changes"
             echo ""
             if grep -q '^- ' release/release-section.md; then

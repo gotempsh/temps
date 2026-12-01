@@ -69,6 +69,11 @@ echo -e "${GREEN}Creating release for version v${VERSION}${NC}"
 # A libraries-only release may have reserved this number, or a later one.
 python3 scripts/sdk_release.py check-release-tag --tag "v${VERSION}" || exit 1
 
+# docs/release-notes/ can hold hand-written notes for this release, published
+# above the generated changelog. release.yml refuses a tag whose notes are
+# still marked as a draft, so stop here instead of after the tag exists.
+.github/scripts/release-notes-intro.sh "v${VERSION}" >/dev/null || exit 1
+
 # Check if we're on main branch
 CURRENT_BRANCH=$(git rev-parse --abbrev-ref HEAD)
 if [ "$CURRENT_BRANCH" != "main" ]; then
