@@ -120,6 +120,24 @@ pub enum MicrosandboxUnavailable {
     UnsupportedBuild { target: String },
 }
 
+impl MicrosandboxUnavailable {
+    /// Whether this host was set up for microsandbox and the runtime has
+    /// since become unusable, as opposed to never having been set up. A
+    /// runtime left at an older version by a Temps upgrade is the common
+    /// case: the backend is not registered, so sandboxes created on it cannot
+    /// be reached until `temps microsandbox setup` runs again. Startup reports
+    /// this as a warning; a host that never used microsandbox stays quiet.
+    pub fn was_set_up(&self) -> bool {
+        match self {
+            Self::RuntimeVersionMismatch { .. } | Self::InvalidConfiguration { .. } => true,
+            Self::UnsupportedPlatform { .. }
+            | Self::HypervisorUnavailable { .. }
+            | Self::RuntimeNotInstalled { .. }
+            | Self::UnsupportedBuild { .. } => false,
+        }
+    }
+}
+
 impl From<MicrosandboxUnavailable> for AgentError {
     fn from(error: MicrosandboxUnavailable) -> Self {
         AgentError::SandboxProviderUnavailable {
@@ -424,6 +442,40 @@ pub fn host_data_dir() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_runtime_that_was_installed_counts_as_set_up() {
+        let mismatch = MicrosandboxUnavailable::RuntimeVersionMismatch {
+            msb_path: "/data/microsandbox/bin/msb".into(),
+            installed: "v0.7.7".into(),
+            expected: MICROSANDBOX_VERSION.into(),
+        };
+        assert!(mismatch.was_set_up());
+        assert!(MicrosandboxUnavailable::InvalidConfiguration {
+            home: "/data/microsandbox".into(),
+            detail: "bad json".into(),
+        }
+        .was_set_up());
+        for never in [
+            MicrosandboxUnavailable::RuntimeNotInstalled {
+                home: "/data/microsandbox".into(),
+                version: MICROSANDBOX_VERSION.into(),
+                detail: "msb not found".into(),
+            },
+            MicrosandboxUnavailable::HypervisorUnavailable {
+                detail: "no /dev/kvm".into(),
+            },
+            MicrosandboxUnavailable::UnsupportedPlatform {
+                os: "windows".into(),
+                arch: "x86_64".into(),
+            },
+            MicrosandboxUnavailable::UnsupportedBuild {
+                target: "musl".into(),
+            },
+        ] {
+            assert!(!never.was_set_up(), "{never}");
+        }
+    }
 
     #[test]
     fn host_classification_covers_every_platform_branch() {
