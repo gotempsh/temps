@@ -1704,6 +1704,37 @@ async fn an_unrouted_host_under_the_application_domain_is_a_404() {
     }
 }
 
+/// The unrouted-application-host stage answers before the admin gate: with
+/// a gate that would hand this client to the public-only listener, an
+/// unrouted host under the application domain is still a 404, and a host
+/// outside it still meets the gate.
+#[tokio::test]
+async fn an_unrouted_application_host_is_refused_before_the_admin_gate() {
+    let f = fixture_with_settings(
+        ProxyConfig {
+            console_ingress_address: Some("127.0.0.1:1".to_string()),
+            ..ProxyConfig::default()
+        },
+        temps_config::AppSettings {
+            external_url: Some(format!("https://{CONSOLE_HOST}")),
+            preview_domain: format!("*.{APP_DOMAIN}"),
+            ..temps_config::AppSettings::default()
+        },
+    );
+    let lb = admin_gated(f.lb);
+
+    let refused = send(&lb, &get_on("gone.apps.example.test", "/"), CLEAN_IP).await;
+    refused.assert_answered("unrouted_application_host", "404");
+    assert!(!refused.ctx.public_surface_only);
+
+    let gated = send(&lb, &get_on("other.example.test", "/"), CLEAN_IP).await;
+    gated.assert_forwarded("no_project");
+    assert!(
+        gated.ctx.public_surface_only,
+        "a host outside the application domain still meets the admin gate"
+    );
+}
+
 /// First access by IP, the console's own host (even under the application
 /// domain), the domain's apex, the host containers use to reach Temps and
 /// any host outside the domain keep reaching the console.
