@@ -1228,24 +1228,7 @@ impl WorkflowPlanner {
         // The control-plane API listens on a real interface, so the private
         // address is the right substitution here (unlike managed services).
         if let Some(private_address) = private_address.as_deref() {
-            if let Some(api_url) = remote_vars.get("TEMPS_API_URL").cloned() {
-                if api_url.contains("localhost") || api_url.contains("127.0.0.1") {
-                    let rewritten = api_url
-                        .replace("localhost", private_address)
-                        .replace("127.0.0.1", private_address);
-                    remote_vars.insert("TEMPS_API_URL".to_string(), rewritten);
-
-                    // OTEL endpoint is derived from TEMPS_API_URL.
-                    if let Some(otel_url) = remote_vars.get("OTEL_EXPORTER_OTLP_ENDPOINT").cloned()
-                    {
-                        let rewritten_otel = otel_url
-                            .replace("localhost", private_address)
-                            .replace("127.0.0.1", private_address);
-                        remote_vars
-                            .insert("OTEL_EXPORTER_OTLP_ENDPOINT".to_string(), rewritten_otel);
-                    }
-                }
-            }
+            rewrite_control_plane_addresses_for_worker(&mut remote_vars, private_address);
         } else {
             debug!(
                 project_id = project.id,
@@ -3078,9 +3061,107 @@ fn image_ref_release(image_ref: &str) -> Option<String> {
     None
 }
 
+/// Host names that reach the control plane only from its own machine: on a
+/// worker they name the worker itself. `host.docker.internal` is what a
+/// deployment on the control plane uses when no external URL is reachable.
+const CONTROL_PLANE_LOCAL_HOSTS: [&str; 3] = ["host.docker.internal", "localhost", "127.0.0.1"];
+
+/// Point the control-plane addresses a deployment received at
+/// `private_address` for a replica running on a worker node.
+///
+/// `TEMPS_API_URL` and the OTLP endpoint derived from it are rewritten when
+/// the API URL names the control plane by a local-only host. The server-side
+/// `SENTRY_DSN` is rewritten when it uses the container-host name, which is
+/// only chosen when no reachable external URL exists. Reachable public URLs
+/// are left as they are.
+fn rewrite_control_plane_addresses_for_worker(
+    variables: &mut std::collections::HashMap<String, String>,
+    private_address: &str,
+) {
+    let to_private = |value: &str| {
+        CONTROL_PLANE_LOCAL_HOSTS
+            .iter()
+            .fold(value.to_string(), |value, host| {
+                value.replace(host, private_address)
+            })
+    };
+    let names_local_host = |value: &str| {
+        CONTROL_PLANE_LOCAL_HOSTS
+            .iter()
+            .any(|host| value.contains(host))
+    };
+
+    if let Some(api_url) = variables.get("TEMPS_API_URL").cloned() {
+        if names_local_host(&api_url) {
+            variables.insert("TEMPS_API_URL".to_string(), to_private(&api_url));
+            // The OTLP endpoint is derived from TEMPS_API_URL.
+            if let Some(otel_url) = variables.get("OTEL_EXPORTER_OTLP_ENDPOINT").cloned() {
+                variables.insert(
+                    "OTEL_EXPORTER_OTLP_ENDPOINT".to_string(),
+                    to_private(&otel_url),
+                );
+            }
+        }
+    }
+    if let Some(dsn) = variables.get("SENTRY_DSN").cloned() {
+        if dsn.contains("host.docker.internal") {
+            variables.insert("SENTRY_DSN".to_string(), to_private(&dsn));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A replica on a worker reaches the control plane through its private
+    /// address, also when the deployment got the container-host name because
+    /// no external URL is reachable; a reachable public URL is left alone.
+    #[test]
+    fn worker_replicas_reach_the_control_plane_through_its_private_address() {
+        let mut variables = std::collections::HashMap::from([
+            (
+                "TEMPS_API_URL".to_string(),
+                "http://host.docker.internal:8080/api".to_string(),
+            ),
+            (
+                "OTEL_EXPORTER_OTLP_ENDPOINT".to_string(),
+                "http://host.docker.internal:8080/api/otel".to_string(),
+            ),
+            (
+                "SENTRY_DSN".to_string(),
+                "http://key@host.docker.internal:8080/7".to_string(),
+            ),
+        ]);
+        rewrite_control_plane_addresses_for_worker(&mut variables, "10.0.0.2");
+        assert_eq!(variables["TEMPS_API_URL"], "http://10.0.0.2:8080/api");
+        assert_eq!(
+            variables["OTEL_EXPORTER_OTLP_ENDPOINT"],
+            "http://10.0.0.2:8080/api/otel"
+        );
+        assert_eq!(variables["SENTRY_DSN"], "http://key@10.0.0.2:8080/7");
+
+        let mut loopback = std::collections::HashMap::from([(
+            "TEMPS_API_URL".to_string(),
+            "http://localhost:8080/api".to_string(),
+        )]);
+        rewrite_control_plane_addresses_for_worker(&mut loopback, "10.0.0.2");
+        assert_eq!(loopback["TEMPS_API_URL"], "http://10.0.0.2:8080/api");
+
+        let mut public = std::collections::HashMap::from([
+            (
+                "TEMPS_API_URL".to_string(),
+                "https://temps.example.test/api".to_string(),
+            ),
+            (
+                "SENTRY_DSN".to_string(),
+                "https://key@temps.example.test/7".to_string(),
+            ),
+        ]);
+        let before = public.clone();
+        rewrite_control_plane_addresses_for_worker(&mut public, "10.0.0.2");
+        assert_eq!(public, before);
+    }
     use chrono::Utc;
     use sea_orm::Set;
 

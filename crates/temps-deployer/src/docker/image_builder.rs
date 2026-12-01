@@ -602,6 +602,7 @@ impl ImageBuilder for DockerRuntime {
             buildargs: Some(build_args),
             cachefrom: Some(request.cache_from.clone()),
             labels: Some(labels),
+            extrahosts: Some(BUILD_EXTRA_HOSTS.to_string()),
             networkmode: if self.use_buildkit {
                 // BuildKit only supports "default", "host", or "none"
                 Some("host".to_string())
@@ -843,6 +844,7 @@ impl ImageBuilder for DockerRuntime {
             buildargs: Some(build_args),
             cachefrom: Some(request.cache_from.clone()),
             labels: Some(labels),
+            extrahosts: Some(BUILD_EXTRA_HOSTS.to_string()),
             networkmode: if self.use_buildkit {
                 // BuildKit only supports "default", "host", or "none"
                 Some("default".to_string())
@@ -1426,3 +1428,10 @@ impl ImageBuilder for DockerRuntime {
 
 #[cfg(test)]
 mod tests;
+
+/// Hosts added to every build's `/etc/hosts`. A build reaches Temps (to
+/// upload source maps, say) through the same `host.docker.internal` address
+/// a deployed container is given when no external URL is reachable; Docker
+/// resolves that name on its own only on Docker Desktop, so it is mapped to
+/// the host gateway here, as it is for deployed containers.
+const BUILD_EXTRA_HOSTS: &str = "host.docker.internal:host-gateway";

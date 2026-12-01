@@ -1080,3 +1080,26 @@ async fn registry_image_platforms_reports_an_unreachable_registry() {
         "{message}"
     );
 }
+
+/// Every image build maps `host.docker.internal` to the host gateway, so a
+/// build can reach Temps at the address its deployment is given when no
+/// external URL is reachable, also off Docker Desktop.
+#[test]
+fn every_build_maps_the_container_host_name_to_the_host_gateway() {
+    let source = include_str!("../image_builder.rs");
+    let builds = source
+        .matches("bollard::query_parameters::BuildImageOptions {")
+        .count();
+    assert!(builds > 0, "the builder constructs build options");
+    assert_eq!(
+        source
+            .matches("extrahosts: Some(BUILD_EXTRA_HOSTS.to_string()),")
+            .count(),
+        builds,
+        "each build sets the extra host"
+    );
+    assert_eq!(
+        super::BUILD_EXTRA_HOSTS,
+        "host.docker.internal:host-gateway"
+    );
+}
