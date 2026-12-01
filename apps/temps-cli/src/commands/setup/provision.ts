@@ -200,6 +200,33 @@ export function parseResult(raw: string): SetupResult {
   }
 }
 
+// Starting over has to clear everything an unfinished run left: the recorded
+// selection, the installer's .wizard-state (which it resumes from), the binary
+// it kept, /root/.temps/data and the database container holding port 5432,
+// or preflight refuses the server. undeploy.sh --purge-data removes all of it.
+const START_OVER = 'download https://temps.sh/undeploy.sh on the server and run it with --purge-data (it removes that run\'s service, database container and /root/.temps)'
+
+/**
+ * Explains a channel/version mismatch with what an earlier run recorded. A run
+ * that never finished still locks the server, because the installer it started
+ * keeps that run's binary; say so and how to start over, instead of pointing
+ * at an upgrade for an installation that does not exist.
+ */
+export function selectionConflictMessage(recordedSelection: string, cachedRaw: string): string {
+  if (recordedSelection === 'legacy-unknown') {
+    return `An earlier installer run on this server did not finish and did not record which channel it used. To start over, ${START_OVER}, then rerun setup.`
+  }
+  const [, channel = 'unknown', version = 'latest'] = recordedSelection.split(':')
+  const recorded = version === 'latest' ? `the ${channel} channel` : `the ${channel} channel, ${version}`
+  let completed = false
+  try { parseResult(cachedRaw); completed = true } catch { /* No finished install. */ }
+  if (completed) {
+    return `Temps on this server was installed from ${recorded}. Setup does not change an existing installation: connect to it with temps login, or upgrade it on the server.`
+  }
+  return `An earlier setup on this server used ${recorded} and did not finish. Rerun with --channel ${channel}${version === 'latest' ? '' : ` --runtime-version ${version}`}, or, to switch, ${START_OVER} first.`
+}
+
+
 export interface SetupDependencies {
   remote(script: string, step: SetupStep): Promise<string>
   beforeInstall?(result: SetupResult | undefined): Promise<void>
@@ -221,7 +248,7 @@ export async function provision(options: SetupOptions, deps: SetupDependencies):
     }
     const cachedRaw = resultLines.join('\n')
     if (recordedSelection && recordedSelection !== selection(options)) {
-      throw new SetupError('preflight', 'selection_conflict', 'This server uses another runtime selection. Setup does not upgrade or reconfigure existing installations; use the server upgrade workflow.')
+      throw new SetupError('preflight', 'selection_conflict', selectionConflictMessage(recordedSelection, cachedRaw))
     }
     let cached: SetupResult | undefined
     let metadata: { mode?: string; channel?: string } | undefined
