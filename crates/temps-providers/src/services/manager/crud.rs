@@ -48,6 +48,17 @@ fn worker_image_change_refusal(service_name: &str, node_id: i32) -> String {
     )
 }
 
+/// A creation request resolved before anything is written; see
+/// [`ExternalServiceManager::validate_create_request`].
+struct CreationPlan {
+    strategy: Box<dyn parameter_strategies::ParameterStrategy>,
+    /// The validated backend of an S3-compatible service.
+    backend_selection: Option<ManagedS3BackendSelection>,
+    /// The request's parameters with environment overrides normalized, before
+    /// optional values are generated.
+    parameters: std::collections::HashMap<String, serde_json::Value>,
+}
+
 impl ExternalServiceManager {
     pub async fn get_service_by_name(
         &self,
@@ -105,29 +116,7 @@ impl ExternalServiceManager {
             request.members = resolve_cluster_members(&request.name, &request.members)?;
         }
 
-        #[allow(deprecated)]
-        if request.service_type == ServiceType::Minio {
-            return Err(ExternalServiceError::ParameterValidationFailed {
-                service_id: 0,
-                reason:
-                    "MinIO service creation is deprecated; create an S3 or RustFS service instead"
-                        .to_string(),
-            });
-        }
-
-        // For standalone services that would run locally, guard the profile
-        // contract BEFORE writing any database state. A cluster with only
-        // remote members is fine — that path spawns containers on worker nodes
-        // only; `initialize_cluster` catches any local member in a cluster
-        // created with mixed placement.
-        if request.node_id.is_none()
-            && request.topology != "cluster"
-            && !self.local_workloads_enabled
-        {
-            return Err(ExternalServiceError::LocalWorkloadsDisabled {
-                name: request.name.clone(),
-            });
-        }
+        self.ensure_local_placement_allowed(&request)?;
 
         // A cluster spanning the control plane and workers needs a
         // control-plane address the workers can reach. Cluster creation runs
@@ -144,84 +133,11 @@ impl ExternalServiceManager {
 
         let service_slug = Self::generate_slug(&request.name);
 
-        let backend_selection =
-            if matches!(request.service_type, ServiceType::S3 | ServiceType::Blob) {
-                let parameter_value = serde_json::to_value(&request.parameters).map_err(|e| {
-                    ExternalServiceError::InternalError {
-                        reason: format!("Failed to inspect managed S3 backend parameters: {}", e),
-                    }
-                })?;
-                let backend_selection =
-                    ManagedS3BackendSelection::from_parameters(&parameter_value).map_err(|e| {
-                        ExternalServiceError::ParameterValidationFailed {
-                            service_id: 0,
-                            reason: e.to_string(),
-                        }
-                    })?;
-                backend_selection
-                    .validate_for_service_create()
-                    .map_err(|e| ExternalServiceError::ParameterValidationFailed {
-                        service_id: 0,
-                        reason: e.to_string(),
-                    })?;
-                Some(backend_selection)
-            } else {
-                None
-            };
-
-        // The strategy key follows the engine that will run, not the stored
-        // service type: an S3 service on Garage is configured like Garage.
-        #[allow(deprecated)]
-        let strategy_key = match backend_selection
-            .as_ref()
-            .map(|selection| selection.backend)
-        {
-            Some(ManagedS3BackendKind::Minio) if request.service_type == ServiceType::S3 => {
-                ServiceType::Minio.to_string()
-            }
-            Some(ManagedS3BackendKind::Minio) => {
-                return Err(ExternalServiceError::ParameterValidationFailed {
-                    service_id: 0,
-                    reason: "managed S3 backend 'minio' is only supported for S3 services; use the default 'rustfs' backend for Blob services".to_string(),
-                });
-            }
-            Some(ManagedS3BackendKind::Garage) if request.service_type == ServiceType::Blob => {
-                // The built-in Blob service is wired to RustFS by its plugin,
-                // which would reinitialize a Garage-backed service as RustFS
-                // on every boot.
-                return Err(ExternalServiceError::ParameterValidationFailed {
-                    service_id: 0,
-                    reason: "managed S3 backend 'garage' is only supported for S3 services; the built-in Blob service runs on the default 'rustfs' backend".to_string(),
-                });
-            }
-            Some(ManagedS3BackendKind::Garage) => ManagedS3BackendKind::Garage.as_str().to_string(),
-            Some(ManagedS3BackendKind::Rustfs) | None => request.service_type.to_string(),
-        };
-
-        // Get the parameter strategy for the selected backend defaults. The
-        // stored service type remains the requested S3-compatible type.
-        let strategy = parameter_strategies::get_strategy(&strategy_key).ok_or(
-            ExternalServiceError::InvalidServiceType {
-                id: 0,
-                service_type: strategy_key.clone(),
-            },
-        )?;
-
-        // Validate required parameters
-        strategy
-            .validate_for_creation(&request.parameters)
-            .map_err(|reason| ExternalServiceError::ParameterValidationFailed {
-                service_id: 0,
-                reason,
-            })?;
-
-        // Auto-generate missing optional parameters
-        let mut parameters = request.parameters.clone();
-        Self::normalize_env_overrides_for_creation(
-            &strategy_key,
-            &request.topology,
-            &mut parameters,
-        )?;
+        let CreationPlan {
+            strategy,
+            backend_selection,
+            mut parameters,
+        } = Self::plan_creation(&request)?;
         strategy
             .auto_generate_missing(&mut parameters)
             .map_err(|reason| ExternalServiceError::InternalError { reason })?;
@@ -385,6 +301,141 @@ impl ExternalServiceManager {
 
             self.get_service_info(service.id).await
         }
+    }
+
+    /// Refuse a standalone service that would run on this server when this
+    /// server runs no workloads, before any database state is written. A
+    /// cluster with only remote members is fine: that path spawns containers
+    /// on worker nodes only, and `initialize_cluster` catches any local member
+    /// in a cluster created with mixed placement.
+    fn ensure_local_placement_allowed(
+        &self,
+        request: &CreateExternalServiceRequest,
+    ) -> Result<(), ExternalServiceError> {
+        if request.node_id.is_none()
+            && request.topology != "cluster"
+            && !self.local_workloads_enabled
+        {
+            return Err(ExternalServiceError::LocalWorkloadsDisabled {
+                name: request.name.clone(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Check a creation request the way [`Self::create_service`] does before
+    /// it writes anything: the engine is creatable here, the service would
+    /// run where workloads are allowed, and its parameters are valid for its
+    /// engine. Writes nothing and starts nothing, so a caller creating several
+    /// resources at once can refuse a bad request before creating any of
+    /// them. Name and container conflicts are still only known at creation.
+    pub fn validate_create_request(
+        &self,
+        request: &CreateExternalServiceRequest,
+    ) -> Result<(), ExternalServiceError> {
+        self.ensure_local_placement_allowed(request)?;
+        Self::plan_creation(request).map(|_| ())
+    }
+
+    /// Resolve what a creation request runs and validate its parameters,
+    /// without writing anything: the strategy follows the engine that will
+    /// run, not the stored service type (an S3 service on Garage is
+    /// configured like Garage).
+    fn plan_creation(
+        request: &CreateExternalServiceRequest,
+    ) -> Result<CreationPlan, ExternalServiceError> {
+        #[allow(deprecated)]
+        if request.service_type == ServiceType::Minio {
+            return Err(ExternalServiceError::ParameterValidationFailed {
+                service_id: 0,
+                reason:
+                    "MinIO service creation is deprecated; create an S3 or RustFS service instead"
+                        .to_string(),
+            });
+        }
+
+        let backend_selection =
+            if matches!(request.service_type, ServiceType::S3 | ServiceType::Blob) {
+                let parameter_value = serde_json::to_value(&request.parameters).map_err(|e| {
+                    ExternalServiceError::InternalError {
+                        reason: format!("Failed to inspect managed S3 backend parameters: {}", e),
+                    }
+                })?;
+                let backend_selection =
+                    ManagedS3BackendSelection::from_parameters(&parameter_value).map_err(|e| {
+                        ExternalServiceError::ParameterValidationFailed {
+                            service_id: 0,
+                            reason: e.to_string(),
+                        }
+                    })?;
+                backend_selection
+                    .validate_for_service_create()
+                    .map_err(|e| ExternalServiceError::ParameterValidationFailed {
+                        service_id: 0,
+                        reason: e.to_string(),
+                    })?;
+                Some(backend_selection)
+            } else {
+                None
+            };
+
+        // The strategy key follows the engine that will run, not the stored
+        // service type: an S3 service on Garage is configured like Garage.
+        #[allow(deprecated)]
+        let strategy_key = match backend_selection
+            .as_ref()
+            .map(|selection| selection.backend)
+        {
+            Some(ManagedS3BackendKind::Minio) if request.service_type == ServiceType::S3 => {
+                ServiceType::Minio.to_string()
+            }
+            Some(ManagedS3BackendKind::Minio) => {
+                return Err(ExternalServiceError::ParameterValidationFailed {
+                    service_id: 0,
+                    reason: "managed S3 backend 'minio' is only supported for S3 services; use the default 'rustfs' backend for Blob services".to_string(),
+                });
+            }
+            Some(ManagedS3BackendKind::Garage) if request.service_type == ServiceType::Blob => {
+                // The built-in Blob service is wired to RustFS by its plugin,
+                // which would reinitialize a Garage-backed service as RustFS
+                // on every boot.
+                return Err(ExternalServiceError::ParameterValidationFailed {
+                    service_id: 0,
+                    reason: "managed S3 backend 'garage' is only supported for S3 services; the built-in Blob service runs on the default 'rustfs' backend".to_string(),
+                });
+            }
+            Some(ManagedS3BackendKind::Garage) => ManagedS3BackendKind::Garage.as_str().to_string(),
+            Some(ManagedS3BackendKind::Rustfs) | None => request.service_type.to_string(),
+        };
+
+        // Get the parameter strategy for the selected backend defaults. The
+        // stored service type remains the requested S3-compatible type.
+        let strategy = parameter_strategies::get_strategy(&strategy_key).ok_or(
+            ExternalServiceError::InvalidServiceType {
+                id: 0,
+                service_type: strategy_key.clone(),
+            },
+        )?;
+
+        // Validate required parameters
+        strategy
+            .validate_for_creation(&request.parameters)
+            .map_err(|reason| ExternalServiceError::ParameterValidationFailed {
+                service_id: 0,
+                reason,
+            })?;
+
+        let mut parameters = request.parameters.clone();
+        Self::normalize_env_overrides_for_creation(
+            &strategy_key,
+            &request.topology,
+            &mut parameters,
+        )?;
+        Ok(CreationPlan {
+            strategy,
+            backend_selection,
+            parameters,
+        })
     }
 
     /// The error to return when a new service failed to initialize and its

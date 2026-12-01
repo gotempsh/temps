@@ -193,6 +193,29 @@ pub struct ProjectEnvVarInput {
     pub generate: Option<temps_environments::services::generated_value::GenerateValueRequest>,
 }
 
+/// A managed service (a database, a cache, object storage) to create with a
+/// new project and link to it, so one request sets up the project and what
+/// it needs. If any part of the request fails, the project and every service
+/// it created are removed.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct CreateProjectManagedService {
+    /// Name of the new service; no other service may have it.
+    #[schema(example = "shop-db")]
+    pub name: String,
+    pub service_type: temps_providers::handlers::types::CreatableServiceTypeRoute,
+    pub version: Option<String>,
+    /// Service-type-specific configuration, as for
+    /// `POST /external-services`. Read
+    /// `GET /external-services/types/{service_type}/parameters` for the
+    /// schema; credentials it marks as generated may be left out.
+    #[serde(default)]
+    pub parameters: std::collections::HashMap<String, serde_json::Value>,
+    /// Variable aliases for the service's link: app name → injected name,
+    /// such as `{"DATABASE_URL": "POSTGRES_URL"}`.
+    #[serde(default)]
+    pub env_aliases: std::collections::BTreeMap<String, String>,
+}
+
 /// Cloudflare availability and the default used by future project creation.
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct CloudflareProjectCapability {
@@ -275,6 +298,15 @@ pub struct CreateProjectRequest {
     #[serde(default)]
     pub storage_service_env_aliases:
         std::collections::BTreeMap<i32, std::collections::BTreeMap<String, String>>,
+    /// Managed services to create with the project and link to it, in one
+    /// all-or-nothing request: if a service fails to start, or a variable or
+    /// link cannot be written, the project and every service created for it
+    /// are removed. Needs `external_services:create` and
+    /// `external_services:write`. Standalone services on this server only;
+    /// create a cluster or a service on a worker node on its own and link it
+    /// with `storage_service_ids`. Only accepted on creation.
+    #[serde(default)]
+    pub managed_services: Vec<CreateProjectManagedService>,
     pub use_default_wildcard: Option<bool>,
     pub custom_domain: Option<String>,
     pub is_public_repo: Option<bool>,
@@ -1443,6 +1475,30 @@ impl From<ProjectError> for Problem {
             | ProjectError::StorageLinksFailed { .. }) => {
                 problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
                     .with_title("Project Creation Failed")
+                    .with_detail(err.to_string())
+            }
+
+            err @ ProjectError::ManagedServiceInvalid { .. } => {
+                problemdetails::new(StatusCode::BAD_REQUEST)
+                    .with_title("Invalid Managed Service")
+                    .with_detail(err.to_string())
+            }
+
+            err @ ProjectError::ManagedServiceNameTaken { .. } => {
+                problemdetails::new(StatusCode::CONFLICT)
+                    .with_title("Managed Service Name Taken")
+                    .with_detail(err.to_string())
+            }
+
+            err @ ProjectError::ManagedServiceCreationFailed { .. } => {
+                problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
+                    .with_title("Project Creation Failed")
+                    .with_detail(err.to_string())
+            }
+
+            err @ ProjectError::CreationRollbackIncomplete { .. } => {
+                problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
+                    .with_title("Project Creation Rollback Incomplete")
                     .with_detail(err.to_string())
             }
 

@@ -5,7 +5,7 @@ use super::create::initial_deployment_config;
 use super::templates::applied_service_template_from_model;
 use super::*;
 
-use sea_orm::{ActiveModelTrait, Set};
+use sea_orm::{ActiveModelTrait, PaginatorTrait, Set};
 
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -935,27 +935,39 @@ async fn a_failed_initialization_leaves_no_tokened_project_behind() {
     let token = temps_entities::projects::instantiation_token(52, "backend");
 
     let mut request = template_service_request("Half Backend", "half-backend");
-    // The second `API_TOKEN` is refused once the environment and the
-    // first one exist, so initialization is cut short half-way.
-    request.environment_variables = Some(vec![
-        CreateProjectEnvVar {
-            key: "API_TOKEN".to_string(),
-            value: "first".to_string(),
-            is_secret: false,
-        },
-        CreateProjectEnvVar {
-            key: "API_TOKEN".to_string(),
-            value: "second".to_string(),
-            is_secret: false,
-        },
-    ]);
+    // Two services of one engine: linking them is refused once the
+    // environment and its variable exist, so initialization is cut short
+    // half-way. (A variable given twice no longer gets that far: it is
+    // refused before the insert.)
+    let now = chrono::Utc::now();
+    let mut same_engine = Vec::new();
+    for name in ["half-cache-a", "half-cache-b"] {
+        let row = external_services::ActiveModel {
+            name: Set(name.to_string()),
+            service_type: Set("redis".to_string()),
+            status: Set("running".to_string()),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .unwrap();
+        same_engine.push(row.id);
+    }
+    request.storage_service_ids = same_engine;
+    request.environment_variables = Some(vec![CreateProjectEnvVar {
+        key: "API_TOKEN".to_string(),
+        value: "first".to_string(),
+        is_secret: false,
+    }]);
     let error = service
         .create_template_service_as(request, None, &caller, true, Some(token.clone()))
         .await
         .err()
-        .expect("a duplicate variable fails initialization");
+        .expect("linking two services of one engine fails initialization");
     assert!(
-        matches!(error, ProjectError::EnvVarCreationFailed { .. }),
+        matches!(error, ProjectError::StorageLinksFailed { .. }),
         "the failure happens inside initialization, after the insert: {error:?}"
     );
 
@@ -8807,4 +8819,419 @@ async fn a_project_delete_that_keeps_meeting_deadlocks_removes_nothing_and_names
         .await
         .unwrap()
         .is_none());
+}
+
+// --- One call: a project with its managed services and variables ---------
+
+/// A short random suffix, so the names of the services (and so of their
+/// containers and volumes) these tests create are their own.
+fn one_call_suffix() -> String {
+    Uuid::new_v4().simple().to_string()[..10].to_string()
+}
+
+fn new_managed_service(
+    name: &str,
+    service_type: temps_providers::externalsvc::ServiceType,
+    parameters: serde_json::Value,
+    env_aliases: &[(&str, &str)],
+) -> crate::services::types::NewManagedService {
+    crate::services::types::NewManagedService {
+        request: temps_providers::CreateExternalServiceRequest {
+            name: name.to_string(),
+            service_type,
+            version: None,
+            parameters: serde_json::from_value(parameters).expect("parameters are an object"),
+            node_id: None,
+            topology: "standalone".to_string(),
+            members: Vec::new(),
+        },
+        env_aliases: env_aliases
+            .iter()
+            .map(|(app, injected)| (app.to_string(), injected.to_string()))
+            .collect(),
+    }
+}
+
+fn managed_services(
+    services: Vec<crate::services::types::NewManagedService>,
+) -> crate::services::types::NewManagedServices {
+    crate::services::types::NewManagedServices {
+        services,
+        created_by_user_id: None,
+    }
+}
+
+/// Names of the containers and volumes on this Docker whose name contains
+/// `suffix`, i.e. those created for the services of one test.
+async fn docker_resources_named(suffix: &str) -> (Vec<String>, Vec<String>) {
+    let docker = bollard::Docker::connect_with_local_defaults()
+        .expect("a Docker client for the daemon these tests run against");
+    let filters = std::collections::HashMap::from([("name".to_string(), vec![suffix.to_string()])]);
+    let containers = docker
+        .list_containers(Some(
+            bollard::query_parameters::ListContainersOptionsBuilder::new()
+                .all(true)
+                .filters(&filters)
+                .build(),
+        ))
+        .await
+        .expect("listing containers")
+        .into_iter()
+        .flat_map(|container| container.names.unwrap_or_default())
+        .collect();
+    let volumes = docker
+        .list_volumes(Some(
+            bollard::query_parameters::ListVolumesOptionsBuilder::new()
+                .filters(&filters)
+                .build(),
+        ))
+        .await
+        .expect("listing volumes")
+        .volumes
+        .unwrap_or_default()
+        .into_iter()
+        .map(|volume| volume.name)
+        .collect();
+    (containers, volumes)
+}
+
+/// Success: one call creates the project, its managed service (running, in a
+/// container), the link with its aliases, and the variables.
+#[tokio::test]
+async fn one_call_creates_the_project_its_managed_service_link_and_variables() {
+    if !temps_test_utils::docker_available().await {
+        println!("Docker not available, skipping");
+        return;
+    }
+    let test_db = TestDatabase::with_migrations().await.unwrap();
+    let db = test_db.db.clone();
+    let project_service = create_test_services(db.clone(), Arc::new(MockJobQueue::new())).await;
+    let suffix = one_call_suffix();
+    let cache_name = format!("onecall-cache-{suffix}");
+    let mut request = create_request(&format!("One Call {suffix}"));
+    request.environment_variables = Some(vec![CreateProjectEnvVar::plain(
+        "API_URL",
+        "https://api.example.com",
+    )]);
+
+    let created = project_service
+        .create_project_with_services_as(
+            request,
+            managed_services(vec![new_managed_service(
+                &cache_name,
+                temps_providers::externalsvc::ServiceType::Redis,
+                serde_json::json!({}),
+                &[("REDIS_URL", "CACHE_URL")],
+            )]),
+            &SlugClaimCaller::project_writer(),
+        )
+        .await;
+
+    // Gather what exists, then remove it before asserting, so a failed
+    // assertion leaves no container behind.
+    let (project, services) = match created {
+        Ok(created) => created,
+        Err(error) => {
+            let leftovers = docker_resources_named(&suffix).await;
+            panic!("one-call creation failed: {error}; Docker resources left: {leftovers:?}");
+        }
+    };
+    let links = project_services::Entity::find()
+        .filter(project_services::Column::ProjectId.eq(project.id))
+        .all(db.as_ref())
+        .await
+        .unwrap();
+    let variables = env_vars::Entity::find()
+        .filter(env_vars::Column::ProjectId.eq(project.id))
+        .all(db.as_ref())
+        .await
+        .unwrap();
+    let (containers, _) = docker_resources_named(&suffix).await;
+    projects::Entity::delete_by_id(project.id)
+        .exec(db.as_ref())
+        .await
+        .unwrap();
+    for service in &services {
+        project_service
+            .external_service_manager
+            .delete_service_and_links(service.id, &[project.id])
+            .await
+            .expect("removing the test's service");
+    }
+
+    assert_eq!(services.len(), 1, "{services:?}");
+    let cache = &services[0];
+    assert_eq!(cache.name, cache_name);
+    assert_eq!(links.len(), 1, "the new service is linked: {links:?}");
+    assert_eq!(links[0].service_id, cache.id);
+    assert_eq!(
+        links[0].env_aliases,
+        serde_json::json!({"REDIS_URL": "CACHE_URL"}),
+        "the link carries the aliases sent with the service"
+    );
+    assert_eq!(
+        variables.iter().map(|v| v.key.as_str()).collect::<Vec<_>>(),
+        vec!["API_URL"]
+    );
+    assert!(
+        !containers.is_empty(),
+        "the service runs in a container named for it"
+    );
+}
+
+/// All or nothing: the second service fails to start after the project row
+/// and the first service (with its container) exist. Nothing is left: no
+/// project, environment, variable or link, and neither service nor any
+/// container or volume they had; a service the request only linked by id is
+/// untouched.
+#[tokio::test]
+async fn a_service_that_fails_to_start_leaves_nothing_the_call_created() {
+    if !temps_test_utils::docker_available().await {
+        println!("Docker not available, skipping");
+        return;
+    }
+    let test_db = TestDatabase::with_migrations().await.unwrap();
+    let db = test_db.db.clone();
+    let project_service = create_test_services(db.clone(), Arc::new(MockJobQueue::new())).await;
+    let suffix = one_call_suffix();
+    let cache_name = format!("onecall-cache-{suffix}");
+    let database_name = format!("onecall-db-{suffix}");
+    let now = chrono::Utc::now();
+    // Linked by id only: never this call's to remove. No container behind it.
+    let existing = external_services::ActiveModel {
+        name: Set(format!("onecall-existing-{suffix}")),
+        service_type: Set("mongodb".to_string()),
+        status: Set("running".to_string()),
+        created_at: Set(now),
+        updated_at: Set(now),
+        ..Default::default()
+    }
+    .insert(db.as_ref())
+    .await
+    .unwrap();
+    let project_name = format!("One Call {suffix}");
+    let mut request = create_request(&project_name);
+    request.storage_service_ids = vec![existing.id];
+    request.environment_variables = Some(vec![CreateProjectEnvVar::plain(
+        "API_URL",
+        "https://api.example.com",
+    )]);
+
+    let error = project_service
+        .create_project_with_services_as(
+            request,
+            managed_services(vec![
+                new_managed_service(
+                    &cache_name,
+                    temps_providers::externalsvc::ServiceType::Redis,
+                    serde_json::json!({}),
+                    &[],
+                ),
+                // An image that cannot be pulled: valid input, fails to start.
+                new_managed_service(
+                    &database_name,
+                    temps_providers::externalsvc::ServiceType::Postgres,
+                    serde_json::json!({"docker_image": "registry.invalid/temps-test/none:never"}),
+                    &[],
+                ),
+            ]),
+            &SlugClaimCaller::project_writer(),
+        )
+        .await
+        .map(|(project, _)| project.id)
+        .expect_err("the second service cannot start");
+
+    let (containers, volumes) = docker_resources_named(&suffix).await;
+    assert!(
+        matches!(
+            &error,
+            ProjectError::ManagedServiceCreationFailed { service_name, .. }
+                if service_name == &database_name
+        ),
+        "{error}"
+    );
+    assert!(
+        containers.is_empty() && volumes.is_empty(),
+        "no container or volume of the call's services is left: {containers:?} {volumes:?}"
+    );
+    assert_eq!(
+        projects::Entity::find()
+            .filter(projects::Column::Name.eq(&project_name))
+            .count(db.as_ref())
+            .await
+            .unwrap(),
+        0,
+        "the project row is gone"
+    );
+    let remaining_services = external_services::Entity::find()
+        .all(db.as_ref())
+        .await
+        .unwrap();
+    assert_eq!(
+        remaining_services
+            .iter()
+            .map(|service| service.id)
+            .collect::<Vec<_>>(),
+        vec![existing.id],
+        "only the service linked by id remains: {remaining_services:?}"
+    );
+    assert_eq!(
+        project_services::Entity::find()
+            .count(db.as_ref())
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        env_vars::Entity::find().count(db.as_ref()).await.unwrap(),
+        0
+    );
+    assert_eq!(
+        environments::Entity::find()
+            .count(db.as_ref())
+            .await
+            .unwrap(),
+        0
+    );
+}
+
+/// Invalid managed services are refused before anything is written: no
+/// project row, no service row, nothing started.
+#[tokio::test]
+async fn invalid_managed_services_are_refused_before_anything_is_created() {
+    if !temps_test_utils::docker_available().await {
+        println!("Docker not available, skipping");
+        return;
+    }
+    let test_db = TestDatabase::with_migrations().await.unwrap();
+    let db = test_db.db.clone();
+    let project_service = create_test_services(db.clone(), Arc::new(MockJobQueue::new())).await;
+    let now = chrono::Utc::now();
+    let taken = external_services::ActiveModel {
+        name: Set("onecall-taken".to_string()),
+        service_type: Set("mongodb".to_string()),
+        status: Set("running".to_string()),
+        created_at: Set(now),
+        updated_at: Set(now),
+        ..Default::default()
+    }
+    .insert(db.as_ref())
+    .await
+    .unwrap();
+    use temps_providers::externalsvc::ServiceType;
+
+    let attempt = |request: CreateProjectRequest,
+                   services: Vec<crate::services::types::NewManagedService>| {
+        let project_service = &project_service;
+        async move {
+            project_service
+                .create_project_with_services_as(
+                    request,
+                    managed_services(services),
+                    &SlugClaimCaller::project_writer(),
+                )
+                .await
+                .map(|(project, _)| project.id)
+                .expect_err("the request is refused")
+        }
+    };
+
+    // A parameter the engine refuses.
+    let error = attempt(
+        create_request("Refused One"),
+        vec![new_managed_service(
+            "onecall-bad-params",
+            ServiceType::Redis,
+            serde_json::json!({"container_name": "someone-elses"}),
+            &[],
+        )],
+    )
+    .await;
+    assert!(
+        matches!(&error, ProjectError::ManagedServiceInvalid { service_name, .. } if service_name == "onecall-bad-params"),
+        "{error}"
+    );
+
+    // Two services of one engine: a project links one per engine.
+    let error = attempt(
+        create_request("Refused Two"),
+        vec![
+            new_managed_service("onecall-a", ServiceType::Redis, serde_json::json!({}), &[]),
+            new_managed_service("onecall-b", ServiceType::Redis, serde_json::json!({}), &[]),
+        ],
+    )
+    .await;
+    assert!(
+        matches!(&error, ProjectError::ManagedServiceInvalid { reason, .. } if reason.contains("one service per engine")),
+        "{error}"
+    );
+
+    // A name another service has.
+    let error = attempt(
+        create_request("Refused Three"),
+        vec![new_managed_service(
+            "onecall-taken",
+            ServiceType::Redis,
+            serde_json::json!({}),
+            &[],
+        )],
+    )
+    .await;
+    assert!(
+        matches!(&error, ProjectError::ManagedServiceNameTaken { existing_service_id, .. } if *existing_service_id == taken.id),
+        "{error}"
+    );
+
+    // An invalid alias.
+    let error = attempt(
+        create_request("Refused Four"),
+        vec![new_managed_service(
+            "onecall-alias",
+            ServiceType::Redis,
+            serde_json::json!({}),
+            &[("REDIS_URL", "not a variable name")],
+        )],
+    )
+    .await;
+    assert!(
+        matches!(&error, ProjectError::ManagedServiceInvalid { .. }),
+        "{error}"
+    );
+
+    // A variable given twice would otherwise fail after services exist.
+    let mut duplicate_variables = create_request("Refused Five");
+    duplicate_variables.environment_variables = Some(vec![
+        CreateProjectEnvVar::plain("API_URL", "https://one.example.com"),
+        CreateProjectEnvVar::plain("API_URL", "https://two.example.com"),
+    ]);
+    let error = attempt(
+        duplicate_variables,
+        vec![new_managed_service(
+            "onecall-dup-vars",
+            ServiceType::Redis,
+            serde_json::json!({}),
+            &[],
+        )],
+    )
+    .await;
+    assert!(
+        matches!(&error, ProjectError::InvalidInput(reason) if reason.contains("API_URL")),
+        "{error}"
+    );
+
+    assert_eq!(
+        projects::Entity::find().count(db.as_ref()).await.unwrap(),
+        0
+    );
+    assert_eq!(
+        external_services::Entity::find()
+            .all(db.as_ref())
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|service| service.id)
+            .collect::<Vec<_>>(),
+        vec![taken.id],
+        "no service was created"
+    );
 }

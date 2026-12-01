@@ -2715,3 +2715,93 @@ async fn delete_service_and_links_removes_the_link_the_row_and_the_container() {
     }
     result.expect("delete with links");
 }
+
+fn standalone_request(
+    service_type: ServiceType,
+    parameters: serde_json::Value,
+) -> CreateExternalServiceRequest {
+    CreateExternalServiceRequest {
+        name: "app-cache".to_string(),
+        service_type,
+        version: None,
+        parameters: serde_json::from_value(parameters).expect("parameters are an object"),
+        node_id: None,
+        topology: "standalone".to_string(),
+        members: Vec::new(),
+    }
+}
+
+/// A caller creating several resources at once (a project with its
+/// services) checks every service request up front. The check answers
+/// without touching the database: the mock has no results queued, so any
+/// query would fail the valid case.
+#[tokio::test]
+async fn validate_create_request_refuses_what_creation_would_without_writing() {
+    let db =
+        Arc::new(sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection());
+    let enc = Arc::new(temps_core::EncryptionService::new_from_password(
+        "validate-create-request-test",
+    ));
+    let local = ExternalServiceManager::new_with_handle(
+        db.clone(),
+        enc,
+        Arc::new(DockerHandle::disabled(
+            temps_core::PROFILE_CONTROL_PLANE,
+            temps_core::CONTROL_PLANE_DOCKER_REASON,
+        )),
+        true,
+        Arc::new(temps_dns::DnsRegistry::new(db.clone())),
+    );
+
+    local
+        .validate_create_request(&standalone_request(
+            ServiceType::Redis,
+            serde_json::json!({}),
+        ))
+        .expect("a redis service with generated parameters is valid");
+
+    let internal_key = local
+        .validate_create_request(&standalone_request(
+            ServiceType::Redis,
+            serde_json::json!({"container_name": "someone-elses-container"}),
+        ))
+        .expect_err("an internal-only parameter is refused");
+    assert!(
+        matches!(
+            &internal_key,
+            ExternalServiceError::ParameterValidationFailed { .. }
+        ),
+        "{internal_key}"
+    );
+    assert!(
+        internal_key.to_string().contains("container_name"),
+        "{internal_key}"
+    );
+
+    #[allow(
+        deprecated,
+        reason = "MinIO creation is refused; this asserts the refusal"
+    )]
+    let minio = local
+        .validate_create_request(&standalone_request(
+            ServiceType::Minio,
+            serde_json::json!({}),
+        ))
+        .expect_err("MinIO creation is deprecated");
+    assert!(minio.to_string().contains("deprecated"), "{minio}");
+
+    let control_plane = control_plane_manager_with_db(db);
+    let disabled = control_plane
+        .validate_create_request(&standalone_request(
+            ServiceType::Redis,
+            serde_json::json!({}),
+        ))
+        .expect_err("this server runs no local workloads");
+    assert!(
+        matches!(
+            &disabled,
+            ExternalServiceError::LocalWorkloadsDisabled { name } if name == "app-cache"
+        ),
+        "{disabled}"
+    );
+}
