@@ -642,9 +642,9 @@ export function ManualProjectConfigurator({
               className="flex items-center gap-3 py-2.5"
             >
               <ServiceLogo service={type.id} className="h-6 w-6" />
-              <div className="flex flex-col">
+              <div className="flex min-w-0 flex-1 flex-col">
                 <span className="font-medium">{type.name}</span>
-                <span className="text-xs text-muted-foreground">
+                <span className="text-xs text-muted-foreground [overflow-wrap:anywhere]">
                   {selectedOfType
                     ? `New one replaces ${selectedOfType.name}`
                     : type.description}
