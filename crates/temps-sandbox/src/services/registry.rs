@@ -165,11 +165,43 @@ fn agent_run_handle(node_id: Option<i32>, run_id: i32) -> SandboxHandle {
     }
 }
 
+/// Why a sandbox on a backend this host has not registered cannot be reached,
+/// and what brings it back.
+fn unregistered_backend_reason(
+    public_id: &str,
+    backend: temps_sandbox_providers::SandboxBackend,
+) -> String {
+    use temps_sandbox_providers::SandboxBackend;
+    let fix = match backend {
+        SandboxBackend::Firecracker | SandboxBackend::Microsandbox => format!(
+            "Check the backend's status on the sandbox settings page, run `temps {backend} \
+             setup` if it asks for it, and restart Temps"
+        ),
+        SandboxBackend::Docker | SandboxBackend::Local => format!(
+            "Check the backend's status on the sandbox settings page and make sure {backend} \
+             is available to Temps, then restart Temps"
+        ),
+    };
+    format!(
+        "sandbox {public_id} was created on the {backend} backend, which is not available on \
+         this host, so it cannot be reached. The sandbox and its data are left as they are. {fix}"
+    )
+}
+
 /// Which node hosts a sandbox, by its internal id (ADR-048).
 #[async_trait::async_trait]
 pub trait SandboxNodeLookup: Send + Sync {
     /// `Ok(None)` = the control plane (or no such row).
     async fn node_of(&self, sandbox_id: i32) -> Result<Option<i32>, AgentError>;
+
+    /// The backend the sandbox's row was created on (`"microsandbox"`, ...),
+    /// or `Ok(None)` when the row has none recorded (or does not exist).
+    /// Read only when a recovery finds nothing, to tell a VM that is gone
+    /// from one whose backend is not running on this host.
+    async fn backend_of(&self, sandbox_id: i32) -> Result<Option<String>, AgentError> {
+        let _ = sandbox_id;
+        Ok(None)
+    }
 }
 
 /// The production lookup: the sandbox row's `node_id`.
@@ -182,6 +214,15 @@ impl SandboxNodeLookup for sea_orm::DatabaseConnection {
             .await
             .map_err(AgentError::Database)?
             .and_then(|row| row.node_id))
+    }
+
+    async fn backend_of(&self, sandbox_id: i32) -> Result<Option<String>, AgentError> {
+        use sea_orm::EntityTrait;
+        Ok(temps_entities::sandboxes::Entity::find_by_id(sandbox_id)
+            .one(self)
+            .await
+            .map_err(AgentError::Database)?
+            .and_then(|row| row.backend))
     }
 }
 
@@ -450,11 +491,56 @@ impl StandaloneSandboxRegistry {
                 self.recovered_in_this_generation.write().await.insert(id);
                 Ok(recovered)
             }
-            None => Err(AgentError::SandboxNotFound {
-                run_id: id,
-                sandbox: format!("{} (container {})", public_id, label),
-            }),
+            None => {
+                // Only the control plane's own answer can be the backend
+                // missing here; a worker's providers are its own.
+                if node_id.is_none() {
+                    self.ensure_local_backend_registered(id, public_id).await?;
+                }
+                Err(AgentError::SandboxNotFound {
+                    run_id: id,
+                    sandbox: format!("{} (container {})", public_id, label),
+                })
+            }
         }
+    }
+
+    /// Fail with `SandboxProviderUnavailable` when the backend the row was
+    /// created on is not registered on this host.
+    ///
+    /// A recovery that finds nothing normally proves the VM is gone, and
+    /// callers act on that: the startup reconciliation and the liveness check
+    /// mark the row stopped, `destroy` marks it destroyed without removing
+    /// anything, a workspace is re-created. None of that is true when the
+    /// backend itself did not come up (a microsandbox or Firecracker runtime
+    /// that is missing, mismatched after an upgrade, or without KVM): its VMs
+    /// and their disks are still on the host, merely unreachable until the
+    /// backend is set up again. Reporting the backend as unavailable leaves
+    /// every row and every VM as it is and tells the operator what to fix.
+    async fn ensure_local_backend_registered(
+        &self,
+        id: i32,
+        public_id: &str,
+    ) -> Result<(), AgentError> {
+        let Some(recorded) = self.nodes.backend_of(id).await? else {
+            return Ok(());
+        };
+        let Ok(backend) = recorded.parse::<temps_sandbox_providers::SandboxBackend>() else {
+            return Ok(());
+        };
+        if self.provider.supports_backend(backend) {
+            return Ok(());
+        }
+        tracing::warn!(
+            sandbox_id = public_id,
+            internal_id = id,
+            backend = %backend,
+            "Sandbox was created on a backend that is not available on this host; leaving its row and VM untouched"
+        );
+        Err(AgentError::SandboxProviderUnavailable {
+            provider: backend.to_string(),
+            reason: unregistered_backend_reason(public_id, backend),
+        })
     }
 
     /// Look up an existing handle for use by exec/read/write. Verifies
@@ -918,6 +1004,9 @@ mod tests {
         egress_applied: std::sync::Mutex<Vec<(Option<i32>, String)>>,
         /// How many egress policy changes fail before they succeed.
         egress_failures_remaining: AtomicUsize,
+        /// Backends this provider has not registered (like a microsandbox
+        /// runtime that failed its startup probe).
+        unregistered: Vec<temps_sandbox_providers::SandboxBackend>,
     }
 
     impl FakeProvider {
@@ -940,7 +1029,13 @@ mod tests {
                 release_fails: false,
                 egress_applied: std::sync::Mutex::new(Vec::new()),
                 egress_failures_remaining: AtomicUsize::new(0),
+                unregistered: Vec::new(),
             }
+        }
+
+        fn without_backend(mut self, backend: temps_sandbox_providers::SandboxBackend) -> Self {
+            self.unregistered.push(backend);
+            self
         }
 
         fn with_liveness(mut self, liveness: Liveness) -> Self {
@@ -979,6 +1074,10 @@ mod tests {
 
     #[async_trait]
     impl SandboxProvider for FakeProvider {
+        fn supports_backend(&self, backend: temps_sandbox_providers::SandboxBackend) -> bool {
+            !self.unregistered.contains(&backend)
+        }
+
         async fn create(&self, config: SandboxCreateConfig) -> Result<SandboxHandle, AgentError> {
             if self
                 .create_failures_remaining
@@ -1241,6 +1340,150 @@ mod tests {
                 AgentError::Database(sea_orm::DbErr::Custom("database unavailable".into()))
             })
         }
+    }
+
+    /// A row on a node (or the control plane) created on a recorded backend.
+    struct RowOn {
+        node: Option<i32>,
+        backend: Result<Option<&'static str>, ()>,
+    }
+
+    #[async_trait]
+    impl SandboxNodeLookup for RowOn {
+        async fn node_of(&self, _sandbox_id: i32) -> Result<Option<i32>, AgentError> {
+            Ok(self.node)
+        }
+
+        async fn backend_of(&self, _sandbox_id: i32) -> Result<Option<String>, AgentError> {
+            self.backend.map(|b| b.map(str::to_string)).map_err(|()| {
+                AgentError::Database(sea_orm::DbErr::Custom("database unavailable".into()))
+            })
+        }
+    }
+
+    fn microsandbox_unregistered(node: Option<i32>) -> StandaloneSandboxRegistry {
+        StandaloneSandboxRegistry::new(
+            Arc::new(
+                FakeProvider::new()
+                    .without_backend(temps_sandbox_providers::SandboxBackend::Microsandbox),
+            ),
+            Arc::new(RowOn {
+                node,
+                backend: Ok(Some("microsandbox")),
+            }),
+        )
+    }
+
+    /// A local sandbox whose backend did not register (a microsandbox runtime
+    /// missing or mismatched after an upgrade) is unreachable, not gone: the
+    /// probe must not report it down, which would mark the row stopped.
+    #[tokio::test]
+    async fn a_sandbox_on_an_unregistered_backend_is_unknown_not_down() {
+        let reg = microsandbox_unregistered(None);
+
+        match reg.probe(42, "sbx_abc123").await {
+            VmProbe::Unknown(AgentError::SandboxProviderUnavailable { provider, reason }) => {
+                assert_eq!(provider, "microsandbox");
+                assert!(reason.contains("sbx_abc123"), "{reason}");
+                assert!(reason.contains("temps microsandbox setup"), "{reason}");
+                assert!(reason.contains("left as they are"), "{reason}");
+            }
+            other => panic!("expected Unknown(SandboxProviderUnavailable), got {other:?}"),
+        }
+    }
+
+    /// Destroying it must fail rather than report success: success would mark
+    /// the row destroyed while its VM and disk stay on the host, unreachable
+    /// from Temps forever after.
+    #[tokio::test]
+    async fn destroy_on_an_unregistered_backend_fails_instead_of_forgetting_the_vm() {
+        let provider = Arc::new(
+            FakeProvider::new()
+                .without_backend(temps_sandbox_providers::SandboxBackend::Microsandbox),
+        );
+        let reg = StandaloneSandboxRegistry::new(
+            provider.clone(),
+            Arc::new(RowOn {
+                node: None,
+                backend: Ok(Some("microsandbox")),
+            }),
+        );
+
+        let err = reg.destroy(42, "sbx_abc123").await.unwrap_err();
+        assert!(
+            matches!(err, AgentError::SandboxProviderUnavailable { .. }),
+            "{err:?}"
+        );
+        assert!(
+            provider.released.lock().expect("released").is_empty(),
+            "nothing released for a sandbox that may still exist"
+        );
+        assert!(matches!(
+            reg.stop(42, "sbx_abc123").await,
+            Err(AgentError::SandboxProviderUnavailable { .. })
+        ));
+    }
+
+    /// A registered backend with no trace of the VM still proves it gone, a
+    /// row without a recorded (or with an unknown) backend keeps the old
+    /// answer, and a worker's sandbox is judged by the worker, not by which
+    /// backends the control plane registered.
+    #[tokio::test]
+    async fn only_an_unregistered_local_backend_changes_the_not_found_answer() {
+        let registered = StandaloneSandboxRegistry::new(
+            Arc::new(FakeProvider::new()),
+            Arc::new(RowOn {
+                node: None,
+                backend: Ok(Some("microsandbox")),
+            }),
+        );
+        assert!(matches!(
+            registered.probe(42, "sbx_abc123").await,
+            VmProbe::Down(AgentError::SandboxNotFound { .. })
+        ));
+
+        for backend in [None, Some("not-a-backend")] {
+            let reg = StandaloneSandboxRegistry::new(
+                Arc::new(
+                    FakeProvider::new()
+                        .without_backend(temps_sandbox_providers::SandboxBackend::Microsandbox),
+                ),
+                Arc::new(RowOn {
+                    node: None,
+                    backend: Ok(backend),
+                }),
+            );
+            assert!(
+                matches!(
+                    reg.probe(42, "sbx_abc123").await,
+                    VmProbe::Down(AgentError::SandboxNotFound { .. })
+                ),
+                "{backend:?}"
+            );
+        }
+
+        assert!(matches!(
+            microsandbox_unregistered(Some(3))
+                .probe(42, "sbx_abc123")
+                .await,
+            VmProbe::Unknown(AgentError::SandboxNotFound { .. })
+        ));
+    }
+
+    /// When the row cannot be read, nothing is proven either way.
+    #[tokio::test]
+    async fn an_unreadable_backend_is_unknown() {
+        let reg = StandaloneSandboxRegistry::new(
+            Arc::new(FakeProvider::new()),
+            Arc::new(RowOn {
+                node: None,
+                backend: Err(()),
+            }),
+        );
+        assert!(matches!(
+            reg.probe(42, "sbx_abc123").await,
+            VmProbe::Unknown(AgentError::Database(_))
+        ));
     }
 
     /// ADR-048: after a restart a worker sandbox's handle is recovered from

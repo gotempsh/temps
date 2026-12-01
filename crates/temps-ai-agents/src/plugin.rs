@@ -525,6 +525,17 @@ fn microsandbox_provider(data_dir: &std::path::Path) -> Option<Arc<dyn SandboxPr
             tracing::info!("microsandbox sandbox backend available (experimental, ADR-050)");
             Some(Arc::new(provider))
         }
+        // A runtime that was installed and no longer loads (most often one a
+        // Temps upgrade left at the previous version) leaves every sandbox
+        // created on it unreachable until it is set up again, so say so where
+        // an operator looks. A host that never used microsandbox stays quiet.
+        Err(reason) if reason.was_set_up() => {
+            tracing::warn!(
+                reason = %reason,
+                "microsandbox sandbox backend not registered; sandboxes created on it cannot be reached until its runtime is set up again"
+            );
+            None
+        }
         Err(reason) => {
             tracing::debug!("microsandbox sandbox backend not registered: {}", reason);
             None
