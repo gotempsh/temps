@@ -403,6 +403,12 @@ Use `bunx @temps-sdk/cli configure show` to view current configuration.
 | `TEMPS_API_TOKEN`  | Your API key or deployment token (set for you in a deployment; the older `TEMPS_TOKEN` is still read) |
 | `TEMPS_PROJECT_ID` | Project ID (optional, can be set in code) |
 
+When both token variables are set, the KV and Blob SDKs use `TEMPS_API_TOKEN`
+(the one a deployment receives) and the `temps` CLI uses `TEMPS_TOKEN`. A
+deployment that set its own `TEMPS_TOKEN` and relied on the SDKs reading it
+now gets the injected `TEMPS_API_TOKEN` instead; pass `token` to the client
+to choose one explicitly.
+
 ### React Analytics SDK
 
 | Variable                       | Description                 |
