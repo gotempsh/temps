@@ -70,6 +70,12 @@ fn main() {
     build_web(&web_dir, &dist_dir);
 }
 
+/// `git describe` pattern for server release tags (`v0.1.0`, `v0.1.0-rc.1`,
+/// nightlies). The repository also carries `libraries/v*` and `sdk/*` tags,
+/// often on the newest commit of `main`; a build from there must not call
+/// itself `libraries/v0.1.0-beta.66`.
+const SERVER_TAG_PATTERN: &str = "v[0-9]*";
+
 fn set_git_version_info() {
     // Get git commit hash
     let commit_hash = Command::new("git")
@@ -89,7 +95,13 @@ fn set_git_version_info() {
 
     // Get git tag (if on a tag)
     let git_tag = Command::new("git")
-        .args(["describe", "--tags", "--exact-match"])
+        .args([
+            "describe",
+            "--tags",
+            "--exact-match",
+            "--match",
+            SERVER_TAG_PATTERN,
+        ])
         .output()
         .ok()
         .and_then(|output| {
@@ -103,7 +115,13 @@ fn set_git_version_info() {
 
     // Get the most recent tag
     let latest_tag = Command::new("git")
-        .args(["describe", "--tags", "--abbrev=0"])
+        .args([
+            "describe",
+            "--tags",
+            "--abbrev=0",
+            "--match",
+            SERVER_TAG_PATTERN,
+        ])
         .output()
         .ok()
         .and_then(|output| {
@@ -204,7 +222,13 @@ fn build_web(web_dir: &std::path::Path, dist_dir: &std::path::Path) {
     // Prefer TEMPS_VERSION env var (set by CI), then git tag, then fallback to Cargo version
     let git_tag = env::var("TEMPS_VERSION").ok().unwrap_or_else(|| {
         Command::new("git")
-            .args(["describe", "--tags", "--abbrev=0"])
+            .args([
+                "describe",
+                "--tags",
+                "--abbrev=0",
+                "--match",
+                SERVER_TAG_PATTERN,
+            ])
             .output()
             .ok()
             .and_then(|output| {
