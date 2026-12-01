@@ -588,6 +588,7 @@ async fn create_domain(
                 "Challenge automatically requested for domain: {}. Challenge type: {}",
                 request.domain, challenge_data.challenge_type
             );
+            start_dns01_automation(&app_state, domain.id, &challenge_data, user_email);
 
             // Get updated domain with challenge information
             let updated_domain = app_state
@@ -633,6 +634,30 @@ async fn create_domain(
             };
             Ok((StatusCode::CREATED, Json(DomainResponse::from(stored))))
         }
+    }
+}
+
+/// Complete a just-created DNS-01 order through the zone's DNS provider in
+/// the background (publish, wait for propagation, validate, clean up). When
+/// no provider can be used the order stays for manual setup and the reason
+/// lands on the domain's renewal timeline.
+fn start_dns01_automation(
+    app_state: &DomainAppState,
+    domain_id: i32,
+    challenge: &crate::domain_service::ChallengeData,
+    user_email: &str,
+) {
+    if challenge.challenge_type != "dns-01" || challenge.status != "pending" {
+        return;
+    }
+    if !app_state
+        .domain_service
+        .spawn_dns01_order_automation(domain_id, user_email)
+    {
+        debug!(
+            "DNS-01 automation is not wired; domain {} waits for its TXT records to be set by hand",
+            domain_id
+        );
     }
 }
 
@@ -1763,6 +1788,23 @@ async fn renew_domain(
         .request_challenge(&domain, user_email)
         .await?;
     if challenge_data.challenge_type == "dns-01" {
+        if challenge_data.status == "pending" {
+            match app_state.domain_service.get_domain(&domain).await {
+                Ok(Some(row)) => {
+                    start_dns01_automation(&app_state, row.id, &challenge_data, user_email)
+                }
+                Ok(None) => warn!(
+                    "Domain {} disappeared after its renewal order was created; its DNS-01 \
+                     records are left for manual setup",
+                    domain
+                ),
+                Err(e) => warn!(
+                    "Could not re-read domain {} to complete its DNS-01 renewal through its DNS \
+                     provider: {}",
+                    domain, e
+                ),
+            }
+        }
         // Convert to response
         let txt_records = challenge_data
             .txt_records
@@ -1780,7 +1822,8 @@ async fn renew_domain(
         };
 
         info!(
-            "Renewal order created for DNS-01 domain: {}. User must update DNS TXT records and finalize.",
+            "Renewal order created for DNS-01 domain: {}. Temps completes it through the zone's \
+             DNS provider when one manages it; otherwise the TXT records are set by hand.",
             domain
         );
 
@@ -3100,6 +3143,8 @@ pub(crate) async fn clean_up_dns01_challenge(
 /// in the batch is created: a wildcard order publishes two TXT records under the same
 /// `_acme-challenge` name (one per authorization), so removing per-record (interleaved
 /// with creation) would delete a sibling record this same batch just created.
+/// Production paths go through `execute_dns_setup`, which also keeps the cleanup receipt.
+#[cfg(test)]
 pub(crate) async fn setup_dns_txt_records(
     provider: &dyn temps_dns::providers::DnsProvider,
     base_domain: &str,

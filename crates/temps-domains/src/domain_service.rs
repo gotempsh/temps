@@ -332,6 +332,12 @@ pub struct DomainService {
     /// (without touching the CA) when it has no DNS records. See
     /// [`Self::with_dns_preflight`].
     dns_preflight: bool,
+    /// Whether a published DNS-01 record is visible yet; public resolvers
+    /// unless replaced with [`Self::with_dns01_propagation`].
+    dns01_propagation: Arc<dyn Dns01PropagationCheck>,
+    /// DNS-01 automation for orders console requests create; set with
+    /// [`Self::with_dns01_automation`].
+    dns01_wiring: Option<dns01::Dns01Wiring>,
 }
 
 /// How a challenge operation finds its `domains` row.
@@ -366,6 +372,8 @@ impl DomainService {
             encryption_service,
             telemetry: Arc::new(NoopTelemetryReporter),
             dns_preflight: false,
+            dns01_propagation: Arc::new(dns01::PublicResolvers),
+            dns01_wiring: None,
         }
     }
 
@@ -2541,6 +2549,12 @@ fn parse_retry_after(detail: &str) -> Option<DateTime<Utc>> {
 }
 
 mod dns01;
+mod dns01_provider;
+
+pub use dns01::{
+    Dns01Automation, Dns01ManualReason, Dns01Outcome, Dns01Policy, Dns01PropagationCheck,
+    Dns01ProviderSource,
+};
 
 #[cfg(test)]
 mod tests {

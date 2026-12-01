@@ -166,7 +166,7 @@ pub use constants::*;
 pub use deployment::*;
 pub use dns_automation::{
     DnsAutomationDecision, DnsAutomationError, DnsAutomationGate, DnsAutomationGateSlot,
-    DnsAutomationMutation, DnsAutomationPurpose, DnsAutomationRequest,
+    DnsAutomationMutation, DnsAutomationPurpose, DnsAutomationRequest, ZoneOptInPolicy,
 };
 pub use env_vars_provider::{
     flatten_integration_env_vars, IntegrationEnvVar, IntegrationServiceInfo,
