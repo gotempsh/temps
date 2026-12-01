@@ -28,3 +28,18 @@ export function defaultDeliveryChoice(
   if (capability?.bunny_default_enabled) return 'bunny'
   return 'none'
 }
+
+/**
+ * Cloudflare DNS is connected and only the delivery profile is missing. A
+ * Cloudflare profile has nothing to configure, so the project form can
+ * offer to create it in place instead of sending the user away.
+ */
+export function onlyCloudflareProfileMissing(
+  capability: CloudflareProjectCapability | undefined
+): boolean {
+  return (
+    !!capability &&
+    !capability.configured &&
+    capability.setup_path === '/delivery-profiles'
+  )
+}
