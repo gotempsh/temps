@@ -80527,7 +80527,7 @@ export type DeleteProjectErrors = {
      */
     404: unknown;
     /**
-     * Project still has CDN delivery bindings, containers on a node that can't be reached right now, or concurrent work that kept conflicting with the final delete (nothing was removed); remove the bindings, or bring the node back or remove it, and retry
+     * Project still has CDN delivery bindings, containers on a node that can't be reached right now, or concurrent work that kept conflicting with the final delete (its rows were not removed, but its containers and archives may already be; it is answered as not found meanwhile, and deleting it again finishes it); remove the bindings, or bring the node back or remove it, and retry
      */
     409: unknown;
     /**
