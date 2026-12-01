@@ -209,6 +209,9 @@ impl EnvironmentAddressService {
                 &directs,
                 gathered.deployed,
                 &scope.environment.name,
+                // The address is cached a minute above this, and after a
+                // deployment it must say what answers now.
+                super::probe_cache::ProbeMode::Fresh,
             )
             .await;
         let primary = primary_address(&addresses);

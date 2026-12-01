@@ -16,11 +16,14 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::Utc;
+use futures::future::join_all;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter,
     QueryOrder, Set,
 };
 use serde_json::Value;
+
+use super::probe_cache::{ProbeMode, Probes};
 use temps_config::ConfigService;
 use temps_core::public_hostname::PublicHostnameStrategy;
 use temps_core::tailnet::TailscaleReport;
@@ -206,6 +209,9 @@ pub struct ReachabilityService {
     timing: Timing,
     /// The providers whose steps runs hand over (ADR-117 D3).
     providers: ProviderRegistry,
+    /// What addresses answered lately, for reads of an environment's
+    /// reachability (see [`super::probe_cache`]).
+    probes: Arc<Probes>,
 }
 
 /// The environment and project a request is about.
@@ -244,6 +250,7 @@ impl ReachabilityService {
             active: Arc::new(Mutex::new(HashSet::new())),
             timing: Timing::default(),
             providers: ProviderRegistry::builtin(),
+            probes: Arc::new(Probes::default()),
         }
     }
 
@@ -978,82 +985,95 @@ impl ReachabilityService {
         facts
     }
 
+    /// Judge each of `addresses`. The network checks of different addresses
+    /// run at once, so a read waits for the slowest one, not for their sum;
+    /// `mode` says whether a recent answer may stand in for one (see
+    /// [`super::probe_cache`]).
     pub(super) async fn judge(
         &self,
         addresses: &[AddressInput],
         directs: &[DirectIngress],
         deployed: bool,
         environment_name: &str,
+        mode: ProbeMode,
     ) -> Vec<AddressReachability> {
         let hosts: Vec<String> = addresses.iter().map(|a| a.address.clone()).collect();
         let tunnels = self.tunnel_states(&hosts).await;
         let managed = self.temps_managed(&hosts).await;
         let privates = self.private_facts(addresses).await;
-        let mut verdicts = Vec::with_capacity(addresses.len());
-        for input in addresses {
+        let key = self.deps.config.get_server_config().encryption_key.clone();
+        let mut verdicts = join_all(addresses.iter().map(|input| {
             let tunnel = tunnels.get(&input.address).cloned();
-            let resolution = if needs_lookup(&input.address, deployed, tunnel.as_ref()) {
-                match resolve(&input.address).await {
-                    Ok(ips) if ips.is_empty() => Resolution::NoRecord,
-                    Ok(ips) => Resolution::Ips(ips),
-                    Err(error) => Resolution::Failed(error),
+            let temps_managed_dns = managed.contains(&input.address);
+            let private = privates.get(&input.address).cloned();
+            let key = key.clone();
+            async move {
+                let resolution = if needs_lookup(&input.address, deployed, tunnel.as_ref()) {
+                    match self.probes.lookup(&input.address, mode).await {
+                        Ok(ips) if ips.is_empty() => Resolution::NoRecord,
+                        Ok(ips) => Resolution::Ips(ips),
+                        Err(error) => Resolution::Failed(error),
+                    }
+                } else {
+                    Resolution::Skipped
+                };
+                let facts = AddressFacts {
+                    input: input.clone(),
+                    tunnel,
+                    resolution,
+                    temps_managed_dns,
+                    private,
+                };
+                let verdict = address_reachability(&facts, directs, deployed, environment_name);
+                // DNS cannot tell for an address behind a CDN or proxy: ask it.
+                if super::forward_check::applies(&verdict, &facts.resolution) {
+                    let probe = self.probes.forward(&verdict.address, &key, mode).await;
+                    super::forward_check::judged(verdict, probe)
+                } else {
+                    verdict
                 }
-            } else {
-                Resolution::Skipped
-            };
-            let facts = AddressFacts {
-                input: input.clone(),
-                tunnel,
-                resolution,
-                temps_managed_dns: managed.contains(&input.address),
-                private: privates.get(&input.address).cloned(),
-            };
-            let mut verdict = address_reachability(&facts, directs, deployed, environment_name);
-            // DNS cannot tell for an address behind a CDN or proxy: ask it.
-            if super::forward_check::applies(&verdict, &facts.resolution) {
-                let probe = super::forward_check::probe(
-                    &verdict.address,
-                    &self.deps.config.get_server_config().encryption_key,
-                )
-                .await;
-                verdict = super::forward_check::judged(verdict, probe);
             }
-            verdicts.push(verdict);
-        }
+        }))
+        .await;
         // ADR 065 D10: a signed-in address is reachable only when what
         // answers there is its gate.
         let gates = self.signed_in_gates(&hosts).await;
-        for verdict in &mut verdicts {
-            let Some((gate, team_domain)) = gates.get(&verdict.address) else {
-                continue;
-            };
-            if verdict.audience == Audience::SignedIn
-                && verdict.state == super::model::ReachState::Reachable
-            {
-                let probe = super::gate_check::probe(
-                    &verdict.address,
-                    *gate,
-                    team_domain.as_deref(),
-                    &self.deps.config.get_server_config().encryption_key,
-                )
-                .await;
-                *verdict = super::gate_check::judged(verdict.clone(), probe);
+        join_all(verdicts.iter_mut().map(|verdict| {
+            let gate = gates.get(&verdict.address).cloned();
+            let key = key.clone();
+            async move {
+                let Some((gate, team_domain)) = gate else {
+                    return;
+                };
+                if verdict.audience == Audience::SignedIn
+                    && verdict.state == super::model::ReachState::Reachable
+                {
+                    let probe = self
+                        .probes
+                        .gate(&verdict.address, gate, team_domain, &key, mode)
+                        .await;
+                    *verdict = super::gate_check::judged(verdict.clone(), probe);
+                }
             }
-        }
+        }))
+        .await;
         // ADR 070 D4: what a tunnel address answers on plain HTTP, against
         // what the user chose for it.
         let policies = self.http_policies(&hosts).await;
-        for verdict in &mut verdicts {
-            if super::http_check::applies(verdict) {
-                let policy = policies.get(&verdict.address).copied();
-                let probe = if super::http_check::wants_probe(policy) {
-                    Some(super::http_check::probe(&verdict.address).await)
-                } else {
-                    None
-                };
-                *verdict = super::http_check::judged(verdict.clone(), policy, probe);
+        join_all(verdicts.iter_mut().map(|verdict| {
+            let policy = policies.get(&verdict.address).copied();
+            async move {
+                if super::http_check::applies(verdict) {
+                    let probe = if super::http_check::wants_probe(policy) {
+                        Some(self.probes.plain_http(&verdict.address, mode).await)
+                    } else {
+                        None
+                    };
+                    *verdict = super::http_check::judged(verdict.clone(), policy, probe);
+                }
             }
-        }
+        }))
+        .await;
         verdicts
     }
 
@@ -1180,6 +1200,7 @@ impl ReachabilityService {
                 &directs,
                 gathered.deployed,
                 &scope.environment.name,
+                ProbeMode::Cached,
             )
             .await;
         let state = overall_state(&addresses);
@@ -2554,6 +2575,7 @@ impl ReachabilityService {
             run_id: input.run_id,
         };
         let active = self.active.clone();
+        let probes = self.probes.clone();
         let timing = self.timing;
         let environment_id = input.environment_id;
         tokio::spawn(async move {
@@ -2569,6 +2591,8 @@ impl ReachabilityService {
             if let Ok(mut active) = active.lock() {
                 active.remove(&environment_id);
             }
+            // What the run changed answers differently now.
+            probes.clear();
         });
     }
 
@@ -2699,10 +2723,13 @@ impl ReachabilityService {
         Ok(view)
     }
 
+    /// A run on `environment_id` is over: let the next one start, and stop
+    /// serving what addresses answered before it changed them.
     fn release(&self, environment_id: i32) {
         if let Ok(mut active) = self.active.lock() {
             active.remove(&environment_id);
         }
+        self.probes.clear();
     }
 
     async fn find_run(
@@ -3809,6 +3836,7 @@ impl RunOps for LiveOps {
             active: Arc::new(Mutex::new(HashSet::new())),
             timing: Timing::default(),
             providers: self.providers.clone(),
+            probes: Arc::new(Probes::default()),
         };
         let directs = match service.settings().await {
             Ok(settings) => service.directs(&settings).await,
@@ -3842,7 +3870,13 @@ impl RunOps for LiveOps {
                 }),
         };
         service
-            .judge(&[input], &directs, true, "the environment")
+            .judge(
+                &[input],
+                &directs,
+                true,
+                "the environment",
+                ProbeMode::Fresh,
+            )
             .await
             .into_iter()
             .next()
