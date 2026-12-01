@@ -9,7 +9,7 @@
 //! that revision differs from the loaded one, decodes it off the request
 //! threads, swaps it in, and keeps the response in the data dir so a
 //! restart without the control plane starts with the same lists and keys.
-//! A 404 is a control plane without Shield on workers: nothing is fetched
+//! A 403 or 404 is a control plane or worker without Shield: nothing is fetched
 //! again until the route snapshot names a revision.
 
 use std::path::{Path, PathBuf};
@@ -229,7 +229,7 @@ pub async fn fetch_once(
             }
             return Ok(Fetched::Unchanged);
         }
-        StatusCode::NOT_FOUND => return Ok(Fetched::Unsupported),
+        StatusCode::NOT_FOUND | StatusCode::FORBIDDEN => return Ok(Fetched::Unsupported),
         status if !status.is_success() => {
             return Err(ShieldFetchError::Status { url, status });
         }
@@ -549,6 +549,11 @@ mod tests {
         let shield = routed_shield(&dir);
 
         *plane.answer.lock().unwrap() = Answer::NotFound;
+        assert_eq!(
+            fetch_once(&config, &shield, None).await.unwrap(),
+            Fetched::Unsupported
+        );
+        *plane.answer.lock().unwrap() = Answer::Forbidden;
         assert_eq!(
             fetch_once(&config, &shield, None).await.unwrap(),
             Fetched::Unsupported
