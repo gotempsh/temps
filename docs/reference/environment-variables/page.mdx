@@ -400,7 +400,7 @@ Use `bunx @temps-sdk/cli configure show` to view current configuration.
 | Variable           | Description                               |
 | ------------------ | ----------------------------------------- |
 | `TEMPS_API_URL`    | Your Temps API URL                        |
-| `TEMPS_TOKEN`      | Your API key or deployment token          |
+| `TEMPS_API_TOKEN`  | Your API key or deployment token (set for you in a deployment; the older `TEMPS_TOKEN` is still read) |
 | `TEMPS_PROJECT_ID` | Project ID (optional, can be set in code) |
 
 ### React Analytics SDK
@@ -415,7 +415,7 @@ Use `bunx @temps-sdk/cli configure show` to view current configuration.
 ```bash
 # Node.js SDK
 export TEMPS_API_URL=https://app.temps.davidviejo.dev
-export TEMPS_TOKEN=your-token-here
+export TEMPS_API_TOKEN=your-token-here
 
 # Next.js with React Analytics
 export NEXT_PUBLIC_TEMPS_API_URL=https://app.temps.davidviejo.dev

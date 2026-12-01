@@ -105,7 +105,7 @@ export class BlobError extends Error {
    */
   static missingConfig(field: string): BlobError {
     return new BlobError(
-      `Missing required configuration: ${field}. Set ${field === 'apiUrl' ? 'TEMPS_API_URL' : 'TEMPS_TOKEN'} environment variable or pass it in config.`,
+      `Missing required configuration: ${field}. Set ${field === 'apiUrl' ? 'TEMPS_API_URL' : 'TEMPS_API_TOKEN (or TEMPS_TOKEN)'} environment variable or pass it in config.`,
       { code: 'MISSING_CONFIG' }
     );
   }

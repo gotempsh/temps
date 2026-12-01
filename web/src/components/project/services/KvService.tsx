@@ -113,7 +113,7 @@ export function KvService({ project }: KvServiceProps) {
         </div>
         <div className="flex items-center gap-2">
           <CopyAiPromptButton
-            prompt={`Add @temps-sdk/kv to service ${project.slug}. Inspect the existing framework and package manager, install the SDK, and implement a small server-side KV read/write/delete integration following the app's conventions. The SDK reads TEMPS_API_URL and TEMPS_TOKEN, plus TEMPS_PROJECT_ID when using an API key. Use environment variables and never expose credentials in browser code or commit secrets. Verify KV is enabled on Temps; explain required setup if it is not. Add appropriate error handling and verify the integration.`}
+            prompt={`Add @temps-sdk/kv to service ${project.slug}. Inspect the existing framework and package manager, install the SDK, and implement a small server-side KV read/write/delete integration following the app's conventions. The SDK reads TEMPS_API_URL and TEMPS_API_TOKEN, plus TEMPS_PROJECT_ID when using an API key. Use environment variables and never expose credentials in browser code or commit secrets. Verify KV is enabled on Temps; explain required setup if it is not. Add appropriate error handling and verify the integration.`}
           />
           <Badge
             variant={isEnabled ? 'default' : 'secondary'}
@@ -302,7 +302,7 @@ await kv.del('user:123')`}
                 <CodeBlock
                   code={`# Required
 TEMPS_API_URL=https://your-instance.temps.dev   # API endpoint
-TEMPS_TOKEN=your-token                          # API key or deployment token
+TEMPS_API_TOKEN=your-token                          # API key or deployment token
 
 # Required for API keys (deployment tokens embed the project ID)
 TEMPS_PROJECT_ID=42`}
@@ -321,7 +321,7 @@ TEMPS_PROJECT_ID=42`}
 
 const kv = createClient({
   apiUrl: 'https://your-instance.temps.dev',
-  token: process.env.TEMPS_TOKEN,
+  token: process.env.TEMPS_API_TOKEN,
   projectId: 42, // optional with deployment tokens
 })`}
                   language="typescript"
@@ -626,7 +626,7 @@ function CodeBlock({
     <AiPromptCodeBlock
       code={code}
       language={language}
-      prompt={`Integrate this Temps KV example into my existing application using @temps-sdk/kv. Inspect the project first, follow its conventions, and adapt the example rather than pasting it unchanged. Use TEMPS_API_URL, TEMPS_TOKEN, and TEMPS_PROJECT_ID from server-side environment variables; never expose credentials to the browser or commit them. Reuse the existing package manager, handle errors, and verify the integration. Explain any required configuration.\n\nExample (${language}):\n${code}`}
+      prompt={`Integrate this Temps KV example into my existing application using @temps-sdk/kv. Inspect the project first, follow its conventions, and adapt the example rather than pasting it unchanged. Use TEMPS_API_URL, TEMPS_API_TOKEN, and TEMPS_PROJECT_ID from server-side environment variables; never expose credentials to the browser or commit them. Reuse the existing package manager, handle errors, and verify the integration. Explain any required configuration.\n\nExample (${language}):\n${code}`}
     />
   )
 }
