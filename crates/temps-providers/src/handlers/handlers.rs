@@ -1813,22 +1813,44 @@ async fn delete_service(
     }
 
     // As after an unlink: the projects' application networks lose the service.
-    for project_id in &unlinked_projects {
-        reconcile_application_network(
-            app_state.application_network_reconciler.as_ref(),
-            *project_id,
-        )
-        .await
-        .map_err(|error| {
-            internal_server_error()
-                .detail(format!(
-                    "Service {id} was deleted and unlinked from project {project_id}, and that project's application workspaces were stopped because network revocation could not be confirmed: {error}"
-                ))
-                .build()
-        })?;
-    }
+    // Every project is reconciled even when an earlier one fails: the service
+    // and its links are already gone, so a retried delete answers 404 and
+    // could never reach the projects skipped here.
+    reconcile_unlinked_projects(
+        app_state.application_network_reconciler.as_ref(),
+        id,
+        &unlinked_projects,
+    )
+    .await?;
 
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Reconcile the application network of every project service `service_id`
+/// was unlinked from, attempting each one. Each project fails closed on its
+/// own (its workspaces are stopped when revocation cannot be confirmed); the
+/// error names every project whose reconciliation failed.
+async fn reconcile_unlinked_projects(
+    reconciler: Option<&Arc<dyn temps_core::ApplicationDataNetworkReconciler>>,
+    service_id: i32,
+    unlinked_projects: &[i32],
+) -> Result<(), Problem> {
+    let mut failures = Vec::new();
+    for project_id in unlinked_projects {
+        if let Err(error) = reconcile_application_network(reconciler, *project_id).await {
+            failures.push(format!("project {project_id}: {error}"));
+        }
+    }
+    if failures.is_empty() {
+        return Ok(());
+    }
+    Err(internal_server_error()
+        .detail(format!(
+            "Service {service_id} was deleted and unlinked from projects {unlinked_projects:?}, but network revocation could not be confirmed for {}, so their application workspaces were stopped: {}",
+            if failures.len() == 1 { "one project" } else { "several projects" },
+            failures.join("; ")
+        ))
+        .build())
 }
 
 /// Check service health
@@ -4398,6 +4420,34 @@ mod tests {
                 Ok(())
             }
         }
+    }
+
+    /// A delete that unlinked several projects reconciles every one of them,
+    /// even when an earlier one fails: the service is already gone, so a
+    /// retried delete could never reach a project skipped here.
+    #[tokio::test]
+    async fn a_failed_reconciliation_still_reconciles_every_other_unlinked_project() {
+        let recorder = Arc::new(RecordingNetworkReconciler {
+            project_ids: Mutex::new(Vec::new()),
+            fail: true,
+        });
+        let reconciler: Arc<dyn temps_core::ApplicationDataNetworkReconciler> = recorder.clone();
+
+        let problem = super::reconcile_unlinked_projects(Some(&reconciler), 7, &[99, 100])
+            .await
+            .expect_err("a failed reconciliation is reported");
+
+        assert_eq!(
+            *recorder.project_ids.lock().unwrap(),
+            vec![99, 100],
+            "the second project is reconciled after the first failed"
+        );
+        assert_eq!(problem.status_code, StatusCode::INTERNAL_SERVER_ERROR);
+        let detail = problem.body["detail"].as_str().unwrap_or_default();
+        assert!(
+            detail.contains("project 99") && detail.contains("project 100"),
+            "{detail}"
+        );
     }
 
     #[tokio::test]

@@ -2709,11 +2709,50 @@ async fn delete_service_and_links_removes_the_link_the_row_and_the_container() {
     .await;
 
     if result.is_err() {
+        // Before the delete committed, the manager removes everything; after
+        // it, the row is gone and only the container may be left, so remove
+        // that by its name too. Best effort: the test's own error is the one
+        // that matters.
         let _ = manager
             .delete_service_and_links(service.id, &[owned, other])
             .await;
+        let _ = docker
+            .remove_container(
+                &container_name,
+                Some(
+                    bollard::query_parameters::RemoveContainerOptionsBuilder::default()
+                        .force(true)
+                        .v(true)
+                        .build(),
+                ),
+            )
+            .await;
     }
     result.expect("delete with links");
+}
+
+/// A delete a restore still needs is refused before any linked project's
+/// storage credentials are revoked, so a refused delete takes no project's
+/// access; the check is repeated under the row lock for a restore that
+/// starts in between.
+#[test]
+fn a_delete_refused_for_an_active_restore_revokes_nothing_first() {
+    let source = include_str!("../crud.rs");
+    let start = source
+        .find("async fn delete_service_inner(")
+        .expect("delete_service_inner exists");
+    let body = &source[start..];
+    let first_restore_check = body
+        .find("Self::refuse_active_restore(")
+        .expect("the delete checks for an active restore");
+    let revocation = body
+        .find(".revoke_managed_s3_credentials(")
+        .expect("the delete revokes linked projects' credentials");
+    let locked_check = body[revocation..]
+        .find("Self::refuse_active_restore(txn,")
+        .expect("the check is repeated under the row lock");
+    assert!(first_restore_check < revocation);
+    assert!(locked_check > 0);
 }
 
 fn standalone_request(

@@ -1122,6 +1122,27 @@ impl ExternalServiceManager {
             .await
     }
 
+    /// Refuse deleting service `service_id` while a pending or running
+    /// restore uses it as its source.
+    async fn refuse_active_restore<C: sea_orm::ConnectionTrait>(
+        db: &C,
+        name: &str,
+        service_id: i32,
+    ) -> Result<(), ExternalServiceError> {
+        if let Some(run) = temps_entities::restore_runs::Entity::find()
+            .filter(temps_entities::restore_runs::Column::SourceServiceId.eq(service_id))
+            .filter(temps_entities::restore_runs::Column::Status.is_in(["pending", "running"]))
+            .one(db)
+            .await?
+        {
+            return Err(ExternalServiceError::ServiceNameRestoreConflict {
+                name: name.to_string(),
+                restore_run_id: run.id,
+            });
+        }
+        Ok(())
+    }
+
     async fn delete_service_inner(
         &self,
         service_id: i32,
@@ -1157,18 +1178,35 @@ impl ExternalServiceManager {
                 project_count: unauthorized_links,
             });
         }
+        // Refuse a delete a restore still needs before revoking anything, so
+        // a delete that is going to be refused takes no project's storage
+        // access. Checked again under the row lock below.
+        Self::refuse_active_restore(self.db.as_ref(), &service.name, service_id).await?;
+
         // Credentials minted for a linked project must not outlive its link
         // (see `unlink_service_from_project`): revoke them before anything is
-        // removed, and stop with nothing changed when one cannot be revoked.
+        // removed. Revocation is not undone when a later step fails, but it
+        // is not lost either: a project still linked gets credentials again
+        // the next time its environments resolve their runtime variables
+        // (its next deployment), and deleting again revokes and finishes.
+        let mut revoked = Vec::new();
         for link in &linked_projects {
             if let Err(error) = self.revoke_managed_s3_credentials(&service, link).await {
+                let already = if revoked.is_empty() {
+                    "no project's credentials were revoked".to_string()
+                } else {
+                    format!(
+                        "the credentials of projects {revoked:?} were already revoked and come back on their next deployment"
+                    )
+                };
                 return Err(ExternalServiceError::InternalError {
                     reason: format!(
-                        "Could not revoke the storage credentials of project {} on service {}, so nothing was deleted; make sure the service is running and reachable, then delete again: {}",
+                        "Could not revoke the storage credentials of project {} on service {}, so the service and its links were not deleted ({already}); make sure the service is running and reachable, then delete again: {}",
                         link.project_id, service_id, error
                     ),
                 });
             }
+            revoked.push(link.project_id);
         }
 
         // Load cluster members BEFORE deleting DB records (needed for container cleanup)
@@ -1220,22 +1258,7 @@ impl ExternalServiceManager {
                             project_count: usize::try_from(late_links).unwrap_or(usize::MAX),
                         });
                     }
-                    if let Some(run) = temps_entities::restore_runs::Entity::find()
-                        .filter(
-                            temps_entities::restore_runs::Column::SourceServiceId.eq(service_id),
-                        )
-                        .filter(
-                            temps_entities::restore_runs::Column::Status
-                                .is_in(["pending", "running"]),
-                        )
-                        .one(txn)
-                        .await?
-                    {
-                        return Err(ExternalServiceError::ServiceNameRestoreConflict {
-                            name: source.name,
-                            restore_run_id: run.id,
-                        });
-                    }
+                    Self::refuse_active_restore(txn, &source.name, service_id).await?;
                     // Auto-generated per-service schedules are lifecycle-owned
                     // by Temps. Disable one in the same transaction when its
                     // final target is removed; user-created schedules are left
