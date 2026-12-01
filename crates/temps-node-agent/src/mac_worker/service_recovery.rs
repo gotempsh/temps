@@ -17,14 +17,16 @@
 //! it reconnects a container to the network it names and starts it again,
 //! once the mesh address exists. It only touches containers Temps manages as
 //! external services, that publish on this node's mesh address, and that are
-//! in one of those two broken states. A service someone stopped keeps its
-//! network attachment, so it is never mistaken for one to repair.
+//! in one of those two broken states. A stopped container is only started
+//! when Docker recorded the missing mesh address as the reason, or when this
+//! agent stopped it itself and has not managed to start it again yet
+//! ([`PendingStarts`]), so a service someone stopped stays stopped.
 //!
 //! App replicas also publish on the mesh address, but on a host port Docker
 //! picks, which a restart would change under the control plane's routes.
 //! They are left to the node runtime's reconciliation.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::Ipv4Addr;
 
 use serde::Deserialize;
@@ -147,11 +149,28 @@ impl ServiceRepair {
     }
 }
 
-/// Decide what, if anything, one service container needs. Pure, so every
-/// case is tested without Docker.
+/// Containers this agent stopped or reconnected and has not started again
+/// yet, by name. A repair interrupted between `network connect` and `start`
+/// leaves a container stopped, attached and with no Docker error, which
+/// would otherwise look exactly like one someone stopped on purpose. Kept for
+/// the agent's lifetime; it holds at most the service containers of this
+/// node.
+#[derive(Debug, Default)]
+pub struct PendingStarts(HashSet<String>);
+
+impl PendingStarts {
+    pub fn contains(&self, container: &str) -> bool {
+        self.0.contains(container)
+    }
+}
+
+/// Decide what, if anything, one service container needs. `pending_start`
+/// says this agent still owes it a start (see [`PendingStarts`]). Pure, so
+/// every case is tested without Docker.
 pub fn plan_repair(
     container: &InspectedContainer,
     mesh_address: Ipv4Addr,
+    pending_start: bool,
 ) -> Option<ServiceRepair> {
     if !container.publishes_on(mesh_address) {
         return None;
@@ -163,20 +182,24 @@ pub fn plan_repair(
     ) {
         return None;
     }
+    // A stopped container is only brought back when it stopped because the
+    // mesh address was missing, or because this agent stopped it mid-repair:
+    // anything else is someone's decision to keep it stopped.
+    let running = container.state.running;
+    if !running && !pending_start && !container.state.error.contains(ADDRESS_MISSING) {
+        return None;
+    }
     let name = container.container_name().to_string();
     if let Some(network) = container.named_network() {
         if !container.attached_to(network) {
             return Some(ServiceRepair::Reattach {
                 container: name,
                 network: network.to_string(),
-                running: container.state.running,
+                running,
             });
         }
     }
-    if !container.state.running && container.state.error.contains(ADDRESS_MISSING) {
-        return Some(ServiceRepair::Start { container: name });
-    }
-    None
+    (!running).then_some(ServiceRepair::Start { container: name })
 }
 
 /// What [`repair_service_containers`] did to one container.
@@ -190,26 +213,47 @@ pub struct RepairOutcome {
 ///
 /// Costs one `docker ps` and one `docker inspect` when nothing is broken.
 /// Repairs nothing while the mesh address is missing from the VM, since a
-/// restart would fail the same way: the next pass repairs them.
-pub fn repair_service_containers(worker: &MacWorker) -> Result<Vec<RepairOutcome>, MacWorkerError> {
+/// restart would fail the same way: the next pass repairs them. A container
+/// is recorded in `pending` before it is touched and forgotten once it runs,
+/// so a repair that fails half way is finished by a later pass.
+pub fn repair_service_containers(
+    worker: &MacWorker,
+    pending: &mut PendingStarts,
+) -> Result<Vec<RepairOutcome>, MacWorkerError> {
     let endpoint = worker.endpoint();
-    let repairs = plan_repairs(&endpoint, worker.mesh_address)?;
+    let containers = inspect_service_containers(&endpoint)?;
+    // Forget what runs again, or no longer exists.
+    pending.0.retain(|name| {
+        containers
+            .iter()
+            .any(|container| container.container_name() == name && !container.state.running)
+    });
+    let repairs: Vec<ServiceRepair> = containers
+        .iter()
+        .filter_map(|container| {
+            let owed = pending.contains(container.container_name());
+            plan_repair(container, worker.mesh_address, owed)
+        })
+        .collect();
     if repairs.is_empty() || !mesh_address_present(worker.mesh_address)? {
         return Ok(Vec::new());
     }
     Ok(repairs
         .into_iter()
         .map(|repair| {
+            pending.0.insert(repair.container().to_string());
             let result = apply_repair(&endpoint, &repair);
+            if result.is_ok() {
+                pending.0.remove(repair.container());
+            }
             RepairOutcome { repair, result }
         })
         .collect())
 }
 
-fn plan_repairs(
+fn inspect_service_containers(
     endpoint: &DockerEndpoint,
-    mesh_address: Ipv4Addr,
-) -> Result<Vec<ServiceRepair>, MacWorkerError> {
+) -> Result<Vec<InspectedContainer>, MacWorkerError> {
     let ids = docker_ok(
         endpoint,
         &strings(&[
@@ -238,10 +282,7 @@ fn plan_repairs(
             host: endpoint.host.clone(),
             reason: format!("unexpected output for the managed service containers: {error}"),
         })?;
-    Ok(containers
-        .iter()
-        .filter_map(|container| plan_repair(container, mesh_address))
-        .collect())
+    Ok(containers)
 }
 
 fn mesh_address_present(mesh_address: Ipv4Addr) -> Result<bool, MacWorkerError> {
@@ -314,7 +355,7 @@ mod tests {
 
     #[test]
     fn a_running_service_that_lost_its_network_is_reattached() {
-        let repair = plan_repair(&service(true, false, ""), MESH);
+        let repair = plan_repair(&service(true, false, ""), MESH, false);
         assert_eq!(
             repair,
             Some(ServiceRepair::Reattach {
@@ -329,7 +370,7 @@ mod tests {
     fn a_service_that_exited_on_the_missing_mesh_address_is_started() {
         let error = "driver failed programming external connectivity on endpoint x: failed to \
                      bind host port 10.0.0.9:6115/tcp: cannot assign requested address";
-        let repair = plan_repair(&service(false, true, error), MESH);
+        let repair = plan_repair(&service(false, true, error), MESH, false);
         assert_eq!(
             repair,
             Some(ServiceRepair::Start {
@@ -340,25 +381,65 @@ mod tests {
 
     #[test]
     fn a_healthy_service_is_left_alone() {
-        assert_eq!(plan_repair(&service(true, true, ""), MESH), None);
+        assert_eq!(plan_repair(&service(true, true, ""), MESH, false), None);
+    }
+
+    #[test]
+    fn a_detached_service_someone_stopped_is_left_alone() {
+        // Detached by the VM restart, then stopped before a repair pass ran:
+        // stopped on purpose, with no Docker error.
+        assert_eq!(plan_repair(&service(false, false, ""), MESH, false), None);
+    }
+
+    #[test]
+    fn a_detached_service_that_exited_on_the_missing_address_is_reattached() {
+        let error = "failed to bind host port 10.0.0.9:6115/tcp: cannot assign requested address";
+        assert_eq!(
+            plan_repair(&service(false, false, error), MESH, false),
+            Some(ServiceRepair::Reattach {
+                container: "postgres-orders-db".to_string(),
+                network: "temps-app-network".to_string(),
+                running: false,
+            })
+        );
+    }
+
+    #[test]
+    fn a_start_this_agent_owes_is_retried() {
+        // Reconnected, then `docker start` failed: stopped, attached, no error.
+        assert_eq!(
+            plan_repair(&service(false, true, ""), MESH, true),
+            Some(ServiceRepair::Start {
+                container: "postgres-orders-db".to_string()
+            })
+        );
+    }
+
+    #[test]
+    fn an_owed_start_of_a_running_container_needs_nothing() {
+        assert_eq!(plan_repair(&service(true, true, ""), MESH, true), None);
     }
 
     #[test]
     fn a_service_someone_stopped_is_left_alone() {
         // A clean stop keeps the network attachment and records no error.
-        assert_eq!(plan_repair(&service(false, true, ""), MESH), None);
+        assert_eq!(plan_repair(&service(false, true, ""), MESH, false), None);
     }
 
     #[test]
     fn a_service_that_exited_for_another_reason_is_left_alone() {
         let error = "OCI runtime create failed: no such file";
-        assert_eq!(plan_repair(&service(false, true, error), MESH), None);
+        assert_eq!(plan_repair(&service(false, true, error), MESH, false), None);
     }
 
     #[test]
     fn only_containers_publishing_on_this_mesh_address_are_repaired() {
         assert_eq!(
-            plan_repair(&service(true, false, ""), Ipv4Addr::new(10, 0, 0, 10)),
+            plan_repair(
+                &service(true, false, ""),
+                Ipv4Addr::new(10, 0, 0, 10),
+                false
+            ),
             None
         );
     }
@@ -367,7 +448,7 @@ mod tests {
     fn a_container_docker_is_not_meant_to_restart_is_left_alone() {
         let mut container = service(true, false, "");
         container.host_config.restart_policy.name = "no".to_string();
-        assert_eq!(plan_repair(&container, MESH), None);
+        assert_eq!(plan_repair(&container, MESH, false), None);
     }
 
     #[test]
@@ -375,7 +456,7 @@ mod tests {
         for mode in ["bridge", "host", "none", "default", "container:abc"] {
             let mut container = service(true, false, "");
             container.host_config.network_mode = mode.to_string();
-            assert_eq!(plan_repair(&container, MESH), None, "{mode}");
+            assert_eq!(plan_repair(&container, MESH, false), None, "{mode}");
         }
     }
 
@@ -388,6 +469,6 @@ mod tests {
             "NetworkSettings": { "Networks": null }
         }]))
         .unwrap();
-        assert_eq!(plan_repair(&containers[0], MESH), None);
+        assert_eq!(plan_repair(&containers[0], MESH, false), None);
     }
 }

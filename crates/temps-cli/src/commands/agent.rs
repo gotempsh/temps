@@ -955,11 +955,21 @@ const MAC_SERVICE_REPAIR_INTERVAL: std::time::Duration = std::time::Duration::fr
 async fn repair_mac_service_containers(worker: temps_node_agent::mac_worker::MacWorker) {
     let mut interval = tokio::time::interval(MAC_SERVICE_REPAIR_INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Starts a repair still owes, carried from one pass to the next.
+    let pending = std::sync::Arc::new(std::sync::Mutex::new(
+        temps_node_agent::mac_worker::PendingStarts::default(),
+    ));
     loop {
         interval.tick().await;
         let attempt = worker.clone();
+        let owed = std::sync::Arc::clone(&pending);
         let outcomes = match tokio::task::spawn_blocking(move || {
-            temps_node_agent::mac_worker::repair_service_containers(&attempt)
+            // Only this loop locks it, one pass at a time; a poisoned lock
+            // still holds a usable set.
+            let mut owed = owed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            temps_node_agent::mac_worker::repair_service_containers(&attempt, &mut owed)
         })
         .await
         {
