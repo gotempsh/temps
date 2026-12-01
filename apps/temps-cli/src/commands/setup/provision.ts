@@ -200,6 +200,23 @@ export function parseResult(raw: string): SetupResult {
   }
 }
 
+/**
+ * Explains a channel/version mismatch with what an earlier run recorded. A run
+ * that never finished still locks the server, because the installer it started
+ * keeps that run's binary; say so and how to start over, instead of pointing
+ * at an upgrade for an installation that does not exist.
+ */
+export function selectionConflictMessage(recordedSelection: string, cachedRaw: string): string {
+  const [, channel = 'unknown', version = 'latest'] = recordedSelection.split(':')
+  const recorded = version === 'latest' ? `the ${channel} channel` : `the ${channel} channel, ${version}`
+  let completed = false
+  try { parseResult(cachedRaw); completed = true } catch { /* No finished install. */ }
+  if (completed) {
+    return `Temps on this server was installed from ${recorded}. Setup does not change an existing installation: connect to it with temps login, or upgrade it on the server.`
+  }
+  return `An earlier setup on this server used ${recorded} and did not finish. Rerun with --channel ${channel}${version === 'latest' ? '' : ` --runtime-version ${version}`}, or, to switch, remove /root/.temps/cli-setup-selection and /root/.temps/bin/temps on the server first.`
+}
+
 export interface SetupDependencies {
   remote(script: string, step: SetupStep): Promise<string>
   beforeInstall?(result: SetupResult | undefined): Promise<void>
@@ -221,7 +238,7 @@ export async function provision(options: SetupOptions, deps: SetupDependencies):
     }
     const cachedRaw = resultLines.join('\n')
     if (recordedSelection && recordedSelection !== selection(options)) {
-      throw new SetupError('preflight', 'selection_conflict', 'This server uses another runtime selection. Setup does not upgrade or reconfigure existing installations; use the server upgrade workflow.')
+      throw new SetupError('preflight', 'selection_conflict', selectionConflictMessage(recordedSelection, cachedRaw))
     }
     let cached: SetupResult | undefined
     let metadata: { mode?: string; channel?: string } | undefined

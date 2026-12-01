@@ -6,7 +6,7 @@ import { mkdtemp, chmod, stat, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { spawnSync } from 'node:child_process'
-import { INSPECT_RESULT_SCRIPT, installScript, parseResult, provision, remoteCommand, validateOptions, type SetupOptions, type SetupDependencies } from './provision.js'
+import { INSPECT_RESULT_SCRIPT, SetupError, installScript, parseResult, provision, remoteCommand, selectionConflictMessage, validateOptions, type SetupOptions, type SetupDependencies } from './provision.js'
 import { setupTelemetry } from './telemetry.js'
 import { verifySetup, assertSetupContext, refreshedContext } from './index.js'
 
@@ -200,6 +200,25 @@ describe('retry inspection', () => {
     const { deps, calls } = workflow('\n123 456\n' + raw)
     await expect(provision({ ...options, runtimeVersion: 'v0.1.0' }, deps)).rejects.toThrow('Cannot establish')
     expect(calls).not.toContain('install')
+  })
+  test('explains a failed earlier run on another channel and how to start over', async () => {
+    const { deps, calls } = workflow('quick:stable:latest\n123 456\n')
+    const error = await provision({ ...options, channel: 'beta' }, deps).catch(e => e)
+    expect(error).toBeInstanceOf(SetupError)
+    expect(error.message).toContain('An earlier setup on this server used the stable channel and did not finish')
+    expect(error.message).toContain('Rerun with --channel stable')
+    expect(error.message).toContain('remove /root/.temps/cli-setup-selection and /root/.temps/bin/temps')
+    expect(error.message).not.toContain('upgrade')
+    expect(calls).not.toContain('install')
+  })
+  test('names the pinned version of a failed earlier run', () => {
+    expect(selectionConflictMessage('quick:beta:v0.1.0-beta.60', '{broken')).toContain('Rerun with --channel beta --runtime-version v0.1.0-beta.60')
+  })
+  test('sends a finished install on another channel to login or upgrade', () => {
+    const message = selectionConflictMessage('quick:beta:latest', raw)
+    expect(message).toContain('installed from the beta channel')
+    expect(message).toContain('temps login')
+    expect(message).not.toContain('remove /root/.temps')
   })
   test('actual shell preserves broken result and refuses a stale snapshot', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'temps-setup-repair-'))
