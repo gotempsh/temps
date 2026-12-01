@@ -5,7 +5,9 @@ use super::create::initial_deployment_config;
 use super::templates::applied_service_template_from_model;
 use super::*;
 
-use sea_orm::{ActiveModelTrait, PaginatorTrait, Set};
+use sea_orm::{
+    ActiveModelTrait, DatabaseBackend, DbErr, MockDatabase, MockExecResult, PaginatorTrait, Set,
+};
 
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -9313,6 +9315,56 @@ async fn invalid_managed_services_are_refused_before_anything_is_created() {
 /// Two requests that both find a managed service name free before creating
 /// their projects: the one that loses the race to create the service gets
 /// the same 409 conflict as the check, naming the service that took it.
+#[tokio::test]
+async fn a_failed_rollback_names_the_project_it_left_behind() {
+    let db = Arc::new(
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_exec_errors([DbErr::Custom("connection reset".to_string())])
+            .into_connection(),
+    );
+    let service = create_test_services(db, Arc::new(MockJobQueue::new())).await;
+    let cause = ProjectError::InvalidInput("variable name is empty".to_string());
+
+    let error = service.roll_back_project_creation(73, &[], cause).await;
+
+    match &error {
+        ProjectError::CreationRollbackIncomplete {
+            project_id: 73,
+            cause,
+            leftovers,
+        } => {
+            assert!(
+                matches!(cause.as_ref(), ProjectError::InvalidInput(_)),
+                "{cause:?}"
+            );
+            assert!(leftovers.contains("project 73"), "{leftovers}");
+            assert!(leftovers.contains("connection reset"), "{leftovers}");
+        }
+        other => panic!("expected CreationRollbackIncomplete, got {other:?}"),
+    }
+    let message = error.to_string();
+    assert!(message.contains("variable name is empty"), "{message}");
+    assert!(message.contains("project 73"), "{message}");
+}
+
+#[tokio::test]
+async fn a_complete_rollback_returns_the_original_error() {
+    let db = Arc::new(
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_exec_results([MockExecResult {
+                last_insert_id: 0,
+                rows_affected: 1,
+            }])
+            .into_connection(),
+    );
+    let service = create_test_services(db, Arc::new(MockJobQueue::new())).await;
+    let cause = ProjectError::InvalidInput("variable name is empty".to_string());
+
+    let error = service.roll_back_project_creation(73, &[], cause).await;
+
+    assert!(matches!(error, ProjectError::InvalidInput(_)), "{error:?}");
+}
+
 #[test]
 fn a_managed_service_name_taken_by_a_racing_request_is_a_conflict() {
     let raced = super::create::managed_service_creation_error(

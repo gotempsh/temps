@@ -86,14 +86,17 @@ impl ProjectService {
     }
 
     /// [`Self::create_project_as`] that also creates managed services and
-    /// links them to the new project, all or nothing.
+    /// links them to the new project, undoing what it created when a step
+    /// fails.
     ///
     /// Every service request is checked with the rest of the request before
     /// anything is written. If a later step fails (a service that does not
     /// start, a variable or a link that cannot be written), the project row
     /// goes (taking its environment, variables and links with it) and every
     /// service this call created is deleted with its containers and volumes.
-    /// Services the request only links by id are never removed.
+    /// Services the request only links by id are never removed. If one of
+    /// those removals fails too, the error is `CreationRollbackIncomplete`,
+    /// naming each project or service left behind for the operator to delete.
     ///
     /// The caller authorizes each part as if it were requested on its own:
     /// creating services and linking them, writing variables.
@@ -1065,7 +1068,7 @@ impl ProjectService {
     /// every service `created_services` lists, with its containers and
     /// volumes. Returns the error to give the caller: `cause` when everything
     /// was removed, or one that names what is left when something was not.
-    async fn roll_back_project_creation(
+    pub(super) async fn roll_back_project_creation(
         &self,
         project_id: i32,
         created_services: &[temps_providers::ExternalServiceInfo],

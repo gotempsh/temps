@@ -381,7 +381,7 @@ Create a new service (git-based or manual deployment); add it to a project with 
 | `--no-is-public-repo` | Set is_public_repo to false | - | No |
 | `--is-web-app` | The app serves HTTP (false for a worker with no port) | - | No |
 | `--no-is-web-app` | Set is_web_app to false | - | No |
-| `--managed-services <json>` | Managed services to create with the project and link to it, all or nothing, e.g. [{"name":"shop-db","service_type":"postgres","env_aliases":{"DATABASE_URL":"POSTGRES_URL"}}] (JSON) | - | No |
+| `--managed-services <json>` | Managed services to create with the project and link to it; on a failure what was created is removed, and an error names anything that could not be, e.g. [{"name":"shop-db","service_type":"postgres","env_aliases":{"DATABASE_URL":"POSTGRES_URL"}}] (JSON) | - | No |
 | `--performance-metrics-enabled` | Collect web performance metrics | - | No |
 | `--no-performance-metrics-enabled` | Set performance_metrics_enabled to false | - | No |
 | `--storage-service-env-aliases <json>` | Variable aliases per linked storage service, keyed by service id: app name to injected name, e.g. {"12":{"DATABASE_URL":"POSTGRES_URL"}} (JSON) | - | No |

@@ -30,7 +30,7 @@ export const CREATE_PROJECT_EXTRA = fieldFlags<CreateProjectRequest>({
   is_web_app: { kind: 'bool', help: 'The app serves HTTP (false for a worker with no port)' },
   managed_services: {
     kind: 'json',
-    help: 'Managed services to create with the project and link to it, all or nothing, e.g. [{"name":"shop-db","service_type":"postgres","env_aliases":{"DATABASE_URL":"POSTGRES_URL"}}]',
+    help: 'Managed services to create with the project and link to it; on a failure what was created is removed, and an error names anything that could not be, e.g. [{"name":"shop-db","service_type":"postgres","env_aliases":{"DATABASE_URL":"POSTGRES_URL"}}]',
   },
   performance_metrics_enabled: { kind: 'bool', help: 'Collect web performance metrics' },
   storage_service_env_aliases: {
