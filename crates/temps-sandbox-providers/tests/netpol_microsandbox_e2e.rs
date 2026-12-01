@@ -46,7 +46,7 @@ use std::time::Duration;
 
 use microsandbox::sandbox::DeploymentProfile;
 use microsandbox::setup::InstallOptions;
-use microsandbox::{Backend, LocalBackend, NetworkPolicy, Sandbox};
+use microsandbox::{Context, LocalContext, NetworkPolicy, Sandbox};
 use temps_workload::{WorkloadKind, WorkloadRef};
 use temps_workload_netpol::{
     to_sdk_policy, Action, Direction, IdentityMap, L4Protocol, Origin, Peer, PortRange, Profile,
@@ -93,20 +93,20 @@ fn hypervisor() -> Result<(), String> {
     }
 }
 
-/// A backend with a runtime, or `None` after printing why the test skips.
-async fn backend(profile: DeploymentProfile) -> Option<Arc<dyn Backend>> {
+/// A local context with a runtime, or `None` after printing why the test skips.
+async fn backend(profile: DeploymentProfile) -> Option<Arc<dyn Context>> {
     if let Err(reason) = hypervisor() {
         println!("no hypervisor, skipping: {reason}");
         return None;
     }
     let home = home();
     std::fs::create_dir_all(&home).expect("create the test runtime home");
-    let backend = LocalBackend::builder()
+    let backend = LocalContext::builder()
         .home(&home)
         .config_path(home.join("config.json"))
         .deployment_profile(profile)
-        .build_lazy()
-        .expect("build the local backend");
+        .build()
+        .expect("build the local context");
     if microsandbox::setup::resolve_runtime(backend.config()).is_err() {
         if std::env::var_os("TEMPS_E2E_MICROSANDBOX_INSTALL").is_none() {
             println!(
@@ -120,7 +120,7 @@ async fn backend(profile: DeploymentProfile) -> Option<Arc<dyn Backend>> {
             .await
             .expect("install the pinned microsandbox runtime");
     }
-    Some(Arc::new(backend) as Arc<dyn Backend>)
+    Some(Arc::new(backend) as Arc<dyn Context>)
 }
 
 /// Loopback listeners that greet with `ok-<port>`.
@@ -185,7 +185,9 @@ async fn with_vm<F, Fut>(
         return;
     };
     let _serial = SERIAL.lock().await;
-    let mut builder = Sandbox::builder(name)
+    let mut builder = backend
+        .sandboxes()
+        .builder(name)
         .image(IMAGE)
         .cpus(1)
         .memory(256)
@@ -194,13 +196,14 @@ async fn with_vm<F, Fut>(
     if let Some((host, guest)) = publish {
         builder = builder.port(host, guest);
     }
-    let sandbox = microsandbox::with_backend(backend.clone(), builder.create())
+    let sandbox = builder
+        .create()
         .await
         .unwrap_or_else(|e| panic!("boot {name}: {e}"));
     let outcome = std::panic::AssertUnwindSafe(body(sandbox.clone()))
         .catch_unwind()
         .await;
-    if let Err(e) = microsandbox::with_backend(backend, sandbox.destroy()).await {
+    if let Err(e) = sandbox.destroy().await {
         println!("destroy {name}: {e}");
     }
     if let Err(panic) = outcome {

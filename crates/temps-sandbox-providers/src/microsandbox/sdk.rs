@@ -11,12 +11,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ::microsandbox::sandbox::{
-    DeploymentProfile, FsEntryKind, FsSetAttrs, RlimitResource, SandboxHandle as MsbSandboxHandle,
-    SandboxStatus, SecurityProfile,
+    DeploymentProfile, FsEntryKind, FsSetAttrs, RlimitResource, SandboxRecord, SandboxStatus,
+    SecurityProfile,
 };
 use ::microsandbox::setup::{InstallOptions, ResolvedRuntime, RuntimeOrigin};
 use ::microsandbox::{
-    ExecEvent, LocalBackend, MicrosandboxError, NetworkPolicy, NetworkProfile, Sandbox,
+    Context, ExecEvent, LocalContext, MicrosandboxError, NetworkPolicy, NetworkProfile, Sandbox,
 };
 
 use super::{
@@ -386,8 +386,8 @@ impl StreamCapture {
 
 pub struct MicrosandboxSandboxProvider {
     config: MicrosandboxSandboxConfig,
-    /// The one backend every SDK call is bound to.
-    backend: Arc<dyn ::microsandbox::Backend>,
+    /// The one SDK context every call is bound to.
+    context: Arc<dyn Context>,
     /// Live agent connections by VM name. Connecting performs a handshake
     /// with the in-guest agent, so it's reused across calls. Entries are
     /// evicted on stop/destroy and on any SDK error, so a stale connection
@@ -404,21 +404,21 @@ impl MicrosandboxSandboxProvider {
     /// Build the provider. Resolves configuration only — no files are
     /// created, no runtime is installed, nothing touches the network.
     pub fn new(config: MicrosandboxSandboxConfig) -> Result<Self, AgentError> {
-        let backend = build_local_backend(&config)?;
+        let context = build_local_context(&config)?;
         Ok(Self {
             config,
-            backend: Arc::new(backend),
+            context: Arc::new(context),
             live: Mutex::new(HashMap::new()),
             pty_bootstrap: Mutex::new(HashMap::new()),
         })
     }
 
-    fn local(&self) -> Result<&LocalBackend, AgentError> {
-        self.backend
+    fn local(&self) -> Result<&LocalContext, AgentError> {
+        self.context
             .as_local()
             .ok_or_else(|| AgentError::SandboxProviderUnavailable {
                 provider: PROVIDER_NAME.to_string(),
-                reason: "the microsandbox SDK backend is not a local backend".to_string(),
+                reason: "the microsandbox SDK context is not a local context".to_string(),
             })
     }
 
@@ -549,11 +549,11 @@ impl MicrosandboxSandboxProvider {
     }
 
     /// Look the VM up in the SDK registry. `Ok(None)` when it doesn't exist.
-    async fn lookup(&self, name: &str) -> Result<Option<MsbSandboxHandle>, AgentError> {
+    async fn lookup(&self, name: &str) -> Result<Option<SandboxRecord>, AgentError> {
         match self
-            .backend
-            .sandboxes()
-            .get(self.backend.clone(), name)
+            .context
+            .sandbox_ops()
+            .get(self.context.clone(), name)
             .await
         {
             Ok(handle) => Ok(Some(handle)),
@@ -563,10 +563,14 @@ impl MicrosandboxSandboxProvider {
     }
 
     /// A live agent connection to a running VM.
+    ///
+    /// The VM's status is read from the SDK registry on every call, also when
+    /// a connection is cached: since 0.8 a guest operation on a `Sandbox`
+    /// whose VM is stopped or crashed boots it again, attached to this
+    /// process, instead of failing. Temps decides when a VM boots (`start`,
+    /// `create`, resume), so a VM that is not running is reported as such and
+    /// the caller's liveness handling (marking the row stopped) runs.
     async fn connected(&self, name: &str) -> Result<Sandbox, AgentError> {
-        if let Some(sandbox) = self.cache_get(name) {
-            return Ok(sandbox);
-        }
         let handle = self
             .lookup(name)
             .await?
@@ -574,6 +578,18 @@ impl MicrosandboxSandboxProvider {
                 run_id: 0,
                 sandbox: name.to_string(),
             })?;
+        let status = handle.status_snapshot();
+        if !accepts_guest_operations(status) {
+            self.evict(name);
+            return Err(Self::err(
+                name,
+                "connect",
+                format!("VM is not running (status: {status:?})"),
+            ));
+        }
+        if let Some(sandbox) = self.cache_get(name) {
+            return Ok(sandbox);
+        }
         let sandbox = handle
             .connect_with_timeout(CONNECT_TIMEOUT)
             .await
@@ -911,7 +927,10 @@ impl MicrosandboxSandboxProvider {
         validate_env_keys(name, config.env_vars.keys())?;
         let run_id = config.run_id;
 
-        let mut builder = Sandbox::builder(name)
+        let mut builder = self
+            .context
+            .sandboxes()
+            .builder(name)
             .image(image)
             .cpus(plan.cpus)
             .memory(plan.memory_mib)
@@ -936,7 +955,8 @@ impl MicrosandboxSandboxProvider {
 
         // Detached: the VM outlives this process, like Firecracker VMs, and
         // is recovered by name after a restart.
-        ::microsandbox::with_backend(self.backend.clone(), builder.create_detached())
+        builder
+            .create_detached()
             .await
             .map_err(|e| AgentError::SandboxCreationFailed {
                 run_id,
@@ -2001,16 +2021,16 @@ fn guest_security_profile(allow_docker: bool) -> SecurityProfile {
     }
 }
 
-fn build_local_backend(config: &MicrosandboxSandboxConfig) -> Result<LocalBackend, AgentError> {
+fn build_local_context(config: &MicrosandboxSandboxConfig) -> Result<LocalContext, AgentError> {
     let home = config.home();
-    LocalBackend::builder()
+    LocalContext::builder()
         .home(&home)
         .config_path(config.config_path())
         // Host-side isolation floor: no host vsock routes, bounded
-        // per-sandbox connection tables. Applied to every VM this backend
+        // per-sandbox connection tables. Applied to every VM this context
         // launches regardless of what a sandbox spec requests.
         .deployment_profile(DeploymentProfile::MultiTenant)
-        .build_lazy()
+        .build()
         .map_err(|e| {
             AgentError::from(MicrosandboxUnavailable::InvalidConfiguration {
                 home: home.display().to_string(),
@@ -2054,7 +2074,7 @@ fn classify_runtime_version(
 }
 
 fn resolve_runtime(
-    local: &LocalBackend,
+    local: &LocalContext,
     home: &Path,
 ) -> Result<ResolvedRuntime, MicrosandboxUnavailable> {
     let runtime = ::microsandbox::setup::resolve_runtime(local.config()).map_err(|e| match e {
@@ -2098,12 +2118,12 @@ fn validate_env_keys<'a>(
 pub(super) fn runtime_probe(
     config: &MicrosandboxSandboxConfig,
 ) -> Result<(), MicrosandboxUnavailable> {
-    let backend =
-        build_local_backend(config).map_err(|e| MicrosandboxUnavailable::InvalidConfiguration {
+    let context =
+        build_local_context(config).map_err(|e| MicrosandboxUnavailable::InvalidConfiguration {
             home: config.home().display().to_string(),
             detail: e.to_string(),
         })?;
-    resolve_runtime(&backend, &config.home()).map(|_| ())
+    resolve_runtime(&context, &config.home()).map(|_| ())
 }
 
 /// Restrict a directory to the owner (0700). The SDK home holds the SDK
@@ -2154,6 +2174,13 @@ fn guest_entry_name(path: &str) -> Option<&str> {
     (!name.is_empty() && name != "." && name != ".." && !name.contains('\0')).then_some(name)
 }
 
+/// Whether a VM in `status` may take guest operations without the SDK booting
+/// it first. Only a VM that is already up qualifies; every other state would
+/// make 0.8's `Sandbox` start it (or wait for a start nobody asked for).
+fn accepts_guest_operations(status: SandboxStatus) -> bool {
+    matches!(status, SandboxStatus::Running | SandboxStatus::Draining)
+}
+
 /// Whether `dir` is an existing directory with at least one entry — i.e.
 /// there is a prepared workspace to copy into a new VM.
 fn workspace_has_entries(dir: &Path) -> bool {
@@ -2163,6 +2190,22 @@ fn workspace_has_entries(dir: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_running_vm_takes_guest_operations() {
+        // Anything else would let the SDK boot the VM implicitly on exec.
+        assert!(accepts_guest_operations(SandboxStatus::Running));
+        assert!(accepts_guest_operations(SandboxStatus::Draining));
+        for status in [
+            SandboxStatus::Created,
+            SandboxStatus::Starting,
+            SandboxStatus::Stopped,
+            SandboxStatus::Crashed,
+            SandboxStatus::Paused,
+        ] {
+            assert!(!accepts_guest_operations(status), "{status:?}");
+        }
+    }
 
     #[test]
     fn pinned_runtime_version_matches_the_sdk_this_build_links() {
