@@ -70,8 +70,9 @@ ROLLBACK_DB_NAME=${ROLLBACK_DB_NAME:-${DB_NAME}_rollback}
 WORK_DIR=${WORK_DIR:-$(mktemp -d)}
 # Absolute: a release without `temps migrate` is started from inside it, and a
 # relative path would then name a different data directory for that binary.
+# CDPATH is cleared so `cd` resolves against this directory and prints nothing.
 mkdir -p "$WORK_DIR"
-WORK_DIR=$(cd "$WORK_DIR" && pwd)
+WORK_DIR=$(CDPATH="" cd -- "$WORK_DIR" && pwd)
 HTTP_PORT=${HTTP_PORT:-18690}
 CONSOLE_PORT=${CONSOLE_PORT:-18691}
 TLS_PORT=${TLS_PORT:-18693}
@@ -99,8 +100,8 @@ mkdir -p "$DATA_DIR" "$LOG_DIR"
 chmod 700 "$WORK_DIR" "$DATA_DIR"
 
 # Absolute, so a server started from another directory still finds them.
-OLD_BIN=$(cd "$(dirname "$OLD_BIN")" && pwd)/$(basename "$OLD_BIN")
-NEW_BIN=$(cd "$(dirname "$NEW_BIN")" && pwd)/$(basename "$NEW_BIN")
+OLD_BIN=$(CDPATH="" cd -- "$(dirname "$OLD_BIN")" && pwd)/$(basename "$OLD_BIN")
+NEW_BIN=$(CDPATH="" cd -- "$(dirname "$NEW_BIN")" && pwd)/$(basename "$NEW_BIN")
 # Releases before v0.1.0 predate `temps migrate`; see the header.
 OLD_HAS_MIGRATE=1
 "$OLD_BIN" migrate --help >/dev/null 2>&1 || OLD_HAS_MIGRATE=0
