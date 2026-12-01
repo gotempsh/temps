@@ -144,20 +144,22 @@ impl DomainService {
                 .mx_record
                 .as_ref()
                 .and_then(|r| r.priority.map(|p| p as i16))),
-            provider_identity_id: Set(Some(identity.provider_identity_id)),
+            provider_identity_id: Set(Some(identity.provider_identity_id.clone())),
             ..Default::default()
         };
 
-        let result = domain.insert(self.db.as_ref()).await.map_err(|e| {
-            if is_unique_violation(&e) {
-                EmailError::DomainAlreadyExists {
-                    domain: request.domain.clone(),
-                    provider_id: request.provider_id,
-                }
-            } else {
-                EmailError::from(e)
+        let result = match domain.insert(self.db.as_ref()).await {
+            Ok(result) => result,
+            Err(e) => {
+                return Err(release_unstored_identity(
+                    provider_instance.as_ref(),
+                    &request,
+                    &identity.provider_identity_id,
+                    e,
+                )
+                .await)
             }
-        })?;
+        };
 
         info!(
             "Created email domain {} with id: {}",
@@ -959,6 +961,40 @@ impl DomainService {
 /// as "already exists" would hide a permission/RLS misconfiguration behind
 /// an incorrect 409, so it is left to fall through to the generic database
 /// error path instead.
+/// The error for a sender domain whose identity `provider` created but whose
+/// row could not be stored, after releasing what nothing in Temps refers to.
+///
+/// When another row holds the domain the identity may be that row's (a
+/// provider keys identities by domain), so it is left alone and the domain is
+/// reported as taken. Otherwise the identity this registration created is
+/// removed, so registering the domain again does not meet an identity the
+/// provider says already exists and nothing here owns.
+async fn release_unstored_identity(
+    provider: &dyn crate::providers::EmailProvider,
+    request: &CreateDomainRequest,
+    provider_identity_id: &str,
+    insert_error: sea_orm::DbErr,
+) -> EmailError {
+    if is_unique_violation(&insert_error) {
+        return EmailError::DomainAlreadyExists {
+            domain: request.domain.clone(),
+            provider_id: request.provider_id,
+        };
+    }
+    if let Err(cleanup_error) = provider
+        .delete_identity(&request.domain, Some(provider_identity_id))
+        .await
+    {
+        error!(
+            domain = %request.domain,
+            provider_id = request.provider_id,
+            error = %cleanup_error,
+            "Removing the provider identity of a sender domain that could not be stored failed"
+        );
+    }
+    EmailError::from(insert_error)
+}
+
 fn is_unique_violation(err: &sea_orm::DbErr) -> bool {
     err.sql_err()
         .is_some_and(|e| matches!(e, sea_orm::SqlErr::UniqueConstraintViolation(_)))
@@ -973,6 +1009,38 @@ mod tests {
     use temps_core::EncryptionService;
     use temps_entities::email_providers;
     use temps_test_utils::TestDatabase;
+
+    /// A domain whose row cannot be stored after the provider created its
+    /// identity leaves no identity behind, so it can be registered again.
+    #[tokio::test]
+    async fn an_identity_whose_domain_cannot_be_stored_is_removed_from_the_provider() {
+        let provider = MockEmailProvider::new();
+        let request = CreateDomainRequest {
+            provider_id: 3,
+            domain: "mail.example.test".to_string(),
+        };
+
+        let error = release_unstored_identity(
+            &provider,
+            &request,
+            "identity-1",
+            sea_orm::DbErr::Custom("connection reset while inserting".to_string()),
+        )
+        .await;
+
+        assert_eq!(
+            provider
+                .delete_identity_count
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("connection reset while inserting"),
+            "{error}"
+        );
+    }
 
     // Helper to create a test encryption service
     fn create_test_encryption_service() -> Arc<EncryptionService> {

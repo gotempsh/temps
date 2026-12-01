@@ -237,7 +237,9 @@ mod tests {
     use axum::body::Body;
     use axum::http::Request;
     use axum::middleware;
-    use sea_orm::{ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, QueryFilter};
+    use sea_orm::{
+        ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter,
+    };
     use temps_authz::{ApiKeyScope, AuthContext, Permission, Role};
     use temps_entities::{email_domain_projects, email_domains};
     use tower::ServiceExt;
@@ -456,6 +458,42 @@ mod tests {
             .is_authorized_for_project(shared.id, project)
             .await
             .unwrap());
+    }
+
+    /// A domain an administrator stored with its root dot is the same domain
+    /// a project names without it: a conflict, no second row, no grant.
+    #[tokio::test]
+    async fn an_existing_domain_stored_with_a_root_dot_is_a_conflict() {
+        let Some((db, state)) = setup_test_env().await else {
+            return;
+        };
+        let provider_id = create_smtp_provider(&state).await;
+        let project = create_test_project(&db.db).await;
+        email_domains::ActiveModel {
+            provider_id: Set(provider_id),
+            domain: Set("Rooted.Example.test.".to_string()),
+            status: Set("verified".to_string()),
+            ..Default::default()
+        }
+        .insert(db.db.as_ref())
+        .await
+        .unwrap();
+
+        let response = app(state.clone(), project_key(project, None))
+            .oneshot(register(project, "rooted.example.test"))
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(grants_for(&db, project).await, 0);
+        assert_eq!(
+            email_domains::Entity::find()
+                .count(db.db.as_ref())
+                .await
+                .unwrap(),
+            1,
+            "no second row for the same domain"
+        );
     }
 
     #[tokio::test]

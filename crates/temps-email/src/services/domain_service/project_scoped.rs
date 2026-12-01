@@ -8,10 +8,7 @@
 //! register a domain nobody has registered yet: it is created and granted to
 //! that project only, in one operation.
 
-use sea_orm::{
-    sea_query::{Expr, Func},
-    ColumnTrait, EntityTrait, QueryFilter,
-};
+use sea_orm::{sea_query::Expr, ColumnTrait, EntityTrait, QueryFilter};
 use temps_entities::{email_domains, projects};
 use tracing::{error, info};
 
@@ -57,8 +54,14 @@ impl DomainService {
             return Err(EmailError::ProjectNotFound(project_id));
         }
 
+        // Stored names are compared in the same canonical form as `domain`:
+        // an administrator may have registered `Example.test.` with its root
+        // dot, which is the same domain.
         if let Some(existing) = email_domains::Entity::find()
-            .filter(Expr::expr(Func::lower(Expr::col(email_domains::Column::Domain))).eq(&domain))
+            .filter(Expr::cust_with_values(
+                "lower(rtrim(btrim(\"email_domains\".\"domain\"), '.')) = $1",
+                [domain.clone()],
+            ))
             .one(self.db.as_ref())
             .await?
         {
