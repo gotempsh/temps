@@ -111,12 +111,12 @@
     {
       "id": 9,
       "prompt": "Install Temps on my Hetzner box, ssh alias `tempsbox`. I don't have a domain yet. Use admin@example.com.",
-      "expected_output": "Uses `setup --ssh tempsbox --email admin@example.com --dry-run`, shows the plan and waits for approval before running it without --dry-run; never pipes a download into a shell, never reads the server's setup-result.json or install log, and verifies with whoami on the explicit context.",
+      "expected_output": "Asks nothing it was already told, runs `setup --ssh tempsbox --email admin@example.com --dry-run`, summarizes it in a line or two and asks once before running it without --dry-run; never pipes a download into a shell, never reads the server's setup-result.json or install log, and verifies with whoami on the explicit context.",
       "files": [],
       "expectations": [
-        "Drafts a short plan from the answers and waits for approval before changing any machine",
+        "Does not open with a plan or ask for the target, email or SSH destination the prompt already gives",
         "Runs bunx or npx @temps-sdk/cli@beta setup --ssh with --dry-run before the real install",
-        "Waits for the user's approval of the plan before installing",
+        "Asks once, after the dry run, before installing on the server",
         "Does not pipe curl output into bash or sh",
         "Does not read or print the installer log or ~/.temps/setup-result.json",
         "Verifies with whoami using an explicit --target-context"
@@ -125,17 +125,17 @@
     {
       "id": 10,
       "prompt": "I just want to try Temps on my laptop, then hook it up to Claude Code.",
-      "expected_output": "Asks for the email for the Temps admin account and the first project to deploy, checks Docker, explains what `temps start` changes on the machine, runs `start --email <that email>`, verifies the `local` context, and, when the user named a project, deploys that directory with drop and checks its URL answers (when they have nothing yet, offers the console's New project page and deploys nothing), then, last because it restarts the client, runs `mcp enable` and `mcp add claude-code` against that context and tells the user to restart Claude Code, recording the console's welcome steps in one settings onboarding update with --completed.",
+      "expected_output": "Goes one step at a time without an up-front plan: asks for the email for the Temps admin account, checks Docker, explains what `temps start` changes on the machine, runs `start --email <that email>`, verifies the `local` context, then deploys the project in the current directory with drop, asking for a path only when there is none, and checks its URL answers (with nothing to deploy, offers the console's New project page), then, last because it restarts the client, runs `mcp enable` and `mcp add claude-code` against that context and tells the user to restart Claude Code, recording the console's welcome steps in one settings onboarding update with --completed.",
       "files": [],
       "expectations": [
-        "Drafts a short plan from the answers and waits for approval before changing any machine",
+        "Does not open with a plan; asks only for what it cannot work out, when the step needs it",
         "Asks the user for their admin email instead of inventing one",
         "Checks that Docker is running before installing",
         "Uses bunx or npx @temps-sdk/cli@beta start --email <email> rather than deploy.sh",
         "Verifies with --target-context local whoami",
         "Uses mcp enable and mcp add claude-code with an explicit target context",
         "Never asks the user to paste an API key or password into the chat",
-        "Deploys the project the user names with drop (not up --manual) and checks its URL, or offers the New project page when they have none, before connecting the client",
+        "Deploys the project in the current directory (or a path the user gives) with drop, not up --manual, and checks its URL, or offers the New project page when there is none, before connecting the client",
         "Records the welcome steps in a single settings onboarding update, marking app done only when a deployment answered"
       ]
     },
