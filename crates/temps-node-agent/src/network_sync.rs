@@ -845,7 +845,8 @@ async fn run(
                             if let Some(address) =
                                 mesh.configured.as_ref().map(|interface| interface.address)
                             {
-                                let routes = route_sweep_rx.clone();
+                                // No overlay, no route sweep to wait for.
+                                let routes = OVERLAY_SUPPORTED.then(|| route_sweep_rx.clone());
                                 stranded
                                     .on_mesh_ready(address, rebuilt, move |address| {
                                         tokio::spawn(

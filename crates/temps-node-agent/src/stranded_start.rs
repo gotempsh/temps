@@ -505,12 +505,14 @@ async fn start_once_docker_answers(
 }
 
 /// One scan: start the stranded containers once Docker answers, then
-/// install the overlay routes of the containers it started.
+/// install the overlay routes of the containers it started. `routes` is
+/// `None` on a node that runs no overlay (a Mac worker): no sweep ever
+/// comes there, so the scan does not wait for one.
 pub(crate) async fn run_scan(
     engine: &dyn ContainerEngine,
     address: Ipv4Addr,
     retry: &RetryConfig,
-    routes: watch::Receiver<Option<RouteSweep>>,
+    routes: Option<watch::Receiver<Option<RouteSweep>>>,
     route_wait: Duration,
 ) {
     let report = start_once_docker_answers(engine, address, retry).await;
@@ -524,7 +526,7 @@ pub(crate) async fn run_scan(
         "restarted containers whose published ports could not bind the WireGuard mesh \
          address before it existed"
     );
-    if !report.started.is_empty() {
+    if let Some(routes) = routes.filter(|_| !report.started.is_empty()) {
         install_routes(engine, address, routes, route_wait).await;
     }
 }
@@ -569,7 +571,7 @@ async fn install_routes(
 /// `DOCKER_HOST`), which no retry inside the scan can fix.
 pub(crate) async fn start_containers_stranded_on_mesh(
     address: Ipv4Addr,
-    routes: watch::Receiver<Option<RouteSweep>>,
+    routes: Option<watch::Receiver<Option<RouteSweep>>>,
 ) -> bool {
     let docker = match Docker::connect_with_local_defaults() {
         Ok(docker) => docker,
@@ -957,7 +959,7 @@ mod tests {
             &engine,
             MESH,
             &quick_retry(3),
-            routes,
+            Some(routes),
             Duration::from_secs(1),
         )
         .await;
@@ -976,7 +978,7 @@ mod tests {
             &engine,
             MESH,
             &quick_retry(3),
-            routes,
+            Some(routes),
             Duration::from_secs(1),
         )
         .await;
@@ -995,7 +997,7 @@ mod tests {
             &engine,
             MESH,
             &quick_retry(1),
-            routes,
+            Some(routes),
             Duration::from_secs(1),
         )
         .await;
@@ -1014,7 +1016,7 @@ mod tests {
                     engine.as_ref(),
                     MESH,
                     &quick_retry(1),
-                    routes,
+                    Some(routes),
                     Duration::from_secs(60),
                 )
                 .await
@@ -1046,7 +1048,7 @@ mod tests {
             &engine,
             MESH,
             &quick_retry(1),
-            routes,
+            Some(routes),
             Duration::from_secs(60),
         )
         .await;
@@ -1062,7 +1064,7 @@ mod tests {
             &engine,
             MESH,
             &quick_retry(1),
-            routes,
+            Some(routes),
             Duration::from_secs(60),
         )
         .await;
@@ -1317,5 +1319,25 @@ mod tests {
         assert!(report.started.is_empty());
         assert_eq!(report.failed.len(), 1);
         assert!(engine.restarted.lock().expect("restarted lock").is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_node_without_an_overlay_does_not_wait_for_a_route_sweep() {
+        let engine = stranded_app();
+
+        // Paused time: a wait for the sweep would only end at its timeout.
+        let started_at = tokio::time::Instant::now();
+        run_scan(
+            &engine,
+            MESH,
+            &quick_retry(1),
+            None,
+            Duration::from_secs(300),
+        )
+        .await;
+
+        assert_eq!(*engine.started.lock().expect("started lock"), vec!["app"]);
+        assert!(engine.swept.lock().expect("swept lock").is_empty());
+        assert!(started_at.elapsed() < Duration::from_secs(300));
     }
 }
