@@ -71,41 +71,127 @@ Debian 12+); at least 2 CPU cores, 4 GB RAM and 20 GB disk; key-based SSH with a
 host key the user has already verified; root or passwordless sudo; inbound TCP
 22, 80 and 443 for a public install.
 
-Run the read-only dry run first:
+Install it yourself over SSH, one step at a time, choosing each setting from
+the user's answers. Do not use the npm CLI's `setup --ssh`: it can only install
+QuickStart, takes no domain or TLS choice, and reports a failure without the
+reason. Run every command as `ssh $ssh_opts "$ssh_destination" '...'`, where
+`ssh_opts` is `-o BatchMode=yes` plus the `-i <key>` and `-p <port>` the user
+gave. Never edit their `~/.ssh/config`. If your shell cannot reach their SSH
+key (a sandboxed shell, as in a desktop chat app), say so and suggest running
+the install from a coding agent in a terminal (Claude Code, Codex, Cursor)
+instead of handing them the commands.
 
-```bash
-bunx @temps-sdk/cli@beta setup --ssh "$ssh_destination" \
-  --email "$admin_email" --context production --dry-run
-```
+Ask, when the step needs it:
 
-Summarize what it will do in a line or two (the server, the mode and the
-console address) and ask once whether to install. Only after the user says
-yes, run the same command without `--dry-run`. Do not add `--yes` unless the
-user approved this dry run in this session. `setup` installs QuickStart over SSH (an sslip.io console
-address with HTTPS when there is no domain), waits for it to become healthy and
-saves a signed-in CLI context. Read [the setup reference](../references/commands/setup.md)
-for channel and version pins.
+- Whether they have a domain. Without one, use `<server-ip-with-dashes>.sslip.io`.
+  With one, they create two DNS A records pointing at the server (`<domain>`
+  and `*.<domain>`); check both resolve before step 5.
+- The release channel only if they mention one: use `beta` otherwise (the
+  `stable` channel currently resolves to an old release), or the version they
+  name.
 
-`setup` refuses rather than guesses when the host key is unknown, a different
-installation already exists, or the selected mode conflicts with an existing
-one. Report its error verbatim and stop; do not work around it. In particular:
+Keep this layout: `upgrade.sh` and `undeploy.sh` rely on it. Run as root or
+with `sudo -n`.
 
-- An unknown host key needs the user to verify the fingerprint through the
-  provider's console. `ssh-keyscan` alone is not verification.
-- An existing installation is connected with `login`, not reinstalled. See
-  [Connect the AI client](#connect-the-ai-client).
-- Never stop, replace or delete a service that already runs on the server.
+1. **Check the server, read-only.** OS and architecture, RAM, free disk, root
+   or passwordless sudo, whether ports 80, 443 and 8081 are free, whether
+   Docker is installed, and what an earlier install left:
+   `systemctl is-active temps`; whether `/etc/systemd/system/temps.service`,
+   `/etc/temps/temps.env` and `/root/.temps/data/encryption_key` exist (never
+   read them); `/root/.temps/bin/temps --version`; a `temps-timescaledb`
+   container. `BatchMode` never accepts an unknown host key: if SSH fails, tell
+   the user how to fix it (key login; a host key they check against the
+   provider's console by connecting once themselves; `ssh-keyscan` alone is
+   not verification) and wait.
+   - Temps already running: connect to it with `login`
+     ([Connect the AI client](#connect-the-ai-client)); never reinstall it.
+   - Pieces of a failed attempt: say what you found and ask whether to reuse
+     them (keep the database container and its volume) or start over with
+     `undeploy.sh --purge-data` (downloaded to a file on the server, never
+     piped), which deletes them.
 
-For a domain, advanced mode, a specific runtime release or a host where `setup` cannot
-run, use the `temps-platform-setup` skill when it is installed. It covers the
-digest-checked installer, headless flags and DNS. Without it, do not run an
-installer yourself: point the user to the installation guide at
-https://temps.sh/docs/quickstart, which has them download the installer,
-read it, and run it on the server.
+   Then tell the user in a line what you will install and where, and ask once
+   before changing the server.
+2. **Docker.** If it is missing, `apt-get install -y docker.io`, then
+   `systemctl enable --now docker`.
+3. **Database.** Generate its password on the server inside one remote script,
+   so it never appears in your output:
 
-The installer log and `~/.temps/setup-result.json` on the server contain the
-first administrator password and an API key. Never read, print or copy them.
-The user reads them on the server.
+   ```sh
+   set -eu; umask 077; mkdir -p /etc/temps
+   pw=$(openssl rand -hex 24)
+   docker run -d --name temps-timescaledb --restart unless-stopped --shm-size=2g \
+     -e POSTGRES_USER=temps -e POSTGRES_PASSWORD="$pw" -e POSTGRES_DB=temps \
+     -p 127.0.0.1:5432:5432 -v temps-db-data:/home/postgres/pgdata/data \
+     timescale/timescaledb-ha:pg18 >/dev/null
+   # The password is filled in here on the server and only ever lands in this file.
+   printf 'TEMPS_DATABASE_URL="%s://%s:%s@127.0.0.1:%s/temps?sslmode=disable"\n' \
+     postgresql temps "$pw" 5432 > /etc/temps/temps.env
+   chmod 600 /etc/temps/temps.env
+   ```
+
+   If 5432 is taken, use the first free port from 5433 to 5452 in both places
+   (the `-p` mapping and the last `printf` argument).
+   When reusing an existing `temps-timescaledb` with no `/etc/temps/temps.env`,
+   write the file from the container's `POSTGRES_PASSWORD`
+   (`docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}'`) and its
+   published port, inside the remote script. Wait until
+   `docker exec temps-timescaledb pg_isready -U temps` succeeds.
+4. **Binary.** Download `https://temps.sh/install.sh` to a file on the server
+   and run `bash <file> --channel <channel>` (or `bash <file> <version>`). It
+   verifies the release and installs, or replaces, `/root/.temps/bin/temps`.
+   Then `ln -sf /root/.temps/bin/temps /usr/local/bin/temps` and check
+   `temps --version` shows the release you asked for: a binary an earlier
+   attempt left on another channel makes the next step fail with exit code 2.
+5. **Configure.** With the server's `temps` binary (not the npm CLI):
+
+   ```sh
+   set -eu; set -a; . /etc/temps/temps.env; set +a
+   [ -s /root/.temps/admin-password ] || (umask 077; openssl rand -base64 18 > /root/.temps/admin-password)
+   mkdir -p /root/.temps/data
+   temps setup --auto --admin-email "$admin_email" --admin-password-file /root/.temps/admin-password \
+     --wildcard-domain "*.$domain" --external-url "http://console.$domain" \
+     --server-ip "$server_ip" --letsencrypt-email "$admin_email" --data-dir /root/.temps/data
+   ```
+
+   If it fails, report only the lines that say what failed.
+6. **Service.** Write `/etc/systemd/system/temps.service`:
+
+   ```ini
+   [Unit]
+   Description=Temps Platform Server
+   After=network.target docker.service
+   Wants=docker.service
+
+   [Service]
+   Type=simple
+   User=root
+   WorkingDirectory=/root/.temps
+   EnvironmentFile=/etc/temps/temps.env
+   ExecStart=/root/.temps/bin/temps serve --address=0.0.0.0:80 --tls-address=0.0.0.0:443 --data-dir=/root/.temps/data --console-address=0.0.0.0:8081 --disable-https-redirect
+   Restart=always
+   RestartSec=5
+   LimitNOFILE=65535
+   AmbientCapabilities=CAP_NET_BIND_SERVICE
+   Environment=HOME=/root
+
+   [Install]
+   WantedBy=multi-user.target
+   ```
+
+   Run `systemctl daemon-reload && systemctl enable --now temps`, wait up to a
+   minute for `curl -sf http://localhost:8081/health`, and check
+   `journalctl -u temps -n 400` for `on-demand TLS enabled: certificate manager
+   started`. If it is unhealthy, show the user the last 40 journal lines.
+
+The console is `https://console.<domain>` and apps are reachable at
+`https://<app>.<domain>`. Connect this computer with `login` as in
+[Connect the AI client](#connect-the-ai-client), using `--context production`.
+The server keeps the admin password in `/root/.temps/admin-password`: tell the
+user to read it there (`ssh <destination> cat /root/.temps/admin-password`).
+Never read, print or copy it, the database password or an API key, and never
+stop, replace or delete a service that already runs on the server without the
+user's yes.
 
 ## 4. A new server
 
@@ -122,9 +208,9 @@ continue with [an existing server](#3-an-existing-server).
 bunx @temps-sdk/cli@beta --target-context "$context" whoami
 ```
 
-Use `local` for this computer and the `--context` value for a server. Report
+Use `local` for this computer and `production` for a server. Report
 the identity and console URL. Then request the console URL over HTTPS (HTTP for
-`local`) with a bounded retry, since a QuickStart certificate is issued on the
+`local`) with a bounded retry, since the server's certificate is issued on the
 first request. Never disable TLS verification.
 
 ## Connect the AI client
@@ -168,9 +254,10 @@ questions about the console's welcome steps: the install already covered the
 machine and the address.
 
 1. Tell the user, in a few lines: the console URL, where to find the first
-   password (the CLI output or `~/.temps/local/state.json` for `start`; the
-   server for `setup`), and where apps will be reachable (this computer only
-   for `start`; the QuickStart sslip.io address or their domain for `setup`).
+   password (the CLI output or `~/.temps/local/state.json` for `start`;
+   `/root/.temps/admin-password` on a server), and where apps will be
+   reachable (this computer only for `start`; `https://<app>.<domain>` on a
+   server).
 2. Deploy their project. Use the one in the current directory when there is
    one, without asking; ask for a path only when the directory has no
    project or holds several:
@@ -218,7 +305,7 @@ machine and the address.
      --later '[{"step":"agents","reason":"Not connected yet"}]' --completed
    ```
 
-   Mark `host` and `reach` done: `start` and `setup` check the machine and set
+   Mark `host` and `reach` done: the install checked the machine and set
    the address. Mark `app` done only when a deployment answered, and `agents`
    only when step 3 connected the tool; leave the others for later with the
    reason.
