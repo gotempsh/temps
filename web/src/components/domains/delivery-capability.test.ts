@@ -3,7 +3,10 @@
 
 import { describe, expect, test } from 'bun:test'
 import type { CloudflareProjectCapability } from '@/api/client'
-import { onlyCloudflareProfileMissing } from './delivery-capability'
+import {
+  deliveryChoiceLocked,
+  onlyCloudflareProfileMissing,
+} from './delivery-capability'
 
 function capability(
   overrides: Partial<CloudflareProjectCapability>
@@ -45,5 +48,30 @@ describe('onlyCloudflareProfileMissing', () => {
       false
     )
     expect(onlyCloudflareProfileMissing(undefined)).toBe(false)
+  })
+})
+
+describe('deliveryChoiceLocked', () => {
+  const ready = {
+    capabilityPending: false,
+    capabilityError: false,
+    creatingCloudflareProfile: false,
+  }
+
+  test('is open once availability loaded and nothing is being created', () => {
+    expect(deliveryChoiceLocked(ready)).toBe(false)
+  })
+
+  test('stays locked while the Cloudflare profile is being created', () => {
+    expect(
+      deliveryChoiceLocked({ ...ready, creatingCloudflareProfile: true })
+    ).toBe(true)
+  })
+
+  test('stays locked while availability loads or after it failed', () => {
+    expect(deliveryChoiceLocked({ ...ready, capabilityPending: true })).toBe(
+      true
+    )
+    expect(deliveryChoiceLocked({ ...ready, capabilityError: true })).toBe(true)
   })
 })

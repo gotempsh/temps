@@ -43,3 +43,21 @@ export function onlyCloudflareProfileMissing(
     capability.setup_path === '/delivery-profiles'
   )
 }
+
+/**
+ * The provider choice is locked while availability loads or failed to
+ * load, and while the Cloudflare profile is being created: creating it
+ * selects Cloudflare when it finishes, which must not overwrite a provider
+ * the user picked in the meantime.
+ */
+export function deliveryChoiceLocked(state: {
+  capabilityPending: boolean
+  capabilityError: boolean
+  creatingCloudflareProfile: boolean
+}): boolean {
+  return (
+    state.capabilityPending ||
+    state.capabilityError ||
+    state.creatingCloudflareProfile
+  )
+}

@@ -9,6 +9,7 @@ import { Link } from 'react-router'
 import { toast } from 'sonner'
 import {
   defaultDeliveryChoice,
+  deliveryChoiceLocked,
   onlyCloudflareProfileMissing,
   useDeliveryProjectCapability,
 } from './delivery-capability'
@@ -123,7 +124,11 @@ export function DeliveryProjectOption({
             : undefined
         }
         bunnyConfigured={capability.data?.bunny_configured ?? false}
-        disabled={capability.isPending || capability.isError}
+        disabled={deliveryChoiceLocked({
+          capabilityPending: capability.isPending,
+          capabilityError: capability.isError,
+          creatingCloudflareProfile: createCloudflareProfile.isPending,
+        })}
       />
     </div>
   )
