@@ -2550,6 +2550,8 @@ fn parse_retry_after(detail: &str) -> Option<DateTime<Utc>> {
 
 mod dns01;
 mod dns01_provider;
+#[cfg(test)]
+mod dns01_renewal_e2e;
 
 pub use dns01::{
     Dns01Automation, Dns01ManualReason, Dns01Outcome, Dns01Policy, Dns01PropagationCheck,
@@ -4880,7 +4882,7 @@ mod tests {
     // test database cannot be reached. It is NOT #[ignore].
 
     /// Verify Docker is available and return the Bollard client.
-    async fn docker_available() -> Option<bollard::Docker> {
+    pub(super) async fn docker_available() -> Option<bollard::Docker> {
         let docker = bollard::Docker::connect_with_defaults().ok()?;
         docker.ping().await.ok()?;
         Some(docker)
@@ -5001,7 +5003,7 @@ mod tests {
     /// points its DNS resolver at `dns_addr` (challtestsrv inside the same
     /// Docker network isn't accessible without a shared network, so we use
     /// the challtestsrv container's mapped host port via 127.0.0.1).
-    fn pebble_config_json(http_port: u16) -> Vec<u8> {
+    pub(super) fn pebble_config_json(http_port: u16) -> Vec<u8> {
         serde_json::json!({
             "pebble": {
                 "listenAddress": "0.0.0.0:14000",
@@ -5036,7 +5038,10 @@ mod tests {
     ///
     /// The Docker API returns a tar archive containing the file; we unpack it
     /// to extract the raw PEM bytes.
-    async fn fetch_pebble_ca_from_docker(docker: &bollard::Docker, container_id: &str) -> Vec<u8> {
+    pub(super) async fn fetch_pebble_ca_from_docker(
+        docker: &bollard::Docker,
+        container_id: &str,
+    ) -> Vec<u8> {
         use bollard::query_parameters::DownloadFromContainerOptionsBuilder;
         use futures_util::StreamExt;
 
@@ -5911,7 +5916,7 @@ mod tests {
     /// Alternative Name list contains the exact DNS name `expected` (e.g. the
     /// wildcard `*.test.example.com`). Panics on parse failure or if the SAN is
     /// missing — proving the issued certificate really covers the wildcard.
-    fn verify_cert_has_san(cert_pem: &str, expected: &str) {
+    pub(super) fn verify_cert_has_san(cert_pem: &str, expected: &str) {
         use x509_parser::extensions::GeneralName;
 
         let (_, leaf_pem) = x509_parser::pem::parse_x509_pem(cert_pem.as_bytes())
@@ -6055,7 +6060,7 @@ mod tests {
     /// Parse `cert_pem` (may be a chain) and verify the leaf certificate is
     /// signed by the CA in `ca_pem`.  Panics if the cert cannot be parsed or
     /// does not chain to the given CA.
-    fn verify_cert_chains_to_ca(cert_pem: &str, ca_pem: &[u8]) {
+    pub(super) fn verify_cert_chains_to_ca(cert_pem: &str, ca_pem: &[u8]) {
         // Parse the CA cert.
         let (_, ca_pem_parsed) =
             x509_parser::pem::parse_x509_pem(ca_pem).expect("Failed to parse Pebble CA PEM");
