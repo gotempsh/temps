@@ -34,6 +34,14 @@
 //! with no network and no published port, unreachable by name. Such a
 //! container is reconnected to that network first, then started.
 //!
+//! Docker can also run such a container anyway, detached and with only a
+//! loopback interface, and record no start error: after a Mac worker's VM
+//! restart both happen. A running container is repaired too when it keeps
+//! running by policy, publishes on the mesh address and is detached from
+//! the user-defined network it was created on, which no deployment ever
+//! does on purpose: it is reconnected while it runs, then restarted so its
+//! ports are published. One that cannot be reconnected is left running.
+//!
 //! A failed Docker listing is retried with capped backoff until Docker
 //! answers, inside the scan itself, so a Docker daemon that is slow to come
 //! up at boot does not leave the containers stopped, also while the agent
@@ -81,6 +89,9 @@ pub(crate) struct StrandedContainer {
     /// The user-defined network the container was created on, when the
     /// failed start left it detached from that network.
     pub detached_from: Option<String>,
+    /// Docker runs it anyway, detached from `detached_from`: it is
+    /// restarted rather than started.
+    pub running: bool,
 }
 
 /// The user-defined network `inspect` was created on, when the container is
@@ -106,18 +117,22 @@ pub(crate) fn stranded_on(
     address: Ipv4Addr,
 ) -> Option<StrandedContainer> {
     let state = inspect.state.as_ref()?;
-    if state.running == Some(true)
-        || !matches!(
+    let running =
+        state.running == Some(true) && state.status == Some(ContainerStateStatusEnum::RUNNING);
+    let stopped = state.running != Some(true)
+        && matches!(
             state.status,
             Some(ContainerStateStatusEnum::CREATED | ContainerStateStatusEnum::EXITED)
-        )
-    {
+        );
+    if !running && !stopped {
         return None;
     }
     let start_error = state.error.as_deref().map(str::trim).unwrap_or_default();
-    if !start_error
-        .to_ascii_lowercase()
-        .contains(ADDRESS_NOT_AVAILABLE)
+    // Docker records no error for the start it let through detached.
+    if stopped
+        && !start_error
+            .to_ascii_lowercase()
+            .contains(ADDRESS_NOT_AVAILABLE)
     {
         return None;
     }
@@ -148,6 +163,10 @@ pub(crate) fn stranded_on(
     if !publishes_on_mesh {
         return None;
     }
+    let detached_from = detached_network(inspect);
+    if running && detached_from.is_none() {
+        return None;
+    }
 
     let labels = inspect
         .config
@@ -164,7 +183,8 @@ pub(crate) fn stranded_on(
         deployment_id: labels.and_then(|labels| labels.get("sh.temps.deploy_id").cloned()),
         service_name: labels.and_then(|labels| labels.get("sh.temps.service.name").cloned()),
         start_error: start_error.to_string(),
-        detached_from: detached_network(inspect),
+        detached_from,
+        running,
     })
 }
 
@@ -172,11 +192,12 @@ pub(crate) fn stranded_on(
 /// start logic is testable without a daemon.
 #[async_trait]
 pub(crate) trait ContainerEngine: Send + Sync {
-    /// IDs of every container that is not running (`created` or `exited`).
-    async fn stopped_container_ids(&self) -> Result<Vec<String>, String>;
+    /// IDs of every container that is `created`, `exited` or `running`.
+    async fn candidate_container_ids(&self) -> Result<Vec<String>, String>;
     async fn inspect(&self, container_id: &str) -> Result<ContainerInspectResponse, String>;
     async fn start(&self, container_id: &str) -> Result<(), String>;
-    /// Attach a stopped container to `network`, with Docker's defaults.
+    async fn restart(&self, container_id: &str) -> Result<(), String>;
+    /// Attach a container to `network`, with Docker's defaults.
     async fn connect_network(&self, container_id: &str, network: &str) -> Result<(), String>;
     /// Install the overlay peer routes inside every running overlay
     /// container (`ip route replace`, so repeating it changes nothing).
@@ -197,12 +218,16 @@ pub(crate) struct RouteSweep {
 
 #[async_trait]
 impl ContainerEngine for Docker {
-    async fn stopped_container_ids(&self) -> Result<Vec<String>, String> {
+    async fn candidate_container_ids(&self) -> Result<Vec<String>, String> {
         use bollard::query_parameters::ListContainersOptions;
 
         let filters = HashMap::from([(
             "status".to_string(),
-            vec!["created".to_string(), "exited".to_string()],
+            vec![
+                "created".to_string(),
+                "exited".to_string(),
+                "running".to_string(),
+            ],
         )]);
         let listed = self
             .list_containers(Some(ListContainersOptions {
@@ -211,7 +236,7 @@ impl ContainerEngine for Docker {
                 ..Default::default()
             }))
             .await
-            .map_err(|e| format!("listing stopped containers: {e}"))?;
+            .map_err(|e| format!("listing containers: {e}"))?;
         Ok(listed
             .into_iter()
             .filter_map(|summary| summary.id)
@@ -232,6 +257,14 @@ impl ContainerEngine for Docker {
         self.start_container(container_id, None::<StartContainerOptions>)
             .await
             .map_err(|e| format!("starting container {container_id}: {e}"))
+    }
+
+    async fn restart(&self, container_id: &str) -> Result<(), String> {
+        use bollard::query_parameters::RestartContainerOptions;
+
+        self.restart_container(container_id, None::<RestartContainerOptions>)
+            .await
+            .map_err(|e| format!("restarting container {container_id}: {e}"))
     }
 
     async fn connect_network(&self, container_id: &str, network: &str) -> Result<(), String> {
@@ -333,12 +366,12 @@ pub(crate) async fn start_stranded_containers(
     address: Ipv4Addr,
 ) -> Result<StartReport, String> {
     let mut report = StartReport::default();
-    for container_id in engine.stopped_container_ids().await? {
+    for container_id in engine.candidate_container_ids().await? {
         let inspect = match engine.inspect(&container_id).await {
             Ok(inspect) => inspect,
             Err(error) => {
                 // Removed between the list and the inspect, most likely.
-                warn!(%container_id, %error, "skipping a stopped container that could not be inspected");
+                warn!(%container_id, %error, "skipping a container that could not be inspected");
                 continue;
             }
         };
@@ -359,15 +392,21 @@ pub(crate) async fn start_stranded_containers(
                 container_name = %container.container_name,
                 network = %network,
                 %error,
-                "could not reconnect a container to its network before starting it; leaving it \
-                 stopped rather than running it with no network"
+                running = container.running,
+                "could not reconnect a container to its network; leaving it as Docker left it \
+                 rather than running it with no network"
             );
             report
                 .failed
                 .push((container.container_name, error.clone()));
             continue;
         }
-        match engine.start(&container.container_id).await {
+        let started = if container.running {
+            engine.restart(&container.container_id).await
+        } else {
+            engine.start(&container.container_id).await
+        };
+        match started {
             Ok(()) => {
                 info!(
                     container_id = %container.container_id,
@@ -377,6 +416,7 @@ pub(crate) async fn start_stranded_containers(
                     mesh_address = %address,
                     previous_error = %container.start_error,
                     reconnected_network = container.detached_from.as_deref().unwrap_or("-"),
+                    restarted = container.running,
                     "started a container Docker could not start before this node's WireGuard \
                      mesh address existed"
                 );
@@ -813,6 +853,7 @@ mod tests {
         /// How many listings fail before one succeeds.
         failing_listings: AtomicU32,
         started: Mutex<Vec<String>>,
+        restarted: Mutex<Vec<String>>,
         /// `(container, network)` per connect, in order.
         connected: Mutex<Vec<(String, String)>>,
         failing_connect: Vec<String>,
@@ -821,11 +862,11 @@ mod tests {
 
     #[async_trait]
     impl ContainerEngine for FakeEngine {
-        async fn stopped_container_ids(&self) -> Result<Vec<String>, String> {
+        async fn candidate_container_ids(&self) -> Result<Vec<String>, String> {
             let failing = self.failing_listings.load(Ordering::SeqCst);
             if failing > 0 {
                 self.failing_listings.store(failing - 1, Ordering::SeqCst);
-                return Err("listing stopped containers: connection refused".into());
+                return Err("listing containers: connection refused".into());
             }
             Ok(self
                 .containers
@@ -850,6 +891,14 @@ mod tests {
             self.started
                 .lock()
                 .expect("started lock")
+                .push(container_id.to_string());
+            Ok(())
+        }
+
+        async fn restart(&self, container_id: &str) -> Result<(), String> {
+            self.restarted
+                .lock()
+                .expect("restarted lock")
                 .push(container_id.to_string());
             Ok(())
         }
@@ -1171,5 +1220,102 @@ mod tests {
             *engine.started.lock().expect("started lock"),
             vec!["second".to_string()]
         );
+    }
+
+    /// A container Docker ran anyway after a Mac worker's VM restart:
+    /// detached from its network, with no start error recorded.
+    fn running_detached(id: &str) -> ContainerInspectResponse {
+        let mut inspect = detached(id);
+        let state = inspect.state.as_mut().expect("state");
+        state.status = Some(ContainerStateStatusEnum::RUNNING);
+        state.running = Some(true);
+        state.error = Some(String::new());
+        inspect
+    }
+
+    #[test]
+    fn a_running_container_docker_detached_from_its_network_is_stranded() {
+        let stranded = stranded_on(&running_detached("app"), MESH).expect("stranded");
+        assert!(stranded.running);
+        assert_eq!(stranded.detached_from.as_deref(), Some("temps-app-network"));
+    }
+
+    #[test]
+    fn a_running_container_on_its_network_is_left_alone() {
+        let mut inspect = running_detached("app");
+        inspect.network_settings = Some(bollard::models::NetworkSettings {
+            networks: Some(HashMap::from([(
+                "temps-app-network".to_string(),
+                bollard::models::EndpointSettings::default(),
+            )])),
+            ..Default::default()
+        });
+        assert_eq!(stranded_on(&inspect, MESH), None);
+    }
+
+    #[test]
+    fn a_running_detached_container_is_left_alone_unless_it_publishes_on_the_mesh_by_policy() {
+        let mut elsewhere = running_detached("app");
+        if let Some(bindings) = elsewhere
+            .host_config
+            .as_mut()
+            .and_then(|host_config| host_config.port_bindings.as_mut())
+        {
+            for binding in bindings.values_mut().flatten().flatten() {
+                binding.host_ip = Some("192.0.2.10".into());
+            }
+        }
+        assert_eq!(stranded_on(&elsewhere, MESH), None);
+
+        let mut no_policy = running_detached("app");
+        no_policy
+            .host_config
+            .as_mut()
+            .expect("host config")
+            .restart_policy = Some(bollard::models::RestartPolicy {
+            name: Some(RestartPolicyNameEnum::NO),
+            maximum_retry_count: None,
+        });
+        assert_eq!(stranded_on(&no_policy, MESH), None);
+    }
+
+    #[tokio::test]
+    async fn a_running_detached_container_is_reconnected_then_restarted() {
+        let engine = FakeEngine {
+            containers: vec![running_detached("postgres")],
+            ..FakeEngine::default()
+        };
+
+        let report = start_stranded_containers(&engine, MESH)
+            .await
+            .expect("report");
+
+        assert_eq!(report.started, vec!["postgres-name"]);
+        assert_eq!(
+            *engine.connected.lock().expect("connected lock"),
+            vec![("postgres".to_string(), "temps-app-network".to_string())]
+        );
+        assert_eq!(
+            *engine.restarted.lock().expect("restarted lock"),
+            vec!["postgres".to_string()]
+        );
+        assert!(engine.started.lock().expect("started lock").is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_running_container_that_cannot_be_reconnected_is_not_restarted() {
+        let engine = FakeEngine {
+            containers: vec![running_detached("postgres")],
+            failing_connect: vec!["postgres".into()],
+            ..FakeEngine::default()
+        };
+
+        let report = start_stranded_containers(&engine, MESH)
+            .await
+            .expect("report");
+
+        assert!(report.started.is_empty());
+        assert_eq!(report.failed.len(), 1);
+        assert!(engine.restarted.lock().expect("restarted lock").is_empty());
     }
 }

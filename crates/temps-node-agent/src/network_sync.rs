@@ -682,16 +682,49 @@ async fn run(
     let mut applied_peer_subnets: Vec<Ipv4Net> = Vec::new();
 
     loop {
-        let (polled, offline) = match poll_once(&client, &url, &config.token).await {
+        let polled = poll_once(&client, &url, &config.token).await;
+        // A mesh interface that vanished under a running agent (a Mac
+        // worker's Docker VM restarted) is only checked for while the
+        // control plane is unreachable: reachable, the tick rebuilds it.
+        let mesh_lost = match &polled {
+            Err(e) if applied_once && e.control_plane_unreachable() => {
+                mesh_interface_lost(&mesh).await
+            }
+            _ => false,
+        };
+        let (polled, offline) = match polled {
             Ok(payload) => (Ok(payload), false),
-            Err(e) if !applied_once && !restore_attempted && e.control_plane_unreachable() => {
+            Err(e)
+                if restore_from_snapshot(
+                    e.control_plane_unreachable(),
+                    applied_once,
+                    restore_attempted,
+                    mesh_lost,
+                ) =>
+            {
                 restore_attempted = true;
+                if mesh_lost {
+                    // Rebuild it from the snapshot rather than trust the
+                    // settings applied to the interface that is gone.
+                    mesh.configured = None;
+                }
                 let path = snapshot_path.clone();
                 match tokio::task::spawn_blocking(move || load_snapshot(&path))
                     .await
                     .ok()
                     .flatten()
                 {
+                    Some(payload) if mesh_lost => {
+                        warn!(
+                            error = %e,
+                            interface = temps_network::mesh::MESH_INTERFACE,
+                            snapshot = %snapshot_path.display(),
+                            "the WireGuard mesh interface disappeared and the control plane is \
+                             unreachable; rebuilding the interface from the last applied network \
+                             snapshot"
+                        );
+                        (Ok(payload), true)
+                    }
                     Some(payload) => {
                         warn!(
                             error = %e,
@@ -1306,6 +1339,44 @@ const MESH_REGISTERED_REPOLL: Duration = Duration::from_secs(1);
 /// 090) does not: its kernel networking is the Docker app's VM, reached only
 /// through the mesh sidecar.
 const OVERLAY_SUPPORTED: bool = !cfg!(target_os = "macos");
+
+/// Whether a poll that failed falls back to the saved network snapshot: the
+/// control plane is unreachable, and either nothing was applied since start
+/// (tried once), or the mesh interface this agent configured is gone. A Mac
+/// worker reaches its control plane through that interface, so once its
+/// Docker VM restarts under a running agent no poll succeeds until the
+/// interface is rebuilt, and only the snapshot can rebuild it.
+fn restore_from_snapshot(
+    control_plane_unreachable: bool,
+    applied_once: bool,
+    restore_attempted: bool,
+    mesh_lost: bool,
+) -> bool {
+    control_plane_unreachable && ((!applied_once && !restore_attempted) || mesh_lost)
+}
+
+/// Whether the mesh interface this agent configured no longer exists. A
+/// failed check counts as present: only a confirmed absence rebuilds it.
+async fn mesh_interface_lost(mesh: &MeshState) -> bool {
+    if mesh.configured.is_none() {
+        return false;
+    }
+    match tokio::task::spawn_blocking(temps_wireguard::mesh::interface_state).await {
+        Ok(Ok(state)) => state.is_none(),
+        Ok(Err(error)) => {
+            debug!(
+                error = %error,
+                interface = temps_network::mesh::MESH_INTERFACE,
+                "could not check whether the WireGuard mesh interface still exists"
+            );
+            false
+        }
+        Err(error) => {
+            debug!(error = %error, "the WireGuard mesh interface check panicked");
+            false
+        }
+    }
+}
 
 /// Local mesh state kept across ticks.
 #[derive(Default)]
@@ -2816,6 +2887,29 @@ impl SyncError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_snapshot_is_restored_once_at_startup_while_the_control_plane_is_unreachable() {
+        assert!(restore_from_snapshot(true, false, false, false));
+        // Tried once already, or something was applied since start.
+        assert!(!restore_from_snapshot(true, false, true, false));
+        assert!(!restore_from_snapshot(true, true, false, false));
+        // A reachable control plane is always polled instead.
+        assert!(!restore_from_snapshot(false, false, false, false));
+    }
+
+    #[test]
+    fn a_lost_mesh_interface_is_rebuilt_from_the_snapshot_whenever_the_control_plane_is_unreachable(
+    ) {
+        assert!(restore_from_snapshot(true, true, true, true));
+        assert!(restore_from_snapshot(true, true, false, true));
+        assert!(!restore_from_snapshot(false, true, true, true));
+    }
+
+    #[tokio::test]
+    async fn an_interface_never_configured_is_not_lost() {
+        assert!(!mesh_interface_lost(&MeshState::default()).await);
+    }
 
     #[test]
     fn the_same_firewall_failure_on_a_replacement_bridge_is_reported_again() {
