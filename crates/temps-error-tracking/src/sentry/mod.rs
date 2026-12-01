@@ -51,7 +51,7 @@ pub mod service;
 pub mod types;
 
 // Re-exports for convenience
-pub use dsn_service::DSNService;
+pub use dsn_service::{build_dsn, DSNService};
 pub use envelope::{Envelope, EnvelopeError, EnvelopeItem};
 pub use handlers::SENTRY_TUNNEL_ROUTE_PATH;
 pub use service::SentryIngestionService;

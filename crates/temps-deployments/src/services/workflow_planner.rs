@@ -768,8 +768,26 @@ impl WorkflowPlanner {
                             "Got DSN for project {} environment {}: {}",
                             project.id, environment.id, project_dsn.dsn
                         );
-                        // Always add SENTRY_DSN for server-side usage
-                        env_vars_map.insert("SENTRY_DSN".to_string(), project_dsn.dsn.clone());
+                        // Always add SENTRY_DSN for server-side usage. The app's
+                        // server reports from inside its container: when the
+                        // public URL would point it at itself, it reports to the
+                        // internal URL. The browser variable below keeps the
+                        // public one.
+                        let server_dsn = match self
+                            .config_service
+                            .workload_error_reporting_base_url()
+                            .await
+                        {
+                            Ok(server_base) if server_base != base_url => {
+                                temps_error_tracking::sentry::build_dsn(
+                                    &server_base,
+                                    &project_dsn.public_key,
+                                    project.id,
+                                )
+                            }
+                            _ => project_dsn.dsn.clone(),
+                        };
+                        env_vars_map.insert("SENTRY_DSN".to_string(), server_dsn);
 
                         let sentry_tunnel =
                             format!("/api{}", temps_error_tracking::SENTRY_TUNNEL_ROUTE_PATH);
@@ -841,7 +859,9 @@ impl WorkflowPlanner {
             project.id, environment.id
         );
 
-        match self.config_service.get_external_url_or_default().await {
+        // The external URL, or the internal URL when the external one is unset
+        // or names the machine itself and would point the container at itself.
+        match self.config_service.workload_api_base_url().await {
             Ok(base_url) => {
                 // Set the API URL - this is always available
                 env_vars_map.insert("TEMPS_API_URL".to_string(), format!("{}/api", base_url));

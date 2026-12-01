@@ -71,7 +71,7 @@ pub(crate) fn public_key_prefix(public_key: &str) -> &str {
 /// scheme/port (e.g. a local instance at `http://host.docker.internal:8080`
 /// produced `https://…@host.docker.internal/4` → unreachable). This keeps
 /// `{scheme}://{public_key}@{host[:port]}/{project_id}` intact.
-fn build_dsn(base_url: &str, public_key: &str, project_id: i32) -> String {
+pub fn build_dsn(base_url: &str, public_key: &str, project_id: i32) -> String {
     let (scheme, rest) = if let Some(r) = base_url.strip_prefix("https://") {
         ("https", r)
     } else if let Some(r) = base_url.strip_prefix("http://") {
