@@ -744,6 +744,11 @@ impl UnknownSource for Stalls {
 /// might have found them.
 #[tokio::test]
 async fn unknown_callers_waiting_for_discovery_leave_slots_for_known_workloads() {
+    // The unknown caller connects from 127.0.0.2, which only Linux answers
+    // on without an alias being configured first.
+    if !cfg!(target_os = "linux") {
+        return;
+    }
     let echo = echo_server().await;
     // One connection slot, one discovery slot.
     let (proxy, addr) = start(
@@ -796,6 +801,11 @@ async fn unknown_callers_waiting_for_discovery_leave_slots_for_known_workloads()
 /// the table does not know is told to retry, not refused as unknown.
 #[tokio::test]
 async fn a_caller_past_the_discovery_slots_is_told_to_retry() {
+    // The unknown caller connects from 127.0.0.2, which only Linux answers
+    // on without an alias being configured first.
+    if !cfg!(target_os = "linux") {
+        return;
+    }
     let (proxy, addr) = start(vec![], 4).await;
     proxy.set_unknown_source(Arc::new(Stalls));
     let unknown_peer = || async {
