@@ -611,14 +611,23 @@ async fn verify_cloudflare_token(token: &str) -> anyhow::Result<bool> {
     let provider = CloudflareDnsProvider::new(token.to_string())?;
     match provider.test_api_access().await {
         Ok(true) => Ok(true),
-        Ok(false) => Err(anyhow::anyhow!(
-            "Cloudflare API token is invalid or does not have required permissions.\n\
-             Ensure the token has 'Zone:DNS:Edit' permission for your domain.\n\
-             Create one with the permissions already filled in: {}",
-            temps_ingress::reachability::plan::cloudflare_dns_token_url()
-        )),
+        Ok(false) => Err(anyhow::anyhow!(cloudflare_token_rejected_message())),
         Err(e) => Err(anyhow::anyhow!("Failed to verify Cloudflare token: {}", e)),
     }
+}
+
+/// What setup says when Cloudflare rejects the DNS token: the permission it
+/// needs, the template link, and that the link's zone scope must be
+/// narrowed (it opens with every zone selected).
+fn cloudflare_token_rejected_message() -> String {
+    format!(
+        "Cloudflare API token is invalid or does not have required permissions.\n\
+         Ensure the token has 'Zone:DNS:Edit' permission for your domain.\n\
+         Create one with the permissions already filled in: {}\n\
+         Before creating it, set Zone Resources to your domain's zone only: \
+         the link starts with all zones selected.",
+        temps_ingress::reachability::plan::cloudflare_dns_token_url()
+    )
 }
 
 /// GitHub user info returned from the API
@@ -3227,6 +3236,20 @@ fn finish_setup(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_rejected_cloudflare_token_says_to_limit_it_to_the_domain_zone() {
+        let message = cloudflare_token_rejected_message();
+        assert!(message.contains("Zone:DNS:Edit"), "{message}");
+        assert!(
+            message.contains(&temps_ingress::reachability::plan::cloudflare_dns_token_url()),
+            "{message}"
+        );
+        assert!(
+            message.contains("set Zone Resources to your domain's zone only"),
+            "{message}"
+        );
+    }
     use clap::Parser;
 
     #[tokio::test]
