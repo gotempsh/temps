@@ -59,12 +59,14 @@ pub enum LoopbackRelayError {
         requested: SocketAddr,
     },
     #[error(
-        "cannot relay service port {port} to {target}: listening on 127.0.0.1:{port} on this \
-         Mac failed: {reason}"
+        "cannot relay service port {port} to {target}: listening on {address} on this Mac \
+         failed: {reason}"
     )]
     Bind {
         port: u16,
         target: SocketAddr,
+        /// The loopback address that could not be listened on.
+        address: SocketAddr,
         reason: String,
     },
 }
@@ -106,24 +108,42 @@ impl LoopbackRelays {
             None => {}
         }
 
-        let ipv4 = TcpListener::bind((Ipv4Addr::LOCALHOST, port))
-            .await
-            .map_err(|error| LoopbackRelayError::Bind {
+        let bind_failed = |address: SocketAddr| {
+            move |error: std::io::Error| LoopbackRelayError::Bind {
                 port,
                 target,
+                address,
                 reason: error.to_string(),
-            })?;
-        self.serve(ipv4, target);
+            }
+        };
+        let ipv4_address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        let ipv4 = TcpListener::bind(ipv4_address)
+            .await
+            .map_err(bind_failed(ipv4_address))?;
         // `localhost` resolves to ::1 first on macOS. A client tries the next
         // address when that one refuses, so this listener only saves a round
-        // trip, and a Mac without IPv6 loopback still relays.
-        match TcpListener::bind((Ipv6Addr::LOCALHOST, port)).await {
-            Ok(ipv6) => self.serve(ipv6, target),
-            Err(error) => tracing::debug!(
-                port,
-                %error,
-                "IPv6 loopback relay unavailable; relaying on 127.0.0.1 only"
-            ),
+        // trip, and a Mac without IPv6 loopback still relays. Another process
+        // already listening there is different: a `localhost` or `::1` client
+        // would reach it instead of the relay, so that is a failure, and the
+        // IPv4 listener is dropped (released) with it.
+        let ipv6_address = SocketAddr::from((Ipv6Addr::LOCALHOST, port));
+        let ipv6 = match TcpListener::bind(ipv6_address).await {
+            Ok(ipv6) => Some(ipv6),
+            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
+                return Err(bind_failed(ipv6_address)(error));
+            }
+            Err(error) => {
+                tracing::debug!(
+                    port,
+                    %error,
+                    "IPv6 loopback relay unavailable; relaying on 127.0.0.1 only"
+                );
+                None
+            }
+        };
+        self.serve(ipv4, target);
+        if let Some(ipv6) = ipv6 {
+            self.serve(ipv6, target);
         }
         listening.insert(port, target);
         tracing::info!(
@@ -275,6 +295,38 @@ mod tests {
         let error = relays.ensure(mesh(port)).await.unwrap_err();
         assert!(matches!(error, LoopbackRelayError::Bind { .. }), "{error}");
         assert!(error.to_string().contains(&format!("127.0.0.1:{port}")));
+    }
+
+    // `localhost` resolves to ::1 first on macOS: a relay that reported
+    // success with another process on [::1]:port would send clients there.
+    #[tokio::test]
+    async fn another_process_on_ipv6_loopback_fails_the_relay_and_frees_ipv4() {
+        let port = free_port().await;
+        let Ok(_taken) = TcpListener::bind((Ipv6Addr::LOCALHOST, port)).await else {
+            eprintln!("skipping: IPv6 loopback is unavailable on this host");
+            return;
+        };
+        let relays = LoopbackRelays::new(Arc::new(temps_runtime_health::TcpDialer));
+
+        let error = relays.ensure(mesh(port)).await.unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                LoopbackRelayError::Bind { address, .. }
+                    if *address == SocketAddr::from((Ipv6Addr::LOCALHOST, port))
+            ),
+            "{error}"
+        );
+        assert!(
+            error.to_string().contains(&format!("[::1]:{port}")),
+            "{error}"
+        );
+        // The IPv4 listener this attempt opened was released, and nothing was
+        // recorded as relayed.
+        TcpListener::bind((Ipv4Addr::LOCALHOST, port))
+            .await
+            .expect("127.0.0.1 is free again");
+        assert!(relays.listening.lock().await.is_empty());
     }
 
     #[tokio::test]
