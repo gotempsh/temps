@@ -4213,7 +4213,16 @@ mod tests {
             }
             let mut records = self.records.lock().unwrap();
             let before = records.len();
-            records.retain(|r| r.id.as_deref() != Some(record_id));
+            if self.provider_type == DnsProviderType::Pebble {
+                // challtestsrv's clear-txt removes every value at the name.
+                let name = records
+                    .iter()
+                    .find(|r| r.id.as_deref() == Some(record_id))
+                    .map(|r| r.name.clone());
+                records.retain(|r| Some(&r.name) != name.as_ref());
+            } else {
+                records.retain(|r| r.id.as_deref() != Some(record_id));
+            }
             if records.len() == before {
                 return Err(DnsError::RecordNotFound(record_id.to_string()));
             }
@@ -4687,11 +4696,12 @@ mod tests {
 
     #[tokio::test]
     async fn pebble_cleanup_counts_an_unconfirmed_sibling_cleared_with_its_name() {
-        let provider = MockDnsProvider::seed(vec![txt_record(
-            "1",
-            "_acme-challenge",
-            "acknowledged-token",
-        )])
+        // The lost-response value was applied too; Pebble's delete of the
+        // acknowledged one clears both.
+        let provider = MockDnsProvider::seed(vec![
+            txt_record("1", "_acme-challenge", "acknowledged-token"),
+            txt_record("2", "_acme-challenge", "lost-response-token"),
+        ])
         .with_provider_type(DnsProviderType::Pebble);
         let plan = dns_cleanup_plan(
             42,
@@ -4716,6 +4726,10 @@ mod tests {
 
         assert_eq!(outcome.deleted, 1);
         assert!(outcome.unconfirmed.is_empty());
+        assert!(
+            provider.record_names().is_empty(),
+            "neither value is left at the name"
+        );
     }
 
     #[test]
