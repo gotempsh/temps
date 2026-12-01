@@ -68,6 +68,11 @@ struct DnsSetupOutcome {
     results: Vec<DnsChallengeRecordResult>,
     records_created: u32,
     cleanup_records: Vec<DnsCleanupRecord>,
+    /// What this run's creates may have written (acknowledged or not), apart
+    /// from the receipt entries it carried over: a provider that derives
+    /// record IDs from the value (PowerDNS) can hand back an ID the earlier
+    /// receipt already named.
+    created: Vec<DnsCleanupRecord>,
 }
 
 #[derive(Debug)]
@@ -117,8 +122,11 @@ trait DnsCleanupReceiptStore: Send + Sync {
         order: &crate::tls::models::AcmeOrder,
         expected: Option<&serde_json::Value>,
     ) -> Result<(), ReceiptWriteError>;
-    /// Whether domain `domain_id` has an ACME order at all.
-    async fn domain_has_order(&self, domain_id: i32) -> Result<bool, RepositoryError>;
+    /// The ACME order domain `domain_id` has now, if any.
+    async fn current_domain_order(
+        &self,
+        domain_id: i32,
+    ) -> Result<Option<crate::tls::models::AcmeOrder>, RepositoryError>;
 }
 
 #[async_trait::async_trait]
@@ -160,8 +168,11 @@ where
         }
     }
 
-    async fn domain_has_order(&self, domain_id: i32) -> Result<bool, RepositoryError> {
-        Ok(self.find_acme_order_by_domain(domain_id).await?.is_some())
+    async fn current_domain_order(
+        &self,
+        domain_id: i32,
+    ) -> Result<Option<crate::tls::models::AcmeOrder>, RepositoryError> {
+        self.find_acme_order_by_domain(domain_id).await
     }
 }
 
@@ -238,13 +249,14 @@ enum DnsSetupProgressError {
         #[source]
         source: ReceiptWriteError,
     },
-    /// The order was cancelled while its records were being created, so no
-    /// order can keep their receipt: the ones with a provider ID were
-    /// deleted again, the rest (`left`) need removing by hand.
+    /// The order was cancelled (or replaced by one whose receipt does not
+    /// name them) while its records were being created, so no order can
+    /// keep their receipt: the ones with a provider ID were deleted again,
+    /// the rest (`left`) need removing by hand.
     #[error(
-        "ACME order {order_url} (domain ID {domain_id}) was cancelled while its DNS-01 records \
-         were being created; {removed} record(s) were removed again and {left} with an unknown \
-         outcome or a failed removal may remain in the zone"
+        "ACME order {order_url} (domain ID {domain_id}) was cancelled or replaced while its \
+         DNS-01 records were being created; {removed} record(s) were removed again and {left} \
+         with an unknown outcome or a failed removal may remain in the zone"
     )]
     OrderCancelled {
         order_url: String,
@@ -3194,28 +3206,33 @@ where
         Err(ReceiptWriteError::OrderGone {
             order_url,
             domain_id,
-        }) if matches!(receipt_store.domain_has_order(domain_id).await, Ok(false)) => {
-            // Cancelled while the provider was creating: no order is left
-            // to keep the receipt, so what this run created goes again. (A
-            // replacing order took over the intent saved above instead.)
-            let created: Vec<DnsCleanupRecord> = outcome
-                .cleanup_records
-                .iter()
-                .filter(|record| !previous.contains(record))
-                .cloned()
-                .collect();
-            let (removed, left) = match cleanup_dns_txt_records(
-                provider,
-                &dns_cleanup_plan(provider_id, zone, created.clone()),
-            )
-            .await
-            {
-                Ok(removal) => (
-                    removal.deleted,
-                    removal.remaining_records.len() + removal.unconfirmed.len(),
-                ),
-                Err(_) => (0, created.len()),
-            };
+        }) if !receipt_taken_over(
+            receipt_store.current_domain_order(domain_id).await,
+            &outcome.created,
+        ) =>
+        {
+            // Gone while the provider was creating, and no order names what
+            // this run created: it goes again rather than staying in the zone
+            // untracked. Pebble's delete clears every value at the name,
+            // another order's too, so there it stays for manual removal.
+            let created = outcome.created;
+            let (removed, left) =
+                if provider.provider_type() == temps_dns::providers::DnsProviderType::Pebble {
+                    (0, created.len())
+                } else {
+                    match cleanup_dns_txt_records(
+                        provider,
+                        &dns_cleanup_plan(provider_id, zone, created.clone()),
+                    )
+                    .await
+                    {
+                        Ok(removal) => (
+                            removal.deleted,
+                            removal.remaining_records.len() + removal.unconfirmed.len(),
+                        ),
+                        Err(_) => (0, created.len()),
+                    }
+                };
             Err(DnsSetupProgressError::OrderCancelled {
                 order_url,
                 domain_id,
@@ -3224,6 +3241,31 @@ where
             })
         }
         Err(source) => Err(DnsSetupProgressError::ReceiptSave { source }),
+    }
+}
+
+/// Whether the domain's current order (`current`, as looked up) took over
+/// the receipt of `created`: an order that replaced this one copies the
+/// receipt it read, which names this run's records only if the intent saved
+/// before creating them was there by then. A failed lookup counts as taken
+/// over, so nothing is deleted on a guess.
+fn receipt_taken_over(
+    current: Result<Option<crate::tls::models::AcmeOrder>, RepositoryError>,
+    created: &[DnsCleanupRecord],
+) -> bool {
+    let current = match current {
+        Ok(Some(order)) => order,
+        Ok(None) => return false,
+        Err(_) => return true,
+    };
+    match load_dns_cleanup_plan(&current) {
+        Ok(Some(plan)) => created.iter().all(|record| {
+            plan.records
+                .iter()
+                .any(|named| named.name == record.name && named.value == record.value)
+        }),
+        Ok(None) => false,
+        Err(_) => true,
     }
 }
 
@@ -3469,19 +3511,25 @@ async fn setup_dns_txt_records_with_cleanup(
     use std::collections::HashSet;
     use temps_dns::providers::DnsRecordType;
 
-    let mut cleaned_names = HashSet::new();
+    // Names cleared, or with nothing to clear: the receipt's earlier
+    // entries there are gone. A failed clear keeps them.
+    let mut cleared_names = HashSet::new();
     if !supports_exact_txt_cleanup(provider.provider_type()) {
+        let mut attempted = HashSet::new();
         for (name, _value) in dns_txt_records {
             let record_name = acme_txt_record_name(base_domain, name);
-            if cleaned_names.insert(record_name.clone()) {
-                if let Err(e) = provider
+            if attempted.insert(record_name.clone()) {
+                match provider
                     .remove_record(base_domain, &record_name, DnsRecordType::TXT)
                     .await
                 {
-                    debug!(
-                        "No existing TXT record to remove for {} (or removal failed: {})",
+                    Ok(()) => {
+                        cleared_names.insert(record_name);
+                    }
+                    Err(e) => debug!(
+                        "Could not clear existing TXT records at {}: {}",
                         record_name, e
-                    );
+                    ),
                 }
             }
         }
@@ -3491,9 +3539,10 @@ async fn setup_dns_txt_records_with_cleanup(
     let mut records_created: u32 = 0;
     let mut cleanup_records: Vec<DnsCleanupRecord> = previous
         .iter()
-        .filter(|record| !cleaned_names.contains(&record.name))
+        .filter(|record| !cleared_names.contains(&record.name))
         .cloned()
         .collect();
+    let mut created = Vec::new();
     for (name, value) in dns_txt_records {
         let (result, cleanup_record) =
             create_acme_txt_record(provider, base_domain, name, value, previous).await;
@@ -3501,6 +3550,7 @@ async fn setup_dns_txt_records_with_cleanup(
             records_created += 1;
         }
         if let Some(cleanup_record) = cleanup_record {
+            created.push(cleanup_record.clone());
             cleanup_records.push(cleanup_record);
         }
         results.push(result);
@@ -3510,6 +3560,7 @@ async fn setup_dns_txt_records_with_cleanup(
         results,
         records_created,
         cleanup_records,
+        created,
     }
 }
 
@@ -4197,9 +4248,8 @@ mod tests {
         stored_since: Option<serde_json::Value>,
         /// Saves after this many find the order gone (cancelled meanwhile).
         order_gone_after_saves: Option<usize>,
-        /// Whether the domain still has an order (a replacement) once this
-        /// one is gone.
-        replaced: bool,
+        /// The domain's order once this one is gone (a replacement).
+        current_order: Option<crate::tls::models::AcmeOrder>,
     }
 
     impl RecordingCleanupReceiptStore {
@@ -4263,8 +4313,11 @@ mod tests {
             Ok(())
         }
 
-        async fn domain_has_order(&self, _domain_id: i32) -> Result<bool, RepositoryError> {
-            Ok(self.replaced)
+        async fn current_domain_order(
+            &self,
+            _domain_id: i32,
+        ) -> Result<Option<crate::tls::models::AcmeOrder>, RepositoryError> {
+            Ok(self.current_order.clone())
         }
     }
 
@@ -5647,14 +5700,40 @@ mod tests {
         );
     }
 
-    /// A replacing order took over the intent saved before the provider
-    /// call, so the records stay for its cleanup.
+    /// An order that replaced this one with a receipt naming this run's
+    /// record (copied after the intent was saved) took it over, so the
+    /// record stays for that order's cleanup.
+    fn replacement_naming(records: &[(&str, &str)]) -> crate::tls::models::AcmeOrder {
+        let mut replacement = test_acme_order(None);
+        replacement.order_url = "https://acme.example.test/order/12".to_string();
+        store_dns_cleanup_plan(
+            &mut replacement,
+            &dns_cleanup_plan(
+                42,
+                "example.com",
+                records
+                    .iter()
+                    .map(|(name, value)| DnsCleanupRecord {
+                        name: name.to_string(),
+                        value: value.to_string(),
+                        record_id: String::new(),
+                    })
+                    .collect(),
+            ),
+        )
+        .expect("store the replacement's receipt");
+        replacement
+    }
+
     #[tokio::test]
     async fn a_setup_whose_order_was_replaced_leaves_its_records_to_the_replacement() {
         let provider = MockDnsProvider::new();
         let store = RecordingCleanupReceiptStore {
             order_gone_after_saves: Some(1),
-            replaced: true,
+            current_order: Some(replacement_naming(&[(
+                "_acme-challenge",
+                "replaced-order-token",
+            )])),
             ..Default::default()
         };
         let records = vec![(
@@ -5684,6 +5763,171 @@ mod tests {
         );
         assert!(error.records_may_have_changed());
         assert_eq!(provider.record_names().len(), 1);
+    }
+
+    /// A replacement that read the receipt before this run saved its intent
+    /// does not name the record: no order would ever remove it, so it goes.
+    #[tokio::test]
+    async fn a_setup_replaced_before_its_intent_was_copied_removes_what_it_created() {
+        let provider = MockDnsProvider::new();
+        let store = RecordingCleanupReceiptStore {
+            order_gone_after_saves: Some(1),
+            current_order: Some(replacement_naming(&[])),
+            ..Default::default()
+        };
+        let records = vec![(
+            "_acme-challenge.example.com".to_string(),
+            "replaced-order-token".to_string(),
+        )];
+
+        let error = execute_dns_setup(
+            &provider,
+            &store,
+            test_acme_order(None),
+            42,
+            "example.com",
+            &records,
+        )
+        .await
+        .expect_err("the replaced order keeps no receipt");
+
+        assert!(
+            matches!(
+                error,
+                DnsSetupProgressError::OrderCancelled {
+                    removed: 1,
+                    left: 0,
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+        assert!(provider.record_names().is_empty());
+    }
+
+    /// PowerDNS derives a record's ID from its value, so a record created
+    /// again can carry an ID the earlier receipt already named. It is still
+    /// this run's to remove when the order is cancelled.
+    #[tokio::test]
+    async fn a_cancelled_setup_removes_a_record_recreated_under_a_named_id() {
+        let provider = MockDnsProvider::new();
+        let mut order = test_acme_order(None);
+        store_dns_cleanup_plan(
+            &mut order,
+            &dns_cleanup_plan(
+                42,
+                "example.com",
+                vec![DnsCleanupRecord {
+                    name: "_acme-challenge".to_string(),
+                    value: "recreated-token".to_string(),
+                    record_id: "1".to_string(),
+                }],
+            ),
+        )
+        .expect("store the earlier receipt");
+        let store = RecordingCleanupReceiptStore {
+            order_gone_after_saves: Some(1),
+            ..Default::default()
+        };
+        let records = vec![(
+            "_acme-challenge.example.com".to_string(),
+            "recreated-token".to_string(),
+        )];
+
+        let error = execute_dns_setup(&provider, &store, order, 42, "example.com", &records)
+            .await
+            .expect_err("a cancelled order keeps no receipt");
+
+        assert!(
+            matches!(
+                error,
+                DnsSetupProgressError::OrderCancelled { removed: 1, .. }
+            ),
+            "{error:?}"
+        );
+        assert!(provider.record_names().is_empty());
+    }
+
+    /// Pebble's delete clears every value at the name, a sibling order's
+    /// too, so a cancelled setup leaves its record for manual removal.
+    #[tokio::test]
+    async fn a_cancelled_setup_on_pebble_keeps_a_sibling_orders_value() {
+        let provider = MockDnsProvider::seed(vec![txt_record(
+            "100",
+            "_acme-challenge",
+            "sibling-order-token",
+        )])
+        .with_provider_type(DnsProviderType::Pebble);
+        let store = RecordingCleanupReceiptStore {
+            order_gone_after_saves: Some(1),
+            ..Default::default()
+        };
+        let records = vec![(
+            "_acme-challenge.example.com".to_string(),
+            "cancelled-order-token".to_string(),
+        )];
+
+        let error = execute_dns_setup(
+            &provider,
+            &store,
+            test_acme_order(None),
+            42,
+            "example.com",
+            &records,
+        )
+        .await
+        .expect_err("a cancelled order keeps no receipt");
+
+        assert!(
+            matches!(
+                error,
+                DnsSetupProgressError::OrderCancelled {
+                    removed: 0,
+                    left: 1,
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+        assert!(provider
+            .record_names()
+            .iter()
+            .any(|(_, value)| value == "sibling-order-token"));
+    }
+
+    /// A shared-record-set provider that refuses to clear a name keeps the
+    /// value there, so the receipt keeps naming it.
+    #[tokio::test]
+    async fn a_failed_clear_keeps_the_receipt_entries_at_that_name() {
+        let provider =
+            MockDnsProvider::seed(vec![txt_record("1", "_acme-challenge", "earlier-token")])
+                .with_provider_type(DnsProviderType::Route53)
+                .failing_delete("1");
+        let previous = vec![DnsCleanupRecord {
+            name: "_acme-challenge".to_string(),
+            value: "earlier-token".to_string(),
+            record_id: "1".to_string(),
+        }];
+
+        let outcome = setup_dns_txt_records_with_cleanup(
+            &provider,
+            "example.com",
+            &[(
+                "_acme-challenge.example.com".to_string(),
+                "fresh-token".to_string(),
+            )],
+            &previous,
+        )
+        .await;
+
+        assert!(outcome
+            .cleanup_records
+            .iter()
+            .any(|record| record.value == "earlier-token"));
+        assert!(outcome
+            .cleanup_records
+            .iter()
+            .any(|record| record.value == "fresh-token"));
     }
 
     #[tokio::test]

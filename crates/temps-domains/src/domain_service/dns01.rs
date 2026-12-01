@@ -1013,7 +1013,11 @@ impl Dns01Steps for LiveSteps<'_> {
                         DNS_AUTOMATION_STAGE,
                         "dns-01",
                         "manual",
-                        Some(manual_cleanup_message(&self.provider.name, &reason)),
+                        Some(manual_cleanup_message(
+                            &self.provider.name,
+                            order_url,
+                            &reason,
+                        )),
                         Some(MANUAL_DNS_CLEANUP_KIND.to_string()),
                         false,
                     )
@@ -1031,13 +1035,16 @@ impl Dns01Steps for LiveSteps<'_> {
 /// hand.
 const MANUAL_DNS_CLEANUP_KIND: &str = "manual_dns_cleanup";
 
-/// Renewal-history message for DNS-01 records that provider `provider`
-/// cannot remove automatically, for `reason`.
-fn manual_cleanup_message(provider: &str, reason: &str) -> String {
+/// Renewal-history message for the DNS-01 records of ACME order `order_url`
+/// that provider `provider` cannot remove automatically, for `reason`. The
+/// domain may have a newer order by the time someone reads it, and the
+/// domain's cancel action cancels whichever order is current.
+fn manual_cleanup_message(provider: &str, order_url: &str, reason: &str) -> String {
     format!(
-        "Manual DNS cleanup required: the DNS-01 challenge records at {provider} could not be \
-         removed automatically ({reason}). Remove them from the zone, then cancel the order to \
-         clear its retained cleanup receipt."
+        "Manual DNS cleanup required: the DNS-01 challenge records of ACME order {order_url} at \
+         {provider} could not be removed automatically ({reason}). Remove them from the zone. \
+         Then, only if {order_url} is still the domain's current order, cancel it to clear its \
+         retained cleanup receipt."
     )
 }
 

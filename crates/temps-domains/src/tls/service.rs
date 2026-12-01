@@ -2940,6 +2940,17 @@ mod tests {
         assert_eq!(manual.outcome, "manual");
         let error = manual.error.as_deref().unwrap_or_default();
         assert!(error.contains("Manual DNS cleanup required"), "{error}");
+        // It names the order that left the records: the domain may have a
+        // newer one by the time someone reads it.
+        let order_url = fixture
+            .repository
+            .find_acme_order_by_domain(domain.id)
+            .await
+            .expect("query order")
+            .expect("the order keeps its receipt")
+            .order_url;
+        assert!(error.contains(&order_url), "{error}");
+        assert!(error.contains("only if"), "{error}");
         assert!(!error.contains("secret-acme-proof"), "{error}");
         // The failed publish keeps its own entry.
         assert!(attempts.iter().any(|attempt| attempt.outcome == "failed"
