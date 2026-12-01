@@ -1563,15 +1563,16 @@ fn directory_upload_follows_links_into_a_wider_containment_root() {
         skipped.contains(&("skills/leak".to_string(), UploadSkipReason::OutsideRoot)),
         "{skipped:?}"
     );
-    // `skills/up` reaches the checkout root, so the walk sees `.claude`
-    // once more beneath it, then stops at the link that would enter
-    // `skills/up` again.
+    // `skills/up` points at the checkout root, which contains `.claude`
+    // itself: a loop, even though the target is inside the containment
+    // root. The checkout is not uploaded a second time beneath the link.
     assert!(
-        skipped.contains(&(
-            "skills/up/.claude/skills/up".to_string(),
-            UploadSkipReason::LinkLoop
-        )),
+        skipped.contains(&("skills/up".to_string(), UploadSkipReason::LinkLoop)),
         "{skipped:?}"
+    );
+    assert!(
+        !files.iter().any(|f| f.starts_with("skills/up/")),
+        "{files:?}"
     );
 
     // With the uploaded directory as its own root (the default), the

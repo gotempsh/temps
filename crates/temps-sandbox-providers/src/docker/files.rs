@@ -378,7 +378,17 @@ pub fn directory_upload_files(
             Ok(entry) => entry,
             Err(error) => {
                 let reason = if error.loop_ancestor().is_some() {
-                    UploadSkipReason::LinkLoop
+                    // The walker reports a link to any directory above
+                    // `local_dir` as a loop instead of yielding it, so the
+                    // containment check below never sees that link. One
+                    // that leaves the containment root (`/`, a parent of
+                    // the checkout) is reported as that, not as a loop.
+                    match error.path().map(std::fs::canonicalize) {
+                        Some(Ok(target)) if !target.starts_with(&root) => {
+                            UploadSkipReason::OutsideRoot
+                        }
+                        _ => UploadSkipReason::LinkLoop,
+                    }
                 } else {
                     UploadSkipReason::Unreadable
                 };
