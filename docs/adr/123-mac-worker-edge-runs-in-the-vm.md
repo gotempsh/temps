@@ -7,8 +7,7 @@ SPDX-License-Identifier: MIT OR Apache-2.0
 
 **Status:** Proposed — implemented
 **Date:** 2026-12-01
-
-Amends [ADR-090](090-macos-workers.md) (macOS workers).
+**Amends:** [ADR-090](./090-macos-workers.md) (macOS workers)
 
 ## Context
 
@@ -73,6 +72,17 @@ address the LAN or the internet reaches, and ADR-090 binds nothing on a Mac
 interface other than loopback. The edge still holds the worker's ingress mode
 (ADR-058 D7), so a tunnel runs only on a worker that delegated public
 ingress, as on Linux.
+
+It still provisions and registers the worker's ingress key, as the listener
+manager does with ingress off: the key opens the certificate bundles and
+sealed requests the control plane sends the node, whatever its mode. A key
+from `temps join` or a saved `public-ingress.key` is reused; one is generated
+only when there is neither.
+
+Stopping the edge stops its connectors with their 35-second stop grace and
+waits for them, so a tunnel finishes the requests it carries. The container's
+stop timeout (40 seconds) leaves room for it, and the agent stops the
+container that way before replacing it.
 
 The internal routing listener on the overlay bridge (ADR-098) stays out of
 both: a Mac has no overlay bridge, and it never bound there.

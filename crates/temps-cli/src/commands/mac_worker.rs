@@ -340,6 +340,18 @@ impl Drop for JoinedSidecar {
     }
 }
 
+/// The `--edge-binary` saved with this worker, if any (ADR-123). A worker
+/// file that cannot be read has none to keep.
+fn saved_edge_binary(data_dir: &Path) -> Option<PathBuf> {
+    match MacWorker::load(data_dir) {
+        Ok(saved) => saved.and_then(|worker| worker.edge_binary),
+        Err(error) => {
+            tracing::warn!(%error, "cannot read the saved Mac worker; its --edge-binary, if any, is not kept");
+            None
+        }
+    }
+}
+
 /// Start the mesh sidecar for this node and check it reaches the agent's
 /// port on the Mac.
 pub async fn start_sidecar(
@@ -360,7 +372,8 @@ pub async fn start_sidecar(
         node_api_port,
         agent_port,
         egress_port: DEFAULT_EGRESS_PORT,
-        edge_binary: None,
+        // A re-join keeps the `temps agent --edge-binary` saved before it.
+        edge_binary: saved_edge_binary(&super::agent::agent_data_dir()),
     };
     let app = context.app.display_name();
     let started = worker.clone();
@@ -429,6 +442,30 @@ pub async fn wait_for_egress(worker: &MacWorker) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_rejoin_keeps_the_saved_edge_binary() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(saved_edge_binary(dir.path()), None);
+        let worker = MacWorker {
+            docker_app: DockerApp::Colima,
+            colima_profile: Some("default".into()),
+            docker_cli: "docker".into(),
+            docker_host: "unix:///tmp/docker.sock".into(),
+            vm_architecture: "aarch64".into(),
+            mesh_address: Ipv4Addr::new(10, 210, 0, 4),
+            control_plane_address: Ipv4Addr::new(10, 210, 0, 1),
+            node_api_port: 3443,
+            agent_port: 3100,
+            egress_port: DEFAULT_EGRESS_PORT,
+            edge_binary: Some(PathBuf::from("/opt/temps-linux")),
+        };
+        worker.save(dir.path()).unwrap();
+        assert_eq!(
+            saved_edge_binary(dir.path()),
+            Some(PathBuf::from("/opt/temps-linux"))
+        );
+    }
 
     #[test]
     fn architectures_compare_by_family() {

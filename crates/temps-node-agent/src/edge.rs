@@ -50,15 +50,19 @@ pub struct EdgeOptions {
     pub public_ingress: PublicIngress,
 }
 
+/// A started edge.
+pub struct Edge {
+    /// What the caller's other listeners (internal routing) read too.
+    pub routes: SharedRouteStore,
+    /// The ingress connectors, to stop them with their grace before the
+    /// process exits ([`crate::connectors::ConnectorSupervisor::stop_all`]).
+    pub connectors: Arc<crate::connectors::ConnectorSupervisor>,
+}
+
 /// Start the edge. Every part runs until `shutdown` is notified; a part that
 /// cannot start is logged with what still works and the rest carry on, as
-/// the agent always did. Returns the route store, which the caller's other
-/// listeners (internal routing) read too.
-pub fn start(
-    config: &AgentConfig,
-    options: EdgeOptions,
-    shutdown: Arc<Notify>,
-) -> SharedRouteStore {
+/// the agent always did.
+pub fn start(config: &AgentConfig, options: EdgeOptions, shutdown: Arc<Notify>) -> Edge {
     let EdgeOptions {
         data_dir,
         origin,
@@ -166,7 +170,22 @@ pub fn start(
             route_store.public_ingress_snapshot().listen,
         ),
         PublicIngress::ModeOnly => {
-            crate::public_ingress_manager::hold_mode(config.local_ingress().mode)
+            crate::public_ingress_manager::hold_mode(config.local_ingress().mode);
+            // The listeners are not bound, but the key that opens the
+            // certificate bundles and sealed requests the control plane
+            // sends this node is still needed: a worker enrolled before
+            // keys existed gets one here, as the manager would give it.
+            crate::public_ingress_manager::provision_key(
+                crate::public_ingress_manager::KeyConfig {
+                    private_key_b64: config.public_ingress_private_key.clone(),
+                    data_dir: data_dir.clone(),
+                    control_plane_url: config.control_plane_url.clone(),
+                    control_plane_ca: crate::control_plane_ca(config),
+                    node_id: config.node_id,
+                    node_token: config.token.clone(),
+                },
+                shutdown.clone(),
+            );
         }
     }
 
@@ -184,7 +203,7 @@ pub fn start(
         config.node_id,
         config.token.clone(),
         crate::control_plane_ca(config),
-        supervisor,
+        Arc::clone(&supervisor),
         data_dir,
         shutdown,
     ) {
@@ -194,5 +213,8 @@ pub fn start(
         Err(error) => tracing::warn!(%error, "ingress connector sync could not start"),
     }
 
-    route_store
+    Edge {
+        routes: route_store,
+        connectors: supervisor,
+    }
 }

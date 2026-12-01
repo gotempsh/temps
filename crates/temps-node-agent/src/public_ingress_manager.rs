@@ -142,6 +142,67 @@ pub struct ManagerConfig {
     pub docker: Option<bollard::Docker>,
 }
 
+impl ManagerConfig {
+    fn key(&self) -> KeyConfig {
+        KeyConfig {
+            private_key_b64: self.private_key_b64.clone(),
+            data_dir: self.data_dir.clone(),
+            control_plane_url: self.control_plane_url.clone(),
+            control_plane_ca: self.control_plane_ca.clone(),
+            node_id: self.node_id,
+            node_token: self.node_token.clone(),
+        }
+    }
+}
+
+/// What provisioning this node's ingress key needs.
+pub struct KeyConfig {
+    /// Key saved by `temps join`, if this worker was enrolled with one.
+    pub private_key_b64: Option<String>,
+    /// Where a self-generated key is kept (`public-ingress.key`).
+    pub data_dir: PathBuf,
+    pub control_plane_url: String,
+    pub control_plane_ca: Option<crate::ControlPlaneCa>,
+    pub node_id: i32,
+    pub node_token: String,
+}
+
+/// Provision and register this node's ingress key without running the
+/// listeners, retrying until the control plane has it or `shutdown`: an edge
+/// that binds no public ingress (a Mac worker's, ADR-123) still opens the
+/// certificate bundles and sealed requests the control plane sends the node.
+/// Reuses the key from `temps join` or a saved `public-ingress.key`, and
+/// generates one only when there is neither, as [`start`] does.
+pub fn provision_key(config: KeyConfig, shutdown: Arc<Notify>) {
+    tokio::spawn(async move {
+        let client = match crate::with_control_plane_trust(
+            reqwest::Client::builder().timeout(Duration::from_secs(15)),
+            config.control_plane_ca.clone(),
+        )
+        .build()
+        {
+            Ok(client) => client,
+            Err(error) => {
+                warn!(%error, "cannot provision the ingress key: building the control-plane client failed");
+                return;
+            }
+        };
+        let base = config.control_plane_url.trim_end_matches('/').to_string();
+        let mut have_key = false;
+        loop {
+            match ensure_key(&config, &client, &base, have_key).await {
+                Ok((_, true)) => return,
+                Ok((_, false)) => have_key = true,
+                Err(error) => warn!(%error, "public ingress key unavailable"),
+            }
+            tokio::select! {
+                _ = shutdown.notified() => return,
+                _ = tokio::time::sleep(RETRY_INTERVAL) => {}
+            }
+        }
+    });
+}
+
 pub fn start(
     config: ManagerConfig,
     store: SharedRouteStore,
@@ -258,7 +319,7 @@ async fn run(
         // needs one even if it never serves public traffic.
         if (key.is_none() || !key_registered) && tokio::time::Instant::now() >= retry_at {
             retry_at = tokio::time::Instant::now() + RETRY_INTERVAL;
-            match ensure_key(&config, &client, &base, key.is_some()).await {
+            match ensure_key(&config.key(), &client, &base, key.is_some()).await {
                 Ok((private, registered)) => {
                     key = Some(private);
                     key_registered = registered;
@@ -794,7 +855,7 @@ fn is_tailscale(name: &str, ip: IpAddr) -> bool {
 /// The private key to bind with, and whether the control plane has its
 /// public half. A key from `temps join` was registered at enrollment.
 async fn ensure_key(
-    config: &ManagerConfig,
+    config: &KeyConfig,
     client: &reqwest::Client,
     base: &str,
     have_key: bool,
@@ -966,6 +1027,57 @@ mod tests {
 
         let (authorization, public) = seen.lock().unwrap().take().unwrap();
         assert_eq!(authorization, "Bearer node-token");
+        let saved = std::fs::read_to_string(data.path().join("public-ingress.key")).unwrap();
+        assert_eq!(public_half(saved.trim()).unwrap(), public);
+    }
+
+    /// A Mac worker's edge binds no listener (ADR-123) but still gives a
+    /// worker enrolled without a key one, and registers it.
+    #[tokio::test]
+    async fn an_edge_without_listeners_provisions_and_registers_the_key() {
+        use axum::{extract::Json, routing::post, Router};
+
+        type Seen = Arc<std::sync::Mutex<Option<String>>>;
+        let seen: Seen = Default::default();
+        let recorded = seen.clone();
+        let registered = Arc::new(Notify::new());
+        let notify = registered.clone();
+        let app = Router::new().route(
+            "/api/internal/nodes/7/public-ingress/key",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let recorded = recorded.clone();
+                let notify = notify.clone();
+                async move {
+                    *recorded.lock().unwrap() = Some(body["public_key"].as_str().unwrap().into());
+                    notify.notify_one();
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let data = tempfile::tempdir().unwrap();
+        let shutdown = Arc::new(Notify::new());
+        provision_key(
+            KeyConfig {
+                private_key_b64: None,
+                data_dir: data.path().to_path_buf(),
+                control_plane_url: format!("http://{address}"),
+                control_plane_ca: None,
+                node_id: 7,
+                node_token: "node-token".to_string(),
+            },
+            shutdown.clone(),
+        );
+        tokio::time::timeout(Duration::from_secs(30), registered.notified())
+            .await
+            .expect("the edge never registered a key");
+        shutdown.notify_waiters();
+
+        let public = seen.lock().unwrap().take().unwrap();
         let saved = std::fs::read_to_string(data.path().join("public-ingress.key")).unwrap();
         assert_eq!(public_half(saved.trim()).unwrap(), public);
     }

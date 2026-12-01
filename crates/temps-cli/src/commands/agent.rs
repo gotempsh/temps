@@ -436,23 +436,29 @@ impl AgentCommand {
                     tokio::spawn(super::agent_edge::supervise_mac_edge(
                         worker,
                         config.clone(),
+                        // `--public-ingress-address` pins the mode for this
+                        // run: agent.json changes must not override it.
+                        self.public_ingress_address.is_some(),
                         agent_data_dir(),
                         route_sync_shutdown.clone(),
                     ));
                     None
                 }
-                None => Some(temps_node_agent::edge::start(
-                    &config,
-                    temps_node_agent::edge::EdgeOptions {
-                        data_dir: agent_data_dir(),
-                        origin: temps_node_agent::connectors::OriginListen::default(),
-                        public_ingress: temps_node_agent::edge::PublicIngress::Listen {
-                            pinned: self.public_ingress_address.is_some(),
-                            docker: Some(docker.clone()),
+                None => Some(
+                    temps_node_agent::edge::start(
+                        &config,
+                        temps_node_agent::edge::EdgeOptions {
+                            data_dir: agent_data_dir(),
+                            origin: temps_node_agent::connectors::OriginListen::default(),
+                            public_ingress: temps_node_agent::edge::PublicIngress::Listen {
+                                pinned: self.public_ingress_address.is_some(),
+                                docker: Some(docker.clone()),
+                            },
                         },
-                    },
-                    route_sync_shutdown.clone(),
-                )),
+                        route_sync_shutdown.clone(),
+                    )
+                    .routes,
+                ),
             };
 
             // Internal routing on the overlay bridge gateway (ADR-098).

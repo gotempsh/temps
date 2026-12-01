@@ -24,13 +24,11 @@ use tokio::sync::Notify;
 /// (`TEMPS_DATA_DIR`). Public ingress is not bound: this is what a Mac
 /// worker's edge container runs, where the VM has no address the LAN or the
 /// internet reaches.
+///
+/// The tunnel origins listen on `127.0.0.1`, the address the control plane's
+/// tunnel configuration sends connectors to.
 #[derive(clap::Args)]
 pub struct AgentEdgeCommand {
-    /// Loopback address the tunnel origins listen on. The control plane's
-    /// tunnel configuration names `127.0.0.1`.
-    #[arg(long, default_value = "127.0.0.1")]
-    pub origin_address: Ipv4Addr,
-
     /// Who the tunnel origins accept connections from: any loopback peer,
     /// or only processes this process's `/proc` lists (its PID namespace).
     /// A Mac worker's edge container uses `edge-processes`: the Docker app
@@ -56,11 +54,10 @@ impl From<OriginPeersArg> for temps_node_agent::internal_proxy::OriginPeers {
 
 impl AgentEdgeCommand {
     pub fn execute(&self) -> anyhow::Result<()> {
-        if !self.origin_address.is_loopback() {
+        if self.origin_peers == OriginPeersArg::EdgeProcesses && !cfg!(target_os = "linux") {
             anyhow::bail!(
-                "--origin-address {} is not a loopback address; the tunnel origin trusts its \
-                 callers' forwarded visitor address, so it may only listen on loopback",
-                self.origin_address
+                "--origin-peers edge-processes identifies peers through Linux's /proc; this \
+                 is not Linux"
             );
         }
         let data_dir = super::agent::agent_data_dir();
@@ -81,14 +78,8 @@ impl AgentEdgeCommand {
             .worker_threads(2)
             .enable_all()
             .build()?;
-        if self.origin_peers == OriginPeersArg::EdgeProcesses && !cfg!(target_os = "linux") {
-            anyhow::bail!(
-                "--origin-peers edge-processes identifies peers through Linux's /proc; this \
-                 is not Linux"
-            );
-        }
         let origin = temps_node_agent::connectors::OriginListen {
-            ip: self.origin_address,
+            ip: Ipv4Addr::LOCALHOST,
             peers: self.origin_peers.into(),
         };
         runtime.block_on(async move {
@@ -100,7 +91,7 @@ impl AgentEdgeCommand {
                 "starting the edge"
             );
             let shutdown = Arc::new(Notify::new());
-            let _routes = temps_node_agent::edge::start(
+            let edge = temps_node_agent::edge::start(
                 &config,
                 temps_node_agent::edge::EdgeOptions {
                     data_dir,
@@ -112,8 +103,17 @@ impl AgentEdgeCommand {
             wait_for_stop_signal().await;
             tracing::info!("stopping the edge");
             shutdown.notify_waiters();
-            // Connectors get their stop grace before the process exits.
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            // Each connector finishes the requests it carries, within its
+            // stop grace, before the process exits.
+            if tokio::time::timeout(STOP_DEADLINE, edge.connectors.stop_all())
+                .await
+                .is_err()
+            {
+                tracing::warn!(
+                    deadline_secs = STOP_DEADLINE.as_secs(),
+                    "the ingress connectors did not stop in time; exiting anyway"
+                );
+            }
             Ok(())
         })
     }
@@ -140,6 +140,11 @@ async fn wait_for_stop_signal() {
     let _ = interrupt.await;
 }
 
+/// How long the edge waits for its connectors to stop: their 35-second stop
+/// grace and a margin. The container's stop timeout is longer
+/// (`mac_worker::edge::EDGE_STOP_TIMEOUT`).
+const STOP_DEADLINE: Duration = Duration::from_secs(38);
+
 /// How often the edge container is checked once it runs.
 const CHECK_INTERVAL: Duration = Duration::from_secs(30);
 /// How long to wait before trying again to get the Linux binary.
@@ -151,14 +156,15 @@ const BINARY_RETRY: Duration = Duration::from_secs(600);
 pub async fn supervise_mac_edge(
     worker: MacWorker,
     config: AgentConfig,
+    ingress_pinned: bool,
     data_dir: PathBuf,
     shutdown: Arc<Notify>,
 ) {
-    let mut binary: Option<EdgeBinary> = None;
+    let mut binary: Option<KnownBinary> = None;
     let mut last: Option<Result<EdgeAction, String>> = None;
     let mut cleaned_macos_connectors = false;
     loop {
-        let delay = match pass(&worker, &config, &data_dir, &mut binary).await {
+        let delay = match pass(&worker, &config, ingress_pinned, &data_dir, &mut binary).await {
             Ok(action) => {
                 if action != EdgeAction::AlreadyRunning || !matches!(last, Some(Ok(_))) {
                     tracing::info!(
@@ -167,8 +173,7 @@ pub async fn supervise_mac_edge(
                     );
                 }
                 if !cleaned_macos_connectors {
-                    remove_macos_connector_state(&data_dir);
-                    cleaned_macos_connectors = true;
+                    cleaned_macos_connectors = remove_macos_connector_state(&data_dir);
                 }
                 last = Some(Ok(action));
                 CHECK_INTERVAL
@@ -208,36 +213,64 @@ enum PassError {
     Container(String),
 }
 
+/// The edge binary last hashed, and what its file looked like then.
+struct KnownBinary {
+    binary: EdgeBinary,
+    stamp: Option<FileStamp>,
+}
+
+/// A file's size and modification time: when either changes, the file is
+/// hashed again (a `--edge-binary` rebuilt in place).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+impl FileStamp {
+    fn of(path: &Path) -> Option<Self> {
+        let metadata = std::fs::metadata(path).ok()?;
+        Some(Self {
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+        })
+    }
+}
+
+/// Whether `known` still describes the file at `path`.
+fn still_current(known: &KnownBinary, path: &Path) -> bool {
+    known.binary.path == path && known.stamp.is_some() && known.stamp == FileStamp::of(path)
+}
+
 async fn pass(
     worker: &MacWorker,
     config: &AgentConfig,
+    ingress_pinned: bool,
     data_dir: &Path,
-    binary: &mut Option<EdgeBinary>,
+    binary: &mut Option<KnownBinary>,
 ) -> Result<EdgeAction, PassError> {
     let path = edge_binary_path(worker, data_dir)
         .await
         .map_err(|error| PassError::Binary(error.to_string()))?;
     let hashed = match binary.take() {
-        Some(known) if known.path == path => known,
+        Some(known) if still_current(&known, &path) => known,
         _ => {
             let hashing = path.clone();
-            tokio::task::spawn_blocking(move || EdgeBinary::hash(&hashing))
+            let stamp = FileStamp::of(&path);
+            let binary = tokio::task::spawn_blocking(move || EdgeBinary::hash(&hashing))
                 .await
                 .map_err(|error| PassError::Binary(error.to_string()))?
-                .map_err(|error| PassError::Binary(error.to_string()))?
+                .map_err(|error| PassError::Binary(error.to_string()))?;
+            KnownBinary { binary, stamp }
         }
     };
-    *binary = Some(hashed.clone());
+    let spec_binary = hashed.binary.clone();
+    *binary = Some(hashed);
 
-    // `temps agent ingress` changes agent.json under a running agent: the
-    // edge follows the saved mode.
-    let mut current = config.clone();
-    if let Some(saved) = read_saved_config(&data_dir.join("agent.json")) {
-        current.ingress = saved.ingress;
-    }
+    let current = edge_config(config, ingress_pinned, &data_dir.join("agent.json"));
     let files = edge_files(&current, data_dir).map_err(PassError::Container)?;
     let spec = EdgeSpec {
-        binary: hashed,
+        binary: spec_binary,
         files,
     };
     let endpoint = worker.endpoint();
@@ -250,6 +283,20 @@ async fn pass(
     .map_err(|error| PassError::Container(error.to_string()))
 }
 
+/// The configuration the edge gets: the agent's, with the ingress mode saved
+/// in agent.json, which `temps agent ingress` changes under a running agent.
+/// A mode pinned with `--public-ingress-address` stays as the agent resolved
+/// it.
+fn edge_config(config: &AgentConfig, ingress_pinned: bool, saved_path: &Path) -> AgentConfig {
+    let mut current = config.clone();
+    if !ingress_pinned {
+        if let Some(saved) = read_saved_config(saved_path) {
+            current.ingress = saved.ingress;
+        }
+    }
+    current
+}
+
 fn read_saved_config(path: &Path) -> Option<AgentConfig> {
     let text = std::fs::read_to_string(path).ok()?;
     serde_json::from_str(&text).ok()
@@ -258,20 +305,30 @@ fn read_saved_config(path: &Path) -> Option<AgentConfig> {
 /// The connectors this agent ran on macOS before the edge moved into the VM
 /// kept their specs (with their secrets) here. The edge has its own copy in
 /// its volume, so remove this one once the edge runs.
-fn remove_macos_connector_state(data_dir: &Path) {
+///
+/// Whether it is gone: a failure is retried on the next pass, so secrets do
+/// not stay on the Mac once what kept them is fixed.
+fn remove_macos_connector_state(data_dir: &Path) -> bool {
     let dir = data_dir.join("connectors");
     match std::fs::remove_dir_all(&dir) {
-        Ok(()) => tracing::info!(
-            path = %dir.display(),
-            "removed the ingress connector state this agent kept on macOS; the edge in the \
-             Docker app's VM runs the connectors now"
-        ),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => tracing::warn!(
-            path = %dir.display(),
-            %error,
-            "could not remove the ingress connector state this agent kept on macOS"
-        ),
+        Ok(()) => {
+            tracing::info!(
+                path = %dir.display(),
+                "removed the ingress connector state this agent kept on macOS; the edge in the \
+                 Docker app's VM runs the connectors now"
+            );
+            true
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+        Err(error) => {
+            tracing::warn!(
+                path = %dir.display(),
+                %error,
+                "could not remove the ingress connector state this agent kept on macOS; \
+                 retrying on the next check"
+            );
+            false
+        }
     }
 }
 
@@ -307,12 +364,25 @@ pub fn edge_files(config: &AgentConfig, data_dir: &Path) -> Result<Vec<EdgeFile>
         });
         edge.cluster_ca_path = Some(in_edge(EDGE_CLUSTER_CA));
     }
+    // An unreadable pin is left out, as `control_plane_ca` does for the
+    // agent: the edge still verifies the control plane against the cluster
+    // CA.
+    edge.control_plane_legacy_cert_path = None;
     if let Some(path) = &config.control_plane_legacy_cert_path {
-        files.push(EdgeFile {
-            name: EDGE_LEGACY_PIN,
-            contents: read(path, "control-plane certificate pin")?,
-        });
-        edge.control_plane_legacy_cert_path = Some(in_edge(EDGE_LEGACY_PIN));
+        match read(path, "control-plane certificate pin") {
+            Ok(contents) => {
+                files.push(EdgeFile {
+                    name: EDGE_LEGACY_PIN,
+                    contents,
+                });
+                edge.control_plane_legacy_cert_path = Some(in_edge(EDGE_LEGACY_PIN));
+            }
+            Err(reason) => tracing::warn!(
+                %reason,
+                "the edge gets no control-plane certificate pin; it verifies the control plane \
+                 against the cluster CA"
+            ),
+        }
     }
     // A worker enrolled without a key has the one the ingress manager
     // provisioned in a file; the edge reads it from its configuration.
@@ -507,12 +577,83 @@ mod tests {
     }
 
     #[test]
-    fn the_edge_refuses_a_non_loopback_origin() {
-        let command = AgentEdgeCommand {
-            origin_address: Ipv4Addr::new(10, 0, 0, 1),
-            origin_peers: OriginPeersArg::EdgeProcesses,
+    fn an_unreadable_legacy_pin_is_left_out_and_the_cluster_ca_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = config(dir.path());
+        config.control_plane_legacy_cert_path = Some(dir.path().join("gone-pin.pem"));
+        let files = edge_files(&config, dir.path()).unwrap();
+        let edge = edge_config(&files);
+        assert!(edge.control_plane_legacy_cert_path.is_none());
+        assert!(files.iter().all(|f| f.name != EDGE_LEGACY_PIN));
+        assert_eq!(
+            edge.cluster_ca_path,
+            Some(PathBuf::from("/var/lib/temps/cluster-ca.pem"))
+        );
+    }
+
+    #[test]
+    fn a_readable_legacy_pin_is_copied_into_the_edge() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = config(dir.path());
+        let pin = dir.path().join("pin.pem");
+        std::fs::write(&pin, b"PIN").unwrap();
+        config.control_plane_legacy_cert_path = Some(pin);
+        let files = edge_files(&config, dir.path()).unwrap();
+        assert_eq!(
+            edge_config(&files).control_plane_legacy_cert_path,
+            Some(PathBuf::from("/var/lib/temps/control-plane-legacy.pem"))
+        );
+        let copied = files.iter().find(|f| f.name == EDGE_LEGACY_PIN).unwrap();
+        assert_eq!(copied.contents, b"PIN");
+    }
+
+    fn with_ingress(dir: &Path, mode: &str) -> AgentConfig {
+        let mut config = config(dir);
+        config.ingress = serde_json::from_value(serde_json::json!({ "mode": mode })).unwrap();
+        config
+    }
+
+    #[test]
+    fn a_saved_ingress_mode_reaches_the_edge_unless_the_run_pinned_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let saved = dir.path().join("agent.json");
+        std::fs::write(
+            &saved,
+            serde_json::to_vec(&with_ingress(dir.path(), "delegated")).unwrap(),
+        )
+        .unwrap();
+        let running = with_ingress(dir.path(), "fixed");
+
+        let followed = super::edge_config(&running, false, &saved);
+        assert_eq!(
+            followed.ingress,
+            with_ingress(dir.path(), "delegated").ingress
+        );
+        let pinned = super::edge_config(&running, true, &saved);
+        assert_eq!(pinned.ingress, running.ingress);
+    }
+
+    #[test]
+    fn a_binary_rebuilt_in_place_is_hashed_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("temps");
+        std::fs::write(&path, b"first build").unwrap();
+        let known = KnownBinary {
+            binary: EdgeBinary::hash(&path).unwrap(),
+            stamp: FileStamp::of(&path),
         };
-        let error = command.execute().unwrap_err().to_string();
-        assert!(error.contains("not a loopback address"), "{error}");
+        assert!(still_current(&known, &path));
+        std::fs::write(&path, b"a longer second build").unwrap();
+        assert!(!still_current(&known, &path));
+        assert!(!still_current(&known, &dir.path().join("other")));
+    }
+
+    #[test]
+    fn connector_state_left_on_macos_is_removed_and_a_missing_one_is_done() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("connectors").join("7")).unwrap();
+        assert!(remove_macos_connector_state(dir.path()));
+        assert!(!dir.path().join("connectors").exists());
+        assert!(remove_macos_connector_state(dir.path()));
     }
 }

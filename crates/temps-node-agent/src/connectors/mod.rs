@@ -340,6 +340,23 @@ impl ConnectorSupervisor {
         }
     }
 
+    /// Stop every running connector, each with its stop grace, and wait for
+    /// them: the process is about to exit, and a tunnel stopped this way
+    /// finishes the requests it is carrying instead of cutting them off.
+    pub async fn stop_all(&self) {
+        let stopping: Vec<(i32, Running)> = self.running.lock().await.drain().collect();
+        let tasks = stopping.into_iter().map(|(id, run)| {
+            info!(connector_id = id, "stopping ingress connector");
+            run.stop.notify_one();
+            run.task
+        });
+        for result in futures::future::join_all(tasks).await {
+            if let Err(error) = result {
+                warn!(%error, "an ingress connector task ended abnormally while stopping");
+            }
+        }
+    }
+
     pub async fn statuses(&self) -> Vec<ConnectorStatus> {
         let mut statuses: Vec<ConnectorStatus> = self
             .running
@@ -624,6 +641,81 @@ mod tests {
         supervisor.apply(Vec::new()).await;
         assert!(supervisor.statuses().await.is_empty());
         shutdown.notify_waiters();
+    }
+
+    /// A connector that records how it was stopped.
+    struct Recording {
+        stopped: Arc<parking_lot::Mutex<Option<Duration>>>,
+    }
+
+    #[async_trait]
+    impl RunningConnector for Recording {
+        async fn health(&mut self) -> ConnectorHealth {
+            ConnectorHealth::Starting
+        }
+        async fn stop(self: Box<Self>, grace: Duration) {
+            *self.stopped.lock() = Some(grace);
+        }
+    }
+
+    struct RecordingDriver {
+        stopped: Arc<parking_lot::Mutex<Option<Duration>>>,
+        started: Arc<Notify>,
+    }
+
+    #[async_trait]
+    impl ConnectorDriver for RecordingDriver {
+        fn kind(&self) -> DriverKind {
+            DriverKind::Library("recording".into())
+        }
+        fn accepts(&self, _choice: &DriverChoice) -> bool {
+            true
+        }
+        fn available(&self, _choice: &DriverChoice) -> Result<(), String> {
+            Ok(())
+        }
+        async fn start(
+            &self,
+            _spec: &ResolvedSpec,
+            _edge: &EdgeHandoff,
+        ) -> Result<Box<dyn RunningConnector>, String> {
+            self.started.notify_one();
+            Ok(Box::new(Recording {
+                stopped: Arc::clone(&self.stopped),
+            }))
+        }
+    }
+
+    /// Stopping the edge stops its connectors with their stop grace, and
+    /// waits for them, rather than letting the process exit under them.
+    #[tokio::test]
+    async fn stop_all_stops_every_running_connector_with_its_grace() {
+        let dir = tempfile::tempdir().unwrap();
+        let stopped = Arc::new(parking_lot::Mutex::new(None));
+        let started = Arc::new(Notify::new());
+        let supervisor = ConnectorSupervisor::build(
+            vec![Arc::new(RecordingDriver {
+                stopped: Arc::clone(&stopped),
+                started: Arc::clone(&started),
+            })],
+            dir.path().to_path_buf(),
+            Origin::External,
+            Arc::new(Notify::new()),
+            OriginListen::default(),
+        );
+        let mut with_driver = spec(7, 1);
+        with_driver.drivers = vec![DriverChoice::Library {
+            name: "recording".into(),
+            config: serde_json::Value::Null,
+        }];
+        supervisor.apply(vec![with_driver]).await;
+        tokio::time::timeout(Duration::from_secs(5), started.notified())
+            .await
+            .expect("the connector never started");
+
+        supervisor.stop_all().await;
+        assert_eq!(*stopped.lock(), Some(Duration::from_secs(35)));
+        assert!(supervisor.running.lock().await.is_empty());
     }
 
     /// ADR-107 D2: on the control plane the proxy owns the tunnel origin.

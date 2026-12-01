@@ -43,6 +43,10 @@ pub const EDGE_DATA_DIR: &str = "/var/lib/temps";
 pub const EDGE_IMAGE_REPOSITORY: &str = "temps-mac-edge";
 const SPEC_LABEL: &str = "sh.temps.mac-worker.spec";
 
+/// How long Docker waits for the edge to stop before killing it: the edge
+/// gives its connectors their 35-second stop grace (ADR-123).
+pub const EDGE_STOP_TIMEOUT: Duration = Duration::from_secs(40);
+
 /// Building the image copies the ~270 MB binary into the VM and installs
 /// CA certificates; it takes longer than an ordinary Docker call.
 const BUILD_TIMEOUT: Duration = Duration::from_secs(900);
@@ -148,6 +152,9 @@ impl EdgeSpec {
             // route snapshot from its volume.
             "--restart",
             "unless-stopped",
+            // Room for the connectors' stop grace (EDGE_STOP_TIMEOUT).
+            "--stop-timeout",
+            "40",
             // The VM's network namespace: the mesh address, every published
             // port and the sidecar's egress forwarder are local there.
             "--network",
@@ -226,7 +233,7 @@ pub fn ensure_edge(
             return Ok(EdgeAction::Started);
         }
         Some(_) => {
-            docker_ok(endpoint, &strings(&["rm", "--force", EDGE_CONTAINER]), None)?;
+            stop_and_remove(endpoint)?;
             replaced = true;
         }
     }
@@ -255,10 +262,24 @@ pub fn remove_edge(endpoint: &DockerEndpoint) -> Result<bool, MacWorkerError> {
             name: EDGE_CONTAINER,
         }),
         Some(_) => {
-            docker_ok(endpoint, &strings(&["rm", "--force", EDGE_CONTAINER]), None)?;
+            stop_and_remove(endpoint)?;
             Ok(true)
         }
     }
+}
+
+/// Stop the edge with its stop grace, so its tunnels finish the requests
+/// they carry, then remove it.
+fn stop_and_remove(endpoint: &DockerEndpoint) -> Result<(), MacWorkerError> {
+    let grace = EDGE_STOP_TIMEOUT.as_secs().to_string();
+    if let Err(error) = docker_ok(
+        endpoint,
+        &strings(&["stop", "--time", &grace, EDGE_CONTAINER]),
+        None,
+    ) {
+        tracing::warn!(%error, "the edge did not stop cleanly; removing it anyway");
+    }
+    docker_ok(endpoint, &strings(&["rm", "--force", EDGE_CONTAINER]), None).map(|_| ())
 }
 
 struct Inspected {
@@ -295,12 +316,20 @@ pub fn ensure_edge_image(
     build_dir: &Path,
 ) -> Result<String, MacWorkerError> {
     let tag = binary.image_tag();
+    let format = format!("{{{{index .Config.Labels \"{ROLE_LABEL}\"}}}}");
     let present = docker(
         endpoint,
-        &strings(&["image", "inspect", "--format", "{{.Id}}", &tag]),
+        &strings(&["image", "inspect", "--format", &format, &tag]),
         None,
     )?;
     if present.status.success() {
+        // Our tag on an image we did not build: never run it as the edge.
+        if String::from_utf8_lossy(&present.stdout).trim() != EDGE_ROLE {
+            return Err(MacWorkerError::ForeignEdgeResource {
+                kind: "image",
+                name: EDGE_IMAGE_REPOSITORY,
+            });
+        }
         return Ok(tag);
     }
     tracing::info!(image = %tag, binary = %binary.path.display(), "building the edge image in the Docker app's VM");
@@ -318,6 +347,21 @@ pub fn ensure_edge_image(
                 "could not prepare the build context in {}: {error}",
                 context.display()
             ),
+        })
+        // The tag names the digest: the bytes in the image must be those.
+        // A binary rebuilt since it was hashed is hashed again next pass.
+        .and_then(|()| {
+            let copied = EdgeBinary::hash(&context.join("temps"))?;
+            if copied.sha256 == binary.sha256 {
+                Ok(())
+            } else {
+                Err(MacWorkerError::EdgeBinary {
+                    path: binary.path.clone(),
+                    reason: "the file changed after it was hashed; it is hashed again on the \
+                             next check"
+                        .into(),
+                })
+            }
         })
         .and_then(|()| {
             let context = context.to_string_lossy().into_owned();
@@ -499,6 +543,16 @@ mod tests {
             text.ends_with("agent edge --origin-peers edge-processes"),
             "{text}"
         );
+    }
+
+    /// Docker waits long enough on `docker stop` for the edge to give its
+    /// connectors their stop grace.
+    #[test]
+    fn the_edge_container_stops_with_room_for_the_connectors_grace() {
+        let args = spec("a", "t").run_args();
+        let at = args.iter().position(|a| a == "--stop-timeout").unwrap();
+        assert_eq!(args[at + 1], EDGE_STOP_TIMEOUT.as_secs().to_string());
+        assert!(EDGE_STOP_TIMEOUT > Duration::from_secs(35));
     }
 
     #[test]
