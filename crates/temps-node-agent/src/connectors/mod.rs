@@ -21,6 +21,7 @@
 //! already listens on the tunnel origin, so the supervisor binds nothing.
 
 pub mod child;
+pub mod peer_process;
 pub mod process;
 pub mod sync;
 pub mod wire;
@@ -138,10 +139,29 @@ enum Origin {
     External,
 }
 
+/// Where a supervisor's tunnel origins listen, and whom they admit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OriginListen {
+    /// The loopback address the origins listen on and connectors forward
+    /// to. The control plane's tunnel configuration names `127.0.0.1`.
+    pub ip: Ipv4Addr,
+    pub peers: crate::internal_proxy::OriginPeers,
+}
+
+impl Default for OriginListen {
+    fn default() -> Self {
+        Self {
+            ip: Ipv4Addr::LOCALHOST,
+            peers: crate::internal_proxy::OriginPeers::Loopback,
+        }
+    }
+}
+
 pub struct ConnectorSupervisor {
     drivers: Vec<Arc<dyn ConnectorDriver>>,
     data_dir: PathBuf,
     origin: Origin,
+    listen: OriginListen,
     shutdown: Arc<Notify>,
     running: tokio::sync::Mutex<HashMap<i32, Running>>,
     /// Connectors held back because their tunnel origin could not bind,
@@ -155,8 +175,20 @@ pub struct ConnectorSupervisor {
 
 impl ConnectorSupervisor {
     pub fn new(data_dir: PathBuf, store: SharedRouteStore, shutdown: Arc<Notify>) -> Arc<Self> {
+        Self::with_origin(data_dir, store, shutdown, OriginListen::default())
+    }
+
+    /// [`Self::new`] with the tunnel origins listening as `listen` says. Its
+    /// address must be loopback: the origin trusts its callers' forwarded
+    /// visitor address only from there.
+    pub fn with_origin(
+        data_dir: PathBuf,
+        store: SharedRouteStore,
+        shutdown: Arc<Notify>,
+        listen: OriginListen,
+    ) -> Arc<Self> {
         let drivers: Vec<Arc<dyn ConnectorDriver>> = vec![Arc::new(process::ProcessDriver::new())];
-        Self::with_drivers(drivers, data_dir, store, shutdown)
+        Self::build(drivers, data_dir, Origin::Own(store), shutdown, listen)
     }
 
     /// A supervisor whose connectors forward to a tunnel origin something
@@ -165,16 +197,29 @@ impl ConnectorSupervisor {
     /// readiness and restart backoff as on a worker; it binds no listener.
     pub fn for_external_origin(data_dir: PathBuf) -> Arc<Self> {
         let drivers: Vec<Arc<dyn ConnectorDriver>> = vec![Arc::new(process::ProcessDriver::new())];
-        Self::build(drivers, data_dir, Origin::External, Arc::new(Notify::new()))
+        Self::build(
+            drivers,
+            data_dir,
+            Origin::External,
+            Arc::new(Notify::new()),
+            OriginListen::default(),
+        )
     }
 
+    #[cfg(test)]
     fn with_drivers(
         drivers: Vec<Arc<dyn ConnectorDriver>>,
         data_dir: PathBuf,
         store: SharedRouteStore,
         shutdown: Arc<Notify>,
     ) -> Arc<Self> {
-        Self::build(drivers, data_dir, Origin::Own(store), shutdown)
+        Self::build(
+            drivers,
+            data_dir,
+            Origin::Own(store),
+            shutdown,
+            OriginListen::default(),
+        )
     }
 
     fn build(
@@ -182,11 +227,13 @@ impl ConnectorSupervisor {
         data_dir: PathBuf,
         origin: Origin,
         shutdown: Arc<Notify>,
+        listen: OriginListen,
     ) -> Arc<Self> {
         Arc::new(Self {
             drivers,
             data_dir,
             origin,
+            listen,
             shutdown,
             running: tokio::sync::Mutex::new(HashMap::new()),
             blocked: Mutex::new(HashMap::new()),
@@ -228,7 +275,7 @@ impl ConnectorSupervisor {
 
         for (id, spec) in wanted {
             if let Err(error) = self.ensure_listener(&spec).await {
-                let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), spec.edge_port);
+                let addr = self.origin_addr(spec.edge_port);
                 warn!(connector_id = id, %addr, %error, "tunnel origin listener failed to bind");
                 if let Some(run) = running.remove(&id) {
                     run.stop.notify_one();
@@ -305,6 +352,11 @@ impl ConnectorSupervisor {
         statuses
     }
 
+    /// Where the tunnel origin for `port` listens.
+    fn origin_addr(&self, port: u16) -> SocketAddr {
+        SocketAddr::new(IpAddr::V4(self.listen.ip), port)
+    }
+
     /// Bind the spec's tunnel origin, or bring a bound one's trusted headers
     /// up to date: they can change without the connector's revision, which
     /// only restarts the connector process.
@@ -330,13 +382,14 @@ impl ConnectorSupervisor {
             current.store(Arc::new(headers));
             return Ok(());
         }
-        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), spec.edge_port);
+        let addr = self.origin_addr(spec.edge_port);
         let headers = Arc::new(arc_swap::ArcSwap::from_pointee(headers));
-        crate::internal_proxy::spawn_tunnel_origin(
+        crate::internal_proxy::spawn_tunnel_origin_with(
             addr,
             store.clone(),
             self.shutdown.clone(),
             Arc::clone(&headers),
+            self.listen.peers,
         )
         .await?;
         info!(%addr, "tunnel origin listener started");
@@ -385,7 +438,7 @@ impl ConnectorSupervisor {
             }
         };
         let edge = EdgeHandoff::Loopback {
-            addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), spec.edge_port),
+            addr: self.origin_addr(spec.edge_port),
             client_address_header: spec.client_address_header.clone(),
         };
         let mut backoff = Duration::from_secs(1);
@@ -584,6 +637,7 @@ mod tests {
             dir.path().to_path_buf(),
             Origin::External,
             Arc::new(Notify::new()),
+            OriginListen::default(),
         );
         // The proxy's listener, standing in for pingora's tunnel origin.
         let proxy = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -615,6 +669,91 @@ mod tests {
             .collect();
         assert_eq!(kinds, vec!["process".to_string()]);
         assert!(matches!(supervisor.origin, Origin::External));
+    }
+
+    /// A supervisor given another loopback address puts its tunnel origins
+    /// there and points connectors there; `127.0.0.1` stays free.
+    #[tokio::test]
+    async fn the_tunnel_origin_listens_on_the_configured_loopback_address() {
+        let origin_ip = Ipv4Addr::new(127, 0, 0, 2);
+        // macOS configures only 127.0.0.1 on its loopback interface; Linux
+        // answers the whole 127.0.0.0/8.
+        let Ok(probe) = std::net::TcpListener::bind((origin_ip, 0)) else {
+            eprintln!("skipping: {origin_ip} is not a local address on this host");
+            return;
+        };
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(RouteStore::new(dir.path().join("routes.json")));
+        let shutdown = Arc::new(Notify::new());
+        let supervisor = ConnectorSupervisor::with_origin(
+            dir.path().to_path_buf(),
+            store,
+            Arc::clone(&shutdown),
+            OriginListen {
+                ip: origin_ip,
+                peers: crate::internal_proxy::OriginPeers::Loopback,
+            },
+        );
+
+        supervisor.ensure_listener(&spec(7, port)).await.unwrap();
+        assert_eq!(
+            supervisor.origin_addr(port),
+            SocketAddr::new(IpAddr::V4(origin_ip), port)
+        );
+        assert!(tokio::net::TcpStream::connect((origin_ip, port))
+            .await
+            .is_ok());
+        assert!(
+            tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+                .await
+                .is_err(),
+            "nothing may listen on 127.0.0.1:{port}"
+        );
+        shutdown.notify_waiters();
+    }
+
+    /// A Mac worker's edge (ADR-123 §5) admits only its own processes: a
+    /// connection this process opens is served.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn an_origin_for_edge_processes_serves_its_own_connections() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let port = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(RouteStore::new(dir.path().join("routes.json")));
+        let shutdown = Arc::new(Notify::new());
+        let supervisor = ConnectorSupervisor::with_origin(
+            dir.path().to_path_buf(),
+            store,
+            Arc::clone(&shutdown),
+            OriginListen {
+                ip: Ipv4Addr::LOCALHOST,
+                peers: crate::internal_proxy::OriginPeers::EdgeProcesses,
+            },
+        );
+        supervisor.ensure_listener(&spec(7, port)).await.unwrap();
+
+        let mut stream = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+            .await
+            .unwrap();
+        stream
+            .write_all(b"GET / HTTP/1.1\r\nHost: unknown.example\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut answer = Vec::new();
+        tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut answer))
+            .await
+            .unwrap()
+            .unwrap();
+        let answer = String::from_utf8_lossy(&answer);
+        assert!(answer.starts_with("HTTP/1.1 "), "{answer}");
+        shutdown.notify_waiters();
     }
 
     #[tokio::test]

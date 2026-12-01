@@ -81,6 +81,16 @@ pub fn current_mode() -> Option<IngressMode> {
     MODE.get().map(|sender| *sender.borrow())
 }
 
+/// Hold the worker's ingress mode for the other ways in (connectors)
+/// without running the public listeners: a Mac worker's edge (ADR-123) has
+/// no address the LAN or the internet reaches, so it binds no public
+/// ingress, but a tunnel still runs only where the worker delegated.
+pub fn hold_mode(mode: IngressMode) {
+    if MODE.set(watch::channel(mode).0).is_err() {
+        publish_mode(mode);
+    }
+}
+
 /// Wakes when the worker's ingress mode changes.
 pub fn watch_mode() -> Option<watch::Receiver<IngressMode>> {
     MODE.get().map(|sender| sender.subscribe())

@@ -360,6 +360,7 @@ pub async fn start_sidecar(
         node_api_port,
         agent_port,
         egress_port: DEFAULT_EGRESS_PORT,
+        edge_binary: None,
     };
     let app = context.app.display_name();
     let started = worker.clone();
