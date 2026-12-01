@@ -18,7 +18,7 @@ import { runtimeLogs } from '../runtime-logs.js'
 export function registerDeployCommands(program: Command): void {
   program
     .command('drop <path>')
-    .description('Detect and deploy a local source directory or ZIP without Git')
+    .description('Detect and deploy a local source directory or ZIP without Git (honours .gitignore and .tempsignore)')
     .option('--name <name>', 'Name for the new project (slugified automatically)')
     .option('--project <project>', 'Deploy into an existing project (slug or ID) instead of creating one')
     .option('--environment <env>', 'Target environment (requires --project, default: production)')

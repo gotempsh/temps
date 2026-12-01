@@ -22,6 +22,7 @@ import { client, normalizeApiUrl, setupClient } from '../../lib/api-client.js'
 import { watchDeployment } from '../../lib/deployment-watcher.jsx'
 import { failSpinner, startSpinner, succeedSpinner } from '../../ui/spinner.js'
 import { info, success, warning } from '../../ui/output.js'
+import { isIgnored, parseIgnoreFile, type IgnoreRule } from '../../lib/ignore-rules.js'
 
 interface DropOptions {
   name?: string
@@ -57,40 +58,117 @@ export function slugName(value: string): string {
   return slug || `drop-${Math.random().toString(36).slice(2, 10)}`
 }
 
-export async function zipDirectory(directory: string): Promise<{ data: Buffer; cleanup: () => Promise<void> }> {
-  async function rejectSymlinks(current: string): Promise<void> {
-    for (const entry of await readdir(current, { withFileTypes: true })) {
-      const path = join(current, entry.name)
-      const metadata = await lstat(path)
-      if (metadata.isSymbolicLink()) {
-        throw new Error(`Drop does not follow symbolic links: ${path}`)
+/**
+ * Names never uploaded, whatever an ignore file says: version control,
+ * dependency trees, environment files, keys and OS litter. An ignore file's
+ * `!` rule cannot re-include them.
+ */
+const ALWAYS_LEFT_OUT_DIRECTORIES = new Set(['.git', 'node_modules'])
+function isAlwaysLeftOutFile(name: string): boolean {
+  const lower = name.toLowerCase()
+  return (
+    lower === '.env' ||
+    lower.startsWith('.env.') ||
+    lower.endsWith('.pem') ||
+    lower.endsWith('.key') ||
+    lower === 'credentials.json' ||
+    lower === '.ds_store'
+  )
+}
+
+/** Ignore files read in every directory, in this order (later rules win). */
+export const DROP_IGNORE_FILES = ['.gitignore', '.tempsignore']
+
+/**
+ * Every file under `root` that `drop` uploads, relative to it, plus what it
+ * leaves out. Honours `.gitignore` and `.tempsignore` (same syntax, read in
+ * every directory) on top of the names that are never uploaded. `skipped`
+ * lists each left-out entry once, without descending into it. A symbolic
+ * link that would be uploaded is an error, as before; an ignored one is
+ * simply left out.
+ */
+export async function collectDropFiles(
+  root: string
+): Promise<{ files: string[]; skipped: string[] }> {
+  const files: string[] = []
+  const skipped: string[] = []
+  const walk = async (relative: string, inherited: IgnoreRule[]): Promise<void> => {
+    const directory = relative ? join(root, relative) : root
+    let rules = inherited
+    for (const ignoreFile of DROP_IGNORE_FILES) {
+      const ignorePath = join(directory, ignoreFile)
+      const metadata = await lstat(ignorePath).catch(() => null)
+      if (metadata?.isFile()) {
+        rules = rules.concat(parseIgnoreFile(await readFile(ignorePath, 'utf8'), relative))
       }
-      if (metadata.isDirectory() && !['.git', 'node_modules'].includes(entry.name)) {
-        await rejectSymlinks(path)
+    }
+    const entries = await readdir(directory, { withFileTypes: true })
+    entries.sort((a, b) => a.name.localeCompare(b.name))
+    for (const entry of entries) {
+      const path = relative ? `${relative}/${entry.name}` : entry.name
+      const metadata = await lstat(join(root, path))
+      const isDirectory = metadata.isDirectory()
+      if (
+        (isDirectory && ALWAYS_LEFT_OUT_DIRECTORIES.has(entry.name)) ||
+        (!isDirectory && isAlwaysLeftOutFile(entry.name)) ||
+        isIgnored(rules, path, isDirectory)
+      ) {
+        skipped.push(isDirectory ? `${path}/` : path)
+      } else if (metadata.isSymbolicLink()) {
+        throw new Error(`Drop does not follow symbolic links: ${join(root, path)}`)
+      } else if (isDirectory) {
+        await walk(path, rules)
+      } else if (path.includes('\n')) {
+        throw new Error(`Drop cannot package a file whose name contains a line break: ${JSON.stringify(path)}`)
+      } else {
+        files.push(path)
       }
     }
   }
+  await walk('', [])
+  return { files, skipped }
+}
 
-  await rejectSymlinks(directory)
+export async function zipDirectory(
+  directory: string
+): Promise<{ data: Buffer; skipped: string[]; cleanup: () => Promise<void> }> {
+  const { files, skipped } = await collectDropFiles(directory)
+  if (files.length === 0) {
+    throw new Error(`Nothing to upload in ${directory}: every file is ignored or never uploaded`)
+  }
   const temporaryDirectory = await mkdtemp(join(tmpdir(), 'temps-drop-'))
   const archivePath = join(temporaryDirectory, 'source.zip')
-  await new Promise<void>((resolvePromise, reject) => {
-    const child = spawn('zip', [
-      '-q', '-r', '-y', archivePath, '.',
-      '-x', '.git/*', '*/.git/*', 'node_modules/*', '*/node_modules/*',
-      '.env', '.env.*', '*/.env', '*/.env.*', '*.pem', '*.key',
-      'credentials.json', '*/credentials.json', '.DS_Store', '*/.DS_Store',
-    ], { cwd: directory, stdio: 'ignore' })
-    child.once('error', reject)
-    child.once('exit', (code) => {
-      if (code === 0) resolvePromise()
-      else reject(new Error(`zip exited with status ${code ?? 'unknown'}`))
+  try {
+    await new Promise<void>((resolvePromise, reject) => {
+      // `-@` reads the file list from stdin; `-nw` takes every name literally
+      // (no wildcard expansion), so a file named `a*b` is just that file.
+      const child = spawn('zip', ['-q', '-nw', archivePath, '-@'], {
+        cwd: directory,
+        stdio: ['pipe', 'ignore', 'ignore'],
+      })
+      child.once('error', reject)
+      child.once('exit', (code) => {
+        if (code === 0) resolvePromise()
+        else reject(new Error(`zip exited with status ${code ?? 'unknown'}`))
+      })
+      child.stdin.end(files.map((file) => `${file}\n`).join(''))
     })
-  })
-  return {
-    data: await readFile(archivePath),
-    cleanup: () => rm(temporaryDirectory, { recursive: true, force: true }),
+    return {
+      data: await readFile(archivePath),
+      skipped,
+      cleanup: () => rm(temporaryDirectory, { recursive: true, force: true }),
+    }
+  } catch (error) {
+    await rm(temporaryDirectory, { recursive: true, force: true })
+    throw error
   }
+}
+
+/** One line per left-out entry, capped so a huge ignored tree does not flood the terminal. */
+export function describeSkipped(skipped: string[], limit = 20): string {
+  const shown = skipped.slice(0, limit).map((path) => `  ${path}`)
+  if (skipped.length > limit) shown.push(`  ... and ${skipped.length - limit} more`)
+  return `Left out of the upload (.gitignore, .tempsignore, or never uploaded):\n${shown.join('\n')}`
 }
 
 /**
@@ -276,10 +354,12 @@ export async function drop(path: string, options: DropOptions): Promise<void> {
   startSpinner('Preparing source archive...')
   let cleanup = async () => {}
   let data: Buffer
+  let skipped: string[] = []
   if (isDirectory) {
     const prepared = await zipDirectory(sourcePath)
     data = prepared.data
     cleanup = prepared.cleanup
+    skipped = prepared.skipped
   } else {
     data = await readFile(sourcePath)
   }
@@ -292,6 +372,7 @@ export async function drop(path: string, options: DropOptions): Promise<void> {
   let projectId: number | undefined
   try {
     succeedSpinner(`Prepared ${(data.length / 1024 / 1024).toFixed(2)} MiB ZIP`)
+    if (skipped.length > 0) info(describeSkipped(skipped))
     startSpinner('Detecting project preset...')
     const inspected = await inspectDropArchive({
       client,
