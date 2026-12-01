@@ -1255,16 +1255,24 @@ pub async fn create_project(
         created_by_user_id: Some(auth.user_id()),
     };
 
-    // Run the creation in its own task: services start containers, and a
-    // client that disconnects midway would otherwise drop the future between
-    // creating them and removing them on failure. The task always finishes,
-    // succeeding or undoing what it created.
+    let audit_context = AuditContext {
+        user_id: auth.user_id(),
+        ip_address: Some(metadata.ip_address.to_string()),
+        user_agent: metadata.user_agent,
+    };
+
+    // Run the creation and its audit in their own task: services start
+    // containers, and a client that disconnects midway would otherwise drop
+    // the future between creating them and removing them on failure, or
+    // after creating everything but before recording it. The task always
+    // finishes: it undoes what it created, or it records what it created.
     let creation = {
         let project_service = state.project_service.clone();
+        let audit_service = state.audit_service.clone();
         let authorizer = state.sensitive_action_authorizer.clone();
         let auth = auth.clone();
         tokio::spawn(async move {
-            project_service
+            let created = project_service
                 // ADR 045: only an instance admin may claim a slug this host
                 // grants host Docker access to — including one derived from
                 // the name — and only with a recently MFA-verified session.
@@ -1276,10 +1284,20 @@ pub async fn create_project(
                         authorizer.as_ref(),
                     ),
                 )
-                .await
+                .await;
+            if let Ok((new_project, created_services)) = &created {
+                audit_project_creation(
+                    audit_service.as_ref(),
+                    audit_context,
+                    new_project,
+                    created_services,
+                )
+                .await;
+            }
+            created
         })
     };
-    let (new_project, created_services) = creation
+    let (new_project, _created_services) = creation
         .await
         .map_err(|error| {
             temps_core::error_builder::internal_server_error()
@@ -1292,14 +1310,26 @@ pub async fn create_project(
         .inspect_err(|error| log_reserved_slug_refusal(error, auth.user_id(), None))
         .map_err(Problem::from)?;
 
-    // Create audit event
-    let audit_context = AuditContext {
-        user_id: auth.user_id(),
-        ip_address: Some(metadata.ip_address.to_string()),
-        user_agent: metadata.user_agent,
-    };
+    state.telemetry.report(
+        temps_core::telemetry::TelemetryEvent::new(
+            temps_core::telemetry::TelemetryEventKind::ProjectCreated,
+        )
+        .with("source_type", new_project.source_type.to_string())
+        .with_opt("preset", new_project.preset.clone()),
+    );
 
-    for service in &created_services {
+    Ok(Json(ProjectResponse::map_from_project(new_project)))
+}
+
+/// Audit a project created by `POST /projects` and every managed service it
+/// created. A failed audit write is logged and the creation still stands.
+async fn audit_project_creation(
+    audit_service: &dyn temps_core::AuditLogger,
+    audit_context: AuditContext,
+    new_project: &crate::services::types::Project,
+    created_services: &[temps_providers::ExternalServiceInfo],
+) {
+    for service in created_services {
         let audit = temps_providers::handlers::ExternalServiceCreatedAudit {
             context: temps_core::AuditContext {
                 user_id: audit_context.user_id,
@@ -1311,7 +1341,7 @@ pub async fn create_project(
             service_type: service.service_type.to_string(),
             version: service.version.clone(),
         };
-        if let Err(e) = state.audit_service.create_audit_log(&audit).await {
+        if let Err(e) = audit_service.create_audit_log(&audit).await {
             error!(
                 project_id = new_project.id,
                 service_id = service.id,
@@ -1335,21 +1365,12 @@ pub async fn create_project(
         preset: new_project.preset.clone(),
         automatic_deploy: new_project.automatic_deploy,
     };
-
-    if let Err(e) = state.audit_service.create_audit_log(&audit_event).await {
-        error!("Failed to create audit log: {:?}", e);
-        // Continue with the operation even if audit logging fails
+    if let Err(e) = audit_service.create_audit_log(&audit_event).await {
+        error!(
+            project_id = new_project.id,
+            "Failed to create audit log for project {} creation: {:?}", new_project.id, e
+        );
     }
-
-    state.telemetry.report(
-        temps_core::telemetry::TelemetryEvent::new(
-            temps_core::telemetry::TelemetryEventKind::ProjectCreated,
-        )
-        .with("source_type", new_project.source_type.to_string())
-        .with_opt("preset", new_project.preset.clone()),
-    );
-
-    Ok(Json(ProjectResponse::map_from_project(new_project)))
 }
 
 /// Project ids to exclude from a listing for this caller.
@@ -4449,6 +4470,47 @@ mod tests {
         for request in [&bare, &variables, &managed] {
             assert!(require_project_creation_permissions(&everything, request, false).is_ok());
         }
+    }
+
+    /// A caller refused any part of a one-call project setup is refused
+    /// before anything is written: every permission check runs before the
+    /// creation task starts, and the creation is the handler's only write.
+    /// Once it has run, the project and its services are audited inside the
+    /// same task, so a client that disconnects cannot skip the audit.
+    #[test]
+    fn one_call_setup_checks_every_permission_before_creating_and_audits_in_the_task() {
+        let source = include_str!("handlers.rs");
+        let start = source
+            .find("pub async fn create_project(")
+            .expect("create_project exists");
+        let tail = &source[start..];
+        let handler = &tail[..tail.find("\n}\n").expect("end of create_project")];
+
+        let permissions = handler
+            .find("require_project_creation_permissions(&auth, &project, ai_call.is_some())?;")
+            .expect("the handler checks the permission of every part");
+        let linked_access = handler
+            .find("require_storage_services_access(")
+            .expect("linked services are checked for access");
+        let spawn = handler
+            .find("tokio::spawn(")
+            .expect("the creation runs in its own task");
+        let create = handler
+            .find(".create_project_with_services_as(")
+            .expect("the creation");
+        let audit = handler
+            .find("audit_project_creation(")
+            .expect("the creation is audited");
+        let awaited = handler
+            .find("creation\n        .await")
+            .expect("the handler awaits the task");
+        assert!(permissions < linked_access && linked_access < spawn);
+        assert!(spawn < create && create < audit && audit < awaited);
+        assert_eq!(
+            handler.matches("state.project_service.").count(),
+            1,
+            "the creation task is the only use of the project service"
+        );
     }
 
     /// The assistant may not type a managed service's credentials through

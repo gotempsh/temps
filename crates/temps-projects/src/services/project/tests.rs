@@ -8914,6 +8914,29 @@ fn managed_services(
 
 /// Names of the containers and volumes on this Docker whose name contains
 /// `suffix`, i.e. those created for the services of one test.
+/// Names of the running containers whose names carry `suffix`; a stopped one
+/// is left out.
+async fn running_containers_named(suffix: &str) -> Vec<String> {
+    let docker = bollard::Docker::connect_with_local_defaults()
+        .expect("a Docker client for the daemon these tests run against");
+    let filters = std::collections::HashMap::from([
+        ("name".to_string(), vec![suffix.to_string()]),
+        ("status".to_string(), vec!["running".to_string()]),
+    ]);
+    docker
+        .list_containers(Some(
+            bollard::query_parameters::ListContainersOptionsBuilder::new()
+                .all(false)
+                .filters(&filters)
+                .build(),
+        ))
+        .await
+        .expect("listing running containers")
+        .into_iter()
+        .flat_map(|container| container.names.unwrap_or_default())
+        .collect()
+}
+
 async fn docker_resources_named(suffix: &str) -> (Vec<String>, Vec<String>) {
     let docker = bollard::Docker::connect_with_local_defaults()
         .expect("a Docker client for the daemon these tests run against");
@@ -8997,7 +9020,7 @@ async fn one_call_creates_the_project_its_managed_service_link_and_variables() {
         .all(db.as_ref())
         .await
         .unwrap();
-    let (containers, _) = docker_resources_named(&suffix).await;
+    let running = running_containers_named(&suffix).await;
     projects::Entity::delete_by_id(project.id)
         .exec(db.as_ref())
         .await
@@ -9025,8 +9048,8 @@ async fn one_call_creates_the_project_its_managed_service_link_and_variables() {
         vec!["API_URL"]
     );
     assert!(
-        !containers.is_empty(),
-        "the service runs in a container named for it"
+        !running.is_empty(),
+        "the service runs in a container named for it, still running when checked"
     );
 }
 
@@ -9284,5 +9307,46 @@ async fn invalid_managed_services_are_refused_before_anything_is_created() {
             .collect::<Vec<_>>(),
         vec![taken.id],
         "no service was created"
+    );
+}
+
+/// Two requests that both find a managed service name free before creating
+/// their projects: the one that loses the race to create the service gets
+/// the same 409 conflict as the check, naming the service that took it.
+#[test]
+fn a_managed_service_name_taken_by_a_racing_request_is_a_conflict() {
+    let raced = super::create::managed_service_creation_error(
+        12,
+        "shop",
+        "shop-db",
+        temps_providers::ExternalServiceError::ServiceNameConflict {
+            name: "shop-db".to_string(),
+            existing_service_id: 40,
+        },
+    );
+    assert!(
+        matches!(
+            &raced,
+            ProjectError::ManagedServiceNameTaken {
+                service_name,
+                existing_service_id: 40,
+                ..
+            } if service_name == "shop-db"
+        ),
+        "{raced:?}"
+    );
+
+    let failed = super::create::managed_service_creation_error(
+        12,
+        "shop",
+        "shop-db",
+        temps_providers::ExternalServiceError::ServiceNotFound { id: 3 },
+    );
+    assert!(
+        matches!(
+            failed,
+            ProjectError::ManagedServiceCreationFailed { project_id: 12, .. }
+        ),
+        "{failed:?}"
     );
 }

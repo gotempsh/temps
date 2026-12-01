@@ -573,6 +573,7 @@ impl ProjectService {
         let services_created = self
             .create_managed_services(
                 project_id,
+                &project_found_db.name,
                 managed_services,
                 &mut created_services,
                 &mut storage_service_env_aliases,
@@ -1016,6 +1017,7 @@ impl ProjectService {
     async fn create_managed_services(
         &self,
         project_id: i32,
+        project_name: &str,
         managed_services: NewManagedServices,
         created: &mut Vec<temps_providers::ExternalServiceInfo>,
         env_aliases: &mut BTreeMap<i32, BTreeMap<String, String>>,
@@ -1038,10 +1040,8 @@ impl ProjectService {
                 }
                 None => self.external_service_manager.create_service(request).await,
             };
-            let service = result.map_err(|error| ProjectError::ManagedServiceCreationFailed {
-                project_id,
-                service_name: service_name.clone(),
-                reason: error.to_string(),
+            let service = result.map_err(|error| {
+                managed_service_creation_error(project_id, project_name, &service_name, error)
             })?;
             info!(
                 project_id,
@@ -1438,5 +1438,32 @@ impl ProjectService {
         );
 
         Ok(())
+    }
+}
+
+/// The project error for a managed service that could not be created for
+/// project `project_id`. A name another request took after the check made
+/// before the project was created is the same 409 conflict that check
+/// reports; anything else is a failed creation.
+pub(super) fn managed_service_creation_error(
+    project_id: i32,
+    project_name: &str,
+    service_name: &str,
+    error: temps_providers::ExternalServiceError,
+) -> ProjectError {
+    match error {
+        temps_providers::ExternalServiceError::ServiceNameConflict {
+            existing_service_id,
+            ..
+        } => ProjectError::ManagedServiceNameTaken {
+            project_name: project_name.to_string(),
+            service_name: service_name.to_string(),
+            existing_service_id,
+        },
+        error => ProjectError::ManagedServiceCreationFailed {
+            project_id,
+            service_name: service_name.to_string(),
+            reason: error.to_string(),
+        },
     }
 }
