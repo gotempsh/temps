@@ -33,8 +33,11 @@ impl<T> CacheEntry<T> {
         }
     }
 
+    /// Expired from `expires_at` on, so a zero TTL expires an entry at once.
+    /// A strict comparison let it live until the clock advanced, which on a
+    /// microsecond clock is after the next read.
     fn is_expired(&self) -> bool {
-        Utc::now() > self.expires_at
+        Utc::now() >= self.expires_at
     }
 }
 
