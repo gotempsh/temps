@@ -6,7 +6,7 @@ Apply [the CLI runtime and safety contract](../cli-runtime.md) before executing 
 
 ## `drop`
 
-Detect and deploy a local source directory or ZIP without Git
+Detect and deploy a local source directory or ZIP without Git (honours .gitignore and .tempsignore)
 
 **Usage:** `drop <path> [options]`
 
