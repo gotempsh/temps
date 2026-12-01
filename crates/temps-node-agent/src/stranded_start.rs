@@ -559,7 +559,7 @@ pub(crate) async fn run_scan(
     routes: Option<watch::Receiver<Option<RouteSweep>>>,
     route_wait: Duration,
 ) {
-    let report = repair_until_done(engine, address, retry).await;
+    let (report, routes_owed) = repair_until_done(engine, address, retry, routes.as_ref()).await;
     if report.started.is_empty() && report.failed.is_empty() {
         return;
     }
@@ -570,7 +570,7 @@ pub(crate) async fn run_scan(
         "restarted containers whose published ports could not bind the WireGuard mesh \
          address before it existed"
     );
-    if let Some(routes) = routes.filter(|_| !report.started.is_empty()) {
+    if let Some(routes) = routes.filter(|_| routes_owed) {
         install_routes(engine, address, routes, route_wait).await;
     }
 }
@@ -578,23 +578,40 @@ pub(crate) async fn run_scan(
 /// Repeat the pass while a running container's repair fails, with
 /// `retry`'s backoff: a running container without its mesh ports is
 /// unreachable, and nothing else repairs it. Returns every container
-/// started across the passes and the last pass's failures.
+/// started across the passes and the last pass's failures, and whether
+/// some of them still need their overlay routes.
+///
+/// Containers a pass started get their routes before the next backoff when
+/// the sync loop has already published a sweep, so one repair that keeps
+/// failing does not hold back the others' routes. Waiting for a first sweep
+/// is left to the caller, after the last pass: it never delays a retry.
 async fn repair_until_done(
     engine: &dyn ContainerEngine,
     address: Ipv4Addr,
     retry: &RetryConfig,
-) -> StartReport {
+    routes: Option<&watch::Receiver<Option<RouteSweep>>>,
+) -> (StartReport, bool) {
     let mut started = Vec::new();
+    let mut routes_owed = false;
     let mut failures: u32 = 0;
     loop {
         let report = start_once_docker_answers(engine, address, retry).await;
+        routes_owed |= !report.started.is_empty();
         started.extend(report.started);
         if !report.retry {
-            return StartReport {
+            let report = StartReport {
                 started,
                 failed: report.failed,
                 retry: false,
             };
+            return (report, routes_owed);
+        }
+        if routes_owed {
+            let published = routes.and_then(|routes| routes.borrow().clone());
+            if let Some(sweep) = published {
+                sweep_started_routes(engine, address, &sweep).await;
+                routes_owed = false;
+            }
         }
         let delay = retry.compute_delay(failures);
         failures = failures.saturating_add(1);
@@ -633,7 +650,13 @@ async fn install_routes(
         );
         return;
     };
-    if let Err(error) = engine.sweep_routes(&sweep).await {
+    sweep_started_routes(engine, address, &sweep).await;
+}
+
+/// Repeat `sweep` for the containers a scan started; a failure is logged,
+/// and the next network sync retries it.
+async fn sweep_started_routes(engine: &dyn ContainerEngine, address: Ipv4Addr, sweep: &RouteSweep) {
+    if let Err(error) = engine.sweep_routes(sweep).await {
         warn!(
             mesh_address = %address,
             %error,
@@ -1515,6 +1538,70 @@ mod tests {
             vec!["postgres".to_string()]
         );
         assert_eq!(engine.failing_restarts.load(Ordering::SeqCst), 0);
+    }
+
+    // One running container whose repair keeps failing must not hold back
+    // the routes of a container the scan already started.
+    #[tokio::test(start_paused = true)]
+    async fn started_containers_get_their_routes_while_another_repair_keeps_failing() {
+        let mut engine = stranded_app();
+        engine.containers.push(running_detached("postgres"));
+        engine.failing_restarts.store(u32::MAX, Ordering::SeqCst);
+        let (_tx, routes) = watch::channel(Some(sweep()));
+
+        // Paused time: the scan retries postgres through its backoff until
+        // the deadline, never finishing.
+        let finished = tokio::time::timeout(
+            Duration::from_secs(60),
+            run_scan(
+                &engine,
+                MESH,
+                &quick_retry(3),
+                Some(routes),
+                Duration::from_secs(3600),
+            ),
+        )
+        .await;
+
+        assert!(finished.is_err(), "postgres's repair never succeeds");
+        assert!(engine
+            .started
+            .lock()
+            .expect("started lock")
+            .contains(&"app".to_string()));
+        assert!(
+            !engine.swept.lock().expect("swept lock").is_empty(),
+            "the started container got its routes during the retries"
+        );
+    }
+
+    // Without a published sweep the retries never wait for one; the scan's
+    // final pass does, as before.
+    #[tokio::test(start_paused = true)]
+    async fn retries_never_wait_for_a_first_route_sweep() {
+        let mut engine = stranded_app();
+        engine.containers.push(running_detached("postgres"));
+        engine.failing_restarts.store(2, Ordering::SeqCst);
+        let (tx, routes) = watch::channel(None);
+        let retry = quick_retry(3);
+
+        let scan = run_scan(
+            &engine,
+            MESH,
+            &retry,
+            Some(routes),
+            Duration::from_secs(3600),
+        );
+        let publish = async {
+            // Long after the retries' backoff would have ended.
+            tokio::time::sleep(Duration::from_secs(600)).await;
+            assert!(engine.swept.lock().expect("swept lock").is_empty());
+            assert_eq!(engine.failing_restarts.load(Ordering::SeqCst), 0);
+            tx.send(Some(sweep())).expect("scan listening");
+        };
+        tokio::join!(scan, publish);
+
+        assert_eq!(engine.swept.lock().expect("swept lock").len(), 1);
     }
 
     #[tokio::test(start_paused = true)]
