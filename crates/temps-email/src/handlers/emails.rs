@@ -14,7 +14,7 @@ use axum::{
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use temps_authz::{permission_guard, project_scope_guard, RequireAuth, Role};
+use temps_authz::{permission_guard, project_access_guard, project_scope_guard, RequireAuth, Role};
 use temps_core::{
     error_builder::{bad_request, conflict, forbidden, internal_server_error, not_found},
     problemdetails::Problem,
@@ -309,9 +309,11 @@ pub async fn list_emails(
     Query(query): Query<ListEmailsQuery>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, EmailsRead);
-    // A credential bound to one project lists only that project's emails.
+    // A credential bound to one project lists only that project's emails,
+    // and asking for a project the caller cannot access is refused.
     if let Some(project_id) = query.project_id {
         project_scope_guard!(auth, project_id);
+        project_access_guard!(auth, project_id, state.project_access_checker);
     }
     let project_id = auth.project_id().or(query.project_id);
     let hidden_project_ids = hidden_email_project_ids(&state, &auth).await?;
@@ -1267,8 +1269,8 @@ mod tests {
     }
 
     /// One project's captured email is invisible to a user who cannot see
-    /// that project: missing from the list and a 404 by ID. The other
-    /// project's email stays readable.
+    /// that project: missing from an unfiltered list, a 403 when asked for by
+    /// project and a 404 by ID. The other project's email stays readable.
     #[tokio::test]
     async fn a_user_cannot_read_the_emails_of_a_project_hidden_from_them() {
         let Some((db, admin_state)) = setup_test_env().await else {
@@ -1310,14 +1312,12 @@ mod tests {
         assert_eq!(listed["total"], 1);
         assert_eq!(listed["data"][0]["id"], ids[1].as_str());
 
-        let filtered = json_body(
-            app.clone()
-                .oneshot(get(&format!("/emails?project_id={hidden_project}")))
-                .await
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(filtered["total"], 0);
+        let filtered = app
+            .clone()
+            .oneshot(get(&format!("/emails?project_id={hidden_project}")))
+            .await
+            .unwrap();
+        assert_eq!(filtered.status(), StatusCode::FORBIDDEN);
 
         let hidden = app
             .clone()
