@@ -28,6 +28,8 @@ out="$("$intro" v1.2.3 "$dir")"
 out="$("$intro" v1.2.3-rc.1 "$dir")"
 [[ "$out" == '> **Release candidate.** v1.2.3-rc.1 is a candidate for v1.2.3.'* ]] ||
   fail "a candidate must say so first: $out"
+[[ "$out" == *'use `v1.2.3-rc.1` wherever a command below names `v1.2.3`.'* ]] ||
+  fail "a candidate must say which tag its commands take: $out"
 [[ "$out" == *$'\n\n# Example 1.2.3\n\nUpgrade notes.' ]] || fail "a candidate must carry the stable notes: $out"
 
 # A candidate with its own file uses that file only.
@@ -72,6 +74,9 @@ notes = release.dig("jobs").values.flat_map { |job| job.fetch("steps", []) }
 run = notes.fetch("run")
 abort "FAIL: the release notes must start with the hand-written introduction" unless
   run.include?(call) && run.index(call) < run.index('echo "## Changes"')
+abort "FAIL: a dry run on a branch must not read release notes named like the branch" unless
+  run.index('if [[ "$REF_TYPE" == "tag" ]]; then') < run.index(call) &&
+  notes.dig("env", "REF_TYPE") == "${{ github.ref_type }}"
 RUBY
 
 echo "release notes introduction tests passed"

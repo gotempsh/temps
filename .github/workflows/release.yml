@@ -1171,12 +1171,16 @@ jobs:
       - name: Create release notes file
         env:
           RELEASE_TAG: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
           DRY_RUN: ${{ inputs.dry_run }}
         run: |
           {
             # The hand-written introduction (upgrade path, support policy,
             # feature maturity), when docs/release-notes/ has one for this tag.
-            .github/scripts/release-notes-intro.sh "$RELEASE_TAG"
+            # A dry run on a branch has none, whatever the branch is called.
+            if [[ "$REF_TYPE" == "tag" ]]; then
+              .github/scripts/release-notes-intro.sh "$RELEASE_TAG"
+            fi
             echo "## Changes"
             echo ""
             if grep -q '^- ' release/release-section.md; then

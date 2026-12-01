@@ -11,7 +11,8 @@
 #
 #   v1.2.3        docs/release-notes/v1.2.3.md
 #   v1.2.3-rc.4   docs/release-notes/v1.2.3-rc.4.md, else v1.2.3.md under a
-#                 line saying this is a candidate for v1.2.3
+#                 line saying this is a candidate for v1.2.3 and that its
+#                 commands take the candidate's tag
 #
 # A release without such a file prints nothing. A file that still carries the
 # `release-notes: draft` marker fails, so notes nobody has approved are never
@@ -47,8 +48,10 @@ if grep -q 'release-notes: draft' "$file"; then
 fi
 
 if [[ -n "$candidate_of" ]]; then
-  printf '> **Release candidate.** %s is a candidate for %s. The notes below describe %s as it is planned; anything found in this candidate can still change them.\n\n' \
-    "$tag" "$candidate_of" "$candidate_of"
+  # The stable notes name the stable version in their commands, which does
+  # not exist while this candidate is being tested.
+  printf '> **Release candidate.** %s is a candidate for %s. The notes below describe %s as it is planned; anything found in this candidate can still change them. To install or upgrade to this candidate, use `%s` wherever a command below names `%s`.\n\n' \
+    "$tag" "$candidate_of" "$candidate_of" "$tag" "$candidate_of"
 fi
 cat "$file"
 printf '\n'
