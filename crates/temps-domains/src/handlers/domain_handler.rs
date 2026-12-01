@@ -74,10 +74,11 @@ struct DnsCleanupOutcome {
     deleted: u32,
     errors: Vec<DnsCleanupError>,
     remaining_records: Vec<DnsCleanupRecord>,
-    /// Records whose create had an unknown outcome and that the provider does
-    /// not hold now. A create that timed out locally can still be committed by
-    /// the provider later, so these stay in the receipt of an order that may
-    /// still be finalized, cancelled or replaced (see [`execute_dns_cleanup`]).
+    /// Records with no provider record ID: their create had an unknown outcome
+    /// (it failed or timed out after the provider may have applied it, or the
+    /// run stopped right after saving its intent). A matching value at their
+    /// name does not prove this order published it, so they are never deleted
+    /// automatically; they stay in the receipt for manual removal.
     unconfirmed: Vec<DnsCleanupRecord>,
 }
 
@@ -191,6 +192,10 @@ enum DnsCleanupError {
     SharedRecordSet {
         provider: temps_dns::providers::DnsProviderType,
     },
+    #[error(
+        "DNS cleanup receipt for TXT record '{name}' in zone '{zone}' has no provider record ID (its create had an unknown outcome); automatic deletion is unsafe, remove it manually"
+    )]
+    MissingRecordId { zone: String, name: String },
     /// Carries no provider record ID: some providers (PowerDNS) build it
     /// from the TXT value. `detail` is the provider's error with the value
     /// redacted.
@@ -1295,6 +1300,25 @@ async fn finalize_order(
                                             .detail(format!(
                                                 "The certificate for domain {} was issued, but provider {} cannot safely delete one TXT value from a shared record set. Inspect this order's DNS challenge values, remove them manually, then cancel the order to clear its retained cleanup receipt.",
                                                 domain_name, provider
+                                            ))
+                                            .build(),
+                                    );
+                                    cleanup_audit_action =
+                                        "DOMAIN_ORDER_FINALIZED_MANUAL_DNS_CLEANUP";
+                                }
+                                Ok(DnsCleanupResolution::Manual {
+                                    reason: DnsCleanupError::MissingRecordId { zone, name },
+                                }) => {
+                                    warn!(
+                                        "Automatic ACME DNS cleanup lacks a provider record ID for {} in zone {} on domain {} (ID {}); manual cleanup is required",
+                                        name, zone, domain_name, domain_id
+                                    );
+                                    cleanup_problem = Some(
+                                        ErrorBuilder::new(StatusCode::CONFLICT)
+                                            .title("Certificate Issued; Manual DNS Cleanup Required")
+                                            .detail(format!(
+                                                "The certificate for domain {} was issued, but an exact provider record ID was not available. Inspect this order's DNS challenge values, remove them manually, then cancel the order to clear its retained cleanup receipt.",
+                                                domain_name
                                             ))
                                             .build(),
                                     );
@@ -2959,93 +2983,10 @@ pub(crate) fn supports_exact_txt_cleanup(
     )
 }
 
-/// What removing one record of a cleanup receipt found.
-enum CleanupRecordResult {
-    /// Deleted now, or already gone after an earlier delete.
-    Deleted,
-    /// A record with an unknown create outcome that the provider does not hold.
-    NotFound,
-}
-
-/// Whether a provider's TXT `content` is exactly `value`. PowerDNS and
-/// DigitalOcean return the record's data itself, where quote characters are
-/// part of the value; Cloudflare may present TXT content in quoted form, so
-/// one surrounding pair of quotes is accepted there and nowhere else.
-fn txt_content_is(
-    provider_type: temps_dns::providers::DnsProviderType,
-    content: &str,
-    value: &str,
-) -> bool {
-    content == value
-        || (provider_type == temps_dns::providers::DnsProviderType::Cloudflare
-            && content
-                .strip_prefix('"')
-                .and_then(|inner| inner.strip_suffix('"'))
-                == Some(value))
-}
-
-/// Remove one record of a cleanup receipt.
-///
-/// A record with an ID is deleted by that exact ID. One without an ID was
-/// published with an unknown outcome (the create failed or timed out after the
-/// provider may have applied it, or the run stopped right after saving its
-/// intent): it is looked up by name and deleted only where that exact value is
-/// found, preferring a value that matches as stored. The value is this order's
-/// ACME token, so a sibling order's value at the same name is never touched.
-/// Pebble (local tests only) cannot list records, so its value is cleared by
-/// name, as its ID-based delete already does. Callers have checked that the
-/// provider gives each TXT value its own ID (`supports_exact_txt_cleanup`).
-async fn delete_cleanup_record(
-    provider: &dyn temps_dns::providers::DnsProvider,
-    zone: &str,
-    expected: &DnsCleanupRecord,
-) -> Result<CleanupRecordResult, temps_dns::errors::DnsError> {
-    use temps_dns::errors::DnsError;
-    use temps_dns::providers::{DnsProviderType, DnsRecordContent, DnsRecordType};
-
-    let provider_type = provider.provider_type();
-    let deleted = if !expected.record_id.is_empty() {
-        provider.delete_record(zone, &expected.record_id).await
-    } else if provider_type == DnsProviderType::Pebble {
-        provider
-            .remove_record(zone, &expected.name, DnsRecordType::TXT)
-            .await
-    } else {
-        let found = provider
-            .get_records(zone, &expected.name, DnsRecordType::TXT)
-            .await?;
-        fn txt(record: &temps_dns::providers::DnsRecord) -> Option<&str> {
-            match &record.content {
-                DnsRecordContent::TXT { content } => Some(content.as_str()),
-                _ => None,
-            }
-        }
-        let exact = found
-            .iter()
-            .find(|record| txt(record) == Some(expected.value.as_str()));
-        let Some(record) = exact.or_else(|| {
-            found.iter().find(|record| {
-                txt(record)
-                    .is_some_and(|content| txt_content_is(provider_type, content, &expected.value))
-            })
-        }) else {
-            return Ok(CleanupRecordResult::NotFound);
-        };
-        provider.delete_exact_record(zone, record).await
-    };
-    match deleted {
-        Ok(()) => Ok(CleanupRecordResult::Deleted),
-        // Deletion is idempotent: the provider may have applied a previous
-        // request whose response or subsequent receipt write was lost.
-        Err(DnsError::RecordNotFound(_)) => Ok(CleanupRecordResult::Deleted),
-        Err(source) => Err(source),
-    }
-}
-
-/// Remove exactly the TXT values this ACME order published: by the provider
-/// record ID its create returned, or, when the create's outcome is unknown, by
-/// name and exact value. Providers can hold several values at the same name
-/// during wildcard issuance, so a name-only deletion is never done.
+/// Remove the exact provider record IDs returned when this ACME order created
+/// its TXT values. Providers can have multiple values at the same name during
+/// wildcard issuance, so a later name-only lookup is unsafe and can also miss
+/// records beyond a provider's first list page.
 async fn cleanup_dns_txt_records(
     provider: &dyn temps_dns::providers::DnsProvider,
     plan: &DnsCleanupPlan,
@@ -3072,9 +3013,18 @@ async fn cleanup_dns_txt_records(
     let mut remaining_records = Vec::new();
     let mut unconfirmed = Vec::new();
     for expected in &plan.records {
-        match delete_cleanup_record(provider, &plan.zone, expected).await {
-            Ok(CleanupRecordResult::Deleted) => deleted += 1,
-            Ok(CleanupRecordResult::NotFound) => unconfirmed.push(expected.clone()),
+        if expected.record_id.is_empty() {
+            unconfirmed.push(expected.clone());
+            continue;
+        }
+        match provider
+            .delete_record(&plan.zone, &expected.record_id)
+            .await
+        {
+            Ok(()) => deleted += 1,
+            // Deletion is idempotent: the provider may have applied a previous
+            // request whose response or subsequent receipt write was lost.
+            Err(temps_dns::errors::DnsError::RecordNotFound(_)) => deleted += 1,
             Err(source) => {
                 remaining_records.push(expected.clone());
                 errors.push(DnsCleanupError::DeleteRecord {
@@ -3149,12 +3099,30 @@ where
         Err(reason) => return Ok(DnsCleanupResolution::Manual { reason }),
     };
 
+    if outcome.errors.is_empty() && !outcome.unconfirmed.is_empty() {
+        // Everything with a provider ID is gone; what is left may or may not
+        // have been published. The order keeps exactly those records in its
+        // receipt (issued or not) until the operator removes them and cancels
+        // the order.
+        let first = outcome.unconfirmed[0].name.clone();
+        plan.records = outcome.unconfirmed;
+        store_dns_cleanup_plan(&mut order, &plan)
+            .map_err(|source| DnsCleanupProgressError::Serialize { source })?;
+        receipt_store
+            .save_cleanup_order(order)
+            .await
+            .map_err(|source| DnsCleanupProgressError::Save { source })?;
+        return Ok(DnsCleanupResolution::Manual {
+            reason: DnsCleanupError::MissingRecordId {
+                zone: plan.zone,
+                name: first,
+            },
+        });
+    }
+
     if outcome.errors.is_empty() {
         if order.status == "valid" {
-            // Issued: the order only existed to keep this receipt. Its
-            // challenge was validated after setup finished, so a create with
-            // an unknown outcome had long been committed or not: the
-            // unconfirmed records are not kept.
+            // Issued: the order only existed to keep this receipt.
             receipt_store
                 .delete_cleanup_order(&order.order_url)
                 .await
@@ -3162,22 +3130,13 @@ where
         } else {
             // Not issued (validation failed, or was never asked for): the
             // operator may still complete or cancel the order, so only the
-            // receipt goes. One cancelled meanwhile stays gone. A create that
-            // timed out may still be committed after this lookup (failure
-            // cleanup runs right after setup), so its unconfirmed records stay
-            // in the receipt for the order's next cleanup.
-            if outcome.unconfirmed.is_empty() {
-                if let Some(object) = order
-                    .authorizations
-                    .as_mut()
-                    .and_then(|authorizations| authorizations.as_object_mut())
-                {
-                    object.remove(DNS_CLEANUP_PLAN_KEY);
-                }
-            } else {
-                plan.records = outcome.unconfirmed;
-                store_dns_cleanup_plan(&mut order, &plan)
-                    .map_err(|source| DnsCleanupProgressError::Serialize { source })?;
+            // receipt goes. One cancelled meanwhile stays gone.
+            if let Some(object) = order
+                .authorizations
+                .as_mut()
+                .and_then(|authorizations| authorizations.as_object_mut())
+            {
+                object.remove(DNS_CLEANUP_PLAN_KEY);
             }
             match receipt_store.save_cleanup_order(order).await {
                 Ok(()) | Err(RepositoryError::NotFound(_)) => {}
@@ -3344,7 +3303,9 @@ async fn setup_dns_txt_records_with_cleanup(
         if result.success {
             records_created += 1;
         }
-        cleanup_records.extend(cleanup_record);
+        if let Some(cleanup_record) = cleanup_record {
+            cleanup_records.push(cleanup_record);
+        }
         results.push(result);
     }
 
@@ -3435,12 +3396,6 @@ pub(crate) fn validate_dns_automation_request(
 /// Callers must remove stale records for every name in the batch before calling this
 /// (see `setup_dns_txt_records`) -- removing here, per-record, would delete a sibling
 /// authorization's record that a wildcard order just created under the same name.
-///
-/// The cleanup record is returned unless the provider refused before writing.
-/// A failed create may still have been applied (its response lost or cut off
-/// by a deadline), and a provider may not return an ID: both leave `record_id`
-/// empty, which cleanup reads as an unknown outcome and reconciles by name and
-/// exact value.
 async fn create_acme_txt_record(
     provider: &dyn temps_dns::providers::DnsProvider,
     base_domain: &str,
@@ -3472,11 +3427,14 @@ async fn create_acme_txt_record(
                 "Successfully created TXT record {} for {}",
                 name, base_domain
             );
-            let cleanup_record = DnsCleanupRecord {
+            // A provider that returns no ID still created the value: kept
+            // with an empty ID, it is reported for manual removal at cleanup
+            // instead of being forgotten.
+            let cleanup_record = Some(DnsCleanupRecord {
                 name: record_name,
                 value: value.to_string(),
                 record_id: record.id.unwrap_or_default(),
-            };
+            });
             (
                 DnsChallengeRecordResult {
                     name: name.to_string(),
@@ -3484,7 +3442,7 @@ async fn create_acme_txt_record(
                     success: true,
                     message: "TXT record created successfully".to_string(),
                 },
-                Some(cleanup_record),
+                cleanup_record,
             )
         }
         Err(e) => {
@@ -3499,10 +3457,10 @@ async fn create_acme_txt_record(
                     success: false,
                     message: format!("Failed to create TXT record: {}", e),
                 },
-                // A provider that refused before writing (the value is already
-                // there, owned by someone else, or invalid) created nothing; a
-                // value already present belongs to whoever published it.
-                // Anything else may have been applied.
+                // A failed create may still have been applied (its response
+                // lost or cut off by a deadline): kept with an empty ID, it is
+                // reported for manual removal at cleanup. A provider that
+                // refused before writing created nothing to remove.
                 (!matches!(
                     e,
                     DnsError::RecordConflict { .. }
@@ -3984,8 +3942,6 @@ mod tests {
         /// Refuse every create as a duplicate before writing, as PowerDNS does
         /// when the exact value is already published.
         conflict_on_create: bool,
-        /// Report no records, as challtestsrv behind Pebble has no read API.
-        unlistable: bool,
         fail_delete_id: Option<String>,
         provider_type: DnsProviderType,
     }
@@ -4032,7 +3988,6 @@ mod tests {
                 fail_create_after: None,
                 lose_create_response_after: None,
                 conflict_on_create: false,
-                unlistable: false,
                 fail_delete_id: None,
                 provider_type: DnsProviderType::Cloudflare,
             }
@@ -4051,7 +4006,6 @@ mod tests {
                 fail_create_after: Some(successful_creates),
                 lose_create_response_after: None,
                 conflict_on_create: false,
-                unlistable: false,
                 fail_delete_id: None,
                 provider_type: DnsProviderType::Cloudflare,
             }
@@ -4066,11 +4020,6 @@ mod tests {
 
         fn refusing_creates_as_conflicts(mut self) -> Self {
             self.conflict_on_create = true;
-            self
-        }
-
-        fn unlistable(mut self) -> Self {
-            self.unlistable = true;
             self
         }
 
@@ -4132,24 +4081,7 @@ mod tests {
         }
 
         async fn list_records(&self, _domain: &str) -> Result<Vec<DnsRecord>, DnsError> {
-            if self.unlistable {
-                return Ok(Vec::new());
-            }
             Ok(self.records.lock().unwrap().clone())
-        }
-
-        async fn remove_record(
-            &self,
-            _domain: &str,
-            name: &str,
-            record_type: DnsRecordType,
-        ) -> Result<(), DnsError> {
-            // By name directly, so it works when the provider cannot list.
-            self.records
-                .lock()
-                .unwrap()
-                .retain(|r| !(r.name == name && r.content.record_type() == record_type));
-            Ok(())
         }
 
         async fn get_record(
@@ -4526,11 +4458,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cleanup_of_an_intent_the_provider_never_applied_removes_nothing() {
+    async fn cleanup_never_deletes_a_record_without_a_provider_id() {
+        // An intent saved before the create, or a create with an unknown
+        // outcome: a value at that name proves nothing about who published it.
         let provider = MockDnsProvider::seed(vec![txt_record(
-            "sibling",
+            "manual",
             "_acme-challenge",
-            "other-order-token",
+            "durable-intent-token",
         )]);
         let plan = dns_cleanup_plan(
             42,
@@ -4544,198 +4478,16 @@ mod tests {
 
         let outcome = cleanup_dns_txt_records(&provider, &plan)
             .await
-            .expect("an unknown outcome is reconciled, not refused");
+            .expect("cleanup runs");
 
         assert_eq!(outcome.deleted, 0);
         assert!(outcome.errors.is_empty());
-        assert!(outcome.remaining_records.is_empty());
-        assert_eq!(
-            provider.record_names(),
-            vec![(
-                "_acme-challenge".to_string(),
-                "other-order-token".to_string()
-            )]
-        );
+        assert_eq!(outcome.unconfirmed, plan.records);
+        assert_eq!(provider.record_names().len(), 1, "nothing was deleted");
     }
 
     #[tokio::test]
-    async fn cleanup_removes_an_unknown_outcome_record_by_its_exact_value_only() {
-        let provider = MockDnsProvider::seed(vec![
-            txt_record("sibling", "_acme-challenge", "other-order-token"),
-            txt_record("ours", "_acme-challenge", "this-order-token"),
-        ]);
-        let plan = dns_cleanup_plan(
-            42,
-            "example.com",
-            vec![DnsCleanupRecord {
-                name: "_acme-challenge".to_string(),
-                value: "this-order-token".to_string(),
-                record_id: String::new(),
-            }],
-        );
-
-        let outcome = cleanup_dns_txt_records(&provider, &plan)
-            .await
-            .expect("the value is found and removed");
-
-        assert_eq!(outcome.deleted, 1);
-        assert!(outcome.errors.is_empty());
-        assert_eq!(
-            provider.record_names(),
-            vec![(
-                "_acme-challenge".to_string(),
-                "other-order-token".to_string()
-            )]
-        );
-    }
-
-    fn unknown_outcome_plan(value: &str) -> DnsCleanupPlan {
-        dns_cleanup_plan(
-            42,
-            "example.com",
-            vec![DnsCleanupRecord {
-                name: "_acme-challenge".to_string(),
-                value: value.to_string(),
-                record_id: String::new(),
-            }],
-        )
-    }
-
-    #[tokio::test]
-    async fn cleanup_clears_an_unknown_outcome_on_a_provider_that_cannot_list() {
-        let provider =
-            MockDnsProvider::seed(vec![txt_record("x", "_acme-challenge", "this-order-token")])
-                .with_provider_type(DnsProviderType::Pebble)
-                .unlistable();
-
-        let outcome = cleanup_dns_txt_records(&provider, &unknown_outcome_plan("this-order-token"))
-            .await
-            .expect("cleanup runs");
-
-        assert_eq!(outcome.deleted, 1);
-        assert!(outcome.unconfirmed.is_empty());
-        assert!(provider.record_names().is_empty());
-    }
-
-    #[tokio::test]
-    async fn cleanup_never_takes_a_value_with_literal_quotes_for_the_token_on_powerdns() {
-        let provider = MockDnsProvider::seed(vec![
-            txt_record("1", "_acme-challenge", "\"this-order-token\""),
-            txt_record("2", "_acme-challenge", "this-order-token"),
-        ])
-        .with_provider_type(DnsProviderType::PowerDns);
-
-        let outcome = cleanup_dns_txt_records(&provider, &unknown_outcome_plan("this-order-token"))
-            .await
-            .expect("cleanup runs");
-        assert_eq!(outcome.deleted, 1);
-        assert_eq!(
-            provider.record_names(),
-            vec![(
-                "_acme-challenge".to_string(),
-                "\"this-order-token\"".to_string()
-            )]
-        );
-
-        // With only the quoted value left, nothing of ours is there to delete.
-        let outcome = cleanup_dns_txt_records(&provider, &unknown_outcome_plan("this-order-token"))
-            .await
-            .expect("cleanup runs");
-        assert_eq!(outcome.deleted, 0);
-        assert_eq!(outcome.unconfirmed.len(), 1);
-        assert_eq!(provider.record_names().len(), 1);
-    }
-
-    #[tokio::test]
-    async fn cleanup_accepts_cloudflares_quoted_txt_presentation() {
-        let provider = MockDnsProvider::seed(vec![txt_record(
-            "1",
-            "_acme-challenge",
-            "\"this-order-token\"",
-        )]);
-
-        let outcome = cleanup_dns_txt_records(&provider, &unknown_outcome_plan("this-order-token"))
-            .await
-            .expect("cleanup runs");
-
-        assert_eq!(outcome.deleted, 1);
-        assert!(provider.record_names().is_empty());
-    }
-
-    #[tokio::test]
-    async fn cleanup_of_an_unissued_order_keeps_an_unknown_outcome_it_cannot_see_yet() {
-        // A create that timed out locally can still be committed after the
-        // failure cleanup that runs right after setup.
-        let provider = MockDnsProvider::new();
-        let store = RecordingCleanupReceiptStore::default();
-        let plan = unknown_outcome_plan("this-order-token");
-        let mut order = test_acme_order(None);
-        store_dns_cleanup_plan(&mut order, &plan).expect("store the receipt");
-
-        let resolution = execute_dns_cleanup(&provider, &store, order, plan.clone())
-            .await
-            .expect("cleanup runs");
-
-        assert!(matches!(
-            resolution,
-            DnsCleanupResolution::Complete { deleted: 0 }
-        ));
-        let saved = store.saved.lock().unwrap();
-        assert_eq!(
-            load_dns_cleanup_plan(saved.last().expect("the order is saved"))
-                .expect("decode")
-                .expect("the receipt is kept")
-                .records,
-            plan.records
-        );
-    }
-
-    #[tokio::test]
-    async fn cleanup_of_an_issued_order_drops_an_unknown_outcome_it_cannot_see() {
-        let provider = MockDnsProvider::new();
-        let store = RecordingCleanupReceiptStore::default();
-        let plan = unknown_outcome_plan("this-order-token");
-        let mut order = test_acme_order(None);
-        order.status = "valid".to_string();
-        store_dns_cleanup_plan(&mut order, &plan).expect("store the receipt");
-
-        let resolution = execute_dns_cleanup(&provider, &store, order.clone(), plan)
-            .await
-            .expect("cleanup runs");
-
-        assert!(matches!(
-            resolution,
-            DnsCleanupResolution::Complete { deleted: 0 }
-        ));
-        assert_eq!(*store.deleted.lock().unwrap(), vec![order.order_url]);
-    }
-
-    #[tokio::test]
-    async fn a_create_refused_as_a_conflict_is_not_claimed_for_cleanup() {
-        // An operator published this value by hand; the provider refuses the
-        // duplicate before writing, so the value stays theirs.
-        let provider = MockDnsProvider::seed(vec![txt_record(
-            "manual",
-            "_acme-challenge",
-            "this-order-token",
-        )])
-        .with_provider_type(DnsProviderType::PowerDns)
-        .refusing_creates_as_conflicts();
-
-        let outcome = create_acme_txt_record(
-            &provider,
-            "example.com",
-            "_acme-challenge.example.com",
-            "this-order-token",
-        )
-        .await;
-
-        assert!(!outcome.0.success);
-        assert!(outcome.1.is_none());
-    }
-
-    #[tokio::test]
-    async fn a_create_whose_response_is_lost_is_still_cleaned_up() {
+    async fn a_create_whose_response_is_lost_is_kept_for_manual_removal() {
         let provider = MockDnsProvider::losing_create_responses_after(1);
         let store = RecordingCleanupReceiptStore::default();
         let records = vec![
@@ -4760,14 +4512,17 @@ mod tests {
         .await
         .expect("the receipt is saved whatever the provider answered");
         assert_eq!(outcome.records_created, 1);
-        assert_eq!(provider.record_names().len(), 2, "the provider holds both");
 
-        let receipt = {
-            let saved = store.saved.lock().unwrap();
-            load_dns_cleanup_plan(saved.last().expect("a receipt is saved"))
-                .expect("the receipt decodes")
-                .expect("the receipt exists")
-        };
+        let mut order = store
+            .saved
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .expect("a receipt is saved");
+        let receipt = load_dns_cleanup_plan(&order)
+            .expect("the receipt decodes")
+            .expect("the receipt exists");
         assert_eq!(
             receipt
                 .records
@@ -4777,12 +4532,66 @@ mod tests {
             vec![("acknowledged-token", "1"), ("lost-response-token", "")]
         );
 
-        let cleanup = cleanup_dns_txt_records(&provider, &receipt)
+        // Finalize marks the order issued before it cleans up.
+        order.status = "valid".to_string();
+        let cleanup_store = RecordingCleanupReceiptStore::default();
+        let resolution = execute_dns_cleanup(&provider, &cleanup_store, order, receipt)
             .await
             .expect("cleanup runs");
-        assert_eq!(cleanup.deleted, 2);
-        assert!(cleanup.errors.is_empty());
-        assert!(provider.record_names().is_empty());
+
+        assert!(matches!(
+            resolution,
+            DnsCleanupResolution::Manual {
+                reason: DnsCleanupError::MissingRecordId { ref name, .. }
+            } if name == "_acme-challenge"
+        ));
+        assert_eq!(
+            provider.record_names(),
+            vec![(
+                "_acme-challenge".to_string(),
+                "lost-response-token".to_string()
+            )],
+            "the acknowledged record is deleted; the unknown one is left for the operator"
+        );
+        assert!(
+            cleanup_store.deleted.lock().unwrap().is_empty(),
+            "an issued order with an unconfirmed record keeps its receipt"
+        );
+        let saved = cleanup_store.saved.lock().unwrap();
+        let kept = load_dns_cleanup_plan(saved.last().expect("the receipt is saved"))
+            .expect("decode")
+            .expect("the receipt is kept");
+        assert_eq!(
+            kept.records
+                .iter()
+                .map(|record| record.value.as_str())
+                .collect::<Vec<_>>(),
+            vec!["lost-response-token"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_create_refused_as_a_conflict_is_not_claimed_for_cleanup() {
+        // An operator published this value by hand; the provider refuses the
+        // duplicate before writing, so the value stays theirs.
+        let provider = MockDnsProvider::seed(vec![txt_record(
+            "manual",
+            "_acme-challenge",
+            "this-order-token",
+        )])
+        .with_provider_type(DnsProviderType::PowerDns)
+        .refusing_creates_as_conflicts();
+
+        let (result, cleanup_record) = create_acme_txt_record(
+            &provider,
+            "example.com",
+            "_acme-challenge.example.com",
+            "this-order-token",
+        )
+        .await;
+
+        assert!(!result.success);
+        assert!(cleanup_record.is_none());
     }
 
     #[test]
