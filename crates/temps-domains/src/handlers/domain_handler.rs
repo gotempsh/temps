@@ -190,15 +190,14 @@ enum DnsCleanupError {
         "DNS cleanup receipt for TXT record '{name}' in zone '{zone}' has no provider record ID; automatic deletion is unsafe"
     )]
     MissingRecordId { zone: String, name: String },
-    #[error(
-        "Failed to delete ACME TXT record '{name}' (provider record {record_id}) in DNS zone '{zone}': {source}"
-    )]
+    /// Carries no provider record ID: some providers (PowerDNS) build it
+    /// from the TXT value. `detail` is the provider's error with the value
+    /// redacted.
+    #[error("Failed to delete ACME TXT record '{name}' in DNS zone '{zone}': {detail}")]
     DeleteRecord {
         zone: String,
         name: String,
-        record_id: String,
-        #[source]
-        source: Box<temps_dns::errors::DnsError>,
+        detail: String,
     },
 }
 
@@ -2919,6 +2918,49 @@ fn load_dns_cleanup_plan(
         .transpose()
 }
 
+/// Shortest piece of an ACME TXT value treated as that value: a provider
+/// error body cut at its length limit can end part way through one.
+const MIN_REDACTED_FRAGMENT: usize = 8;
+
+/// `text` with every ACME TXT value in `values` replaced by `[REDACTED]`. The
+/// values are proofs of control and never belong in logs, audit records or
+/// renewal history. Each run of value characters (`A-Z a-z 0-9 _ -`, the
+/// base64url alphabet ACME uses) is replaced when it contains a value or is
+/// a piece of one at least [`MIN_REDACTED_FRAGMENT`] long, which covers a
+/// value cut off by a truncated provider error.
+pub(crate) fn redact_txt_values<'a>(
+    text: &str,
+    values: impl IntoIterator<Item = &'a str>,
+) -> String {
+    let values: Vec<&str> = values.into_iter().filter(|v| !v.is_empty()).collect();
+    if values.is_empty() {
+        return text.to_string();
+    }
+    // Whole values first, whatever characters they hold.
+    let text = values.iter().fold(text.to_string(), |text, value| {
+        text.replace(value, "[REDACTED]")
+    });
+    let is_value_char = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
+    let secret = |run: &str| {
+        values.iter().any(|value| {
+            run.contains(value) || (run.len() >= MIN_REDACTED_FRAGMENT && value.contains(run))
+        })
+    };
+    let mut redacted = String::with_capacity(text.len());
+    let mut run = String::new();
+    for c in text.chars() {
+        if is_value_char(c) {
+            run.push(c);
+            continue;
+        }
+        redacted.push_str(if secret(&run) { "[REDACTED]" } else { &run });
+        run.clear();
+        redacted.push(c);
+    }
+    redacted.push_str(if secret(&run) { "[REDACTED]" } else { &run });
+    redacted
+}
+
 /// Whether `provider_type` gives each TXT value its own record ID, so Temps
 /// can remove exactly the values an ACME order published (see
 /// [`cleanup_dns_txt_records`]). The others store every value at a name as
@@ -2983,8 +3025,10 @@ async fn cleanup_dns_txt_records(
                 errors.push(DnsCleanupError::DeleteRecord {
                     zone: plan.zone.clone(),
                     name: expected.name.clone(),
-                    record_id: expected.record_id.clone(),
-                    source: Box::new(source),
+                    detail: redact_txt_values(
+                        &source.to_string(),
+                        [expected.value.as_str(), expected.record_id.as_str()],
+                    ),
                 });
             }
         }
@@ -4030,7 +4074,10 @@ mod tests {
 
         async fn delete_record(&self, _domain: &str, record_id: &str) -> Result<(), DnsError> {
             if self.fail_delete_id.as_deref() == Some(record_id) {
-                return Err(DnsError::ApiError("injected delete failure".to_string()));
+                // Quotes the ID, as provider errors do.
+                return Err(DnsError::ApiError(format!(
+                    "injected delete failure for record {record_id}"
+                )));
             }
             let mut records = self.records.lock().unwrap();
             let before = records.len();
@@ -4349,6 +4396,61 @@ mod tests {
                 if zone == "example.com" && name == "_acme-challenge"
         ));
         assert!(provider.record_names().is_empty());
+    }
+
+    #[test]
+    fn txt_values_are_redacted_whole_or_cut_off() {
+        let value = "Zm9vYmFyLWFjbWUtY2hhbGxlbmdlLXN5bnRoZXRpYw";
+        let cut = &value[..20];
+        let text = format!(
+            "record _acme-challenge.example.com::TXT::\"{value}\" failed; body: \
+             {{\"txtRecords\":[{{\"value\":[\"{cut}... [truncated, 900 bytes total]"
+        );
+
+        let redacted = redact_txt_values(&text, [value]);
+
+        assert!(!redacted.contains(cut), "{redacted}");
+        assert_eq!(redacted.matches("[REDACTED]").count(), 2, "{redacted}");
+        // Names and other words survive.
+        assert!(
+            redacted.contains("_acme-challenge.example.com"),
+            "{redacted}"
+        );
+        assert!(redacted.contains("txtRecords") && redacted.contains("truncated"));
+        // Short pieces that merely occur in a value are not taken for it.
+        assert_eq!(redact_txt_values("TXT failed", [value]), "TXT failed");
+        assert_eq!(redact_txt_values("text", std::iter::empty()), "text");
+    }
+
+    /// A failed delete names the record and the cause, never the provider
+    /// record ID that PowerDNS builds from the TXT value.
+    #[tokio::test]
+    async fn a_failed_cleanup_never_reports_the_challenge_value() {
+        let value = "c3ludGhldGljLWFjbWUtcHJvb2YtdmFsdWUtZm9yLXRlc3Q";
+        let record_id = format!("_acme-challenge.example.com.::TXT::\"{value}\"");
+        let provider =
+            MockDnsProvider::seed(vec![txt_record(&record_id, "_acme-challenge", value)])
+                .failing_delete(&record_id);
+        let plan = dns_cleanup_plan(
+            42,
+            "example.com",
+            vec![DnsCleanupRecord {
+                name: "_acme-challenge".to_string(),
+                value: value.to_string(),
+                record_id: record_id.clone(),
+            }],
+        );
+
+        let outcome = cleanup_dns_txt_records(&provider, &plan)
+            .await
+            .expect("per-value provider");
+
+        assert_eq!(outcome.errors.len(), 1);
+        let message = outcome.errors[0].to_string();
+        assert!(!message.contains(value), "{message}");
+        assert!(!message.contains(&value[..12]), "{message}");
+        assert!(message.contains("_acme-challenge"), "{message}");
+        assert!(message.contains("example.com"), "{message}");
     }
 
     #[tokio::test]

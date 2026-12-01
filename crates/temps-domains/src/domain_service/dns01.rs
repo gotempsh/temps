@@ -34,7 +34,7 @@ use super::{cleanup_receipt_of, DomainLookup, DomainService, DomainServiceError}
 use crate::dns_provider::DnsPropagationChecker;
 use crate::handlers::domain_handler::{
     authorize_dns_automation_request, clean_up_dns01_challenge, publish_dns01_challenge,
-    supports_exact_txt_cleanup, Dns01Cleanup, DnsAutomationAuthorization,
+    redact_txt_values, supports_exact_txt_cleanup, Dns01Cleanup, DnsAutomationAuthorization,
 };
 use crate::tls::ChallengeType;
 
@@ -1010,12 +1010,7 @@ impl Dns01Steps for LiveSteps<'_> {
 /// `text` with every ACME TXT value in `records` replaced: the values are
 /// proofs of control and are never written to logs or history.
 fn redact_values(text: &str, records: &[(String, String)]) -> String {
-    records
-        .iter()
-        .filter(|(_, value)| !value.is_empty())
-        .fold(text.to_string(), |text, (_, value)| {
-            text.replace(value.as_str(), "[REDACTED]")
-        })
+    redact_txt_values(text, records.iter().map(|(_, value)| value.as_str()))
 }
 
 /// `error` with its free-text detail passed through [`redact_values`].
