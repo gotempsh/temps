@@ -2130,7 +2130,7 @@ async fn run_project_teardown(
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Forbidden"),
         (status = 404, description = "Project not found"),
-        (status = 409, description = "Project still has CDN delivery bindings, containers on a node that can't be reached right now, or concurrent work that kept conflicting with the final delete (nothing was removed); remove the bindings, or bring the node back or remove it, and retry"),
+        (status = 409, description = "Project still has CDN delivery bindings, containers on a node that can't be reached right now, or concurrent work that kept conflicting with the final delete (its rows were not removed, but its containers and archives may already be; it is answered as not found meanwhile, and deleting it again finishes it); remove the bindings, or bring the node back or remove it, and retry"),
         (status = 500, description = "Internal server error")
     ),
     security(
@@ -2146,8 +2146,9 @@ pub async fn delete_project(
     project_permission_guard!(auth, ProjectsDelete, id, state.project_access_checker);
     project_scope_guard!(auth, id);
 
-    // Get project details before deletion
-    let project = state.project_service.get_project(id).await?;
+    // Get project details before deletion. A project a previous delete
+    // left marked deleted is still found here, so deleting it again finishes.
+    let project = state.project_service.get_project_for_deletion(id).await?;
 
     let audit_context = AuditContext {
         user_id: auth.user_id(),

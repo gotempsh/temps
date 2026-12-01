@@ -8805,6 +8805,57 @@ async fn a_project_delete_that_keeps_meeting_deadlocks_removes_nothing_and_names
         .expect("every attempt rolled back, so the project row is still there");
     assert!(kept.is_deleted, "the project stays fenced for a retry");
     assert_eq!(purge_rows(db.as_ref(), project.id).await, 0);
+    assert!(
+        message.contains("deleting it again will finish the delete"),
+        "{message}"
+    );
+
+    // Until a delete finishes it, every read answers the half-deleted project
+    // as gone, so nothing can find, list or deploy it while it is half there.
+    assert!(
+        matches!(
+            service.get_project(project.id).await,
+            Err(ProjectError::NotFound(_))
+        ),
+        "by ID"
+    );
+    assert!(
+        matches!(
+            service.get_project_by_slug(&project.slug).await,
+            Err(ProjectError::NotFound(_))
+        ),
+        "by slug"
+    );
+    let (listed, total) = service
+        .get_projects_paginated_filtered(1, 100, &[], None, None, Default::default())
+        .await
+        .unwrap();
+    assert!(
+        listed.iter().all(|listed| listed.id != project.id) && total == 0,
+        "lists leave it out"
+    );
+    assert!(
+        service.get_projects().await.unwrap().is_empty(),
+        "the unpaginated list leaves it out"
+    );
+    assert!(
+        matches!(
+            service
+                .trigger_pipeline(project.id, 1, None, None, None)
+                .await,
+            Err(ProjectError::NotFound(_))
+        ),
+        "a deploy to it is refused as not found"
+    );
+    assert_eq!(
+        service
+            .get_project_for_deletion(project.id)
+            .await
+            .unwrap()
+            .id,
+        project.id,
+        "only a delete still finds it, to finish it"
+    );
 
     // Once the conflict is gone, the same delete finishes it.
     db.execute_unprepared("DROP TRIGGER fail_project_delete ON projects")

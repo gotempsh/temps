@@ -107,7 +107,7 @@ fn is_plugin_expr() -> sea_orm::sea_query::SimpleExpr {
 
 impl ProjectService {
     pub async fn get_projects(&self) -> Result<Vec<Project>, ProjectError> {
-        let results = Self::with_git_provider_type(projects::Entity::find())
+        let results = Self::with_git_provider_type(Self::live_projects())
             // Most-recently-deployed first; never-deployed projects (NULL
             // last_deployment) sort last, not first — a NULL under DESC would
             // otherwise be treated as "deployed infinitely recently".
@@ -128,13 +128,17 @@ impl ProjectService {
             .collect())
     }
 
+    /// The project with this ID. A project marked deleted (a delete that
+    /// has not finished) is answered as not found, like every other read;
+    /// only [`Self::get_project_for_deletion`] still sees it.
     pub async fn get_project(&self, project_id: i32) -> Result<Project, ProjectError> {
-        let project_found_db =
-            Self::with_git_provider_type(projects::Entity::find_by_id(project_id))
-                .into_model::<ProjectWithGitProviderType>()
-                .one(self.db.as_ref())
-                .await
-                .map_err(|e| ProjectError::Other(e.to_string()))?;
+        let project_found_db = Self::with_git_provider_type(
+            Self::live_projects().filter(projects::Column::Id.eq(project_id)),
+        )
+        .into_model::<ProjectWithGitProviderType>()
+        .one(self.db.as_ref())
+        .await
+        .map_err(|e| ProjectError::Other(e.to_string()))?;
 
         project_found_db
             .map(Self::map_db_project_row_to_project)
@@ -144,8 +148,31 @@ impl ProjectService {
             )))
     }
 
+    /// The project with this ID, including one marked deleted by a delete
+    /// that has not finished, so deleting it again can finish the delete.
+    /// Every other read uses [`Self::get_project`].
+    pub async fn get_project_for_deletion(&self, project_id: i32) -> Result<Project, ProjectError> {
+        Self::with_git_provider_type(projects::Entity::find_by_id(project_id))
+            .into_model::<ProjectWithGitProviderType>()
+            .one(self.db.as_ref())
+            .await?
+            .map(Self::map_db_project_row_to_project)
+            .ok_or(ProjectError::NotFound(format!(
+                "project {} not found",
+                project_id
+            )))
+    }
+
+    /// Projects not marked deleted. A delete fences the project
+    /// (`is_deleted`) before tearing it down and removes the row last; until
+    /// the row is gone, reads answer as if it already were, so a project
+    /// that is half-deleted is never listed, found by slug or deployed.
+    fn live_projects() -> sea_orm::Select<projects::Entity> {
+        projects::Entity::find().filter(projects::Column::IsDeleted.eq(false))
+    }
+
     pub async fn get_project_by_slug(&self, slug: &str) -> Result<Project, ProjectError> {
-        let project_found_db = Self::with_git_provider_type(projects::Entity::find())
+        let project_found_db = Self::with_git_provider_type(Self::live_projects())
             .filter(projects::Column::Slug.eq(slug))
             .into_model::<ProjectWithGitProviderType>()
             .one(self.db.as_ref())
@@ -164,7 +191,7 @@ impl ProjectService {
         repo_owner: &str,
         repo_name: &str,
     ) -> Result<Vec<Project>, ProjectError> {
-        let projects_found_db = Self::with_git_provider_type(projects::Entity::find())
+        let projects_found_db = Self::with_git_provider_type(Self::live_projects())
             .filter(projects::Column::RepoOwner.eq(repo_owner))
             .filter(projects::Column::RepoName.eq(repo_name))
             .into_model::<ProjectWithGitProviderType>()
@@ -184,7 +211,7 @@ impl ProjectService {
         owner: &str,
         repo: &str,
     ) -> Result<Project, ProjectError> {
-        let project_found = Self::with_git_provider_type(projects::Entity::find())
+        let project_found = Self::with_git_provider_type(Self::live_projects())
             .filter(projects::Column::RepoOwner.eq(owner))
             .filter(projects::Column::RepoName.eq(repo))
             .into_model::<ProjectWithGitProviderType>()
@@ -307,7 +334,7 @@ impl ProjectService {
         };
 
         let filtered = || {
-            let mut query = projects::Entity::find();
+            let mut query = Self::live_projects();
             if !hidden.is_empty() {
                 query = query.filter(projects::Column::Id.is_not_in(hidden.iter().copied()));
             }

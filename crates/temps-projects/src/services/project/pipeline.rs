@@ -108,12 +108,14 @@ impl ProjectService {
         caller: DeployCaller,
         github_user_id: Option<i32>,
     ) -> Result<(i32, i32, Option<String>, Option<String>, Option<String>), ProjectError> {
-        // Get the project to validate it exists and get repository information
+        // Get the project to validate it exists and get repository information.
+        // A project marked deleted is answered as not found, like every read.
         let project = temps_entities::projects::Entity::find_by_id(project_id)
+            .filter(temps_entities::projects::Column::IsDeleted.eq(false))
             .one(self.db.as_ref())
             .await
             .map_err(|e| ProjectError::Other(e.to_string()))?
-            .ok_or_else(|| ProjectError::NotFound("Project not found".to_string()))?;
+            .ok_or_else(|| ProjectError::NotFound(format!("project {project_id} not found")))?;
         self.guard_granted_project_deploy(&project.slug, caller)?;
 
         // Validate environment belongs to this project and is not soft-deleted
