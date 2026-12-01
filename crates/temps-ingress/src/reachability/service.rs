@@ -987,10 +987,11 @@ impl ReachabilityService {
 
     /// Judge each of `addresses`. The network checks of different addresses
     /// run at once, so a read waits for the slowest one, not for their sum;
-    /// `mode` says whether a recent answer may stand in for one (see
-    /// [`super::probe_cache`]).
+    /// `mode` says whether a recent answer `environment_id` was given may
+    /// stand in for one (see [`super::probe_cache`]).
     pub(super) async fn judge(
         &self,
+        environment_id: i32,
         addresses: &[AddressInput],
         directs: &[DirectIngress],
         deployed: bool,
@@ -1009,7 +1010,11 @@ impl ReachabilityService {
             let key = key.clone();
             async move {
                 let resolution = if needs_lookup(&input.address, deployed, tunnel.as_ref()) {
-                    match self.probes.lookup(&input.address, mode).await {
+                    match self
+                        .probes
+                        .lookup(environment_id, &input.address, mode)
+                        .await
+                    {
                         Ok(ips) if ips.is_empty() => Resolution::NoRecord,
                         Ok(ips) => Resolution::Ips(ips),
                         Err(error) => Resolution::Failed(error),
@@ -1027,7 +1032,10 @@ impl ReachabilityService {
                 let verdict = address_reachability(&facts, directs, deployed, environment_name);
                 // DNS cannot tell for an address behind a CDN or proxy: ask it.
                 if super::forward_check::applies(&verdict, &facts.resolution) {
-                    let probe = self.probes.forward(&verdict.address, &key, mode).await;
+                    let probe = self
+                        .probes
+                        .forward(environment_id, &verdict.address, &key, mode)
+                        .await;
                     super::forward_check::judged(verdict, probe)
                 } else {
                     verdict
@@ -1050,7 +1058,14 @@ impl ReachabilityService {
                 {
                     let probe = self
                         .probes
-                        .gate(&verdict.address, gate, team_domain, &key, mode)
+                        .gate(
+                            environment_id,
+                            &verdict.address,
+                            gate,
+                            team_domain,
+                            &key,
+                            mode,
+                        )
                         .await;
                     *verdict = super::gate_check::judged(verdict.clone(), probe);
                 }
@@ -1065,7 +1080,11 @@ impl ReachabilityService {
             async move {
                 if super::http_check::applies(verdict) {
                     let probe = if super::http_check::wants_probe(policy) {
-                        Some(self.probes.plain_http(&verdict.address, mode).await)
+                        Some(
+                            self.probes
+                                .plain_http(environment_id, &verdict.address, mode)
+                                .await,
+                        )
                     } else {
                         None
                     };
@@ -1196,6 +1215,7 @@ impl ReachabilityService {
         let directs = self.directs(&settings).await;
         let addresses = self
             .judge(
+                environment_id,
                 &gathered.addresses,
                 &directs,
                 gathered.deployed,
@@ -2592,7 +2612,7 @@ impl ReachabilityService {
                 active.remove(&environment_id);
             }
             // What the run changed answers differently now.
-            probes.clear();
+            probes.forget_environment(environment_id);
         });
     }
 
@@ -2723,13 +2743,10 @@ impl ReachabilityService {
         Ok(view)
     }
 
-    /// A run on `environment_id` is over: let the next one start, and stop
-    /// serving what addresses answered before it changed them.
     fn release(&self, environment_id: i32) {
         if let Ok(mut active) = self.active.lock() {
             active.remove(&environment_id);
         }
-        self.probes.clear();
     }
 
     async fn find_run(
@@ -2828,6 +2845,8 @@ impl ReachabilityService {
         };
         let outcome = undo(&mut journal, &ops, row.id, &sink).await;
         self.release(environment_id);
+        // What the undo removed answers differently now.
+        self.probes.forget_environment(environment_id);
         let mut all = record.undo.clone();
         let failed: Vec<String> = outcome
             .results
@@ -3871,6 +3890,7 @@ impl RunOps for LiveOps {
         };
         service
             .judge(
+                self.environment_id.unwrap_or_default(),
                 &[input],
                 &directs,
                 true,

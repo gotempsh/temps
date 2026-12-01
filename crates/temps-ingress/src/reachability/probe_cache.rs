@@ -12,20 +12,24 @@
 //! [`FRESH_FOR`], then served while one background probe replaces it, and
 //! asked again inline once it is older than [`STALE_FOR`].
 //!
-//! Only network answers are kept, keyed by what was asked: the verdict is
-//! still worked out from current settings on every read. A host never asked
-//! is probed inline, so a new domain is checked at once. Runs change what
-//! answers (tunnels, DNS records), so the cache is cleared whenever one
-//! ends. Checks that must observe the present (after a deployment goes live,
-//! one domain's own check) use [`ProbeMode::Fresh`], which always asks and
+//! Only network answers are kept, keyed by the environment that asked and
+//! what it asked: the verdict is still worked out from current settings on
+//! every read. A host never asked is probed inline, so a new domain is
+//! checked at once. A run changes what its environment's addresses answer
+//! (tunnels, DNS records), so once it has run, or been undone, that
+//! environment's answers are forgotten; other environments keep theirs.
+//! Checks that must observe the present (after a deployment goes live, one
+//! domain's own check) use [`ProbeMode::Fresh`], which always asks and
 //! refreshes the cache for the next read.
+//!
+//! Answers land in the order their probes started, not the order they
+//! finish: a slow probe never overwrites what a later one already found.
 
 use super::forward_check::ForwardProbe;
 use super::gate_check::GateProbe;
 use super::http_check::PlainHttp;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
-use std::hash::Hash;
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -49,45 +53,89 @@ pub enum ProbeMode {
     Fresh,
 }
 
+/// One question one environment asked: a host, or a host and its gate.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ProbeKey {
+    pub environment_id: i32,
+    pub question: String,
+}
+
+impl ProbeKey {
+    pub fn new(environment_id: i32, question: impl Into<String>) -> Self {
+        Self {
+            environment_id,
+            question: question.into(),
+        }
+    }
+}
+
 struct Entry<V> {
     at: Instant,
+    /// When its probe started, in [`Inner::started`] order.
+    started: u64,
     value: V,
 }
 
-struct Inner<K, V> {
-    entries: HashMap<K, Entry<V>>,
+struct Inner<V> {
+    entries: HashMap<ProbeKey, Entry<V>>,
     /// Keys a background probe is already refreshing.
-    refreshing: HashSet<K>,
-    /// Advanced by [`ProbeCache::clear`]: an answer asked before it is not
-    /// kept, since what answers may have changed while it was asked.
+    refreshing: HashSet<ProbeKey>,
+    /// Probes started so far: each probe's place in the order.
+    started: u64,
+    /// Per environment, how often its answers were forgotten. An answer
+    /// asked before the last time is not kept: what answers may have
+    /// changed while it was asked.
+    generations: HashMap<i32, u64>,
+}
+
+impl<V> Inner<V> {
+    fn generation(&self, environment_id: i32) -> u64 {
+        self.generations.get(&environment_id).copied().unwrap_or(0)
+    }
+
+    /// Start a probe of `key`: its place in the order, and the generation of
+    /// its environment.
+    fn start(&mut self, key: &ProbeKey) -> Ticket {
+        self.started = self.started.wrapping_add(1);
+        Ticket {
+            started: self.started,
+            generation: self.generation(key.environment_id),
+        }
+    }
+}
+
+/// What a probe was started with, to decide whether its answer is kept.
+#[derive(Clone, Copy)]
+struct Ticket {
+    started: u64,
     generation: u64,
 }
 
 /// The answers of one kind of probe (see the module documentation).
-pub struct ProbeCache<K, V> {
-    inner: Arc<Mutex<Inner<K, V>>>,
+pub struct ProbeCache<V> {
+    inner: Arc<Mutex<Inner<V>>>,
 }
 
-impl<K, V> Default for ProbeCache<K, V> {
+impl<V> Default for ProbeCache<V> {
     fn default() -> Self {
         Self {
             inner: Arc::new(Mutex::new(Inner {
                 entries: HashMap::new(),
                 refreshing: HashSet::new(),
-                generation: 0,
+                started: 0,
+                generations: HashMap::new(),
             })),
         }
     }
 }
 
-impl<K, V> ProbeCache<K, V>
+impl<V> ProbeCache<V>
 where
-    K: Eq + Hash + Clone + Send + 'static,
     V: Clone + Send + 'static,
 {
     /// The answer to `key`: from the cache when `mode` allows it, otherwise
     /// from `probe`, which the cache then keeps.
-    pub async fn get<F, Fut>(&self, key: K, mode: ProbeMode, probe: F) -> V
+    pub async fn get<F, Fut>(&self, key: ProbeKey, mode: ProbeMode, probe: F) -> V
     where
         F: FnOnce() -> Fut + Send + 'static,
         Fut: Future<Output = V> + Send + 'static,
@@ -102,25 +150,27 @@ where
                 _ => {}
             }
         }
-        let generation = self.generation();
+        let Some(ticket) = self.start(&key) else {
+            return probe().await;
+        };
         let value = probe().await;
-        self.store(key, value.clone(), generation);
+        self.store(key, value.clone(), ticket);
         value
     }
 
-    /// Forget every answer: what answers may have changed.
-    pub fn clear(&self) {
+    /// Forget what `environment_id` was answered: what answers there may
+    /// have changed.
+    pub fn forget_environment(&self, environment_id: i32) {
         if let Ok(mut inner) = self.inner.lock() {
-            inner.entries.clear();
-            inner.generation = inner.generation.wrapping_add(1);
+            inner
+                .entries
+                .retain(|key, _| key.environment_id != environment_id);
+            let generation = inner.generations.entry(environment_id).or_insert(0);
+            *generation = generation.wrapping_add(1);
         }
     }
 
-    fn generation(&self) -> u64 {
-        self.inner.lock().map(|i| i.generation).unwrap_or(0)
-    }
-
-    fn cached(&self, key: &K) -> Option<(Duration, V)> {
+    fn cached(&self, key: &ProbeKey) -> Option<(Duration, V)> {
         let inner = self.inner.lock().ok()?;
         inner
             .entries
@@ -128,43 +178,52 @@ where
             .map(|entry| (entry.at.elapsed(), entry.value.clone()))
     }
 
+    fn start(&self, key: &ProbeKey) -> Option<Ticket> {
+        self.inner.lock().ok().map(|mut inner| inner.start(key))
+    }
+
     /// Replace `key`'s answer in the background, unless that is under way.
-    fn refresh<F, Fut>(&self, key: K, probe: F)
+    fn refresh<F, Fut>(&self, key: ProbeKey, probe: F)
     where
         F: FnOnce() -> Fut + Send + 'static,
         Fut: Future<Output = V> + Send + 'static,
     {
-        let generation = {
+        let ticket = {
             let Ok(mut inner) = self.inner.lock() else {
                 return;
             };
             if !inner.refreshing.insert(key.clone()) {
                 return;
             }
-            inner.generation
+            inner.start(&key)
         };
         let cache = Self {
             inner: Arc::clone(&self.inner),
         };
         tokio::spawn(async move {
             let value = probe().await;
-            cache.store(key.clone(), value, generation);
+            cache.store(key.clone(), value, ticket);
             if let Ok(mut inner) = cache.inner.lock() {
                 inner.refreshing.remove(&key);
             }
         });
     }
 
-    /// Keep `value` as `key`'s answer, unless the cache was cleared since
-    /// it was asked for (`generation`).
-    fn store(&self, key: K, value: V, generation: u64) {
+    /// Keep `value` as `key`'s answer, unless its environment's answers were
+    /// forgotten since the probe started, or a probe started later already
+    /// stored one.
+    fn store(&self, key: ProbeKey, value: V, ticket: Ticket) {
         let Ok(mut inner) = self.inner.lock() else {
             return;
         };
-        if inner.generation != generation {
+        if inner.generation(key.environment_id) != ticket.generation {
             return;
         }
-        if !inner.entries.contains_key(&key) && inner.entries.len() >= MAX_ENTRIES {
+        if let Some(existing) = inner.entries.get(&key) {
+            if existing.started > ticket.started {
+                return;
+            }
+        } else if inner.entries.len() >= MAX_ENTRIES {
             let oldest = inner
                 .entries
                 .iter()
@@ -178,6 +237,7 @@ where
             key,
             Entry {
                 at: Instant::now(),
+                started: ticket.started,
                 value,
             },
         );
@@ -192,36 +252,52 @@ where
 /// The network checks reachability makes of an address, one cache each.
 #[derive(Default)]
 pub struct Probes {
-    lookups: ProbeCache<String, Result<Vec<IpAddr>, String>>,
-    forwards: ProbeCache<String, ForwardProbe>,
-    gates: ProbeCache<String, GateProbe>,
-    plain_http: ProbeCache<String, PlainHttp>,
+    lookups: ProbeCache<Result<Vec<IpAddr>, String>>,
+    forwards: ProbeCache<ForwardProbe>,
+    gates: ProbeCache<GateProbe>,
+    plain_http: ProbeCache<PlainHttp>,
 }
 
 impl Probes {
     /// What `host` resolves to.
-    pub async fn lookup(&self, host: &str, mode: ProbeMode) -> Result<Vec<IpAddr>, String> {
+    pub async fn lookup(
+        &self,
+        environment_id: i32,
+        host: &str,
+        mode: ProbeMode,
+    ) -> Result<Vec<IpAddr>, String> {
         let host = host.to_string();
         self.lookups
-            .get(host.clone(), mode, move || async move {
-                super::service::resolve(&host).await
-            })
+            .get(
+                ProbeKey::new(environment_id, host.clone()),
+                mode,
+                move || async move { super::service::resolve(&host).await },
+            )
             .await
     }
 
     /// What `https://<host>/` answers (see [`super::forward_check`]).
-    pub async fn forward(&self, host: &str, key: &str, mode: ProbeMode) -> ForwardProbe {
+    pub async fn forward(
+        &self,
+        environment_id: i32,
+        host: &str,
+        key: &str,
+        mode: ProbeMode,
+    ) -> ForwardProbe {
         let (host, key) = (host.to_string(), key.to_string());
         self.forwards
-            .get(host.clone(), mode, move || async move {
-                super::forward_check::probe(&host, &key).await
-            })
+            .get(
+                ProbeKey::new(environment_id, host.clone()),
+                mode,
+                move || async move { super::forward_check::probe(&host, &key).await },
+            )
             .await
     }
 
     /// Whether what answers at `host` is its gate (see [`super::gate_check`]).
     pub async fn gate(
         &self,
+        environment_id: i32,
         host: &str,
         gate: GateKind,
         team_domain: Option<String>,
@@ -229,31 +305,38 @@ impl Probes {
         mode: ProbeMode,
     ) -> GateProbe {
         // The same host checked for another gate is another question.
-        let cache_key = format!("{host}\n{gate:?}\n{team_domain:?}");
+        let question = format!("{host}\n{gate:?}\n{team_domain:?}");
         let (host, key) = (host.to_string(), key.to_string());
         self.gates
-            .get(cache_key, mode, move || async move {
-                super::gate_check::probe(&host, gate, team_domain.as_deref(), &key).await
-            })
+            .get(
+                ProbeKey::new(environment_id, question),
+                mode,
+                move || async move {
+                    super::gate_check::probe(&host, gate, team_domain.as_deref(), &key).await
+                },
+            )
             .await
     }
 
     /// What `http://<host>/` answers (see [`super::http_check`]).
-    pub async fn plain_http(&self, host: &str, mode: ProbeMode) -> PlainHttp {
+    pub async fn plain_http(&self, environment_id: i32, host: &str, mode: ProbeMode) -> PlainHttp {
         let host = host.to_string();
         self.plain_http
-            .get(host.clone(), mode, move || async move {
-                super::http_check::probe(&host).await
-            })
+            .get(
+                ProbeKey::new(environment_id, host.clone()),
+                mode,
+                move || async move { super::http_check::probe(&host).await },
+            )
             .await
     }
 
-    /// Forget every answer (see [`ProbeCache::clear`]).
-    pub fn clear(&self) {
-        self.lookups.clear();
-        self.forwards.clear();
-        self.gates.clear();
-        self.plain_http.clear();
+    /// Forget what `environment_id`'s addresses answered (see
+    /// [`ProbeCache::forget_environment`]).
+    pub fn forget_environment(&self, environment_id: i32) {
+        self.lookups.forget_environment(environment_id);
+        self.forwards.forget_environment(environment_id);
+        self.gates.forget_environment(environment_id);
+        self.plain_http.forget_environment(environment_id);
     }
 }
 
@@ -262,23 +345,42 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU32, Ordering};
 
+    const ENV: i32 = 7;
+
+    fn key(question: &str) -> ProbeKey {
+        ProbeKey::new(ENV, question)
+    }
+
     /// A probe that counts its calls and answers with the count.
     fn counting(calls: &Arc<AtomicU32>) -> impl FnOnce() -> std::future::Ready<u32> {
         let calls = Arc::clone(calls);
         move || std::future::ready(calls.fetch_add(1, Ordering::SeqCst) + 1)
     }
 
+    /// A probe that answers `value` after `delay`.
+    fn answering_after(
+        delay: Duration,
+        value: u32,
+    ) -> impl FnOnce() -> std::pin::Pin<Box<dyn Future<Output = u32> + Send>> {
+        move || {
+            Box::pin(async move {
+                tokio::time::sleep(delay).await;
+                value
+            })
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_fresh_answer_is_served_without_asking_again() {
-        let cache = ProbeCache::<String, u32>::default();
+        let cache = ProbeCache::<u32>::default();
         let calls = Arc::new(AtomicU32::new(0));
 
         let first = cache
-            .get("a.test".into(), ProbeMode::Cached, counting(&calls))
+            .get(key("a.test"), ProbeMode::Cached, counting(&calls))
             .await;
         tokio::time::advance(FRESH_FOR - Duration::from_secs(1)).await;
         let second = cache
-            .get("a.test".into(), ProbeMode::Cached, counting(&calls))
+            .get(key("a.test"), ProbeMode::Cached, counting(&calls))
             .await;
 
         assert_eq!((first, second), (1, 1));
@@ -287,21 +389,20 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_stale_answer_is_served_at_once_and_replaced_in_the_background() {
-        let cache = ProbeCache::<String, u32>::default();
-        let calls = Arc::new(AtomicU32::new(0));
+        let cache = ProbeCache::<u32>::default();
         cache
-            .get("a.test".into(), ProbeMode::Cached, counting(&calls))
+            .get(key("a.test"), ProbeMode::Cached, || std::future::ready(1))
             .await;
         tokio::time::advance(FRESH_FOR + Duration::from_secs(1)).await;
 
         // A probe that would take the whole timeout is not waited for.
-        let slow_calls = Arc::clone(&calls);
         let served = tokio::time::timeout(
             Duration::from_millis(1),
-            cache.get("a.test".into(), ProbeMode::Cached, move || async move {
-                tokio::time::sleep(Duration::from_secs(5)).await;
-                slow_calls.fetch_add(1, Ordering::SeqCst) + 1
-            }),
+            cache.get(
+                key("a.test"),
+                ProbeMode::Cached,
+                answering_after(Duration::from_secs(5), 2),
+            ),
         )
         .await
         .expect("the stale answer is served without waiting for the probe");
@@ -309,25 +410,24 @@ mod tests {
 
         tokio::time::sleep(Duration::from_secs(6)).await;
         let refreshed = cache
-            .get("a.test".into(), ProbeMode::Cached, counting(&calls))
+            .get(key("a.test"), ProbeMode::Cached, || std::future::ready(99))
             .await;
         assert_eq!(refreshed, 2, "the background probe replaced the answer");
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test(start_paused = true)]
     async fn one_background_probe_refreshes_a_key_however_often_it_is_read() {
-        let cache = ProbeCache::<String, u32>::default();
+        let cache = ProbeCache::<u32>::default();
         let calls = Arc::new(AtomicU32::new(0));
         cache
-            .get("a.test".into(), ProbeMode::Cached, counting(&calls))
+            .get(key("a.test"), ProbeMode::Cached, counting(&calls))
             .await;
         tokio::time::advance(FRESH_FOR + Duration::from_secs(1)).await;
 
         for _ in 0..5 {
             let calls = Arc::clone(&calls);
             cache
-                .get("a.test".into(), ProbeMode::Cached, move || async move {
+                .get(key("a.test"), ProbeMode::Cached, move || async move {
                     tokio::time::sleep(Duration::from_secs(5)).await;
                     calls.fetch_add(1, Ordering::SeqCst) + 1
                 })
@@ -340,15 +440,15 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn an_answer_too_old_to_serve_is_asked_for_inline() {
-        let cache = ProbeCache::<String, u32>::default();
+        let cache = ProbeCache::<u32>::default();
         let calls = Arc::new(AtomicU32::new(0));
         cache
-            .get("a.test".into(), ProbeMode::Cached, counting(&calls))
+            .get(key("a.test"), ProbeMode::Cached, counting(&calls))
             .await;
         tokio::time::advance(STALE_FOR + Duration::from_secs(1)).await;
 
         let answer = cache
-            .get("a.test".into(), ProbeMode::Cached, counting(&calls))
+            .get(key("a.test"), ProbeMode::Cached, counting(&calls))
             .await;
 
         assert_eq!(answer, 2);
@@ -356,76 +456,160 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_fresh_read_always_asks_and_updates_the_cache() {
-        let cache = ProbeCache::<String, u32>::default();
+        let cache = ProbeCache::<u32>::default();
         let calls = Arc::new(AtomicU32::new(0));
         cache
-            .get("a.test".into(), ProbeMode::Cached, counting(&calls))
+            .get(key("a.test"), ProbeMode::Cached, counting(&calls))
             .await;
 
         let fresh = cache
-            .get("a.test".into(), ProbeMode::Fresh, counting(&calls))
+            .get(key("a.test"), ProbeMode::Fresh, counting(&calls))
             .await;
         let next = cache
-            .get("a.test".into(), ProbeMode::Cached, counting(&calls))
+            .get(key("a.test"), ProbeMode::Cached, counting(&calls))
             .await;
 
         assert_eq!((fresh, next), (2, 2));
     }
 
+    // A background refresh started before a fresh check, and answering after
+    // it, must not put its older answer back over the fresh one.
     #[tokio::test(start_paused = true)]
-    async fn clearing_makes_the_next_read_ask_again() {
-        let cache = ProbeCache::<String, u32>::default();
-        let calls = Arc::new(AtomicU32::new(0));
+    async fn a_slow_older_probe_never_overwrites_a_newer_answer() {
+        let cache = ProbeCache::<u32>::default();
         cache
-            .get("a.test".into(), ProbeMode::Cached, counting(&calls))
+            .get(key("a.test"), ProbeMode::Cached, || std::future::ready(1))
+            .await;
+        tokio::time::advance(FRESH_FOR + Duration::from_secs(1)).await;
+        // The background refresh starts first and answers last.
+        cache
+            .get(
+                key("a.test"),
+                ProbeMode::Cached,
+                answering_after(Duration::from_secs(5), 2),
+            )
             .await;
 
-        cache.clear();
+        let fresh = cache
+            .get(key("a.test"), ProbeMode::Fresh, || std::future::ready(3))
+            .await;
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        let served = cache
+            .get(key("a.test"), ProbeMode::Cached, || std::future::ready(99))
+            .await;
+
+        assert_eq!((fresh, served), (3, 3));
+    }
+
+    // A newer probe that was dropped before it answered stored nothing, so
+    // the older one's answer is still kept.
+    #[tokio::test(start_paused = true)]
+    async fn an_older_answer_is_kept_when_the_newer_probe_never_finished() {
+        let cache = ProbeCache::<u32>::default();
+        cache
+            .get(key("a.test"), ProbeMode::Cached, || std::future::ready(1))
+            .await;
+        tokio::time::advance(FRESH_FOR + Duration::from_secs(1)).await;
+        cache
+            .get(
+                key("a.test"),
+                ProbeMode::Cached,
+                answering_after(Duration::from_secs(5), 2),
+            )
+            .await;
+
+        // A fresh check started after it, then abandoned (its request ended).
+        let abandoned = tokio::time::timeout(
+            Duration::from_secs(1),
+            cache.get(
+                key("a.test"),
+                ProbeMode::Fresh,
+                answering_after(Duration::from_secs(60), 3),
+            ),
+        )
+        .await;
+        assert!(abandoned.is_err());
+        tokio::time::sleep(Duration::from_secs(6)).await;
+
+        let served = cache
+            .get(key("a.test"), ProbeMode::Cached, || std::future::ready(99))
+            .await;
+        assert_eq!(served, 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn forgetting_an_environment_makes_its_next_read_ask_again() {
+        let cache = ProbeCache::<u32>::default();
+        let calls = Arc::new(AtomicU32::new(0));
+        cache
+            .get(key("a.test"), ProbeMode::Cached, counting(&calls))
+            .await;
+
+        cache.forget_environment(ENV);
         let answer = cache
-            .get("a.test".into(), ProbeMode::Cached, counting(&calls))
+            .get(key("a.test"), ProbeMode::Cached, counting(&calls))
             .await;
 
         assert_eq!(answer, 2);
     }
 
+    // A run on one environment leaves the answers of the others alone.
+    #[tokio::test(start_paused = true)]
+    async fn forgetting_an_environment_keeps_the_others_answers() {
+        let cache = ProbeCache::<u32>::default();
+        let other = ProbeKey::new(ENV + 1, "b.test");
+        cache
+            .get(other.clone(), ProbeMode::Cached, || std::future::ready(1))
+            .await;
+
+        cache.forget_environment(ENV);
+        let answer = cache
+            .get(other, ProbeMode::Cached, || std::future::ready(2))
+            .await;
+
+        assert_eq!(answer, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_asked_before_its_environment_was_forgotten_is_not_kept() {
+        let cache = ProbeCache::<u32>::default();
+        cache
+            .get(key("a.test"), ProbeMode::Cached, || std::future::ready(1))
+            .await;
+        tokio::time::advance(FRESH_FOR + Duration::from_secs(1)).await;
+        // A background refresh is under way when a run ends.
+        cache
+            .get(
+                key("a.test"),
+                ProbeMode::Cached,
+                answering_after(Duration::from_secs(5), 2),
+            )
+            .await;
+        cache.forget_environment(ENV);
+        tokio::time::sleep(Duration::from_secs(6)).await;
+
+        let answer = cache
+            .get(key("a.test"), ProbeMode::Cached, || std::future::ready(3))
+            .await;
+        assert_eq!(answer, 3, "the refresh from before the run was dropped");
+    }
+
     #[tokio::test(start_paused = true)]
     async fn the_cache_keeps_a_bounded_number_of_answers() {
-        let cache = ProbeCache::<u32, u32>::default();
-        for key in 0..(MAX_ENTRIES as u32 + 10) {
+        let cache = ProbeCache::<u32>::default();
+        for n in 0..(MAX_ENTRIES as u32 + 10) {
             cache
-                .get(key, ProbeMode::Cached, move || std::future::ready(key))
+                .get(key(&n.to_string()), ProbeMode::Cached, move || {
+                    std::future::ready(n)
+                })
                 .await;
             tokio::time::advance(Duration::from_millis(1)).await;
         }
 
         assert_eq!(cache.len(), MAX_ENTRIES);
-        let calls = Arc::new(AtomicU32::new(0));
-        let oldest = cache.get(0, ProbeMode::Cached, counting(&calls)).await;
-        assert_eq!(oldest, 1, "the oldest answer was the one dropped");
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn an_answer_asked_before_a_clear_is_not_kept() {
-        let cache = ProbeCache::<String, u32>::default();
-        let calls = Arc::new(AtomicU32::new(0));
-        cache
-            .get("a.test".into(), ProbeMode::Cached, counting(&calls))
+        let oldest = cache
+            .get(key("0"), ProbeMode::Cached, || std::future::ready(u32::MAX))
             .await;
-        tokio::time::advance(FRESH_FOR + Duration::from_secs(1)).await;
-        // A background refresh is under way when a run ends.
-        let slow = Arc::clone(&calls);
-        cache
-            .get("a.test".into(), ProbeMode::Cached, move || async move {
-                tokio::time::sleep(Duration::from_secs(5)).await;
-                slow.fetch_add(1, Ordering::SeqCst) + 1
-            })
-            .await;
-        cache.clear();
-        tokio::time::sleep(Duration::from_secs(6)).await;
-
-        let answer = cache
-            .get("a.test".into(), ProbeMode::Cached, counting(&calls))
-            .await;
-        assert_eq!(answer, 3, "the refresh from before the clear was dropped");
+        assert_eq!(oldest, u32::MAX, "the oldest answer was the one dropped");
     }
 }

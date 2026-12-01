@@ -205,6 +205,7 @@ impl EnvironmentAddressService {
         let directs = reach.directs(&settings).await;
         let addresses = reach
             .judge(
+                environment_id,
                 &gathered.addresses,
                 &directs,
                 gathered.deployed,
