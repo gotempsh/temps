@@ -187,6 +187,9 @@ jobs:
       - name: Verify nightly release wiring
         run: .github/scripts/test-nightly-release-workflows.sh
 
+      - name: Verify hand-written release notes are published and drafts refused
+        run: .github/scripts/test-release-notes-intro.sh
+
       - name: Test worker agent service installer
         run: scripts/test-install-agent-service.sh
 

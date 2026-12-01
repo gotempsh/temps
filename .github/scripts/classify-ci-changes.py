@@ -70,6 +70,9 @@ the private `.env` instruction, so an edit to those pages has to run the
 harness. They are listed in TEST_INPUT_DOCS, and
 `test-classify-ci-changes.py` fails when a script under `scripts/` or
 `.github/` starts reading a `docs/` file that is missing from that list.
+`docs/release-notes/` is read at release time (`release-notes-intro.sh`
+publishes the file named after the tag and refuses a draft), so each notes
+file is listed too.
 """
 
 from __future__ import annotations
@@ -85,6 +88,7 @@ from pathlib import Path
 TEST_INPUT_DOCS = frozenset(
     {
         "docs/installation/page.mdx",
+        "docs/release-notes/v0.1.0.md",
         "docs/upgrade/page.mdx",
     }
 )

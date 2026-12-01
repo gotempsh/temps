@@ -93,7 +93,11 @@ needs a supervised dedicated host; keep the workload and evidence isolated.
   selection excludes prereleases and pinned upgrades select the requested version.
 - Publish reviewed release notes (generated changelog plus verified limitations),
   final GA/Beta/Experimental list, and a link to the supported compatibility and
-  upgrade/rollback policy. Never hand-edit `CHANGELOG.md`.
+  upgrade/rollback policy. Never hand-edit `CHANGELOG.md`. The hand-written part
+  lives in `docs/release-notes/<tag>.md`: `release.yml` publishes it above the
+  generated changelog, on the release and on its `-rc.N` candidates, and refuses
+  a tag whose file still carries the `release-notes: draft` marker. Removing the
+  marker is the review sign-off.
 - Name the patch owner, security reporting route, and **30-day patch window**
   starting at the actual stable publication time, with an explicit end date.
   Regressions must have severity, reproduction, mitigation and patch/retest plan.
