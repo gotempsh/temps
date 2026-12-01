@@ -626,6 +626,21 @@ pub enum ProjectError {
         foreign_keys: Vec<String>,
     },
 
+    /// The final delete of a fenced project kept meeting a deadlock or a
+    /// serialization failure with concurrent work on the same project. Every
+    /// attempt rolled back, so the project's rows are all still there, and
+    /// it stays marked deleted for a retry to finish.
+    #[error(
+        "Project {project_id} could not be deleted: concurrent work on it conflicted with the \
+         delete {attempts} time(s) in a row ({source}). Nothing was removed; the project stays \
+         marked deleted, retry the delete to finish it"
+    )]
+    DeleteContended {
+        project_id: i32,
+        attempts: u32,
+        source: sea_orm::DbErr,
+    },
+
     #[error("Other error: {0}")]
     Other(String),
 

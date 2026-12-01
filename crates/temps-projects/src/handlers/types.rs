@@ -1502,6 +1502,10 @@ impl From<ProjectError> for Problem {
                     .with_detail(error.to_string())
             }
 
+            ProjectError::DeleteContended { .. } => problemdetails::new(StatusCode::CONFLICT)
+                .with_title("Project Delete Conflicted")
+                .with_detail(error.to_string()),
+
             ProjectError::Other(msg) => problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
                 .with_title("Internal Server Error")
                 .with_detail(msg),

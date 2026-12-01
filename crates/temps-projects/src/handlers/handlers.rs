@@ -1996,7 +1996,7 @@ async fn run_project_teardown(
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Forbidden"),
         (status = 404, description = "Project not found"),
-        (status = 409, description = "Project still has CDN delivery bindings, or containers on a node that can't be reached right now; remove the bindings, or bring the node back or remove it, and retry"),
+        (status = 409, description = "Project still has CDN delivery bindings, containers on a node that can't be reached right now, or concurrent work that kept conflicting with the final delete (nothing was removed); remove the bindings, or bring the node back or remove it, and retry"),
         (status = 500, description = "Internal server error")
     ),
     security(

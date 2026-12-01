@@ -200,20 +200,7 @@ impl ProjectService {
             }
         }
 
-        // Delete the project row. Control-plane data (deployments, environments,
-        // domains, crons, env_vars, services, etc.) goes with it through
-        // ON DELETE CASCADE. The high-volume telemetry tables hold no foreign
-        // key to the project, so they are not part of this statement: their
-        // rows are purged in the background, from the purge row committed in
-        // the same transaction, so the project can't disappear without one.
-        let txn = self.db.begin().await?;
-        let deleted = temps_entities::projects::Entity::delete_by_id(project_id)
-            .exec(&txn)
-            .await?;
-        if deleted.rows_affected > 0 {
-            super::data_purge::ProjectDataPurger::enqueue(&txn, project_id, project_name).await?;
-        }
-        txn.commit().await?;
+        self.delete_project_rows(project_id, project_name).await?;
 
         // Emit ProjectDeleted job for async cleanup (e.g. status monitors)
         let project_deleted_job = Job::ProjectDeleted(ProjectDeletedJob {
@@ -234,5 +221,85 @@ impl ProjectService {
         );
 
         Ok(())
+    }
+
+    /// Delete the project row in one transaction, retried when it meets a
+    /// deadlock or a serialization failure.
+    ///
+    /// Control-plane data (deployments, environments, domains, crons,
+    /// env_vars, services, etc.) goes with the row through ON DELETE CASCADE,
+    /// which locks those rows in cascade order. Work still finishing on the
+    /// project (a deployment completing, a request being logged) can hold one
+    /// of them while it waits for the project row, and PostgreSQL then aborts
+    /// one side with a deadlock. The aborted attempt rolls back entirely, so
+    /// it is retried as a whole; once the attempts are spent the caller gets
+    /// [`ProjectError::DeleteContended`] naming the project, with nothing
+    /// removed.
+    ///
+    /// The high-volume telemetry tables hold no foreign key to the project,
+    /// so they are not part of this statement: their rows are purged in the
+    /// background, from the purge row committed in the same transaction, so
+    /// the project can't disappear without one.
+    async fn delete_project_rows(
+        &self,
+        project_id: i32,
+        project_name: &str,
+    ) -> Result<(), ProjectError> {
+        let retry = temps_core::retry::RetryConfig::new(DELETE_ATTEMPTS)
+            .with_base_delay(std::time::Duration::from_millis(200))
+            .with_max_delay(std::time::Duration::from_secs(2));
+        let mut attempts = 0;
+        retry
+            .retry_if(
+                || {
+                    attempts += 1;
+                    async move {
+                        let txn = self.db.begin().await?;
+                        let deleted = temps_entities::projects::Entity::delete_by_id(project_id)
+                            .exec(&txn)
+                            .await?;
+                        if deleted.rows_affected > 0 {
+                            super::data_purge::ProjectDataPurger::enqueue(
+                                &txn,
+                                project_id,
+                                project_name,
+                            )
+                            .await?;
+                        }
+                        txn.commit().await
+                    }
+                },
+                is_transaction_conflict,
+            )
+            .await
+            .map_err(|source| {
+                if is_transaction_conflict(&source) {
+                    ProjectError::DeleteContended {
+                        project_id,
+                        attempts,
+                        source,
+                    }
+                } else {
+                    ProjectError::from(source)
+                }
+            })
+    }
+}
+
+/// Attempts at the final row delete before giving up with
+/// [`ProjectError::DeleteContended`].
+const DELETE_ATTEMPTS: u32 = 4;
+
+/// Whether PostgreSQL aborted the transaction because it conflicted with a
+/// concurrent one (deadlock `40P01`, serialization failure `40001`): the whole
+/// transaction rolled back and can be run again.
+fn is_transaction_conflict(error: &sea_orm::DbErr) -> bool {
+    use sea_orm::{sqlx::Error as SqlxError, DbErr, RuntimeErr};
+    match error {
+        DbErr::Exec(RuntimeErr::SqlxError(SqlxError::Database(error)))
+        | DbErr::Query(RuntimeErr::SqlxError(SqlxError::Database(error))) => {
+            matches!(error.code().as_deref(), Some("40P01" | "40001"))
+        }
+        _ => false,
     }
 }

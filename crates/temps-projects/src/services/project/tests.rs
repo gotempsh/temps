@@ -8674,3 +8674,137 @@ async fn a_new_project_refuses_an_invalid_storage_alias_before_writing() {
         );
     }
 }
+
+/// Makes the next `failures` deletes of a project row fail with a real
+/// PostgreSQL deadlock error, as a delete aborted by a concurrent deployment
+/// would. A sequence counts the attempts because it is not rolled back with
+/// the aborted transaction.
+async fn fail_project_deletes_with_a_deadlock(db: &sea_orm::DatabaseConnection, failures: i64) {
+    db.execute_unprepared(&format!(
+        "CREATE SEQUENCE project_delete_attempts; \
+         CREATE FUNCTION fail_project_delete() RETURNS trigger AS $$ \
+         BEGIN \
+           IF nextval('project_delete_attempts') <= {failures} THEN \
+             RAISE EXCEPTION 'deadlock detected' USING ERRCODE = '40P01'; \
+           END IF; \
+           RETURN OLD; \
+         END $$ LANGUAGE plpgsql; \
+         CREATE TRIGGER fail_project_delete BEFORE DELETE ON projects \
+           FOR EACH ROW EXECUTE FUNCTION fail_project_delete();"
+    ))
+    .await
+    .unwrap();
+}
+
+async fn insert_project_to_delete(db: &sea_orm::DatabaseConnection, slug: &str) -> projects::Model {
+    temps_entities::projects::ActiveModel {
+        name: Set(format!("Delete {slug}")),
+        slug: Set(slug.to_string()),
+        repo_name: Set("repo".to_string()),
+        repo_owner: Set("owner".to_string()),
+        preset: Set(temps_entities::preset::Preset::NextJs),
+        main_branch: Set("main".to_string()),
+        directory: Set("/".to_string()),
+        ..Default::default()
+    }
+    .insert(db)
+    .await
+    .unwrap()
+}
+
+async fn purge_rows(db: &sea_orm::DatabaseConnection, project_id: i32) -> i64 {
+    db.query_one(Statement::from_sql_and_values(
+        sea_orm::DatabaseBackend::Postgres,
+        "SELECT count(*) AS count FROM project_data_purges WHERE project_id = $1",
+        [project_id.into()],
+    ))
+    .await
+    .unwrap()
+    .unwrap()
+    .try_get::<i64>("", "count")
+    .unwrap()
+}
+
+/// A project delete that meets a deadlock on its first attempt is retried in
+/// a fresh transaction and ends with the project fully gone, its background
+/// purge queued exactly once.
+#[tokio::test]
+async fn a_project_delete_that_meets_a_deadlock_is_retried_to_completion() {
+    let Ok(test_db) = TestDatabase::with_migrations().await else {
+        eprintln!("Test database unavailable, skipping");
+        return;
+    };
+    let db = test_db.db.clone();
+    let service = create_test_services(db.clone(), Arc::new(MockJobQueue::new())).await;
+    let project = insert_project_to_delete(db.as_ref(), "deadlocked-once").await;
+    fail_project_deletes_with_a_deadlock(db.as_ref(), 1).await;
+
+    service.begin_project_deletion(project.id).await.unwrap();
+    service
+        .delete_project(project.id, &project.name)
+        .await
+        .unwrap();
+
+    assert!(projects::Entity::find_by_id(project.id)
+        .one(db.as_ref())
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(purge_rows(db.as_ref(), project.id).await, 1);
+}
+
+/// When every attempt meets a deadlock, the delete gives up with a typed
+/// error naming the project, and nothing is removed: the project row is
+/// there and no purge was queued, so a later delete can finish it.
+#[tokio::test]
+async fn a_project_delete_that_keeps_meeting_deadlocks_removes_nothing_and_names_the_project() {
+    let Ok(test_db) = TestDatabase::with_migrations().await else {
+        eprintln!("Test database unavailable, skipping");
+        return;
+    };
+    let db = test_db.db.clone();
+    let service = create_test_services(db.clone(), Arc::new(MockJobQueue::new())).await;
+    let project = insert_project_to_delete(db.as_ref(), "deadlocked-always").await;
+    fail_project_deletes_with_a_deadlock(db.as_ref(), i64::from(i32::MAX)).await;
+
+    service.begin_project_deletion(project.id).await.unwrap();
+    let result = service.delete_project(project.id, &project.name).await;
+    match &result {
+        Err(ProjectError::DeleteContended {
+            project_id,
+            attempts,
+            ..
+        }) => {
+            assert_eq!(*project_id, project.id);
+            assert_eq!(*attempts, 4);
+        }
+        other => panic!("expected DeleteContended, got {other:?}"),
+    }
+    let message = result.unwrap_err().to_string();
+    assert!(
+        message.contains(&format!("Project {}", project.id)),
+        "{message}"
+    );
+
+    let kept = projects::Entity::find_by_id(project.id)
+        .one(db.as_ref())
+        .await
+        .unwrap()
+        .expect("every attempt rolled back, so the project row is still there");
+    assert!(kept.is_deleted, "the project stays fenced for a retry");
+    assert_eq!(purge_rows(db.as_ref(), project.id).await, 0);
+
+    // Once the conflict is gone, the same delete finishes it.
+    db.execute_unprepared("DROP TRIGGER fail_project_delete ON projects")
+        .await
+        .unwrap();
+    service
+        .delete_project(project.id, &project.name)
+        .await
+        .unwrap();
+    assert!(projects::Entity::find_by_id(project.id)
+        .one(db.as_ref())
+        .await
+        .unwrap()
+        .is_none());
+}
