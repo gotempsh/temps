@@ -617,7 +617,7 @@ Delete a service
 
 ## `drop <path>`
 
-Detect and deploy a local source directory or ZIP without Git (honours .gitignore and .tempsignore)
+Detect and deploy a local source directory or ZIP without Git (a directory honours .gitignore and .tempsignore; a ZIP is uploaded as it is)
 
 **Options:**
 

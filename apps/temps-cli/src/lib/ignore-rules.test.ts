@@ -43,6 +43,19 @@ describe('ignore rules', () => {
     expect(ignored('file[!0-9].txt', 'file7.txt')).toBe(false)
   })
 
+  test('bracket expressions take POSIX classes and a leading ]', () => {
+    expect(ignored('file[[:digit:]].txt', 'file7.txt')).toBe(true)
+    expect(ignored('file[[:digit:]].txt', 'filex.txt')).toBe(false)
+    expect(ignored('file[![:digit:]].txt', 'filex.txt')).toBe(true)
+    expect(ignored('file[^[:digit:]].txt', 'file7.txt')).toBe(false)
+    expect(ignored('[[:upper:]]*.md', 'README.md')).toBe(true)
+    expect(ignored('[[:upper:]]*.md', 'notes.md')).toBe(false)
+    expect(ignored('id[[:alpha:][:digit:]_].txt', 'id_.txt')).toBe(true)
+    expect(ignored('x[]a].txt', 'x].txt')).toBe(true)
+    expect(ignored('x[]a].txt', 'xb.txt')).toBe(false)
+    expect(ignored('file[0-9', 'file[0-9')).toBe(true)
+  })
+
   test('the last matching rule wins and ! re-includes', () => {
     expect(ignored('*.txt\n!keep.txt', 'keep.txt')).toBe(false)
     expect(ignored('*.txt\n!keep.txt', 'drop.txt')).toBe(true)

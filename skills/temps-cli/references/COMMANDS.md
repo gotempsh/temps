@@ -48,7 +48,7 @@ Use this index or search for a top-level command heading to load only the releva
 - [`context`](#context) - Manage CLI contexts (one set of credentials per Temps server)
 - [`configure`](#configure) - Configure CLI settings (AWS-style wizard)
 - [`projects`](#projects-alias-project-p) - Manage services: each one deployable app (the console calls these Services). To group services that ship together into a Project, as the console calls it, use `project-groups`.
-- [`drop`](#drop) - Detect and deploy a local source directory or ZIP without Git (honours .gitignore and .tempsignore)
+- [`drop`](#drop) - Detect and deploy a local source directory or ZIP without Git (a directory honours .gitignore and .tempsignore; a ZIP is uploaded as it is)
 - [`deploy`](#deploy) - Deploy a project from git
 - [`deploy:static`](#deploystatic-alias-deploy-static) - Deploy static files (tar.gz, zip, or directory)
 - [`deploy:image`](#deployimage-alias-deploy-image) - Deploy a pre-built Docker image
@@ -1030,7 +1030,7 @@ Upgrade project service template
 
 ## `drop`
 
-Detect and deploy a local source directory or ZIP without Git (honours .gitignore and .tempsignore)
+Detect and deploy a local source directory or ZIP without Git (a directory honours .gitignore and .tempsignore; a ZIP is uploaded as it is)
 
 **Usage:** `drop <path> [options]`
 

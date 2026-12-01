@@ -125,6 +125,15 @@ describe('drop archive preparation', () => {
     expect(skipped).toEqual(['.env', 'server.key'])
   })
 
+  test('refuses a name with a carriage return instead of letting zip split it', async () => {
+    const directory = await fixtureDirectory()
+    await writeFile(join(directory, 'index.html'), 'ok')
+    await writeFile(join(directory, '.env'), 'TOKEN=secret')
+    await writeFile(join(directory, 'index.html\r.env'), 'decoy')
+
+    await expect(zipDirectory(directory)).rejects.toThrow('line break')
+  })
+
   test('refuses a folder where everything is ignored', async () => {
     const directory = await fixtureDirectory()
     await writeFile(join(directory, '.gitignore'), '*\n')

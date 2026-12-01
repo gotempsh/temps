@@ -61,12 +61,10 @@ function globToRegexSource(glob: string): string {
       continue
     }
     if (char === '[') {
-      const close = glob.indexOf(']', i + 2)
-      if (close !== -1) {
-        let body = glob.slice(i + 1, close)
-        if (body.startsWith('!')) body = `^${body.slice(1)}`
-        out += `[${body.replace(/\\/g, '\\\\')}]`
-        i = close + 1
+      const bracket = bracketExpression(glob, i)
+      if (bracket) {
+        out += bracket.regex
+        i = bracket.end
         continue
       }
       out += '\\['
@@ -142,4 +140,63 @@ export function isIgnored(rules: IgnoreRule[], path: string, isDirectory: boolea
     }
   }
   return ignored
+}
+
+/** What each POSIX class git accepts inside a bracket matches, as regex class contents. */
+const POSIX_CLASSES: Record<string, string> = {
+  alnum: 'A-Za-z0-9',
+  alpha: 'A-Za-z',
+  blank: ' \\t',
+  cntrl: '\\x00-\\x1f\\x7f',
+  digit: '0-9',
+  graph: '\\x21-\\x7e',
+  lower: 'a-z',
+  print: '\\x20-\\x7e',
+  punct: '!-\\/:-@\\[-`{-~',
+  space: ' \\t\\n\\v\\f\\r',
+  upper: 'A-Z',
+  xdigit: '0-9A-Fa-f',
+}
+
+/**
+ * The bracket expression starting at `glob[start]` (`[`), as a regex class,
+ * and the index just after its closing `]`; `undefined` when it never
+ * closes. Handles negation (`!` or `^`), a `]` first in the set, ranges and
+ * POSIX classes such as `[:digit:]`, as git does.
+ */
+function bracketExpression(glob: string, start: number): { regex: string; end: number } | undefined {
+  let i = start + 1
+  let negated = false
+  if (glob.charAt(i) === '!' || glob.charAt(i) === '^') {
+    negated = true
+    i += 1
+  }
+  let body = ''
+  let first = true
+  while (i < glob.length) {
+    const char = glob.charAt(i)
+    if (char === ']' && !first) {
+      return { regex: `[${negated ? '^' : ''}${body}]`, end: i + 1 }
+    }
+    first = false
+    if (char === '[' && glob.charAt(i + 1) === ':') {
+      const close = glob.indexOf(':]', i + 2)
+      const name = close === -1 ? undefined : glob.slice(i + 2, close)
+      const members = name === undefined ? undefined : POSIX_CLASSES[name]
+      if (members !== undefined && close !== -1) {
+        body += members
+        i = close + 2
+        continue
+      }
+    }
+    if (char === '\\' && i + 1 < glob.length) {
+      body += `\\${glob.charAt(i + 1)}`
+      i += 2
+      continue
+    }
+    // Characters a regex class would read specially are taken literally.
+    body += char === '[' || char === ']' || char === '^' ? `\\${char}` : char
+    i += 1
+  }
+  return undefined
 }

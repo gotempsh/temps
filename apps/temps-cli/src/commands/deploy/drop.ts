@@ -118,7 +118,9 @@ export async function collectDropFiles(
         throw new Error(`Drop does not follow symbolic links: ${join(root, path)}`)
       } else if (isDirectory) {
         await walk(path, rules)
-      } else if (path.includes('\n')) {
+      } else if (/[\r\n]/.test(path)) {
+        // zip reads its file list one name per line and also splits on a
+        // carriage return, so such a name could smuggle in a file left out.
         throw new Error(`Drop cannot package a file whose name contains a line break: ${JSON.stringify(path)}`)
       } else {
         files.push(path)
