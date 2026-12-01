@@ -41,10 +41,12 @@
 //! published, which no successful start leaves behind: it is reconnected
 //! to the user-defined network it was created on if it lost it, then
 //! restarted so its ports are published. One that cannot be reconnected is
-//! left running. A failed repair of a running container makes the scan
-//! incomplete, so the next tick runs it again; being selected by its
-//! unpublished ports, a container whose reconnect worked but whose restart
-//! failed is picked up again.
+//! left running. A failed repair of a running container is retried by the
+//! scan itself with capped backoff until it succeeds, also while the
+//! control plane is unreachable and no further sync tick comes; being
+//! selected by its unpublished ports, a container whose reconnect worked
+//! but whose restart failed is picked up again. A stopped container that
+//! fails to start is reported once and left alone.
 //!
 //! A failed Docker listing is retried with capped backoff until Docker
 //! answers, inside the scan itself, so a Docker daemon that is slow to come
@@ -387,7 +389,7 @@ pub(crate) struct StartReport {
     pub started: Vec<String>,
     /// Containers that still failed to start, with Docker's error.
     pub failed: Vec<(String, String)>,
-    /// A running container's repair failed: the scan runs again.
+    /// A running container's repair failed: the pass is repeated.
     pub retry: bool,
 }
 
@@ -544,18 +546,17 @@ async fn start_once_docker_answers(
 /// One scan: start the stranded containers once Docker answers, then
 /// install the overlay routes of the containers it started. `routes` is
 /// `None` on a node that runs no overlay (a Mac worker): no sweep ever
-/// comes there, so the scan does not wait for one. Returns false when a
-/// running container's repair failed, so the next tick scans again.
+/// comes there, so the scan does not wait for one.
 pub(crate) async fn run_scan(
     engine: &dyn ContainerEngine,
     address: Ipv4Addr,
     retry: &RetryConfig,
     routes: Option<watch::Receiver<Option<RouteSweep>>>,
     route_wait: Duration,
-) -> bool {
-    let report = start_once_docker_answers(engine, address, retry).await;
+) {
+    let report = repair_until_done(engine, address, retry).await;
     if report.started.is_empty() && report.failed.is_empty() {
-        return true;
+        return;
     }
     info!(
         mesh_address = %address,
@@ -567,7 +568,41 @@ pub(crate) async fn run_scan(
     if let Some(routes) = routes.filter(|_| !report.started.is_empty()) {
         install_routes(engine, address, routes, route_wait).await;
     }
-    !report.retry
+}
+
+/// Repeat the pass while a running container's repair fails, with
+/// `retry`'s backoff: a running container without its mesh ports is
+/// unreachable, and nothing else repairs it. Returns every container
+/// started across the passes and the last pass's failures.
+async fn repair_until_done(
+    engine: &dyn ContainerEngine,
+    address: Ipv4Addr,
+    retry: &RetryConfig,
+) -> StartReport {
+    let mut started = Vec::new();
+    let mut failures: u32 = 0;
+    loop {
+        let report = start_once_docker_answers(engine, address, retry).await;
+        started.extend(report.started);
+        if !report.retry {
+            return StartReport {
+                started,
+                failed: report.failed,
+                retry: false,
+            };
+        }
+        let delay = retry.compute_delay(failures);
+        failures = failures.saturating_add(1);
+        warn!(
+            mesh_address = %address,
+            failed = report.failed.len(),
+            failed_attempts = failures,
+            retry_in_secs = delay.as_secs(),
+            "could not repair every running container Docker left without its WireGuard mesh \
+             ports; retrying"
+        );
+        tokio::time::sleep(delay).await;
+    }
 }
 
 /// Repeat the sync loop's route sweep for containers a scan started,
@@ -606,9 +641,8 @@ async fn install_routes(
 /// Connect to the local Docker daemon and run [`run_scan`]. Spawned by the
 /// network sync loop off its reconcile path once the mesh interface is up;
 /// its output is whether the address is covered (see [`StrandedScan`]):
-/// false when no Docker client could be built (a malformed `DOCKER_HOST`),
-/// which no retry inside the scan can fix, or when a running container's
-/// repair failed (see [`run_scan`]).
+/// false only when no Docker client could be built (a malformed
+/// `DOCKER_HOST`), which no retry inside the scan can fix.
 pub(crate) async fn start_containers_stranded_on_mesh(
     address: Ipv4Addr,
     routes: Option<watch::Receiver<Option<RouteSweep>>>,
@@ -627,7 +661,8 @@ pub(crate) async fn start_containers_stranded_on_mesh(
             return false;
         }
     };
-    run_scan(&docker, address, &listing_retry(), routes, ROUTE_SWEEP_WAIT).await
+    run_scan(&docker, address, &listing_retry(), routes, ROUTE_SWEEP_WAIT).await;
+    true
 }
 
 #[cfg(test)]
@@ -903,7 +938,10 @@ mod tests {
         failing_listings: AtomicU32,
         started: Mutex<Vec<String>>,
         restarted: Mutex<Vec<String>>,
-        failing_restart: Vec<String>,
+        /// How many restarts fail before one succeeds.
+        failing_restarts: AtomicU32,
+        /// Every start attempted, failed ones too.
+        start_attempts: AtomicU32,
         /// `(container, network)` per connect, in order.
         connected: Mutex<Vec<(String, String)>>,
         failing_connect: Vec<String>,
@@ -935,6 +973,7 @@ mod tests {
         }
 
         async fn start(&self, container_id: &str) -> Result<(), String> {
+            self.start_attempts.fetch_add(1, Ordering::SeqCst);
             if self.failing_start.iter().any(|id| id == container_id) {
                 return Err(format!("starting container {container_id}: {BIND_ERROR}"));
             }
@@ -946,7 +985,9 @@ mod tests {
         }
 
         async fn restart(&self, container_id: &str) -> Result<(), String> {
-            if self.failing_restart.iter().any(|id| id == container_id) {
+            let failing = self.failing_restarts.load(Ordering::SeqCst);
+            if failing > 0 {
+                self.failing_restarts.store(failing - 1, Ordering::SeqCst);
                 return Err(format!("restarting container {container_id}: timed out"));
             }
             self.restarted
@@ -1450,29 +1491,25 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn a_failed_repair_of_a_running_container_makes_the_scan_run_again() {
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_repair_of_a_running_container_is_retried_until_it_succeeds() {
         let engine = FakeEngine {
             containers: vec![running_detached("postgres")],
-            failing_restart: vec!["postgres".into()],
             ..FakeEngine::default()
         };
-        let (_tx, routes) = watch::channel(None);
+        engine.failing_restarts.store(2, Ordering::SeqCst);
 
-        let covered = run_scan(
-            &engine,
-            MESH,
-            &quick_retry(1),
-            Some(routes),
-            Duration::from_secs(1),
-        )
-        .await;
+        run_scan(&engine, MESH, &quick_retry(3), None, Duration::from_secs(1)).await;
 
-        assert!(!covered);
+        assert_eq!(
+            *engine.restarted.lock().expect("restarted lock"),
+            vec!["postgres".to_string()]
+        );
+        assert_eq!(engine.failing_restarts.load(Ordering::SeqCst), 0);
     }
 
-    #[tokio::test]
-    async fn a_stopped_container_that_fails_to_start_does_not_make_the_scan_run_again() {
+    #[tokio::test(start_paused = true)]
+    async fn a_stopped_container_that_fails_to_start_is_tried_once() {
         let engine = FakeEngine {
             containers: vec![inspect_json(
                 "app",
@@ -1484,18 +1521,16 @@ mod tests {
             failing_start: vec!["app".into()],
             ..FakeEngine::default()
         };
-        let (_tx, routes) = watch::channel(None);
 
-        let covered = run_scan(
-            &engine,
-            MESH,
-            &quick_retry(1),
-            Some(routes),
-            Duration::from_secs(1),
+        // Paused time: a retry loop would spin through its backoff to here.
+        tokio::time::timeout(
+            Duration::from_secs(3600),
+            run_scan(&engine, MESH, &quick_retry(1), None, Duration::from_secs(1)),
         )
-        .await;
+        .await
+        .expect("the scan ends");
 
         // Reported and left for `docker start`, as before: no retry storm.
-        assert!(covered);
+        assert_eq!(engine.start_attempts.load(Ordering::SeqCst), 1);
     }
 }

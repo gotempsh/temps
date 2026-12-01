@@ -1638,6 +1638,15 @@ async fn reconcile_mesh(
             // verifies relaying on the new one.
             state.configured = None;
             temps_network::mesh::forget_relay();
+            // Confirmed gone, it is lost: with nothing configured, the next
+            // unreachable poll would otherwise not know to rebuild it from
+            // the snapshot (a Mac worker reaches its control plane through
+            // it). Other peer errors leave it as it was.
+            if let Ok(Ok(None)) =
+                tokio::task::spawn_blocking(temps_wireguard::mesh::interface_state).await
+            {
+                state.lost = true;
+            }
             return Err(SyncError::Mesh(e.to_string()));
         }
     };
