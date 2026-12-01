@@ -3495,8 +3495,9 @@ async fn create_acme_txt_record(
 /// Whether a failed TXT create was refused before the provider wrote anything:
 /// the value is already published (it belongs to whoever published it), the
 /// record is owned by another instance, the zone or domain is not one the
-/// provider manages, or the request is invalid or unsupported. Any other
-/// failure may have been applied.
+/// provider manages, the credentials were rejected or not allowed to act, or
+/// the request is invalid or unsupported. Any other failure may have been
+/// applied.
 fn create_refused_before_writing(error: &temps_dns::errors::DnsError) -> bool {
     use temps_dns::errors::DnsError;
     matches!(
@@ -3506,6 +3507,8 @@ fn create_refused_before_writing(error: &temps_dns::errors::DnsError) -> bool {
             | DnsError::ZoneNotFound(_)
             | DnsError::DomainNotFound(_)
             | DnsError::DomainNotManaged(_)
+            | DnsError::PermissionDenied(_)
+            | DnsError::InvalidCredentials(_)
             | DnsError::Validation(_)
             | DnsError::NotSupported(_)
     )
@@ -4727,6 +4730,9 @@ mod tests {
             record_type: "TXT".to_string(),
             reason: "already published".to_string(),
         }));
+        assert!(create_refused_before_writing(&DnsError::PermissionDenied(
+            "zone lookup answered 403".to_string()
+        )));
         assert!(!create_refused_before_writing(&DnsError::ApiError(
             "gateway timeout".to_string()
         )));
