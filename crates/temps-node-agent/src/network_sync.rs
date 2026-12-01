@@ -682,16 +682,53 @@ async fn run(
     let mut applied_peer_subnets: Vec<Ipv4Net> = Vec::new();
 
     loop {
-        let (polled, offline) = match poll_once(&client, &url, &config.token).await {
+        let polled = poll_once(&client, &url, &config.token).await;
+        // A mesh interface that vanished under a running agent (a Mac
+        // worker's Docker VM restarted) is only checked for while the
+        // control plane is unreachable: reachable, the tick rebuilds it.
+        let mesh_lost = match &polled {
+            Err(e) if applied_once && e.control_plane_unreachable() => {
+                mesh_interface_lost(&mesh).await
+            }
+            _ => false,
+        };
+        let (polled, offline) = match polled {
             Ok(payload) => (Ok(payload), false),
-            Err(e) if !applied_once && !restore_attempted && e.control_plane_unreachable() => {
+            Err(e)
+                if restore_from_snapshot(
+                    e.control_plane_unreachable(),
+                    applied_once,
+                    restore_attempted,
+                    mesh_lost,
+                ) =>
+            {
                 restore_attempted = true;
+                if mesh_lost {
+                    // Rebuild it from the snapshot rather than trust the
+                    // settings applied to the interface that is gone, and
+                    // keep restoring until a tick reports it up: a failed
+                    // rebuild leaves `configured` empty, which the check
+                    // alone would read as a node without a mesh.
+                    mesh.configured = None;
+                    mesh.lost = true;
+                }
                 let path = snapshot_path.clone();
                 match tokio::task::spawn_blocking(move || load_snapshot(&path))
                     .await
                     .ok()
                     .flatten()
                 {
+                    Some(payload) if mesh_lost => {
+                        warn!(
+                            error = %e,
+                            interface = temps_network::mesh::MESH_INTERFACE,
+                            snapshot = %snapshot_path.display(),
+                            "the WireGuard mesh interface disappeared and the control plane is \
+                             unreachable; rebuilding the interface from the last applied network \
+                             snapshot"
+                        );
+                        (Ok(payload), true)
+                    }
                     Some(payload) => {
                         warn!(
                             error = %e,
@@ -799,6 +836,7 @@ async fn run(
                     .await
                     {
                         Ok(MeshTick::Ready { rebuilt, report }) => {
+                            mesh.lost = false;
                             publish_mesh_address(
                                 &mesh_address,
                                 mesh.configured.as_ref().map(|interface| interface.address),
@@ -812,7 +850,8 @@ async fn run(
                             if let Some(address) =
                                 mesh.configured.as_ref().map(|interface| interface.address)
                             {
-                                let routes = route_sweep_rx.clone();
+                                // No overlay, no route sweep to wait for.
+                                let routes = OVERLAY_SUPPORTED.then(|| route_sweep_rx.clone());
                                 stranded
                                     .on_mesh_ready(address, rebuilt, move |address| {
                                         tokio::spawn(
@@ -1307,6 +1346,48 @@ const MESH_REGISTERED_REPOLL: Duration = Duration::from_secs(1);
 /// through the mesh sidecar.
 const OVERLAY_SUPPORTED: bool = !cfg!(target_os = "macos");
 
+/// Whether a poll that failed falls back to the saved network snapshot: the
+/// control plane is unreachable, and either nothing was applied since start
+/// (tried once), or the mesh interface this agent configured is gone. A Mac
+/// worker reaches its control plane through that interface, so once its
+/// Docker VM restarts under a running agent no poll succeeds until the
+/// interface is rebuilt, and only the snapshot can rebuild it.
+fn restore_from_snapshot(
+    control_plane_unreachable: bool,
+    applied_once: bool,
+    restore_attempted: bool,
+    mesh_lost: bool,
+) -> bool {
+    control_plane_unreachable && ((!applied_once && !restore_attempted) || mesh_lost)
+}
+
+/// Whether the mesh interface this agent configured no longer exists, or
+/// was found gone and not rebuilt since. A failed check counts as present:
+/// only a confirmed absence rebuilds it.
+async fn mesh_interface_lost(mesh: &MeshState) -> bool {
+    if mesh.lost {
+        return true;
+    }
+    if mesh.configured.is_none() {
+        return false;
+    }
+    match tokio::task::spawn_blocking(temps_wireguard::mesh::interface_state).await {
+        Ok(Ok(state)) => state.is_none(),
+        Ok(Err(error)) => {
+            debug!(
+                error = %error,
+                interface = temps_network::mesh::MESH_INTERFACE,
+                "could not check whether the WireGuard mesh interface still exists"
+            );
+            false
+        }
+        Err(error) => {
+            debug!(error = %error, "the WireGuard mesh interface check panicked");
+            false
+        }
+    }
+}
+
 /// Local mesh state kept across ticks.
 #[derive(Default)]
 struct MeshState {
@@ -1324,6 +1405,10 @@ struct MeshState {
     /// could not be reconciled), whose retry finds the interface already
     /// in place and would otherwise report no rebuild.
     rebuild_pending: bool,
+    /// The interface disappeared and no tick has reported it up since:
+    /// set until a rebuild succeeds, so a failed one is retried from the
+    /// snapshot while the control plane stays unreachable.
+    lost: bool,
 }
 
 impl MeshState {
@@ -1553,6 +1638,15 @@ async fn reconcile_mesh(
             // verifies relaying on the new one.
             state.configured = None;
             temps_network::mesh::forget_relay();
+            // Confirmed gone, it is lost: with nothing configured, the next
+            // unreachable poll would otherwise not know to rebuild it from
+            // the snapshot (a Mac worker reaches its control plane through
+            // it). Other peer errors leave it as it was.
+            if let Ok(Ok(None)) =
+                tokio::task::spawn_blocking(temps_wireguard::mesh::interface_state).await
+            {
+                state.lost = true;
+            }
             return Err(SyncError::Mesh(e.to_string()));
         }
     };
@@ -2816,6 +2910,40 @@ impl SyncError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_snapshot_is_restored_once_at_startup_while_the_control_plane_is_unreachable() {
+        assert!(restore_from_snapshot(true, false, false, false));
+        // Tried once already, or something was applied since start.
+        assert!(!restore_from_snapshot(true, false, true, false));
+        assert!(!restore_from_snapshot(true, true, false, false));
+        // A reachable control plane is always polled instead.
+        assert!(!restore_from_snapshot(false, false, false, false));
+    }
+
+    #[test]
+    fn a_lost_mesh_interface_is_rebuilt_from_the_snapshot_whenever_the_control_plane_is_unreachable(
+    ) {
+        assert!(restore_from_snapshot(true, true, true, true));
+        assert!(restore_from_snapshot(true, true, false, true));
+        assert!(!restore_from_snapshot(false, true, true, true));
+    }
+
+    #[tokio::test]
+    async fn an_interface_never_configured_is_not_lost() {
+        assert!(!mesh_interface_lost(&MeshState::default()).await);
+    }
+
+    #[tokio::test]
+    async fn an_interface_whose_rebuild_failed_is_still_lost() {
+        // A failed rebuild leaves nothing configured; the loss must stand
+        // until a tick reports the interface up.
+        let mesh = MeshState {
+            lost: true,
+            ..MeshState::default()
+        };
+        assert!(mesh_interface_lost(&mesh).await);
+    }
 
     #[test]
     fn the_same_firewall_failure_on_a_replacement_bridge_is_reported_again() {

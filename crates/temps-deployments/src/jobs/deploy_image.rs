@@ -425,18 +425,25 @@ pub(crate) fn parse_memory_mb(s: &str) -> Option<u64> {
 /// Pure so the exact operator-facing message — which is the entire point of
 /// this code path — can be asserted in tests. Only ever called for a
 /// non-local assignment: a replica staying on the control plane reaches its
-/// linked services by container name and is unaffected.
+/// linked services by container name and is unaffected. Likewise a replica
+/// on worker `node_id` is unaffected by a blocked service that runs on that
+/// same worker.
 fn cross_node_unreachable_error(
     node_name: &str,
+    node_id: i32,
     blockers: &[crate::services::CrossNodeServiceBlocker],
 ) -> Option<WorkflowError> {
-    if blockers.is_empty() {
+    let blocking: Vec<_> = blockers
+        .iter()
+        .filter(|blocker| blocker.blocks_replica_on(node_id))
+        .collect();
+    if blocking.is_empty() {
         return None;
     }
     Some(WorkflowError::CrossNodeServiceUnreachable {
         node_name: node_name.to_string(),
-        blocker_count: blockers.len(),
-        details: blockers
+        blocker_count: blocking.len(),
+        details: blocking
             .iter()
             .map(|blocker| blocker.describe())
             .collect::<Vec<_>>()

@@ -41,6 +41,9 @@ import { toast } from 'sonner'
 import * as z from 'zod'
 
 import { handleServiceCreateError } from '@/lib/service-create-error'
+import { placementNodeId } from '@/lib/service-placement'
+import { ServicePlacementField } from './ServicePlacementField'
+import { useServicePlacement } from '@/hooks/useServicePlacement'
 
 import { advancedParamsHint } from '@/lib/service-link-copy'
 import {
@@ -199,6 +202,16 @@ export function CreateServiceForm({
   successMessage,
 }: CreateServiceFormProps) {
   const [isAdvancedOpen, setIsAdvancedOpen] = useState(false)
+  // Where the database runs. Without it a control plane that runs no
+  // workloads has nowhere to put it, and the create is rejected.
+  const {
+    placement,
+    workers,
+    workersLoad,
+    retryWorkers,
+    retryingWorkers,
+    choose,
+  } = useServicePlacement()
 
   // Fetch parameters for the selected service type
   const { data: parametersResponse, isLoading: isLoadingParameters } = useQuery(
@@ -402,11 +415,22 @@ export function CreateServiceForm({
       Object.assign(processedParameters, values.parameters)
     }
 
+    if (placement.value === null) {
+      // Never fall back to a machine other than the one chosen.
+      toast.error(
+        placement.chosenUnavailable
+          ? 'The machine you chose is no longer available. Choose another one.'
+          : 'Choose the machine that will run this database.'
+      )
+      return
+    }
+
     await createServiceMut.mutateAsync({
       body: {
         service_type: values.service_type as CreatableServiceTypeRoute,
         name: values.name,
         parameters: processedParameters,
+        node_id: placementNodeId(placement.value),
       },
     })
   }
@@ -508,6 +532,16 @@ export function CreateServiceForm({
             )
           })()}
 
+        <ServicePlacementField
+          placement={placement}
+          workers={workers}
+          workersLoad={workersLoad}
+          onRetryWorkers={retryWorkers}
+          retryingWorkers={retryingWorkers}
+          onChange={choose}
+          disabled={createServiceMut.isPending}
+        />
+
         <BackupWarning control={form.control} serviceType={serviceType} />
 
         <div className="flex justify-end space-x-2">
@@ -521,7 +555,11 @@ export function CreateServiceForm({
           </Button>
           <Button
             type="submit"
-            disabled={createServiceMut.isPending || !form.formState.isValid}
+            disabled={
+              createServiceMut.isPending ||
+              !form.formState.isValid ||
+              placement.value === null
+            }
           >
             {createServiceMut.isPending ? 'Creating...' : 'Create database'}
           </Button>

@@ -5,6 +5,7 @@ import { describe, expect, test } from 'bun:test'
 import { renderToStaticMarkup } from 'react-dom/server'
 import {
   CLOUDFLARE_API_TOKENS_URL,
+  CLOUDFLARE_DNS_TOKEN_TEMPLATE_URL,
   CLOUDFLARE_TOKEN_TEMPLATE_URL,
   CloudflareTokenChecklist,
   CloudflareTokenGuide,
@@ -45,22 +46,53 @@ describe('CloudflareTokenChecklist', () => {
   })
 })
 
+const templateKeys = (url: string) =>
+  JSON.parse(new URL(url).searchParams.get('permissionGroupKeys') ?? '[]')
+
 describe('token template link', () => {
-  test('fills in Zone Read and DNS Edit, the same link the server sends', () => {
+  test('fills in Zone Read, DNS Edit and Tunnel Edit, the same link the server sends', () => {
     expect(CLOUDFLARE_TOKEN_TEMPLATE_URL).toBe(
       'https://dash.cloudflare.com/profile/api-tokens?permissionGroupKeys=' +
         '%5B%7B%22key%22%3A%22zone%22%2C%22type%22%3A%22read%22%7D%2C%7B%22key%22%3A%22dns%22%2C' +
-        '%22type%22%3A%22edit%22%7D%5D&accountId=*&zoneId=all&name=Temps'
+        '%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22argotunnel%22%2C%22type%22%3A%22edit%22' +
+        '%7D%5D&accountId=*&zoneId=all&name=Temps'
     )
-    const keys = JSON.parse(
-      new URL(CLOUDFLARE_TOKEN_TEMPLATE_URL).searchParams.get(
-        'permissionGroupKeys'
-      ) ?? '[]'
-    )
-    expect(keys).toEqual([
+    expect(templateKeys(CLOUDFLARE_TOKEN_TEMPLATE_URL)).toEqual([
+      { key: 'zone', type: 'read' },
+      { key: 'dns', type: 'edit' },
+      { key: 'argotunnel', type: 'edit' },
+    ])
+  })
+
+  test('the DNS-only link leaves the tunnel permission out', () => {
+    expect(templateKeys(CLOUDFLARE_DNS_TOKEN_TEMPLATE_URL)).toEqual([
       { key: 'zone', type: 'read' },
       { key: 'dns', type: 'edit' },
     ])
+  })
+})
+
+describe('CloudflareTokenGuide', () => {
+  test('its first link opens the filled-in token form, not a blank page', () => {
+    const html = renderToStaticMarkup(
+      <CloudflareTokenGuide tunnel="required" />
+    )
+    const hrefs = [...html.matchAll(/href="([^"]*)"/g)].map((m) =>
+      m[1].split('&amp;').join('&')
+    )
+    expect(hrefs[0]).toBe(CLOUDFLARE_TOKEN_TEMPLATE_URL)
+    expect(html).toContain('already filled in')
+  })
+
+  test('without a tunnel it opens the DNS-only form', () => {
+    const html = renderToStaticMarkup(
+      <CloudflareTokenGuide tunnel="optional" />
+    )
+    const hrefs = [...html.matchAll(/href="([^"]*)"/g)].map((m) =>
+      m[1].split('&amp;').join('&')
+    )
+    expect(hrefs[0]).toBe(CLOUDFLARE_DNS_TOKEN_TEMPLATE_URL)
+    expect(html).toContain('except the tunnel one')
   })
 })
 

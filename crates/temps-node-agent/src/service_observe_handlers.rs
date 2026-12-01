@@ -201,8 +201,11 @@ pub async fn wal_health(
         return docker_missing("probe the WAL of", &service_name);
     };
     // Where this node publishes service ports, from its own configuration.
-    let published_address =
-        crate::service_handlers::published_probe_address(&state.host_bind_address());
+    let published_address = crate::service_handlers::service_connect_address(
+        &state,
+        crate::service_handlers::service_port(&request.service_config.parameters),
+    )
+    .await;
     match state
         .service_runtime
         .probe_postgres_wal(

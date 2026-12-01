@@ -974,10 +974,26 @@ fn address_field(suggested: Option<&str>) -> SetupField {
     }
 }
 
-/// The Cloudflare token template link (ADR 064 D8): Zone · Zone · Read and
-/// Zone · DNS · Edit filled in. Cloudflare documents no template key for
-/// Account · Cloudflare Tunnel · Edit, so the user adds that one by hand.
+/// The Cloudflare token template link for a tunnel (ADR 064 D8): Zone · Zone ·
+/// Read, Zone · DNS · Edit and Account · Cloudflare Tunnel · Edit filled in.
+/// `argotunnel` is the dashboard's key for the tunnel permission; Cloudflare's
+/// template docs don't list it, and the dashboard drops a key it doesn't know,
+/// so if it ever stops matching the form still opens with the two Zone
+/// permissions and the guide's checklist shows the missing one.
 pub fn cloudflare_token_url() -> String {
+    // [{"key":"zone","type":"read"},{"key":"dns","type":"edit"},
+    //  {"key":"argotunnel","type":"edit"}], URL-encoded.
+    "https://dash.cloudflare.com/profile/api-tokens?permissionGroupKeys=\
+     %5B%7B%22key%22%3A%22zone%22%2C%22type%22%3A%22read%22%7D%2C%7B%22key%22%3A%22dns%22%2C\
+     %22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22argotunnel%22%2C%22type%22%3A%22edit%22\
+     %7D%5D&accountId=*&zoneId=all&name=Temps"
+        .to_string()
+}
+
+/// The Cloudflare token template link for DNS only: Zone · Zone · Read and
+/// Zone · DNS · Edit, without the tunnel permission a DNS-only token
+/// doesn't need.
+pub fn cloudflare_dns_token_url() -> String {
     // [{"key":"zone","type":"read"},{"key":"dns","type":"edit"}], URL-encoded.
     "https://dash.cloudflare.com/profile/api-tokens?permissionGroupKeys=\
      %5B%7B%22key%22%3A%22zone%22%2C%22type%22%3A%22read%22%7D%2C%7B%22key%22%3A%22dns%22%2C\
@@ -990,9 +1006,9 @@ fn token_field() -> SetupField {
         key: FIELD_TOKEN.to_string(),
         label: "Cloudflare API token".to_string(),
         help: Some(format!(
-            "Create one at {} with Zone · Zone · Read and Zone · DNS · Edit filled in; add \
-             Account · Cloudflare Tunnel · Edit yourself, and limit Zone Resources to this \
-             address's zone only. For HTTPS only on standard ports, also add {} and {} \
+            "Create one at {} with Zone · Zone · Read, Zone · DNS · Edit and Account · \
+             Cloudflare Tunnel · Edit filled in; limit Account Resources to the account that \
+             holds this address and Zone Resources to its zone only. For HTTPS only on standard ports, also add {} and {} \
              (optional: without them the address is still published). Temps checks it before \
              creating anything and stores it encrypted.",
             cloudflare_token_url(),
@@ -4120,22 +4136,26 @@ mod tests {
             unique_tunnel_name("example.com", &["example-com".into()]),
             "example-com-2"
         );
-        let url = cloudflare_token_url();
-        assert!(url.contains("accountId=*&zoneId=all&name=Temps"));
-        let encoded = url
-            .split_once("permissionGroupKeys=")
-            .and_then(|(_, rest)| rest.split_once('&'))
-            .map(|(keys, _)| keys)
-            .expect("keys");
-        assert_eq!(
-            encoded
+        let decoded_keys = |url: String| {
+            assert!(url.contains("accountId=*&zoneId=all&name=Temps"));
+            url.split_once("permissionGroupKeys=")
+                .and_then(|(_, rest)| rest.split_once('&'))
+                .map(|(keys, _)| keys)
+                .expect("keys")
                 .replace("%5B", "[")
                 .replace("%5D", "]")
                 .replace("%7B", "{")
                 .replace("%7D", "}")
                 .replace("%22", "\"")
                 .replace("%3A", ":")
-                .replace("%2C", ","),
+                .replace("%2C", ",")
+        };
+        assert_eq!(
+            decoded_keys(cloudflare_token_url()),
+            r#"[{"key":"zone","type":"read"},{"key":"dns","type":"edit"},{"key":"argotunnel","type":"edit"}]"#
+        );
+        assert_eq!(
+            decoded_keys(cloudflare_dns_token_url()),
             r#"[{"key":"zone","type":"read"},{"key":"dns","type":"edit"}]"#
         );
     }

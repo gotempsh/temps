@@ -1817,7 +1817,8 @@ pub async fn runtime_env(
 
     // Service ports are published on this node's bind address only, so the
     // admin connection goes there, as the health probe's does.
-    let published_address = published_probe_address(&state.host_bind_address());
+    let published_address =
+        service_connect_address(&state, service_port(&request.service_config.parameters)).await;
 
     match state
         .service_runtime
@@ -1884,7 +1885,8 @@ pub async fn runtime_env_preview(
         )
         .into_response();
     };
-    let published_address = published_probe_address(&state.host_bind_address());
+    let published_address =
+        service_connect_address(&state, service_port(&request.service_config.parameters)).await;
     match state
         .service_runtime
         .preview_runtime_environment(
@@ -2023,7 +2025,8 @@ pub async fn health_probe(
     // This node publishes managed-service ports on its bind address only
     // (never on all interfaces), so the probe has to connect there rather than
     // to the loopback host the service was created with.
-    let published_address = published_probe_address(&state.host_bind_address());
+    let published_address =
+        service_connect_address(&state, service_port(&request.service_config.parameters)).await;
 
     match state
         .service_runtime
@@ -2046,6 +2049,60 @@ pub async fn health_probe(
 /// The provider validates the caller-supplied host before substituting it.
 pub(crate) fn published_probe_address(bind_address: &str) -> Option<std::net::IpAddr> {
     bind_address.trim().parse().ok()
+}
+
+/// The published port stored in a service's parameters, a number or numeric
+/// text as the providers accept it.
+pub(crate) fn service_port(parameters: &serde_json::Value) -> Option<u16> {
+    match parameters.get("port")? {
+        serde_json::Value::Number(number) => number.as_u64()?.try_into().ok(),
+        serde_json::Value::String(text) => text.trim().parse().ok(),
+        _ => None,
+    }
+    .filter(|port: &u16| *port > 0)
+}
+
+/// The address an external-service operation on this node connects to the
+/// service's published `port` through: the node's published address, which
+/// the provider substitutes for the service's stored loopback host.
+///
+/// A Mac worker publishes on its mesh address inside the Docker app's VM,
+/// which macOS cannot reach, so there the port is relayed from macOS
+/// loopback through the mesh sidecar instead, and `None` keeps the
+/// operation on the stored loopback host (see
+/// [`crate::mac_worker::LoopbackRelays`]).
+pub(crate) async fn service_connect_address(
+    state: &AgentState,
+    port: Option<u16>,
+) -> Option<std::net::IpAddr> {
+    let published = published_probe_address(&state.host_bind_address());
+    relay_or_published(crate::mac_worker::loopback_relays(), published, port).await
+}
+
+async fn relay_or_published(
+    relays: Option<&crate::mac_worker::LoopbackRelays>,
+    published: Option<std::net::IpAddr>,
+    port: Option<u16>,
+) -> Option<std::net::IpAddr> {
+    let (Some(relays), Some(address), Some(port)) = (relays, published, port) else {
+        return published;
+    };
+    if address.is_loopback() || address.is_unspecified() {
+        return published;
+    }
+    match relays
+        .ensure(std::net::SocketAddr::new(address, port))
+        .await
+    {
+        Ok(()) => None,
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "Connecting to the service's published address directly instead"
+            );
+            published
+        }
+    }
 }
 
 /// List all service containers on this node.
@@ -3209,6 +3266,71 @@ mod health_probe_target_tests {
         assert!(
             matches!(result, Err(ServiceHealthProbeError::Configuration(_))),
             "expected the unreachable daemon to fail the container lookup, got {result:?}"
+        );
+    }
+
+    #[test]
+    fn service_port_reads_numbers_and_numeric_text() {
+        use super::service_port;
+        assert_eq!(service_port(&serde_json::json!({"port": 6115})), Some(6115));
+        assert_eq!(
+            service_port(&serde_json::json!({"port": " 6115 "})),
+            Some(6115)
+        );
+        assert_eq!(service_port(&serde_json::json!({"port": 0})), None);
+        assert_eq!(service_port(&serde_json::json!({"port": 70000})), None);
+        assert_eq!(service_port(&serde_json::json!({"port": "x"})), None);
+        assert_eq!(service_port(&serde_json::json!({})), None);
+    }
+
+    /// A Mac worker publishes on a mesh address macOS cannot reach: once the
+    /// port is relayed from loopback, the operation stays on the stored
+    /// loopback host (`None`) instead of being retargeted.
+    #[tokio::test]
+    async fn a_relayed_port_keeps_the_stored_loopback_host() {
+        use super::relay_or_published;
+        let relays = crate::mac_worker::LoopbackRelays::new(std::sync::Arc::new(
+            temps_runtime_health::TcpDialer,
+        ));
+        let port = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let published = published_probe_address("10.42.0.22");
+
+        assert_eq!(
+            relay_or_published(Some(&relays), published, Some(port)).await,
+            None
+        );
+        // Without a relay registry (any other worker), or without a port to
+        // relay, the published address is used as before.
+        assert_eq!(
+            relay_or_published(None, published, Some(port)).await,
+            published
+        );
+        assert_eq!(
+            relay_or_published(Some(&relays), published, None).await,
+            published
+        );
+    }
+
+    /// When the loopback port is taken on this Mac, the operation falls back
+    /// to the published address rather than reaching whatever holds it.
+    #[tokio::test]
+    async fn a_port_taken_on_this_mac_falls_back_to_the_published_address() {
+        use super::relay_or_published;
+        let relays = crate::mac_worker::LoopbackRelays::new(std::sync::Arc::new(
+            temps_runtime_health::TcpDialer,
+        ));
+        let taken = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = taken.local_addr().unwrap().port();
+        let published = published_probe_address("10.42.0.22");
+
+        assert_eq!(
+            relay_or_published(Some(&relays), published, Some(port)).await,
+            published
         );
     }
 }
