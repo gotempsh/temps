@@ -62,6 +62,12 @@ impl From<EmailError> for Problem {
                 .with_title("Sender Domain Not Authorized")
                 .with_detail(error.to_string()),
 
+            EmailError::DomainControlUnprovable { .. } => {
+                problemdetails::new(StatusCode::FORBIDDEN)
+                    .with_title("Sender Domain Needs An Administrator")
+                    .with_detail(error.to_string())
+            }
+
             EmailError::IdempotencyConflict { .. } => problemdetails::new(StatusCode::CONFLICT)
                 .with_title("Idempotency Key Conflict")
                 .with_detail(error.to_string()),

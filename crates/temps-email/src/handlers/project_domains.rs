@@ -160,7 +160,8 @@ pub async fn create_project_email_domain(
 ///
 /// Checks the domain's DNS records with its provider. A domain not granted to
 /// this project answers 404. A project-scoped API key may call this for its
-/// own project.
+/// own project. A domain on an SMTP relay, which cannot check DNS, answers
+/// 403: only an administrator verifies it, after confirming its owner.
 #[utoipa::path(
     tag = "Email Domains",
     post,
@@ -172,7 +173,7 @@ pub async fn create_project_email_domain(
     responses(
         (status = 200, description = "Domain verification result with DNS records", body = EmailDomainWithDnsResponse),
         (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Insufficient permissions, a credential scoped to another project, or a cross-origin browser request"),
+        (status = 403, description = "Insufficient permissions, a credential scoped to another project, a cross-origin browser request, or a domain whose provider cannot check that the project controls it (an SMTP relay)"),
         (status = 404, description = "Domain not granted to this project"),
         (status = 500, description = "Provider or database failure")
     ),
@@ -356,11 +357,13 @@ mod tests {
             .await
             .unwrap());
 
+        // An SMTP relay cannot prove the project controls the domain, so the
+        // project cannot verify it itself.
         let verified = app(state.clone(), project_key(project, None))
             .oneshot(verify(project, domain_id))
             .await
             .unwrap();
-        assert_eq!(verified.status(), StatusCode::OK);
+        assert_eq!(verified.status(), StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]
@@ -520,5 +523,193 @@ mod tests {
 
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
         assert!(state.domain_service.list().await.unwrap().is_empty());
+    }
+
+    fn admin_domains_app(state: Arc<AppState>, auth: AuthContext) -> Router {
+        let inject = middleware::from_fn(
+            move |mut req: Request<Body>, next: axum::middleware::Next| {
+                let auth = auth.clone();
+                async move {
+                    req.extensions_mut().insert(auth);
+                    req.extensions_mut().insert(test_request_metadata());
+                    next.run(req).await
+                }
+            },
+        );
+        super::super::domains::routes()
+            .layer(inject)
+            .with_state(state)
+    }
+
+    fn deployment_send(domain: &str) -> crate::services::SendEmailRequest {
+        crate::services::SendEmailRequest {
+            from: format!("app@{domain}"),
+            from_name: None,
+            to: vec!["someone@example.org".to_string()],
+            cc: None,
+            bcc: None,
+            reply_to: None,
+            subject: "Hello".to_string(),
+            html: None,
+            text: Some("Hello".to_string()),
+            headers: None,
+            tags: None,
+            track_opens: false,
+            track_clicks: false,
+        }
+    }
+
+    /// A domain a project key registers starts pending and sends nothing:
+    /// the project's deployment sends are captured. The project cannot verify
+    /// it on a provider that does not check DNS; once an administrator has,
+    /// the same send is no longer captured as unverified.
+    #[tokio::test]
+    async fn a_project_registered_domain_sends_nothing_until_verified() {
+        let Some((db, state)) = setup_test_env().await else {
+            return;
+        };
+        create_smtp_provider(&state).await;
+        let project = create_test_project(&db.db).await;
+        let key = app(state.clone(), project_key(project, None));
+
+        let registered = json_body(
+            key.clone()
+                .oneshot(register(project, "pending.example.test"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let domain_id = registered["domain"]["id"].as_i64().unwrap() as i32;
+        assert_eq!(registered["domain"]["status"], "pending");
+
+        let sent = state
+            .email_service
+            .send_for_project(
+                deployment_send("pending.example.test"),
+                project,
+                "send-1".into(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sent.status, "captured");
+        let stored = state.email_service.get(sent.id).await.unwrap();
+        assert!(
+            stored
+                .error_message
+                .as_deref()
+                .is_some_and(|message| message.contains("not verified")),
+            "{stored:?}"
+        );
+
+        let refused = key.oneshot(verify(project, domain_id)).await.unwrap();
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            state.domain_service.get(domain_id).await.unwrap().status,
+            "pending"
+        );
+    }
+
+    /// A name a project key registered, whoever owns it, blocks every other
+    /// registration of it, an administrator's included, until an
+    /// administrator deletes it with `DELETE /email-domains/{id}`. The name
+    /// is then free again.
+    #[tokio::test]
+    async fn an_administrator_removes_a_domain_a_project_registered() {
+        let Some((db, state)) = setup_test_env().await else {
+            return;
+        };
+        let provider_id = create_smtp_provider(&state).await;
+        let project = create_test_project(&db.db).await;
+        let other_project = create_test_project(&db.db).await;
+
+        let registered = json_body(
+            app(state.clone(), project_key(project, None))
+                .oneshot(register(project, "claimed.example.test"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let domain_id = registered["domain"]["id"].as_i64().unwrap() as i32;
+
+        let other = app(state.clone(), project_key(other_project, None))
+            .oneshot(register(other_project, "claimed.example.test"))
+            .await
+            .unwrap();
+        assert_eq!(other.status(), StatusCode::CONFLICT);
+        assert!(matches!(
+            state
+                .domain_service
+                .create(crate::services::CreateDomainRequest {
+                    provider_id,
+                    domain: "claimed.example.test".to_string(),
+                })
+                .await,
+            Err(crate::errors::EmailError::DomainAlreadyExists { .. })
+        ));
+
+        let deleted = admin_domains_app(
+            state.clone(),
+            AuthContext::new_api_key(test_user(), Some(Role::Admin), None, "admin".into(), 2),
+        )
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/email-domains/{domain_id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+        assert_eq!(grants_for(&db, project).await, 0);
+
+        let again = app(state.clone(), project_key(other_project, None))
+            .oneshot(register(other_project, "claimed.example.test"))
+            .await
+            .unwrap();
+        assert_eq!(again.status(), StatusCode::CREATED);
+    }
+
+    /// A project key still cannot grant an existing domain, to its own
+    /// project or any other: that stays an administrator's decision.
+    #[tokio::test]
+    async fn a_project_key_cannot_grant_an_existing_domain() {
+        let Some((db, state)) = setup_test_env().await else {
+            return;
+        };
+        let provider_id = create_smtp_provider(&state).await;
+        let project = create_test_project(&db.db).await;
+        let other_project = create_test_project(&db.db).await;
+        let shared = email_domains::ActiveModel {
+            provider_id: Set(provider_id),
+            domain: Set("shared.example.test".to_string()),
+            status: Set("verified".to_string()),
+            ..Default::default()
+        }
+        .insert(db.db.as_ref())
+        .await
+        .unwrap();
+
+        let key = project_key(project, None);
+        assert!(!key
+            .api_key_scope()
+            .is_some_and(|scope| scope.allows_path(&format!(
+                "/api/email-domains/{}/projects/{project}",
+                shared.id
+            ))));
+        for target in [project, other_project] {
+            let response = admin_domains_app(state.clone(), key.clone())
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(format!("/email-domains/{}/projects/{target}", shared.id))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "project {target}");
+            assert_eq!(grants_for(&db, target).await, 0);
+        }
     }
 }

@@ -32,6 +32,17 @@ impl std::fmt::Display for EmailProviderType {
 }
 
 impl EmailProviderType {
+    /// Whether verifying a domain with this provider proves that whoever
+    /// registered it controls the domain: the provider checks DNS records only
+    /// the domain's owner can publish. An SMTP relay has no such check, so
+    /// Temps reports its domains verified on trust.
+    pub fn verification_proves_domain_control(self) -> bool {
+        match self {
+            EmailProviderType::Ses | EmailProviderType::Scaleway => true,
+            EmailProviderType::Smtp => false,
+        }
+    }
+
     #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Result<Self, EmailError> {
         match s.to_lowercase().as_str() {

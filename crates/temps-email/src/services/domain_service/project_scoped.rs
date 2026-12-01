@@ -114,6 +114,12 @@ impl DomainService {
     ///
     /// A domain not granted to the project is reported as not found, so a
     /// project credential cannot probe which other domains exist.
+    ///
+    /// Only a provider whose verification checks DNS records proves the
+    /// project controls the domain. A domain on an SMTP relay, which Temps
+    /// would report verified on trust, is refused here and left pending until
+    /// an administrator verifies it, so a project cannot send as a domain it
+    /// merely named.
     pub async fn verify_for_project(
         &self,
         project_id: i32,
@@ -124,6 +130,17 @@ impl DomainService {
             .await?
         {
             return Err(EmailError::DomainNotFound(domain_id));
+        }
+        let domain = self.get(domain_id).await?;
+        let provider = self.provider_service.get(domain.provider_id).await?;
+        let provider_type = crate::providers::EmailProviderType::from_str(&provider.provider_type)?;
+        if !provider_type.verification_proves_domain_control() {
+            return Err(EmailError::DomainControlUnprovable {
+                domain_id,
+                domain: domain.domain,
+                project_id,
+                provider_type: provider_type.to_string(),
+            });
         }
         self.verify(domain_id).await
     }
@@ -371,10 +388,60 @@ mod tests {
             Err(EmailError::DomainNotFound(id)) if id == owned.domain.id
         ));
 
-        let verified = service
-            .verify_for_project(other_project, owned.domain.id)
+        // The owning project reaches the provider check, which an SMTP relay
+        // cannot pass: see the test below.
+        assert!(matches!(
+            service
+                .verify_for_project(other_project, owned.domain.id)
+                .await,
+            Err(EmailError::DomainControlUnprovable { .. })
+        ));
+    }
+
+    /// An SMTP relay cannot check DNS, so a project cannot verify a domain on
+    /// one itself: it stays pending, and therefore sends nothing, until an
+    /// administrator verifies it.
+    #[tokio::test]
+    async fn a_project_cannot_self_verify_a_domain_on_an_smtp_relay() {
+        let Some((db, service, providers)) = setup().await else {
+            return;
+        };
+        let provider_id = create_smtp_provider(&providers).await;
+        let project = create_project(&db).await;
+        let owned = service
+            .create_for_project(project, Some(provider_id), "relay.example.test")
             .await
             .unwrap();
+        assert_eq!(owned.domain.status, "pending");
+
+        match service.verify_for_project(project, owned.domain.id).await {
+            Err(EmailError::DomainControlUnprovable {
+                domain_id,
+                project_id,
+                provider_type,
+                ..
+            }) => {
+                assert_eq!(domain_id, owned.domain.id);
+                assert_eq!(project_id, project);
+                assert_eq!(provider_type, "smtp");
+            }
+            other => panic!("expected DomainControlUnprovable, got {other:?}"),
+        }
+        assert_eq!(
+            service.get(owned.domain.id).await.unwrap().status,
+            "pending"
+        );
+
+        // An administrator's verification is unchanged.
+        let verified = service.verify(owned.domain.id).await.unwrap();
         assert_eq!(verified.domain.status, "verified");
+    }
+
+    #[test]
+    fn only_providers_that_check_dns_prove_domain_control() {
+        use crate::providers::EmailProviderType;
+        assert!(EmailProviderType::Ses.verification_proves_domain_control());
+        assert!(EmailProviderType::Scaleway.verification_proves_domain_control());
+        assert!(!EmailProviderType::Smtp.verification_proves_domain_control());
     }
 }
