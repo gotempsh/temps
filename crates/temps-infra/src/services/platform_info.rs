@@ -153,14 +153,7 @@ impl PlatformInfoService {
         let os_type = info.os_type.unwrap_or_else(|| "unknown".to_string());
         let architecture = info.architecture.unwrap_or_else(|| "unknown".to_string());
 
-        // Construct platform string in the format "os/arch"
-        let platform = format!("{}/{}", os_type.to_lowercase(), architecture.to_lowercase());
-
-        Ok(PlatformInfo {
-            os_type,
-            architecture,
-            platforms: vec![platform],
-        })
+        Ok(PlatformInfo::for_daemon(os_type, architecture))
     }
 
     pub async fn get_public_ip(&self) -> PublicIpInfo {
@@ -632,6 +625,14 @@ mod tests {
     // ------------------------------------------------------------------
     // get_platform_info — typed error for missing daemon
     // ------------------------------------------------------------------
+
+    #[test]
+    fn platform_info_carries_the_server_version() {
+        let info = PlatformInfo::for_daemon("Linux".into(), "x86_64".into());
+        assert_eq!(info.version, env!("CARGO_PKG_VERSION"));
+        assert!(!info.version.is_empty());
+        assert_eq!(info.platforms, vec!["linux/x86_64".to_string()]);
+    }
 
     #[tokio::test]
     async fn platform_info_without_a_daemon_returns_typed_error() {
