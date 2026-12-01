@@ -68,6 +68,10 @@ PG_PASSWORD=${PG_PASSWORD:-temps}
 DB_NAME=${DB_NAME:-temps_upgrade_${RUN_ID//-/_}}
 ROLLBACK_DB_NAME=${ROLLBACK_DB_NAME:-${DB_NAME}_rollback}
 WORK_DIR=${WORK_DIR:-$(mktemp -d)}
+# Absolute: a release without `temps migrate` is started from inside it, and a
+# relative path would then name a different data directory for that binary.
+mkdir -p "$WORK_DIR"
+WORK_DIR=$(cd "$WORK_DIR" && pwd)
 HTTP_PORT=${HTTP_PORT:-18690}
 CONSOLE_PORT=${CONSOLE_PORT:-18691}
 TLS_PORT=${TLS_PORT:-18693}
