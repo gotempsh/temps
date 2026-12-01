@@ -40,8 +40,10 @@ use serde::{Deserialize, Serialize};
 
 pub use temps_wireguard::vm::{DockerEndpoint, SIDECAR_CONTAINER};
 
+mod loopback_relay;
 mod probe_dialer;
-pub use probe_dialer::{probe_exec_args, SidecarProbeDialer};
+pub use loopback_relay::{LoopbackRelayError, LoopbackRelays};
+pub use probe_dialer::{probe_exec_args, relay_exec_args, SidecarProbeDialer};
 
 /// File in the agent data directory holding [`MacWorker`].
 pub const CONFIG_FILE: &str = "mac-worker.json";
@@ -384,6 +386,19 @@ pub fn probe_dialer() -> std::sync::Arc<dyn temps_runtime_health::ProbeDialer> {
         Some((_, endpoint)) => std::sync::Arc::new(SidecarProbeDialer::new(endpoint.clone())),
         None => std::sync::Arc::new(temps_runtime_health::TcpDialer),
     }
+}
+
+/// The loopback relays external-service operations connect through on a
+/// Mac worker (see [`LoopbackRelays`]); `None` anywhere else, where a
+/// service's published address is reachable directly.
+pub fn loopback_relays() -> Option<&'static LoopbackRelays> {
+    static RELAYS: std::sync::OnceLock<LoopbackRelays> = std::sync::OnceLock::new();
+    let (_, endpoint) = RUNNING.get()?;
+    Some(RELAYS.get_or_init(|| {
+        LoopbackRelays::new(std::sync::Arc::new(SidecarProbeDialer::for_relay(
+            endpoint.clone(),
+        )))
+    }))
 }
 
 /// What the heartbeat reports under `AGENT_HOST_KEY`: `None` unless this

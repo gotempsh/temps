@@ -98,6 +98,7 @@ import {
 import {
   getTemplateServiceRequirements,
   normalizeTemplateServiceType,
+  selectCreatedDatabase,
   toggleDatabaseSelection,
 } from '@/lib/template-service-requirements'
 import { useAllServices } from '@/hooks/useAllServices'
@@ -636,6 +637,25 @@ function SingleServiceTemplateConfigurator({
         return
       }
       form.setValue('storageServices', result.selectedServiceIds)
+    },
+    [form, availableServices]
+  )
+
+  // A database created from this form is linked, replacing the selected one
+  // of the same type (both would publish the same variables).
+  const linkCreatedDatabase = useCallback(
+    (service: ExternalServiceInfo) => {
+      const result = selectCreatedDatabase(
+        form.getValues('storageServices') || [],
+        service,
+        [...availableServices, service]
+      )
+      form.setValue('storageServices', result.selectedServiceIds)
+      if (result.replaced.length > 0) {
+        toast.info(
+          `${service.name} replaces ${result.replaced.map((s) => s.name).join(', ')}`
+        )
+      }
     },
     [form, availableServices]
   )
@@ -1503,7 +1523,7 @@ function SingleServiceTemplateConfigurator({
                   </DropdownMenuTrigger>
                   <DropdownMenuContent align="end" className="w-64">
                     {ADD_SERVICE_TYPES.map((type) => {
-                      const isTypeAlreadySelected = availableServices.some(
+                      const selectedOfType = availableServices.find(
                         (service) =>
                           watchedServices.includes(service.id) &&
                           normalizeTemplateServiceType(service.service_type) ===
@@ -1513,30 +1533,18 @@ function SingleServiceTemplateConfigurator({
                         <DropdownMenuItem
                           key={type.id}
                           onClick={() => {
-                            if (isTypeAlreadySelected) {
-                              toast.error(
-                                `A ${type.name} database is already selected`,
-                                {
-                                  description:
-                                    'Deselect it before creating another database of this type.',
-                                }
-                              )
-                              return
-                            }
                             setSelectedServiceType(type.id)
                             setIsCreateServiceDialogOpen(true)
                           }}
-                          className={cn(
-                            'flex items-center gap-3 py-2.5',
-                            isTypeAlreadySelected &&
-                              'cursor-not-allowed opacity-50'
-                          )}
+                          className="flex items-center gap-3 py-2.5"
                         >
                           <ServiceLogo service={type.id} className="h-6 w-6" />
-                          <div className="flex flex-col">
+                          <div className="flex min-w-0 flex-1 flex-col">
                             <span className="font-medium">{type.name}</span>
-                            <span className="text-xs text-muted-foreground">
-                              {type.description}
+                            <span className="text-xs text-muted-foreground [overflow-wrap:anywhere]">
+                              {selectedOfType
+                                ? `New one replaces ${selectedOfType.name}`
+                                : type.description}
                             </span>
                           </div>
                         </DropdownMenuItem>
@@ -2117,11 +2125,7 @@ function SingleServiceTemplateConfigurator({
             }
             return [...previousServices, service]
           })
-          const currentServices = form.getValues('storageServices') || []
-          form.setValue(
-            'storageServices',
-            Array.from(new Set([...currentServices, service.id]))
-          )
+          linkCreatedDatabase(service)
           void refetchServices()
         }}
       />

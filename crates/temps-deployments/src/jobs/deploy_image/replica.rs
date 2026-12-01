@@ -676,9 +676,18 @@ impl DeployImageJob {
             // not produce a resolvable name there is no working address at
             // all — and a container that boots and then fails to reach its
             // database forever is the exact silent failure this guards.
-            if let Some(error) =
-                cross_node_unreachable_error(node_name, &self.config.cross_node_service_blockers)
-            {
+            let unreachable = match assignment {
+                NodeAssignment::Remote {
+                    node_id: replica_node_id,
+                    ..
+                } => cross_node_unreachable_error(
+                    node_name,
+                    *replica_node_id,
+                    &self.config.cross_node_service_blockers,
+                ),
+                NodeAssignment::Local => None,
+            };
+            if let Some(error) = unreachable {
                 tracing::error!("{}", error);
                 self.log(context, format!("❌ {}", error)).await?;
                 return Err(error);
@@ -1963,6 +1972,7 @@ mod tests {
             .cross_node_service_blockers(vec![crate::services::CrossNodeServiceBlocker {
                 service_id: 3,
                 service_name: "db".to_string(),
+                node_id: None,
                 fqdn: None,
                 detail: "cluster DNS is disabled".to_string(),
                 remedy: "enable cluster DNS".to_string(),
@@ -1995,6 +2005,52 @@ mod tests {
         assert_nothing_created(&job, &deployer);
     }
 
+    /// A worker replica on the node that runs the blocked service shares its
+    /// app network, so the service's container name still resolves: the
+    /// guard must let it through with the remote env (which keeps that
+    /// name), instead of demanding an overlay DNS record it does not need.
+    #[tokio::test]
+    async fn a_replica_on_the_services_own_node_is_not_blocked() {
+        let deployer = Arc::new(ScriptedDeployer::default());
+        let mut remote = HashMap::new();
+        remote.insert(
+            "DATABASE_URL".to_string(),
+            "postgres://app:pw@postgres-db:5432/app".to_string(),
+        );
+        let job = builder()
+            .remote_environment_variables(Some(remote))
+            .cross_node_service_blockers(vec![crate::services::CrossNodeServiceBlocker {
+                service_id: 3,
+                service_name: "db".to_string(),
+                node_id: Some(9),
+                fqdn: None,
+                detail: "no internal DNS record".to_string(),
+                remedy: "restart the service".to_string(),
+                setup_path: "/storage/3".to_string(),
+            }])
+            .build(deployer.clone())
+            .unwrap();
+        let context = context_writing_to(&Arc::default());
+
+        // `remote_on` schedules on node 9, where the service runs. What
+        // happens after the container is created is not under test here.
+        let result = deploy(&job, &context, &deployer, &remote_on("10.0.0.9"), false).await;
+
+        assert!(
+            !matches!(
+                result,
+                Err(WorkflowError::CrossNodeServiceUnreachable { .. })
+            ),
+            "{result:?}"
+        );
+        let requests = deployer.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1, "the replica must have been created");
+        assert_eq!(
+            requests[0].environment_vars["DATABASE_URL"],
+            "postgres://app:pw@postgres-db:5432/app"
+        );
+    }
+
     #[tokio::test]
     async fn a_local_replica_ignores_cross_node_blockers_and_its_remote_env() {
         let deployer = Arc::new(ScriptedDeployer::default());
@@ -2002,6 +2058,7 @@ mod tests {
             .cross_node_service_blockers(vec![crate::services::CrossNodeServiceBlocker {
                 service_id: 3,
                 service_name: "db".to_string(),
+                node_id: None,
                 fqdn: None,
                 detail: "cluster DNS is disabled".to_string(),
                 remedy: "enable cluster DNS".to_string(),

@@ -69,3 +69,33 @@ export function placementNodeId(value: string | null): number | null {
   const id = Number(value)
   return Number.isInteger(id) ? id : null
 }
+
+/** Where the list of worker nodes the picker offers stands. */
+export type WorkerListLoad = 'pending' | 'error' | 'loaded'
+
+/**
+ * What the "Runs on" field shows.
+ *
+ * - `hidden`: the control plane is the only choice and a valid one.
+ * - `loading` / `load-error`: the workers are the only choice and their list
+ *   has not loaded (yet); never reported as "no machine" before it has.
+ * - `no-target`: the list loaded and nothing can run the service.
+ * - `picker`: there is something to choose, including when the machine the
+ *   user picked is gone and the control plane is all that is left.
+ */
+export type PlacementFieldView =
+  'hidden' | 'loading' | 'load-error' | 'no-target' | 'picker'
+
+export function placementFieldView(
+  placement: StandalonePlacement,
+  workerCount: number,
+  workers: WorkerListLoad
+): PlacementFieldView {
+  if (workerCount === 0 && !placement.offerControlPlane) {
+    if (workers === 'pending') return 'loading'
+    if (workers === 'error') return 'load-error'
+    return 'no-target'
+  }
+  if (workerCount === 0 && !placement.chosenUnavailable) return 'hidden'
+  return 'picker'
+}

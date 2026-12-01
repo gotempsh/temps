@@ -41,7 +41,13 @@ pub const MAX_DATA_OPERATIONS: usize = 2;
 /// Upper bound of one backup or restore; the control plane waits as long.
 pub const DATA_OPERATION_DEADLINE: Duration = Duration::from_secs(6 * 3600);
 
-pub(crate) static DATA_OPERATIONS: Semaphore = Semaphore::const_new(MAX_DATA_OPERATIONS);
+pub(crate) static DATA_OPERATIONS: Semaphore = Semaphore::const_new(DATA_OPERATION_SLOTS);
+
+/// The slots of [`DATA_OPERATIONS`]. Unit tests run as threads of one
+/// process and share it, so with the node's limit two handler tests running
+/// at once would refuse a third with 429; they get room for all of them.
+/// The limit itself is tested with a semaphore of its own (see `admit`).
+const DATA_OPERATION_SLOTS: usize = if cfg!(test) { 64 } else { MAX_DATA_OPERATIONS };
 
 /// A slot among the node's [`MAX_DATA_OPERATIONS`], or `None` when every
 /// slot is taken and the request is refused as [`busy`].
@@ -133,8 +139,11 @@ pub async fn data_backup(
         key = %request.key,
         "Backing up a service on this node"
     );
-    let published_address =
-        crate::service_handlers::published_probe_address(&state.host_bind_address());
+    let published_address = crate::service_handlers::service_connect_address(
+        &state,
+        crate::service_handlers::service_port(&request.service_config.parameters),
+    )
+    .await;
     match tokio::time::timeout(
         DATA_OPERATION_DEADLINE,
         state
@@ -192,8 +201,11 @@ pub async fn data_restore(
         operation_id = request.operation_id.as_deref().unwrap_or(""),
         "Restoring a service on this node in place"
     );
-    let published_address =
-        crate::service_handlers::published_probe_address(&state.host_bind_address());
+    let published_address = crate::service_handlers::service_connect_address(
+        &state,
+        crate::service_handlers::service_port(&request.service_config.parameters),
+    )
+    .await;
     let runtime = state.service_runtime.clone();
     let engine_docker = Arc::new(docker.clone());
     // The generic restores have no safe point: a mirror or a dump applies
@@ -300,8 +312,11 @@ pub async fn postgres_walg_backup(
         Some(temps_core::NETWORK_NAME.to_string()),
     );
     let after_create = overlay_hook(docker);
-    let published_address =
-        crate::service_handlers::published_probe_address(&state.host_bind_address());
+    let published_address = crate::service_handlers::service_connect_address(
+        &state,
+        crate::service_handlers::service_port(&request.service_config.parameters),
+    )
+    .await;
     let runtime = state.service_runtime.clone();
     let engine_docker = Arc::new(docker.clone());
     let outcome = match run_detached(permit, None, async move {
@@ -631,8 +646,11 @@ pub async fn postgres_walg_archive(
         Some(temps_core::NETWORK_NAME.to_string()),
     );
     let after_create = overlay_hook(docker);
-    let published_address =
-        crate::service_handlers::published_probe_address(&state.host_bind_address());
+    let published_address = crate::service_handlers::service_connect_address(
+        &state,
+        crate::service_handlers::service_port(&request.service_config.parameters),
+    )
+    .await;
     let runtime = state.service_runtime.clone();
     let engine_docker = Arc::new(docker.clone());
     let outcome = match run_detached(permit, None, async move {
@@ -714,8 +732,11 @@ pub async fn postgres_walg_credentials(
     let Some(docker) = state.docker.as_ref() else {
         return docker_missing("refresh the archiving credential of", &service);
     };
-    let published_address =
-        crate::service_handlers::published_probe_address(&state.host_bind_address());
+    let published_address = crate::service_handlers::service_connect_address(
+        &state,
+        crate::service_handlers::service_port(&request.service_config.parameters),
+    )
+    .await;
     // A file write, not a data operation: it takes no slot, so a node busy
     // with backups still keeps its archiving credential fresh.
     match state
@@ -801,8 +822,11 @@ pub async fn postgres_walg_restore(
         Some(temps_core::NETWORK_NAME.to_string()),
     );
     let after_create = overlay_hook(docker);
-    let published_address =
-        crate::service_handlers::published_probe_address(&state.host_bind_address());
+    let published_address = crate::service_handlers::service_connect_address(
+        &state,
+        crate::service_handlers::service_port(&request.service_config.parameters),
+    )
+    .await;
     let runtime = state.service_runtime.clone();
     let engine_docker = Arc::new(docker.clone());
     let writes = Arc::new(TargetWriteBoundary::new(service.clone()));
@@ -986,8 +1010,11 @@ pub async fn mongodb_backup(
         bucket = %request.destination.bucket,
         "Backing up a MongoDB service on this node with the control plane's engine"
     );
-    let published_address =
-        crate::service_handlers::published_probe_address(&state.host_bind_address());
+    let published_address = crate::service_handlers::service_connect_address(
+        &state,
+        crate::service_handlers::service_port(&request.service_config.parameters),
+    )
+    .await;
     let runtime = state.service_runtime.clone();
     let engine_docker = Arc::new(docker.clone());
     let outcome = match run_detached(permit, None, async move {
@@ -1075,8 +1102,11 @@ pub async fn mongodb_restore(
         location = %request.location,
         "Restoring a MongoDB service on this node with the control plane's restore"
     );
-    let published_address =
-        crate::service_handlers::published_probe_address(&state.host_bind_address());
+    let published_address = crate::service_handlers::service_connect_address(
+        &state,
+        crate::service_handlers::service_port(&request.service_config.parameters),
+    )
+    .await;
     let runtime = state.service_runtime.clone();
     let engine_docker = Arc::new(docker.clone());
     let writes = Arc::new(TargetWriteBoundary::new(service.clone()));

@@ -1994,6 +1994,31 @@ impl ReachabilityService {
                             "DNS provider {id} is not an active Cloudflare account."
                         )));
                     }
+                    // D8 for a saved token: a DNS-only one cannot create the
+                    // tunnel, and this option has no field for another, so
+                    // refuse before anything starts rather than fail at
+                    // Cloudflare halfway through the run.
+                    let provider = self
+                        .deps
+                        .dns_providers
+                        .get(id)
+                        .await
+                        .map_err(IngressError::from)?;
+                    let credentials = self
+                        .deps
+                        .dns_providers
+                        .cloudflare_credentials(&provider)
+                        .map_err(IngressError::from)?;
+                    let checked =
+                        check_token(&self.http, &credentials.api_token, Some(&zone)).await;
+                    if let Some(refusal) = checked.saved_token_tunnel_refusal(&provider.name) {
+                        info!(
+                            dns_provider_id = id,
+                            %zone,
+                            "refused a new tunnel: the saved Cloudflare token lacks the tunnel permission"
+                        );
+                        return Err(ReachabilityError::Validation(refusal));
+                    }
                     Some(id)
                 };
                 let domain = tunnel_domain_for(&address, &zone);

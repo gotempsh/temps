@@ -17,17 +17,41 @@ import { cn } from '@/lib/utils'
 export const CLOUDFLARE_API_TOKENS_URL =
   'https://dash.cloudflare.com/profile/api-tokens'
 
+const tokenTemplateUrl = (keys: { key: string; type: string }[]) =>
+  `${CLOUDFLARE_API_TOKENS_URL}?permissionGroupKeys=${encodeURIComponent(
+    JSON.stringify(keys)
+  )}&accountId=*&zoneId=all&name=Temps`
+
 /**
  * Cloudflare's "create token" form with Zone · Zone · Read and Zone · DNS ·
- * Edit already filled in (ADR 064 D8). Cloudflare documents no key for
- * Account · Cloudflare Tunnel · Edit, so that one is added by hand.
+ * Edit already filled in, for a token that only manages DNS.
  */
-export const CLOUDFLARE_TOKEN_TEMPLATE_URL = `${CLOUDFLARE_API_TOKENS_URL}?permissionGroupKeys=${encodeURIComponent(
-  JSON.stringify([
-    { key: 'zone', type: 'read' },
-    { key: 'dns', type: 'edit' },
-  ])
-)}&accountId=*&zoneId=all&name=Temps`
+export const CLOUDFLARE_DNS_TOKEN_TEMPLATE_URL = tokenTemplateUrl([
+  { key: 'zone', type: 'read' },
+  { key: 'dns', type: 'edit' },
+])
+
+/**
+ * Cloudflare's "create token" form with Zone · Zone · Read, Zone · DNS · Edit
+ * and Account · Cloudflare Tunnel · Edit already filled in (ADR 064 D8): the
+ * same link the server sends. `argotunnel` is the dashboard's key for the
+ * tunnel permission; Cloudflare drops a key it doesn't know, so if it ever
+ * stops matching the form still opens with the two Zone permissions.
+ */
+export const CLOUDFLARE_TOKEN_TEMPLATE_URL = tokenTemplateUrl([
+  { key: 'zone', type: 'read' },
+  { key: 'dns', type: 'edit' },
+  { key: 'argotunnel', type: 'edit' },
+])
+
+/** The token form for a token that does, or may not, manage tunnels. */
+export function cloudflareTokenTemplateUrl(
+  tunnel: 'required' | 'optional'
+): string {
+  return tunnel === 'required'
+    ? CLOUDFLARE_TOKEN_TEMPLATE_URL
+    : CLOUDFLARE_DNS_TOKEN_TEMPLATE_URL
+}
 
 /** The token's permissions, in Cloudflare's own words, and what each is for. */
 export const CLOUDFLARE_TOKEN_PERMISSIONS = [
@@ -108,7 +132,7 @@ export function CloudflareTokenChecklist({
       </div>
       <a
         className="inline-flex items-center gap-0.5 text-foreground underline"
-        href={CLOUDFLARE_TOKEN_TEMPLATE_URL}
+        href={cloudflareTokenTemplateUrl(tunnel)}
         target="_blank"
         rel="noreferrer"
       >
@@ -116,10 +140,9 @@ export function CloudflareTokenChecklist({
         <ExternalLink className="h-3 w-3" />
       </a>
       <p className="text-muted-foreground">
-        The link fills in both Zone permissions
         {tunnel === 'required'
-          ? '; add Account · Cloudflare Tunnel · Edit yourself.'
-          : '.'}
+          ? 'The link fills in all three permissions.'
+          : 'The link fills in both Zone permissions; add the tunnel permission only if workers take traffic through a Cloudflare Tunnel.'}
       </p>
     </div>
   )
@@ -259,26 +282,18 @@ export function CloudflareTokenGuide({
           Open{' '}
           <a
             className="inline-flex items-center gap-0.5 text-foreground underline"
-            href={CLOUDFLARE_API_TOKENS_URL}
+            href={cloudflareTokenTemplateUrl(tunnel)}
             target="_blank"
             rel="noreferrer"
           >
-            API tokens
-            <ExternalLink className="h-3 w-3" />
-          </a>{' '}
-          in Cloudflare, then <strong>Create Token</strong> →{' '}
-          <strong>Create Custom Token</strong>, or{' '}
-          <a
-            className="inline-flex items-center gap-0.5 text-foreground underline"
-            href={CLOUDFLARE_TOKEN_TEMPLATE_URL}
-            target="_blank"
-            rel="noreferrer"
-          >
-            start from the filled-in form
+            the token form in Cloudflare
             <ExternalLink className="h-3 w-3" />
           </a>
-          . Don&apos;t use the Global API Key: it can do anything on your
-          account.
+          . It opens with the permissions below already filled in
+          {tunnel === 'required'
+            ? '.'
+            : ', except the tunnel one: add it only if you need it.'}{' '}
+          Don&apos;t use the Global API Key: it can do anything on your account.
         </li>
         <li>
           Permissions:
@@ -300,11 +315,12 @@ export function CloudflareTokenGuide({
         </li>
         <li>
           <strong>Account Resources</strong>: Include → the one account that
-          holds your domain.
+          holds your domain. The form starts at &ldquo;All accounts&rdquo;:
+          change it.
         </li>
         <li>
           <strong>Zone Resources</strong>: Include → Specific zone → each domain
-          Temps manages. Not &ldquo;All zones&rdquo;.
+          Temps manages. The form starts at &ldquo;All zones&rdquo;: change it.
         </li>
         <li>
           Leave the expiry empty, or note it: when the token expires, Temps can
@@ -313,8 +329,17 @@ export function CloudflareTokenGuide({
         </li>
       </ol>
       <p className="text-xs text-muted-foreground">
-        An existing token can be edited in Cloudflare to add a permission or a
-        zone; it keeps its value, so Temps needs no change.
+        An existing token can be edited in{' '}
+        <a
+          className="underline"
+          href={CLOUDFLARE_API_TOKENS_URL}
+          target="_blank"
+          rel="noreferrer"
+        >
+          API tokens
+        </a>{' '}
+        to add a permission or a zone; it keeps its value, so Temps needs no
+        change.
       </p>
     </div>
   )

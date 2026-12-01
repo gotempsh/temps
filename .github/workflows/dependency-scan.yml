@@ -50,7 +50,7 @@ jobs:
   cargo-audit:
     name: Rust Dependency Audit (cargo-audit)
     env:
-      AUDIT_IGNORE: RUSTSEC-2025-0134,RUSTSEC-2023-0071,RUSTSEC-2024-0388,RUSTSEC-2026-0253,RUSTSEC-2024-0449,RUSTSEC-2025-0141,RUSTSEC-2026-0387,RUSTSEC-2026-0440,RUSTSEC-2026-0543,RUSTSEC-2026-0555
+      AUDIT_IGNORE: RUSTSEC-2025-0134,RUSTSEC-2023-0071,RUSTSEC-2024-0388,RUSTSEC-2026-0253,RUSTSEC-2024-0449,RUSTSEC-2025-0141,RUSTSEC-2026-0387,RUSTSEC-2026-0440,RUSTSEC-2026-0543,RUSTSEC-2026-0555,RUSTSEC-2026-0620
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -138,7 +138,7 @@ jobs:
       #   chrono-tz comes with it for timezone handling. Neither has a
       #   maintained drop-in replacement yet. Drop both once one exists.
       #
-      # The three below are vulnerability/unsoundness advisories (not "unmaintained"
+      # The four below are vulnerability/unsoundness advisories (not "unmaintained"
       # notices). A version bump here cannot clear any of them: either no fix is
       # released, or an upstream crate still requires the affected copy.
       # See also the RSA reachability analysis under Dependency Overrides in Cargo.toml.
@@ -187,6 +187,19 @@ jobs:
       #   Cargo.lock has 0.7.11 for the copy that russh/rsa pulls in. The 0.5.5
       #   copy is required by elliptic-curve 0.13 and aws-sigv4 1.5.1.
       #   Drop this entry once all consumers support the fixed series.
+      # - RUSTSEC-2026-0620 (curve25519-dalek: wrong scalar multiplication on
+      #   the AVX-512 backend; fixed in >= 5.1.0). Every other copy is 5.1.0.
+      #   The 4.1.3 copy comes from microsandbox (its `local` feature needs
+      #   `age`) -> age -> x25519-dalek 2; every released age (0.11.5, 0.12.1)
+      #   still requires curve25519-dalek ^4, which has no fixed release.
+      #   Upstream's advisory scopes 4.0.0-4.1.3 to builds with a *nightly*
+      #   rustc on an AVX-512 CPU: the crate's build script sets `cfg(nightly)`
+      #   only for nightly, and the AVX-512 backend is compiled only under it.
+      #   rust-toolchain.toml pins a stable release, so Temps binaries contain
+      #   the serial/AVX2 backends only. A temps-core guard test fails if the
+      #   toolchain stops being a stable release, if anything but age reaches
+      #   the 4.x copy, or if an affected 5.x copy returns. Drop this entry once
+      #   age moves to x25519-dalek 3 / curve25519-dalek 5.1.
       # Remove an entry once its upstream is fixed/replaced.
       # Install a checksum-verified release binary before audit-check runs.
       # audit-check otherwise compiles cargo-audit from a newly-resolved

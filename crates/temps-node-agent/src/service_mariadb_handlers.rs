@@ -44,6 +44,7 @@ async fn run_on_node<T, F, Fut>(
     state: &AgentState,
     operation: &'static str,
     service: &str,
+    port: Option<u16>,
     writes: Option<Arc<TargetWriteBoundary>>,
     engine: F,
 ) -> Result<T, Box<axum::response::Response>>
@@ -58,8 +59,7 @@ where
     let Some(docker) = state.docker.as_ref() else {
         return Err(Box::new(docker_missing(operation, service)));
     };
-    let published_address =
-        crate::service_handlers::published_probe_address(&state.host_bind_address());
+    let published_address = crate::service_handlers::service_connect_address(state, port).await;
     let future = engine(
         state.service_runtime.clone(),
         Arc::new(docker.clone()),
@@ -153,6 +153,7 @@ pub async fn mariadb_physical_backup(
         &state,
         "physical backup",
         &service,
+        crate::service_handlers::service_port(&request.service_config.parameters),
         None,
         move |runtime, docker, published| async move {
             let result = runtime
@@ -213,6 +214,7 @@ pub async fn mariadb_dump_backup(
         &state,
         "dump",
         &service,
+        crate::service_handlers::service_port(&request.service_config.parameters),
         None,
         move |runtime, docker, published| async move {
             let result = runtime
@@ -274,6 +276,7 @@ pub async fn mariadb_restore(
         &state,
         "restore",
         &service,
+        crate::service_handlers::service_port(&request.service_config.parameters),
         Some(writes),
         move |runtime, docker, published| {
             // Called once admitted: a restore named by its caller keeps its
@@ -352,6 +355,7 @@ pub async fn mariadb_binlog_archive(
         &state,
         "binary-log archiving",
         &service,
+        crate::service_handlers::service_port(&request.service_config.parameters),
         None,
         move |runtime, docker, published| async move {
             runtime

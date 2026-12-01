@@ -523,6 +523,135 @@ mod unmaintained_dependency_guard_tests {
         );
     }
 
+    const RUST_TOOLCHAIN: &str = include_str!("../../../rust-toolchain.toml");
+
+    /// Names of locked packages that depend on major version `major` of
+    /// `dependency`. Cargo writes `"name version"` for a dependency locked at
+    /// more than one version and a bare `"name"` when only one is locked.
+    fn dependents_of_major<'a>(lock: &'a str, dependency: &str, major: u64) -> Vec<&'a str> {
+        let only_one_locked = locked_versions(lock, dependency)
+            .iter()
+            .all(|(locked_major, _, _)| *locked_major == major);
+        let qualified = format!("{dependency} {major}.");
+        lock.split("[[package]]")
+            .skip(1)
+            .filter(|block| {
+                block.lines().map(str::trim).any(|line| {
+                    let Some(entry) = line
+                        .strip_prefix('"')
+                        .and_then(|l| l.trim_end_matches(',').strip_suffix('"'))
+                    else {
+                        return false;
+                    };
+                    entry.starts_with(&qualified) || (only_one_locked && entry == dependency)
+                })
+            })
+            .filter_map(|block| {
+                block.lines().map(str::trim).find_map(|line| {
+                    line.strip_prefix("name = \"")
+                        .and_then(|l| l.strip_suffix('"'))
+                })
+            })
+            .collect()
+    }
+
+    /// RUSTSEC-2026-0620: `curve25519-dalek` up to 5.0.0 can compute wrong
+    /// scalar multiplications on its AVX-512 backend; 5.1.0 fixes it. Every
+    /// released `age` (0.11 and 0.12), which the microsandbox SDK's `local`
+    /// feature needs, still requires `x25519-dalek 2` and so
+    /// `curve25519-dalek 4`, which has no fixed release. On 4.x the AVX-512
+    /// backend is only compiled under a nightly rustc (its build script sets
+    /// `cfg(nightly)`), so the exception in `dependency-scan.yml` holds only
+    /// while (a) the toolchain is a stable release, (b) the 4.x copy is
+    /// reached through `x25519-dalek` alone and `x25519-dalek 2` through
+    /// `age` alone, and (c) every other copy is 5.1.0 or later.
+    #[test]
+    fn curve25519_dalek_avx512_advisory_stays_unreachable() {
+        let channel = RUST_TOOLCHAIN
+            .lines()
+            .map(str::trim)
+            .find_map(|line| line.strip_prefix("channel"))
+            .map(|rest| rest.trim_start_matches([' ', '=']).trim().trim_matches('"'))
+            .expect("rust-toolchain.toml names a channel");
+        assert!(
+            channel.split('.').all(|part| part.parse::<u64>().is_ok()),
+            "rust-toolchain.toml pins channel {channel:?}; the RUSTSEC-2026-0620 exception \
+             relies on a stable release (curve25519-dalek 4.x compiles its affected AVX-512 \
+             backend only under nightly). Pin a stable version, or drop the exception by \
+             moving every curve25519-dalek copy to 5.1.0 or later."
+        );
+
+        let unexpected: Vec<_> = dependents_of_major(CARGO_LOCK, "curve25519-dalek", 4)
+            .into_iter()
+            .filter(|name| *name != "x25519-dalek")
+            .chain(
+                dependents_of_major(CARGO_LOCK, "x25519-dalek", 2)
+                    .into_iter()
+                    .filter(|name| *name != "age"),
+            )
+            .collect();
+        assert!(
+            unexpected.is_empty(),
+            "{unexpected:?} depend on curve25519-dalek 4 or x25519-dalek 2, which carry \
+             RUSTSEC-2026-0620. The dependency-scan.yml exception only covers the copy the \
+             microsandbox SDK reaches through age; use curve25519-dalek 5.1+ / x25519-dalek 3."
+        );
+
+        let affected: Vec<_> = locked_versions(CARGO_LOCK, "curve25519-dalek")
+            .into_iter()
+            .filter(|version| version.0 != 4 && *version < (5, 1, 0))
+            .collect();
+        assert!(
+            affected.is_empty(),
+            "Cargo.lock pins curve25519-dalek {affected:?}, affected by RUSTSEC-2026-0620 \
+             outside the 4.x exception; update it to 5.1.0 or later."
+        );
+    }
+
+    #[test]
+    fn dependents_of_major_tells_locked_versions_apart() {
+        let lock = r#"
+[[package]]
+name = "dep"
+version = "4.1.3"
+
+[[package]]
+name = "dep"
+version = "5.1.0"
+
+[[package]]
+name = "old-user"
+version = "1.0.0"
+dependencies = [
+ "dep 4.1.3",
+]
+
+[[package]]
+name = "new-user"
+version = "1.0.0"
+dependencies = [
+ "dep 5.1.0",
+]
+"#;
+        assert_eq!(dependents_of_major(lock, "dep", 4), vec!["old-user"]);
+        assert_eq!(dependents_of_major(lock, "dep", 5), vec!["new-user"]);
+
+        let single = r#"
+[[package]]
+name = "dep"
+version = "4.1.3"
+
+[[package]]
+name = "user"
+version = "1.0.0"
+dependencies = [
+ "dep",
+]
+"#;
+        assert_eq!(dependents_of_major(single, "dep", 4), vec!["user"]);
+        assert!(dependents_of_major(single, "dep", 5).is_empty());
+    }
+
     const DENY_TOML: &str = include_str!("../../../deny.toml");
     const DEPENDENCY_SCAN_WORKFLOW: &str =
         include_str!("../../../.github/workflows/dependency-scan.yml");

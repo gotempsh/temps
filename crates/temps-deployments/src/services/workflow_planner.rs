@@ -51,6 +51,13 @@ pub enum WorkflowPlanningError {
 pub struct CrossNodeServiceBlocker {
     pub service_id: i32,
     pub service_name: String,
+    /// Node the service container runs on; `None` = the control plane.
+    /// A replica scheduled on this same node reaches the service by its
+    /// container name on the node's app network, so the blocker does not
+    /// apply to it. Defaults to `None` for job configs written before this
+    /// field existed, which keeps their old behaviour (block every worker).
+    #[serde(default)]
+    pub node_id: Option<i32>,
     /// Name that would have to resolve. `None` when the service name yields
     /// no legal DNS label at all.
     pub fqdn: Option<String>,
@@ -70,11 +77,21 @@ impl CrossNodeServiceBlocker {
         Self {
             service_id: link.service_id,
             service_name: link.service_name.clone(),
+            node_id: link.node_id,
             fqdn: link.fqdn.clone(),
             detail: reason.detail(&link.service_name),
             remedy: reason.remedy().to_string(),
             setup_path: reason.setup_path(link.service_id),
         }
+    }
+
+    /// Whether a replica on worker node `replica_node_id` is cut off from
+    /// this service. Only a replica on another node is: on the service's own
+    /// node the replica shares the app network with the service container,
+    /// and its connection strings keep the container name, which resolves
+    /// there.
+    pub fn blocks_replica_on(&self, replica_node_id: i32) -> bool {
+        self.node_id != Some(replica_node_id)
     }
 
     /// Single-line, self-contained explanation for logs and job failures.
@@ -3185,6 +3202,37 @@ mod tests {
         assert!(described.contains("Cluster DNS is disabled"), "{described}");
         assert!(described.contains("Enable cluster DNS"), "{described}");
         assert_eq!(blocker.setup_path, "/settings/nodes#cluster-dns");
+    }
+
+    #[test]
+    fn a_blocker_records_the_node_the_service_runs_on() {
+        let mut on_worker = link(Some("orders-db.temps.local"), false);
+        on_worker.node_id = Some(3);
+        let blocker = CrossNodeServiceBlocker::new(
+            &on_worker,
+            temps_providers::CrossNodeBlockReason::DnsRecordMissing,
+        );
+
+        assert_eq!(blocker.node_id, Some(3));
+        assert!(!blocker.blocks_replica_on(3));
+        assert!(blocker.blocks_replica_on(4));
+    }
+
+    #[test]
+    fn a_blocker_from_an_older_job_config_blocks_every_worker() {
+        let value = serde_json::json!({
+            "service_id": 7,
+            "service_name": "orders-db",
+            "fqdn": null,
+            "detail": "d",
+            "remedy": "r",
+            "setup_path": "/storage/7"
+        });
+        let blocker: CrossNodeServiceBlocker =
+            serde_json::from_value(value).expect("old configs still parse");
+
+        assert_eq!(blocker.node_id, None);
+        assert!(blocker.blocks_replica_on(1));
     }
 
     #[test]
