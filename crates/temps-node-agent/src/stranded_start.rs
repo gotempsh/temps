@@ -37,10 +37,14 @@
 //! Docker can also run such a container anyway, detached and with only a
 //! loopback interface, and record no start error: after a Mac worker's VM
 //! restart both happen. A running container is repaired too when it keeps
-//! running by policy, publishes on the mesh address and is detached from
-//! the user-defined network it was created on, which no deployment ever
-//! does on purpose: it is reconnected while it runs, then restarted so its
-//! ports are published. One that cannot be reconnected is left running.
+//! running by policy and a port it binds on the mesh address is not
+//! published, which no successful start leaves behind: it is reconnected
+//! to the user-defined network it was created on if it lost it, then
+//! restarted so its ports are published. One that cannot be reconnected is
+//! left running. A failed repair of a running container makes the scan
+//! incomplete, so the next tick runs it again; being selected by its
+//! unpublished ports, a container whose reconnect worked but whose restart
+//! failed is picked up again.
 //!
 //! A failed Docker listing is retried with capped backoff until Docker
 //! answers, inside the scan itself, so a Docker daemon that is slow to come
@@ -89,7 +93,7 @@ pub(crate) struct StrandedContainer {
     /// The user-defined network the container was created on, when the
     /// failed start left it detached from that network.
     pub detached_from: Option<String>,
-    /// Docker runs it anyway, detached from `detached_from`: it is
+    /// Docker runs it anyway without its mesh ports published: it is
     /// restarted rather than started.
     pub running: bool,
 }
@@ -108,6 +112,35 @@ fn detached_network(inspect: &ContainerInspectResponse) -> Option<String> {
         .and_then(|settings| settings.networks.as_ref())
         .is_some_and(|networks| networks.contains_key(mode));
     (!attached).then(|| mode.to_string())
+}
+
+/// Whether a port `inspect` binds on `address` is not published: Docker ran
+/// the container without the binding it was created with.
+fn mesh_ports_unpublished(inspect: &ContainerInspectResponse, address: &str) -> bool {
+    let published = inspect
+        .network_settings
+        .as_ref()
+        .and_then(|settings| settings.ports.as_ref());
+    inspect
+        .host_config
+        .as_ref()
+        .and_then(|host_config| host_config.port_bindings.as_ref())
+        .into_iter()
+        .flatten()
+        .filter(|(_, bindings)| {
+            bindings
+                .iter()
+                .flatten()
+                .any(|binding| binding.host_ip.as_deref() == Some(address))
+        })
+        .any(|(port, _)| {
+            !published
+                .and_then(|ports| ports.get(port))
+                .into_iter()
+                .flatten()
+                .flatten()
+                .any(|binding| binding.host_ip.as_deref() == Some(address))
+        })
 }
 
 /// Decide from `docker inspect` whether a container is stranded by the
@@ -163,10 +196,10 @@ pub(crate) fn stranded_on(
     if !publishes_on_mesh {
         return None;
     }
-    let detached_from = detached_network(inspect);
-    if running && detached_from.is_none() {
+    if running && !mesh_ports_unpublished(inspect, &address) {
         return None;
     }
+    let detached_from = detached_network(inspect);
 
     let labels = inspect
         .config
@@ -354,6 +387,8 @@ pub(crate) struct StartReport {
     pub started: Vec<String>,
     /// Containers that still failed to start, with Docker's error.
     pub failed: Vec<(String, String)>,
+    /// A running container's repair failed: the scan runs again.
+    pub retry: bool,
 }
 
 /// Start every container stranded by the mesh address `address` not existing
@@ -396,6 +431,7 @@ pub(crate) async fn start_stranded_containers(
                 "could not reconnect a container to its network; leaving it as Docker left it \
                  rather than running it with no network"
             );
+            report.retry |= container.running;
             report
                 .failed
                 .push((container.container_name, error.clone()));
@@ -434,6 +470,7 @@ pub(crate) async fn start_stranded_containers(
                      WireGuard mesh address existed; start it with `docker start` once the \
                      cause is fixed"
                 );
+                report.retry |= container.running;
                 report.failed.push((container.container_name, error));
             }
         }
@@ -507,17 +544,18 @@ async fn start_once_docker_answers(
 /// One scan: start the stranded containers once Docker answers, then
 /// install the overlay routes of the containers it started. `routes` is
 /// `None` on a node that runs no overlay (a Mac worker): no sweep ever
-/// comes there, so the scan does not wait for one.
+/// comes there, so the scan does not wait for one. Returns false when a
+/// running container's repair failed, so the next tick scans again.
 pub(crate) async fn run_scan(
     engine: &dyn ContainerEngine,
     address: Ipv4Addr,
     retry: &RetryConfig,
     routes: Option<watch::Receiver<Option<RouteSweep>>>,
     route_wait: Duration,
-) {
+) -> bool {
     let report = start_once_docker_answers(engine, address, retry).await;
     if report.started.is_empty() && report.failed.is_empty() {
-        return;
+        return true;
     }
     info!(
         mesh_address = %address,
@@ -529,6 +567,7 @@ pub(crate) async fn run_scan(
     if let Some(routes) = routes.filter(|_| !report.started.is_empty()) {
         install_routes(engine, address, routes, route_wait).await;
     }
+    !report.retry
 }
 
 /// Repeat the sync loop's route sweep for containers a scan started,
@@ -567,8 +606,9 @@ async fn install_routes(
 /// Connect to the local Docker daemon and run [`run_scan`]. Spawned by the
 /// network sync loop off its reconcile path once the mesh interface is up;
 /// its output is whether the address is covered (see [`StrandedScan`]):
-/// false only when no Docker client could be built (a malformed
-/// `DOCKER_HOST`), which no retry inside the scan can fix.
+/// false when no Docker client could be built (a malformed `DOCKER_HOST`),
+/// which no retry inside the scan can fix, or when a running container's
+/// repair failed (see [`run_scan`]).
 pub(crate) async fn start_containers_stranded_on_mesh(
     address: Ipv4Addr,
     routes: Option<watch::Receiver<Option<RouteSweep>>>,
@@ -587,8 +627,7 @@ pub(crate) async fn start_containers_stranded_on_mesh(
             return false;
         }
     };
-    run_scan(&docker, address, &listing_retry(), routes, ROUTE_SWEEP_WAIT).await;
-    true
+    run_scan(&docker, address, &listing_retry(), routes, ROUTE_SWEEP_WAIT).await
 }
 
 #[cfg(test)]
@@ -621,6 +660,14 @@ mod tests {
                 "RestartPolicy": { "Name": restart_policy, "MaximumRetryCount": 0 },
                 "PortBindings": {
                     "80/tcp": [{ "HostIp": host_ip, "HostPort": "6263" }]
+                }
+            },
+            // A running container publishes what it binds.
+            "NetworkSettings": {
+                "Ports": if status == "running" {
+                    serde_json::json!({ "80/tcp": [{ "HostIp": host_ip, "HostPort": "6263" }] })
+                } else {
+                    serde_json::json!({})
                 }
             },
             "Config": {
@@ -856,6 +903,7 @@ mod tests {
         failing_listings: AtomicU32,
         started: Mutex<Vec<String>>,
         restarted: Mutex<Vec<String>>,
+        failing_restart: Vec<String>,
         /// `(container, network)` per connect, in order.
         connected: Mutex<Vec<(String, String)>>,
         failing_connect: Vec<String>,
@@ -898,6 +946,9 @@ mod tests {
         }
 
         async fn restart(&self, container_id: &str) -> Result<(), String> {
+            if self.failing_restart.iter().any(|id| id == container_id) {
+                return Err(format!("restarting container {container_id}: timed out"));
+            }
             self.restarted
                 .lock()
                 .expect("restarted lock")
@@ -1242,17 +1293,56 @@ mod tests {
         assert_eq!(stranded.detached_from.as_deref(), Some("temps-app-network"));
     }
 
-    #[test]
-    fn a_running_container_on_its_network_is_left_alone() {
-        let mut inspect = running_detached("app");
+    /// `running_detached` once reconnected: on its network again, its
+    /// ports published only if a restart followed.
+    fn running_attached(id: &str, published: bool) -> ContainerInspectResponse {
+        let mut inspect = running_detached(id);
+        let ports = published.then(|| {
+            HashMap::from([(
+                "80/tcp".to_string(),
+                Some(vec![bollard::models::PortBinding {
+                    host_ip: Some("10.201.0.8".into()),
+                    host_port: Some("6263".into()),
+                }]),
+            )])
+        });
         inspect.network_settings = Some(bollard::models::NetworkSettings {
             networks: Some(HashMap::from([(
                 "temps-app-network".to_string(),
                 bollard::models::EndpointSettings::default(),
             )])),
+            ports,
             ..Default::default()
         });
-        assert_eq!(stranded_on(&inspect, MESH), None);
+        inspect
+    }
+
+    #[test]
+    fn a_running_container_on_its_network_with_its_ports_published_is_left_alone() {
+        assert_eq!(stranded_on(&running_attached("app", true), MESH), None);
+    }
+
+    #[test]
+    fn a_running_container_on_its_network_without_its_ports_needs_only_a_restart() {
+        // Reconnected by an earlier scan whose restart failed.
+        let stranded = stranded_on(&running_attached("app", false), MESH).expect("stranded");
+        assert!(stranded.running);
+        assert_eq!(stranded.detached_from, None);
+    }
+
+    #[test]
+    fn a_port_published_only_on_another_address_does_not_count_for_the_mesh() {
+        let mut inspect = running_attached("app", true);
+        if let Some(ports) = inspect
+            .network_settings
+            .as_mut()
+            .and_then(|settings| settings.ports.as_mut())
+        {
+            for binding in ports.values_mut().flatten().flatten() {
+                binding.host_ip = Some("192.0.2.10".into());
+            }
+        }
+        assert!(stranded_on(&inspect, MESH).is_some());
     }
 
     #[test]
@@ -1339,5 +1429,73 @@ mod tests {
         assert_eq!(*engine.started.lock().expect("started lock"), vec!["app"]);
         assert!(engine.swept.lock().expect("swept lock").is_empty());
         assert!(started_at.elapsed() < Duration::from_secs(300));
+    }
+
+    #[tokio::test]
+    async fn a_reconnected_container_whose_restart_failed_is_restarted_by_the_next_scan() {
+        let engine = FakeEngine {
+            containers: vec![running_attached("postgres", false)],
+            ..FakeEngine::default()
+        };
+
+        let report = start_stranded_containers(&engine, MESH)
+            .await
+            .expect("report");
+
+        assert_eq!(report.started, vec!["postgres-name"]);
+        assert!(engine.connected.lock().expect("connected lock").is_empty());
+        assert_eq!(
+            *engine.restarted.lock().expect("restarted lock"),
+            vec!["postgres".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_repair_of_a_running_container_makes_the_scan_run_again() {
+        let engine = FakeEngine {
+            containers: vec![running_detached("postgres")],
+            failing_restart: vec!["postgres".into()],
+            ..FakeEngine::default()
+        };
+        let (_tx, routes) = watch::channel(None);
+
+        let covered = run_scan(
+            &engine,
+            MESH,
+            &quick_retry(1),
+            Some(routes),
+            Duration::from_secs(1),
+        )
+        .await;
+
+        assert!(!covered);
+    }
+
+    #[tokio::test]
+    async fn a_stopped_container_that_fails_to_start_does_not_make_the_scan_run_again() {
+        let engine = FakeEngine {
+            containers: vec![inspect_json(
+                "app",
+                "exited",
+                "always",
+                "10.201.0.8",
+                BIND_ERROR,
+            )],
+            failing_start: vec!["app".into()],
+            ..FakeEngine::default()
+        };
+        let (_tx, routes) = watch::channel(None);
+
+        let covered = run_scan(
+            &engine,
+            MESH,
+            &quick_retry(1),
+            Some(routes),
+            Duration::from_secs(1),
+        )
+        .await;
+
+        // Reported and left for `docker start`, as before: no retry storm.
+        assert!(covered);
     }
 }

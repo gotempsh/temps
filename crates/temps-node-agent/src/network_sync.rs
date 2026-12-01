@@ -705,8 +705,12 @@ async fn run(
                 restore_attempted = true;
                 if mesh_lost {
                     // Rebuild it from the snapshot rather than trust the
-                    // settings applied to the interface that is gone.
+                    // settings applied to the interface that is gone, and
+                    // keep restoring until a tick reports it up: a failed
+                    // rebuild leaves `configured` empty, which the check
+                    // alone would read as a node without a mesh.
                     mesh.configured = None;
+                    mesh.lost = true;
                 }
                 let path = snapshot_path.clone();
                 match tokio::task::spawn_blocking(move || load_snapshot(&path))
@@ -832,6 +836,7 @@ async fn run(
                     .await
                     {
                         Ok(MeshTick::Ready { rebuilt, report }) => {
+                            mesh.lost = false;
                             publish_mesh_address(
                                 &mesh_address,
                                 mesh.configured.as_ref().map(|interface| interface.address),
@@ -1356,9 +1361,13 @@ fn restore_from_snapshot(
     control_plane_unreachable && ((!applied_once && !restore_attempted) || mesh_lost)
 }
 
-/// Whether the mesh interface this agent configured no longer exists. A
-/// failed check counts as present: only a confirmed absence rebuilds it.
+/// Whether the mesh interface this agent configured no longer exists, or
+/// was found gone and not rebuilt since. A failed check counts as present:
+/// only a confirmed absence rebuilds it.
 async fn mesh_interface_lost(mesh: &MeshState) -> bool {
+    if mesh.lost {
+        return true;
+    }
     if mesh.configured.is_none() {
         return false;
     }
@@ -1396,6 +1405,10 @@ struct MeshState {
     /// could not be reconciled), whose retry finds the interface already
     /// in place and would otherwise report no rebuild.
     rebuild_pending: bool,
+    /// The interface disappeared and no tick has reported it up since:
+    /// set until a rebuild succeeds, so a failed one is retried from the
+    /// snapshot while the control plane stays unreachable.
+    lost: bool,
 }
 
 impl MeshState {
@@ -2910,6 +2923,17 @@ mod tests {
     #[tokio::test]
     async fn an_interface_never_configured_is_not_lost() {
         assert!(!mesh_interface_lost(&MeshState::default()).await);
+    }
+
+    #[tokio::test]
+    async fn an_interface_whose_rebuild_failed_is_still_lost() {
+        // A failed rebuild leaves nothing configured; the loss must stand
+        // until a tick reports the interface up.
+        let mesh = MeshState {
+            lost: true,
+            ..MeshState::default()
+        };
+        assert!(mesh_interface_lost(&mesh).await);
     }
 
     #[test]
