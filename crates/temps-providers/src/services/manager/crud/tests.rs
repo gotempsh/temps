@@ -2583,3 +2583,135 @@ fn a_numeric_port_on_update_is_stored_as_a_string() {
     strategy.merge_updates(&mut stored, updates).expect("merge");
     assert_eq!(stored["port"], JsonValue::from("6543"));
 }
+
+/// A service linked to its project is deleted in one call with its link:
+/// afterwards nothing is left, not the row, not the link, not the container.
+/// A link to a project the caller was not authorized for refuses the delete
+/// and changes nothing.
+#[cfg(feature = "docker-tests")]
+#[tokio::test]
+async fn delete_service_and_links_removes_the_link_the_row_and_the_container() {
+    use temps_entities::{preset::Preset, project_services, projects};
+
+    let (manager, test_db) = setup_test_manager_or_skip!();
+    let suffix = Utc::now().timestamp_millis();
+    let mut project_ids = Vec::new();
+    for name in ["owned", "other"] {
+        let project = projects::ActiveModel {
+            name: Set(format!("delete-with-links-{name}")),
+            preset: Set(Preset::Static),
+            slug: Set(format!("delete-with-links-{name}-{suffix}")),
+            directory: Set(".".to_string()),
+            main_branch: Set("main".to_string()),
+            repo_name: Set("test-repo".to_string()),
+            repo_owner: Set("test-owner".to_string()),
+            ..Default::default()
+        }
+        .insert(test_db.db.as_ref())
+        .await
+        .expect("insert project");
+        project_ids.push(project.id);
+    }
+    let (owned, other) = (project_ids[0], project_ids[1]);
+
+    let service_name = format!("test-redis-unlink-{suffix}");
+    let service = manager
+        .create_service(CreateExternalServiceRequest {
+            name: service_name.clone(),
+            service_type: ServiceType::Redis,
+            version: Some("7".to_string()),
+            parameters: HashMap::from([(
+                "port".to_string(),
+                JsonValue::String(get_unused_port().to_string()),
+            )]),
+            node_id: None,
+            topology: "standalone".to_string(),
+            members: Vec::new(),
+        })
+        .await
+        .expect("create Redis service");
+    let container_name = crate::externalsvc::redis::redis_container_name(&service_name);
+    let docker = Docker::connect_with_local_defaults().expect("docker client");
+
+    let result = async {
+        manager
+            .link_service_to_project(service.id, owned)
+            .await
+            .map_err(|e| format!("link owned project: {e}"))?;
+        manager
+            .link_service_to_project(service.id, other)
+            .await
+            .map_err(|e| format!("link other project: {e}"))?;
+
+        // Authorized for one of two linked projects: refused, nothing changed.
+        match manager.delete_service_and_links(service.id, &[owned]).await {
+            Err(ExternalServiceError::ServiceHasLinkedProjects {
+                project_count: 1, ..
+            }) => {}
+            other => {
+                return Err(format!(
+                    "expected a refusal naming 1 project, got {other:?}"
+                ))
+            }
+        }
+        let links = project_services::Entity::find()
+            .filter(project_services::Column::ServiceId.eq(service.id))
+            .count(test_db.db.as_ref())
+            .await
+            .map_err(|e| e.to_string())?;
+        if links != 2 {
+            return Err(format!(
+                "a refused delete must keep both links, found {links}"
+            ));
+        }
+        docker
+            .inspect_container(
+                &container_name,
+                None::<bollard::query_parameters::InspectContainerOptions>,
+            )
+            .await
+            .map_err(|e| format!("a refused delete must keep the container: {e}"))?;
+
+        manager
+            .delete_service_and_links(service.id, &[owned, other])
+            .await
+            .map_err(|e| format!("delete with links: {e}"))?;
+
+        if external_services::Entity::find_by_id(service.id)
+            .one(test_db.db.as_ref())
+            .await
+            .map_err(|e| e.to_string())?
+            .is_some()
+        {
+            return Err("the service row survived".to_string());
+        }
+        let links = project_services::Entity::find()
+            .filter(project_services::Column::ServiceId.eq(service.id))
+            .count(test_db.db.as_ref())
+            .await
+            .map_err(|e| e.to_string())?;
+        if links != 0 {
+            return Err(format!("{links} project link(s) survived"));
+        }
+        match docker
+            .inspect_container(
+                &container_name,
+                None::<bollard::query_parameters::InspectContainerOptions>,
+            )
+            .await
+        {
+            Err(bollard::errors::Error::DockerResponseServerError {
+                status_code: 404, ..
+            }) => Ok(()),
+            other => Err(format!("container {container_name} survived: {other:?}")),
+        }
+    }
+    .await;
+
+    if result.is_err() {
+        let _ = manager
+            .delete_service_and_links(service.id, &[owned, other])
+            .await;
+    }
+    result.expect("delete with links");
+}

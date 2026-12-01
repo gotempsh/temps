@@ -1035,6 +1035,47 @@ impl ExternalServiceManager {
     /// worker. An imported service is only forgotten; its container is the
     /// operator's.
     pub async fn delete_service(&self, service_id: i32) -> Result<(), ExternalServiceError> {
+        self.delete_service_inner(service_id, None).await
+    }
+
+    /// IDs of the projects `service_id` is linked to, for authorizing an
+    /// operation that affects every one of them.
+    pub async fn linked_project_ids(
+        &self,
+        service_id: i32,
+    ) -> Result<Vec<i32>, ExternalServiceError> {
+        Ok(project_services::Entity::find()
+            .filter(project_services::Column::ServiceId.eq(service_id))
+            .all(self.db.as_ref())
+            .await?
+            .into_iter()
+            .map(|link| link.project_id)
+            .collect())
+    }
+
+    /// Delete a service together with its project links: the links go in the
+    /// same transaction as the service row, so either both are removed or
+    /// neither is. Storage credentials minted for linked projects are revoked
+    /// first, exactly as an unlink does, and a failure there changes nothing.
+    ///
+    /// `authorized_project_ids` are the projects the caller was authorized to
+    /// unlink. A link to any other project (one added since the caller
+    /// checked) refuses the deletion with `ServiceHasLinkedProjects`, checked
+    /// again inside the transaction, so no link is removed unauthorized.
+    pub async fn delete_service_and_links(
+        &self,
+        service_id: i32,
+        authorized_project_ids: &[i32],
+    ) -> Result<(), ExternalServiceError> {
+        self.delete_service_inner(service_id, Some(authorized_project_ids.to_vec()))
+            .await
+    }
+
+    async fn delete_service_inner(
+        &self,
+        service_id: i32,
+        authorized_project_ids: Option<Vec<i32>>,
+    ) -> Result<(), ExternalServiceError> {
         // Get service to check if it exists
         let service = self.get_service(service_id).await?;
         self.ensure_unambiguous_service_name(&service).await?;
@@ -1051,11 +1092,32 @@ impl ExternalServiceManager {
             .all(self.db.as_ref())
             .await?;
 
-        if !linked_projects.is_empty() {
+        let unauthorized_links = linked_projects
+            .iter()
+            .filter(|link| {
+                !authorized_project_ids
+                    .as_ref()
+                    .is_some_and(|ids| ids.contains(&link.project_id))
+            })
+            .count();
+        if unauthorized_links > 0 {
             return Err(ExternalServiceError::ServiceHasLinkedProjects {
                 service_id,
-                project_count: linked_projects.len(),
+                project_count: unauthorized_links,
             });
+        }
+        // Credentials minted for a linked project must not outlive its link
+        // (see `unlink_service_from_project`): revoke them before anything is
+        // removed, and stop with nothing changed when one cannot be revoked.
+        for link in &linked_projects {
+            if let Err(error) = self.revoke_managed_s3_credentials(&service, link).await {
+                return Err(ExternalServiceError::InternalError {
+                    reason: format!(
+                        "Could not revoke the storage credentials of project {} on service {}, so nothing was deleted; make sure the service is running and reachable, then delete again: {}",
+                        link.project_id, service_id, error
+                    ),
+                });
+            }
         }
 
         // Load cluster members BEFORE deleting DB records (needed for container cleanup)
@@ -1092,6 +1154,21 @@ impl ExternalServiceManager {
                         .one(txn)
                         .await?
                         .ok_or(ExternalServiceError::ServiceNotFound { id: service_id })?;
+                    // Re-checked under the row lock: a link created after the
+                    // check above must not be removed without authorization.
+                    let mut late_links = project_services::Entity::find()
+                        .filter(project_services::Column::ServiceId.eq(service_id));
+                    if let Some(ids) = &authorized_project_ids {
+                        late_links = late_links
+                            .filter(project_services::Column::ProjectId.is_not_in(ids.clone()));
+                    }
+                    let late_links = late_links.count(txn).await?;
+                    if late_links > 0 {
+                        return Err(ExternalServiceError::ServiceHasLinkedProjects {
+                            service_id,
+                            project_count: usize::try_from(late_links).unwrap_or(usize::MAX),
+                        });
+                    }
                     if let Some(run) = temps_entities::restore_runs::Entity::find()
                         .filter(
                             temps_entities::restore_runs::Column::SourceServiceId.eq(service_id),
