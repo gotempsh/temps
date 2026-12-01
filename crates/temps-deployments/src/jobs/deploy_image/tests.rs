@@ -578,9 +578,11 @@ fn every_blocked_service_is_named_in_the_failure() {
 #[test]
 fn blockers_only_apply_to_replicas_on_other_nodes() {
     let on_node_4 = blocker(temps_providers::CrossNodeBlockReason::DnsRecordMissing);
-    assert!(cross_node_unreachable_error("worker-4", 4, &[on_node_4.clone()]).is_none());
+    assert!(
+        cross_node_unreachable_error("worker-4", 4, std::slice::from_ref(&on_node_4)).is_none()
+    );
 
-    let error = cross_node_unreachable_error("worker-5", 5, &[on_node_4.clone()])
+    let error = cross_node_unreachable_error("worker-5", 5, std::slice::from_ref(&on_node_4))
         .expect("a replica on another node is still cut off");
     assert!(error.to_string().contains("worker-5"), "{error}");
 
