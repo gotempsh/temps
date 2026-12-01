@@ -145,10 +145,7 @@ jobs:
       # - RUSTSEC-2023-0071 (rsa, Marvin Attack). Locked paths and how each
       #   uses RSA:
       #   rsa 0.9.10:
-      #   * jsonwebtoken 10 <- octocrab (temps-git, temps-deployments) and
-      #     jsonwebtoken 11 direct in temps-git: GitHub App JWT RS256
-      #     *signing* (temps-git github.rs, github_provider.rs,
-      #     git_provider_manager.rs).
+      #   * jsonwebtoken 10 <- octocrab (temps-git, temps-deployments).
       #   * direct in temps-dns (providers/gcp.rs sign_rs256): GCP Cloud DNS
       #     service-account JWT *signing*.
       #   * openidconnect <- temps-auth: OIDC id_token signature
@@ -162,11 +159,16 @@ jobs:
       #     public key -- encryption, never decryption.
       #   * dev-dependency only: temps-traefik-discovery (cert_validator.rs test
       #     module generates throwaway RSA keys) and the
-      #     examples/google-indexing-plugin test module (keygen); that
-      #     example also signs RS256 JWTs via jsonwebtoken 11.
-      #   rsa 0.10.0-rc.18: russh/ssh-key <- temps-nodes for SSH node
-      #   enrollment, where RSA is only used for host-key/user-key signatures
-      #   and verification -- no RSA decryption path exists in SSH2.
+      #     examples/google-indexing-plugin test module (keygen).
+      #   rsa 0.10.0:
+      #   * jsonwebtoken 12 direct in temps-git, temps-core, temps-ci-tokens
+      #     and examples/google-indexing-plugin: GitHub App and plugin RS256
+      #     JWT *signing* (temps-git github.rs, github_provider.rs,
+      #     git_provider_manager.rs) and RS256 JWT *verification*
+      #     (temps-core gate_access.rs, temps-ci-tokens ci_dispatch.rs).
+      #   * russh/ssh-key <- temps-nodes for SSH node enrollment, where RSA is
+      #     only used for host-key/user-key signatures and verification -- no
+      #     RSA decryption path exists in SSH2.
       #   Marvin Attack is a chosen-ciphertext *decryption* oracle attack;
       #   no workspace code calls RSA decryption (no Pkcs1v15Encrypt/Oaep
       #   decrypt on any input; every `.decrypt(` in the workspace is the
