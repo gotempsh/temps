@@ -939,11 +939,14 @@ impl Dns01Steps for LiveSteps<'_> {
         if self.this_order(order_url).await?.is_none() {
             return Err(self.replaced(order_url, "Let's Encrypt was asked to validate it"));
         }
+        // Bound to `order_url` again when the order is loaded to submit: a
+        // replacement saved in between must not be validated in its place.
         self.service
             .complete_challenge_with(
                 DomainLookup::Name(self.domain),
                 self.email,
                 self.automation.report_telemetry,
+                Some(order_url),
             )
             .await
             .map(|_| ())
@@ -974,6 +977,7 @@ impl Dns01Steps for LiveSteps<'_> {
                 return;
             }
         };
+        let domain_id = order.domain_id;
         match clean_up_dns01_challenge(
             self.domain,
             client,
@@ -995,16 +999,46 @@ impl Dns01Steps for LiveSteps<'_> {
                 self.provider.name,
                 errors.join("; ")
             ),
-            Ok(Dns01Cleanup::Manual(reason)) => warn!(
-                "The DNS-01 challenge records for {} at {} need removing by hand: {}",
-                self.domain, self.provider.name, reason
-            ),
+            Ok(Dns01Cleanup::Manual(reason)) => {
+                warn!(
+                    "The DNS-01 challenge records for {} at {} need removing by hand: {}",
+                    self.domain, self.provider.name, reason
+                );
+                // Nobody follows an unattended run: the renewal history is
+                // where the operator learns a TXT record may remain, whether
+                // the certificate was issued or not.
+                self.service
+                    .record_renewal_attempt(
+                        domain_id,
+                        DNS_AUTOMATION_STAGE,
+                        "dns-01",
+                        "manual",
+                        Some(manual_cleanup_message(&self.provider.name, &reason)),
+                        Some(MANUAL_DNS_CLEANUP_KIND.to_string()),
+                        false,
+                    )
+                    .await;
+            }
             Err(e) => warn!(
                 "Could not remove the DNS-01 challenge records for {}: {}",
                 self.domain, e
             ),
         }
     }
+}
+
+/// `error_type` of the renewal-history entry for records left to remove by
+/// hand.
+const MANUAL_DNS_CLEANUP_KIND: &str = "manual_dns_cleanup";
+
+/// Renewal-history message for DNS-01 records that provider `provider`
+/// cannot remove automatically, for `reason`.
+fn manual_cleanup_message(provider: &str, reason: &str) -> String {
+    format!(
+        "Manual DNS cleanup required: the DNS-01 challenge records at {provider} could not be \
+         removed automatically ({reason}). Remove them from the zone, then cancel the order to \
+         clear its retained cleanup receipt."
+    )
 }
 
 /// `text` with every ACME TXT value in `records` replaced: the values are

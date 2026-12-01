@@ -5,10 +5,12 @@
 //! bounded by a timeout, and a call that failed before the provider could
 //! apply it (rate limited, connection refused) is retried with backoff.
 //!
-//! A create that timed out is not retried: the provider may have created the
-//! record, and a second one would be a record the order's cleanup receipt
-//! does not name. Deletes, listings and updates are idempotent and are
-//! retried after a timeout too.
+//! A create that timed out or lost its connection is not retried: the
+//! provider may have created the record, and a second one would either be a
+//! record the order's cleanup receipt does not name or be refused as a
+//! duplicate, which reads as "never written" and drops the receipt entry of
+//! the one that was. Deletes, listings and updates are idempotent and are
+//! retried after a timeout or a lost connection too.
 
 use std::future::Future;
 use std::time::Duration;
@@ -40,11 +42,13 @@ impl std::fmt::Display for Attempt {
 }
 
 /// Whether a failed provider call may be sent again. `idempotent` calls can
-/// also be repeated after a timeout or a dropped response.
+/// also be repeated after a timeout or a dropped connection: a provider
+/// reports a request whose response was lost as `ConnectionFailed` too, so
+/// it may have been applied.
 fn is_transient(attempt: &Attempt, idempotent: bool) -> bool {
     match attempt {
-        Attempt::TimedOut => idempotent,
-        Attempt::Failed(DnsError::RateLimited(_) | DnsError::ConnectionFailed(_)) => true,
+        Attempt::TimedOut | Attempt::Failed(DnsError::ConnectionFailed(_)) => idempotent,
+        Attempt::Failed(DnsError::RateLimited(_)) => true,
         Attempt::Failed(DnsError::Request(error)) => {
             error.is_connect() || (idempotent && error.is_timeout())
         }
@@ -373,6 +377,20 @@ mod tests {
         assert!(message.contains("example-dns"), "{message}");
         assert!(message.contains("record creation"), "{message}");
         assert!(message.contains("example.com"), "{message}");
+    }
+
+    /// A lost connection may come after the provider applied the create; a
+    /// retry would then be refused as a duplicate and the record forgotten.
+    #[tokio::test]
+    async fn a_create_whose_connection_failed_is_not_repeated() {
+        let (provider, calls) = bounded(1, || {
+            Some(DnsError::ConnectionFailed("connection reset".into()))
+        });
+        assert!(matches!(
+            provider.create_record("example.com", txt()).await,
+            Err(DnsError::ConnectionFailed(_))
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

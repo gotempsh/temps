@@ -608,6 +608,20 @@ pub struct DnsServerResult {
     pub error: Option<String>,
 }
 
+impl DnsServerResult {
+    /// One log line for this answer. The values are ACME proofs of control,
+    /// so only how many there were is logged.
+    fn log_summary(&self) -> String {
+        format!(
+            "DNS server {} ({}): found={}, values_found={}",
+            self.server_name,
+            self.server_ip,
+            self.found,
+            self.values_found.len()
+        )
+    }
+}
+
 impl Default for DnsPropagationChecker {
     fn default() -> Self {
         Self::new()
@@ -674,10 +688,7 @@ impl DnsPropagationChecker {
                 servers_with_all_records += 1;
             }
 
-            debug!(
-                "DNS server {} ({}): found={}, values={:?}",
-                server.name, server.ip, result.found, result.values_found
-            );
+            debug!("{}", result.log_summary());
 
             server_results.push(result);
         }
@@ -846,5 +857,29 @@ impl DnsPropagationChecker {
             );
             tokio::time::sleep(poll_interval).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_propagation_log_line_never_carries_the_txt_values() {
+        let result = DnsServerResult {
+            server_name: "Google".to_string(),
+            server_ip: "8.8.8.8".to_string(),
+            found: true,
+            values_found: vec![
+                "proof-value-one-abcdefgh".to_string(),
+                "proof-value-two-ijklmnop".to_string(),
+            ],
+            error: None,
+        };
+        let line = result.log_summary();
+        assert!(!line.contains("proof-value"), "{line}");
+        assert!(line.contains("Google (8.8.8.8)"), "{line}");
+        assert!(line.contains("found=true"), "{line}");
+        assert!(line.contains("values_found=2"), "{line}");
     }
 }
