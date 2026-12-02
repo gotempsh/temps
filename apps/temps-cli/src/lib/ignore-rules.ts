@@ -161,8 +161,10 @@ const POSIX_CLASSES: Record<string, string> = {
 /**
  * The bracket expression starting at `glob[start]` (`[`), as a regex class,
  * and the index just after its closing `]`; `undefined` when it never
- * closes. Handles negation (`!` or `^`), a `]` first in the set, ranges and
- * POSIX classes such as `[:digit:]`, as git does.
+ * closes. Handles negation (`!` or `^`), a `]` first in the set, ranges,
+ * POSIX classes such as `[:digit:]` and a backslash-escaped character, which
+ * is taken literally, as git does. Like git, it never matches a `/`, negated
+ * or not: a separator only ever matches itself.
  */
 function bracketExpression(glob: string, start: number): { regex: string; end: number } | undefined {
   let i = start + 1
@@ -176,7 +178,7 @@ function bracketExpression(glob: string, start: number): { regex: string; end: n
   while (i < glob.length) {
     const char = glob.charAt(i)
     if (char === ']' && !first) {
-      return { regex: `[${negated ? '^' : ''}${body}]`, end: i + 1 }
+      return { regex: `(?!/)[${negated ? '^' : ''}${body}]`, end: i + 1 }
     }
     first = false
     if (char === '[' && glob.charAt(i + 1) === ':') {
@@ -190,7 +192,7 @@ function bracketExpression(glob: string, start: number): { regex: string; end: n
       }
     }
     if (char === '\\' && i + 1 < glob.length) {
-      body += `\\${glob.charAt(i + 1)}`
+      body += classLiteral(glob.charAt(i + 1))
       i += 2
       continue
     }
@@ -199,4 +201,9 @@ function bracketExpression(glob: string, start: number): { regex: string; end: n
     i += 1
   }
   return undefined
+}
+
+/** `char` as a literal inside a regex class, so `[\d]` means the letter d, not a digit. */
+function classLiteral(char: string): string {
+  return /[\\\]\[^-]/.test(char) ? `\\${char}` : char
 }

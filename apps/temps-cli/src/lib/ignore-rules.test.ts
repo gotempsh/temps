@@ -56,6 +56,22 @@ describe('ignore rules', () => {
     expect(ignored('file[0-9', 'file[0-9')).toBe(true)
   })
 
+  test('a bracket expression never matches a directory separator', () => {
+    expect(ignored('a[[:punct:]]b/c', 'a!b/c')).toBe(true)
+    expect(ignored('a[[:punct:]]b/c', 'a/b/c')).toBe(false)
+    expect(ignored('a[!x]b/c', 'a/b/c')).toBe(false)
+    expect(ignored('a[!x]b/c', 'ayb/c')).toBe(true)
+  })
+
+  test('an escaped character in a bracket expression is literal', () => {
+    expect(ignored('file[\\d].txt', 'filed.txt')).toBe(true)
+    expect(ignored('file[\\d].txt', 'file7.txt')).toBe(false)
+    expect(ignored('x[\\]].txt', 'x].txt')).toBe(true)
+    expect(ignored('x[a\\-c].txt', 'x-.txt')).toBe(true)
+    expect(ignored('x[a\\-c].txt', 'xb.txt')).toBe(false)
+    expect(ignored('file[0-9].txt', 'file7.txt')).toBe(true)
+  })
+
   test('the last matching rule wins and ! re-includes', () => {
     expect(ignored('*.txt\n!keep.txt', 'keep.txt')).toBe(false)
     expect(ignored('*.txt\n!keep.txt', 'drop.txt')).toBe(true)
