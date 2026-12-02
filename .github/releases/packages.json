@@ -98,6 +98,7 @@
       "skills/temps-cli/references/COMMANDS.md"
     ],
     "channel_pinned": [
+      "README*.md",
       "skills/**/*.md",
       "skills/**/*.json",
       "web/src/lib/ai-onboarding.ts"
