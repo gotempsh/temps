@@ -1247,6 +1247,73 @@ pub async fn spawn_tunnel_origin(
     shutdown: Arc<Notify>,
     headers: Arc<arc_swap::ArcSwap<TunnelOriginHeaders>>,
 ) -> std::io::Result<SocketAddr> {
+    spawn_tunnel_origin_with(address, store, shutdown, headers, OriginPeers::Loopback).await
+}
+
+/// Who a tunnel origin accepts connections from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OriginPeers {
+    /// Any loopback peer: on a host where only the node's own processes
+    /// reach its loopback.
+    #[default]
+    Loopback,
+    /// Only processes this process's `/proc` lists: a Mac worker's edge
+    /// container (ADR-123 §5), whose loopback the Docker app forwards to the
+    /// Mac and so to workloads. Linux only.
+    EdgeProcesses,
+}
+
+/// A listener that drops every connection [`OriginPeers::EdgeProcesses`]
+/// does not admit before it reaches the server.
+struct EdgeProcessListener {
+    inner: TcpListener,
+}
+
+impl axum::serve::Listener for EdgeProcessListener {
+    type Io = tokio::net::TcpStream;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            let (stream, peer) = axum::serve::Listener::accept(&mut self.inner).await;
+            let Ok(local) = stream.local_addr() else {
+                continue;
+            };
+            let admitted = tokio::task::spawn_blocking(move || {
+                crate::connectors::peer_process::opened_by_visible_process(local, peer)
+            })
+            .await;
+            match admitted {
+                Ok(Ok(true)) => return (stream, peer),
+                Ok(Ok(false)) => tracing::warn!(
+                    %peer,
+                    %local,
+                    "refused a tunnel origin connection from a process outside the edge; only \
+                     the edge's own connectors may connect"
+                ),
+                Ok(Err(error)) => tracing::warn!(
+                    %peer,
+                    %error,
+                    "refused a tunnel origin connection: its process could not be identified"
+                ),
+                Err(error) => tracing::warn!(%peer, %error, "tunnel origin peer check failed"),
+            }
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        self.inner.local_addr()
+    }
+}
+
+/// [`spawn_tunnel_origin`] admitting the connections `peers` allows.
+pub async fn spawn_tunnel_origin_with(
+    address: SocketAddr,
+    store: SharedRouteStore,
+    shutdown: Arc<Notify>,
+    headers: Arc<arc_swap::ArcSwap<TunnelOriginHeaders>>,
+    peers: OriginPeers,
+) -> std::io::Result<SocketAddr> {
     if !address.ip().is_loopback() {
         return Err(std::io::Error::other(
             "the tunnel origin listener binds loopback only",
@@ -1286,14 +1353,27 @@ pub async fn spawn_tunnel_origin(
         }),
     );
     tokio::spawn(async move {
-        let server = axum::serve(
-            listener,
-            app.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .with_graceful_shutdown(async move {
+        let service = app.into_make_service_with_connect_info::<SocketAddr>();
+        let stopped = async move {
             shutdown.notified().await;
-        });
-        if let Err(error) = server.await {
+        };
+        let served = match peers {
+            OriginPeers::Loopback => {
+                axum::serve(listener, service)
+                    .with_graceful_shutdown(stopped)
+                    .await
+            }
+            OriginPeers::EdgeProcesses => {
+                use axum::serve::ListenerExt;
+                // `tap_io` gives the wrapped listener the `ConnectInfo`
+                // the router reads.
+                let listener = EdgeProcessListener { inner: listener }.tap_io(|_| {});
+                axum::serve(listener, service)
+                    .with_graceful_shutdown(stopped)
+                    .await
+            }
+        };
+        if let Err(error) = served {
             error!(%error, "tunnel origin listener exited");
         }
     });

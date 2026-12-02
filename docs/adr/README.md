@@ -108,7 +108,7 @@ the number of the ADR they belong to; they do not take a number of their own.
 | [087](./087-autofix-incidents-in-workspaces.md) | Production crashes are fixed as incidents in a workspace | Proposed |  |
 | [088](./088-workers-join-with-no-public-address.md) | Workers Join With No Public Address | Proposed |  |
 | [089](./089-project-edge-rules.md) | Project Edge Rules — the Engine for the Request-Level Firewall | Accepted |  |
-| [090](./090-macos-workers.md) | macOS Workers | Accepted |  |
+| [090](./090-macos-workers.md) | macOS Workers | Accepted | amended by [123](./123-mac-worker-edge-runs-in-the-vm.md) |
 | [091](./091-change-worker-labels-after-join.md) | Changing a Worker's Labels After It Joined | Accepted |  |
 | [092](./092-plugin-ai-tools.md) | Plugin AI tools are marked API operations | Accepted |  |
 | [093](./093-managed-database-tls.md) | Server-Side TLS for Managed Databases | Proposed |  |
@@ -141,6 +141,7 @@ the number of the ADR they belong to; they do not take a number of their own.
 | [120](./120-plugin-tiers-permissions-builds-and-controls.md) | Plugin tiers, permissions, builds and controls | Proposed |  |
 | [121](./121-external-plugins-run-in-containers.md) | External plugins run in containers | Superseded | superseded in part by [122](./122-a-plugin-is-a-temps-service.md) |
 | [122](./122-a-plugin-is-a-temps-service.md) | A plugin is a Temps service | Proposed | supersedes in part [121](./121-external-plugins-run-in-containers.md) |
+| [123](./123-mac-worker-edge-runs-in-the-vm.md) | A Mac worker's edge runs in the Docker app's VM | Proposed | amends [090](./090-macos-workers.md) |
 
 ## Supporting documents
 
