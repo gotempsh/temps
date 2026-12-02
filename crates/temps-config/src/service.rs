@@ -180,6 +180,28 @@ pub fn preserve_provider_credential_proof(incoming: &mut AppSettings, current: &
     }
 }
 
+/// What Temps Cloud supplied is recorded by
+/// [`ConfigService::apply_cloud_external_url`] alone. A save whose snapshot
+/// predates that write still carries the marker of then: the `external_url` it
+/// read is the one Cloud replaced, so writing it back would undo Cloud's. Only
+/// a value that is neither unset nor that earlier one is the caller's choice.
+fn rebase_on_cloud_external_url(settings: &mut AppSettings, locked: &AppSettings) {
+    let read = std::mem::replace(
+        &mut settings.cloud.supplied_external_url,
+        locked.cloud.supplied_external_url.clone(),
+    );
+    if read == locked.cloud.supplied_external_url {
+        return;
+    }
+    let chosen = settings
+        .external_url
+        .as_deref()
+        .filter(|url| !url.trim().is_empty() && Some(*url) != read.as_deref());
+    if chosen.is_none() {
+        settings.external_url = locked.external_url.clone();
+    }
+}
+
 /// Rebase the geolocation section onto the row locked by the settings writer.
 ///
 /// Two fields classes are restored:
@@ -1000,6 +1022,8 @@ pub enum CloudExternalUrl {
     Unchanged,
     /// The operator set another one; it stands.
     OperatorChose,
+    /// A status page holds the hostname; nothing is written.
+    HostnameInUse { hostname: String },
 }
 
 /// What the analytics retention sweep needs from the settings row; see
@@ -2122,8 +2146,7 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
         // `update_managed_service_healthcheck_settings`, whose handler
         // validates and audits them.
         settings.managed_service_healthchecks = locked_settings.managed_service_healthchecks;
-        // What Temps Cloud supplied is recorded by `apply_cloud_external_url`.
-        settings.cloud.supplied_external_url = locked_settings.cloud.supplied_external_url.clone();
+        rebase_on_cloud_external_url(&mut settings, &locked_settings);
         // Shield's platform settings are owned by `update_shield_settings`
         // (`PUT /settings/shield`), which audits each change.
         settings.shield = locked_settings.shield.clone();
@@ -3108,6 +3131,19 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
         if current.as_deref() == Some(url) {
             transaction.rollback().await?;
             return Ok(CloudExternalUrl::Unchanged);
+        }
+        // The console host is nobody else's name. A status page claims its
+        // hostname under this lock and reads the committed settings after it.
+        if let Some(host) = url.strip_prefix("https://").filter(|_| self.is_postgres()) {
+            temps_entities::status_page_domains::lock_hostname_claim(&transaction, host).await?;
+            if temps_entities::status_page_domains::attached_hostname_conflict(&transaction, host)
+                .await?
+            {
+                transaction.rollback().await?;
+                return Ok(CloudExternalUrl::HostnameInUse {
+                    hostname: host.to_string(),
+                });
+            }
         }
         cloud.insert(
             "supplied_external_url".to_string(),
@@ -4326,11 +4362,15 @@ mod tests {
         row.data["external_url"] = external_url;
         row.data["cloud"]["supplied_external_url"] = serde_json::json!(supplied);
         let db = Arc::new(
-            MockDatabase::new(DatabaseBackend::Sqlite)
-                .append_query_results(vec![vec![row.clone()], vec![row.clone()], vec![row]])
+            MockDatabase::new(DatabaseBackend::Postgres)
+                // The row, no status page with the hostname, the row written.
+                .append_query_results([vec![row.clone()]])
+                .append_query_results([Vec::<temps_entities::status_page_domains::Model>::new()])
+                .append_query_results([vec![row]])
+                // The hostname claim lock.
                 .append_exec_results([sea_orm::MockExecResult {
-                    last_insert_id: 1,
-                    rows_affected: 1,
+                    last_insert_id: 0,
+                    rows_affected: 0,
                 }])
                 .into_connection(),
         );
@@ -4344,7 +4384,8 @@ mod tests {
             .into_transaction_log()
             .iter()
             .flat_map(|transaction| transaction.statements())
-            .map(ToString::to_string)
+            // Postgres literals escape the document's quotes.
+            .map(|statement| statement.to_string().replace("\\\"", "\""))
             .find(|sql| sql.starts_with("UPDATE "));
         (outcome, written)
     }
@@ -4376,6 +4417,90 @@ mod tests {
             ] {
                 assert!(sql.contains(kept), "{kept}: {sql}");
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cloud_external_url_never_takes_a_status_pages_hostname() {
+        let now = Utc::now();
+        let mut row = settings_row("kept.example.com");
+        row.data["external_url"] = serde_json::json!(null);
+        let binding = temps_entities::status_page_domains::Model {
+            id: 1,
+            status_page_id: Some(1),
+            hostname: "plane.console.example.com".to_string(),
+            verification_method: "dns".to_string(),
+            domain_id: None,
+            detached_at: None,
+            certificate_operation_until: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![row]])
+                .append_exec_results([sea_orm::MockExecResult {
+                    last_insert_id: 0,
+                    rows_affected: 0,
+                }])
+                .append_query_results([vec![binding]])
+                .into_connection(),
+        );
+        let svc = ConfigService::new(test_config(), db.clone());
+        assert_eq!(
+            svc.apply_cloud_external_url("https://plane.console.example.com")
+                .await
+                .expect("refused, not failed"),
+            CloudExternalUrl::HostnameInUse {
+                hostname: "plane.console.example.com".to_string()
+            }
+        );
+        drop(svc);
+        let sql: Vec<String> = Arc::try_unwrap(db)
+            .expect("test should release database connection")
+            .into_transaction_log()
+            .iter()
+            .flat_map(|transaction| transaction.statements())
+            .map(ToString::to_string)
+            .collect();
+        assert!(
+            sql.iter().any(|sql| sql.contains("hostname-claim:")),
+            "{sql:?}"
+        );
+        assert!(!sql.iter().any(|sql| sql.starts_with("UPDATE ")), "{sql:?}");
+    }
+
+    #[test]
+    fn a_save_from_before_clouds_write_does_not_undo_it() {
+        let state = |url: Option<&str>, supplied: Option<&str>| {
+            let mut settings = AppSettings {
+                external_url: url.map(str::to_string),
+                ..Default::default()
+            };
+            settings.cloud.supplied_external_url = supplied.map(str::to_string);
+            settings
+        };
+        let (old, new) = (
+            "https://old.console.example.com",
+            "https://new.console.example.com",
+        );
+        let own = "https://temps.example.org";
+        for (url, read, stored, kept) in [
+            // Read before Cloud wrote: unset, or Cloud's earlier address.
+            (None, None, Some(new), Some(new)),
+            (Some(""), None, Some(new), Some(new)),
+            (Some(old), Some(old), Some(new), Some(new)),
+            // The operator's own choice, made meanwhile, stands.
+            (Some(own), None, Some(new), Some(own)),
+            (Some(own), Some(old), Some(new), Some(own)),
+            // Read after: a change, or clearing it, is the caller's.
+            (None, Some(new), Some(new), None),
+            (Some(own), Some(new), Some(new), Some(own)),
+        ] {
+            let mut settings = state(url, read);
+            rebase_on_cloud_external_url(&mut settings, &state(stored, stored));
+            assert_eq!(settings.external_url.as_deref(), kept, "{url:?} {read:?}");
+            assert_eq!(settings.cloud.supplied_external_url.as_deref(), stored);
         }
     }
 

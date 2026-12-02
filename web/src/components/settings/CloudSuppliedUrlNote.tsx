@@ -20,9 +20,17 @@ export function CloudSuppliedUrlNote({
   if (!supplied) return null
   return (
     <p className="mt-2 text-sm text-muted-foreground [overflow-wrap:anywhere]">
-      {current === supplied
-        ? 'Managed by Temps Cloud. Save another URL to use your own instead.'
-        : 'You set this yourself. Clear it to use the address from Temps Cloud again; it is filled in the next time this control plane connects.'}
+      {noteFor(current, supplied)}
     </p>
   )
+}
+
+function noteFor(current: string | null | undefined, supplied: string) {
+  if (current === supplied) {
+    return 'Managed by Temps Cloud. Save another URL to use your own instead.'
+  }
+  if (!current?.trim()) {
+    return 'Not set. The address from Temps Cloud is filled in the next time this control plane connects.'
+  }
+  return 'You set this yourself. Clear it to use the address from Temps Cloud again; it is filled in the next time this control plane connects.'
 }

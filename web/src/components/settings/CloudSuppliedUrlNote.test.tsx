@@ -24,6 +24,16 @@ test("the operator's own value says how to go back", () => {
   expect(view.getByText(/You set this yourself/)).toBeTruthy()
 })
 
+test.each([null, '', '  '])(
+  'a cleared value (%p) says it comes back',
+  (current) => {
+    const view = render(
+      <CloudSuppliedUrlNote current={current} supplied={supplied} />
+    )
+    expect(view.getByText(/^Not set/)).toBeTruthy()
+  }
+)
+
 test('a self-hosted instance says nothing', () => {
   const view = render(
     <CloudSuppliedUrlNote current="https://temps.example.org" supplied={null} />

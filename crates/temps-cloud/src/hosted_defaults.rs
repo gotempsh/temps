@@ -11,6 +11,7 @@
 //! its bootstrap file. Without that provider Temps Cloud does not host this
 //! instance and nothing is written.
 
+use std::future::Future;
 use std::sync::Arc;
 
 use temps_auth::oidc_service::OidcService;
@@ -18,6 +19,7 @@ use temps_cloud_client::HostedDefaultsSink;
 use temps_cloud_protocol::HostedDefaults;
 use temps_config::{CloudExternalUrl, ConfigService};
 use temps_core::AuditLogger;
+use tokio::sync::Mutex;
 
 use crate::handler::record_external_url_supplied_audit;
 
@@ -64,6 +66,11 @@ fn plane_origin(raw: &str, client_id: &str) -> Result<String, SuppliedUrlError> 
 
 /// Applies Cloud's answer through [`ConfigService`].
 pub struct HostedDefaultsAdapter {
+    applier: Arc<Applier>,
+    applying: Arc<Mutex<()>>,
+}
+
+struct Applier {
     config: Arc<ConfigService>,
     oidc: Arc<OidcService>,
     audit: Arc<dyn AuditLogger>,
@@ -76,15 +83,54 @@ impl HostedDefaultsAdapter {
         audit: Arc<dyn AuditLogger>,
     ) -> Self {
         Self {
-            config,
-            oidc,
-            audit,
+            applier: Arc::new(Applier {
+                config,
+                oidc,
+                audit,
+            }),
+            applying: Arc::default(),
         }
     }
 }
 
 #[async_trait::async_trait]
 impl HostedDefaultsSink for HostedDefaultsAdapter {
+    async fn apply(&self, defaults: &HostedDefaults) -> bool {
+        let applier = self.applier.clone();
+        let defaults = defaults.clone();
+        to_completion(
+            &self.applying,
+            async move { applier.apply(&defaults).await },
+        )
+        .await
+    }
+}
+
+/// Run `work` in a task of its own, so a caller that stops waiting does not
+/// drop it between its write and the audit record of it. One at a time:
+/// `false` while an earlier one is still running, for the caller to ask again.
+async fn to_completion(
+    running: &Arc<Mutex<()>>,
+    work: impl Future<Output = bool> + Send + 'static,
+) -> bool {
+    let Ok(guard) = running.clone().try_lock_owned() else {
+        tracing::debug!("an earlier answer from Temps Cloud is still being applied");
+        return false;
+    };
+    let task = tokio::spawn(async move {
+        let _guard = guard;
+        work.await
+    });
+    match task.await {
+        Ok(settled) => settled,
+        Err(error) => {
+            tracing::error!(%error, "applying Temps Cloud's address defaults failed");
+            false
+        }
+    }
+}
+
+impl Applier {
     async fn apply(&self, defaults: &HostedDefaults) -> bool {
         let Some(raw) = defaults.external_url.as_deref() else {
             tracing::debug!("Temps Cloud supplies no address for this instance");
@@ -130,6 +176,14 @@ impl HostedDefaultsSink for HostedDefaultsAdapter {
                 true
             }
             Ok(CloudExternalUrl::Unchanged) => true,
+            Ok(CloudExternalUrl::HostnameInUse { hostname }) => {
+                tracing::warn!(
+                    hostname,
+                    "Temps Cloud's address for this control plane is attached to a status page; \
+                     not using it as the external URL"
+                );
+                true
+            }
             Ok(CloudExternalUrl::OperatorChose) => {
                 tracing::debug!("the operator set an external URL; Temps Cloud's is not used");
                 true
@@ -150,6 +204,40 @@ mod tests {
     use super::*;
 
     const CLIENT: &str = "0b9c3a52-5f0e-4a0e-9d7e-2f6f1f3f7c11";
+
+    #[tokio::test]
+    async fn an_application_outlives_a_caller_that_stops_waiting() {
+        let running = Arc::new(Mutex::new(()));
+        let (release, held) = tokio::sync::oneshot::channel::<()>();
+        let (done, finished) = tokio::sync::oneshot::channel::<()>();
+        let work = async move {
+            let _ = held.await;
+            let _ = done.send(());
+            true
+        };
+        let waited = tokio::time::timeout(
+            std::time::Duration::from_millis(20),
+            to_completion(&running, work),
+        )
+        .await;
+        assert!(waited.is_err(), "the caller gave up");
+
+        // Meanwhile another one does not start.
+        assert!(!to_completion(&running, async { true }).await);
+
+        release
+            .send(())
+            .expect("the work is still there to release");
+        finished.await.expect("the work ran to its end");
+        // And then it does.
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !to_completion(&running, async { true }).await {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("free again");
+    }
 
     #[test]
     fn only_this_planes_console_origin_is_accepted() {
