@@ -3,10 +3,10 @@
 
 import { Button } from '@/components/ui/button'
 import { CopyButton } from '@/components/ui/copy-button'
-import { DialogFooter } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import type { useAddPluginFromImage } from '@/hooks/usePlugins'
+import type { PluginImageChoice } from '@/lib/add-plugin-navigation'
 import {
   PLUGIN_DEFAULT_PORT,
   PLUGIN_IMAGE_STEPS,
@@ -19,8 +19,9 @@ import {
 } from '@/lib/plugin-image'
 import { addServiceFailure } from '@/lib/plugin-services'
 import { zodResolver } from '@hookform/resolvers/zod'
+import { SettingsGroup } from '@temps-sdk/ds'
 import { AlertCircle, Check, Circle, Loader2 } from 'lucide-react'
-import { useEffect, useId } from 'react'
+import { useId } from 'react'
 import { useForm, useWatch } from 'react-hook-form'
 import { Link } from 'react-router'
 import { toast } from 'sonner'
@@ -53,20 +54,12 @@ const schema = z.object({
 
 type Values = z.infer<typeof schema>
 
-/** An image and the plugin it belongs to, to start the form with. */
-export interface PluginImageChoice {
-  image: string
-  /** The plugin's name, which its service is named after. */
-  name?: string
-}
-
 /**
  * Add a plugin from its image in one click: the service is created, the
  * image deployed and the service added, with each step shown as it happens.
  * A step that fails says why and is tried again from where it stopped.
  */
 export function PluginImageForm({
-  open,
   configured,
   initial,
   flow,
@@ -74,8 +67,6 @@ export function PluginImageForm({
   onAdded,
   onCancel,
 }: {
-  /** Whether the dialog this form is in is open: it starts over when opened. */
-  open: boolean
   /** Whether this server can run plugins as services. */
   configured: boolean
   initial?: PluginImageChoice
@@ -85,23 +76,16 @@ export function PluginImageForm({
   onCancel: () => void
 }) {
   const id = useId()
+  const initialImage = initial?.image ?? ''
   const form = useForm<Values>({
     resolver: zodResolver(schema),
-    defaultValues: { image: '', name: '', port: PLUGIN_DEFAULT_PORT },
-  })
-  const { reset, setValue, register } = form
-  const resetFlow = flow.reset
-  const initialImage = initial?.image ?? ''
-  const initialName = initial?.name ?? ''
-  useEffect(() => {
-    if (!open) return
-    reset({
+    defaultValues: {
       image: initialImage,
-      name: initialName || pluginServiceName(initialImage),
+      name: initial?.name || pluginServiceName(initialImage),
       port: PLUGIN_DEFAULT_PORT,
-    })
-    resetFlow()
-  }, [open, initialImage, initialName, reset, resetFlow])
+    },
+  })
+  const { setValue, register } = form
 
   const image = useWatch({ control: form.control, name: 'image' })
   const name = useWatch({ control: form.control, name: 'name' })
@@ -117,7 +101,6 @@ export function PluginImageForm({
       toast.success(
         `${added.display_name ?? added.name} is now a plugin. It can use Temps only as far as you allow.`
       )
-      onCancel()
       onAdded(added.name)
     } catch (error) {
       // Any other failure is shown by the app-wide mutation error handler
@@ -127,118 +110,125 @@ export function PluginImageForm({
   }
 
   return (
-    <form className="space-y-4" onSubmit={form.handleSubmit(submit)}>
-      <fieldset disabled={!configured || flow.isPending} className="space-y-4">
-        <div className="space-y-2">
-          <Label htmlFor={`${id}-image`}>Image</Label>
-          <Input
-            id={`${id}-image`}
-            autoComplete="off"
-            spellCheck={false}
-            placeholder="registry.example.com/acme/reports:1.2.0"
-            aria-invalid={errors.image ? true : undefined}
-            {...register('image', {
-              onChange: (event: React.ChangeEvent<HTMLInputElement>) => {
-                // The service is named after the image until it is named by hand.
-                if (!nameEdited)
-                  setValue('name', pluginServiceName(event.target.value), {
-                    shouldValidate: form.formState.isSubmitted,
-                  })
-              },
-            })}
-          />
-          {errors.image ? (
-            <p role="alert" className="text-sm text-destructive">
-              {errors.image.message}
-            </p>
-          ) : (
-            image.trim() !== '' &&
-            !imagePinnedByDigest(image) && (
-              <p className="text-xs text-muted-foreground">
-                A tag can be moved to other content. Temps records the content
-                it deploys; name the image by digest to deploy exactly what you
-                reviewed.
-              </p>
-            )
-          )}
-        </div>
-        <div className="grid grid-cols-1 gap-4 sm:grid-cols-[1fr_8rem]">
+    <form className="space-y-8" onSubmit={form.handleSubmit(submit)}>
+      <SettingsGroup title="Plugin">
+        <fieldset
+          disabled={!configured || flow.isPending}
+          className="min-w-0 space-y-4"
+        >
           <div className="space-y-2">
-            <Label htmlFor={`${id}-name`}>Service name</Label>
+            <Label htmlFor={`${id}-image`}>Image</Label>
             <Input
-              id={`${id}-name`}
+              id={`${id}-image`}
               autoComplete="off"
               spellCheck={false}
-              aria-invalid={errors.name ? true : undefined}
-              {...register('name')}
+              placeholder="registry.example.com/acme/reports:1.2.0"
+              aria-invalid={errors.image ? true : undefined}
+              {...register('image', {
+                onChange: (event: React.ChangeEvent<HTMLInputElement>) => {
+                  // The service is named after the image until it is named by hand.
+                  if (!nameEdited)
+                    setValue('name', pluginServiceName(event.target.value), {
+                      shouldValidate: form.formState.isSubmitted,
+                    })
+                },
+              })}
             />
-            {errors.name && (
+            {errors.image ? (
               <p role="alert" className="text-sm text-destructive">
-                {errors.name.message}
+                {errors.image.message}
               </p>
+            ) : (
+              image.trim() !== '' &&
+              !imagePinnedByDigest(image) && (
+                <p className="text-xs text-muted-foreground">
+                  A tag can be moved to other content. Temps records the content
+                  it deploys; name the image by digest to deploy exactly what
+                  you reviewed.
+                </p>
+              )
             )}
           </div>
-          <div className="space-y-2">
-            <Label htmlFor={`${id}-port`}>Port</Label>
-            <Input
-              id={`${id}-port`}
-              type="number"
-              inputMode="numeric"
-              min={1}
-              max={65535}
-              aria-invalid={errors.port ? true : undefined}
-              {...register('port', { valueAsNumber: true })}
-            />
-            {errors.port && (
-              <p role="alert" className="text-sm text-destructive">
-                {errors.port.message}
-              </p>
-            )}
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-[1fr_8rem]">
+            <div className="space-y-2">
+              <Label htmlFor={`${id}-name`}>Service name</Label>
+              <Input
+                id={`${id}-name`}
+                autoComplete="off"
+                spellCheck={false}
+                aria-invalid={errors.name ? true : undefined}
+                {...register('name')}
+              />
+              {errors.name && (
+                <p role="alert" className="text-sm text-destructive">
+                  {errors.name.message}
+                </p>
+              )}
+            </div>
+            <div className="space-y-2">
+              <Label htmlFor={`${id}-port`}>Port</Label>
+              <Input
+                id={`${id}-port`}
+                type="number"
+                inputMode="numeric"
+                min={1}
+                max={65535}
+                aria-invalid={errors.port ? true : undefined}
+                {...register('port', { valueAsNumber: true })}
+              />
+              {errors.port && (
+                <p role="alert" className="text-sm text-destructive">
+                  {errors.port.message}
+                </p>
+              )}
+            </div>
           </div>
+        </fieldset>
+      </SettingsGroup>
+      <SettingsGroup title="From a terminal">
+        <div className="flex min-w-0 items-start gap-2 rounded-md border bg-muted/40 py-1.5 pl-3 pr-1.5">
+          {/* An image named by digest is one long word: it breaks anywhere. */}
+          <code className="min-w-0 flex-1 break-all py-1 font-mono text-xs leading-5">
+            {command}
+          </code>
+          <CopyButton
+            value={command}
+            label="Copy command"
+            className="size-7 shrink-0 rounded-md text-muted-foreground"
+          />
         </div>
-      </fieldset>
-      <PluginImageSteps
-        at={flow.at?.step ?? null}
-        running={flow.isPending}
-        failed={flow.isError}
-      />
-      {flow.isError && (
-        <PluginImageFailure
-          error={flow.error}
-          progress={flow.at?.progress ?? {}}
+      </SettingsGroup>
+      <div className="flex min-w-0 flex-col gap-4 border-t pt-6">
+        <PluginImageSteps
+          at={flow.at?.step ?? null}
+          running={flow.isPending}
+          failed={flow.isError}
         />
-      )}
-      <div className="flex min-w-0 items-center gap-2 text-xs text-muted-foreground">
-        <span className="shrink-0">From a terminal:</span>
-        <code className="min-w-0 flex-1 rounded bg-muted px-2 py-1 [overflow-wrap:anywhere]">
-          {command}
-        </code>
-        <CopyButton
-          value={command}
-          label="Copy the command that adds this plugin from a terminal"
-          className="h-8 shrink-0 rounded-md border bg-background px-3"
-        >
-          Copy command
-        </CopyButton>
+        {flow.isError && (
+          <PluginImageFailure
+            error={flow.error}
+            progress={flow.at?.progress ?? {}}
+          />
+        )}
+        <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
+          <Button
+            type="button"
+            variant="outline"
+            disabled={flow.isPending}
+            onClick={onCancel}
+          >
+            Cancel
+          </Button>
+          <Button type="submit" disabled={!configured || flow.isPending}>
+            {flow.isPending && <Loader2 className="mr-2 size-4 animate-spin" />}
+            {flow.isPending
+              ? 'Working…'
+              : flow.isError
+                ? 'Try again'
+                : 'Add plugin'}
+          </Button>
+        </div>
       </div>
-      <DialogFooter>
-        <Button
-          type="button"
-          variant="outline"
-          disabled={flow.isPending}
-          onClick={onCancel}
-        >
-          Cancel
-        </Button>
-        <Button type="submit" disabled={!configured || flow.isPending}>
-          {flow.isPending && <Loader2 className="mr-2 size-4 animate-spin" />}
-          {flow.isPending
-            ? 'Working…'
-            : flow.isError
-              ? 'Try again'
-              : 'Add plugin'}
-        </Button>
-      </DialogFooter>
     </form>
   )
 }

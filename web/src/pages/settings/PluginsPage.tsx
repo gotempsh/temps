@@ -52,9 +52,13 @@ import {
 } from 'lucide-react'
 import { createElement, useEffect, useState } from 'react'
 import { resolvePluginIcon } from '@/lib/pluginIcons'
-import { Link } from 'react-router'
+import { Link, useLocation, useNavigate } from 'react-router'
 import { toast } from 'sonner'
-import type { PluginImageChoice } from '@/components/plugins/PluginImageForm'
+import {
+  ADD_PLUGIN_URL,
+  addedPlugin,
+  offeredImageState,
+} from '@/lib/add-plugin-navigation'
 import { RepositoryCatalog } from '@/components/plugins/RepositoryCatalog'
 import { PluginNavigationHint } from '@/components/plugins/PluginNavigationHint'
 import { PluginPermissionsDialog } from '@/components/plugins/PluginPermissionsDialog'
@@ -69,7 +73,6 @@ import {
   PluginUpdateNotice,
 } from '@/components/plugins/PluginUpdates'
 import {
-  AddServicePluginDialog,
   PluginOwnStorage,
   PluginTierBadge,
   RetiredPluginNotice,
@@ -91,13 +94,19 @@ export function PluginsPage() {
   const services = usePluginServices(canManagePlugins)
   const serviceOf = (name: string) =>
     services.data?.plugins.find((plugin) => plugin.name === name)
-  const [addingService, setAddingService] = useState(false)
-  // The image a catalogue listing offers, to add the plugin from.
-  const [offeredImage, setOfferedImage] = useState<
-    PluginImageChoice | undefined
-  >()
   const [uninstallName, setUninstallName] = useState<string | null>(null)
-  const [permissionsName, setPermissionsName] = useState<string | null>(null)
+  const navigate = useNavigate()
+  const location = useLocation()
+  // A plugin just added on its own page: what it asks for is shown first.
+  const [permissionsName, setPermissionsName] = useState<string | null>(() =>
+    addedPlugin(location.state)
+  )
+  const closePermissions = () => {
+    setPermissionsName(null)
+    // Seen: Back or a reload does not open it again.
+    if (addedPlugin(location.state) !== null)
+      navigate({ search: location.search }, { replace: true, state: null })
+  }
   // The plugin whose waiting update is being reviewed.
   const [updateName, setUpdateName] = useState<string | null>(null)
   const [reloadFailures, setReloadFailures] = useState<ReloadFailureResponse[]>(
@@ -186,7 +195,7 @@ export function PluginsPage() {
         name={permissionsName}
         open={canManagePlugins && permissionsName !== null}
         onOpenChange={(open) => {
-          if (!open) setPermissionsName(null)
+          if (!open) closePermissions()
         }}
         onSensitiveError={handleSensitiveActionError}
       />
@@ -201,14 +210,6 @@ export function PluginsPage() {
         onApproved={(name, asksForMore) => {
           if (asksForMore) setPermissionsName(name)
         }}
-      />
-      <AddServicePluginDialog
-        open={canManagePlugins && addingService}
-        onOpenChange={setAddingService}
-        services={services.data}
-        image={offeredImage}
-        onSensitiveError={handleSensitiveActionError}
-        onAdded={setPermissionsName}
       />
       {canManagePlugins && verificationDialog}
       <ConfirmDeleteDialog
@@ -235,14 +236,10 @@ export function PluginsPage() {
         description="Extend Temps with tools for your deployments."
         actions={
           canManagePlugins && (
-            <Button
-              disabled={managementPending}
-              onClick={() => {
-                setOfferedImage(undefined)
-                setAddingService(true)
-              }}
-            >
-              <Plus className="mr-2 size-4" /> Add plugin
+            <Button asChild>
+              <Link to={ADD_PLUGIN_URL}>
+                <Plus className="mr-2 size-4" /> Add plugin
+              </Link>
             </Button>
           )
         }
@@ -298,10 +295,10 @@ export function PluginsPage() {
             addedNames={plugins.map((plugin) => plugin.name)}
             onAdd={
               canManagePlugins
-                ? (choice) => {
-                    setOfferedImage(choice)
-                    setAddingService(true)
-                  }
+                ? (choice) =>
+                    navigate(ADD_PLUGIN_URL, {
+                      state: offeredImageState(choice),
+                    })
                 : undefined
             }
           />

@@ -164,7 +164,7 @@ describe('PluginsPage', () => {
 
     expect(markup).toContain('Browse')
     expect(markup).toContain('Available plugins')
-    expect(markup).not.toContain('Add plugin</button>')
+    expect(markup).not.toContain('/settings/plugins/new')
     expect(markup).not.toContain('Reload plugins')
     // Which services are plugins is an administrator's view: a reader must
     // not even ask for it.
@@ -176,7 +176,7 @@ describe('PluginsPage', () => {
 
     const markup = renderPage()
 
-    expect(markup).toContain('Add plugin</button>')
+    expect(markup).toContain('href="/settings/plugins/new"')
     expect(markup).toContain('Available plugins')
     expect(markup).toContain('aria-selected="true"')
     for (const removed of [
