@@ -315,6 +315,8 @@ Environments that scale to zero return a 503 JSON body with `"status":"wake_pend
 
 Proxy request timeouts are off by default. If you configured them under **Settings → Request Timeouts**, a slow request is cut off at that limit.
 
+**Too many open files** in the log, with requests slowing to a crawl or failing, means Temps reached its limit on open files and sockets. Every proxied connection uses two, and a server with many deployments keeps around a thousand open while idle. At startup Temps raises its soft limit to the hard limit and logs `Raised the open-file limit (RLIMIT_NOFILE) from 1024 to 65536`, or a warning when the result is below 8192. The hard limit is inherited from whatever starts Temps, and only that can raise it: `LimitNOFILE=65536` in the `[Service]` section of the systemd unit (`sudo systemctl edit temps`, then `sudo systemctl restart temps`), or `--ulimit nofile=65536:65536` for `docker run` (`ulimits` in Compose). When you start `temps serve` from a shell, an unprivileged shell cannot raise its own hard limit: an administrator raises the user's `nofile` hard limit (for example `youruser hard nofile 65536` in `/etc/security/limits.conf`), then log in again and start Temps from the new session.
+
 ---
 
 ## Managed services will not start {{ anchor: true, id: 'services' }}

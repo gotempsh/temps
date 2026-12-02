@@ -2265,8 +2265,15 @@ mod server_database_tests {
             .unwrap();
 
         let pool = db.get_postgres_connection_pool();
-        assert_eq!(pool.options().get_max_connections(), 100);
-        assert_eq!(pool.options().get_min_connections(), 5);
+        assert_eq!(
+            pool.options().get_max_connections(),
+            temps_database::DEFAULT_MAX_CONNECTIONS
+        );
+        assert_eq!(pool.options().get_max_connections(), 30);
+        assert_eq!(
+            pool.options().get_min_connections(),
+            temps_database::DEFAULT_MIN_CONNECTIONS
+        );
     }
 }
 
