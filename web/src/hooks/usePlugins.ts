@@ -6,6 +6,7 @@ import {
   approvePluginUpdate,
   disablePlugin,
   enablePlugin,
+  getPluginServices,
   listExternalPlugins,
   openPluginPage,
   reloadPlugins,
@@ -58,6 +59,24 @@ export function usePluginServices(enabled = true, name?: string) {
     enabled,
     retry: false,
     refetchOnWindowFocus: 'always',
+  })
+}
+
+/**
+ * Whether this server can run plugins as services, and why not: what every
+ * page of the list says, without reading the list.
+ */
+export function usePluginServicesCapability() {
+  return useQuery({
+    queryKey: [...PLUGIN_SERVICES_QUERY_KEY, { capability: true }],
+    queryFn: async () =>
+      (
+        await getPluginServices({
+          query: { page: 1, page_size: 1 },
+          throwOnError: true,
+        })
+      ).data,
+    retry: false,
   })
 }
 

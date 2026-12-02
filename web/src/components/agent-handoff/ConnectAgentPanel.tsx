@@ -6,6 +6,7 @@ import { Button } from '@/components/ui/button'
 import { CopyButton } from '@/components/ui/copy-button'
 import { SegmentedControl } from '@/components/ui/segmented-control'
 import { Skeleton } from '@/components/ui/skeleton'
+import { AuthContext } from '@/contexts/AuthContext-shared'
 import { useIsInstanceAdmin } from '@/hooks/useIsInstanceAdmin'
 import { useSettings, useUpdateSettings } from '@/hooks/useSettings'
 import {
@@ -13,9 +14,10 @@ import {
   type McpAccess,
   type McpRoute,
 } from '@/lib/agent-mcp-connect'
+import { canCreateApiKeys } from '@/lib/instance-admin'
 import { TEMPS_CLI_VERSION } from '@/lib/ai-onboarding'
 import { Info, Loader2 } from 'lucide-react'
-import { useId, useState, type ReactNode } from 'react'
+import { useContext, useId, useState, type ReactNode } from 'react'
 import { Link } from 'react-router'
 import { toast } from 'sonner'
 import { resolveHandoffOrigin } from './handoff-origin'
@@ -34,8 +36,8 @@ const ROUTES = [
 function routeLine(route: McpRoute, access: McpAccess): string {
   if (route === 'plugin')
     return access === 'write'
-      ? "The plugin's tools appear by name and change things at once. Only plugins that serve MCP themselves have this."
-      : "The plugin's tools appear by name. Only plugins that serve MCP themselves have this."
+      ? "The plugin's tools appear by name and change things at once. Only plugins that serve MCP themselves have this, and Codex cannot use it."
+      : "The plugin's tools appear by name. Only plugins that serve MCP themselves have this, and Codex cannot use it."
   return access === 'write'
     ? 'Every change is proposed first and runs after you confirm it.'
     : 'The agent can look, and change nothing.'
@@ -56,6 +58,8 @@ export function ConnectAgentPanel({
 }) {
   const promptId = useId()
   const isAdmin = useIsInstanceAdmin()
+  const role = useContext(AuthContext)?.user?.role
+  const allowed = canCreateApiKeys(role)
   const settings = useSettings()
   const updateSettings = useUpdateSettings()
   const [access, setAccess] = useState<McpAccess>('read')
@@ -106,6 +110,16 @@ export function ConnectAgentPanel({
         </p>
       </div>
 
+      {!allowed && (
+        <Alert>
+          <Info className="size-4" />
+          <AlertTitle>Your role cannot create API keys</AlertTitle>
+          <AlertDescription>
+            Connecting an agent creates one for it, read only or not. Ask an
+            administrator for the User role.
+          </AlertDescription>
+        </Alert>
+      )}
       {mcpOff && (
         <Alert>
           <Info className="size-4" />
@@ -147,7 +161,7 @@ export function ConnectAgentPanel({
           </p>
           <CopyButton
             value={prompt ?? ''}
-            disabled={!prompt}
+            disabled={!prompt || !allowed}
             label="Copy prompt"
             className="h-9 rounded-md bg-primary px-4 text-primary-foreground hover:bg-primary/90 hover:text-primary-foreground"
           >

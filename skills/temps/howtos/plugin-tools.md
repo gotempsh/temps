@@ -51,28 +51,23 @@ Some plugins (Agent Board is one) also answer MCP at
 access nor the instance's MCP server has to be on, and Temps does not ask before
 a write: the key's permissions and the plugin's own checks are all there is.
 
-After `login` (the console's prompt has the steps), create a key that can only
-do what the plugin needs and add the server in one command, so the key is never
-printed. `projects:read` is enough to read; add `projects:write` to change things:
+After `login`, connect the client. The command checks that the plugin answers
+MCP, creates a 90-day key limited to `projects:read` (and `projects:write` with
+`--write`), and deletes it again if the client cannot be configured:
 
 ```bash
-KEY=$(bunx @temps-sdk/cli@beta --target-context <context> apikeys create \
-  --name "mcp-<plugin>-$(date +%Y%m%d%H%M%S)" --role custom \
-  --permissions projects:read --expires-in 90 --yes |
-  grep -oE 'tk_[A-Za-z0-9]{40}' | head -n 1)
-[ -n "$KEY" ] && claude mcp add --scope user --transport http <plugin> \
-  <console-url>/api/x/<plugin>/mcp --header "Authorization: Bearer $KEY" >/dev/null &&
-  echo added
-unset KEY
+bunx @temps-sdk/cli@beta mcp add claude-code --plugin agent-board --url <console-url>
 ```
 
-`claude mcp list` then shows it as connected. If it does not, the plugin does not
-serve MCP: remove the server and delete the key.
+Every client above but `codex` has this; Codex connects through Temps. Undo it
+with `mcp remove claude-code --plugin agent-board`, which deletes the key too.
 
 ## When it does not work
 
-- **The section is missing**: AI access is off for the plugin, or an update
-  turned it off. Ask an administrator to allow it again.
+- **The tools are marked disabled**: AI access is off for the plugin, or an
+  update turned it off. Ask an administrator to allow it again.
+- **The section is missing**: the plugin declares no tools, or only write tools
+  and the client is connected read only.
 - **`temps_write` is missing**: the client was connected without `--write`. Run
   `mcp add` again with it.
 - **403**: the API key or the plugin refuses the caller. Name the permission;

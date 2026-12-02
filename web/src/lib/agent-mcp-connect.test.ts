@@ -5,7 +5,6 @@ import { describe, expect, test } from 'bun:test'
 import {
   buildMcpConnectPrompt,
   isPluginName,
-  pluginMcpUrl,
   type McpConnectInput,
 } from './agent-mcp-connect'
 
@@ -66,39 +65,63 @@ describe('through Temps', () => {
     expect(text).toContain(`${ORIGIN}/plugins/reports`)
     expect(text).not.toContain('apikeys create')
   })
+
+  test('replacing comes after the add that proved the new one, and after a yes', () => {
+    const text = prompt()
+    expect(text.indexOf('mcp status')).toBeLessThan(text.indexOf('mcp add'))
+    expect(text.indexOf('mcp add')).toBeLessThan(text.indexOf('mcp remove'))
+    expect(text).toContain('wait for my yes')
+  })
+
+  test('a section that is missing is not called disabled', () => {
+    const text = prompt({ plugin: { name: 'reports', route: 'temps' } })
+    expect(text).toContain('tools marked disabled are allowed')
+    expect(text).toContain('only write tools shows none')
+    expect(text).not.toContain('there is no plugin.reports section')
+  })
 })
 
 describe('straight to the plugin', () => {
-  test('the key can read projects and nothing else, and is never printed', () => {
+  test('the CLI makes the key and configures the client: no key passes the prompt', () => {
     const text = direct()
-    const command = text.split('\n').find((line) => line.includes('KEY=$('))
-    expect(command).toContain(
-      '--role custom --permissions projects:read --expires-in 90'
+    expect(text).toContain(
+      `${CLI} mcp add <your-client> --plugin reports --url ${ORIGIN} --yes`
     )
-    expect(command).toContain('--name "mcp-reports-$(date +%Y%m%d%H%M%S)"')
-    expect(command).toContain(`reports ${ORIGIN}/api/x/reports/mcp`)
-    expect(command).toContain('>/dev/null')
-    expect(command).toEndWith('unset KEY')
-    expect(command).not.toContain('projects:write')
+    expect(text).toContain(`${CLI} mcp remove <your-client> --plugin reports`)
+    expect(text).not.toContain('Bearer')
+    expect(text).not.toContain('--write')
+    // Codex keeps its key in the shell, so it has no such connection.
+    expect(text).not.toContain('codex')
   })
 
-  test('write adds the one permission and says changes are not proposed first', () => {
+  test('write says changes are not proposed first', () => {
     const text = direct('write')
-    expect(text).toContain('--permissions projects:read,projects:write')
+    expect(text).toContain(`--plugin reports --url ${ORIGIN} --write --yes`)
     expect(text).toContain('Ask me before the first change.')
   })
 
-  test('the key is created by a command a shell accepts', () => {
-    const command = direct()
-      .split('\n')
-      .find((line) => line.includes('KEY=$('))
-    const checked = Bun.spawnSync(['sh', '-n', '-c', (command ?? '').trim()])
-    expect(checked.exitCode).toBe(0)
+  test('every command is one a shell takes as it is, at an IPv6 address too', () => {
+    const text = prompt({
+      origin: 'http://[::1]:8080',
+      plugin: { name: 'reports', route: 'plugin' },
+    })
+    const add = text.split('\n').find((line) => line.includes('mcp add'))
+    expect(add).toContain("--url 'http://[::1]:8080'")
   })
 })
 
 test('a name that is not a plugin name never reaches a command', () => {
-  for (const name of ['a;rm', '../x', 'A', '', '$(id)', '-x'])
+  for (const name of [
+    'a;rm',
+    '../x',
+    'A',
+    '',
+    '$(id)',
+    '-x',
+    'x-',
+    'temps',
+    'plugins',
+  ])
     expect(isPluginName(name)).toBe(false)
   const text = prompt({ plugin: { name: '$(id)', route: 'plugin' } })
   expect(text).not.toContain('$(id)')
@@ -109,8 +132,4 @@ test('an address that is not one is left for the person to fill in', () => {
   const text = prompt({ origin: 'javascript:alert(1)' })
   expect(text).not.toContain('javascript')
   expect(text).toContain('<address-of-my-temps-instance>')
-})
-
-test('the endpoint is the plugin proxy', () => {
-  expect(pluginMcpUrl(ORIGIN, 'reports')).toBe(`${ORIGIN}/api/x/reports/mcp`)
 })

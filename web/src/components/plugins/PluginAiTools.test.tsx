@@ -87,7 +87,7 @@ test('keeps an always-visible compact entry point without opening optional setti
   // The state is read off the control itself; the count is its tooltip.
   expect(await view.findByText('Off')).toBeTruthy()
   expect(view.getByRole('button', trigger).getAttribute('title')).toBe(
-    'AI chat and connected agents cannot use the 2 tools of this plugin'
+    'AI chat and agents connected through Temps cannot use the 2 tools of this plugin'
   )
   expect(view.queryByRole('dialog')).toBeNull()
   expect(view.queryByRole('checkbox')).toBeNull()
@@ -104,7 +104,7 @@ test('says when access is on, and how many tools that covers', async () => {
   const view = mount(false)
   expect(await view.findByText('On')).toBeTruthy()
   expect(view.getByRole('button', trigger).getAttribute('title')).toBe(
-    'AI chat and connected agents can use 1 tool of this plugin'
+    'AI chat and agents connected through Temps can use 1 tool of this plugin'
   )
 })
 
@@ -309,7 +309,11 @@ test('says coding agents use the tools too, and leads to connecting one', async 
   mockApi({ 'GET /x/plugins/reports/ai-tools': () => jsonResponse(settings) })
   let connecting = 0
   const view = mount(true, 'admin', false, () => connecting++)
-  expect(view.getByText(/coding agents connected over MCP/)).toBeTruthy()
+  const said = view.getByText(/coding agents connected through Temps/)
+  // Turning it off does not reach an agent connected to the plugin itself.
+  expect(said.textContent).toContain(
+    'keeps access until its API key is deleted'
+  )
   fireEvent.click(await view.findByRole('button', { name: 'Connect agent' }))
   expect(connecting).toBe(1)
   await waitFor(() => expect(view.queryByRole('dialog')).toBeNull())

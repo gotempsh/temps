@@ -56,12 +56,12 @@ function accessSummary(
     ? {
         tone: 'ok',
         label: 'On',
-        title: `AI chat and connected agents can use ${tools} of this plugin`,
+        title: `AI chat and agents connected through Temps can use ${tools} of this plugin`,
       }
     : {
         tone: 'idle',
         label: 'Off',
-        title: `AI chat and connected agents cannot use the ${tools} of this plugin`,
+        title: `AI chat and agents connected through Temps cannot use the ${tools} of this plugin`,
       }
 }
 
@@ -209,8 +209,10 @@ export function PluginAiTools({
           <DialogHeader>
             <DialogTitle>Plugin AI access</DialogTitle>
             <DialogDescription>
-              Choose whether AI chat and coding agents connected over MCP can
-              use the tools declared by this plugin.
+              Choose whether AI chat and coding agents connected through Temps
+              can use the tools declared by this plugin. An agent connected to
+              the plugin&apos;s own endpoint keeps access until its API key is
+              deleted.
             </DialogDescription>
           </DialogHeader>
           {tools.isPending ? (

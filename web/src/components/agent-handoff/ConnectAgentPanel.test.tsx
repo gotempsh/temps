@@ -78,7 +78,7 @@ test('starts read only, through Temps, at the public address', async () => {
 test('a plugin can be connected directly; the instance has no such choice', async () => {
   mount({ plugin: 'reports' })
   fireEvent.click(await screen.findByRole('radio', { name: 'Plugin endpoint' }))
-  expect(await text()).toContain('https://temps.example.com/api/x/reports/mcp')
+  expect(await text()).toContain('--plugin reports')
   cleanup()
   restoreAllMockApis()
   mount()
@@ -110,4 +110,17 @@ test('someone who cannot read settings gets a prompt all the same', async () => 
   mount({ plugin: 'reports' }, { role: 'user', enabled: false })
   expect(await text()).toContain('plugin.reports --help')
   expect(screen.queryByText('The MCP server is off')).toBeNull()
+})
+
+test('a role that cannot create a key is told so, and gets nothing to copy', async () => {
+  mount({ plugin: 'reports' }, { role: 'reader' })
+  await text()
+  expect(screen.getByText('Your role cannot create API keys')).toBeTruthy()
+  const copy = screen.getByRole('button', { name: 'Copy prompt' })
+  expect((copy as HTMLButtonElement).disabled).toBe(true)
+  cleanup()
+  restoreAllMockApis()
+  mount({ plugin: 'reports' }, { role: 'user' })
+  await text()
+  expect(screen.queryByText('Your role cannot create API keys')).toBeNull()
 })

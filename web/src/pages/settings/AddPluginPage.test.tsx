@@ -24,9 +24,11 @@ const IMAGE = 'registry.example.com/acme/reports:1.2.0'
 
 function api({ configured = true } = {}) {
   let serviceLists = 0
+  const pluginReads: string[] = []
   mockApi({
-    'GET /x/plugins/services': () =>
-      jsonResponse({
+    'GET /x/plugins/services': (request) => {
+      pluginReads.push(new URL(request.url).search)
+      return jsonResponse({
         configured,
         reason: configured ? undefined : 'This process deploys nothing.',
         plugins: [],
@@ -34,7 +36,8 @@ function api({ configured = true } = {}) {
         page: 1,
         page_size: 100,
         retired: [],
-      }),
+      })
+    },
     'GET /projects': () => {
       serviceLists++
       return jsonResponse({
@@ -50,7 +53,7 @@ function api({ configured = true } = {}) {
         201
       ),
   })
-  return { serviceLists: () => serviceLists }
+  return { serviceLists: () => serviceLists, pluginReads }
 }
 
 function Where() {
@@ -142,6 +145,28 @@ test('switching to a service keeps the image, and adding ends on its permissions
       '/settings/plugins?tab=running {"addedPlugin":"reports"}'
     )
   )
+})
+
+test('a reload after switching back still has the image offered', () => {
+  api()
+  const state = offeredImageState({ image: IMAGE, name: 'audit' })
+  const view = mount({ state })
+  fireEvent.click(view.getByRole('radio', { name: 'From a service' }))
+  expect(view.getByTestId('where').textContent).toContain(JSON.stringify(state))
+  // A reload mounts the page again on the same history entry.
+  view.unmount()
+  const again = mount({ search: '?from=service', state })
+  fireEvent.click(again.getByRole('radio', { name: 'From an image' }))
+  expect((again.getByLabelText('Image') as HTMLInputElement).value).toBe(IMAGE)
+  expect((again.getByLabelText('Service name') as HTMLInputElement).value).toBe(
+    'audit'
+  )
+})
+
+test('whether plugins can run here is asked without reading every plugin', async () => {
+  const { pluginReads } = api()
+  mount()
+  await waitFor(() => expect(pluginReads).toEqual(['?page=1&page_size=1']))
 })
 
 test('cancelling goes back to the plugins', () => {

@@ -12,7 +12,7 @@ import { usePageTitle } from '@/hooks/usePageTitle'
 import {
   useAddPluginFromImage,
   useAddServicePlugin,
-  usePluginServices,
+  usePluginServicesCapability,
 } from '@/hooks/usePlugins'
 import { useSensitiveActionVerification } from '@/hooks/useSensitiveActionVerification'
 import {
@@ -76,9 +76,9 @@ function AddPluginForms() {
   const location = useLocation()
   // Read once: choosing a source changes the address, not the image offered.
   const [image] = useState(() => offeredImage(location.state))
-  const { get, patch } = useUrlState<'from'>()
+  const { get } = useUrlState<'from'>()
   const source = get('from') === 'service' ? 'service' : 'image'
-  const services = usePluginServices(true).data
+  const services = usePluginServicesCapability().data
   const configured = services?.configured !== false
   const add = useAddServicePlugin()
   const fromImage = useAddPluginFromImage()
@@ -122,7 +122,11 @@ function AddPluginForms() {
             label="Where the plugin comes from"
             value={source}
             onValueChange={(value) =>
-              patch({ from: value === 'service' ? value : undefined })
+              // With the state, so a reload still has the image offered.
+              navigate(
+                { search: value === 'service' ? '?from=service' : '' },
+                { replace: true, state: location.state }
+              )
             }
             options={PLUGIN_SOURCES}
           />
