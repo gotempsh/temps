@@ -65,7 +65,18 @@ test('the warning opens a guide with the detected version and copyable update an
       'apt-get install -y --no-install-recommends docker-compose-plugin'
     )
   ).toBeGreaterThan(command.indexOf('https://download.docker.com/linux/$ID'))
-  expect(command).toContain('if ! apt-cache show docker-compose-plugin')
+  // The lists are refreshed before the check, and a Docker source that is
+  // already there is never added twice: two keys for one repository break apt.
+  const check = command.indexOf('apt-cache madison docker-compose-plugin')
+  expect(check).toBeGreaterThan(command.indexOf('apt-get update'))
+  expect(command.indexOf('download[.]docker[.]com')).toBeGreaterThan(check)
+  expect(
+    command.indexOf('> /etc/apt/sources.list.d/docker.list')
+  ).toBeGreaterThan(command.indexOf('download[.]docker[.]com'))
+  // The old package goes in the transaction that installs the plugin, so a
+  // failed download leaves it in place.
+  expect(command).not.toContain('apt-get remove')
+  expect(command).toContain('docker-compose-plugin $old')
   expect(dialog.textContent).toContain('docker compose version')
   expect(dialog.textContent).toContain('same user')
   expect(dialog.textContent).toContain('Restart Temps')
@@ -93,6 +104,10 @@ test('switching installation changes the instructions without offering host pack
   expect(dialog.textContent).toContain(
     'dnf install -y --refresh --setopt=install_weak_deps=False docker-compose-plugin'
   )
+  expect(dialog.textContent).toContain(
+    'dnf swap -y --refresh --setopt=install_weak_deps=False docker-compose docker-compose-plugin'
+  )
+  expect(dialog.textContent).not.toContain('dnf remove')
   expect(dialog.textContent).not.toContain('apt-get')
 
   fireEvent.click(view.getByRole('button', { name: 'Docker Desktop' }))

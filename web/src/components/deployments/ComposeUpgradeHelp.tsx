@@ -25,27 +25,35 @@ const INSTALLATIONS = [
 type Installation = (typeof INSTALLATIONS)[number]['id']
 
 // The plugin package exists only in Docker's repository, which a host running
-// its distribution's own Docker does not have: add it when it is missing (an
-// existing entry may use another key, and two keys for one repository break
-// apt). The distribution's Compose package owns the same file, so it goes
-// first. Docker itself and its containers are left alone.
+// its distribution's own Docker does not have: add it when it is missing. The
+// package lists are refreshed before that check, and a Docker source that is
+// already configured is never added again, since it may use another key and two
+// keys for one repository break apt. The distribution's Compose package owns
+// the same file, so one transaction replaces it: a failed download leaves it in
+// place. Docker itself and its containers are left alone.
 const COMMANDS = {
   apt: `sudo sh -c '
 set -e
 . /etc/os-release
-if ! apt-cache show docker-compose-plugin >/dev/null 2>&1; then
-  apt-get update
+apt-get update
+if [ -z "$(apt-cache madison docker-compose-plugin)" ]; then
+  if grep -rqsE "^[^#]*download[.]docker[.]com" /etc/apt/sources.list /etc/apt/sources.list.d; then
+    echo "The Docker repository configured in /etc/apt does not offer docker-compose-plugin for this system." >&2
+    exit 1
+  fi
   apt-get install -y ca-certificates curl
   install -m 0755 -d /etc/apt/keyrings
   curl -fsSL "https://download.docker.com/linux/$ID/gpg" -o /etc/apt/keyrings/docker.asc
   chmod a+r /etc/apt/keyrings/docker.asc
   echo "deb [signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/$ID $VERSION_CODENAME stable" > /etc/apt/sources.list.d/docker.list
+  apt-get update
 fi
-apt-get update
+# "package-" removes it in the same step that installs the plugin.
+old=
 for p in docker-compose docker-compose-v2; do
-  if dpkg -s "$p" >/dev/null 2>&1; then apt-get remove -y "$p"; fi
+  if dpkg -s "$p" >/dev/null 2>&1; then old="$old $p-"; fi
 done
-apt-get install -y --no-install-recommends docker-compose-plugin
+apt-get install -y --no-install-recommends docker-compose-plugin $old
 '`,
   rpm: `sudo sh -c '
 set -e
@@ -54,8 +62,11 @@ case "$ID" in fedora|rhel|centos) os=$ID ;; *) os=centos ;; esac
 if [ ! -e /etc/yum.repos.d/docker-ce.repo ]; then
   curl -fsSL "https://download.docker.com/linux/$os/docker-ce.repo" -o /etc/yum.repos.d/docker-ce.repo
 fi
-if rpm -q docker-compose >/dev/null 2>&1; then dnf remove -y docker-compose; fi
-dnf install -y --refresh --setopt=install_weak_deps=False docker-compose-plugin
+if rpm -q docker-compose >/dev/null 2>&1; then
+  dnf swap -y --refresh --setopt=install_weak_deps=False docker-compose docker-compose-plugin
+else
+  dnf install -y --refresh --setopt=install_weak_deps=False docker-compose-plugin
+fi
 '`,
 }
 
