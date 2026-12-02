@@ -15494,7 +15494,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sqlx 0.8.6",
- "tar",
  "tempfile",
  "temps-core",
  "temps-database",

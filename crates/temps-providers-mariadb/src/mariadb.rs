@@ -5,8 +5,10 @@ pub use temps_providers_core::externalsvc::naming::mariadb_container_name;
 
 use crate::utils::ensure_network_exists;
 
+use super::container_download::{gzip_file_out_of_container, CopyOutFailure};
 use super::error::{EngineError, Result};
 use super::port_util::{find_available_port, find_available_port_async};
+use super::s3_multipart::{upload_produced, ProducedUploadError, UploadTarget};
 use super::{
     ExternalService, HealthProbeResult, LogicalResource, NewServiceRestoreResult, RecoveryTarget,
     RuntimeEnvVar, ServiceConfig, ServiceResourceLimits, ServiceType,
@@ -75,6 +77,8 @@ const MARIADB_BINLOG_REPLAY_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const MARIADB_RESTORE_HELPER_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const MAX_BINLOG_POSITION: u64 = u32::MAX as u64;
 const MAX_BINLOG_MANIFEST_BYTES: u64 = 1024 * 1024;
+/// Compressed 64 KiB chunks of a binlog segment waiting for its upload.
+const BINLOG_UPLOAD_CHANNEL_CAPACITY: usize = 8;
 const MAX_BINLOG_SEGMENTS: usize = 4096;
 const MAX_BINLOG_COMPRESSED_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_BINLOG_UNCOMPRESSED_BYTES: u64 = 1024 * 1024 * 1024;
@@ -351,6 +355,15 @@ fn parse_log_bin(output: &str) -> Option<bool> {
         "1" | "ON" => Some(true),
         "0" | "OFF" => Some(false),
         _ => None,
+    }
+}
+
+/// The answer of `wc -c` on a closed, non-empty segment.
+fn parse_binlog_size(output: &str) -> std::result::Result<u64, String> {
+    match output.trim().parse::<u64>() {
+        Ok(0) => Err("the file is empty".to_string()),
+        Ok(size) => Ok(size),
+        Err(_) => Err(format!("wc -c answered {:?}", output.trim())),
     }
 }
 
@@ -2168,9 +2181,13 @@ impl MariaDbService {
         .await
     }
 
-    /// Download a single binlog segment out of the container, gzip it, and PUT
-    /// it to its S3 key. Reads the file as a tar stream so the raw bytes are
-    /// preserved (an `exec cat` through the log-mux corrupts binary data).
+    /// Stream a single binlog segment out of the container, gzipped, to its S3
+    /// key.
+    ///
+    /// A segment is up to `max_binlog_size` (1 GiB by default), and larger when
+    /// one transaction is, so it is never held in memory or on this host's
+    /// disk: at most one upload part is buffered. The segment is closed, so its
+    /// size is final and an incomplete read cannot pass for a whole one.
     async fn ship_one_binlog(
         &self,
         s3_client: &aws_sdk_s3::Client,
@@ -2179,95 +2196,63 @@ impl MariaDbService {
         file: &str,
         key: &str,
     ) -> Result<()> {
-        use std::io::Write;
-
-        let bytes = self
-            .read_binlog_from_container(container_name, file)
-            .await?;
-
-        let gzipped = {
-            let mut encoder =
-                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-            encoder.write_all(&bytes)?;
-            encoder.finish()?
-        };
-
-        s3_client
-            .put_object()
-            .bucket(bucket)
-            .key(key)
-            .body(aws_sdk_s3::primitives::ByteStream::from(gzipped))
-            .content_type("application/x-gzip")
-            .send()
-            .await
-            .map_err(|e| {
-                EngineError::failed(
-                    &self.name,
-                    format!("Failed to upload binlog to s3://{}/{}: {}", bucket, key, e),
-                )
-            })?;
-
+        let path = format!("/var/lib/mysql/{}", file);
+        let size = self.binlog_size(container_name, &path).await?;
+        let (chunks_tx, chunks_rx) = tokio::sync::mpsc::channel(BINLOG_UPLOAD_CHANNEL_CAPACITY);
+        upload_produced(
+            s3_client,
+            UploadTarget {
+                bucket,
+                key,
+                service: &self.name,
+                content_type: "application/x-gzip",
+            },
+            chunks_rx,
+            gzip_file_out_of_container(&self.docker, container_name, &path, size, chunks_tx),
+        )
+        .await
+        .map_err(|error| {
+            EngineError::failed(
+                &self.name,
+                match error {
+                    ProducedUploadError::Produce(CopyOutFailure::Cancelled) => format!(
+                        "Reading binlog {file} from container {container_name} was cancelled"
+                    ),
+                    ProducedUploadError::Produce(CopyOutFailure::Failed(reason)) => format!(
+                        "Failed to read binlog {file} from container {container_name}: {reason}"
+                    ),
+                    ProducedUploadError::Upload(error) => {
+                        format!("Failed to upload binlog {file}: {error}")
+                    }
+                },
+            )
+        })?;
         Ok(())
     }
 
-    /// Read `/var/lib/mysql/{file}` out of the container as raw bytes via the
-    /// Docker tar download API (preserves binary content).
-    async fn read_binlog_from_container(
-        &self,
-        container_name: &str,
-        file: &str,
-    ) -> Result<Vec<u8>> {
-        use std::io::Read;
-
-        let path = format!("/var/lib/mysql/{}", file);
-        let options = bollard::query_parameters::DownloadFromContainerOptionsBuilder::default()
-            .path(&path)
-            .build();
-
-        let mut tar_stream = self
-            .docker
-            .download_from_container(container_name, Some(options));
-
-        let mut tar_bytes: Vec<u8> = Vec::new();
-        while let Some(chunk) = tar_stream.next().await {
-            let bytes = chunk.map_err(|e| {
-                EngineError::failed(
-                    &self.name,
-                    format!("Failed to download binlog {} from container: {}", file, e),
-                )
-            })?;
-            tar_bytes.extend_from_slice(&bytes);
-        }
-
-        let mut archive = tar::Archive::new(std::io::Cursor::new(tar_bytes));
-        let entries = archive.entries().map_err(|e| {
+    /// Size of the closed segment at `path`. A restore refuses an empty
+    /// segment, so shipping one would only hide that it was not readable.
+    async fn binlog_size(&self, container_name: &str, path: &str) -> Result<u64> {
+        let output = self
+            .run_container_command(
+                container_name,
+                vec![
+                    "sh".to_string(),
+                    "-c".to_string(),
+                    "wc -c < \"$1\"".to_string(),
+                    "sh".to_string(),
+                    path.to_string(),
+                ],
+                None,
+                Duration::from_secs(15),
+            )
+            .await?;
+        parse_binlog_size(&output).map_err(|reason| {
             EngineError::failed(
                 &self.name,
-                format!("Failed to read binlog tar archive for {}: {}", file, e),
+                format!("Failed to size binlog {path} in container {container_name}: {reason}"),
             )
-        })?;
-        for entry in entries {
-            let mut entry = entry.map_err(|e| {
-                EngineError::failed(
-                    &self.name,
-                    format!("Failed to read binlog tar entry: {}", e),
-                )
-            })?;
-            let mut content = Vec::new();
-            entry.read_to_end(&mut content).map_err(|e| {
-                EngineError::failed(
-                    &self.name,
-                    format!("Failed to read binlog bytes for {}: {}", file, e),
-                )
-            })?;
-            if !content.is_empty() {
-                return Ok(content);
-            }
-        }
-        Err(EngineError::failed(
-            &self.name,
-            format!("Binlog segment {} not found in container tar archive", file),
-        ))
+        })
     }
 
     /// Fetch + parse the binlog manifest from S3. Returns the default (empty)
@@ -5219,6 +5204,15 @@ mod tests {
         ));
         assert_eq!(command, expected);
         assert!(command.contains(&"--log-bin=mysql-bin".to_string()));
+    }
+
+    #[test]
+    fn a_binlog_size_is_a_positive_number() {
+        assert_eq!(parse_binlog_size("1073741824\n"), Ok(1_073_741_824));
+        assert_eq!(parse_binlog_size("   42"), Ok(42));
+        assert!(parse_binlog_size("0").expect_err("empty").contains("empty"));
+        assert!(parse_binlog_size("").is_err());
+        assert!(parse_binlog_size("wc: no such file").is_err());
     }
 
     #[test]

@@ -46,7 +46,7 @@ use super::mariadb::{
 use super::postgres_walg_backup::{
     refuse_overlapping_backup_push, run_walg_exec, walg_identity_env, WalgBaseBackupError,
 };
-use super::worker_data::MultipartUpload;
+use super::s3_multipart::MultipartUpload;
 use super::{EngineError, S3Credentials, ServiceConfig, ServiceType};
 
 /// What WAL-G streams for a MariaDB base: `mariadb-backup --stream=mbstream`
@@ -421,7 +421,7 @@ pub async fn dump_backup(
     .await
     .map_err(|source| MariadbNodeError::Upload {
         service_id: dump.service_id,
-        source: Box::new(source),
+        source: Box::new(source.into()),
     })?;
     let mut stderr = String::new();
     loop {
@@ -442,7 +442,7 @@ pub async fn dump_backup(
                     upload.abort().await;
                     return Err(MariadbNodeError::Upload {
                         service_id: dump.service_id,
-                        source: Box::new(source),
+                        source: Box::new(source.into()),
                     });
                 }
             }
@@ -490,7 +490,7 @@ pub async fn dump_backup(
         .await
         .map_err(|source| MariadbNodeError::Upload {
             service_id: dump.service_id,
-            source: Box::new(source),
+            source: Box::new(source.into()),
         })
 }
 

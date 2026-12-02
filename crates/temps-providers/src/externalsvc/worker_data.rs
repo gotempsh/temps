@@ -39,8 +39,6 @@
 use std::net::IpAddr;
 use std::sync::Arc;
 
-use aws_sdk_s3::primitives::ByteStream;
-use aws_sdk_s3::types::{CompletedMultipartUpload, CompletedPart};
 use bollard::models::{ContainerCreateBody, HostConfig};
 use bollard::query_parameters::{
     AttachContainerOptionsBuilder, CreateContainerOptionsBuilder, InspectContainerOptions,
@@ -55,6 +53,7 @@ use temps_service_protocol::{
 use tracing::{info, warn};
 
 use super::managed_s3::S3Location;
+use super::s3_multipart::{MultipartUpload, MultipartUploadError};
 use super::{
     managed_instance_name, resolve_runtime_target, EngineError, ExternalService, GarageService,
     ManagedS3Backend, ManagedS3BackendKind, ManagedS3BackendSelection, ManagedS3Error,
@@ -62,10 +61,6 @@ use super::{
     ServiceConfig, ServiceType,
 };
 
-/// Size of one uploaded part, and so the memory one dump holds. S3 allows
-/// 10,000 parts, so a dump may reach 160 GiB.
-const PART_SIZE: usize = 16 * 1024 * 1024;
-const MAX_PARTS: i32 = 10_000;
 /// How much of a failed dump's stderr is kept for its error.
 const STDERR_TAIL_BYTES: usize = 4 * 1024;
 /// Memory of one dump helper, swap included: the dump tools stream, so this
@@ -73,6 +68,23 @@ const STDERR_TAIL_BYTES: usize = 4 * 1024;
 const HELPER_MEMORY_BYTES: i64 = 1024 * 1024 * 1024;
 /// Processes in one dump helper: a shell, the client, the dump tool, gzip.
 const HELPER_PIDS_LIMIT: i64 = 64;
+
+impl From<MultipartUploadError> for WorkerDataError {
+    fn from(error: MultipartUploadError) -> Self {
+        let MultipartUploadError {
+            service,
+            bucket,
+            key,
+            reason,
+        } = error;
+        Self::Upload {
+            service,
+            bucket,
+            key,
+            reason,
+        }
+    }
+}
 
 /// The dump helper's host settings: on the service network, bounded in
 /// memory and processes, without new privileges. `volumes_from` mounts the
@@ -919,7 +931,14 @@ pub(crate) async fn stream_helper_to_s3(
     );
 
     let client = s3_credentials(destination).build_s3_client().await;
-    let mut upload = MultipartUpload::start(client, destination, key, &service).await?;
+    let mut upload = MultipartUpload::start_in(
+        client,
+        &destination.bucket,
+        key,
+        &service,
+        "application/octet-stream",
+    )
+    .await?;
     let mut stderr_tail: Vec<u8> = Vec::new();
     let mut output = attached.output;
     let streamed = async {
@@ -982,7 +1001,7 @@ pub(crate) async fn stream_helper_to_s3(
             stderr: sensitive.redact(stderr.trim()),
         });
     }
-    if upload.total == 0 {
+    if upload.written() == 0 {
         upload.abort().await;
         return Err(WorkerDataError::EmptyDump { service, tool });
     }
@@ -995,215 +1014,6 @@ pub(crate) async fn stream_helper_to_s3(
         "Worker service dump uploaded"
     );
     Ok(size)
-}
-
-/// An S3 multipart upload fed one buffered part at a time. Aborted when
-/// dropped before it completed, so a cancelled dump leaves no parts behind.
-pub(crate) struct MultipartUpload {
-    client: aws_sdk_s3::Client,
-    bucket: String,
-    key: String,
-    service: String,
-    upload_id: Option<String>,
-    parts: Vec<CompletedPart>,
-    buffer: Vec<u8>,
-    total: u64,
-}
-
-impl MultipartUpload {
-    async fn start(
-        client: aws_sdk_s3::Client,
-        destination: &WorkerS3Destination,
-        key: &str,
-        service: &str,
-    ) -> Result<Self, WorkerDataError> {
-        Self::start_in(
-            client,
-            &destination.bucket,
-            key,
-            service,
-            "application/octet-stream",
-        )
-        .await
-    }
-
-    /// Start an upload of `key` in `bucket`, stored as `content_type`.
-    pub(crate) async fn start_in(
-        client: aws_sdk_s3::Client,
-        bucket: &str,
-        key: &str,
-        service: &str,
-        content_type: &str,
-    ) -> Result<Self, WorkerDataError> {
-        let created = client
-            .create_multipart_upload()
-            .bucket(bucket)
-            .key(key)
-            .content_type(content_type)
-            .send()
-            .await
-            .map_err(|error| WorkerDataError::Upload {
-                service: service.to_string(),
-                bucket: bucket.to_string(),
-                key: key.to_string(),
-                reason: format!(
-                    "starting the upload: {}",
-                    aws_sdk_s3::error::DisplayErrorContext(&error)
-                ),
-            })?;
-        let upload_id = created.upload_id.ok_or_else(|| WorkerDataError::Upload {
-            service: service.to_string(),
-            bucket: bucket.to_string(),
-            key: key.to_string(),
-            reason: "the storage returned no upload id".to_string(),
-        })?;
-        Ok(Self {
-            client,
-            bucket: bucket.to_string(),
-            key: key.to_string(),
-            service: service.to_string(),
-            upload_id: Some(upload_id),
-            parts: Vec::new(),
-            buffer: Vec::with_capacity(PART_SIZE),
-            total: 0,
-        })
-    }
-
-    fn error(&self, reason: String) -> WorkerDataError {
-        WorkerDataError::Upload {
-            service: self.service.clone(),
-            bucket: self.bucket.clone(),
-            key: self.key.clone(),
-            reason,
-        }
-    }
-
-    /// Bytes written so far.
-    pub(crate) fn written(&self) -> u64 {
-        self.total
-    }
-
-    pub(crate) async fn write(&mut self, bytes: &[u8]) -> Result<(), WorkerDataError> {
-        self.buffer.extend_from_slice(bytes);
-        self.total += bytes.len() as u64;
-        if self.buffer.len() >= PART_SIZE {
-            self.send_part().await?;
-        }
-        Ok(())
-    }
-
-    async fn send_part(&mut self) -> Result<(), WorkerDataError> {
-        if self.buffer.is_empty() {
-            return Ok(());
-        }
-        let Some(upload_id) = self.upload_id.clone() else {
-            return Err(self.error("the upload was already closed".to_string()));
-        };
-        let part_number = i32::try_from(self.parts.len() + 1).unwrap_or(i32::MAX);
-        if part_number > MAX_PARTS {
-            return Err(self.error(format!(
-                "the dump is larger than {MAX_PARTS} parts of {PART_SIZE} bytes"
-            )));
-        }
-        let body = std::mem::replace(&mut self.buffer, Vec::with_capacity(PART_SIZE));
-        let sent = self
-            .client
-            .upload_part()
-            .bucket(&self.bucket)
-            .key(&self.key)
-            .upload_id(upload_id)
-            .part_number(part_number)
-            .body(ByteStream::from(body))
-            .send()
-            .await
-            .map_err(|error| {
-                self.error(format!(
-                    "uploading part {part_number}: {}",
-                    aws_sdk_s3::error::DisplayErrorContext(&error)
-                ))
-            })?;
-        self.parts.push(
-            CompletedPart::builder()
-                .part_number(part_number)
-                .set_e_tag(sent.e_tag)
-                .build(),
-        );
-        Ok(())
-    }
-
-    pub(crate) async fn finish(mut self) -> Result<u64, WorkerDataError> {
-        let result = self.complete().await;
-        if result.is_err() {
-            self.abort().await;
-        }
-        result
-    }
-
-    async fn complete(&mut self) -> Result<u64, WorkerDataError> {
-        self.send_part().await?;
-        let Some(upload_id) = self.upload_id.clone() else {
-            return Err(self.error("the upload was already closed".to_string()));
-        };
-        self.client
-            .complete_multipart_upload()
-            .bucket(&self.bucket)
-            .key(&self.key)
-            .upload_id(upload_id)
-            .multipart_upload(
-                CompletedMultipartUpload::builder()
-                    .set_parts(Some(self.parts.clone()))
-                    .build(),
-            )
-            .send()
-            .await
-            .map_err(|error| {
-                self.error(format!(
-                    "completing the upload: {}",
-                    aws_sdk_s3::error::DisplayErrorContext(&error)
-                ))
-            })?;
-        self.upload_id = None;
-        Ok(self.total)
-    }
-
-    pub(crate) async fn abort(&mut self) {
-        let Some(upload_id) = self.upload_id.take() else {
-            return;
-        };
-        abort_upload(&self.client, &self.bucket, &self.key, &upload_id).await;
-    }
-}
-
-impl Drop for MultipartUpload {
-    fn drop(&mut self) {
-        let Some(upload_id) = self.upload_id.take() else {
-            return;
-        };
-        let client = self.client.clone();
-        let bucket = self.bucket.clone();
-        let key = self.key.clone();
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn(async move { abort_upload(&client, &bucket, &key, &upload_id).await });
-        }
-    }
-}
-
-async fn abort_upload(client: &aws_sdk_s3::Client, bucket: &str, key: &str, upload_id: &str) {
-    if let Err(error) = client
-        .abort_multipart_upload()
-        .bucket(bucket)
-        .key(key)
-        .upload_id(upload_id)
-        .send()
-        .await
-    {
-        warn!(
-            bucket,
-            key,
-            error = %aws_sdk_s3::error::DisplayErrorContext(&error),
-            "aborting an unfinished dump upload failed; the bucket's lifecycle removes its parts"
-        );
-    }
 }
 
 #[cfg(test)]
