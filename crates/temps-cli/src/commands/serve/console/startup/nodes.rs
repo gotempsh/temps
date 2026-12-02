@@ -73,6 +73,7 @@ pub(super) fn start_node_control(
             // Node silence only counts from when this process started watching
             // heartbeats: while it was down it recorded none.
             let mut heartbeat_watch = HeartbeatWatch::start(chrono::Utc::now());
+            let mut resource_watch = NodeResourceWatch::default();
             loop {
                 interval.tick().await;
                 let watching_since = heartbeat_watch.tick(chrono::Utc::now());
@@ -157,10 +158,21 @@ pub(super) fn start_node_control(
                 if let (Some(ref alarm_service), Some(ref config_service)) =
                     (&health_alarm_service, &health_config_service)
                 {
-                    check_node_resources(health_db.as_ref(), config_service, alarm_service).await;
+                    check_node_resources(
+                        health_db.as_ref(),
+                        config_service,
+                        alarm_service,
+                        &mut resource_watch,
+                    )
+                    .await;
                     // The control plane isn't a `nodes` row, so it's excluded
                     // from the query above — alert on its own metrics separately.
-                    check_control_plane_resources(config_service, alarm_service).await;
+                    check_control_plane_resources(
+                        config_service,
+                        alarm_service,
+                        &mut resource_watch,
+                    )
+                    .await;
                 }
 
                 // Transition fully-drained nodes from "draining" to "drained".

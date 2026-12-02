@@ -170,6 +170,8 @@ impl AlarmType {
         matches!(
             self,
             Self::NodeOffline
+                | Self::NodeFailover
+                | Self::NodeResourcePressure
                 | Self::DnsResolverDown
                 | Self::DnsSyncStale
                 | Self::DnsQueryFailures
@@ -1002,10 +1004,34 @@ impl AlarmService {
         self.resolve_firing_alarms(open, alarm_type).await
     }
 
-    /// Resolve one node's open alarms of `alarm_type`, leaving other nodes' alone.
-    /// Acknowledged ones count: left open, one would outlive the outage it was about
-    /// and stand in for the node's next one. Node alarms carry the node as
-    /// `metadata.node_id`, alarms fired before this method existed included.
+    /// Every open (firing or acknowledged) alarm of `alarm_type` that belongs
+    /// to no project, for a monitor that raises one per node and metric and
+    /// closes each when its own condition ends.
+    pub async fn open_system_alarms(
+        &self,
+        alarm_type: AlarmType,
+    ) -> Result<Vec<alarms::Model>, AlarmError> {
+        Ok(alarms::Entity::find()
+            .filter(alarms::Column::ProjectId.is_null())
+            .filter(alarms::Column::AlarmType.eq(alarm_type.as_str()))
+            .filter(alarms::Column::Status.is_in([
+                AlarmStatus::Firing.as_str(),
+                AlarmStatus::Acknowledged.as_str(),
+            ]))
+            .all(self.db.as_ref())
+            .await?)
+    }
+
+    /// Resolve `alarms`, read with [`Self::open_system_alarms`] for the same
+    /// `alarm_type`.
+    pub async fn resolve_open_alarms(
+        &self,
+        alarms: Vec<alarms::Model>,
+        alarm_type: AlarmType,
+    ) -> Result<Vec<i32>, AlarmError> {
+        self.resolve_firing_alarms(alarms, alarm_type).await
+    }
+
     /// Whether a firing or acknowledged alarm of `alarm_type` is open for
     /// `node_id`, so a monitor raises a condition once, not every pass.
     pub async fn has_open_node_alarm(
@@ -1026,6 +1052,10 @@ impl AlarmService {
         Ok(open > 0)
     }
 
+    /// Resolve one node's open alarms of `alarm_type`, leaving other nodes' alone.
+    /// Acknowledged ones count: left open, one would outlive the outage it was about
+    /// and stand in for the node's next one. Node alarms carry the node as
+    /// `metadata.node_id`, alarms fired before this method existed included.
     pub async fn resolve_node_alarms(
         &self,
         node_id: i32,
@@ -3547,9 +3577,11 @@ mod tests {
     }
 
     #[test]
-    fn dns_alarms_are_node_scoped() {
+    fn node_and_dns_alarms_are_node_scoped() {
         for alarm_type in [
             AlarmType::NodeOffline,
+            AlarmType::NodeFailover,
+            AlarmType::NodeResourcePressure,
             AlarmType::DnsResolverDown,
             AlarmType::DnsSyncStale,
             AlarmType::DnsQueryFailures,
@@ -3557,7 +3589,6 @@ mod tests {
         ] {
             assert!(alarm_type.is_node_scoped(), "{}", alarm_type.as_str());
         }
-        assert!(!AlarmType::NodeFailover.is_node_scoped());
         assert!(!AlarmType::DiskSpaceLow.is_node_scoped());
     }
 
