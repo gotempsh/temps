@@ -234,8 +234,10 @@ async fn relay_connection(
     tokio::select! {
         answered = &mut to_client => answered.map(drop),
         sent = &mut to_service => {
-            let answered = tokio::time::timeout(grace, &mut to_client).await;
+            // A client that reset the connection is gone: end now, without
+            // holding the slot and the upstream through the grace.
             sent?;
+            let answered = tokio::time::timeout(grace, &mut to_client).await;
             match answered {
                 Ok(answered) => answered.map(drop),
                 // The service is still open: the client left, so it is done.
@@ -421,6 +423,21 @@ mod tests {
             Box::new(TcpStream::connect(service).await.unwrap());
         let relay = tokio::spawn(relay_connection(inbound, upstream, grace));
         (client, relay)
+    }
+
+    // A client that resets the connection ends the relay at once with the
+    // error, without waiting out the grace a closing client gets.
+    #[tokio::test]
+    async fn a_client_that_resets_ends_the_connection_without_the_grace() {
+        let (client, relay) = relayed_to(holding_server().await, Duration::from_secs(30)).await;
+        client.set_zero_linger().unwrap();
+        drop(client);
+
+        let ended = tokio::time::timeout(Duration::from_secs(5), relay)
+            .await
+            .expect("a reset ends the relay before the grace")
+            .unwrap();
+        assert!(ended.is_err(), "the reset is reported: {ended:?}");
     }
 
     // A client that hangs up must not hold the connection open forever when
