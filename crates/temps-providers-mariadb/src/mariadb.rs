@@ -358,6 +358,20 @@ fn parse_log_bin(output: &str) -> Option<bool> {
     }
 }
 
+/// Dump every user database as SQL. Each schema name is one argument after
+/// `--`, so a name can never be read as an option. A listing that fails ends
+/// the script: it is not a server without databases.
+const DUMP_DATABASES_SHELL: &str = "if command -v mariadb >/dev/null 2>&1; then client=mariadb; else client=mysql; fi; \
+     if command -v mariadb-dump >/dev/null 2>&1; then dump=mariadb-dump; else dump=mysqldump; fi; \
+     dbs=$($client -N -B -uroot -e \"SELECT SCHEMA_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME NOT IN ('information_schema','mysql','performance_schema','sys') ORDER BY SCHEMA_NAME\") \
+     || { status=$?; echo \"temps: listing the databases failed with status $status\" >&2; exit \"$status\"; }; \
+     if [ -z \"$dbs\" ]; then \
+         echo '-- No user databases to dump'; \
+         exit 0; \
+     fi; \
+     set -f; IFS='\n'; set -- $dbs; unset IFS; \
+     $dump --single-transaction --quick -uroot --databases -- \"$@\"";
+
 /// The answer of `wc -c` on a closed, non-empty segment.
 fn parse_binlog_size(output: &str) -> std::result::Result<u64, String> {
     match output.trim().parse::<u64>() {
@@ -2662,16 +2676,7 @@ impl MariaDbService {
         let cmd = [
             "sh".to_string(),
             "-c".to_string(),
-            "if command -v mariadb >/dev/null 2>&1; then client=mariadb; else client=mysql; fi; \
-             if command -v mariadb-dump >/dev/null 2>&1; then dump=mariadb-dump; else dump=mysqldump; fi; \
-             dbs=$($client -N -B -uroot -e \"SELECT SCHEMA_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME NOT IN ('information_schema','mysql','performance_schema','sys') ORDER BY SCHEMA_NAME\"); \
-             if [ -z \"$dbs\" ]; then \
-                 echo '-- No user databases to dump'; \
-                 exit 0; \
-             fi; \
-             set -f; IFS='\n'; set -- $dbs; unset IFS; \
-             $dump --single-transaction --quick -uroot --databases -- \"$@\""
-            .to_string(),
+            DUMP_DATABASES_SHELL.to_string(),
         ];
 
         tokio::time::timeout(MARIADB_BACKUP_EXEC_TIMEOUT, async {
@@ -5204,6 +5209,39 @@ mod tests {
         ));
         assert_eq!(command, expected);
         assert!(command.contains(&"--log-bin=mysql-bin".to_string()));
+    }
+
+    /// A refused listing is not a server without databases.
+    #[test]
+    fn a_dump_fails_when_the_databases_cannot_be_listed() {
+        use std::os::unix::fs::PermissionsExt;
+        for (client, code, dumped) in [
+            ("echo denied >&2; exit 1", 1, ""),
+            ("true", 0, "-- No user databases to dump\n"),
+            ("echo shop", 0, "dump of shop\n"),
+        ] {
+            let dir = tempfile::tempdir().expect("dir");
+            for (name, body) in [
+                ("mariadb", client),
+                (
+                    "mariadb-dump",
+                    "for a in \"$@\"; do last=$a; done; echo \"dump of $last\"",
+                ),
+            ] {
+                let path = dir.path().join(name);
+                std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write");
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+                    .expect("executable");
+            }
+            let output = std::process::Command::new("sh")
+                .args(["-c", DUMP_DATABASES_SHELL])
+                .env("PATH", format!("{}:/usr/bin:/bin", dir.path().display()))
+                .output()
+                .expect("run sh");
+
+            assert_eq!(output.status.code(), Some(code), "{client}: {output:?}");
+            assert_eq!(String::from_utf8_lossy(&output.stdout), dumped, "{client}");
+        }
     }
 
     #[test]
