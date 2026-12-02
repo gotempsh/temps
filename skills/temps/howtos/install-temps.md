@@ -156,8 +156,8 @@ with `sudo -n`.
      . /etc/os-release
      apt-get update
      if [ -z "$(apt-cache madison docker-compose-plugin)" ]; then
-       if grep -rqsE "^[^#]*download[.]docker[.]com" /etc/apt/sources.list /etc/apt/sources.list.d; then
-         echo "The Docker repository configured in /etc/apt does not offer docker-compose-plugin for this system." >&2
+       if apt-get update --print-uris | grep -q "//download[.]docker[.]com/"; then
+         echo "The Docker repository configured in /etc/apt could not be reached or does not offer docker-compose-plugin for this system." >&2
          exit 1
        fi
        apt-get install -y ca-certificates curl
