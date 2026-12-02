@@ -2514,15 +2514,15 @@ mod tests {
             Err(error) => panic!("failed to create test database: {error}"),
         };
         let dns_server = MockServer::start().await;
-        // Once for a stale value before publishing, once to remove the
-        // published record after validation.
+        // Only to remove the published record after validation: values
+        // already at the name (another order's) are left alone.
         Mock::given(method("POST"))
             .and(path("/clear-txt"))
             .and(body_json(serde_json::json!({
                 "host": "_acme-challenge.app.example.com."
             })))
             .respond_with(ResponseTemplate::new(200))
-            .expect(2)
+            .expect(1)
             .mount(&dns_server)
             .await;
         Mock::given(method("POST"))
@@ -2865,6 +2865,96 @@ mod tests {
             .expect("domain exists");
         assert_eq!(renewed.status, "active");
         assert_eq!(audit.operations.lock().unwrap().len(), 1);
+    }
+
+    /// A create the provider may have applied without saying so leaves a TXT
+    /// record only a person can remove. Nobody follows the background run,
+    /// so the domain's renewal timeline says so.
+    #[tokio::test]
+    #[serial_test::serial(dns_renewal_db)]
+    async fn test_console_dns01_order_records_manual_dns_cleanup_in_history() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let Some(fixture) = DnsAutomationFixture::new("dns01-manual-cleanup").await else {
+            return;
+        };
+        let dns_server = MockServer::start().await;
+        // The create fails without saying whether it was applied.
+        Mock::given(method("POST"))
+            .and(path("/set-txt"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&dns_server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&dns_server)
+            .await;
+        fixture.add_zone("example.com", dns_server.uri()).await;
+        let gate = default_policy_slot();
+        let domain_service = fixture.domain_service();
+        let domain = domain_service
+            .create_domain("*.preview.example.com", "dns-01")
+            .await
+            .expect("create wildcard domain");
+        let challenge = domain_service
+            .request_challenge("*.preview.example.com", "acme@example.com")
+            .await
+            .expect("create the order, as the console does");
+        let audit = Arc::new(RecordingAuditLogger::default());
+        let automation = crate::Dns01Automation {
+            providers: fixture.dns_provider_service.as_ref(),
+            policy: crate::Dns01Policy::Unattended(Some(gate.as_ref())),
+            audit: Some(audit.as_ref()),
+            report_telemetry: false,
+        };
+
+        std::env::set_var("TEMPS_ALLOW_PEBBLE_PROVIDER", "1");
+        let outcome = domain_service
+            .complete_dns01_order_through_provider(
+                domain.id,
+                &challenge.token,
+                "acme@example.com",
+                &automation,
+            )
+            .await;
+        std::env::remove_var("TEMPS_ALLOW_PEBBLE_PROVIDER");
+
+        assert!(outcome.is_err(), "publishing failed: {outcome:?}");
+        assert_eq!(
+            fixture
+                .certificate_provider
+                .completion_calls
+                .load(AtomicOrdering::SeqCst),
+            0
+        );
+        let (attempts, _) = domain_service
+            .list_renewal_attempts(domain.id, 1, 20)
+            .await
+            .expect("list renewal attempts");
+        let manual = attempts
+            .iter()
+            .find(|attempt| attempt.error_type.as_deref() == Some("manual_dns_cleanup"))
+            .unwrap_or_else(|| panic!("manual cleanup is recorded: {attempts:?}"));
+        assert_eq!(manual.stage, "dns_automation");
+        assert_eq!(manual.outcome, "manual");
+        let error = manual.error.as_deref().unwrap_or_default();
+        assert!(error.contains("Manual DNS cleanup required"), "{error}");
+        // It names the order that left the records: the domain may have a
+        // newer one by the time someone reads it.
+        let order_url = fixture
+            .repository
+            .find_acme_order_by_domain(domain.id)
+            .await
+            .expect("query order")
+            .expect("the order keeps its receipt")
+            .order_url;
+        assert!(error.contains(&order_url), "{error}");
+        assert!(error.contains("only if"), "{error}");
+        assert!(!error.contains("secret-acme-proof"), "{error}");
+        // The failed publish keeps its own entry.
+        assert!(attempts.iter().any(|attempt| attempt.outcome == "failed"
+            && attempt.error_type.as_deref() == Some("dns_automation_failed")));
     }
     use crate::tls::errors::ProviderError;
     use crate::tls::models::{

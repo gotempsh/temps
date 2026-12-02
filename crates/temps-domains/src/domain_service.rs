@@ -1045,7 +1045,7 @@ impl DomainService {
         domain_id: i32,
         user_email: &str,
     ) -> Result<domains::Model, DomainServiceError> {
-        self.complete_challenge_with(DomainLookup::Id(domain_id), user_email, true)
+        self.complete_challenge_with(DomainLookup::Id(domain_id), user_email, true, None)
             .await
     }
 
@@ -1072,7 +1072,7 @@ impl DomainService {
         domain_name: &str,
         user_email: &str,
     ) -> Result<domains::Model, DomainServiceError> {
-        self.complete_challenge_with(DomainLookup::Name(domain_name), user_email, true)
+        self.complete_challenge_with(DomainLookup::Name(domain_name), user_email, true, None)
             .await
     }
 
@@ -1084,15 +1084,19 @@ impl DomainService {
         domain_name: &str,
         user_email: &str,
     ) -> Result<domains::Model, DomainServiceError> {
-        self.complete_challenge_with(DomainLookup::Name(domain_name), user_email, false)
+        self.complete_challenge_with(DomainLookup::Name(domain_name), user_email, false, None)
             .await
     }
 
+    /// With `expected_order_url`, only the order at that URL is submitted:
+    /// one that replaced it meanwhile has its own TXT values, which may not
+    /// be visible yet.
     async fn complete_challenge_with(
         &self,
         target: DomainLookup<'_>,
         user_email: &str,
         report_telemetry: bool,
+        expected_order_url: Option<&str>,
     ) -> Result<domains::Model, DomainServiceError> {
         debug!(
             "Completing challenge for domain: {} with email: {}",
@@ -1118,6 +1122,14 @@ impl DomainService {
                 format!("No ACME order found for domain: {}. Please create an order first using POST /domains/{}/order",
                     domain_name, domain.id)
             ))?;
+        if let Some(expected) = expected_order_url.filter(|expected| *expected != order.order_url) {
+            return Err(DomainServiceError::Challenge(format!(
+                "The ACME order {expected} for {domain_name} (domain ID {domain_id}) was replaced \
+                 by {} before Let's Encrypt was asked to validate it, so Temps left the newer \
+                 order alone. Try again once it has finished.",
+                order.order_url
+            )));
+        }
         let retain_order_for_dns_cleanup = has_pending_dns_cleanup(order.authorizations.as_ref());
 
         // An order we already recorded as invalidated by the ACME server must
@@ -4115,6 +4127,64 @@ mod tests {
             .expect("the new order exists");
         assert_ne!(current.order_url, old_url, "the order was replaced");
         assert_eq!(cleanup_receipt_of(&current), Some(receipt));
+    }
+
+    /// A DNS-01 run submits the order whose records it saw propagate; one
+    /// that replaced it in between has other TXT values and is left alone.
+    #[tokio::test]
+    async fn test_completion_bound_to_an_order_never_submits_its_replacement() {
+        let provider = ScriptedProvider::new(CompletionMode::Succeed);
+        let Some((service, repository, _db, _guard)) = scripted_service(provider.clone()).await
+        else {
+            return;
+        };
+        let name = "bound-order.example.com";
+        let created = service.create_domain(name, "dns-01").await.unwrap();
+        service
+            .request_challenge(name, "ops@example.com")
+            .await
+            .unwrap();
+        let propagated = repository
+            .find_acme_order_by_domain(created.id)
+            .await
+            .unwrap()
+            .expect("the order exists")
+            .order_url;
+        service
+            .request_challenge(name, "ops@example.com")
+            .await
+            .unwrap();
+
+        let error = service
+            .complete_challenge_with(
+                DomainLookup::Name(name),
+                "ops@example.com",
+                false,
+                Some(&propagated),
+            )
+            .await
+            .expect_err("the replacement must not be submitted");
+        assert!(error.to_string().contains("replaced"), "{error}");
+        assert!(error.to_string().contains(&propagated), "{error}");
+        assert_eq!(provider.completions(), 0);
+
+        let current = repository
+            .find_acme_order_by_domain(created.id)
+            .await
+            .unwrap()
+            .expect("the replacement exists")
+            .order_url;
+        assert_ne!(current, propagated);
+        service
+            .complete_challenge_with(
+                DomainLookup::Name(name),
+                "ops@example.com",
+                false,
+                Some(&current),
+            )
+            .await
+            .expect("the expected order completes");
+        assert_eq!(provider.completions(), 1);
     }
 
     /// If the CA call that replaces an order fails, the old order — and the

@@ -12,6 +12,17 @@ use temps_database::DbConnection;
 use super::errors::RepositoryError;
 use super::models::*;
 
+/// What a write conditioned on an order's stored authorizations did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConditionalOrderWrite {
+    Applied,
+    /// No order at that URL any more: cancelled or replaced meanwhile.
+    Missing,
+    /// The order's authorizations no longer equal the expected value: someone
+    /// else saved a newer DNS cleanup receipt, so nothing was written.
+    Changed,
+}
+
 #[async_trait]
 pub trait CertificateRepository: Send + Sync {
     // Certificate operations
@@ -98,16 +109,26 @@ pub trait CertificateRepository: Send + Sync {
         status: &str,
         error: Option<String>,
     ) -> Result<(), RepositoryError>;
-    /// Set the status and authorizations of the order at `order_url`, never
-    /// creating it. `false` when no such order exists any more (cancelled or
-    /// replaced meanwhile).
+    /// Replace the authorizations of the order at `order_url`, never creating
+    /// it and never writing its status: a caller's copy of the order can be
+    /// older than an issuance or invalidation stored meanwhile. With
+    /// `expected`, the write applies only while the stored authorizations
+    /// still equal it, so a caller holding an older copy cannot overwrite a
+    /// DNS cleanup receipt saved since.
     async fn update_acme_order_authorizations(
         &self,
         order_url: &str,
-        status: &str,
+        expected: Option<&serde_json::Value>,
         authorizations: Option<serde_json::Value>,
-    ) -> Result<bool, RepositoryError>;
+    ) -> Result<ConditionalOrderWrite, RepositoryError>;
     async fn delete_acme_order(&self, order_url: &str) -> Result<(), RepositoryError>;
+    /// Delete the order at `order_url` only while its authorizations still
+    /// equal `expected`; see [`Self::update_acme_order_authorizations`].
+    async fn delete_acme_order_if_unchanged(
+        &self,
+        order_url: &str,
+        expected: &serde_json::Value,
+    ) -> Result<ConditionalOrderWrite, RepositoryError>;
 
     // TLS ACME certificate operations (for TLS-ALPN challenges)
     async fn save_tls_acme_certificate(
@@ -135,6 +156,30 @@ impl DefaultCertificateRepository {
             db,
             encryption_service,
         }
+    }
+
+    /// [`ConditionalOrderWrite`] for a conditional write on the order at
+    /// `order_url` that touched `rows_affected` rows.
+    async fn conditional_write_outcome(
+        &self,
+        order_url: &str,
+        rows_affected: u64,
+    ) -> Result<ConditionalOrderWrite, RepositoryError> {
+        use temps_entities::acme_orders;
+
+        if rows_affected > 0 {
+            return Ok(ConditionalOrderWrite::Applied);
+        }
+        let exists = acme_orders::Entity::find()
+            .filter(acme_orders::Column::OrderUrl.eq(order_url))
+            .one(self.db.as_ref())
+            .await?
+            .is_some();
+        Ok(if exists {
+            ConditionalOrderWrite::Changed
+        } else {
+            ConditionalOrderWrite::Missing
+        })
     }
 
     /// Decrypt the private key from an encrypted certificate
@@ -882,13 +927,12 @@ impl CertificateRepository for DefaultCertificateRepository {
     async fn update_acme_order_authorizations(
         &self,
         order_url: &str,
-        status: &str,
+        expected: Option<&serde_json::Value>,
         authorizations: Option<serde_json::Value>,
-    ) -> Result<bool, RepositoryError> {
+    ) -> Result<ConditionalOrderWrite, RepositoryError> {
         use temps_entities::acme_orders;
 
-        let updated = acme_orders::Entity::update_many()
-            .col_expr(acme_orders::Column::Status, Expr::value(status))
+        let mut update = acme_orders::Entity::update_many()
             .col_expr(
                 acme_orders::Column::Authorizations,
                 Expr::value(authorizations),
@@ -897,11 +941,13 @@ impl CertificateRepository for DefaultCertificateRepository {
                 acme_orders::Column::UpdatedAt,
                 Expr::current_timestamp().into(),
             )
-            .filter(acme_orders::Column::OrderUrl.eq(order_url))
-            .exec(self.db.as_ref())
-            .await?;
-
-        Ok(updated.rows_affected > 0)
+            .filter(acme_orders::Column::OrderUrl.eq(order_url));
+        if let Some(expected) = expected {
+            update = update.filter(acme_orders::Column::Authorizations.eq(expected.clone()));
+        }
+        let updated = update.exec(self.db.as_ref()).await?;
+        self.conditional_write_outcome(order_url, updated.rows_affected)
+            .await
     }
 
     async fn delete_acme_order(&self, order_url: &str) -> Result<(), RepositoryError> {
@@ -913,6 +959,22 @@ impl CertificateRepository for DefaultCertificateRepository {
             .await?;
 
         Ok(())
+    }
+
+    async fn delete_acme_order_if_unchanged(
+        &self,
+        order_url: &str,
+        expected: &serde_json::Value,
+    ) -> Result<ConditionalOrderWrite, RepositoryError> {
+        use temps_entities::acme_orders;
+
+        let deleted = acme_orders::Entity::delete_many()
+            .filter(acme_orders::Column::OrderUrl.eq(order_url))
+            .filter(acme_orders::Column::Authorizations.eq(expected.clone()))
+            .exec(self.db.as_ref())
+            .await?;
+        self.conditional_write_outcome(order_url, deleted.rows_affected)
+            .await
     }
 
     async fn save_tls_acme_certificate(
@@ -1188,14 +1250,22 @@ pub mod test_utils {
         async fn update_acme_order_authorizations(
             &self,
             _order_url: &str,
-            _status: &str,
+            _expected: Option<&serde_json::Value>,
             _authorizations: Option<serde_json::Value>,
-        ) -> Result<bool, RepositoryError> {
-            Ok(true)
+        ) -> Result<ConditionalOrderWrite, RepositoryError> {
+            Ok(ConditionalOrderWrite::Applied)
         }
 
         async fn delete_acme_order(&self, _order_url: &str) -> Result<(), RepositoryError> {
             Ok(())
+        }
+
+        async fn delete_acme_order_if_unchanged(
+            &self,
+            _order_url: &str,
+            _expected: &serde_json::Value,
+        ) -> Result<ConditionalOrderWrite, RepositoryError> {
+            Ok(ConditionalOrderWrite::Applied)
         }
 
         async fn save_tls_acme_certificate(
@@ -1380,8 +1450,9 @@ pub mod test_utils {
             assert_eq!(row.on_demand_last_failure_at, None);
         }
 
-        /// Saving a DNS cleanup receipt updates the order in place and
-        /// never brings back an order that was cancelled meanwhile.
+        /// Saving a DNS cleanup receipt updates the order in place, keeps the
+        /// stored status, never overwrites a receipt saved since the writer
+        /// read it, and never brings back an order cancelled meanwhile.
         #[tokio::test]
         async fn updating_order_authorizations_never_recreates_a_deleted_order() {
             use sea_orm::{ActiveModelTrait, Set};
@@ -1438,25 +1509,67 @@ pub mod test_utils {
             .await
             .unwrap();
 
+            let started_from = serde_json::json!({"challenge_type": "dns-01"});
             let receipt = serde_json::json!({"challenge_type": "dns-01", "receipt": true});
-            assert!(repo
-                .update_acme_order_authorizations(order_url, "pending", Some(receipt.clone()))
+            // Issued meanwhile: a receipt saved from an older copy of the
+            // order must not bring back its stale status.
+            repo.update_acme_order_status(order_url, "valid", None)
                 .await
-                .unwrap());
+                .unwrap();
+            assert_eq!(
+                repo.update_acme_order_authorizations(
+                    order_url,
+                    Some(&started_from),
+                    Some(receipt.clone())
+                )
+                .await
+                .unwrap(),
+                ConditionalOrderWrite::Applied
+            );
             let stored = repo
                 .find_acme_order_by_url(order_url)
                 .await
                 .unwrap()
                 .unwrap();
             assert_eq!(stored.authorizations, Some(receipt.clone()));
+            assert_eq!(stored.status, "valid");
             assert_eq!(stored.token.as_deref(), Some("order-token"));
 
-            // Cancelled meanwhile: the update reports it and creates nothing.
-            repo.delete_acme_order(order_url).await.unwrap();
-            assert!(!repo
-                .update_acme_order_authorizations(order_url, "pending", Some(receipt))
+            // A writer still holding the receipt it started from loses to
+            // the one saved since: nothing is overwritten or deleted.
+            let stale = serde_json::json!({"challenge_type": "dns-01", "stale": true});
+            assert_eq!(
+                repo.update_acme_order_authorizations(order_url, Some(&started_from), Some(stale))
+                    .await
+                    .unwrap(),
+                ConditionalOrderWrite::Changed
+            );
+            assert_eq!(
+                repo.delete_acme_order_if_unchanged(order_url, &started_from)
+                    .await
+                    .unwrap(),
+                ConditionalOrderWrite::Changed
+            );
+            let stored = repo
+                .find_acme_order_by_url(order_url)
                 .await
-                .unwrap());
+                .unwrap()
+                .unwrap();
+            assert_eq!(stored.authorizations, Some(receipt.clone()));
+
+            // Cancelled meanwhile: the update reports it and creates nothing.
+            assert_eq!(
+                repo.delete_acme_order_if_unchanged(order_url, &receipt)
+                    .await
+                    .unwrap(),
+                ConditionalOrderWrite::Applied
+            );
+            assert_eq!(
+                repo.update_acme_order_authorizations(order_url, None, Some(receipt))
+                    .await
+                    .unwrap(),
+                ConditionalOrderWrite::Missing
+            );
             assert!(repo
                 .find_acme_order_by_url(order_url)
                 .await
