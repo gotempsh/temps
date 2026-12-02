@@ -199,6 +199,24 @@ pub struct ReachabilityDeps {
     pub public_address: Arc<dyn temps_core::server_public_address::ServerPublicAddress>,
 }
 
+/// An undo's hold on its environment. Dropping it, however the undo ends,
+/// frees the environment for other runs and forgets the answers cached for
+/// it: what the undo removed answers differently now.
+struct UndoClaim {
+    active: Arc<Mutex<HashSet<i32>>>,
+    probes: Arc<Probes>,
+    environment_id: i32,
+}
+
+impl Drop for UndoClaim {
+    fn drop(&mut self) {
+        if let Ok(mut active) = self.active.lock() {
+            active.remove(&self.environment_id);
+        }
+        self.probes.forget_environment(self.environment_id);
+    }
+}
+
 pub struct ReachabilityService {
     pub(super) deps: Arc<ReachabilityDeps>,
     http: reqwest::Client,
@@ -2829,6 +2847,14 @@ impl ReachabilityService {
                 ));
             }
         }
+        // Frees the environment and forgets its answers however the undo
+        // ends: done, failed, or cancelled with its request after removing
+        // some of what the run created.
+        let claim = UndoClaim {
+            active: Arc::clone(&self.active),
+            probes: Arc::clone(&self.probes),
+            environment_id,
+        };
         let ops = self.ops(row.project_id, row.environment_id);
         let mut journal = record.journal.clone();
         let sink = DbSink {
@@ -2836,9 +2862,7 @@ impl ReachabilityService {
             run_id: row.id,
         };
         let outcome = undo(&mut journal, &ops, row.id, &sink).await;
-        self.release(environment_id);
-        // What the undo removed answers differently now.
-        self.probes.forget_environment(environment_id);
+        drop(claim);
         let mut all = record.undo.clone();
         let failed: Vec<String> = outcome
             .results
@@ -5074,6 +5098,35 @@ mod tests {
         assert_eq!(
             ways_in.check_move_off("unrelated.example.com").await,
             Ok(())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_undo_frees_its_environment() {
+        let active = Arc::new(Mutex::new(HashSet::from([7, 8])));
+        let undo = {
+            let claim = UndoClaim {
+                active: Arc::clone(&active),
+                probes: Arc::new(Probes::default()),
+                environment_id: 7,
+            };
+            async move {
+                // The request goes away while the undo waits here.
+                std::future::pending::<()>().await;
+                drop(claim);
+            }
+        };
+        let cancelled = tokio::time::timeout(Duration::from_millis(10), undo).await;
+        assert!(cancelled.is_err(), "the undo should still be waiting");
+
+        let active = active.lock().expect("active environments");
+        assert!(
+            !active.contains(&7),
+            "a cancelled undo kept its environment busy"
+        );
+        assert!(
+            active.contains(&8),
+            "another environment's run was freed too"
         );
     }
 }
