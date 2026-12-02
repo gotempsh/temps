@@ -24,11 +24,39 @@ const INSTALLATIONS = [
 
 type Installation = (typeof INSTALLATIONS)[number]['id']
 
-// Package commands assume Docker's repository is configured. Keep the
-// upgrade scoped to Compose; a system-wide package upgrade is unnecessary.
+// The plugin package exists only in Docker's repository, which a host running
+// its distribution's own Docker does not have: add it when it is missing (an
+// existing entry may use another key, and two keys for one repository break
+// apt). The distribution's Compose package owns the same file, so it goes
+// first. Docker itself and its containers are left alone.
 const COMMANDS = {
-  apt: 'sudo apt-get update && sudo apt-get install docker-compose-plugin',
-  rpm: 'sudo dnf install --refresh docker-compose-plugin',
+  apt: `sudo sh -c '
+set -e
+. /etc/os-release
+if ! apt-cache show docker-compose-plugin >/dev/null 2>&1; then
+  apt-get update
+  apt-get install -y ca-certificates curl
+  install -m 0755 -d /etc/apt/keyrings
+  curl -fsSL "https://download.docker.com/linux/$ID/gpg" -o /etc/apt/keyrings/docker.asc
+  chmod a+r /etc/apt/keyrings/docker.asc
+  echo "deb [signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/$ID $VERSION_CODENAME stable" > /etc/apt/sources.list.d/docker.list
+fi
+apt-get update
+for p in docker-compose docker-compose-v2; do
+  if dpkg -s "$p" >/dev/null 2>&1; then apt-get remove -y "$p"; fi
+done
+apt-get install -y --no-install-recommends docker-compose-plugin
+'`,
+  rpm: `sudo sh -c '
+set -e
+. /etc/os-release
+case "$ID" in fedora|rhel|centos) os=$ID ;; *) os=centos ;; esac
+if [ ! -e /etc/yum.repos.d/docker-ce.repo ]; then
+  curl -fsSL "https://download.docker.com/linux/$os/docker-ce.repo" -o /etc/yum.repos.d/docker-ce.repo
+fi
+if rpm -q docker-compose >/dev/null 2>&1; then dnf remove -y docker-compose; fi
+dnf install -y --refresh --setopt=install_weak_deps=False docker-compose-plugin
+'`,
 }
 
 interface ComposeUpgradeHelpProps {
@@ -99,12 +127,14 @@ export function ComposeUpgradeHelp({
           {command && (
             <div className="space-y-2">
               <p>
-                Run this on the Temps server. It installs or updates the Compose
-                plugin using Docker&apos;s package repository.
+                Run this on the Temps server. It adds Docker&apos;s package
+                repository if needed and installs the Compose plugin from it,
+                replacing the distribution&apos;s own Compose package. Docker
+                and your containers are not touched.
               </p>
               <Command value={command} label="Copy Compose update command" />
               <p className="text-muted-foreground">
-                If the package is missing or still too old, follow{' '}
+                On another distribution, follow{' '}
                 <a
                   href="https://docs.docker.com/compose/install/linux/#install-using-the-repository"
                   target="_blank"
