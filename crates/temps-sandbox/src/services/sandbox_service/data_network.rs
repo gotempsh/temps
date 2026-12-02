@@ -105,65 +105,43 @@ impl SandboxService {
         Ok(containers)
     }
 
+    /// The containers of every service linked to `project_ids`, as each
+    /// service's sandbox access engine names them: the same containers the
+    /// engine names as the host in the credentials it issues, so the network
+    /// and the credentials cannot disagree. A service no engine covers (a
+    /// type without one, a backend the engine does not speak, a service on
+    /// another node) contributes none.
     async fn application_data_service_containers(
         &self,
         project_ids: &[i32],
     ) -> Result<Vec<String>, SandboxError> {
-        let links = project_services::Entity::find()
+        let mut service_ids = project_services::Entity::find()
             .filter(project_services::Column::ProjectId.is_in(project_ids.iter().copied()))
             .all(self.db.as_ref())
-            .await?;
-        let service_ids = links
-            .iter()
+            .await?
+            .into_iter()
             .map(|link| link.service_id)
-            .collect::<std::collections::HashSet<_>>();
-        let services = if service_ids.is_empty() {
-            Vec::new()
-        } else {
-            external_services::Entity::find()
-                .filter(external_services::Column::Id.is_in(service_ids.iter().copied()))
-                .all(self.db.as_ref())
-                .await?
-        };
-        let service_ids = services
-            .iter()
-            .map(|service| service.id)
-            .collect::<std::collections::HashSet<_>>();
-        let members = if service_ids.is_empty() {
-            Vec::new()
-        } else {
-            service_members::Entity::find()
-                .filter(service_members::Column::ServiceId.is_in(service_ids.iter().copied()))
-                .filter(service_members::Column::NodeId.is_null())
-                .all(self.db.as_ref())
-                .await?
-        };
+            .collect::<Vec<_>>();
+        if service_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        service_ids.sort_unstable();
+        service_ids.dedup();
+        let provider = self.credentials_provider()?;
         let mut containers = Vec::new();
-        for service in services {
-            if service.node_id.is_some() {
-                continue;
-            }
-            let service_members = members
-                .iter()
-                .filter(|member| member.service_id == service.id)
-                .map(|member| member.container_name.clone())
-                .collect::<Vec<_>>();
-            if !service_members.is_empty() {
-                containers.extend(service_members);
-                continue;
-            }
-            let derived =
-                service
-                    .container_name
-                    .unwrap_or_else(|| match service.service_type.as_str() {
-                        "postgres" => format!("postgres-{}", service.name),
-                        "redis" => format!("redis-{}", service.name),
-                        "mongodb" => format!("temps-mongodb-{}", service.name),
-                        "mariadb" | "mysql" => format!("mariadb-{}", service.name),
-                        _ => String::new(),
-                    });
-            if !derived.is_empty() {
-                containers.push(derived);
+        for service_id in service_ids {
+            match provider.sandbox_access_containers(service_id).await {
+                Ok(named) => containers.extend(named),
+                // Deleted between reading the links and resolving it: there
+                // is nothing of it left to reach.
+                Err(temps_core::SandboxRuntimeCredentialsError::ServiceNotFound { .. }) => {}
+                Err(error) => {
+                    return Err(SandboxError::DataNetworkServiceUnresolved {
+                        project_ids: project_ids.to_vec(),
+                        service_id,
+                        reason: error.to_string(),
+                    })
+                }
             }
         }
         containers.sort();
@@ -297,3 +275,6 @@ pub(super) fn sandbox_data_network_name(sandbox_public_id: &str) -> Result<Strin
     }
     Ok(format!("temps-sandbox-data-{opaque_id}"))
 }
+
+#[cfg(test)]
+mod tests;

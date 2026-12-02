@@ -395,6 +395,16 @@ pub enum SandboxError {
         reason: String,
     },
 
+    /// The containers of a service linked to a sandbox's projects could not
+    /// be resolved, so the sandbox's data network cannot be reconciled. Fails
+    /// closed: no credentials are issued for a network that is not known.
+    #[error("Failed to resolve the containers of service {service_id} linked to projects {project_ids:?} for a sandbox data network: {reason}")]
+    DataNetworkServiceUnresolved {
+        project_ids: Vec<i32>,
+        service_id: i32,
+        reason: String,
+    },
+
     /// A service a sandbox was asked to link to does not exist.
     #[error("Cannot link sandbox to service {service_id}: no such service")]
     ServiceNotFound { service_id: i32 },

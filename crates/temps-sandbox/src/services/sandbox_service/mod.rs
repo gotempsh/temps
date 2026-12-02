@@ -31,8 +31,7 @@ use temps_config::ConfigService;
 use temps_entities::ingress_mode::SandboxPreviewAccess;
 use temps_entities::{
     agent_runs, ai_application_projects, ai_application_workspaces, ai_applications, environments,
-    external_services, nodes, project_services, projects, sandbox_events, sandbox_services,
-    sandboxes, service_members, users,
+    nodes, project_services, projects, sandbox_events, sandbox_services, sandboxes, users,
 };
 use temps_git::GitProviderManager;
 use temps_sandbox_providers::SandboxCreateConfig;
