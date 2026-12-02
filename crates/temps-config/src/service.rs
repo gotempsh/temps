@@ -5296,19 +5296,7 @@ mod tests {
             Err(error) => panic!("preview gateway settings test database failed: {error}"),
         };
         let service = ConfigService::new(test_config(), database.db.clone());
-        let initial = service.get_settings().await.expect("initial settings");
-        assert!(
-            !initial.preview_gateway.enabled,
-            "a new install starts with the preview gateway off"
-        );
-        service
-            .update_preview_gateway_settings(|gateway| gateway.enabled = true)
-            .await
-            .expect("enable the preview gateway");
-        let stale_bulk_document = service
-            .get_settings()
-            .await
-            .expect("settings after enabling");
+        let stale_bulk_document = service.get_settings().await.expect("initial settings");
         assert!(stale_bulk_document.preview_gateway.enabled);
 
         let saved = service

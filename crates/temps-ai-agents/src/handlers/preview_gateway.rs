@@ -865,20 +865,12 @@ mod tests {
         assert!(!detail.contains("fixture-secret"));
     }
 
-    /// The gateway is off by default; these tests start from a running one.
-    fn enabled_settings() -> PreviewGatewaySettings {
-        PreviewGatewaySettings {
-            enabled: true,
-            ..PreviewGatewaySettings::default()
-        }
-    }
-
     #[test]
     fn saving_disabled_settings_removes_the_gateway_and_enabling_recreates_it() {
-        let enabled = enabled_settings();
+        let enabled = PreviewGatewaySettings::default();
         let disabled = PreviewGatewaySettings {
             enabled: false,
-            ..enabled_settings()
+            ..PreviewGatewaySettings::default()
         };
         assert_eq!(
             switch_effect(&enabled, &disabled),
@@ -899,7 +891,7 @@ mod tests {
 
     #[test]
     fn saving_a_new_port_applies_the_binding_on_an_enabled_gateway() {
-        let current = enabled_settings();
+        let current = PreviewGatewaySettings::default();
         let mut requested = current.clone();
         requested.host_port = 18090;
         assert_eq!(
@@ -918,10 +910,10 @@ mod tests {
 
     #[test]
     fn renaming_an_enabled_gateway_recreates_it_under_the_new_name() {
-        let enabled = enabled_settings();
+        let enabled = PreviewGatewaySettings::default();
         let renamed = PreviewGatewaySettings {
             container_name: "temps-preview-gateway-2".into(),
-            ..enabled_settings()
+            ..PreviewGatewaySettings::default()
         };
         assert_eq!(
             switch_effect(&enabled, &renamed),
@@ -930,7 +922,7 @@ mod tests {
         // A blank name is the default one, so saving it renames nothing.
         let blank = PreviewGatewaySettings {
             container_name: String::new(),
-            ..enabled_settings()
+            ..PreviewGatewaySettings::default()
         };
         assert_eq!(switch_effect(&enabled, &blank), None);
         // A gateway renamed while it is turned off is only removed.
@@ -974,11 +966,7 @@ mod tests {
 
     #[tokio::test]
     async fn operations_that_run_the_gateway_are_refused_while_it_is_disabled() {
-        assert!(require_enabled(&enabled_settings(), "restart").is_ok());
-        assert!(
-            require_enabled(&PreviewGatewaySettings::default(), "restart").is_err(),
-            "a new install starts with the gateway off"
-        );
+        assert!(require_enabled(&PreviewGatewaySettings::default(), "restart").is_ok());
 
         let disabled = PreviewGatewaySettings {
             enabled: false,

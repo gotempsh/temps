@@ -1057,46 +1057,34 @@ fn legacy_preview_gateway_settings_default_to_enabled() {
 }
 
 #[test]
-fn preview_gateway_is_off_when_settings_have_no_gateway_section() {
-    // A new install, or an upgrade from a release that never ran the gateway.
-    assert!(!PreviewGatewaySettings::default().enabled);
-    assert!(!AppSettings::default().preview_gateway.enabled);
-
-    let without_section = serde_json::json!({ "external_url": "https://paas.example.com" });
-    assert!(
-        !AppSettings::from_json(without_section)
-            .preview_gateway
-            .enabled,
-        "settings stored without a preview_gateway section must leave the gateway off"
-    );
-}
-
-#[test]
 fn preview_gateway_choice_survives_a_malformed_sibling_section() {
+    // An administrator's "off" must not read as the default (on) because an
+    // unrelated field does not parse.
+    let disabled = AppSettings::from_json(serde_json::json!({
+        "preview_gateway": { "enabled": false, "host_port": 18090 },
+        "trusted_proxy_cidrs": 42
+    }));
+    assert!(!disabled.preview_gateway.enabled);
+    assert_eq!(disabled.preview_gateway.host_port, 18090);
+
     let enabled = AppSettings::from_json(serde_json::json!({
-        "preview_gateway": { "enabled": true, "host_port": 18090 },
+        "preview_gateway": { "enabled": true },
         "trusted_proxy_cidrs": 42
     }));
     assert!(enabled.preview_gateway.enabled);
-    assert_eq!(enabled.preview_gateway.host_port, 18090);
 
-    // A section written before the switch existed still reads as on.
-    let legacy = AppSettings::from_json(serde_json::json!({
-        "preview_gateway": { "host_port": 8090 },
-        "trusted_proxy_cidrs": 42
-    }));
-    assert!(legacy.preview_gateway.enabled);
-
-    let absent = AppSettings::from_json(serde_json::json!({ "trusted_proxy_cidrs": 42 }));
-    assert!(!absent.preview_gateway.enabled);
-
-    // A gateway section that does not parse is the default, as the
-    // gateway's own start-up reads it.
-    let unreadable = AppSettings::from_json(serde_json::json!({
-        "preview_gateway": { "enabled": "sometimes" },
-        "trusted_proxy_cidrs": 42
-    }));
-    assert!(!unreadable.preview_gateway.enabled);
+    // An absent or unreadable section is the default, as the gateway's own
+    // start-up reads it.
+    for section in [None, Some(serde_json::json!({ "enabled": "sometimes" }))] {
+        let mut stored = serde_json::json!({ "trusted_proxy_cidrs": 42 });
+        if let Some(section) = section {
+            stored["preview_gateway"] = section;
+        }
+        assert_eq!(
+            AppSettings::from_json(stored).preview_gateway.enabled,
+            PreviewGatewaySettings::default().enabled
+        );
+    }
 }
 
 #[test]
