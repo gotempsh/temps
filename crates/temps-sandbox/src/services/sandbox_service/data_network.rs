@@ -179,9 +179,7 @@ impl SandboxService {
         }
         let guard = self.lock_application_workspace(&row.public_id).await;
         if let Err(error) = self.reconcile_existing_data_network_locked(row).await {
-            // Another request started it while this one waited for the lock:
-            // what that one attached must not be taken off live compute.
-            if let VmProbe::Alive(_) = self.registry.probe(row.id, &row.public_id).await {
+            if !self.may_detach_before_start(row).await {
                 return Err(error);
             }
             tracing::warn!(
@@ -194,6 +192,38 @@ impl SandboxService {
             self.apply_data_network(row.id, &row.public_id, &[]).await?;
         }
         Ok(Some(guard))
+    }
+
+    /// Whether a sandbox about to be started may be taken off its data services.
+    /// Hold its lock. `row` was read before waiting for it, and another request
+    /// may have started the sandbox since: what that one attached must not be
+    /// taken off live compute. So the row must still say `stopped`, or the
+    /// provider must prove that the compute behind it is down (a stale
+    /// `running` row). An inconclusive check is no proof.
+    async fn may_detach_before_start(&self, row: &sandboxes::Model) -> bool {
+        let status = match sandboxes::Entity::find_by_id(row.id)
+            .one(self.db.as_ref())
+            .await
+        {
+            Ok(Some(current)) => Some(current.status),
+            Ok(None) => return false,
+            Err(error) => {
+                tracing::warn!(
+                    sandbox_id = %row.public_id,
+                    error = %error,
+                    "could not re-read a sandbox's status before starting it"
+                );
+                None
+            }
+        };
+        match status.as_deref() {
+            Some("stopped") => true,
+            Some("running") | None => matches!(
+                self.registry.probe(row.id, &row.public_id).await,
+                VmProbe::Down(_)
+            ),
+            Some(_) => false,
+        }
     }
 
     /// Return the database containers currently implied by the committed

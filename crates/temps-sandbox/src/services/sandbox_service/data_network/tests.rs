@@ -74,7 +74,14 @@ impl temps_core::SandboxRuntimeCredentialsProvider for FakeCredentials {
         _scope: &SandboxScope,
     ) -> Result<HashMap<String, String>, SandboxRuntimeCredentialsError> {
         match service_id {
-            S3_SERVICE | DOTTED_SERVICE => Ok(HashMap::from([
+            DOTTED_SERVICE => Ok(HashMap::from([(
+                "S3_ENDPOINT".to_string(),
+                format!(
+                    "http://{}:9000",
+                    temps_core::sandbox_host_name("rustfs-files.prod")
+                ),
+            )])),
+            S3_SERVICE => Ok(HashMap::from([
                 (
                     "S3_ENDPOINT".to_string(),
                     "http://rustfs-files:9000".to_string(),
@@ -99,6 +106,8 @@ struct RecordingProvider {
     no_network: bool,
     /// The compute is not running.
     down: bool,
+    /// The liveness check fails.
+    unknown: bool,
     stops: Arc<std::sync::atomic::AtomicUsize>,
 }
 
@@ -161,6 +170,11 @@ impl SandboxProvider for RecordingProvider {
     }
 
     async fn is_alive(&self, _handle: &SandboxHandle) -> Result<bool, AgentError> {
+        if self.unknown {
+            return Err(AgentError::Validation {
+                message: "liveness check failed".to_string(),
+            });
+        }
         Ok(!self.down)
     }
 
@@ -954,6 +968,14 @@ async fn a_dotted_service_gets_its_alias_before_its_credentials_name_it() {
         .expect("issued");
 
     assert_eq!(runtime.connected_service_ids, vec![DOTTED_SERVICE]);
+    let host = temps_core::sandbox_host_name("rustfs-files.prod");
+    assert_eq!(
+        runtime.variables.get("S3_ENDPOINT"),
+        Some(&format!("http://{host}:9000"))
+    );
+    let no_proxy = format!("{SANDBOX_NO_PROXY},{host}");
+    assert_eq!(runtime.variables.get("NO_PROXY"), Some(&no_proxy));
+    assert_eq!(runtime.variables.get("no_proxy"), Some(&no_proxy));
     assert_eq!(
         *networks.lock().expect("network log"),
         vec![(NETWORK.to_string(), vec!["rustfs-files.prod".to_string()])],
@@ -1068,15 +1090,11 @@ async fn a_sandbox_whose_links_cannot_be_resolved_starts_without_data_services()
     let db = Arc::new(
         MockDatabase::new(DatabaseBackend::Postgres)
             .append_query_errors([database_error()])
+            // Still stopped, now that the lock is held.
+            .append_query_results([vec![stopped_row()]])
             .into_connection(),
     );
-    let (service, networks) = service_with_provider(
-        db,
-        RecordingProvider {
-            down: true,
-            ..Default::default()
-        },
-    );
+    let (service, networks) = service_with(db);
 
     service
         .reconcile_data_network_before_start(&stopped_row())
@@ -1089,25 +1107,72 @@ async fn a_sandbox_whose_links_cannot_be_resolved_starts_without_data_services()
     );
 }
 
-#[tokio::test]
-async fn a_second_wake_does_not_detach_a_workspace_the_first_one_started() {
+/// What a wake that read `stopped_row()` does when reconciling fails and
+/// `current` is the row once it holds the lock.
+async fn failed_reconcile_before_start(
+    current: sandboxes::Model,
+    provider: RecordingProvider,
+) -> (bool, Vec<(String, Vec<String>)>) {
     let db = Arc::new(
         MockDatabase::new(DatabaseBackend::Postgres)
             .append_query_errors([database_error()])
+            .append_query_results([vec![current]])
             .into_connection(),
     );
-    // Alive: another request started it while this one held a stale row.
-    let (service, networks) = service_with(db);
-
-    service
+    let (service, networks) = service_with_provider(db, provider);
+    let started = service
         .reconcile_data_network_before_start(&stopped_row())
         .await
-        .expect_err("its failure is reported");
+        .is_ok();
+    let applied = networks.lock().expect("network log").clone();
+    (started, applied)
+}
 
-    assert!(
-        networks.lock().expect("network log").is_empty(),
-        "live compute keeps the services it was started with"
-    );
+#[tokio::test]
+async fn a_second_wake_does_not_detach_a_workspace_the_first_one_started() {
+    for provider in [
+        RecordingProvider::default(),
+        // A check that fails does not prove that the compute is down.
+        RecordingProvider {
+            unknown: true,
+            ..Default::default()
+        },
+    ] {
+        let (started, applied) = failed_reconcile_before_start(sandbox_row(), provider).await;
+        assert!(!started, "its failure is reported");
+        assert!(
+            applied.is_empty(),
+            "live compute keeps the services it was started with"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_stale_running_row_over_dead_compute_may_still_be_detached() {
+    let (started, applied) = failed_reconcile_before_start(
+        sandbox_row(),
+        RecordingProvider {
+            down: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(started);
+    assert_eq!(applied, vec![(NETWORK.to_string(), Vec::new())]);
+}
+
+#[tokio::test]
+async fn a_sandbox_destroyed_while_waiting_for_the_lock_is_not_touched() {
+    let (started, applied) = failed_reconcile_before_start(
+        sandboxes::Model {
+            status: "destroyed".to_string(),
+            ..sandbox_row()
+        },
+        RecordingProvider::default(),
+    )
+    .await;
+    assert!(!started);
+    assert!(applied.is_empty());
 }
 
 #[tokio::test]
@@ -1147,13 +1212,13 @@ async fn a_sandbox_that_cannot_be_detached_does_not_start() {
             .append_query_results([vec![joined_event()]])
             .append_query_results([Vec::<project_services::Model>::new()])
             .append_query_results([Vec::<sandbox_services::Model>::new()])
+            .append_query_results([vec![stopped_row()]])
             .into_connection(),
     );
     let (service, _) = service_with_provider(
         db,
         RecordingProvider {
             fail_network: true,
-            down: true,
             ..Default::default()
         },
     );
