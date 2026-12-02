@@ -979,17 +979,24 @@ async fn bootstrap_console_oidc_from_file(
         return;
     };
     let path = data_dir.join(CONSOLE_OIDC_BOOTSTRAP_FILENAME);
-    match cloud_service.apply_console_oidc_bootstrap_file(&path).await {
+    let route_table =
+        service_context.require_service::<dyn temps_core::route_table::RouteTableRefresher>();
+    match cloud_service
+        .apply_console_oidc_bootstrap_file(&path, route_table.as_ref())
+        .await
+    {
         Ok(ConsoleOidcBootstrapOutcome::NotPresent) => {}
         Ok(ConsoleOidcBootstrapOutcome::Applied {
             issuer,
             client_id,
             consent,
             telemetry,
+            external_url,
         }) => {
             report_console_oidc_bootstrap_applied(service_context, &issuer, &client_id, &consent)
                 .await;
             report_telemetry_bootstrap(service_context, &telemetry).await;
+            report_external_url_bootstrap(service_context, &external_url).await;
         }
         Err(error) => report_console_oidc_bootstrap_error(service_context, &error).await,
     }
@@ -1097,6 +1104,58 @@ async fn report_telemetry_bootstrap(
             "the {CONSOLE_OIDC_BOOTSTRAP_FILENAME} bootstrap file turned telemetry export on \
              but no audit logger is registered; the CLOUD_TELEMETRY_ENABLED_BY_BOOTSTRAP \
              audit record was not written"
+        ),
+    }
+}
+
+/// Log and audit what became of the address in the bootstrap file.
+async fn report_external_url_bootstrap(
+    service_context: &temps_core::plugin::ServiceRegistrationContext,
+    external_url: &temps_cloud::SuppliedExternalUrl,
+) {
+    use temps_cloud::SuppliedExternalUrl;
+    match external_url {
+        SuppliedExternalUrl::Applied { url, .. } => info!(
+            external_url = %url,
+            "external URL set to the address Temps Cloud serves this control plane under"
+        ),
+        SuppliedExternalUrl::HostnameInUse {
+            hostname,
+            claimed_by,
+        } => warn!(
+            hostname = %hostname,
+            claimed_by = %claimed_by,
+            "the address Temps Cloud serves this control plane under is already in use here; \
+             not using it as the external URL. Set one in Settings > External URL"
+        ),
+        SuppliedExternalUrl::Refused { reason } | SuppliedExternalUrl::Failed { reason } => error!(
+            reason = %reason,
+            "the external URL in the {CONSOLE_OIDC_BOOTSTRAP_FILENAME} bootstrap file was not \
+             used. Set one in Settings > External URL"
+        ),
+        SuppliedExternalUrl::OperatorChose => {
+            debug!("the operator set an external URL; Temps Cloud's is not used")
+        }
+        SuppliedExternalUrl::NotSupplied
+        | SuppliedExternalUrl::Requested { .. }
+        | SuppliedExternalUrl::Unchanged => {}
+    }
+    if !matches!(external_url, SuppliedExternalUrl::Applied { .. }) {
+        return;
+    }
+    match service_context.get_service::<dyn temps_core::AuditLogger>() {
+        Some(audit_logger) => {
+            temps_cloud::record_external_url_bootstrap_audit(
+                audit_logger.as_ref(),
+                CloudEnrollmentActor::UnattendedBootstrap,
+                external_url,
+            )
+            .await;
+        }
+        None => error!(
+            "the {CONSOLE_OIDC_BOOTSTRAP_FILENAME} bootstrap file set the external URL but no \
+             audit logger is registered; the CLOUD_EXTERNAL_URL_SUPPLIED audit record was not \
+             written"
         ),
     }
 }
@@ -3626,7 +3685,7 @@ mod console_oidc_bootstrap_audit_tests {
     use temps_cloud::ConsoleOidcBootstrapParseError;
     use temps_cloud::{
         CLOUD_CONSOLE_ACCESS_BOOTSTRAP_FAILED, CLOUD_CONSOLE_ACCESS_ENABLED_BY_BOOTSTRAP,
-        CLOUD_CONSOLE_OIDC_BOOTSTRAPPED,
+        CLOUD_CONSOLE_OIDC_BOOTSTRAPPED, CLOUD_EXTERNAL_URL_SUPPLIED,
     };
     use temps_cloud_client::CloudFeatureSwitches;
     use temps_core::plugin::ServiceRegistrationContext;
@@ -3738,6 +3797,40 @@ mod console_oidc_bootstrap_audit_tests {
         .await;
 
         assert!(recorder.recorded().is_empty());
+    }
+
+    #[tokio::test]
+    async fn only_an_external_url_that_was_written_is_audited() {
+        use temps_cloud::SuppliedExternalUrl;
+        let reason = || "refused".to_string();
+        let (context, recorder) = context_with_logger();
+        for outcome in [
+            SuppliedExternalUrl::NotSupplied,
+            SuppliedExternalUrl::Unchanged,
+            SuppliedExternalUrl::OperatorChose,
+            SuppliedExternalUrl::HostnameInUse {
+                hostname: "plane.console.example.com".to_string(),
+                claimed_by: "a custom route".to_string(),
+            },
+            SuppliedExternalUrl::Refused { reason: reason() },
+            SuppliedExternalUrl::Failed { reason: reason() },
+        ] {
+            report_external_url_bootstrap(&context, &outcome).await;
+        }
+        assert!(recorder.recorded().is_empty());
+
+        report_external_url_bootstrap(
+            &context,
+            &SuppliedExternalUrl::Applied {
+                previous: None,
+                url: "https://plane.console.example.com".to_string(),
+            },
+        )
+        .await;
+        assert_eq!(
+            recorder.recorded(),
+            vec![CLOUD_EXTERNAL_URL_SUPPLIED.to_string()]
+        );
     }
 
     #[tokio::test]

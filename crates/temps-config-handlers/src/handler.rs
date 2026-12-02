@@ -2705,6 +2705,8 @@ struct CloudFieldsSent {
     telemetry_outbox_max_bytes: bool,
     telemetry_bulk_rate_limit_spans_per_sec: bool,
     telemetry_bulk_anomaly_factor: bool,
+    /// Never written: it only shows which address of Cloud's the client read.
+    supplied_external_url: bool,
 }
 
 impl CloudFieldsSent {
@@ -2722,6 +2724,7 @@ impl CloudFieldsSent {
             telemetry_bulk_rate_limit_spans_per_sec: cloud
                 .contains_key("telemetry_bulk_rate_limit_spans_per_sec"),
             telemetry_bulk_anomaly_factor: cloud.contains_key("telemetry_bulk_anomaly_factor"),
+            supplied_external_url: cloud.contains_key("supplied_external_url"),
         }
     }
 }
@@ -2800,6 +2803,7 @@ fn preserve_cloud_settings_not_sent_by_every_client(
     incoming: &mut AppSettings,
     current: &AppSettings,
     sent: CloudFieldsSent,
+    revision_checked: bool,
 ) {
     incoming.cloud.telemetry_enabled = current.cloud.telemetry_enabled;
     incoming.cloud.backups_enabled = current.cloud.backups_enabled;
@@ -2814,6 +2818,27 @@ fn preserve_cloud_settings_not_sent_by_every_client(
     // back to `false` would let the next upgrade re-grant telemetry export
     // the operator has since turned off.
     incoming.cloud.telemetry_consent_bootstrapped = current.cloud.telemetry_consent_bootstrapped;
+    // ADR-045 Amendment 3: what Temps Cloud supplied is recorded only by
+    // `apply_cloud_external_url`. A request that could set it could pass the
+    // operator's own address off as Cloud's, for Cloud to replace. What a
+    // request carries only tells whether its document is older than Cloud's
+    // last write, whose address it must then not put back.
+    temps_config::rebase_on_cloud_external_url(incoming, current);
+    // A client that shows neither what it read nor a revision may have read a
+    // document from before Cloud's write, when the address was still unset. It
+    // can set an address, but not clear Cloud's by carrying that back.
+    let cloud_address = current.cloud.supplied_external_url.as_deref();
+    if !sent.supplied_external_url
+        && !revision_checked
+        && cloud_address.is_some()
+        && current.external_url.as_deref() == cloud_address
+        && incoming
+            .external_url
+            .as_deref()
+            .is_none_or(|url| url.trim().is_empty())
+    {
+        incoming.external_url = current.external_url.clone();
+    }
 
     if !sent.backend_url {
         incoming.cloud.backend_url = current.cloud.backend_url.clone();
@@ -3826,6 +3851,7 @@ async fn update_settings(
         &mut settings,
         &stored_settings,
         cloud_fields_sent,
+        expected_revision.is_some(),
     );
 
     // An operator who flips cluster DNS has decided; a worker joining later
@@ -5383,7 +5409,12 @@ mod tests {
             SettingsWritePresence::from_settings_body(&body).node_failover_after_secs_sent();
         fill_omitted_settings(&mut body, serde_json::to_value(stored).unwrap());
         let mut merged: AppSettings = serde_json::from_value(body).unwrap();
-        preserve_cloud_settings_not_sent_by_every_client(&mut merged, stored, cloud_fields_sent);
+        preserve_cloud_settings_not_sent_by_every_client(
+            &mut merged,
+            stored,
+            cloud_fields_sent,
+            false,
+        );
         preserve_self_recorded_fields(&mut merged, stored);
         preserve_omitted_security_fields(&mut merged, stored);
         merged.plugin_installation_reporting_enabled = stored.plugin_installation_reporting_enabled;
@@ -6019,11 +6050,13 @@ mod tests {
         // save.
         incoming.cloud.console_access_enabled = true;
         incoming.cloud.telemetry_consent_bootstrapped = true;
+        incoming.cloud.supplied_external_url = Some("https://temps.example.org".to_string());
 
         preserve_cloud_settings_not_sent_by_every_client(
             &mut incoming,
             &current,
             CloudFieldsSent::default(),
+            false,
         );
 
         assert!(!incoming.cloud.telemetry_enabled);
@@ -6031,6 +6064,7 @@ mod tests {
         assert!(!incoming.cloud.notifications_enabled);
         assert!(!incoming.cloud.console_access_enabled);
         assert!(!incoming.cloud.telemetry_consent_bootstrapped);
+        assert_eq!(incoming.cloud.supplied_external_url, None);
     }
 
     #[test]
@@ -6041,12 +6075,14 @@ mod tests {
         current.cloud.notifications_enabled = true;
         current.cloud.console_access_enabled = true;
         current.cloud.telemetry_consent_bootstrapped = true;
+        current.cloud.supplied_external_url = Some("https://plane.console.example.com".into());
         let mut incoming = AppSettings::default();
 
         preserve_cloud_settings_not_sent_by_every_client(
             &mut incoming,
             &current,
             CloudFieldsSent::default(),
+            false,
         );
 
         assert!(incoming.cloud.telemetry_enabled);
@@ -6054,6 +6090,92 @@ mod tests {
         assert!(incoming.cloud.notifications_enabled);
         assert!(incoming.cloud.console_access_enabled);
         assert!(incoming.cloud.telemetry_consent_bootstrapped);
+        assert_eq!(
+            incoming.cloud.supplied_external_url,
+            current.cloud.supplied_external_url
+        );
+    }
+
+    /// A client may save a whole document it read before Temps Cloud last wrote
+    /// the address. The marker it read says so: the older address must not
+    /// come back, and one it chose must.
+    #[test]
+    fn a_document_older_than_clouds_address_does_not_put_the_old_one_back() {
+        let old = "https://plane.console.example.com";
+        let new = "https://plane.console.example.org";
+        let chosen = "https://temps.example.net";
+        let mut current = AppSettings {
+            external_url: Some(new.to_string()),
+            ..AppSettings::default()
+        };
+        current.cloud.supplied_external_url = Some(new.to_string());
+
+        for (read, submitted, saved) in [
+            (Some(old), Some(old), Some(new)),
+            (None, None, Some(new)),
+            (Some(old), None, Some(new)),
+            (Some(old), Some(chosen), Some(chosen)),
+            // Read after Cloud's write: the operator's word, clearing included.
+            (Some(new), Some(chosen), Some(chosen)),
+            (Some(new), None, None),
+            // A request naming its own address as Cloud's gains nothing.
+            (Some(chosen), Some(chosen), Some(new)),
+        ] {
+            let merged = merge_settings_body(
+                serde_json::json!({
+                    "external_url": submitted,
+                    "cloud": { "supplied_external_url": read },
+                }),
+                &current,
+            );
+            assert_eq!(
+                merged.external_url.as_deref(),
+                saved,
+                "{read:?} {submitted:?}"
+            );
+            assert_eq!(merged.cloud.supplied_external_url.as_deref(), Some(new));
+        }
+    }
+
+    /// A save that shows neither the marker nor a revision may be from before
+    /// Cloud's write: it cannot clear Cloud's address, only replace it.
+    #[test]
+    fn an_unversioned_save_cannot_clear_the_address_cloud_supplied() {
+        let cloud = "https://plane.console.example.com";
+        let chosen = "https://temps.example.net";
+        let mut current = AppSettings {
+            external_url: Some(cloud.to_string()),
+            ..AppSettings::default()
+        };
+        current.cloud.supplied_external_url = Some(cloud.to_string());
+
+        for (body, saved) in [
+            (serde_json::json!({ "external_url": null }), Some(cloud)),
+            (serde_json::json!({ "external_url": " " }), Some(cloud)),
+            (serde_json::json!({}), Some(cloud)),
+            (serde_json::json!({ "external_url": chosen }), Some(chosen)),
+            // What it read, or that it read the latest: the operator's word.
+            (
+                serde_json::json!({ "external_url": null, "expected_revision": "r1" }),
+                None,
+            ),
+            (
+                serde_json::json!({
+                    "external_url": null,
+                    "cloud": { "supplied_external_url": cloud },
+                }),
+                None,
+            ),
+        ] {
+            let merged = merge_settings_body(body.clone(), &current);
+            assert_eq!(merged.external_url.as_deref(), saved, "{body}");
+            assert_eq!(merged.cloud.supplied_external_url.as_deref(), Some(cloud));
+        }
+
+        // An address the operator chose is theirs to clear.
+        current.external_url = Some(chosen.to_string());
+        let merged = merge_settings_body(serde_json::json!({ "external_url": null }), &current);
+        assert_eq!(merged.external_url, None);
     }
 
     /// A settings row whose operator-tuned Cloud fields have all been moved off
@@ -6075,11 +6197,23 @@ mod tests {
     /// block in. Testing from the wire format is the point — the bug being
     /// guarded against lives in the gap between "key absent" and "value equals
     /// the default", which no test built from an `AppSettings` value could see.
-    fn merge_settings_body(body: serde_json::Value, current: &AppSettings) -> AppSettings {
+    fn merge_settings_body(mut body: serde_json::Value, current: &AppSettings) -> AppSettings {
+        let revision_checked = take_expected_revision(&mut body)
+            .expect("a revision is a string")
+            .is_some();
         let sent = CloudFieldsSent::from_settings_body(&body);
+        fill_omitted_settings(
+            &mut body,
+            serde_json::to_value(current).expect("settings serialize"),
+        );
         let mut incoming: AppSettings =
             serde_json::from_value(body).expect("settings body should deserialize");
-        preserve_cloud_settings_not_sent_by_every_client(&mut incoming, current, sent);
+        preserve_cloud_settings_not_sent_by_every_client(
+            &mut incoming,
+            current,
+            sent,
+            revision_checked,
+        );
         incoming
     }
 

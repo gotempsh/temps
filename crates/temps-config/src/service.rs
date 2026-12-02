@@ -15,6 +15,11 @@ use temps_database::DbConnection;
 use temps_entities::{external_services, network_config, node_enrollment_tokens, nodes, settings};
 use thiserror::Error;
 use tracing::{debug, info, warn};
+
+mod cloud_external_url;
+
+pub use cloud_external_url::{rebase_on_cloud_external_url, CloudExternalUrl};
+
 // Well-known paths relative to data_dir
 pub const STATIC_DIR_NAME: &str = "static";
 pub const PIPELINE_LOGS_DIR_NAME: &str = "logs";
@@ -296,6 +301,16 @@ pub enum ConfigServiceError {
     /// while the settings save was in flight (#1412).
     #[error("Public ingress hostname '{hostname}' is attached to a status page")]
     PublicIngressHostnameInUse { hostname: String },
+
+    #[error(
+        "Could not check whether an application on this instance serves '{hostname}', so it was \
+         not taken for the console: {source}"
+    )]
+    HostnameUnverifiable {
+        hostname: String,
+        #[source]
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
 
     #[error("Cluster CA is not initialized")]
     ClusterCaNotInitialized,
@@ -2111,6 +2126,7 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
         // `update_managed_service_healthcheck_settings`, whose handler
         // validates and audits them.
         settings.managed_service_healthchecks = locked_settings.managed_service_healthchecks;
+        rebase_on_cloud_external_url(&mut settings, &locked_settings);
         // Shield's platform settings are owned by `update_shield_settings`
         // (`PUT /settings/shield`), which audits each change.
         settings.shield = locked_settings.shield.clone();
@@ -4077,7 +4093,7 @@ mod tests {
         assert!(closed.is_ok(), "the listener's connection was never closed");
     }
 
-    fn test_config() -> Arc<ServerConfig> {
+    pub(super) fn test_config() -> Arc<ServerConfig> {
         Arc::new(
             ServerConfig::new(
                 "127.0.0.1:3000".to_string(),
@@ -4089,7 +4105,7 @@ mod tests {
         )
     }
 
-    fn settings_row(preview_domain: &str) -> settings::Model {
+    pub(super) fn settings_row(preview_domain: &str) -> settings::Model {
         let s = AppSettings {
             preview_domain: preview_domain.to_string(),
             ..AppSettings::default()

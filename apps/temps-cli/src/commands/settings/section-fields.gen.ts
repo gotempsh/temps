@@ -15,7 +15,7 @@ export const SECTION_FIELDS: Readonly<Record<string, readonly string[]>> = {
   blob: ['container_name'],
   build_limits: ['build_cache_max_gb', 'build_cache_max_unused_days', 'cpu_limit_cores', 'max_concurrent', 'memory_limit_mb'],
   clickhouse: ['compression'],
-  cloud: ['backend_url', 'backups_enabled', 'console_access_enabled', 'notifications_enabled', 'telemetry_bulk_anomaly_factor', 'telemetry_bulk_rate_limit_spans_per_sec', 'telemetry_consent_bootstrapped', 'telemetry_enabled', 'telemetry_outbox_max_bytes'],
+  cloud: ['backend_url', 'backups_enabled', 'console_access_enabled', 'notifications_enabled', 'supplied_external_url', 'telemetry_bulk_anomaly_factor', 'telemetry_bulk_rate_limit_spans_per_sec', 'telemetry_consent_bootstrapped', 'telemetry_enabled', 'telemetry_outbox_max_bytes'],
   cluster_dns: ['enabled', 'operator_chosen'],
   connection_limits: ['default_max_concurrent_connections'],
   container_logs: ['cache_mb', 'head_buffer_mb', 'ingest_kib_per_sec', 'ingest_lines_per_sec', 'max_file', 'max_size', 'service_max_file', 'service_max_size'],

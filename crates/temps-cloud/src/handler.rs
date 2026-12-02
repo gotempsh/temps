@@ -1052,6 +1052,61 @@ pub async fn record_telemetry_bootstrap_audit(
     }
 }
 
+/// Audit action recorded when the address in the bootstrap file becomes
+/// `external_url` (ADR-045 Amendment 3).
+pub const CLOUD_EXTERNAL_URL_SUPPLIED: &str = "CLOUD_EXTERNAL_URL_SUPPLIED";
+
+#[derive(Debug, Serialize)]
+struct CloudExternalUrlSuppliedAudit {
+    context: CloudAuditActor,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    previous_url: Option<String>,
+    new_url: String,
+}
+
+impl AuditOperation for CloudExternalUrlSuppliedAudit {
+    fn operation_type(&self) -> String {
+        CLOUD_EXTERNAL_URL_SUPPLIED.to_string()
+    }
+    fn user_id(&self) -> Option<i32> {
+        self.context.user_id
+    }
+    fn ip_address(&self) -> Option<String> {
+        self.context.ip_address.clone()
+    }
+    fn user_agent(&self) -> &str {
+        &self.context.user_agent
+    }
+    fn serialize(&self) -> temps_core::AuditResult<String> {
+        temps_core::serialize_audit_operation(self)
+    }
+}
+
+/// Record that `external_url` became the address in the bootstrap file. Nothing
+/// is written for the other outcomes: they changed no setting. A failure to
+/// write the row is logged: the setting is already saved.
+pub async fn record_external_url_bootstrap_audit(
+    audit: &dyn AuditLogger,
+    actor: CloudEnrollmentActor,
+    external_url: &crate::SuppliedExternalUrl,
+) {
+    let crate::SuppliedExternalUrl::Applied { previous, url } = external_url else {
+        return;
+    };
+    let event = CloudExternalUrlSuppliedAudit {
+        context: actor.into(),
+        previous_url: previous.clone(),
+        new_url: url.clone(),
+    };
+    if let Err(error) = audit.create_audit_log(&event).await {
+        tracing::error!(
+            %error,
+            new_url = %url,
+            "failed to record CLOUD_EXTERNAL_URL_SUPPLIED audit event"
+        );
+    }
+}
+
 /// The Cloud routes.
 ///
 /// `activation` is optional and has **no route of its own** — it is reachable
