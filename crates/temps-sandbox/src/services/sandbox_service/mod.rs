@@ -399,6 +399,12 @@ fn idle_deadline(
 /// indefinitely hung request.
 const WAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
+/// How long the provider may take to start compute before the start is given
+/// up and the compute stopped. It outlasts [`WAKE_TIMEOUT`], so a slow start is
+/// completed for the retry, but it is bounded: the start holds the sandbox's
+/// data-network lock.
+const START_DEADLINE: std::time::Duration = std::time::Duration::from_secs(300);
+
 const MIN_TIMEOUT_SECS: u64 = 60;
 const MAX_TIMEOUT_SECS: u64 = 24 * 60 * 60; // 24 hours
 const DEFAULT_TIMEOUT_SECS: u64 = 60 * 60; // 1 hour
@@ -422,6 +428,8 @@ pub struct SandboxResourceHints {
     pub max_timeout_secs: u64,
 }
 
+/// Clones share all state, so a clone can finish work in a task of its own.
+#[derive(Clone)]
 pub struct SandboxService {
     db: Arc<DatabaseConnection>,
     registry: Arc<StandaloneSandboxRegistry>,
@@ -474,7 +482,7 @@ pub struct SandboxService {
     /// Told when a recorded sandbox's egress policy changed, so the egress
     /// recorder enforces the new policy before the change is reported done.
     /// Set once the local recorder runs.
-    egress_observer: std::sync::OnceLock<Arc<dyn EgressPolicyObserver>>,
+    egress_observer: Arc<std::sync::OnceLock<Arc<dyn EgressPolicyObserver>>>,
 }
 
 /// What must follow a recorded sandbox's new egress policy at once: the
@@ -598,7 +606,7 @@ impl SandboxService {
             creates_in_progress: Arc::new(CreatesInProgress::default()),
             creations: Arc::default(),
             control_plane_runs_no_workloads: false,
-            egress_observer: std::sync::OnceLock::new(),
+            egress_observer: Arc::new(std::sync::OnceLock::new()),
         }
     }
 

@@ -109,6 +109,10 @@ struct RecordingProvider {
     /// The liveness check fails.
     unknown: bool,
     stops: Arc<std::sync::atomic::AtomicUsize>,
+    /// A start announces itself on the first and completes on the second.
+    slow_start: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+    /// A start that brings the compute up still reports an error.
+    fail_start: bool,
 }
 
 fn handle_for(name: &str) -> SandboxHandle {
@@ -178,7 +182,18 @@ impl SandboxProvider for RecordingProvider {
         Ok(!self.down)
     }
 
-    async fn start(&self, _handle: &SandboxHandle) -> Result<(), AgentError> {
+    async fn start(&self, handle: &SandboxHandle) -> Result<(), AgentError> {
+        if let Some((started, finish)) = &self.slow_start {
+            started.notify_one();
+            finish.notified().await;
+        }
+        if self.fail_start {
+            return Err(AgentError::SandboxExecFailed {
+                run_id: 0,
+                sandbox_id: handle.sandbox_id.clone(),
+                reason: "connection lost while starting".to_string(),
+            });
+        }
         Ok(())
     }
 
@@ -1236,6 +1251,106 @@ async fn compute_whose_start_cannot_be_recorded_is_stopped_again() {
             "{lifecycle}: compute that was already up is not this start's to stop"
         );
     }
+}
+
+#[tokio::test]
+async fn compute_is_stopped_when_its_start_reports_an_error() {
+    let db = MockDatabase::new(DatabaseBackend::Postgres)
+        .append_query_results([vec![stopped_row()]])
+        // Re-read before stopping.
+        .append_query_results([vec![stopped_row()]])
+        .into_connection();
+    let provider = RecordingProvider {
+        no_network: true,
+        down: true,
+        fail_start: true,
+        ..Default::default()
+    };
+    let stops = provider.stops.clone();
+    let (service, _) = service_with_provider(Arc::new(db), provider);
+
+    service
+        .resume_sandbox(SANDBOX, 1)
+        .await
+        .expect_err("the start failed");
+
+    assert_eq!(stops.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+/// A wake whose caller gives up while the provider is starting `row`'s
+/// compute. Returns, once the start has ended, the statements it ran and how
+/// often the compute was stopped.
+async fn abandoned_wake(row: sandboxes::Model, after: Vec<sandboxes::Model>) -> (String, usize) {
+    let row = sandboxes::Model {
+        lifecycle: "workspace".to_string(),
+        ..row
+    };
+    let ordinary = managed_application_id_from_name(&row.name).is_none();
+    let db = Arc::new(
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![row.clone()]])
+            .append_query_results([after])
+            .append_query_results([vec![joined_event()]])
+            .into_connection(),
+    );
+    let started = Arc::new(tokio::sync::Notify::new());
+    let finish = Arc::new(tokio::sync::Notify::new());
+    let provider = RecordingProvider {
+        no_network: true,
+        down: true,
+        slow_start: Some((started.clone(), finish.clone())),
+        ..Default::default()
+    };
+    let stops = provider.stops.clone();
+    let (service, _) = service_with_provider(db.clone(), provider);
+
+    tokio::select! {
+        _ = service.resolve_id(SANDBOX, 1) => panic!("the start has not finished"),
+        () = started.notified() => {}
+    }
+    if ordinary {
+        let locked = tokio::time::timeout(
+            std::time::Duration::from_millis(20),
+            service.lock_application_workspace(SANDBOX),
+        )
+        .await;
+        assert!(locked.is_err(), "no topology change may pass the start");
+    }
+    finish.notify_one();
+    drop(service);
+    // The task holds the last other handle until the start has ended.
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while Arc::strong_count(&db) > 1 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the start ends without its caller");
+    let log = Arc::try_unwrap(db)
+        .expect("only handle")
+        .into_transaction_log();
+    let stops = stops.load(std::sync::atomic::Ordering::SeqCst);
+    (format!("{log:?}"), stops)
+}
+
+#[tokio::test]
+async fn a_start_outlives_the_wake_that_gave_up_on_it() {
+    let (sql, stops) = abandoned_wake(stopped_row(), vec![sandbox_row()]).await;
+    assert!(sql.contains("UPDATE"), "its row says running: {sql}");
+    assert!(sql.contains("woken"), "{sql}");
+    assert_eq!(stops, 0, "the retry finds it up");
+}
+
+#[tokio::test]
+async fn an_application_workspace_whose_wake_was_abandoned_is_stopped_again() {
+    let workspace = sandboxes::Model {
+        name: "ai-application:app_deadbeef01234567".to_string(),
+        ..stopped_row()
+    };
+    assert!(managed_application_id_from_name(&workspace.name).is_some());
+    let (sql, stops) = abandoned_wake(workspace.clone(), vec![workspace]).await;
+    assert!(!sql.contains("UPDATE"), "never marked running: {sql}");
+    assert_eq!(stops, 1, "its network may be out of date");
 }
 
 #[tokio::test]
