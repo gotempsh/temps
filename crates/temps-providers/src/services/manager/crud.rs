@@ -469,10 +469,6 @@ impl ExternalServiceManager {
         })
     }
 
-    /// The error to return when a new service failed to initialize and its
-    /// record was rolled back. A resource conflict keeps its own variant, and
-    /// a parameter validation failure stays one, under this service's ID:
-    /// the caller has a value to fix, not a failed start to retry.
     /// Remove the container and volumes a new local service's failed start
     /// left behind. Only called once `ensure_new_local_service_resources_unused`
     /// found none of their names in use, so everything under them was
@@ -518,6 +514,10 @@ impl ExternalServiceManager {
         Ok(())
     }
 
+    /// The error to return when a new service failed to initialize and its
+    /// record was rolled back. A resource conflict keeps its own variant, and
+    /// a parameter validation failure stays one, under this service's ID:
+    /// the caller has a value to fix, not a failed start to retry.
     fn creation_failure(service_id: i32, error: ExternalServiceError) -> ExternalServiceError {
         match error {
             ExternalServiceError::ServiceResourceConflict { .. } => error,
