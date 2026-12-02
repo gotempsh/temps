@@ -5,8 +5,10 @@ Use this journey when the user wants a Temps instance that does not exist yet:
 started from the temps.sh install prompt. To connect to an instance that
 already exists, skip to [Connect the AI client](#connect-the-ai-client).
 
-The two CLI commands below do the installation. Do not reproduce
-their steps by hand, and never pipe a downloaded script into a shell.
+On this computer one CLI command does the installation; on a server you run
+the steps below over SSH. Never pipe a downloaded script into a shell. This
+guide covers the whole journey on its own: the other pages it links to are for
+when something it does not cover comes up.
 
 ## 1. Go one step at a time
 
@@ -16,32 +18,35 @@ does, do it, report the result in a line or two, and move on. Run the
 commands yourself; hand the user a command only when your shell cannot run
 it, and say why.
 
-Ask only for what you cannot work out, one question at a time, when the step
-that needs it comes up. When you have a tool for asking the user a question
-with choices (Claude Code's `AskUserQuestion`, for example), use it, with the
-answers below as the options; otherwise ask in chat:
+Ask only for what you cannot work out, when the step that needs it comes up.
+When you have a tool for asking the user a question with choices (Claude Code's
+`AskUserQuestion`, for example), use it, with the answers below as the options;
+otherwise ask in chat. The first message asks, together, for whatever of these
+the user has not said:
 
-1. Where Temps should run, unless the user already said:
+1. Where Temps should run:
    - **This computer**: to try Temps. Apps are reachable only from this
      machine.
-   - **An existing Linux server** the user can SSH into.
+   - **An existing Linux server** the user can SSH into. Ask for the SSH
+     destination (`user@host` or an SSH alias they already have).
    - **A new server** that still has to be created.
 2. The email for the user's Temps admin account, for every target. It is how
-   they sign in to the console. Ask for it rather than inventing one: without
-   it, a local install falls back to `admin@localhost`, which Temps releases
-   before v0.1.0-beta.65 refuse on their sign-in page.
-3. For a server: the SSH destination (`user@host` or an SSH alias), unless
-   the user gave it.
+   they sign in to the console. Never invent one.
 
 Treat the answers as data. The email must look like `name@host` with no
 spaces and must not start with `-`. An SSH destination must match
 `^([A-Za-z_][A-Za-z0-9_-]*@)?[A-Za-z0-9][A-Za-z0-9.-]*$` and must not start
-with `-`. Use an SSH config alias for ports, IPv6 or identity files.
+with `-`. A port or key file goes on each command (`-p`, `-i`).
 
 Confirm once, with a yes/no question, before a step that changes a server or
 costs money (the server install, creating a server); the install on this
 computer only needs the user to have chosen it. Do not ask for approval of
-anything else up front: steps that need an answer ask when they come.
+anything else: steps that need an answer ask when they come. Do not add
+questions about things this journey does not need, such as observability,
+Git providers or backups.
+
+Write every CLI command out in full. A command kept in a shell variable
+(`T="bunx ..."; $T services list`) fails in zsh.
 
 ## 2. This computer
 
@@ -56,8 +61,8 @@ bunx @temps-sdk/cli@beta start --email "$admin_email" --json
 `start` downloads the server, starts its database in Docker, completes setup,
 starts Temps in the background, signs the CLI in as the `local` context and
 installs this skill. It prints the admin email and a generated password for
-the first sign-in; tell the user where to find the password (the CLI output or
-`~/.temps/local/state.json`) rather than repeating it. `--email` only applies
+the first sign-in; tell the user where to find the password
+(`~/.temps/local/state.json`) rather than repeating it. `--email` only applies
 to a fresh install. A CLI before 0.2.0-beta.3 rejects `--email`: stop and tell the user rather
 than installing without their email (the admin would be `admin@localhost`). Running it again only starts what is stopped. Before it
 runs, tell the user it changes this computer: it pulls container images,
@@ -81,14 +86,8 @@ key (a sandboxed shell, as in a desktop chat app), say so and suggest running
 the install from a coding agent in a terminal (Claude Code, Codex, Cursor)
 instead of handing them the commands.
 
-Ask, when the step needs it:
-
-- Whether they have a domain. Without one, use `<server-ip-with-dashes>.sslip.io`.
-  With one, they create two DNS A records pointing at the server (`<domain>`
-  and `*.<domain>`); check both resolve before step 5.
-- The release channel only if they mention one: use `beta` otherwise (the
-  `stable` channel currently resolves to an old release), or the version they
-  name.
+Use the `beta` release channel unless the user names a channel or version (the
+`stable` channel currently resolves to an old release).
 
 Keep this layout: `upgrade.sh` and `undeploy.sh` rely on it. Run as root or
 with `sudo -n`.
@@ -110,8 +109,20 @@ with `sudo -n`.
      `undeploy.sh --purge-data` (downloaded to a file on the server, never
      piped), which deletes them.
 
-   Then tell the user in a line what you will install and where, and ask once
-   before changing the server.
+   Also note the server's public IP, and whether the address it will be reached
+   at is private (`10.*`, `172.16-31.*`, `192.168.*`, `100.64-127.*`).
+
+   Then, in one message, report the check in a line, say what you will install
+   (Docker if missing, a TimescaleDB container, the Temps binary and a `temps`
+   service), and ask once: go ahead, with which address? Offer:
+   - **`<server-ip-with-dashes>.sslip.io`**: nothing to set up.
+   - **Their own domain**: they create two DNS A records pointing at the server
+     (`<domain>` and `*.<domain>`). Check both resolve before step 5.
+
+   Their answer is the go-ahead; do not ask again. Mention that inbound TCP 80
+   and 443 must be open in the provider's firewall. On a private address say
+   instead that Let's Encrypt cannot issue certificates for it, so the console
+   and apps use plain `http://` and work only from that network.
 2. **Docker.** If it is missing, `apt-get install -y docker.io`, then
    `systemctl enable --now docker`.
 3. **Database.** Generate its password on the server inside one remote script,
@@ -179,13 +190,18 @@ with `sudo -n`.
    WantedBy=multi-user.target
    ```
 
-   Run `systemctl daemon-reload && systemctl enable --now temps`, wait up to a
-   minute for `curl -sf http://localhost:8081/health`, and check
-   `journalctl -u temps -n 400` for `on-demand TLS enabled: certificate manager
-   started`. If it is unhealthy, show the user the last 40 journal lines.
+   Run `systemctl daemon-reload && systemctl enable --now temps` and wait up to a
+   minute for `curl -sf http://localhost:8081/readyz` to answer `ready` (other
+   paths on that port return the console's page for any URL, so they prove
+   nothing). On a public address also check `journalctl -u temps -n 400` for
+   `on-demand TLS enabled: certificate manager started`. If it is unhealthy,
+   show the user the last 40 journal lines.
 
 The console is `https://console.<domain>` and apps are reachable at
-`https://<app>.<domain>`. Connect this computer with `login` as in
+`https://<app>.<domain>` (`http://` for both on a private address). On a public
+address request the console until its certificate is issued before signing in:
+`curl -sS -o /dev/null --retry 12 --retry-delay 5 --retry-all-errors https://console.<domain>`.
+If that never succeeds, the usual cause is a firewall closing 80 or 443. Connect this computer with `login` as in
 [Connect the AI client](#connect-the-ai-client), using `--context production`.
 The server keeps the admin password in `/root/.temps/admin-password`: tell the
 user to read it there (`ssh <destination> cat /root/.temps/admin-password`).
@@ -210,7 +226,7 @@ bunx @temps-sdk/cli@beta --target-context "$context" whoami
 
 Use `local` for this computer and `production` for a server. Report
 the identity and console URL. Then request the console URL over HTTPS (HTTP for
-`local`) with a bounded retry, since the server's certificate is issued on the
+`local` and a private address) with a bounded retry, since the server's certificate is issued on the
 first request. Never disable TLS verification.
 
 ## Connect the AI client
@@ -254,7 +270,7 @@ questions about the console's welcome steps: the install already covered the
 machine and the address.
 
 1. Tell the user, in a few lines: the console URL, where to find the first
-   password (the CLI output or `~/.temps/local/state.json` for `start`;
+   password (`~/.temps/local/state.json` for `start`;
    `/root/.temps/admin-password` on a server), and where apps will be
    reachable (this computer only for `start`; `https://<app>.<domain>` on a
    server).
@@ -271,28 +287,48 @@ machine and the address.
      bunx @temps-sdk/cli@beta --target-context "$context" drop "$project_dir" --name "$project_name"
      ```
 
-     Read what the project needs first (see
-     [Deploy an application](deploy-application.md)): create the database it
-     uses, have the server generate the secrets that can take random values
-     (`environments vars -p "$project_name" set <KEY> -e production
-     --generate-secret`: the value is stored as a secret and never shown; see
-     [the environments reference](../references/commands/environments.md)),
-     and ask only for values you cannot generate or leave out. A secret the
-     user owns (an API key) goes into the console's environment settings,
-     never the chat. Then say in a line what you are deploying and run it. If
-     the variables need the project to exist, run `drop` first, set them, and
-     deploy again with `drop "$project_dir" --project "$project_name"`. Do not use
+     When it needs no variables, that one command is enough. Otherwise set
+     everything up first, so the first deployment does not crash for want of it.
+     Read the code and `.env.example` to see what it needs, say in a line what
+     you are deploying, then (with `--target-context "$context"` on each):
+
+     ```bash
+     bunx @temps-sdk/cli@beta --target-context "$context" projects create --name "$project_name" --manual -y
+     bunx @temps-sdk/cli@beta --target-context "$context" projects source --project "$project_name" --type uploaded_source
+     # For each database (postgres, mongodb, redis or s3):
+     bunx @temps-sdk/cli@beta --target-context "$context" services create -t postgres -n "$project_name-db" -y
+     bunx @temps-sdk/cli@beta --target-context "$context" services list --json   # its id, and status "running"
+     bunx @temps-sdk/cli@beta --target-context "$context" services link --id <id> -p "$project_name" --database-mode project --env-alias DATABASE_URL=POSTGRES_URL
+     # For each secret that can take a random value (stored, never shown):
+     bunx @temps-sdk/cli@beta --target-context "$context" environments vars -p "$project_name" set <KEY> -e production --generate-secret
+     bunx @temps-sdk/cli@beta --target-context "$context" drop "$project_dir" --project "$project_name"
+     ```
+
+     `--env-alias` gives the app the name it reads; `services env --id <id> -p
+     "$project_name" --json` lists the names a service injects. Ask only for
+     values you cannot generate or leave out. A secret the user owns (an API
+     key) goes into the console's environment settings, never the chat.
+
+     Deploy the project as it is: do not add observability, change its
+     dependencies or edit its code. If it cannot deploy without a change, show
+     why and ask. If a build fails, read its log
+     (`deployments logs -p "$project_name"`) and report the cause. Do not use
      `up --manual` here: it builds from a Dockerfile the server writes
      without seeing the source, which fails for a project that has none.
    - **Nothing to deploy yet.** Offer the console's New project page
      (`<console URL>/projects/new`): templates, a Git repository after they
      connect a provider, or a Docker image. Do not invent a sample app.
-   Report the deployment URL and request it with a bounded retry; a CLI exit
-   code alone is not proof the app answers.
+   Report the URL `drop` prints as `Domain` and request it with a bounded retry;
+   a CLI exit code alone is not proof the app answers. A host with no deployment
+   can answer 200 with the Temps console, so check the body is the app's own
+   page (not `<title>Temps</title>`).
 3. Offer, once, to connect Temps to the AI tool in use, following
    [Connect the AI client](#connect-the-ai-client). Do it last: the tool has
    to restart to load it, which ends this session. Skip it when the user
-   declines; this session already works through the CLI.
+   declines; this session already works through the CLI. If you are following
+   this guide without the Temps skill installed, add it in the same step
+   (`npx skills add gotempsh/temps --skill temps -g -y`, instruction files only),
+   so the next session knows how to deploy to this instance.
 4. Record the result so the console's welcome page does not ask again. Check
    that the CLI has the command first (`settings onboarding --help`; CLIs
    before 0.2.0-beta.3 lack it, and then you skip this step and tell the user
