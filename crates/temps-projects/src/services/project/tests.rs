@@ -9315,6 +9315,38 @@ async fn invalid_managed_services_are_refused_before_anything_is_created() {
 /// Two requests that both find a managed service name free before creating
 /// their projects: the one that loses the race to create the service gets
 /// the same 409 conflict as the check, naming the service that took it.
+/// Two existing services of one engine are refused with the managed
+/// services, before anything is provisioned, rather than by the link step
+/// after the new services exist. Nothing is read: the mock has no results.
+#[tokio::test]
+async fn two_linked_services_of_one_engine_are_refused_before_provisioning() {
+    let db = Arc::new(MockDatabase::new(DatabaseBackend::Postgres).into_connection());
+    let service = create_test_services(db, Arc::new(MockJobQueue::new())).await;
+    let requested = managed_services(vec![new_managed_service(
+        "shop-db",
+        temps_providers::externalsvc::ServiceType::Postgres,
+        serde_json::json!({}),
+        &[],
+    )]);
+
+    let error = service
+        .validate_managed_services(
+            "shop",
+            &requested,
+            &["redis".to_string(), "redis".to_string()],
+        )
+        .await
+        .expect_err("two linked redis services are refused");
+
+    match error {
+        ProjectError::InvalidInput(message) => {
+            assert!(message.contains("'shop'"), "{message}");
+            assert!(message.contains("more than one redis service"), "{message}");
+        }
+        other => panic!("expected InvalidInput, got {other:?}"),
+    }
+}
+
 #[tokio::test]
 async fn a_failed_rollback_names_the_project_it_left_behind() {
     let db = Arc::new(

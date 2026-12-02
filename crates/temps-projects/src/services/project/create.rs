@@ -940,13 +940,24 @@ impl ProjectService {
     /// written: each one is valid for its engine, has a name no other service
     /// has, and is not a second service of an engine the project already
     /// links (a project links one service per engine).
-    async fn validate_managed_services(
+    pub(super) async fn validate_managed_services(
         &self,
         project_name: &str,
         managed_services: &NewManagedServices,
         linked_service_types: &[String],
     ) -> Result<(), ProjectError> {
-        let mut service_types: HashSet<String> = linked_service_types.iter().cloned().collect();
+        // The link step refuses two services of one engine. When managed
+        // services are requested, refuse it here for the existing services
+        // too, before any of them is provisioned only to be removed again.
+        let mut service_types: HashSet<String> = HashSet::new();
+        for service_type in linked_service_types {
+            if !service_types.insert(service_type.clone()) && !managed_services.services.is_empty()
+            {
+                return Err(ProjectError::InvalidInput(format!(
+                    "Project '{project_name}' links more than one {service_type} service; a project links one service per engine"
+                )));
+            }
+        }
         let mut names: Vec<&str> = Vec::with_capacity(managed_services.services.len());
         for NewManagedService {
             request,
