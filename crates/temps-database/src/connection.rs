@@ -316,6 +316,64 @@ pub async fn wait_for_database(database_url: &str, max_wait: Duration) -> Servic
     .await
 }
 
+/// Default upper bound of the server's connection pool (`TEMPS_DB_MAX_CONNECTIONS`).
+///
+/// Every pooled connection keeps its own prepared-statement cache and I/O
+/// buffers for as long as it lives, and once a burst has opened a connection,
+/// background work (monitors, scrapers, log writers) keeps cycling through it,
+/// so the pool rarely shrinks back below its high-water mark. At the previous
+/// default of 100, one burst of proxied traffic grew the server's heap by about
+/// 280 MB that was never returned, and the pool took every connection a stock
+/// PostgreSQL allows (`max_connections = 100`). 30 serves the console API and
+/// proxy log writers on a small host while leaving the database room for
+/// backups, migrations and the operator.
+pub const DEFAULT_MAX_CONNECTIONS: u32 = 30;
+// Stay below PostgreSQL's stock `max_connections` (100), with room to spare.
+const _: () = assert!(DEFAULT_MAX_CONNECTIONS < 100);
+/// Default lower bound of the server's pool (`TEMPS_DB_MIN_CONNECTIONS`).
+pub const DEFAULT_MIN_CONNECTIONS: u32 = 5;
+const DEFAULT_ACQUIRE_TIMEOUT_SECS: u64 = 30;
+const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 600;
+
+/// Size and timeouts of the server's connection pool, read from `TEMPS_DB_*`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PoolSettings {
+    pub max_connections: u32,
+    pub min_connections: u32,
+    pub acquire_timeout_secs: u64,
+    pub idle_timeout_secs: u64,
+}
+
+impl PoolSettings {
+    /// Read the settings through `lookup` (the process environment in
+    /// production). A missing or unparsable value falls back to its default,
+    /// as does a pool size of zero (no pool can have none). The minimum is
+    /// clamped to the maximum, so a small `TEMPS_DB_MAX_CONNECTIONS` alone
+    /// always yields a valid pool.
+    pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Self {
+        fn parsed<T: std::str::FromStr>(
+            lookup: &impl Fn(&str) -> Option<String>,
+            name: &str,
+        ) -> Option<T> {
+            lookup(name).and_then(|value| value.trim().parse::<T>().ok())
+        }
+        let max_connections = parsed::<u32>(&lookup, "TEMPS_DB_MAX_CONNECTIONS")
+            .filter(|max| *max > 0)
+            .unwrap_or(DEFAULT_MAX_CONNECTIONS);
+        let min_connections = parsed::<u32>(&lookup, "TEMPS_DB_MIN_CONNECTIONS")
+            .unwrap_or(DEFAULT_MIN_CONNECTIONS)
+            .min(max_connections);
+        Self {
+            max_connections,
+            min_connections,
+            acquire_timeout_secs: parsed(&lookup, "TEMPS_DB_ACQUIRE_TIMEOUT")
+                .unwrap_or(DEFAULT_ACQUIRE_TIMEOUT_SECS),
+            idle_timeout_secs: parsed(&lookup, "TEMPS_DB_IDLE_TIMEOUT")
+                .unwrap_or(DEFAULT_IDLE_TIMEOUT_SECS),
+        }
+    }
+}
+
 /// Open the server's connection pool, sized by `TEMPS_DB_*`, without touching
 /// the schema. `temps_schema::establish_connection` builds on this.
 pub async fn connect_pooled(database_url: &str) -> ServiceResult<DbConnection> {
@@ -332,40 +390,13 @@ pub async fn connect_pooled(database_url: &str) -> ServiceResult<DbConnection> {
         clippy::disallowed_methods,
         reason = "bootstrap: DB pool size is needed to open the database connection"
     )]
-    let max_conn: u32 = std::env::var("TEMPS_DB_MAX_CONNECTIONS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(100);
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "bootstrap: DB pool size is needed to open the database connection"
-    )]
-    let min_conn: u32 = std::env::var("TEMPS_DB_MIN_CONNECTIONS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(5);
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "bootstrap: DB pool timeout is needed to open the database connection"
-    )]
-    let acquire_timeout_secs: u64 = std::env::var("TEMPS_DB_ACQUIRE_TIMEOUT")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(30);
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "bootstrap: DB pool timeout is needed to open the database connection"
-    )]
-    let idle_timeout_secs: u64 = std::env::var("TEMPS_DB_IDLE_TIMEOUT")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(600);
+    let settings = PoolSettings::from_lookup(|name| std::env::var(name).ok());
 
     let mut opt = connect_options(database_url);
-    opt.max_connections(max_conn)
-        .min_connections(min_conn)
-        .connect_timeout(Duration::from_secs(acquire_timeout_secs))
-        .idle_timeout(Duration::from_secs(idle_timeout_secs));
+    opt.max_connections(settings.max_connections)
+        .min_connections(settings.min_connections)
+        .connect_timeout(Duration::from_secs(settings.acquire_timeout_secs))
+        .idle_timeout(Duration::from_secs(settings.idle_timeout_secs));
 
     // Connect with timeout
     match timeout(CONNECTION_TIMEOUT, Database::connect(opt)).await {
@@ -766,6 +797,68 @@ mod tests {
         assert!(elapsed < Duration::from_secs(10), "overshot: {elapsed:?}");
         assert!(error.contains(&format!("127.0.0.1:{port}")), "{error}");
         assert!(error.contains("still unreachable"), "{error}");
+    }
+
+    fn settings(vars: &[(&str, &str)]) -> PoolSettings {
+        PoolSettings::from_lookup(|name| {
+            vars.iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| value.to_string())
+        })
+    }
+
+    #[test]
+    fn pool_settings_default_to_a_pool_a_small_host_can_afford() {
+        assert_eq!(
+            settings(&[]),
+            PoolSettings {
+                max_connections: 30,
+                min_connections: 5,
+                acquire_timeout_secs: 30,
+                idle_timeout_secs: 600,
+            }
+        );
+    }
+
+    #[test]
+    fn pool_settings_take_the_operator_values() {
+        assert_eq!(
+            settings(&[
+                ("TEMPS_DB_MAX_CONNECTIONS", "80"),
+                ("TEMPS_DB_MIN_CONNECTIONS", " 2 "),
+                ("TEMPS_DB_ACQUIRE_TIMEOUT", "10"),
+                ("TEMPS_DB_IDLE_TIMEOUT", "0"),
+            ]),
+            PoolSettings {
+                max_connections: 80,
+                min_connections: 2,
+                acquire_timeout_secs: 10,
+                idle_timeout_secs: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn unusable_pool_sizes_fall_back_to_the_defaults() {
+        for bad in ["0", "-3", "lots", ""] {
+            let parsed = settings(&[("TEMPS_DB_MAX_CONNECTIONS", bad)]);
+            assert_eq!(parsed.max_connections, DEFAULT_MAX_CONNECTIONS, "{bad:?}");
+        }
+        let parsed = settings(&[("TEMPS_DB_MIN_CONNECTIONS", "many")]);
+        assert_eq!(parsed.min_connections, DEFAULT_MIN_CONNECTIONS);
+    }
+
+    #[test]
+    fn the_minimum_never_exceeds_the_maximum() {
+        // A small maximum on its own must not leave the default minimum (5)
+        // above it.
+        let parsed = settings(&[("TEMPS_DB_MAX_CONNECTIONS", "3")]);
+        assert_eq!((parsed.max_connections, parsed.min_connections), (3, 3));
+        let parsed = settings(&[
+            ("TEMPS_DB_MAX_CONNECTIONS", "4"),
+            ("TEMPS_DB_MIN_CONNECTIONS", "9"),
+        ]);
+        assert_eq!((parsed.max_connections, parsed.min_connections), (4, 4));
     }
 
     #[test]

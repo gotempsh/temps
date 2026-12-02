@@ -188,18 +188,19 @@ Control the PostgreSQL connection pool size and timeouts:
 
 | Variable                     | Default | Description                               |
 | ---------------------------- | ------- | ----------------------------------------- |
-| `TEMPS_DB_MAX_CONNECTIONS`   | `100`   | Maximum connections in the pool            |
+| `TEMPS_DB_MAX_CONNECTIONS`   | `30`    | Maximum connections in the pool            |
 | `TEMPS_DB_MIN_CONNECTIONS`   | `5`     | Minimum idle connections kept open         |
 | `TEMPS_DB_ACQUIRE_TIMEOUT`   | `30`    | Seconds to wait for a connection           |
 | `TEMPS_DB_IDLE_TIMEOUT`      | `600`   | Seconds before idle connections are closed |
 
-For small servers (2GB RAM), reduce `TEMPS_DB_MAX_CONNECTIONS` to `20-30`. If you see `slow_acquire_threshold` warnings in logs, it means the pool is saturated — either increase the max or investigate long-running queries.
+Each pooled connection keeps its own prepared-statement cache and buffers, and once a traffic burst has opened a connection, background work keeps it in use, so the pool seldom shrinks back. The default of 30 fits a 2 GB server and leaves PostgreSQL (100 connections by default) room for backups, migrations and you. Earlier versions defaulted to 100, which could add about 300 MB to the server's memory after a burst and use up every connection the database allows. A value of 0 or one that is not a number is ignored, and `TEMPS_DB_MIN_CONNECTIONS` is capped at the maximum.
+
+Raise `TEMPS_DB_MAX_CONNECTIONS` on a larger machine with heavy console or proxy traffic if you see `slow_acquire_threshold` warnings in the logs (the pool is saturated), and only as far as the database's own `max_connections` allows. Investigate long-running queries first.
 
 ```bash
-# Example: tuning for a small VPS
-export TEMPS_DB_MAX_CONNECTIONS=30
-export TEMPS_DB_MIN_CONNECTIONS=2
-export TEMPS_DB_IDLE_TIMEOUT=300
+# Example: a busier server with a database sized for it
+export TEMPS_DB_MAX_CONNECTIONS=60
+export TEMPS_DB_MIN_CONNECTIONS=5
 ```
 
 ### Waiting for the Database at Startup
