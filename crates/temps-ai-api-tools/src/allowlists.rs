@@ -1447,6 +1447,11 @@ pub const AI_WRITE_ALLOWLIST: &[&str] = &[
     "import_email_domain",
     "setup_dns",
     "verify_domain",
+    // A project's own sender domain: a domain name and a provider id, no
+    // credential. The handlers need `email_domains:create` / `:write` on that
+    // project and audit the write, as the instance routes above do.
+    "create_project_email_domain",
+    "verify_project_email_domain",
     "authorize_email_domain_project",
     "revoke_email_domain_project",
     "test_provider",
