@@ -3702,17 +3702,23 @@ mod tests {
             .collect()
     }
 
-    /// Runs `action` on an alarm that read as firing and was resolved before
-    /// the write, and returns the statements, notifications and jobs.
-    async fn after_losing_to_a_resolve<F, Fut>(action: F) -> (String, u32, u32)
+    /// Runs `action` on an alarm of `project_id` that read as firing and was
+    /// resolved before the write, and returns the statements, notifications
+    /// and jobs.
+    async fn after_losing_to_a_resolve<F, Fut>(
+        project_id: Option<i32>,
+        action: F,
+    ) -> (Vec<sea_orm::Statement>, u32, u32)
     where
         F: FnOnce(Arc<AlarmService>) -> Fut,
         Fut: std::future::Future<Output = Result<(), AlarmError>>,
     {
+        let mut alarm = sample_alarm(5, "node_offline", "critical", "firing");
+        alarm.project_id = project_id;
         let db = Arc::new(
             MockDatabase::new(DatabaseBackend::Postgres)
                 .append_query_results([
-                    vec![sample_alarm(5, "node_offline", "critical", "firing")],
+                    vec![alarm],
                     // The conditional update matches no row.
                     vec![],
                 ])
@@ -3729,38 +3735,65 @@ mod tests {
         let log = Arc::try_unwrap(db)
             .expect("service dropped its connection clone")
             .into_transaction_log();
-        (
-            format!("{log:?}"),
-            notifications.send_count(),
-            jobs.send_count(),
-        )
+        let statements = log
+            .iter()
+            .flat_map(|transaction| transaction.statements())
+            .cloned()
+            .collect();
+        (statements, notifications.send_count(), jobs.send_count())
+    }
+
+    /// The condition of the one statement that starts with `verb`.
+    fn condition_of(statements: &[sea_orm::Statement], verb: &str) -> String {
+        let mut found = statements.iter().filter(|s| s.sql.starts_with(verb));
+        let statement = found.next().expect("a statement").to_string();
+        assert!(found.next().is_none(), "one {verb}: {statements:?}");
+        let condition = statement.find(" WHERE ").expect("a condition");
+        statement[condition..].to_string()
+    }
+
+    /// The row was looked up in the scope it was asked for.
+    fn assert_looked_up_in(statements: &[sea_orm::Statement], project_id: Option<i32>) {
+        let condition = condition_of(statements, "SELECT");
+        let scope = match project_id {
+            Some(id) => format!(r#""project_id" = {id}"#),
+            None => r#""project_id" IS NULL"#.to_string(),
+        };
+        assert!(condition.contains(&scope), "{condition}");
     }
 
     /// An alarm a sweep resolved meanwhile stays resolved.
     #[tokio::test]
     async fn acknowledging_never_reopens_an_alarm_resolved_meanwhile() {
         for project_id in [Some(1), None] {
-            let (sql, _, _) = after_losing_to_a_resolve(move |service| async move {
-                service.acknowledge_alarm(5, project_id, 1).await
-            })
-            .await;
-            let update = &sql[sql.find("UPDATE").expect("an update")..];
-            let condition = &update[update.find("WHERE").expect("a condition")..];
-            assert!(condition.contains("status"), "{condition}");
-            assert!(condition.contains("firing"), "{condition}");
+            let (statements, _, _) =
+                after_losing_to_a_resolve(project_id, move |service| async move {
+                    service.acknowledge_alarm(5, project_id, 1).await
+                })
+                .await;
+            assert_looked_up_in(&statements, project_id);
+            let condition = condition_of(&statements, "UPDATE");
+            assert!(condition.contains(r#""status" = 'firing'"#), "{condition}");
         }
     }
 
     /// The recovery is announced by whoever resolved it, not again here.
     #[tokio::test]
     async fn resolving_an_alarm_resolved_meanwhile_announces_nothing() {
-        let (sql, notifications, jobs) =
-            after_losing_to_a_resolve(
-                |service| async move { service.resolve_alarm(5, Some(1)).await },
-            )
-            .await;
-        assert!(sql.contains("UPDATE"), "{sql}");
-        assert_eq!((notifications, jobs), (0, 0));
+        for project_id in [Some(1), None] {
+            let (statements, notifications, jobs) =
+                after_losing_to_a_resolve(project_id, move |service| async move {
+                    service.resolve_alarm(5, project_id).await
+                })
+                .await;
+            assert_looked_up_in(&statements, project_id);
+            let condition = condition_of(&statements, "UPDATE");
+            assert!(
+                condition.contains(r#""status" <> 'resolved'"#),
+                "{condition}"
+            );
+            assert_eq!((notifications, jobs), (0, 0));
+        }
     }
 
     /// Silencing writes the silence alone: losing to a resolve cannot reopen

@@ -370,9 +370,10 @@ async fn existing<E: EntityTrait>(
 /// after the time given with it: at most [`CANDIDATES_PER_LOOKUP`] rows each,
 /// however long the history is. `lookup` is the index into `subjects`.
 ///
-/// The conditions on `metadata` only narrow the rows down ([`Recoveries::add`]
-/// decides). They match it as text: casting the text column would let one
-/// malformed row fail the whole sweep.
+/// [`Recoveries::add`] decides what `metadata` says. Here it is only matched as
+/// text, to find the rows run on behalf of a schedule and to read those that
+/// name a service last when the control plane is looked up: casting the text
+/// column would let one malformed row fail the whole sweep.
 async fn candidates(
     db: &DatabaseConnection,
     subjects: &[(Subject, DateTime<Utc>)],
@@ -409,12 +410,14 @@ async fn candidates(
                WHERE b.state = 'completed'
                  AND b.started_at > l.after
                  AND child.service_id IS NOT DISTINCT FROM l.service_id
-                 AND (l.service_id IS NOT NULL OR b.metadata NOT LIKE '%"service_id"%')
                  AND (b.s3_source_id = l.s3_source_id
                       OR b.schedule_id = l.schedule_id
                       OR (b.schedule_id IS NULL
-                          AND b.metadata ~ ('"{ON_BEHALF_OF_SCHEDULE}":' || l.schedule_id || '[,}}]')))
-               ORDER BY b.started_at DESC
+                          AND b.metadata ~ ('"{ON_BEHALF_OF_SCHEDULE}"[[:space:]]*:[[:space:]]*'
+                                              || l.schedule_id || '[[:space:]]*[,}}]')))
+               ORDER BY l.service_id IS NULL
+                            AND b.metadata ~ '"service_id"[[:space:]]*:[[:space:]]*[0-9]',
+                        b.started_at DESC
                LIMIT {CANDIDATES_PER_LOOKUP}
            ) c"#,
         lookups = lookups.join(", "),

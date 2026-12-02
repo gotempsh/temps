@@ -777,6 +777,73 @@ async fn only_control_plane_rows_close_a_control_plane_failure() {
     assert_eq!(f.sweep().await, vec![alarm]);
 }
 
+/// What tells the target is the top level of the metadata, whatever else its
+/// text mentions.
+#[tokio::test]
+async fn a_control_plane_row_that_mentions_a_service_counts() {
+    let Some(f) = fixture().await else {
+        return;
+    };
+    for (index, metadata) in [
+        r#"{"service_id":null}"#,
+        r#"{"engine":"control_plane","dump":{"service_id": 8}}"#,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let failed = 20 - 5 * i64::try_from(index).expect("fits");
+        let (_, alarm) = f.failure(None, None, failed).await;
+        f.row(None, metadata, "completed", failed - 1).await;
+        assert_eq!(f.sweep().await, vec![alarm], "{metadata}");
+    }
+}
+
+/// Deleting a service leaves its rows without a child: as many as there are,
+/// they do not hide the control-plane success behind them.
+#[tokio::test]
+async fn rows_of_deleted_services_hide_no_control_plane_success() {
+    let Some(f) = fixture().await else {
+        return;
+    };
+    let (_, alarm) = f.failure(None, None, 10).await;
+    for _ in 0..CANDIDATES_PER_LOOKUP + 1 {
+        f.row(None, r#"{"engine":"redis","service_id":8}"#, "completed", 1)
+            .await;
+    }
+    assert!(f.sweep().await.is_empty());
+    f.row(None, CONTROL_PLANE, "completed", 5).await;
+    assert_eq!(f.sweep().await, vec![alarm]);
+}
+
+#[tokio::test]
+async fn the_schedule_a_row_was_run_for_is_found_however_it_is_spaced() {
+    let Some(f) = fixture().await else {
+        return;
+    };
+    let schedule = f.schedule;
+    for (index, metadata) in [
+        format!(r#"{{"on_behalf_of_schedule_id":{schedule}}}"#),
+        format!(r#"{{ "on_behalf_of_schedule_id" : {schedule} , "service_id": 1 }}"#),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let failed = 20 - 5 * i64::try_from(index).expect("fits");
+        let (_, alarm) = f.failure(Some(schedule), Some(f.service_a), failed).await;
+        for other in [
+            format!(r#"{{"on_behalf_of_schedule_id":"{schedule}"}}"#),
+            format!(r#"{{"run":{{"on_behalf_of_schedule_id":{schedule}}}}}"#),
+        ] {
+            f.child_backup(None, Some(f.service_a), &other, "completed", failed - 1)
+                .await;
+        }
+        assert!(f.sweep().await.is_empty(), "{metadata}");
+        f.child_backup(None, Some(f.service_a), &metadata, "completed", failed - 1)
+            .await;
+        assert_eq!(f.sweep().await, vec![alarm], "{metadata}");
+    }
+}
+
 /// A completed row nobody can read is no success, and neither fails the sweep
 /// nor hides the success behind it.
 #[tokio::test]
