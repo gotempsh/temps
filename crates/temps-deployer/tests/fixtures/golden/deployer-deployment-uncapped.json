@@ -14,6 +14,9 @@
       "CapDrop": [
         "ALL"
       ],
+      "ExtraHosts": [
+        "host.docker.internal:host-gateway"
+      ],
       "Init": true,
       "NetworkMode": "temps-app-network",
       "PidsLimit": 512,
