@@ -9,6 +9,8 @@
 //!   wait.
 //! - [`network`]: create a named bridge network, tolerating a concurrent
 //!   creator.
+//! - [`helper_limits`]: bound the memory of the containers Temps runs its own
+//!   work in.
 //! - [`image_removal`]: remove images only when no container, running or
 //!   stopped, was created from them.
 //! - [`upload`]: stream a tar archive into a container, bounded by a stall
@@ -29,6 +31,7 @@
 
 pub mod error;
 pub mod exec;
+pub mod helper_limits;
 pub mod image_removal;
 pub mod image_user;
 pub mod network;

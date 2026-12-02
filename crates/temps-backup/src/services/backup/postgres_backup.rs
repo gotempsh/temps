@@ -465,13 +465,15 @@ impl BackupService {
             cmd: Some(vec!["86400".to_string()]), // 24h: must outlive pg_dump on large DBs (42+ GB)
             env: Some(env_vars),
             user: Some("root".to_string()), // Run as root to ensure write access to bind mount
-            host_config: Some(bollard::models::HostConfig {
-                network_mode: Some("host".to_string()),
-                auto_remove: Some(true),
-                oom_score_adj: Some(-500),
-                binds: Some(vec![format!("{}:/backup:rw", backup_dir.display())]),
-                ..Default::default()
-            }),
+            host_config: Some(temps_docker_util::helper_limits::with_helper_memory_limit(
+                bollard::models::HostConfig {
+                    network_mode: Some("host".to_string()),
+                    auto_remove: Some(true),
+                    oom_score_adj: Some(-500),
+                    binds: Some(vec![format!("{}:/backup:rw", backup_dir.display())]),
+                    ..Default::default()
+                },
+            )),
             ..Default::default()
         };
 

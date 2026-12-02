@@ -555,10 +555,12 @@ pub(super) async fn run_pg_dumpall_sidecar(
         cmd: Some(vec!["86400".to_string()]),
         env: Some(vec![password_env.clone()]),
         user: Some("root".to_string()),
-        host_config: Some(bollard::models::HostConfig {
-            oom_score_adj: Some(-500),
-            ..Default::default()
-        }),
+        host_config: Some(temps_docker_util::helper_limits::with_helper_memory_limit(
+            bollard::models::HostConfig {
+                oom_score_adj: Some(-500),
+                ..Default::default()
+            },
+        )),
         networking_config: Some(bollard::models::NetworkingConfig {
             endpoints_config: Some(std::collections::HashMap::from([(
                 spec.network.to_string(),
