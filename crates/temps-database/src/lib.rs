@@ -13,10 +13,16 @@
 pub use sea_orm;
 pub mod approx_count;
 mod connection;
+pub mod json_rows_insert;
 
 pub use approx_count::{approximate_row_count, count_for_pagination, CountKind};
 pub use connection::{
     cancel_migration_backend, connect_for_migrate, connect_options, connect_pooled,
     connect_without_migrations, retry_database_startup, wait_for_database, DbConnection,
-    StartupAttemptFailure, DEFAULT_DATABASE_STARTUP_WAIT,
+    PoolSettings, StartupAttemptFailure, DEFAULT_DATABASE_STARTUP_WAIT, DEFAULT_MAX_CONNECTIONS,
+    DEFAULT_MIN_CONNECTIONS,
+};
+pub use json_rows_insert::{
+    json_date, json_float, json_timestamp, serialize_timestamp, value_to_json, JsonRowsInsert,
+    JsonRowsInsertError,
 };

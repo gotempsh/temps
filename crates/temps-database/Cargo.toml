@@ -5,7 +5,7 @@
 name = "temps-database"
 version.workspace = true
 edition.workspace = true
-description = "PostgreSQL connection setup, startup wait and approximate row counts"
+description = "PostgreSQL connection setup, startup wait, approximate row counts and fixed-shape batch inserts"
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
@@ -17,6 +17,10 @@ temps-core = { path = "../temps-core" }
 sea-orm = { workspace = true, features = ["runtime-tokio-native-tls", "sqlx-postgres"] }
 sqlx = { workspace = true }
 tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+thiserror = { workspace = true }
 
 log = { workspace = true }
 tracing = { workspace = true }

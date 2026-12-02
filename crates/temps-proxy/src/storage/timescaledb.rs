@@ -5,9 +5,9 @@
 //!
 //! This is the DEFAULT backend and preserves the exact prior behaviour: every
 //! read method delegates to the existing [`ProxyLogService`] query logic, and
-//! the write path reproduces the prior multi-row batch INSERT against the
-//! `proxy_logs` hypertable. No behaviour changes — this is purely the original
-//! code relocated behind the trait.
+//! the write path inserts batches into the `proxy_logs` hypertable as one
+//! `jsonb` row array per statement ([`JsonRowsInsert`]), so the SQL text is
+//! the same for every batch size.
 
 use std::sync::Arc;
 use temps_core::escape::escape_like;
@@ -17,7 +17,10 @@ use sea_orm::{
     ConnectionTrait, DatabaseBackend, DatabaseConnection, QueryResult, Statement, TransactionTrait,
     Value,
 };
+use serde::Serialize;
+use std::sync::LazyLock;
 use temps_core::UtcDateTime;
+use temps_database::{JsonRowsInsert, JsonRowsInsertError};
 use temps_entities::proxy_logs;
 use tracing::debug;
 
@@ -34,10 +37,10 @@ use crate::traffic_aggregation::{
     TrafficMetricValues, TrafficOrderField, TrafficSortDirection,
 };
 
-/// Rows per multi-row INSERT statement. `INSERT_COLUMNS.len()` parameters
-/// per row must stay under Postgres's 65 535 bind-parameter limit.
+/// Rows per INSERT statement. Every statement binds the same three
+/// parameters whatever its size; this bounds how large one message to the
+/// database (and the JSON document built for it) can get.
 const TIMESCALE_ROWS_PER_INSERT: usize = 1_000;
-const _: () = assert!(TIMESCALE_ROWS_PER_INSERT * INSERT_COLUMNS.len() < 65_535);
 
 /// The exact column list (and order) used by the prior `batch_insert`. Kept
 /// verbatim so the INSERT is byte-for-byte identical to the original hard-coded
@@ -85,6 +88,113 @@ const INSERT_COLUMNS: [&str; 39] = [
     "ja4",
     "ja4_source",
 ];
+
+/// Columns set once per statement rather than per row.
+const SHARED_COLUMNS: [&str; 2] = ["timestamp", "created_date"];
+
+/// The batch INSERT: one SQL text for every batch size, so each pooled
+/// connection prepares and caches it once (see [`JsonRowsInsert`]). Every
+/// column in [`INSERT_COLUMNS`] is written, the shared ones as parameters and
+/// the rest from [`ProxyLogRow`] objects.
+static PROXY_LOG_INSERT: LazyLock<Result<JsonRowsInsert, JsonRowsInsertError>> =
+    LazyLock::new(|| {
+        let row_columns: Vec<&str> = INSERT_COLUMNS
+            .iter()
+            .copied()
+            .filter(|column| !SHARED_COLUMNS.contains(column))
+            .collect();
+        JsonRowsInsert::new("proxy_logs", &SHARED_COLUMNS, &row_columns)
+    });
+
+/// One `proxy_logs` row as sent to the database, keyed by column name. Its
+/// fields are exactly [`INSERT_COLUMNS`] minus [`SHARED_COLUMNS`]
+/// (`row_fields_are_the_insert_columns` keeps them in step).
+#[derive(Serialize)]
+struct ProxyLogRow<'a> {
+    method: &'a str,
+    path: &'a str,
+    query_string: Option<&'a str>,
+    host: &'a str,
+    status_code: i16,
+    response_time_ms: Option<i32>,
+    request_source: &'a str,
+    is_system_request: bool,
+    routing_status: &'a str,
+    project_id: Option<i32>,
+    environment_id: Option<i32>,
+    deployment_id: Option<i32>,
+    session_id: Option<i32>,
+    visitor_id: Option<i32>,
+    container_id: Option<&'a str>,
+    upstream_host: Option<&'a str>,
+    error_message: Option<&'a str>,
+    client_ip: Option<&'a str>,
+    user_agent: Option<&'a str>,
+    referrer: Option<&'a str>,
+    request_id: &'a str,
+    ip_geolocation_id: Option<i32>,
+    browser: Option<&'a str>,
+    browser_version: Option<&'a str>,
+    operating_system: Option<&'a str>,
+    device_type: Option<&'a str>,
+    is_bot: Option<bool>,
+    bot_name: Option<&'a str>,
+    request_size_bytes: Option<i64>,
+    response_size_bytes: Option<i64>,
+    cache_status: Option<&'a str>,
+    request_headers: Option<&'a serde_json::Value>,
+    response_headers: Option<&'a serde_json::Value>,
+    shield_verdict: Option<&'a str>,
+    shield_reasons: Option<serde_json::Value>,
+    ja4: Option<&'a str>,
+    ja4_source: Option<&'a str>,
+}
+
+impl<'a> From<&'a CreateProxyLogRequest> for ProxyLogRow<'a> {
+    fn from(entry: &'a CreateProxyLogRequest) -> Self {
+        Self {
+            method: &entry.method,
+            path: &entry.path,
+            query_string: entry.query_string.as_deref(),
+            host: &entry.host,
+            status_code: entry.status_code,
+            response_time_ms: entry.response_time_ms,
+            request_source: &entry.request_source,
+            is_system_request: entry.is_system_request,
+            routing_status: &entry.routing_status,
+            project_id: entry.project_id,
+            environment_id: entry.environment_id,
+            deployment_id: entry.deployment_id,
+            session_id: entry.session_id,
+            visitor_id: entry.visitor_id,
+            container_id: entry.container_id.as_deref(),
+            upstream_host: entry.upstream_host.as_deref(),
+            error_message: entry.error_message.as_deref(),
+            client_ip: entry.client_ip.as_deref(),
+            user_agent: entry.user_agent.as_deref(),
+            referrer: entry.referrer.as_deref(),
+            request_id: &entry.request_id,
+            ip_geolocation_id: entry.ip_geolocation_id,
+            browser: entry.browser.as_deref(),
+            browser_version: entry.browser_version.as_deref(),
+            operating_system: entry.operating_system.as_deref(),
+            device_type: entry.device_type.as_deref(),
+            is_bot: entry.is_bot,
+            bot_name: entry.bot_name.as_deref(),
+            request_size_bytes: entry.request_size_bytes,
+            response_size_bytes: entry.response_size_bytes,
+            cache_status: entry.cache_status.as_deref(),
+            request_headers: entry.request_headers.as_ref(),
+            response_headers: entry.response_headers.as_ref(),
+            shield_verdict: entry.shield_verdict.as_deref(),
+            shield_reasons: crate::service::proxy_log_service::shield_reasons_to_json(
+                &entry.shield_reasons,
+            ),
+            ja4: entry.ja4.as_deref(),
+            ja4_source: entry.ja4_source.as_deref(),
+        }
+    }
+}
 
 /// Foreign-key parents a row of `proxy_logs` pins with `FOR KEY SHARE` while
 /// the INSERT runs, in the order they are compared: project, environment,
@@ -180,8 +290,8 @@ impl TimescaleDbProxyLogStore {
     }
 }
 
-/// One multi-row `INSERT` of `entries[order[..]]`, on `conn` (the pool, or a
-/// transaction that groups several of these).
+/// One `INSERT` of `entries[order[..]]`, rows in that order, on `conn` (the
+/// pool, or a transaction that groups several of these).
 async fn insert_rows<C: ConnectionTrait>(
     conn: &C,
     entries: &[CreateProxyLogRequest],
@@ -190,82 +300,18 @@ async fn insert_rows<C: ConnectionTrait>(
     if order.is_empty() {
         return Ok(());
     }
-
-    let cols_per_row = INSERT_COLUMNS.len();
-
-    let mut sql = format!(
-        "INSERT INTO proxy_logs ({}) VALUES ",
-        INSERT_COLUMNS.join(", ")
-    );
-
-    let mut params: Vec<sea_orm::Value> = Vec::with_capacity(order.len() * cols_per_row);
+    let insert = PROXY_LOG_INSERT.as_ref().map_err(|error| {
+        sea_orm::DbErr::Custom(format!("proxy log INSERT could not be built: {error}"))
+    })?;
+    let rows: Vec<ProxyLogRow<'_>> = order
+        .iter()
+        .map(|&index| ProxyLogRow::from(&entries[index]))
+        .collect();
     let now = chrono::Utc::now();
-
-    for (i, entry) in order.iter().map(|&index| &entries[index]).enumerate() {
-        if i > 0 {
-            sql.push_str(", ");
-        }
-        let offset = i * cols_per_row;
-        sql.push('(');
-        for j in 0..cols_per_row {
-            if j > 0 {
-                sql.push_str(", ");
-            }
-            sql.push_str(&format!("${}", offset + j + 1));
-        }
-        sql.push(')');
-
-        let created_date = now.date_naive();
-
-        params.push(now.into()); // timestamp
-        params.push(entry.method.clone().into()); // method
-        params.push(entry.path.clone().into()); // path
-        params.push(entry.query_string.clone().into()); // query_string
-        params.push(entry.host.clone().into()); // host
-        params.push(entry.status_code.into()); // status_code
-        params.push(entry.response_time_ms.into()); // response_time_ms
-        params.push(entry.request_source.clone().into()); // request_source
-        params.push(entry.is_system_request.into()); // is_system_request
-        params.push(entry.routing_status.clone().into()); // routing_status
-        params.push(entry.project_id.into()); // project_id
-        params.push(entry.environment_id.into()); // environment_id
-        params.push(entry.deployment_id.into()); // deployment_id
-        params.push(entry.session_id.into()); // session_id
-        params.push(entry.visitor_id.into()); // visitor_id
-        params.push(entry.container_id.clone().into()); // container_id
-        params.push(entry.upstream_host.clone().into()); // upstream_host
-        params.push(entry.error_message.clone().into()); // error_message
-        params.push(entry.client_ip.clone().into()); // client_ip
-        params.push(entry.user_agent.clone().into()); // user_agent
-        params.push(entry.referrer.clone().into()); // referrer
-        params.push(entry.request_id.clone().into()); // request_id
-        params.push(entry.ip_geolocation_id.into()); // ip_geolocation_id
-        params.push(entry.browser.clone().into()); // browser
-        params.push(entry.browser_version.clone().into()); // browser_version
-        params.push(entry.operating_system.clone().into()); // operating_system
-        params.push(entry.device_type.clone().into()); // device_type
-        params.push(entry.is_bot.into()); // is_bot
-        params.push(entry.bot_name.clone().into()); // bot_name
-        params.push(entry.request_size_bytes.into()); // request_size_bytes
-        params.push(entry.response_size_bytes.into()); // response_size_bytes
-        params.push(entry.cache_status.clone().into()); // cache_status
-        params.push(entry.request_headers.clone().into()); // request_headers
-        params.push(entry.response_headers.clone().into()); // response_headers
-        params.push(created_date.into()); // created_date
-        params.push(entry.shield_verdict.clone().into()); // shield_verdict
-        params.push(
-            crate::service::proxy_log_service::shield_reasons_to_json(&entry.shield_reasons).into(),
-        ); // shield_reasons
-        params.push(entry.ja4.clone().into()); // ja4
-        params.push(entry.ja4_source.clone().into()); // ja4_source
-    }
-
-    conn.execute(Statement::from_sql_and_values(
-        DatabaseBackend::Postgres,
-        &sql,
-        params,
-    ))
-    .await?;
+    let statement = insert
+        .statement(vec![now.into(), now.date_naive().into()], &rows)
+        .map_err(|error| sea_orm::DbErr::Custom(error.to_string()))?;
+    conn.execute(statement).await?;
 
     debug!("Batch inserted {} proxy log entries", order.len());
     Ok(())
@@ -975,6 +1021,44 @@ mod tests {
         assert!(!INSERT_COLUMNS.contains(&"trace_id"));
         assert!(!INSERT_COLUMNS.contains(&"error_group_id"));
         assert!(!INSERT_COLUMNS.contains(&"id"));
+    }
+
+    /// Every serialized row carries exactly the per-row columns, so the row
+    /// struct and the column list cannot drift apart.
+    #[test]
+    fn row_fields_are_the_insert_columns() {
+        let entry = entry_with_parents("cols", Some(1), Some(2), Some(3));
+        let row = serde_json::to_value(ProxyLogRow::from(&entry)).unwrap();
+        let mut keys: Vec<&str> = row
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        let mut expected: Vec<&str> = INSERT_COLUMNS
+            .iter()
+            .copied()
+            .filter(|column| !SHARED_COLUMNS.contains(column))
+            .collect();
+        expected.sort_unstable();
+        assert_eq!(keys, expected);
+    }
+
+    /// The statement text is the same for one row and for a full chunk, so a
+    /// pooled connection caches a single prepared statement for the writer.
+    #[test]
+    fn the_insert_sql_does_not_depend_on_the_batch_size() {
+        let insert = PROXY_LOG_INSERT.as_ref().expect("proxy log insert builds");
+        let sql = insert.sql();
+        assert!(sql.starts_with(
+            "INSERT INTO \"proxy_logs\" (\"timestamp\", \"created_date\", \"method\""
+        ));
+        assert!(sql.contains("ORDER BY e.ord"), "rows keep the lock order");
+        assert!(
+            !sql.contains("$4"),
+            "three parameters whatever the size: {sql}"
+        );
     }
 
     #[test]

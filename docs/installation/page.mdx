@@ -561,6 +561,7 @@ Environment="TEMPS_TLS_ADDRESS=0.0.0.0:8443"
 ExecStart=/usr/local/bin/temps serve
 Restart=always
 RestartSec=10
+LimitNOFILE=65536
 
 [Install]
 WantedBy=multi-user.target
@@ -579,6 +580,13 @@ The `temps` user must be able to open the Docker socket, either through
 membership of the `docker` group or by adding `SupplementaryGroups=docker` to
 the `[Service]` section above (see
 [Docker, and access to its socket](#docker-and-access-to-its-socket)).
+
+`LimitNOFILE` sets how many files and sockets Temps may open. Every proxied
+connection uses two, and the server keeps database, Docker and monitor sockets
+open, so a few hundred deployments use around a thousand while idle. Without
+the line, systemd leaves a soft limit of 1024 and the proxy starts failing with
+`Too many open files` under load. Temps raises its soft limit to the hard limit
+at startup and logs a warning when it is still below 8192.
 
 By default the console answers on every hostname and on the server's bare IP
 address. To serve it only on its own hostname, set the
