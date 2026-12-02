@@ -221,8 +221,8 @@ pub const FEATURE_MATURITY: &[FeatureMaturity] = &[
     ),
     feature(
         "static-file-hosting",
-        Maturity::Experimental,
-        "Static file hosting does not yet have automated test coverage.",
+        Maturity::Beta,
+        "Static sites deploy in the first-run suite and survive the upgrade test; the static bundle API may still change.",
     ),
 ];
 
@@ -407,6 +407,18 @@ mod tests {
         let analytics = feature_maturity("web-analytics").expect("web analytics is registered");
         assert_eq!(analytics.maturity, Maturity::Beta);
         assert!(feature_maturity("mcp-servers").is_none());
+    }
+
+    #[test]
+    fn static_file_hosting_is_beta() {
+        assert_eq!(
+            feature_maturity("static-file-hosting").map(|entry| entry.maturity),
+            Some(Maturity::Beta)
+        );
+        assert_eq!(
+            feature_key_for_api_path("/projects/{project_id}/static-bundles"),
+            Some("static-file-hosting")
+        );
     }
 
     #[test]
