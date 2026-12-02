@@ -382,20 +382,17 @@ async fn a_project_s3_service_puts_its_storage_container_on_the_data_network() {
 }
 
 #[tokio::test]
-async fn a_service_whose_containers_cannot_be_resolved_is_left_off_without_failing() {
+async fn a_service_deleted_while_it_is_resolved_is_left_off() {
     let db = Arc::new(
         MockDatabase::new(DatabaseBackend::Postgres)
             .append_query_results([vec![
                 link(1, PROJECT, S3_SERVICE),
-                link(2, PROJECT, BROKEN_SERVICE),
-                link(3, PROJECT, DELETED_SERVICE),
+                link(2, PROJECT, DELETED_SERVICE),
             ]])
-            .append_query_results([vec![
-                s3_service(),
-                service(BROKEN_SERVICE, "broken", "s3"),
-                service(DELETED_SERVICE, "gone", "s3"),
-            ]])
+            .append_query_results([vec![s3_service(), service(DELETED_SERVICE, "gone", "s3")]])
             .append_query_results([Vec::<service_members::Model>::new()])
+            // The engine failed on it: the row is gone by now.
+            .append_query_results([Vec::<external_services::Model>::new()])
             .into_connection(),
     );
     let (service, _) = service_with(db);
@@ -403,9 +400,40 @@ async fn a_service_whose_containers_cannot_be_resolved_is_left_off_without_faili
     let containers = service
         .application_data_service_containers(&[PROJECT])
         .await
-        .expect("one unresolvable service must not fail, and so quarantine, the workspace");
+        .expect("a deletion racing the lookup must not fail, and so quarantine, the workspace");
 
     assert_eq!(containers, vec!["rustfs-files".to_string()]);
+}
+
+#[tokio::test]
+async fn a_failed_lookup_of_a_service_that_still_exists_fails_instead_of_detaching_it() {
+    let db = Arc::new(
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![
+                link(1, PROJECT, S3_SERVICE),
+                link(2, PROJECT, BROKEN_SERVICE),
+            ]])
+            .append_query_results([vec![s3_service(), service(BROKEN_SERVICE, "broken", "s3")]])
+            .append_query_results([Vec::<service_members::Model>::new()])
+            // The engine failed on it, but it is still there.
+            .append_query_results([vec![service(BROKEN_SERVICE, "broken", "s3")]])
+            .into_connection(),
+    );
+    let (service, _) = service_with(db);
+
+    let error = service
+        .application_data_service_count(&[PROJECT])
+        .await
+        .expect_err("a partial list would detach a container that is still linked");
+
+    match &error {
+        SandboxError::Unavailable { reason } => {
+            assert!(reason.contains("service 15"), "{reason}");
+            assert!(reason.contains("[42]"), "{reason}");
+            assert!(reason.contains("decrypted"), "{reason}");
+        }
+        other => panic!("expected Unavailable, got {other:?}"),
+    }
 }
 
 #[tokio::test]
@@ -549,4 +577,30 @@ fn no_proxy_keeps_a_standalone_wildcard_as_the_whole_value() {
     bypass_proxy_for_data_services(&mut variables, &["rustfs-files".to_string()]);
     assert_eq!(variables.get("NO_PROXY").map(String::as_str), Some("*"));
     assert_eq!(variables.get("no_proxy").map(String::as_str), Some("*"));
+}
+
+#[test]
+fn no_proxy_does_not_promote_a_wildcard_inside_a_list() {
+    let mut variables = HashMap::from([("no_proxy".to_string(), "localhost,*".to_string())]);
+    bypass_proxy_for_data_services(&mut variables, &["rustfs-files".to_string()]);
+    assert_ne!(variables.get("NO_PROXY").map(String::as_str), Some("*"));
+    assert!(variables["NO_PROXY"].ends_with(",rustfs-files"));
+}
+
+#[test]
+fn no_proxy_never_takes_a_container_name_that_matches_other_domains() {
+    let mut variables = HashMap::new();
+    bypass_proxy_for_data_services(
+        &mut variables,
+        &[
+            // Each would also match unrelated hosts as a suffix.
+            "dev".to_string(),
+            "example.com".to_string(),
+            "xn--p1ai".to_string(),
+            "mydb".to_string(),
+            "postgres-main".to_string(),
+        ],
+    );
+    let expected = format!("{SANDBOX_NO_PROXY},postgres-main");
+    assert_eq!(variables.get("NO_PROXY"), Some(&expected));
 }

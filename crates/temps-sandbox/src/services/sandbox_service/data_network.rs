@@ -129,10 +129,9 @@ impl SandboxService {
     /// service without a stored container name) is named by its sandbox
     /// access engine, the same source that names the host in the scoped
     /// credentials, so its container joins next to the databases. A service
-    /// the engine cannot resolve is left off with a warning rather than
-    /// failing the whole reconciliation: a lookup racing a deletion, or a
-    /// service whose parameters cannot be read, then gets no credentials
-    /// either, because issuance goes through the same engine.
+    /// deleted while it is being resolved is left off; any other failure to
+    /// resolve one fails the reconciliation, because a partial list would
+    /// detach a container that is still linked.
     async fn application_data_service_containers(
         &self,
         project_ids: &[i32],
@@ -203,13 +202,33 @@ impl SandboxService {
                     for service_id in unnamed {
                         match provider.sandbox_access_containers(service_id).await {
                             Ok(named) => containers.extend(named),
-                            Err(error) => tracing::warn!(
-                                service_id,
-                                ?project_ids,
-                                error = %error,
-                                "left a linked service off the sandbox data network: its \
-                                 containers could not be resolved"
-                            ),
+                            Err(error) => {
+                                // Deleted since the batched read (the engine
+                                // reads the row again): nothing left to reach.
+                                // Anything else may be transient, and a
+                                // partial list would detach a container that
+                                // is still linked, so fail instead.
+                                let still_exists =
+                                    external_services::Entity::find_by_id(service_id)
+                                        .one(self.db.as_ref())
+                                        .await?
+                                        .is_some();
+                                if still_exists {
+                                    return Err(SandboxError::Unavailable {
+                                        reason: format!(
+                                            "the containers of service {service_id}, linked to \
+                                             projects {project_ids:?}, could not be resolved for \
+                                             the sandbox data network: {error}"
+                                        ),
+                                    });
+                                }
+                                tracing::debug!(
+                                    service_id,
+                                    ?project_ids,
+                                    "linked service was deleted while the sandbox data network \
+                                     was being resolved; leaving it off"
+                                );
+                            }
                         }
                     }
                 }
@@ -383,10 +402,7 @@ pub(super) fn bypass_proxy_for_data_services(
         .collect::<Vec<_>>();
     // A standalone `*` already sends everything direct, and some clients
     // only honour it as the whole value: keep it as it is.
-    if issued
-        .iter()
-        .any(|value| value.split(',').any(|entry| entry.trim() == "*"))
-    {
+    if issued.iter().any(|value| value.trim() == "*") {
         variables.insert("NO_PROXY".to_string(), "*".to_string());
         variables.insert("no_proxy".to_string(), "*".to_string());
         return;
@@ -407,16 +423,24 @@ pub(super) fn bypass_proxy_for_data_services(
     variables.insert("no_proxy".to_string(), value);
 }
 
-/// A Docker container name (`[a-zA-Z0-9][a-zA-Z0-9_.-]*`), which is also a
-/// host name the sandbox resolves on its data network. Anything else (a
-/// comma, a wildcard) would change what `NO_PROXY` means, so it is left out.
+/// Whether `name` may go into `NO_PROXY`. Clients read each entry as a domain
+/// suffix too (`dev` also matches `api.example.dev`), so only a name that can
+/// never be a public domain or one of its suffixes is added: a Docker
+/// container name with a hyphen and no dot, and not a punycode label
+/// (`xn--…`, the only top-level domains with a hyphen). Every container name
+/// Temps gives a data service (`postgres-<name>`, `rustfs-<name>`, …)
+/// qualifies; an imported container named otherwise is left out, and a
+/// client that honours the proxy then cannot reach it, rather than other
+/// hosts skipping the proxy.
 fn is_container_host_name(name: &str) -> bool {
     name.bytes()
         .next()
         .is_some_and(|first| first.is_ascii_alphanumeric())
         && name
             .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'))
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+        && name.contains('-')
+        && !name.to_ascii_lowercase().starts_with("xn--")
 }
 
 #[cfg(test)]
