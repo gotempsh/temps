@@ -42,8 +42,11 @@ importer reads the config file instead of calling an API. See
    source database from the Temps server. That requires the database to be
    reachable — see [Databases and data](#databases-and-data) for what happens
    when it is not.
-3. **Keep the old platform running.** Nothing forces a cutover. Import, verify
-   on the Temps preview domain, and only then move DNS.
+3. **Plan the cutover.** The import only reads from the old platform, so web
+   traffic stays there until you move DNS. But executing the import starts the
+   app on Temps with the environment variables it copied: a bot, queue consumer
+   or scheduler inside it begins working while the old copy is still running.
+   See [Cut over workers and data](#cut-over-workers-and-data).
 
 ## Step 1 — Choose the source
 
@@ -80,10 +83,14 @@ applications, so you can see the whole shape of the project before importing.
 
 ![Three discovered workloads: lab-shop and lab-whoami containers, and lab-db identified as a database](/docs/images/migrate/03-discover.png)
 
-Select the application you want to migrate. Its siblings — the other apps in the
-same environment or stack, plus the databases and domains attached to it — are
-pulled in with it. You do not import a database on its own; it comes along with
-the app that uses it.
+Select the application you want to migrate. The databases and domains in the
+same environment or stack are pulled in with it. You do not import a database on
+its own; it comes along with the app that uses it.
+
+The other apps in that environment or stack are counted in the plan but **not
+deployed**. Run the import again for each one. Every run creates its own managed
+services, so connect apps that share a database to the same one, and check that
+each domain ended up on the right project.
 
 ## Step 4 — Link the repository
 
@@ -210,7 +217,7 @@ The mapping is unusually clean, because Kamal is declarative:
 | --- | --- |
 | `service`, `image` | Project and deployment image |
 | `servers.web` | The main deployment |
-| Other roles with a `cmd` | Additional worker deployments |
+| Other roles with a `cmd` | Listed in the plan, not deployed: set them up yourself |
 | `proxy.host` | A real custom domain |
 | `env.clear` | Environment variables |
 | `env.secret` | Environment variables **flagged as secrets, with empty values** |
@@ -259,8 +266,38 @@ The plan lists these per source, but in general:
    a checkout, something that touches the database.
 2. Check the row counts in the migrated database against the source.
 3. Confirm every secret placeholder has a value.
-4. Only then move DNS, and leave the old platform running for a day or two as a
-   fallback.
+4. Do the [worker and data cutover](#cut-over-workers-and-data) if it applies.
+5. Only then move DNS, and keep the old platform's data and backups for a few
+   days as a fallback.
+
+## Cut over workers and data
+
+Changing DNS only moves web traffic. A queue worker, polling bot or scheduled
+task on the old platform keeps running, so two copies can process the same jobs
+or make competing writes. The data copied by the import is also only as recent
+as the import. If any of this applies, do it before you move DNS:
+
+1. **Test Temps with production integrations off.** Use test credentials, or
+   leave bot tokens, queue URLs and schedules unset. If the app consumes work on
+   its own, run the import after the old copy is stopped, because the import
+   starts it with the real values.
+2. **Stop the source from writing.** Use maintenance or read-only mode, or stop
+   the app. Turn off consumers and schedules and let running jobs finish.
+3. **Make the final export** and restore it over the import's copy. Use
+   `pg_dump --clean --if-exists`, or restore into an empty database. Check
+   records you know were written recently, not only row counts.
+4. **Stop the old workers.** Turn off automatic deployments first, so a Git push
+   cannot start them again. Do not delete the app, its database or its volumes.
+5. **Turn on production integrations on Temps** and redeploy, then move DNS.
+
+Do not copy a SQLite file while the app is using it: recent commits can still be
+in the separate `-wal` file. Stop the app and make a snapshot with
+`sqlite3 app.db ".backup '/tmp/app-snapshot.db'"` or `VACUUM INTO`.
+
+A stateless web service can stay up as a fallback; leave workers and anything
+else that writes stopped. Once Temps has accepted writes, switching DNS back is
+not enough: stop everything that writes on Temps (web app included), copy or
+reconcile the new data, and only then move DNS back and restart the old workers.
 
 ## Troubleshooting
 
