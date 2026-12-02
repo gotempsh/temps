@@ -789,6 +789,71 @@ async fn local_preview_follows_the_saved_gateway_port() {
     }
 }
 
+/// A preview this host serves is answered, not forwarded, while the gateway is
+/// turned off: a complete 503 naming the setting (no body on `HEAD`), and the
+/// generic page when platform identity is hidden.
+#[tokio::test]
+async fn local_preview_with_the_gateway_turned_off_is_answered_with_its_page() {
+    let f = fixture();
+    let preview = "ws-7702c56bfb804b49-3000.localho.st";
+    let mut settings = temps_config::AppSettings::default();
+    settings.preview_gateway.enabled = false;
+    let host = crate::preview_auth::parse_preview_host(preview, "localho.st").unwrap();
+    f.lb.sandbox_lookup_cache.seed_public_local(&host.hex).await;
+    for (method, identity) in [("GET", true), ("HEAD", true), ("GET", false)] {
+        f.lb.expose_platform_identity
+            .store(identity, Ordering::Relaxed);
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        client
+            .write_all(format!("{method} / HTTP/1.1\r\nHost: {preview}\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        let mut session = Session::new_h1(Box::new(server) as pingora_core::protocols::Stream);
+        assert!(session.read_request().await.unwrap());
+        let mut ctx = f.lb.new_ctx();
+        ctx.method = method.to_string();
+        assert!(
+            f.lb.handle_preview_request(&mut session, &mut ctx, host.clone(), &settings)
+                .await
+                .unwrap(),
+            "must be answered, not forwarded"
+        );
+        drop(session);
+        let mut raw = Vec::new();
+        client.read_to_end(&mut raw).await.unwrap();
+        let response = String::from_utf8(raw).unwrap();
+        let (head, body) = response.split_once("\r\n\r\n").unwrap();
+        let header = |name: &str| {
+            head.lines().find_map(|line| {
+                let (key, value) = line.split_once(": ")?;
+                key.eq_ignore_ascii_case(name).then(|| value.to_string())
+            })
+        };
+
+        let page = crate::proxy::preview_disabled_page(identity);
+        assert!(head.starts_with("HTTP/1.1 503 "), "{head}");
+        assert_eq!(ctx.routing_status, "preview_disabled");
+        assert_eq!(
+            header("content-type").as_deref(),
+            Some("text/html; charset=utf-8")
+        );
+        assert_eq!(
+            header("cache-control").as_deref(),
+            Some("private, no-store")
+        );
+        assert_eq!(
+            header("content-length"),
+            Some(page.len().to_string()),
+            "{method}"
+        );
+        assert_eq!(body, if method == "HEAD" { "" } else { page }, "{method}");
+        assert_eq!(
+            body.contains("Previews Turned Off"),
+            method == "GET" && identity
+        );
+    }
+}
+
 /// A status page's hostname stays one, even shaped like a sandbox preview.
 #[tokio::test]
 async fn status_page_host_answers_before_a_preview_of_the_same_name() {

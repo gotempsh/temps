@@ -335,7 +335,7 @@ mod on_demand_http_tests {
     //! integration; here we pin the two pure helpers it delegates to so the
     //! 503 contract and the `redirect_to_env` target derivation are locked.
     use super::{
-        ephemeral_redirect_location, on_demand_cert_state_response,
+        ephemeral_redirect_location, on_demand_cert_state_response, preview_disabled_page,
         should_lookup_sleeping_environment, unavailable_page,
     };
     use crate::on_demand_cert::OnDemandCertState;
@@ -392,6 +392,23 @@ mod on_demand_http_tests {
             Some(&table),
             "preview.apps.example.com"
         ));
+    }
+
+    /// A preview while the gateway is turned off says so and where to turn it
+    /// on, instead of looking like an outage.
+    #[test]
+    fn a_preview_with_the_gateway_turned_off_says_where_to_turn_it_on() {
+        let page = preview_disabled_page(true);
+        assert!(page.contains("<h1>Previews Turned Off</h1>"), "{page}");
+        assert!(page.contains("preview gateway is turned off"), "{page}");
+        assert!(
+            page.contains("AI runtime settings &rarr; Preview Gateway"),
+            "{page}"
+        );
+        assert!(!page.contains("reload in a minute"), "{page}");
+
+        // Without platform identity it is the generic 503 page.
+        assert_eq!(preview_disabled_page(false), unavailable_page(false));
     }
 
     /// A workspace preview that cannot be reached is not "your deployment":

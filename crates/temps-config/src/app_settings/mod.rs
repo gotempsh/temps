@@ -2853,6 +2853,17 @@ impl AppSettings {
                         .ok()
                 })
                 .unwrap_or_default();
+            // The proxy and the generic settings save read the gateway choice
+            // from here: dropping it would serve previews of a gateway an
+            // administrator turned off, and let an unrelated save turn it back
+            // on. An absent section, or one that does not parse, is the
+            // default, as the gateway's own start-up reads it.
+            let preview_gateway = value
+                .get("preview_gateway")
+                .and_then(|section| {
+                    serde_json::from_value::<PreviewGatewaySettings>(section.clone()).ok()
+                })
+                .unwrap_or_default();
             Self {
                 anonymous_telemetry_enabled,
                 expose_platform_identity,
@@ -2860,6 +2871,7 @@ impl AppSettings {
                 on_demand_tls,
                 shield,
                 managed_service_healthchecks,
+                preview_gateway,
                 ..Self::default()
             }
         })
