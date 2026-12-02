@@ -254,6 +254,91 @@ impl SandboxService {
         &self,
         project_id: i32,
     ) -> Result<(), SandboxError> {
+        let sandboxes_result = self.reconcile_project_sandbox_networks(project_id).await;
+        let workspaces_result = self
+            .reconcile_workspace_networks_for_project(project_id)
+            .await;
+        sandboxes_result.and(workspaces_result)
+    }
+
+    /// Reconcile the data network of every sandbox attached to `project_id`
+    /// that joined it by asking for its runtime environment, so a service
+    /// unlinked from the project is taken off those networks too, not only
+    /// off application workspaces'. A sandbox that never asked is left alone:
+    /// it has no data network to narrow, and creating one would spend the
+    /// daemon's finite address pool. Application workspaces are reconciled
+    /// across all their projects by the workspace path instead.
+    ///
+    /// A sandbox whose network cannot be reconciled is stopped, so it cannot
+    /// keep using a connection the topology no longer grants; only a running
+    /// one that could not be stopped either is reported as a failure.
+    async fn reconcile_project_sandbox_networks(
+        &self,
+        project_id: i32,
+    ) -> Result<(), SandboxError> {
+        let rows = sandboxes::Entity::find()
+            .filter(sandboxes::Column::ProjectId.eq(project_id))
+            .filter(sandboxes::Column::Status.ne("destroyed"))
+            .all(self.db.as_ref())
+            .await?
+            .into_iter()
+            .filter(|row| managed_application_id_from_name(&row.name).is_none())
+            .collect::<Vec<_>>();
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let joined = sandbox_events::Entity::find()
+            .select_only()
+            .column(sandbox_events::Column::SandboxId)
+            .distinct()
+            .filter(sandbox_events::Column::EventType.eq("runtime_credentials_issued"))
+            .filter(sandbox_events::Column::SandboxId.is_in(rows.iter().map(|row| row.id)))
+            .into_tuple::<i32>()
+            .all(self.db.as_ref())
+            .await?
+            .into_iter()
+            .collect::<std::collections::HashSet<_>>();
+        let mut first_error = None;
+        for row in rows.into_iter().filter(|row| joined.contains(&row.id)) {
+            let _sandbox_mutation = self.lock_application_workspace(&row.public_id).await;
+            if let Err(error) = self
+                .configure_application_data_network_locked(&row, &[project_id])
+                .await
+            {
+                tracing::error!(
+                    sandbox_id = %row.public_id,
+                    project_id,
+                    error = %error,
+                    "could not narrow a project sandbox's data network after a topology change; \
+                     stopping its compute"
+                );
+                // Stopped compute cannot use the connection. Only a running
+                // sandbox that could not be stopped may still have it: that
+                // is the failure to report, not a stale one whose container
+                // is gone, which would otherwise block linking services.
+                let (Some(user_id), "running") = (row.user_id, row.status.as_str()) else {
+                    continue;
+                };
+                if let Err(stop_error) = self.pause_sandbox(&row.public_id, user_id).await {
+                    tracing::error!(
+                        sandbox_id = %row.public_id,
+                        error = %stop_error,
+                        "failed to stop a sandbox after its data-network reconciliation failed"
+                    );
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    async fn reconcile_workspace_networks_for_project(
+        &self,
+        project_id: i32,
+    ) -> Result<(), SandboxError> {
         let affected_links = ai_application_projects::Entity::find()
             .filter(ai_application_projects::Column::ProjectId.eq(project_id))
             .all(self.db.as_ref())
@@ -408,13 +493,14 @@ pub(super) fn bypass_proxy_for_data_services(
         return;
     }
     let mut entries: Vec<&str> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     let candidates = SANDBOX_NO_PROXY
         .split(',')
         .chain(issued.iter().flat_map(|value| value.split(',')))
         .chain(hosts.iter().copied());
     for entry in candidates {
         let entry = entry.trim();
-        if !entry.is_empty() && !entries.contains(&entry) {
+        if !entry.is_empty() && seen.insert(entry) {
             entries.push(entry);
         }
     }
@@ -424,23 +510,29 @@ pub(super) fn bypass_proxy_for_data_services(
 }
 
 /// Whether `name` may go into `NO_PROXY`. Clients read each entry as a domain
-/// suffix too (`dev` also matches `api.example.dev`), so only a name that can
-/// never be a public domain or one of its suffixes is added: a Docker
-/// container name with a hyphen and no dot, and not a punycode label
-/// (`xn--…`, the only top-level domains with a hyphen). Every container name
-/// Temps gives a data service (`postgres-<name>`, `rustfs-<name>`, …)
-/// qualifies; an imported container named otherwise is left out, and a
-/// client that honours the proxy then cannot reach it, rather than other
-/// hosts skipping the proxy.
+/// suffix too (`dev` also matches `api.example.dev`), so a name goes in only
+/// when its first label has a hyphen: then it can match itself and its own
+/// subdomains, never a top-level domain or someone else's domain such as
+/// `example.com`. Punycode labels (`xn--…`) do not count as a hyphen. Every
+/// container name Temps gives a data service (`postgres-<name>`,
+/// `rustfs-<name>`, also with a dotted service name such as
+/// `rustfs-files.prod`) qualifies; an imported container named otherwise is
+/// left out, and a client that honours the proxy then cannot reach it, rather
+/// than other hosts skipping the proxy.
 fn is_container_host_name(name: &str) -> bool {
-    name.bytes()
-        .next()
-        .is_some_and(|first| first.is_ascii_alphanumeric())
-        && name
+    let valid_characters = name
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'));
+    let mut labels = name.split('.');
+    let first = labels.next().unwrap_or_default();
+    valid_characters
+        && !name.split('.').any(str::is_empty)
+        && first
             .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
-        && name.contains('-')
-        && !name.to_ascii_lowercase().starts_with("xn--")
+            .next()
+            .is_some_and(|byte| byte.is_ascii_alphanumeric())
+        && first.contains('-')
+        && !first.to_ascii_lowercase().starts_with("xn--")
 }
 
 #[cfg(test)]

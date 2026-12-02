@@ -90,6 +90,8 @@ type NetworkLog = Arc<Mutex<Vec<(String, Vec<String>)>>>;
 #[derive(Default)]
 struct RecordingProvider {
     networks: NetworkLog,
+    /// Docker refuses every network change.
+    fail_network: bool,
 }
 
 fn handle_for(name: &str) -> SandboxHandle {
@@ -130,6 +132,11 @@ impl SandboxProvider for RecordingProvider {
         network_name: &str,
         service_containers: &[String],
     ) -> Result<(), AgentError> {
+        if self.fail_network {
+            return Err(AgentError::Validation {
+                message: format!("network {network_name} could not be changed"),
+            });
+        }
         self.networks
             .lock()
             .expect("network log")
@@ -208,7 +215,13 @@ impl SandboxProvider for RecordingProvider {
 /// A sandbox service over `db` with the fake credentials and a provider
 /// whose network log is returned.
 fn service_with(db: Arc<sea_orm::DatabaseConnection>) -> (SandboxService, NetworkLog) {
-    let provider = RecordingProvider::default();
+    service_with_provider(db, RecordingProvider::default())
+}
+
+fn service_with_provider(
+    db: Arc<sea_orm::DatabaseConnection>,
+    provider: RecordingProvider,
+) -> (SandboxService, NetworkLog) {
     let networks = provider.networks.clone();
     let mut service =
         preview_test_service_with_db(db).with_runtime_credentials(Arc::new(FakeCredentials));
@@ -603,4 +616,115 @@ fn no_proxy_never_takes_a_container_name_that_matches_other_domains() {
     );
     let expected = format!("{SANDBOX_NO_PROXY},postgres-main");
     assert_eq!(variables.get("NO_PROXY"), Some(&expected));
+}
+
+fn joined_sandbox_ids(ids: &[i32]) -> Vec<std::collections::BTreeMap<String, sea_orm::Value>> {
+    ids.iter()
+        .map(|id| {
+            std::collections::BTreeMap::from([(
+                "sandbox_id".to_string(),
+                sea_orm::Value::Int(Some(*id)),
+            )])
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn an_unlinked_service_is_taken_off_a_project_sandbox_that_joined() {
+    let mut workspace = sandbox_row();
+    workspace.id = 8;
+    workspace.public_id = "sbx_feedface01234567".to_string();
+    workspace.name = "ai-application:app_example".to_string();
+    let db = Arc::new(
+        MockDatabase::new(DatabaseBackend::Postgres)
+            // The project's sandboxes; the workspace among them is left to
+            // the workspace path, which spans all its projects.
+            .append_query_results([vec![sandbox_row(), workspace]])
+            .append_query_results([joined_sandbox_ids(&[7])])
+            // The project's topology after the unlink: nothing.
+            .append_query_results([Vec::<project_services::Model>::new()])
+            // No application workspace uses the project.
+            .append_query_results([Vec::<ai_application_projects::Model>::new()])
+            .into_connection(),
+    );
+    let (service, networks) = service_with(db);
+
+    service
+        .reconcile_application_networks_for_project(PROJECT)
+        .await
+        .expect("the narrower topology is applied");
+
+    assert_eq!(
+        *networks.lock().expect("network log"),
+        vec![(
+            "temps-sandbox-data-deadbeef01234567".to_string(),
+            Vec::new()
+        )],
+        "the storage container a sandbox joined must be taken off when it is unlinked"
+    );
+}
+
+#[tokio::test]
+async fn a_project_sandbox_that_never_joined_is_left_alone() {
+    let db = Arc::new(
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![sandbox_row()]])
+            .append_query_results([joined_sandbox_ids(&[])])
+            .append_query_results([Vec::<ai_application_projects::Model>::new()])
+            .into_connection(),
+    );
+    let (service, networks) = service_with(db);
+
+    service
+        .reconcile_application_networks_for_project(PROJECT)
+        .await
+        .expect("nothing to reconcile");
+
+    assert!(
+        networks.lock().expect("network log").is_empty(),
+        "a sandbox with no data network must not be given one"
+    );
+}
+
+#[test]
+fn no_proxy_takes_a_dotted_name_temps_gives_a_service() {
+    let mut variables = HashMap::new();
+    bypass_proxy_for_data_services(
+        &mut variables,
+        &[
+            "rustfs-files.prod".to_string(),
+            "a..b-c".to_string(),
+            "rustfs-files.".to_string(),
+        ],
+    );
+    let expected = format!("{SANDBOX_NO_PROXY},rustfs-files.prod");
+    assert_eq!(variables.get("NO_PROXY"), Some(&expected));
+}
+
+#[tokio::test]
+async fn a_stopped_project_sandbox_that_cannot_be_reconciled_does_not_block_the_change() {
+    let mut stopped = sandbox_row();
+    stopped.status = "stopped".to_string();
+    let db = Arc::new(
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![stopped]])
+            .append_query_results([joined_sandbox_ids(&[7])])
+            .append_query_results([Vec::<project_services::Model>::new()])
+            .append_query_results([Vec::<ai_application_projects::Model>::new()])
+            .into_connection(),
+    );
+    let (service, networks) = service_with_provider(
+        db,
+        RecordingProvider {
+            fail_network: true,
+            ..Default::default()
+        },
+    );
+
+    service
+        .reconcile_application_networks_for_project(PROJECT)
+        .await
+        .expect("stopped compute cannot use the connection, so linking must not fail on it");
+
+    assert!(networks.lock().expect("network log").is_empty());
 }
