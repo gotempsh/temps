@@ -3090,9 +3090,18 @@ fn with_private_host(value: &str, private_address: &str) -> Option<String> {
     Some(format!(
         "{}{}{}",
         &value[..host_start],
-        private_address,
+        authority_host(private_address),
         &value[host_start + host_len..]
     ))
+}
+
+/// `address` as the host part of a URL authority: an IPv6 literal goes in
+/// brackets (`fd00::2` becomes `[fd00::2]`), anything else as it is.
+fn authority_host(address: &str) -> std::borrow::Cow<'_, str> {
+    match address.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V6(v6)) => std::borrow::Cow::Owned(format!("[{v6}]")),
+        _ => std::borrow::Cow::Borrowed(address),
+    }
 }
 
 /// Point the control-plane addresses a deployment received at
@@ -3211,6 +3220,15 @@ mod tests {
         );
 
         assert_eq!(with_private_host("not a url", "10.0.0.2"), None);
+        // An IPv6 private address is bracketed, so the port stays a port.
+        assert_eq!(
+            with_private_host("http://localhost:8080/api", "fd00::2").as_deref(),
+            Some("http://[fd00::2]:8080/api")
+        );
+        assert_eq!(
+            with_private_host("http://key@localhost:8080/7", "[fd00::2]").as_deref(),
+            Some("http://key@[fd00::2]:8080/7")
+        );
         assert_eq!(
             with_private_host("http://LOCALHOST/", "10.0.0.2").as_deref(),
             Some("http://10.0.0.2/")
