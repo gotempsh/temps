@@ -10,9 +10,18 @@ use super::*;
 /// re-applied.
 pub const EGRESS_POLICY_REAPPLY_FAILED: &str = "egress_policy_reapply_failed";
 
-/// How often stopping a sandbox that runs without its egress policy is tried.
-const EGRESS_STOP_ATTEMPTS: u32 = 3;
-const EGRESS_STOP_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(200);
+/// How often, and how far apart at most, a sandbox that may run without its
+/// egress policy is given it back or stopped, before only an operator can: for
+/// about half an hour.
+const EGRESS_RECOVERY_ATTEMPTS: u32 = 36;
+const EGRESS_RECOVERY_MAX_DELAY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// A sandbox could not be made to enforce its stored egress policy.
+struct EgressFailure {
+    error: SandboxError,
+    /// Nothing proves that it was stopped instead.
+    may_run: bool,
+}
 
 impl SandboxService {
     /// Replace the sandbox's egress policy: which outside destinations it
@@ -119,7 +128,9 @@ impl SandboxService {
     /// on the parked egress proxy), so this is normally a no-op; it puts the
     /// policy back on a sandbox whose proxy was lost while it was stopped.
     /// A restricted sandbox that cannot get its policy back is stopped again
-    /// rather than left running with wider egress than its owner allowed.
+    /// rather than left running with wider egress than its owner allowed. If it
+    /// cannot be stopped either, both are tried again in the background, until
+    /// one works: whatever its row says, nothing else would stop it.
     pub(super) async fn enforce_stored_egress_policy(
         &self,
         row: &sandboxes::Model,
@@ -130,14 +141,67 @@ impl SandboxService {
         if !row.egress_policy.0.is_restricted() {
             return Ok(());
         }
+        let Err(failure) = self.enforce_egress_policy_or_stop(row).await else {
+            return Ok(());
+        };
+        if failure.may_run {
+            let service = self.clone();
+            let row = row.clone();
+            tokio::spawn(async move { service.recover_egress_policy(&row).await });
+        }
+        Err(failure.error)
+    }
+
+    /// Repeat [`Self::enforce_egress_policy_or_stop`] until the sandbox enforces
+    /// its policy or is stopped.
+    async fn recover_egress_policy(&self, row: &sandboxes::Model) {
+        let backoff = temps_core::retry::RetryConfig::new(EGRESS_RECOVERY_ATTEMPTS)
+            .with_max_delay(EGRESS_RECOVERY_MAX_DELAY);
+        for attempt in 0..EGRESS_RECOVERY_ATTEMPTS {
+            tokio::time::sleep(backoff.compute_delay(attempt)).await;
+            match self.enforce_egress_policy_or_stop(row).await {
+                Ok(()) => {
+                    tracing::info!(
+                        sandbox_id = %row.public_id,
+                        internal_id = row.id,
+                        "a sandbox that lost its restricted egress policy enforces it again"
+                    );
+                    return;
+                }
+                Err(failure) if !failure.may_run => return,
+                Err(_) => {}
+            }
+        }
+        tracing::error!(
+            sandbox_id = %row.public_id,
+            internal_id = row.id,
+            attempts = EGRESS_RECOVERY_ATTEMPTS,
+            "gave up on a sandbox that may run without its restricted egress policy; stop it, or \
+             set its egress policy again"
+        );
+    }
+
+    /// Re-apply the stored egress policy once, and stop the sandbox if that
+    /// fails.
+    async fn enforce_egress_policy_or_stop(
+        &self,
+        row: &sandboxes::Model,
+    ) -> Result<(), EgressFailure> {
         let _serialized = self.registry.begin_planned_downtime(row.id).await;
         // Re-read under the lock: a concurrent `set_egress_policy` may have
         // replaced the policy since `row` was loaded.
-        let Some(current) = sandboxes::Entity::find_by_id(row.id)
+        let current = match sandboxes::Entity::find_by_id(row.id)
             .one(self.db.as_ref())
-            .await?
-        else {
-            return Ok(());
+            .await
+        {
+            Ok(Some(current)) if current.status != row_status::DESTROYED => current,
+            Ok(_) => return Ok(()),
+            Err(error) => {
+                return Err(EgressFailure {
+                    error: error.into(),
+                    may_run: true,
+                })
+            }
         };
         let policy = current.egress_policy.0;
         let Err(error) = self
@@ -154,38 +218,21 @@ impl SandboxService {
              stopping it so it does not run with wider egress"
         );
         self.jobs.abort_all(row.id).await;
-        // Retried here, whatever the row says: nothing after this would stop a
-        // sandbox whose row says `running`.
-        let retries = temps_core::retry::RetryConfig::new(EGRESS_STOP_ATTEMPTS)
-            .with_base_delay(EGRESS_STOP_RETRY_DELAY);
-        let stop = retries.retry_if(
-            || self.registry.stop(row.id, &row.public_id),
-            |error| {
-                !matches!(
-                    error,
-                    temps_agent_core::error::AgentError::SandboxNotFound { .. }
-                )
-            },
-        );
-        match tokio::time::timeout(WAKE_TIMEOUT, stop).await {
-            Ok(Ok(()) | Err(temps_agent_core::error::AgentError::SandboxNotFound { .. })) => {
-                self.mark_stopped_for_egress_failure(row, &error).await;
-            }
+        let stopped = self.stop_compute(row).await;
+        match &stopped {
+            Ok(()) => self.mark_stopped_for_egress_failure(row, &error).await,
             // The compute may still be running; a `stopped` row would hide it,
             // so the row keeps its status and the error says why.
-            Ok(Err(stop)) => tracing::error!(
+            Err(stop) => tracing::error!(
                 sandbox_id = %row.public_id,
                 internal_id = row.id,
                 "could not stop sandbox after failing to re-apply its egress policy: {stop}"
             ),
-            Err(_) => tracing::error!(
-                sandbox_id = %row.public_id,
-                internal_id = row.id,
-                timeout_secs = WAKE_TIMEOUT.as_secs(),
-                "timed out stopping sandbox after failing to re-apply its egress policy"
-            ),
         }
-        Err(from_agent_error(&row.public_id, error))
+        Err(EgressFailure {
+            error: from_agent_error(&row.public_id, error),
+            may_run: stopped.is_err(),
+        })
     }
 
     /// Record that the service stopped a sandbox because its stored egress

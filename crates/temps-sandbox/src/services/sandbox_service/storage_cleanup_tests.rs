@@ -287,8 +287,9 @@ impl SandboxProvider for FakeProvider {
             .try_update(order, order, |left| left.checked_sub(1))
             .is_ok()
         {
-            return Err(AgentError::Validation {
-                message: "the daemon is busy".to_string(),
+            return Err(AgentError::SandboxProviderUnavailable {
+                provider: "fake".to_string(),
+                reason: "the daemon is busy".to_string(),
             });
         }
         Ok(())
@@ -3629,21 +3630,26 @@ async fn restart_marks_stopped_a_sandbox_whose_restricted_policy_cannot_be_reapp
 }
 
 /// A row that says `running` keeps every later step from stopping compute that
-/// lost its policy, so one failed stop must not be the last attempt.
+/// lost its policy, so failed stops must not be the last attempt.
 #[tokio::test]
-async fn a_failed_stop_of_a_sandbox_without_its_egress_policy_is_retried() {
-    for (failing, marked) in [(2, true), (9, false)] {
+async fn a_sandbox_without_its_egress_policy_is_stopped_however_often_that_takes() {
+    for (failing, stops, reads) in [
+        (2, 3, 1),
+        // Enforcing it gives up, and the background tries again.
+        (4, 5, 2),
+    ] {
         let data_root = unique_data_root("egress-stop-retry");
         let running = with_egress(
             row_with(PUBLIC_ID, "ephemeral", "running"),
             &restricted_egress(),
         );
+        let mut db = MockDatabase::new(DatabaseBackend::Postgres);
+        // The lookup, each re-read, and marking it stopped.
+        for _ in 0..reads + 2 {
+            db = db.append_query_results([vec![running.clone()]]);
+        }
         let db = Arc::new(
-            MockDatabase::new(DatabaseBackend::Postgres)
-                .append_query_results([vec![running.clone()]])
-                .append_query_results([vec![running.clone()]])
-                .append_query_results([vec![running]])
-                .append_query_results([vec![destroyed_event()]])
+            db.append_query_results([vec![destroyed_event()]])
                 .into_connection(),
         );
         let provider = FakeProvider {
@@ -3662,21 +3668,69 @@ async fn a_failed_stop_of_a_sandbox_without_its_egress_policy_is_retried() {
             .enforce_stored_egress_policy(&row)
             .await
             .expect_err("never runs with wider egress");
-
-        assert_eq!(
-            *lifecycle.lock().expect("calls"),
-            vec!["stop", "stop", "stop"]
-        );
         drop(service);
+
+        // The recovery holds the last other handle until it has ended.
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            while Arc::strong_count(&db) > 1 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the recovery ends once it is stopped");
+        assert_eq!(*lifecycle.lock().expect("calls"), vec!["stop"; stops]);
         let sql = format!(
             "{:?}",
             Arc::try_unwrap(db)
                 .expect("only handle")
                 .into_transaction_log()
         );
-        assert_eq!(sql.contains(EGRESS_POLICY_REAPPLY_FAILED), marked, "{sql}");
+        assert!(sql.contains(EGRESS_POLICY_REAPPLY_FAILED), "{sql}");
         let _ = std::fs::remove_dir_all(&data_root);
     }
+}
+
+/// A policy that could not be read back is enforced once it can be.
+#[tokio::test]
+async fn an_egress_policy_that_could_not_be_read_is_enforced_later() {
+    let data_root = unique_data_root("egress-read-retry");
+    let running = with_egress(
+        row_with(PUBLIC_ID, "ephemeral", "running"),
+        &restricted_egress(),
+    );
+    let db = Arc::new(
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![running.clone()]])
+            .append_query_errors([sea_orm::DbErr::Custom("connection lost".to_string())])
+            .append_query_results([vec![running]])
+            .into_connection(),
+    );
+    let provider = FakeProvider::new();
+    let calls = provider.egress_calls.clone();
+    let (service, _) = build_service_shared(db.clone(), provider, data_root.clone());
+    let row = service
+        .find_by_public_id(PUBLIC_ID, 1)
+        .await
+        .expect("sandbox");
+
+    service
+        .enforce_stored_egress_policy(&row)
+        .await
+        .expect_err("reported");
+    drop(service);
+
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        while Arc::strong_count(&db) > 1 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the recovery ends once it is enforced");
+    assert_eq!(
+        *calls.lock().expect("calls"),
+        vec![restricted_egress().normalized().expect("valid")]
+    );
+    let _ = std::fs::remove_dir_all(&data_root);
 }
 
 #[tokio::test]

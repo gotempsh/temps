@@ -6,6 +6,10 @@
 
 use super::*;
 
+/// How often stopping compute that nothing else would stop is tried.
+const STOP_ATTEMPTS: u32 = 3;
+const STOP_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(200);
+
 impl SandboxService {
     // ── Lifecycle ────────────────────────────────────────────────────────
 
@@ -233,7 +237,7 @@ impl SandboxService {
     /// revoking its services. A row that does say `running` is left alone:
     /// another request started it too, or the write reached the database and
     /// only its answer was lost. Compute that could not get its egress policy
-    /// back was stopped by [`Self::enforce_stored_egress_policy`], whatever its
+    /// back is stopped by [`Self::enforce_stored_egress_policy`], whatever its
     /// row says.
     async fn stop_after_failed_start(
         &self,
@@ -262,23 +266,47 @@ impl SandboxService {
             error = %error,
             "could not finish starting a sandbox; stopping its compute again"
         );
-        let stop = self.registry.stop(row.id, &row.public_id);
-        match tokio::time::timeout(WAKE_TIMEOUT, stop).await {
-            Ok(Ok(()) | Err(temps_agent_core::error::AgentError::SandboxNotFound { .. })) => {}
-            Ok(Err(stop_error)) => tracing::error!(
+        if let Err(stop_error) = self.stop_compute(row).await {
+            tracing::error!(
                 sandbox_id = %row.public_id,
                 internal_id = row.id,
                 operation,
                 error = %stop_error,
                 "failed to stop the compute of a sandbox whose start failed partway"
-            ),
-            Err(_) => tracing::error!(
-                sandbox_id = %row.public_id,
-                internal_id = row.id,
-                operation,
-                timeout_secs = WAKE_TIMEOUT.as_secs(),
-                "timed out stopping the compute of a sandbox whose start failed partway"
-            ),
+            );
+        }
+    }
+
+    /// Stop the sandbox's compute, retrying what may pass: for compute that
+    /// nothing else would stop. Compute that is gone is stopped.
+    pub(super) async fn stop_compute(
+        &self,
+        row: &sandboxes::Model,
+    ) -> Result<(), temps_agent_core::error::AgentError> {
+        use temps_agent_core::error::AgentError;
+
+        let retries =
+            temps_core::retry::RetryConfig::new(STOP_ATTEMPTS).with_base_delay(STOP_RETRY_DELAY);
+        let stop = retries.retry_if(
+            || self.registry.stop(row.id, &row.public_id),
+            |error| {
+                !matches!(
+                    error,
+                    AgentError::SandboxNotFound { .. } | AgentError::Validation { .. }
+                )
+            },
+        );
+        match tokio::time::timeout(WAKE_TIMEOUT, stop).await {
+            Ok(Ok(()) | Err(AgentError::SandboxNotFound { .. })) => Ok(()),
+            Ok(Err(error)) => Err(error),
+            Err(_) => Err(AgentError::SandboxExecFailed {
+                run_id: 0,
+                sandbox_id: row.public_id.clone(),
+                reason: format!(
+                    "stopping its compute timed out after {}s",
+                    WAKE_TIMEOUT.as_secs()
+                ),
+            }),
         }
     }
 
