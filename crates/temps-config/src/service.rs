@@ -181,11 +181,13 @@ pub fn preserve_provider_credential_proof(incoming: &mut AppSettings, current: &
 }
 
 /// What Temps Cloud supplied is recorded by
-/// [`ConfigService::apply_cloud_external_url`] alone. A save whose snapshot
-/// predates that write still carries the marker of then: the `external_url` it
-/// read is the one Cloud replaced, so writing it back would undo Cloud's. Only
-/// a value that is neither unset nor that earlier one is the caller's choice.
-fn rebase_on_cloud_external_url(settings: &mut AppSettings, locked: &AppSettings) {
+/// [`ConfigService::apply_cloud_external_url`] alone, so the marker in
+/// `settings` is never written. It only tells what the caller read: a save
+/// whose snapshot predates Cloud's write still carries the marker of then. The
+/// `external_url` it read is the one Cloud replaced, so writing it back would
+/// undo Cloud's. Only a value that is neither unset nor that earlier one is the
+/// caller's choice.
+pub fn rebase_on_cloud_external_url(settings: &mut AppSettings, locked: &AppSettings) {
     let read = std::mem::replace(
         &mut settings.cloud.supplied_external_url,
         locked.cloud.supplied_external_url.clone(),

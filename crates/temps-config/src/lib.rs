@@ -66,4 +66,4 @@ pub use service::{
     TrustedProxyRangesIntent, AUTH_SECRET_FILE, ENCRYPTION_KEY_FILE, PIPELINE_LOGS_DIR_NAME,
 };
 // Used by the settings handlers in `temps-config-handlers`.
-pub use service::preserve_provider_credential_proof;
+pub use service::{preserve_provider_credential_proof, rebase_on_cloud_external_url};

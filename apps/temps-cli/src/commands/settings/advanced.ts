@@ -111,6 +111,10 @@ export function mergeSettings(current: JsonObject, fromFile: JsonObject | undefi
   const base = fromFile ? deepMerge(current, fromFile) : current
   return assignments.reduce((document, a) => {
     const [section, ...rest] = a.path
+    // The server keeps its own value and reports success, so refuse it here.
+    if (SERVER_SET_SETTINGS[section as string]?.includes(rest[0] as string)) {
+      throw new ValidationError(`"${a.path.join('.')}" is recorded by Temps itself and cannot be set`)
+    }
     // An unset (null) or absent section has no fields to check a name against: use the schema's.
     if (section !== undefined && rest.length > 0 && !isJsonObject(document[section])) {
       const known = sectionFields(section)
@@ -135,6 +139,14 @@ export function mergeSettings(current: JsonObject, fromFile: JsonObject | undefi
  */
 export const WRITE_ONLY_SETTINGS: Record<string, readonly string[]> = {
   geo: ['maxmind_license_key', 'clear_maxmind_license_key'],
+}
+
+/**
+ * What the server records about itself. A response shows them and a settings
+ * file may carry them, but a write never changes them.
+ */
+export const SERVER_SET_SETTINGS: Record<string, readonly string[]> = {
+  cloud: ['supplied_external_url', 'telemetry_consent_bootstrapped'],
 }
 
 /** The fields `section` accepts: its schema fields plus write-only ones, or `undefined` for a section with no field list. */

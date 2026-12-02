@@ -90,6 +90,19 @@ describe('settings apply helpers', () => {
     expect(await Bun.file(OUTPUT_FILE).text()).toBe(expected)
   })
 
+  test('what the server records about itself cannot be assigned', () => {
+    for (const field of ['supplied_external_url', 'telemetry_consent_bootstrapped']) {
+      for (const document of [current, { ...current, cloud: { [field]: null } }]) {
+        expect(() => mergeSettings(document, undefined, settingsAssignments([`cloud.${field}=x`], undefined))).toThrow(
+          `"cloud.${field}" is recorded by Temps itself and cannot be set`,
+        )
+      }
+    }
+    // A saved settings file carries it, and stays usable.
+    const file = { cloud: { supplied_external_url: 'https://plane.console.example.com' } }
+    expect(mergeSettings(current, file, []).cloud).toMatchObject(file.cloud)
+  })
+
   test('a known section the GET response leaves out is created from the assignment', () => {
     expect(mergeSettings(current, undefined, settingsAssignments(['geo.refresh_interval_hours=8'], undefined)).geo).toEqual({
       refresh_interval_hours: 8,

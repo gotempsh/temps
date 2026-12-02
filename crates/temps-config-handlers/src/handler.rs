@@ -2816,8 +2816,10 @@ fn preserve_cloud_settings_not_sent_by_every_client(
     incoming.cloud.telemetry_consent_bootstrapped = current.cloud.telemetry_consent_bootstrapped;
     // ADR-045 Amendment 3: what Temps Cloud supplied is recorded only by
     // `apply_cloud_external_url`. A request that could set it could pass the
-    // operator's own address off as Cloud's, for Cloud to replace.
-    incoming.cloud.supplied_external_url = current.cloud.supplied_external_url.clone();
+    // operator's own address off as Cloud's, for Cloud to replace. What a
+    // request carries only tells whether its document is older than Cloud's
+    // last write, whose address it must then not put back.
+    temps_config::rebase_on_cloud_external_url(incoming, current);
 
     if !sent.backend_url {
         incoming.cloud.backend_url = current.cloud.backend_url.clone();
@@ -6065,6 +6067,47 @@ mod tests {
             incoming.cloud.supplied_external_url,
             current.cloud.supplied_external_url
         );
+    }
+
+    /// A client may save a whole document it read before Temps Cloud last wrote
+    /// the address. The marker it read says so: the older address must not
+    /// come back, and one it chose must.
+    #[test]
+    fn a_document_older_than_clouds_address_does_not_put_the_old_one_back() {
+        let old = "https://plane.console.example.com";
+        let new = "https://plane.console.example.org";
+        let chosen = "https://temps.example.net";
+        let mut current = AppSettings {
+            external_url: Some(new.to_string()),
+            ..AppSettings::default()
+        };
+        current.cloud.supplied_external_url = Some(new.to_string());
+
+        for (read, submitted, saved) in [
+            (Some(old), Some(old), Some(new)),
+            (None, None, Some(new)),
+            (Some(old), None, Some(new)),
+            (Some(old), Some(chosen), Some(chosen)),
+            // Read after Cloud's write: the operator's word, clearing included.
+            (Some(new), Some(chosen), Some(chosen)),
+            (Some(new), None, None),
+            // A request naming its own address as Cloud's gains nothing.
+            (Some(chosen), Some(chosen), Some(new)),
+        ] {
+            let merged = merge_settings_body(
+                serde_json::json!({
+                    "external_url": submitted,
+                    "cloud": { "supplied_external_url": read },
+                }),
+                &current,
+            );
+            assert_eq!(
+                merged.external_url.as_deref(),
+                saved,
+                "{read:?} {submitted:?}"
+            );
+            assert_eq!(merged.cloud.supplied_external_url.as_deref(), Some(new));
+        }
     }
 
     /// A settings row whose operator-tuned Cloud fields have all been moved off
