@@ -9,6 +9,8 @@
 //!   wait.
 //! - [`network`]: create a named bridge network, tolerating a concurrent
 //!   creator.
+//! - [`own_network`]: the network a helper container needs to reach what this
+//!   process reaches.
 //! - [`dump_script`]: the shell script that compresses a dump without losing
 //!   the dump's exit status.
 //! - [`helper_limits`]: bound the memory of the containers Temps runs its own
@@ -38,6 +40,7 @@ pub mod helper_limits;
 pub mod image_removal;
 pub mod image_user;
 pub mod network;
+pub mod own_network;
 pub mod pull;
 pub mod upload;
 
@@ -54,4 +57,5 @@ pub use image_removal::{
     ImageRemovalStatus, LabelledImage, LabelledImages, ListCursor, OwnerGuard,
 };
 pub use network::{ensure_bridge_network, NetworkEnsured};
+pub use own_network::helper_network_mode;
 pub use pull::{pull_image, pull_image_with_progress, PullSpec, PullTimeouts};

@@ -9,7 +9,7 @@
 //! 1. Validate S3 source + bucket reachability.
 //! 2. Run `pg_dumpall --globals-only` (when the cluster is this server's own,
 //!    see [`ClusterGlobals`]) + `pg_dump | gzip` as a one-shot Docker
-//!    container (host networking) whose entrypoint is the backup command
+//!    container (on Temps' own network) whose entrypoint is the backup command
 //!    itself. The dump stays in the sidecar's own filesystem and is streamed
 //!    out through the Docker archive API into an attempt-scoped host dir
 //!    under `<data_dir>/backups/tmp` (see `dump_capture`); the sidecar is
@@ -48,7 +48,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use sea_orm::DatabaseConnection;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use super::control_plane_host::{
     run_host_dump, select_dump_runner, DumpRunner, DumpToolProbe, HostDumpRequest,
@@ -236,15 +236,6 @@ impl BackupEngine for ControlPlaneEngine {
 
         let file_size = match &runner {
             DumpRunner::Docker => {
-                let spec = control_plane_dump_spec(
-                    &attempt,
-                    backup_id,
-                    &image_tag,
-                    &target,
-                    &excluded.patterns,
-                    globals,
-                );
-
                 let docker = match &deps.docker {
                     Some(docker) => docker.clone(),
                     None => bollard::Docker::connect_with_local_defaults().map_err(|e| {
@@ -253,6 +244,21 @@ impl BackupEngine for ControlPlaneEngine {
                         }
                     })?,
                 };
+                let network_mode = temps_docker_util::helper_network_mode(&docker)
+                    .await
+                    .map_err(|e| BackupError::Failed {
+                        reason: format!("failed to choose the dump container's network: {e}"),
+                    })?;
+                debug!(backup_id, %network_mode, "ControlPlaneEngine: dump container network");
+                let spec = control_plane_dump_spec(
+                    &attempt,
+                    backup_id,
+                    &image_tag,
+                    &target,
+                    network_mode,
+                    &excluded.patterns,
+                    globals,
+                );
 
                 capture_dump(
                     &docker,
@@ -529,6 +535,7 @@ fn control_plane_dump_spec(
     backup_id: i32,
     image: &str,
     target: &ControlPlaneTarget,
+    network_mode: String,
     exclude_patterns: &[String],
     globals: ClusterGlobals,
 ) -> OneShotSpec {
@@ -574,9 +581,9 @@ fn control_plane_dump_spec(
         cmd: vec![pg_dump_cmd],
         env: vec![format!("PGPASSWORD={}", target.password)],
         binds: vec![],
-        // `host` mode so the container can reach 127.0.0.1:5432 where the
-        // control-plane Postgres binds under `temps serve`.
-        network_mode: Some("host".to_string()),
+        // Temps' own network, because `target` is the address Temps connects
+        // to: loopback on a native install, often a container name in Docker.
+        network_mode: Some(network_mode),
         user: Some("root".to_string()),
         stderr_watch: None,
     }
@@ -932,6 +939,7 @@ mod dump_tests {
             7,
             "postgres:18",
             &target,
+            "host".to_string(),
             &excludes,
             ClusterGlobals::Include,
         );
@@ -940,6 +948,7 @@ mod dump_tests {
             7,
             "postgres:18",
             &target,
+            "container:temps-self".to_string(),
             &excludes,
             ClusterGlobals::Include,
         );
@@ -950,6 +959,10 @@ mod dump_tests {
             spec.binds
         );
         assert_eq!(spec.network_mode.as_deref(), Some("host"));
+        assert_eq!(
+            retry_spec.network_mode.as_deref(),
+            Some("container:temps-self")
+        );
         assert_eq!(spec.image, "postgres:18");
         assert_eq!(spec.backup_id, 7);
         assert_ne!(spec.name, retry_spec.name, "a retry gets its own container");
@@ -1009,6 +1022,7 @@ mod dump_tests {
             7,
             "postgres:18",
             &target("127.0.0.1", 5432, TEST_PASSWORD),
+            "host".to_string(),
             &["public.proxy_logs".to_string()],
             ClusterGlobals::Omit,
         );
@@ -1452,6 +1466,7 @@ mod dump_tests {
             0,
             SIDECAR_IMAGE,
             &target("127.0.0.1", cp.port, TEST_PASSWORD),
+            "host".to_string(),
             &["public.proxy_logs".to_string()],
             ClusterGlobals::Include,
         );
@@ -1502,6 +1517,50 @@ mod dump_tests {
         let host_dir = attempt.host_dir().to_path_buf();
         drop(attempt);
         assert!(!host_dir.exists(), "attempt dir not cleaned up");
+    }
+
+    /// Temps in a container: the dump container joins Temps' network
+    /// namespace, so the address Temps connects to works for it too.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn control_plane_dump_round_trips_on_another_containers_network() {
+        let Some(docker) =
+            docker_or_skip("control_plane_dump_round_trips_on_another_containers_network").await
+        else {
+            return;
+        };
+        let run_id = uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
+        let _cp = seeded_control_plane(&docker, &run_id).await;
+        let backup_dir = tempfile::tempdir().expect("backup tmpdir");
+        let attempt = DumpAttempt::new_in(
+            backup_dir.path(),
+            CONTROL_PLANE_TOOL,
+            ENGINE_KEY,
+            &format!("own-network-{run_id}"),
+        )
+        .expect("attempt");
+        let spec = control_plane_dump_spec(
+            &attempt,
+            0,
+            SIDECAR_IMAGE,
+            &target("127.0.0.1", 5432, TEST_PASSWORD),
+            format!("container:temps-test-cp-pg-{run_id}"),
+            &[],
+            ClusterGlobals::Include,
+        );
+        let _sidecar_leftover = DockerLeftovers {
+            containers: vec![spec.name.clone()],
+        };
+
+        capture_dump(
+            &docker,
+            request(&attempt, spec),
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .expect("dump over the other container's network");
+
+        let sql = gunzip_to_string(&attempt.host_path(SIDECAR_DUMP_GZ));
+        assert!(sql.contains("kept-project-row"), "table data missing");
     }
 
     /// A hosted plane's database user owns its database and nothing else in
@@ -1601,7 +1660,15 @@ mod dump_tests {
                 username: "plane_a".to_string(),
                 ..target("127.0.0.1", cp.port, TEST_PASSWORD)
             };
-            let spec = control_plane_dump_spec(&attempt, 0, SIDECAR_IMAGE, &plane, &[], globals);
+            let spec = control_plane_dump_spec(
+                &attempt,
+                0,
+                SIDECAR_IMAGE,
+                &plane,
+                "host".to_string(),
+                &[],
+                globals,
+            );
             let leftover = DockerLeftovers {
                 containers: vec![spec.name.clone()],
             };
@@ -1819,6 +1886,7 @@ mod dump_tests {
             0,
             SIDECAR_IMAGE,
             &target("127.0.0.1", 1, TEST_PASSWORD),
+            "host".to_string(),
             &[],
             ClusterGlobals::Include,
         );
@@ -1862,6 +1930,7 @@ mod dump_tests {
             0,
             SIDECAR_IMAGE,
             &target("127.0.0.1", cp.port, TEST_PASSWORD),
+            "host".to_string(),
             &[],
             ClusterGlobals::Include,
         );

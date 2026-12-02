@@ -1006,6 +1006,13 @@ async fn run_docker_pg_dump(
     .map_err(|error| launch_error(format!("could not pull {image}: {error}")))?;
     let docker = bollard::Docker::connect_with_local_defaults()
         .map_err(|error| launch_error(format!("cannot connect to the Docker daemon: {error}")))?;
+    let network_mode = temps_docker_util::helper_network_mode(&docker)
+        .await
+        .map_err(|error| {
+            launch_error(format!(
+                "could not choose the dump container's network: {error}"
+            ))
+        })?;
 
     let name = format!("temps-pre-migration-backup-{}", uuid::Uuid::new_v4());
     let mut labels = std::collections::HashMap::new();
@@ -1020,9 +1027,9 @@ async fn run_docker_pg_dump(
         env: password.map(|password| vec![format!("PGPASSWORD={password}")]),
         labels: Some(labels),
         host_config: Some(bollard::models::HostConfig {
-            // Same as the control-plane engine: reach a database published
-            // on the host's loopback.
-            network_mode: Some("host".to_string()),
+            // Same as the control-plane engine: reach the database by the
+            // address this process reaches it by.
+            network_mode: Some(network_mode),
             ..Default::default()
         }),
         ..Default::default()
