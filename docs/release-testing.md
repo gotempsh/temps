@@ -1124,7 +1124,8 @@ and registry contents produce the same files, and a second run changes nothing.
   command reference `skills/temps-cli/references/COMMANDS.md`. A bump rewrites
   that stamp; a stamp that no longer matches the manifest stops preparation.
 - **Channel pins.** A catalog entry's `channel_pinned` globs name files that run
-  the package by dist-tag, such as the skills' `bunx @temps-sdk/cli@latest`.
+  the package by dist-tag, such as `bunx @temps-sdk/cli@latest` in the skills
+  and the READMEs.
   When a bump changes the channel (a stable version to a beta, or back), every
   `<name>@latest` moves to `<name>@beta` or the reverse, so the documented
   commands exist in the CLI the skills run; finding no pin stops preparation.

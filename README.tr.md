@@ -221,7 +221,7 @@ Ajan resmi kurucuyu SSH üzerinden çalıştırır, oluşturulan yönetici parol
 **Zaten Temps çalıştırıyor musunuz?** CLI'ı sunucunuza bağlayın, ardından ajanınızdan isteyin:
 
 ```bash
-bunx @temps-sdk/cli@0.1.38 login https://console.your-server.example
+bunx @temps-sdk/cli@beta login https://console.your-server.example
 ```
 
 > Use the Temps skill to verify my connection and list the services on this instance. Do not make any changes.
