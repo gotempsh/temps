@@ -3,6 +3,7 @@
 
 //! Backups of external services (managed databases, caches and object stores).
 
+use super::super::backup_alarms::ON_BEHALF_OF_SCHEDULE;
 use super::super::{capability, BackupCapabilityError, ExternalServiceBackupCapability};
 use super::*;
 
@@ -199,16 +200,27 @@ ORDER BY esb.id ASC
         .await)
     }
 
+    /// Back up one service. `on_behalf_of` is the schedule whose run this is
+    /// part of, `None` for an ad-hoc backup. It is only recorded in the row's
+    /// metadata: the row has no `schedule_id`, so the schedule's retention
+    /// does not delete it.
     pub async fn backup_external_service(
         &self,
         service: &temps_entities::external_services::Model,
         s3_source_id: i32,
         backup_type: &str,
         created_by: i32,
+        on_behalf_of: Option<i32>,
     ) -> Result<temps_entities::external_service_backups::Model, BackupError> {
         let started = std::time::Instant::now();
         let result = self
-            .backup_external_service_inner(service, s3_source_id, backup_type, created_by)
+            .backup_external_service_inner(
+                service,
+                s3_source_id,
+                backup_type,
+                created_by,
+                on_behalf_of,
+            )
             .await;
         self.telemetry.report(crate::telemetry::operation_outcome(
             false,
@@ -225,6 +237,7 @@ ORDER BY esb.id ASC
         s3_source_id: i32,
         backup_type: &str,
         created_by: i32,
+        on_behalf_of: Option<i32>,
     ) -> Result<temps_entities::external_service_backups::Model, BackupError> {
         info!("Starting external service backup process");
         let service_id = service.id;
@@ -306,7 +319,8 @@ ORDER BY esb.id ASC
                     "service_id": service_id,
                     "service_type": service.service_type,
                     "service_name": service.name,
-                    "timestamp": now.to_rfc3339()
+                    "timestamp": now.to_rfc3339(),
+                    ON_BEHALF_OF_SCHEDULE: on_behalf_of,
                 })
                 .to_string(),
             ),
@@ -569,7 +583,7 @@ impl temps_providers::externalsvc::postgres_upgrade::PreUpgradeBackupProvider fo
             .map_err(|e| format!("failed to load service {service_id}: {e}"))?
             .ok_or_else(|| format!("service {service_id} no longer exists"))?;
         let child = self
-            .backup_external_service(&service, s3_source_id, "full", created_by)
+            .backup_external_service(&service, s3_source_id, "full", created_by, None)
             .await
             .map_err(|e| {
                 format!(

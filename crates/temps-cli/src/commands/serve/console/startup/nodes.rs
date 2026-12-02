@@ -191,6 +191,18 @@ pub(super) fn start_node_control(
         debug!("Node health check scheduler with failover started (every 60s)");
     }
 
+    // Close the offline and failover alarms whose outage is over and that the
+    // recovering heartbeat did not close. Runs as long as the process, like
+    // the health check above, but apart from it.
+    if let Some(alarm_service) = service_context.get_service::<AlarmService>() {
+        spawn_node_alarm_recovery(
+            db.clone(),
+            alarm_service,
+            std::time::Duration::from_secs(60),
+        );
+        debug!("Node alarm recovery started (every 60s)");
+    }
+
     // Remove containers of superseded deployments that their deploy could
     // not remove because the node was down, now that it is back: Docker's
     // restart policy starts them again, and nothing else would remove them
