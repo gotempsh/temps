@@ -104,7 +104,9 @@ with `sudo -n`.
    provider's console by connecting once themselves; `ssh-keyscan` alone is
    not verification) and wait.
    - Temps already running: connect to it with `login`
-     ([Connect the AI client](#connect-the-ai-client)); never reinstall it.
+     ([Connect the AI client](#connect-the-ai-client)); never reinstall it. If
+     `console.<server-ip-with-dashes>.sslip.io` is not its console, ask the user
+     for the address.
    - Pieces of a failed attempt: say what you found and ask whether to reuse
      them (keep the database container and its volume) or start over with
      `undeploy.sh --purge-data` (downloaded to a file on the server, never
@@ -252,10 +254,10 @@ chat. Then enable MCP once per instance
 
 ```bash
 bunx @temps-sdk/cli@beta --target-context "$context" mcp enable
-bunx @temps-sdk/cli@beta --target-context "$context" mcp add claude-code
+bunx @temps-sdk/cli@beta --target-context "$context" mcp add claude-code -y
 ```
 
-`mcp add` accepts `claude-code`, `claude-desktop`, `codex`, `cursor`, `vscode`,
+Without `-y` it stops at a prompt your shell cannot answer. `mcp add` accepts `claude-code`, `claude-desktop`, `codex`, `cursor`, `vscode`,
 `windsurf` and `zed`. It creates a scoped, read-only key unless the user asks
 for write tools. Tell the user to restart the client afterwards. For Claude
 Desktop, the Temps extension (`temps.mcpb` on each release of
@@ -330,7 +332,8 @@ machine and the address.
    this guide without the Temps skill installed, add it in the same step
    (`npx skills add gotempsh/temps --skill temps -g -y`, instruction files only),
    so the next session knows how to deploy to this instance.
-4. Record the result so the console's welcome page does not ask again. Check
+4. Once the user has answered step 3, record the result so the console's
+   welcome page does not ask again. Check
    that the CLI has the command first (`settings onboarding --help`; CLIs
    before 0.2.0-beta.3 lack it, and then you skip this step and tell the user
    the welcome page still lists the steps). Then send one update with the
