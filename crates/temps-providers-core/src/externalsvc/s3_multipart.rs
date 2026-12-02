@@ -64,28 +64,32 @@ pub async fn upload_produced<T, E>(
         let mut first_part: Vec<u8> = Vec::new();
         let mut upload: Option<MultipartUpload> = None;
         while let Some(chunk) = chunks.recv().await {
-            if let Some(open) = upload.as_mut() {
-                if let Err(error) = open.write(&chunk).await {
-                    open.abort().await;
-                    return Err(error);
+            let open = match upload.as_mut() {
+                Some(open) => open,
+                // Multipart only once the object is known not to fit one part.
+                None if first_part.len() + chunk.len() <= PART_SIZE => {
+                    first_part.extend_from_slice(&chunk);
+                    continue;
                 }
-                continue;
-            }
-            first_part.extend_from_slice(&chunk);
-            if first_part.len() >= PART_SIZE {
-                let mut open = MultipartUpload::start_in(
-                    client.clone(),
-                    target.bucket,
-                    target.key,
-                    target.service,
-                    target.content_type,
-                )
-                .await?;
-                if let Err(error) = open.write(&std::mem::take(&mut first_part)).await {
-                    open.abort().await;
-                    return Err(error);
+                None => {
+                    let mut open = MultipartUpload::start_in(
+                        client.clone(),
+                        target.bucket,
+                        target.key,
+                        target.service,
+                        target.content_type,
+                    )
+                    .await?;
+                    open.total = first_part.len() as u64;
+                    open.buffer = std::mem::take(&mut first_part);
+                    upload.insert(open)
                 }
-                upload = Some(open);
+            };
+            if let Err(error) = open.write(&chunk).await {
+                // Ends the producer before the abort, however slow that is.
+                drop(chunks);
+                open.abort().await;
+                return Err(error);
             }
         }
         Ok((upload, first_part))
@@ -178,7 +182,7 @@ impl MultipartUpload {
             service: service.to_string(),
             upload_id: Some(upload_id),
             parts: Vec::new(),
-            buffer: Vec::with_capacity(PART_SIZE),
+            buffer: Vec::new(),
             total: 0,
         })
     }
@@ -197,12 +201,24 @@ impl MultipartUpload {
         self.total
     }
 
-    /// Append `bytes`, uploading a part once [`PART_SIZE`] are buffered.
+    /// Append `bytes`, uploading every part they fill. No part is larger than
+    /// [`PART_SIZE`], whatever the size of `bytes`.
     pub async fn write(&mut self, bytes: &[u8]) -> Result<(), MultipartUploadError> {
-        self.buffer.extend_from_slice(bytes);
         self.total += bytes.len() as u64;
-        if self.buffer.len() >= PART_SIZE {
-            self.send_part().await?;
+        let mut rest = bytes;
+        while !rest.is_empty() {
+            // One allocation per part, made after the previous part was sent
+            // so two parts are never held at once.
+            if self.buffer.capacity() == 0 {
+                self.buffer.reserve_exact(PART_SIZE);
+            }
+            let room = PART_SIZE.saturating_sub(self.buffer.len());
+            let (fits, left) = rest.split_at(room.min(rest.len()));
+            self.buffer.extend_from_slice(fits);
+            rest = left;
+            if self.buffer.len() >= PART_SIZE {
+                self.send_part().await?;
+            }
         }
         Ok(())
     }
@@ -220,7 +236,7 @@ impl MultipartUpload {
                 "the object is larger than {MAX_PARTS} parts of {PART_SIZE} bytes"
             )));
         }
-        let body = std::mem::replace(&mut self.buffer, Vec::with_capacity(PART_SIZE));
+        let body = std::mem::take(&mut self.buffer);
         let sent = self
             .client
             .upload_part()
@@ -283,11 +299,16 @@ impl MultipartUpload {
     }
 
     /// Discard the upload and the parts already stored.
+    ///
+    /// The upload stays open until the storage confirmed, so dropping this
+    /// while the request is in flight, or after it failed, tries once more.
     pub async fn abort(&mut self) {
-        let Some(upload_id) = self.upload_id.take() else {
+        let Some(upload_id) = self.upload_id.clone() else {
             return;
         };
-        abort_upload(&self.client, &self.bucket, &self.key, &upload_id).await;
+        if abort_upload(&self.client, &self.bucket, &self.key, &upload_id).await {
+            self.upload_id = None;
+        }
     }
 }
 
@@ -300,27 +321,36 @@ impl Drop for MultipartUpload {
         let bucket = self.bucket.clone();
         let key = self.key.clone();
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn(async move { abort_upload(&client, &bucket, &key, &upload_id).await });
+            runtime.spawn(async move {
+                abort_upload(&client, &bucket, &key, &upload_id).await;
+            });
         }
     }
 }
 
-async fn abort_upload(client: &aws_sdk_s3::Client, bucket: &str, key: &str, upload_id: &str) {
-    if let Err(error) = client
+/// Returns whether the storage confirmed the abort.
+async fn abort_upload(
+    client: &aws_sdk_s3::Client,
+    bucket: &str,
+    key: &str,
+    upload_id: &str,
+) -> bool {
+    let aborted = client
         .abort_multipart_upload()
         .bucket(bucket)
         .key(key)
         .upload_id(upload_id)
         .send()
-        .await
-    {
+        .await;
+    if let Err(error) = &aborted {
         warn!(
             bucket,
             key,
-            error = %aws_sdk_s3::error::DisplayErrorContext(&error),
+            error = %aws_sdk_s3::error::DisplayErrorContext(error),
             "aborting an unfinished upload failed; the bucket's lifecycle removes its parts"
         );
     }
+    aborted.is_ok()
 }
 
 #[cfg(test)]
@@ -338,8 +368,10 @@ mod tests {
         puts: Vec<Vec<u8>>,
         parts: BTreeMap<i32, Vec<u8>>,
         completed: bool,
-        aborted: bool,
+        aborts: usize,
         fail_parts: bool,
+        /// The first abort request never gets an answer.
+        hang_first_abort: bool,
     }
     type Shared = Arc<Mutex<Stub>>;
 
@@ -349,6 +381,17 @@ mod tests {
         Query(query): Query<HashMap<String, String>>,
         body: Bytes,
     ) -> Response {
+        if method == Method::DELETE {
+            let hang = {
+                let mut stub = stub.lock().expect("stub");
+                stub.aborts += 1;
+                stub.hang_first_abort && stub.aborts == 1
+            };
+            if hang {
+                std::future::pending::<()>().await;
+            }
+            return StatusCode::NO_CONTENT.into_response();
+        }
         let mut stub = stub.lock().expect("stub");
         let xml = |body: &str| ([("content-type", "application/xml")], body.to_string());
         match (method, query.contains_key("uploads"), query.get("partNumber")) {
@@ -370,10 +413,6 @@ mod tests {
                 stub.completed = true;
                 xml("<CompleteMultipartUploadResult><ETag>e</ETag></CompleteMultipartUploadResult>")
                     .into_response()
-            }
-            (Method::DELETE, _, _) => {
-                stub.aborted = true;
-                StatusCode::NO_CONTENT.into_response()
             }
             _ => StatusCode::METHOD_NOT_ALLOWED.into_response(),
         }
@@ -459,7 +498,7 @@ mod tests {
         upload(&client, total, Ok(())).await.expect("stored");
 
         let stub = stub.lock().expect("stub");
-        assert!(stub.completed && !stub.aborted && stub.puts.is_empty());
+        assert!(stub.completed && stub.aborts == 0 && stub.puts.is_empty());
         let sizes: Vec<usize> = stub.parts.values().map(Vec::len).collect();
         assert_eq!(sizes, vec![PART_SIZE, PART_SIZE, 5 * 1024 * 1024]);
         let whole: Vec<u8> = stub.parts.values().flatten().copied().collect();
@@ -484,7 +523,7 @@ mod tests {
             ));
             let stub = stub.lock().expect("stub");
             assert!(stub.puts.is_empty() && !stub.completed);
-            assert_eq!(stub.aborted, total > PART_SIZE);
+            assert_eq!(stub.aborts, usize::from(total > PART_SIZE));
         }
     }
 
@@ -506,6 +545,74 @@ mod tests {
         assert_eq!(error.service, "shop-db");
         assert_eq!(error.key, "binlog/mysql-bin.000001.gz");
         assert!(error.reason.contains("part 1"), "{}", error.reason);
-        assert!(stub.lock().expect("stub").aborted);
+        assert_eq!(stub.lock().expect("stub").aborts, 1);
+    }
+
+    #[tokio::test]
+    async fn an_object_of_exactly_one_part_is_one_put() {
+        for (total, puts, parts) in [(PART_SIZE, 1, 0), (PART_SIZE + 1, 0, 2)] {
+            let (client, stub) = stub(false).await;
+
+            upload(&client, total, Ok(())).await.expect("stored");
+
+            let stub = stub.lock().expect("stub");
+            assert_eq!((stub.puts.len(), stub.parts.len()), (puts, parts));
+        }
+    }
+
+    #[tokio::test]
+    async fn no_part_is_larger_than_the_limit_whatever_the_chunks() {
+        let (client, stub) = stub(false).await;
+        let (tx, rx) = tokio::sync::mpsc::channel(2);
+
+        upload_produced(&client, TARGET, rx, async move {
+            for size in [PART_SIZE - 1, 64 * 1024, 2 * PART_SIZE + 3] {
+                tx.send(Bytes::from(vec![1; size])).await.expect("sent");
+            }
+            Ok::<(), ()>(())
+        })
+        .await
+        .expect("stored");
+
+        let stub = stub.lock().expect("stub");
+        let sizes: Vec<usize> = stub.parts.values().map(Vec::len).collect();
+        assert_eq!(sizes, vec![PART_SIZE, PART_SIZE, PART_SIZE, 64 * 1024 + 2]);
+    }
+
+    /// The source ends as soon as the upload failed, not once the abort did,
+    /// and an abort that was cancelled is tried again.
+    #[tokio::test]
+    async fn a_hanging_abort_neither_holds_the_source_nor_loses_the_upload() {
+        let (client, stub) = stub(true).await;
+        stub.lock().expect("stub").hang_first_abort = true;
+        let (tx, rx) = tokio::sync::mpsc::channel(2);
+        let (ended_tx, ended_rx) = tokio::sync::oneshot::channel();
+
+        let task = tokio::spawn(async move {
+            let _ = upload_produced(&client, TARGET, rx, async move {
+                while tx.send(Bytes::from(vec![1; 1024 * 1024])).await.is_ok() {}
+                let _ = ended_tx.send(());
+                Err::<(), ()>(())
+            })
+            .await;
+        });
+
+        let wait = std::time::Duration::from_secs(30);
+        tokio::time::timeout(wait, ended_rx)
+            .await
+            .expect("the source must not wait for the abort")
+            .expect("ended");
+        while stub.lock().expect("stub").aborts == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        task.abort();
+        let _ = task.await;
+        tokio::time::timeout(wait, async {
+            while stub.lock().expect("stub").aborts < 2 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the cancelled abort must be tried again");
     }
 }

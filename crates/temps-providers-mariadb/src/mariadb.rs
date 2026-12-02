@@ -358,6 +358,15 @@ fn parse_log_bin(output: &str) -> Option<bool> {
     }
 }
 
+/// The answer of `wc -c` on a closed, non-empty segment.
+fn parse_binlog_size(output: &str) -> std::result::Result<u64, String> {
+    match output.trim().parse::<u64>() {
+        Ok(0) => Err("the file is empty".to_string()),
+        Ok(size) => Ok(size),
+        Err(_) => Err(format!("wc -c answered {:?}", output.trim())),
+    }
+}
+
 /// Manifest describing which binary-log segments have been shipped to S3 for
 /// a MariaDB service. Stored at the `binlog/manifest.json` key. The restore
 /// path reads this to know the contiguous set of segments available to replay.
@@ -2173,12 +2182,12 @@ impl MariaDbService {
     }
 
     /// Stream a single binlog segment out of the container, gzipped, to its S3
-    /// key. Reads the file through Docker's archive API so the raw bytes are
-    /// preserved.
+    /// key.
     ///
     /// A segment is up to `max_binlog_size` (1 GiB by default), and larger when
     /// one transaction is, so it is never held in memory or on this host's
-    /// disk: at most one upload part is buffered.
+    /// disk: at most one upload part is buffered. The segment is closed, so its
+    /// size is final and an incomplete read cannot pass for a whole one.
     async fn ship_one_binlog(
         &self,
         s3_client: &aws_sdk_s3::Client,
@@ -2188,6 +2197,7 @@ impl MariaDbService {
         key: &str,
     ) -> Result<()> {
         let path = format!("/var/lib/mysql/{}", file);
+        let size = self.binlog_size(container_name, &path).await?;
         let (chunks_tx, chunks_rx) = tokio::sync::mpsc::channel(BINLOG_UPLOAD_CHANNEL_CAPACITY);
         upload_produced(
             s3_client,
@@ -2198,16 +2208,7 @@ impl MariaDbService {
                 content_type: "application/x-gzip",
             },
             chunks_rx,
-            async {
-                match gzip_file_out_of_container(&self.docker, container_name, &path, chunks_tx)
-                    .await
-                {
-                    // A restore refuses an empty segment, so shipping one
-                    // would only hide that the file was not readable.
-                    Ok(0) => Err(CopyOutFailure::Failed("the file is empty".to_string())),
-                    read => read,
-                }
-            },
+            gzip_file_out_of_container(&self.docker, container_name, &path, size, chunks_tx),
         )
         .await
         .map_err(|error| {
@@ -2227,6 +2228,31 @@ impl MariaDbService {
             )
         })?;
         Ok(())
+    }
+
+    /// Size of the closed segment at `path`. A restore refuses an empty
+    /// segment, so shipping one would only hide that it was not readable.
+    async fn binlog_size(&self, container_name: &str, path: &str) -> Result<u64> {
+        let output = self
+            .run_container_command(
+                container_name,
+                vec![
+                    "sh".to_string(),
+                    "-c".to_string(),
+                    "wc -c < \"$1\"".to_string(),
+                    "sh".to_string(),
+                    path.to_string(),
+                ],
+                None,
+                Duration::from_secs(15),
+            )
+            .await?;
+        parse_binlog_size(&output).map_err(|reason| {
+            EngineError::failed(
+                &self.name,
+                format!("Failed to size binlog {path} in container {container_name}: {reason}"),
+            )
+        })
     }
 
     /// Fetch + parse the binlog manifest from S3. Returns the default (empty)
@@ -5178,6 +5204,15 @@ mod tests {
         ));
         assert_eq!(command, expected);
         assert!(command.contains(&"--log-bin=mysql-bin".to_string()));
+    }
+
+    #[test]
+    fn a_binlog_size_is_a_positive_number() {
+        assert_eq!(parse_binlog_size("1073741824\n"), Ok(1_073_741_824));
+        assert_eq!(parse_binlog_size("   42"), Ok(42));
+        assert!(parse_binlog_size("0").expect_err("empty").contains("empty"));
+        assert!(parse_binlog_size("").is_err());
+        assert!(parse_binlog_size("wc: no such file").is_err());
     }
 
     #[test]
