@@ -206,12 +206,12 @@ impl SandboxProvider for DockerSandboxProvider {
         })
     }
 
-    async fn has_application_network(
+    async fn application_network_containers(
         &self,
         _handle: &SandboxHandle,
         network_name: &str,
-    ) -> Result<bool, AgentError> {
-        match self
+    ) -> Result<Option<Vec<String>>, AgentError> {
+        let network = match self
             .docker
             .inspect_network(
                 network_name,
@@ -219,13 +219,19 @@ impl SandboxProvider for DockerSandboxProvider {
             )
             .await
         {
-            Ok(_) => Ok(true),
-            Err(error) if docker_error_is_not_found(&error) => Ok(false),
-            Err(error) => Err(AgentError::SandboxProviderUnavailable {
-                provider: "docker".to_string(),
-                reason: format!("inspect application network '{network_name}': {error}"),
-            }),
-        }
+            Ok(network) => network,
+            Err(error) if docker_error_is_not_found(&error) => return Ok(None),
+            Err(error) => {
+                return Err(AgentError::SandboxProviderUnavailable {
+                    provider: "docker".to_string(),
+                    reason: format!("inspect application network '{network_name}': {error}"),
+                })
+            }
+        };
+        let members = self
+            .application_network_members(network_name, network.containers.unwrap_or_default())
+            .await?;
+        Ok(Some(members.into_values().collect()))
     }
 
     async fn configure_application_network(

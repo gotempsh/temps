@@ -223,12 +223,16 @@ async fn exercise(
         None,
         "a service revoked while it was stopped must not rejoin when it starts"
     );
-    assert!(provider.has_application_network(&handle, network).await?);
-    assert!(
-        !provider
-            .has_application_network(&handle, &format!("{network}-absent"))
-            .await?
-    );
+    let members = provider
+        .application_network_containers(&handle, network)
+        .await?
+        .expect("the network exists");
+    assert!(members.contains(&both[1]), "{members:?}");
+    assert!(!members.contains(&both[0]), "{members:?}");
+    assert!(provider
+        .application_network_containers(&handle, &format!("{network}-absent"))
+        .await?
+        .is_none());
     Ok(())
 }
 

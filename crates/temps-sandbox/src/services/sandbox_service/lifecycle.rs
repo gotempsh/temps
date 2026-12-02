@@ -98,7 +98,9 @@ impl SandboxService {
     /// its own: a start that reached the provider takes effect whether or not
     /// its caller still waits, so a caller that gives up must not leave the
     /// compute up under a row that says `stopped`. `network_guard` is held
-    /// until compute and row agree.
+    /// until compute and row agree, and so is the sandbox's start lock: an
+    /// application workspace's own lock belongs to the caller, and one that
+    /// gives up must not let a retry start what this start may stop again.
     async fn start_compute(
         &self,
         row: sandboxes::Model,
@@ -107,6 +109,8 @@ impl SandboxService {
     ) -> Result<sandboxes::Model, SandboxError> {
         let service = self.clone();
         let public_id = row.public_id.clone();
+        let key = managed_application_id_from_name(&row.name).unwrap_or(&row.public_id);
+        let start_guard = self.lock_start(key).await;
         let waiting = Arc::new(());
         let caller = Arc::downgrade(&waiting);
         let task = tokio::spawn(async move {
@@ -130,6 +134,7 @@ impl SandboxService {
                     ),
                 }
             }
+            drop(start_guard);
             drop(network_guard);
             result
         });

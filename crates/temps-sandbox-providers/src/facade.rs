@@ -413,13 +413,13 @@ impl SandboxProvider for DriverSandboxProvider {
             .map_err(agent_error)
     }
 
-    async fn has_application_network(
+    async fn application_network_containers(
         &self,
         handle: &SandboxHandle,
         network_name: &str,
-    ) -> Result<bool, AgentError> {
+    ) -> Result<Option<Vec<String>>, AgentError> {
         self.driver_for(handle)?
-            .has_application_network(&instance_handle(handle), network_name)
+            .application_network_containers(&instance_handle(handle), network_name)
             .await
             .map_err(agent_error)
     }

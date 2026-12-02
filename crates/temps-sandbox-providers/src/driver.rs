@@ -992,15 +992,15 @@ impl SandboxExt for SandboxBackendDriver {
             .map_err(|e| self.fail("harness_mcp_url", &handle.name, e))
     }
 
-    async fn has_application_network(
+    async fn application_network_containers(
         &self,
         handle: &InstanceHandle,
         network_name: &str,
-    ) -> Result<bool, DriverError> {
+    ) -> Result<Option<Vec<String>>, DriverError> {
         self.provider
-            .has_application_network(&self.handle(handle), network_name)
+            .application_network_containers(&self.handle(handle), network_name)
             .await
-            .map_err(|e| self.fail("has_application_network", &handle.name, e))
+            .map_err(|e| self.fail("application_network_containers", &handle.name, e))
     }
 
     async fn configure_application_network(

@@ -322,21 +322,22 @@ impl StandaloneSandboxRegistry {
         Ok(handle)
     }
 
-    /// Whether the sandbox's data network exists. A sandbox whose compute is
-    /// gone has nothing left that could use one.
-    pub async fn has_application_network(
+    /// The containers on the sandbox's data network, or `None` when it has no
+    /// such network. A sandbox whose compute is gone has nothing left that
+    /// could use one.
+    pub async fn application_network_containers(
         &self,
         id: i32,
         public_id: &str,
         network_name: &str,
-    ) -> Result<bool, AgentError> {
+    ) -> Result<Option<Vec<String>>, AgentError> {
         match self.get_or_recover(id, public_id).await {
             Ok(handle) => {
                 self.provider
-                    .has_application_network(&handle, network_name)
+                    .application_network_containers(&handle, network_name)
                     .await
             }
-            Err(AgentError::SandboxNotFound { .. }) => Ok(false),
+            Err(AgentError::SandboxNotFound { .. }) => Ok(None),
             Err(error) => Err(error),
         }
     }

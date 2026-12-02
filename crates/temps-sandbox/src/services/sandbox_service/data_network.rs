@@ -23,6 +23,22 @@ const DATA_NETWORK_LEFT: &str = "data_network_left";
 /// the sandbox may have been disconnected meanwhile.
 const RUNTIME_CREDENTIALS_ISSUED: &str = "runtime_credentials_issued";
 
+const WORKSPACE_READ_ATTEMPTS: u32 = 3;
+const WORKSPACE_READ_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// What a sandbox's timeline says about its own project's services.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Enrollment {
+    /// It never joined them, or was disconnected.
+    None,
+    /// It joined them before joining was recorded, and may have been
+    /// disconnected since: it keeps those it is attached to and gets no others
+    /// until it asks for them again.
+    Unrecorded,
+    /// It joined them.
+    Joined,
+}
+
 impl SandboxService {
     /// Put the workspace and only the databases linked to its application
     /// projects on a private, internal Docker network. This grants direct
@@ -100,22 +116,51 @@ impl SandboxService {
         row: &sandboxes::Model,
     ) -> Result<Vec<String>, SandboxError> {
         let mut containers = match row.project_id {
-            Some(project_id)
-                if self.has_joined_data_network(row.id).await?
-                    && self
-                        .projects_owner_may_reach(row, &[project_id])
-                        .await?
-                        .contains(&project_id) =>
-            {
-                self.application_data_service_containers(&[project_id])
-                    .await?
-            }
-            _ => Vec::new(),
+            Some(project_id) => self.joined_project_containers(row, project_id).await?,
+            None => Vec::new(),
         };
         containers.extend(self.scoped_service_containers(row).await?);
         containers.sort();
         containers.dedup();
         Ok(containers)
+    }
+
+    /// The containers of its own project's services that `row` may reach: all of
+    /// them when it joined, as long as its owner may still reach the project.
+    async fn joined_project_containers(
+        &self,
+        row: &sandboxes::Model,
+        project_id: i32,
+    ) -> Result<Vec<String>, SandboxError> {
+        let enrollment = self.data_network_enrollment(row.id).await?;
+        if enrollment == Enrollment::None
+            || !self
+                .projects_owner_may_reach(row, &[project_id])
+                .await?
+                .contains(&project_id)
+        {
+            return Ok(Vec::new());
+        }
+        let mut containers = self
+            .application_data_service_containers(&[project_id])
+            .await?;
+        if enrollment == Enrollment::Unrecorded {
+            let attached = self.data_network_containers(row).await?.unwrap_or_default();
+            containers.retain(|container| attached.contains(container));
+        }
+        Ok(containers)
+    }
+
+    /// The containers on the sandbox's data network, or `None` when it has none.
+    async fn data_network_containers(
+        &self,
+        row: &sandboxes::Model,
+    ) -> Result<Option<Vec<String>>, SandboxError> {
+        let network_name = sandbox_data_network_name(&row.public_id)?;
+        self.registry
+            .application_network_containers(row.id, &row.public_id, &network_name)
+            .await
+            .map_err(|error| from_agent_error(&row.public_id, error))
     }
 
     /// Bring an ordinary sandbox's data network up to date with its links, if
@@ -125,13 +170,7 @@ impl SandboxService {
         &self,
         row: &sandboxes::Model,
     ) -> Result<(), SandboxError> {
-        let network_name = sandbox_data_network_name(&row.public_id)?;
-        let exists = self
-            .registry
-            .has_application_network(row.id, &row.public_id, &network_name)
-            .await
-            .map_err(|error| from_agent_error(&row.public_id, error))?;
-        if !exists {
+        if self.data_network_containers(row).await?.is_none() {
             return Ok(());
         }
         let containers = self.ordinary_sandbox_containers(row).await?;
@@ -149,7 +188,7 @@ impl SandboxService {
             .map_err(|error| from_agent_error(&row.public_id, error))?;
         if handle.node_id.is_some()
             || handle.backend != temps_sandbox_providers::SandboxBackend::Docker
-            || self.has_joined_data_network(row.id).await?
+            || self.data_network_enrollment(row.id).await? == Enrollment::Joined
         {
             return Ok(());
         }
@@ -164,7 +203,7 @@ impl SandboxService {
         row: &sandboxes::Model,
     ) -> Result<(), SandboxError> {
         if managed_application_id_from_name(&row.name).is_some()
-            || !self.has_joined_data_network(row.id).await?
+            || self.data_network_enrollment(row.id).await? == Enrollment::None
         {
             return Ok(());
         }
@@ -189,8 +228,8 @@ impl SandboxService {
         Ok(())
     }
 
-    async fn has_joined_data_network(&self, sandbox_id: i32) -> Result<bool, SandboxError> {
-        Ok(sandbox_events::Entity::find()
+    async fn data_network_enrollment(&self, sandbox_id: i32) -> Result<Enrollment, SandboxError> {
+        let event = sandbox_events::Entity::find()
             .filter(sandbox_events::Column::SandboxId.eq(sandbox_id))
             .filter(sandbox_events::Column::EventType.is_in([
                 DATA_NETWORK_JOINED,
@@ -200,8 +239,14 @@ impl SandboxService {
             .order_by_asc(sandbox_events::Column::EventType.eq(RUNTIME_CREDENTIALS_ISSUED))
             .order_by_desc(sandbox_events::Column::Id)
             .one(self.db.as_ref())
-            .await?
-            .is_some_and(|event| event.event_type != DATA_NETWORK_LEFT))
+            .await?;
+        Ok(
+            match event.as_ref().map(|event| event.event_type.as_str()) {
+                Some(DATA_NETWORK_JOINED) => Enrollment::Joined,
+                Some(RUNTIME_CREDENTIALS_ISSUED) => Enrollment::Unrecorded,
+                _ => Enrollment::None,
+            },
+        )
     }
 
     /// The projects among `project_ids` that the sandbox's owner may reach, by
@@ -231,26 +276,23 @@ impl SandboxService {
                 row.public_id
             ),
         };
-        let access = checker
-            .user_can_access_projects(user_id, project_ids)
-            .await
-            .map_err(|error| unchecked(error.to_string()))?;
-        let reachable = project_ids
-            .iter()
-            .copied()
-            .filter(|project_id| access.get(project_id).copied().unwrap_or(false))
-            .collect::<std::collections::HashSet<_>>();
-        if project_ids.iter().all(|id| reachable.contains(id)) {
-            return Ok(reachable);
-        }
-        // Instance administrators are never restricted by team membership.
+        // Instance administrators are never restricted by team membership, so
+        // failing to read it must not cost them their services.
         let role = temps_auth::current_session_role(self.db.as_ref(), user_id)
             .await
             .map_err(|error| unchecked(error.to_string()))?;
         if role == temps_auth::permissions::Role::Admin {
             return Ok(all());
         }
-        Ok(reachable)
+        let access = checker
+            .user_can_access_projects(user_id, project_ids)
+            .await
+            .map_err(|error| unchecked(error.to_string()))?;
+        Ok(project_ids
+            .iter()
+            .copied()
+            .filter(|project_id| access.get(project_id).copied().unwrap_or(false))
+            .collect())
     }
 
     /// Bring a stopped sandbox's data network up to date with its links before
@@ -723,9 +765,10 @@ impl SandboxService {
     /// Reconcile one application's workspace, whether it runs or not: the row
     /// of one that is being started still says `stopped`, and a wake uses the
     /// memberships it finds. The lock it takes excludes the request preparing
-    /// the workspace, which read the topology before it. The projects are read
+    /// the workspace, which read the topology before it. Everything is read
     /// under that lock: a project removed while it was awaited must not be
-    /// given back.
+    /// given back. Once its row is known, whatever fails ends in the workspace
+    /// being detached or stopped: the change it revokes cannot be repeated.
     async fn reconcile_workspace_network(
         &self,
         application: &ai_applications::Model,
@@ -733,52 +776,77 @@ impl SandboxService {
         let _workspace_mutation = self
             .lock_application_workspace(&application.public_id)
             .await;
-        let project_ids = ai_application_projects::Entity::find()
-            .filter(ai_application_projects::Column::ApplicationId.eq(application.id))
-            .all(self.db.as_ref())
-            .await?
-            .into_iter()
-            .map(|link| link.project_id)
-            .collect::<Vec<_>>();
-        let Some(summary) = self
-            .application_workspace_summary(application.created_by, &application.public_id)
-            .await?
-        else {
+        // Retried: without it nothing is known to detach or stop.
+        let row = temps_core::retry::RetryConfig::new(WORKSPACE_READ_ATTEMPTS)
+            .with_base_delay(WORKSPACE_READ_RETRY_DELAY)
+            .retry_if(
+                || self.application_workspace_row(application.created_by, &application.public_id),
+                |error| matches!(error, SandboxError::Database(_)),
+            )
+            .await?;
+        let Some(row) = row else {
             return Ok(());
         };
-        let row = self
-            .find_by_public_id(&summary.public_id, application.created_by)
-            .await?;
-        if !matches!(summary.status.as_str(), "running" | "recovering") {
+        if row.status != "running" {
             return self
-                .reconcile_stopped_workspace_network(application, &row, &project_ids)
+                .reconcile_stopped_workspace_network(application, &row)
                 .await;
         }
-        let Err(error) = self
-            .configure_application_data_network_locked(&row, &project_ids)
-            .await
-        else {
+        let Err(error) = self.apply_workspace_topology(application, &row).await else {
             return Ok(());
         };
         self.quarantine_workspace(application, &error, false).await;
-        match self
+        if let Err(pause_error) = self
             .pause_sandbox(&row.public_id, application.created_by)
             .await
         {
-            // A row that already said `stopped` was not confirmed by the
-            // provider.
-            Ok(_) => {
-                self.stop_quarantined_workspace(application, &row, &error)
-                    .await
-            }
-            Err(stop_error) => tracing::error!(
+            tracing::error!(
                 application_id = %application.public_id,
                 sandbox_id = %row.public_id,
-                error = %stop_error,
-                "Failed to stop workspace after data-network reconciliation failure"
-            ),
+                error = %pause_error,
+                "Failed to pause workspace after data-network reconciliation failure; stopping its compute"
+            );
         }
+        // Whatever its row says: a pause that could not read it stopped
+        // nothing, and one that found it `stopped` did not ask the provider.
+        self.stop_quarantined_workspace(application, &row, &error)
+            .await;
         Err(error)
+    }
+
+    /// Give a workspace the data services of its application's projects that
+    /// its owner may still reach; none while it is quarantined, until it is
+    /// explicitly resumed.
+    async fn apply_workspace_topology(
+        &self,
+        application: &ai_applications::Model,
+        row: &sandboxes::Model,
+    ) -> Result<(), SandboxError> {
+        let quarantined = ai_application_workspaces::Entity::find()
+            .filter(ai_application_workspaces::Column::ApplicationId.eq(application.id))
+            .one(self.db.as_ref())
+            .await?
+            .is_some_and(|workspace| workspace.desired_state == "quarantined");
+        let mut project_ids = Vec::new();
+        if !quarantined {
+            project_ids = ai_application_projects::Entity::find()
+                .filter(ai_application_projects::Column::ApplicationId.eq(application.id))
+                .all(self.db.as_ref())
+                .await?
+                .into_iter()
+                .map(|link| link.project_id)
+                .collect();
+            let reachable = self.projects_owner_may_reach(row, &project_ids).await?;
+            project_ids.retain(|project_id| reachable.contains(project_id));
+        }
+        let containers = if project_ids.is_empty() {
+            Vec::new()
+        } else {
+            self.application_data_service_containers(&project_ids)
+                .await?
+        };
+        self.apply_data_network(row.id, &row.public_id, &containers)
+            .await
     }
 
     /// [`Self::reconcile_workspace_network`] for a workspace whose row does not
@@ -790,20 +858,10 @@ impl SandboxService {
         &self,
         application: &ai_applications::Model,
         row: &sandboxes::Model,
-        project_ids: &[i32],
     ) -> Result<(), SandboxError> {
-        let network_name = sandbox_data_network_name(&row.public_id)?;
-        let exists = self
-            .registry
-            .has_application_network(row.id, &row.public_id, &network_name)
-            .await
-            .map_err(|error| from_agent_error(&row.public_id, error));
-        let reconciled = match exists {
-            Ok(false) => return Ok(()),
-            Ok(true) => self
-                .configure_application_data_network_locked(row, project_ids)
-                .await
-                .map(|_| ()),
+        let reconciled = match self.data_network_containers(row).await {
+            Ok(None) => return Ok(()),
+            Ok(Some(_)) => self.apply_workspace_topology(application, row).await,
             Err(error) => Err(error),
         };
         let Err(error) = reconciled else {

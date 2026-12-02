@@ -104,6 +104,8 @@ struct RecordingProvider {
     fail_network: bool,
     /// No sandbox has a data network yet.
     no_network: bool,
+    /// The containers on each data network.
+    attached: Vec<String>,
     /// The compute is not running.
     down: bool,
     /// The liveness check fails.
@@ -149,12 +151,12 @@ impl SandboxProvider for RecordingProvider {
         })
     }
 
-    async fn has_application_network(
+    async fn application_network_containers(
         &self,
         _handle: &SandboxHandle,
         _network_name: &str,
-    ) -> Result<bool, AgentError> {
-        Ok(!self.no_network)
+    ) -> Result<Option<Vec<String>>, AgentError> {
+        Ok((!self.no_network).then(|| self.attached.clone()))
     }
 
     async fn configure_application_network(
@@ -1296,7 +1298,9 @@ async fn abandoned_wake(
         lifecycle: "workspace".to_string(),
         ..row
     };
-    let ordinary = managed_application_id_from_name(&row.name).is_none();
+    let key = managed_application_id_from_name(&row.name)
+        .unwrap_or(SANDBOX)
+        .to_string();
     let db = Arc::new(
         MockDatabase::new(DatabaseBackend::Postgres)
             .append_query_results([vec![row.clone()]])
@@ -1320,14 +1324,24 @@ async fn abandoned_wake(
         _ = service.resolve_id(SANDBOX, 1) => panic!("the start has not finished"),
         () = started.notified() => {}
     }
-    if ordinary {
-        let locked = tokio::time::timeout(
-            std::time::Duration::from_millis(20),
-            service.lock_application_workspace(SANDBOX),
-        )
-        .await;
-        assert!(locked.is_err(), "no topology change may pass the start");
-    }
+    let locked = tokio::time::timeout(
+        std::time::Duration::from_millis(20),
+        service.lock_application_workspace(&key),
+    )
+    .await;
+    assert!(
+        locked.is_err(),
+        "neither a topology change nor a retry may pass the start"
+    );
+    let retried = tokio::time::timeout(
+        std::time::Duration::from_millis(20),
+        service.lock_start(&key),
+    )
+    .await;
+    assert!(
+        retried.is_err(),
+        "nor may a wake that takes no workspace lock"
+    );
     finish.notify_one();
     drop(service);
     // The task holds the last other handle until the start has ended.
@@ -1513,31 +1527,26 @@ fn admin_grants(count: i64) -> Vec<std::collections::BTreeMap<&'static str, sea_
 
 /// The containers a joined sandbox with a project link is given, when its
 /// owner's access is `access`.
-async fn containers_for_owner(
-    access: Access,
-    admin: Option<i64>,
-) -> Result<Vec<String>, SandboxError> {
-    let mut db =
-        MockDatabase::new(DatabaseBackend::Postgres).append_query_results([vec![joined_event()]]);
-    if let Some(admin) = admin {
-        db = db.append_query_results([admin_grants(admin)]);
-    }
-    if matches!(access, Access::Allowed) || admin == Some(1) {
+async fn containers_for_owner(access: Access, admin: bool) -> Result<Vec<String>, SandboxError> {
+    let reachable = admin || matches!(access, Access::Allowed);
+    let mut db = MockDatabase::new(DatabaseBackend::Postgres)
+        .append_query_results([vec![joined_event()]])
+        .append_query_results([admin_grants(admin.into())]);
+    if reachable {
         db = db
             .append_query_results([vec![link(1, PROJECT, POSTGRES_SERVICE)]])
             .append_query_results([vec![service(POSTGRES_SERVICE, "main", "postgres")]])
             .append_query_results([Vec::<service_members::Model>::new()]);
     }
-    db = db.append_query_results([vec![project_link(S3_SERVICE)]]);
-    if let Some(admin) = admin {
-        db = db.append_query_results([admin_grants(admin)]);
-    }
-    let authorized = if matches!(access, Access::Allowed) || admin == Some(1) {
+    let authorized = if reachable {
         vec![link(2, PROJECT, S3_SERVICE)]
     } else {
         Vec::new()
     };
-    let db = db.append_query_results([authorized]);
+    let db = db
+        .append_query_results([vec![project_link(S3_SERVICE)]])
+        .append_query_results([admin_grants(admin.into())])
+        .append_query_results([authorized]);
     let (service, _) = service_with(Arc::new(db.into_connection()));
     service.set_project_access(Arc::new(access));
     service.rebuild_network(&sandbox_row()).await
@@ -1547,19 +1556,21 @@ async fn containers_for_owner(
 async fn a_sandbox_gets_no_project_service_once_its_owner_lost_the_project() {
     let both = vec!["postgres-main".to_string(), "rustfs-files".to_string()];
     assert_eq!(
-        containers_for_owner(Access::Allowed, None).await.unwrap(),
+        containers_for_owner(Access::Allowed, false).await.unwrap(),
         both
     );
+    for access in [Access::Denied, Access::Unknown] {
+        assert_eq!(
+            containers_for_owner(access, true).await.unwrap(),
+            both,
+            "administrators are not restricted by membership, readable or not"
+        );
+    }
     assert_eq!(
-        containers_for_owner(Access::Denied, Some(1)).await.unwrap(),
-        both,
-        "administrators are not restricted by membership"
-    );
-    assert_eq!(
-        containers_for_owner(Access::Denied, Some(0)).await.unwrap(),
+        containers_for_owner(Access::Denied, false).await.unwrap(),
         Vec::<String>::new()
     );
-    let error = containers_for_owner(Access::Unknown, None)
+    let error = containers_for_owner(Access::Unknown, false)
         .await
         .expect_err("an unknown answer grants nothing");
     assert!(
@@ -1694,9 +1705,10 @@ async fn reconcile_workspace(
         .append_query_results([Vec::<std::collections::BTreeMap<String, sea_orm::Value>>::new()])
         .append_query_results([vec![application_project.clone()]])
         .append_query_results([vec![application]])
+        .append_query_results([vec![workspace.clone()]])
+        // No desired state is recorded, so it is not quarantined.
+        .append_query_results([Vec::<ai_application_workspaces::Model>::new()])
         .append_query_results([vec![application_project]])
-        .append_query_results([vec![workspace.clone()]])
-        .append_query_results([vec![workspace.clone()]])
         .append_query_results([vec![link(1, PROJECT, service_id)]])
         .append_query_results([vec![service(service_id, "files", "s3")]])
         .append_query_results([Vec::<service_members::Model>::new()]);
@@ -1838,4 +1850,225 @@ async fn a_workspaces_projects_are_read_under_its_lock() {
             .is_empty(),
         "nothing is read before the lock is held"
     );
+}
+
+fn application() -> ai_applications::Model {
+    let now = Utc::now();
+    ai_applications::Model {
+        id: 5,
+        public_id: "app_example".to_string(),
+        name: "Example".to_string(),
+        description: None,
+        status: "active".to_string(),
+        created_by: 1,
+        created_at: now,
+        updated_at: now,
+    }
+}
+
+fn application_project() -> ai_application_projects::Model {
+    ai_application_projects::Model {
+        id: 1,
+        application_id: 5,
+        project_id: PROJECT,
+        is_primary: true,
+        created_at: Utc::now(),
+    }
+}
+
+fn workspace_row(row: sandboxes::Model) -> sandboxes::Model {
+    sandboxes::Model {
+        name: "ai-application:app_example".to_string(),
+        ..row
+    }
+}
+
+fn desired(state: &str) -> ai_application_workspaces::Model {
+    let now = Utc::now();
+    ai_application_workspaces::Model {
+        id: 1,
+        application_id: 5,
+        sandbox_public_id: Some(SANDBOX.to_string()),
+        desired_state: state.to_string(),
+        runtime: "node".to_string(),
+        image: None,
+        cpu_limit_explicit: false,
+        memory_limit_explicit: false,
+        cpu_limit: 1.0,
+        memory_limit_mb: 512,
+        pids_limit: 128,
+        disk_limit_mb: 1024,
+        idle_timeout_secs: 600,
+        last_error: None,
+        created_at: now,
+        updated_at: now,
+    }
+}
+
+#[tokio::test]
+async fn a_quarantined_workspace_is_kept_off_its_projects_services() {
+    for row in [stopped_row(), sandbox_row()] {
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![workspace_row(row)]])
+                .append_query_results([vec![desired("quarantined")]])
+                .into_connection(),
+        );
+        let (service, networks) = service_with(db);
+
+        service
+            .reconcile_workspace_network(&application())
+            .await
+            .expect("kept detached");
+
+        assert_eq!(
+            *networks.lock().expect("network log"),
+            vec![(NETWORK.to_string(), Vec::new())]
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_workspace_gets_no_service_of_a_project_its_owner_lost() {
+    for row in [stopped_row(), sandbox_row()] {
+        for (access, expected) in [
+            (Access::Allowed, vec!["rustfs-files".to_string()]),
+            (Access::Denied, Vec::new()),
+        ] {
+            let db = Arc::new(
+                MockDatabase::new(DatabaseBackend::Postgres)
+                    .append_query_results([vec![workspace_row(row.clone())]])
+                    .append_query_results([vec![desired("running")]])
+                    .append_query_results([vec![application_project()]])
+                    .append_query_results([admin_grants(0)])
+                    .append_query_results([vec![link(1, PROJECT, S3_SERVICE)]])
+                    .append_query_results([vec![service(S3_SERVICE, "files", "s3")]])
+                    .append_query_results([Vec::<service_members::Model>::new()])
+                    .into_connection(),
+            );
+            let (service, networks) = service_with(db);
+            service.set_project_access(Arc::new(access));
+
+            service
+                .reconcile_workspace_network(&application())
+                .await
+                .expect("reconciled");
+
+            assert_eq!(
+                *networks.lock().expect("network log"),
+                vec![(NETWORK.to_string(), expected)]
+            );
+        }
+    }
+}
+
+/// An unlink cannot be repeated, so reads that fail must not leave the
+/// workspace on the service it revoked.
+#[tokio::test]
+async fn a_running_workspace_whose_reads_fail_is_stopped() {
+    let db = Arc::new(
+        MockDatabase::new(DatabaseBackend::Postgres)
+            // Finding the workspace fails once, and everything after it.
+            .append_query_errors([database_error()])
+            .append_query_results([vec![workspace_row(sandbox_row())]])
+            .append_query_errors([database_error(), database_error()])
+            .append_exec_results(vec![
+                sea_orm::MockExecResult {
+                    last_insert_id: 0,
+                    rows_affected: 1,
+                };
+                2
+            ])
+            .into_connection(),
+    );
+    let provider = RecordingProvider::default();
+    let stops = provider.stops.clone();
+    let (service, _) = service_with_provider(db.clone(), provider);
+
+    service
+        .reconcile_workspace_network(&application())
+        .await
+        .expect_err("reported");
+
+    assert_eq!(stops.load(std::sync::atomic::Ordering::SeqCst), 1);
+    drop(service);
+    let log = format!(
+        "{:?}",
+        Arc::try_unwrap(db)
+            .expect("only handle")
+            .into_transaction_log()
+    );
+    assert!(log.contains("workspace compute was stopped"), "{log}");
+}
+
+/// A sandbox that joined before joining was recorded may have been
+/// disconnected since, which was not recorded either.
+#[tokio::test]
+async fn a_sandbox_that_joined_unrecorded_only_keeps_what_it_is_attached_to() {
+    for attached in [Vec::new(), vec!["rustfs-files".to_string()]] {
+        let issued = sandbox_events::Model {
+            event_type: RUNTIME_CREDENTIALS_ISSUED.to_string(),
+            ..joined_event()
+        };
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![issued]])
+                .append_query_results([vec![
+                    link(1, PROJECT, POSTGRES_SERVICE),
+                    link(2, PROJECT, S3_SERVICE),
+                ]])
+                .append_query_results([vec![
+                    service(POSTGRES_SERVICE, "main", "postgres"),
+                    service(S3_SERVICE, "files", "s3"),
+                ]])
+                .append_query_results([Vec::<service_members::Model>::new()])
+                .append_query_results([Vec::<sandbox_services::Model>::new()])
+                .into_connection(),
+        );
+        let (service, _) = service_with_provider(
+            db,
+            RecordingProvider {
+                attached: attached.clone(),
+                ..Default::default()
+            },
+        );
+
+        assert_eq!(
+            service
+                .rebuild_network(&sandbox_row())
+                .await
+                .expect("rebuilt"),
+            attached
+        );
+    }
+}
+
+/// Asking for them again is what brings the project's services back.
+#[tokio::test]
+async fn a_sandbox_that_joined_unrecorded_is_recorded_when_it_joins_again() {
+    let issued = sandbox_events::Model {
+        event_type: RUNTIME_CREDENTIALS_ISSUED.to_string(),
+        ..joined_event()
+    };
+    let db = Arc::new(
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![issued]])
+            .append_query_results([vec![joined_event()]])
+            .into_connection(),
+    );
+    let (service, _) = service_with(db.clone());
+
+    service
+        .record_data_network_joined(&sandbox_row())
+        .await
+        .expect("recorded");
+
+    drop(service);
+    let log = format!(
+        "{:?}",
+        Arc::try_unwrap(db)
+            .expect("only handle")
+            .into_transaction_log()
+    );
+    assert!(log.contains("INSERT"), "{log}");
 }

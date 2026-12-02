@@ -806,13 +806,13 @@ pub trait SandboxExt: RuntimeDriver {
         ))
     }
 
-    async fn has_application_network(
+    async fn application_network_containers(
         &self,
         handle: &InstanceHandle,
         network_name: &str,
-    ) -> Result<bool, DriverError> {
+    ) -> Result<Option<Vec<String>>, DriverError> {
         let _ = (handle, network_name);
-        Ok(false)
+        Ok(None)
     }
 
     async fn configure_application_network(

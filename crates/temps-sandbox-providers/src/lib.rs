@@ -1065,15 +1065,16 @@ pub trait SandboxProvider: Send + Sync {
         Ok(registered_url.to_string())
     }
 
-    /// Whether the sandbox's application network exists, so it may be attached
-    /// to data services. A provider that cannot create one has none.
-    async fn has_application_network(
+    /// The names of the containers on the sandbox's application network, the
+    /// stopped ones too, or `None` when it has no such network. A provider that
+    /// cannot create one has none.
+    async fn application_network_containers(
         &self,
         handle: &SandboxHandle,
         network_name: &str,
-    ) -> Result<bool, AgentError> {
+    ) -> Result<Option<Vec<String>>, AgentError> {
         let _ = (handle, network_name);
-        Ok(false)
+        Ok(None)
     }
 
     /// Attach a sandbox and a bounded set of application-owned data services
