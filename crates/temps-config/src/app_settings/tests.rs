@@ -1057,6 +1057,32 @@ fn legacy_preview_gateway_settings_default_to_enabled() {
 }
 
 #[test]
+fn preview_gateway_is_off_when_settings_have_no_gateway_section() {
+    // A new install, or an upgrade from a release that never ran the gateway.
+    assert!(!PreviewGatewaySettings::default().enabled);
+    assert!(!AppSettings::default().preview_gateway.enabled);
+
+    let without_section = serde_json::json!({ "external_url": "https://paas.example.com" });
+    assert!(
+        !AppSettings::from_json(without_section)
+            .preview_gateway
+            .enabled,
+        "settings stored without a preview_gateway section must leave the gateway off"
+    );
+}
+
+#[test]
+fn preview_gateway_keeps_an_explicit_choice() {
+    for enabled in [true, false] {
+        let stored = serde_json::json!({ "preview_gateway": { "enabled": enabled } });
+        assert_eq!(
+            AppSettings::from_json(stored).preview_gateway.enabled,
+            enabled
+        );
+    }
+}
+
+#[test]
 fn on_demand_tls_round_trips_through_json() {
     let mut s = AppSettings::default();
     s.on_demand_tls.enabled = true;

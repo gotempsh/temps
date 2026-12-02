@@ -1716,6 +1716,12 @@ impl Default for MultiNodeSettings {
 pub struct PreviewGatewaySettings {
     /// Whether Temps runs the shared preview gateway. While false its
     /// containers are removed, so workspace preview URLs are not served.
+    ///
+    /// Off on a new install, and on an upgrade from a release that never ran
+    /// the gateway: the section is written on first start from
+    /// [`PreviewGatewaySettings::default`]. A stored section that predates
+    /// this field keeps the gateway on, as it ran before.
+    #[serde(default = "legacy_preview_gateway_enabled")]
     #[schema(example = true)]
     pub enabled: bool,
     /// Docker image reference. Empty follows this Temps release's digest;
@@ -1769,6 +1775,14 @@ fn default_preview_gateway_container() -> String {
     "temps-preview-gateway".to_string()
 }
 
+/// Serde default for [`PreviewGatewaySettings::enabled`] when a stored section
+/// lacks the field. Such a section was written before the switch existed, by
+/// an install whose gateway was running, so it stays on. A missing section is
+/// a new install and gets [`PreviewGatewaySettings::default`] instead.
+fn legacy_preview_gateway_enabled() -> bool {
+    true
+}
+
 impl PreviewGatewaySettings {
     pub const DEFAULT_HOST_PORT: u16 = 8090;
 
@@ -1785,7 +1799,9 @@ impl PreviewGatewaySettings {
 impl Default for PreviewGatewaySettings {
     fn default() -> Self {
         Self {
-            enabled: true,
+            // The gateway serves the Experimental workspace previews and adds
+            // two containers, so an operator turns it on deliberately.
+            enabled: false,
             image: String::new(),
             host_port: Self::DEFAULT_HOST_PORT,
             container_name: default_preview_gateway_container(),

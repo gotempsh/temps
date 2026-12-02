@@ -2385,6 +2385,33 @@ const PREVIEW_UNAVAILABLE_PAGE: &str = concat!(
     "</div></body></html>"
 );
 
+/// An administrator turned the preview gateway off (the default on a new
+/// install), so the proxy does not forward workspace previews at all.
+const PREVIEW_DISABLED_PAGE: &str = concat!(
+    "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>Previews Turned Off</title>",
+    "<style>body{font-family:-apple-system,BlinkMacSystemFont,sans-serif;display:flex;",
+    "justify-content:center;align-items:center;min-height:100vh;margin:0;background:#0a0a0a;",
+    "color:#e5e5e5}div{text-align:center;max-width:480px;padding:2rem}h1{font-size:1.5rem;",
+    "margin:0 0 .5rem}p{color:#a3a3a3;margin:.5rem 0;font-size:.9rem}</style></head>",
+    "<body><div><h1>Previews Turned Off</h1>",
+    "<p>Workspace previews are not served because the preview gateway is turned off on this ",
+    "Temps server.</p>",
+    "<p style=\"color:#737373;font-size:.8rem\">An administrator can turn it on in the Temps ",
+    "console under AI runtime settings &rarr; Preview Gateway ",
+    "(<code>/agent-sandbox/preview</code>).</p>",
+    "</div></body></html>"
+);
+
+/// The 503 page for a workspace preview while the gateway is turned off.
+/// Without platform identity it is the generic page, like any other 503.
+fn preview_disabled_page(expose_platform_identity: bool) -> &'static str {
+    if expose_platform_identity {
+        PREVIEW_DISABLED_PAGE
+    } else {
+        SERVICE_UNAVAILABLE_PAGE
+    }
+}
+
 /// The 503 page for a request the proxy could not deliver.
 fn unavailable_page(preview: bool) -> &'static str {
     if preview {
@@ -2669,7 +2696,18 @@ impl LoadBalancer {
                 if !on_worker {
                     if !settings.preview_gateway.enabled {
                         ctx.routing_status = "preview_disabled".to_string();
-                        session.respond_error(503).await?;
+                        let page = preview_disabled_page(self.expose_platform_identity());
+                        let mut response = ResponseHeader::build(503, None)?;
+                        response.insert_header("Content-Type", "text/html; charset=utf-8")?;
+                        response.insert_header("Content-Length", page.len().to_string())?;
+                        response.insert_header("Cache-Control", "private, no-store")?;
+                        response.insert_header("X-Request-ID", &ctx.request_id)?;
+                        session
+                            .write_response_header(Box::new(response), false)
+                            .await?;
+                        session
+                            .write_response_body(Some(Bytes::from_static(page.as_bytes())), true)
+                            .await?;
                         return Ok(true);
                     }
                     ctx.preview_gateway_port = Some(settings.preview_gateway.effective_host_port());
