@@ -316,8 +316,8 @@ fn ambient_libpq_setting(variable: &str) -> Option<String> {
 }
 
 /// Run the restore tool in a throwaway container of the server's major version, the
-/// way backups run `pg_dump`, on host networking so it reaches the same address the
-/// host would. The file goes in through the Docker API, so this also works when the
+/// way backups run `pg_dump`, on this process's own network so it reaches the same
+/// address. The file goes in through the Docker API, so this also works when the
 /// daemon runs in a VM with a different filesystem. The container is removed on
 /// every path.
 pub(super) async fn run_tool_in_container(
@@ -329,6 +329,14 @@ pub(super) async fn run_tool_in_container(
     let (tls_env, tls_uploads) = container_tls_settings(target, ambient_libpq_setting)?;
     let docker = bollard::Docker::connect_with_local_defaults()
         .map_err(|error| anyhow::anyhow!("Failed to connect to Docker: {}", error))?;
+    let network_mode = temps_docker_util::helper_network_mode(&docker)
+        .await
+        .map_err(|error| {
+            anyhow::anyhow!(
+                "Failed to choose the restore container's network: {}",
+                error
+            )
+        })?;
     let image = format!("postgres:{server_major}");
     temps_backup::engines::image_pull::ensure_image_pulled_v2(&image, "cli-restore")
         .await
@@ -352,7 +360,7 @@ pub(super) async fn run_tool_in_container(
                 cmd: Some(cmd),
                 env: Some(env),
                 host_config: Some(HostConfig {
-                    network_mode: Some("host".to_string()),
+                    network_mode: Some(network_mode),
                     ..Default::default()
                 }),
                 ..Default::default()

@@ -452,6 +452,7 @@ impl BackupService {
         // Connect to Docker
         let docker = Docker::connect_with_local_defaults()
             .map_err(|e| anyhow::anyhow!("Failed to connect to Docker: {}", e))?;
+        let network_mode = temps_docker_util::helper_network_mode(&docker).await?;
 
         // Get PostgreSQL version from database
         let version_str = self.get_postgres_version().await?;
@@ -513,7 +514,7 @@ impl BackupService {
             user: Some("root".to_string()), // Run as root to ensure write access to bind mount
             host_config: Some(temps_docker_util::helper_limits::with_helper_memory_limit(
                 bollard::models::HostConfig {
-                    network_mode: Some("host".to_string()),
+                    network_mode: Some(network_mode),
                     auto_remove: Some(true),
                     oom_score_adj: Some(-500),
                     binds: Some(vec![format!("{}:/backup:rw", backup_dir.display())]),

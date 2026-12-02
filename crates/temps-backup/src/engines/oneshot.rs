@@ -92,9 +92,11 @@ pub struct OneShotSpec {
     /// dump files from the container to a host directory the engine
     /// then uploads from.
     pub binds: Vec<String>,
-    /// `Some("host")` for host networking (control-plane case, talks to
-    /// 127.0.0.1:5432), `Some("temps-app-network")` for the user-defined
-    /// bridge (external services), `None` for default bridge.
+    /// Temps' own network for the control plane (`"host"`, or
+    /// `"container:<id>"` when Temps runs in a container; see
+    /// [`temps_docker_util::helper_network_mode`]),
+    /// `Some("temps-app-network")` for the user-defined bridge (external
+    /// services), `None` for default bridge.
     pub network_mode: Option<String>,
     /// Run-as-user. `Some("root")` is typical for sidecars that write
     /// to a host-owned bind mount.

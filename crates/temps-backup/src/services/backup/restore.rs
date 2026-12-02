@@ -227,6 +227,11 @@ impl BackupService {
         let docker = Docker::connect_with_local_defaults().map_err(|e| BackupError::Internal {
             message: format!("Failed to connect to Docker: {}", e),
         })?;
+        let network_mode = temps_docker_util::helper_network_mode(&docker)
+            .await
+            .map_err(|e| BackupError::Internal {
+                message: format!("Failed to choose the restore container's network: {}", e),
+            })?;
 
         // Get PostgreSQL version to match the sidecar image
         let version_str = self
@@ -307,7 +312,7 @@ impl BackupService {
             env: Some(vec![pgpassword_env.clone()]),
             user: Some("root".to_string()),
             host_config: Some(bollard::models::HostConfig {
-                network_mode: Some("host".to_string()),
+                network_mode: Some(network_mode),
                 auto_remove: Some(true),
                 binds: Some(vec![format!("{}:/restore:rw", restore_dir.display())]),
                 ..Default::default()

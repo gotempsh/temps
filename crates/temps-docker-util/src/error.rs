@@ -81,6 +81,14 @@ pub enum DockerUtilError {
         source: DockerError,
     },
 
+    /// The container this process runs in could not be inspected, so the
+    /// network its helpers must join is unknown.
+    #[error("Failed to inspect container '{container}', which this process runs in: {source}")]
+    OwnContainerInspect {
+        container: String,
+        source: DockerError,
+    },
+
     /// The host-side source of an upload could not be opened or read.
     #[error("Failed to read upload source '{path}': {reason}")]
     UploadSource { path: String, reason: String },
@@ -175,6 +183,7 @@ impl DockerUtilError {
             | Self::ExecInspect { source, .. }
             | Self::PullFailed { source, .. }
             | Self::Network { source, .. }
+            | Self::OwnContainerInspect { source, .. }
             | Self::ImageInventory { source, .. } => Ok(source),
             other @ (Self::ExecTimedOut { .. }
             | Self::ImageBatchTooLarge { .. }
@@ -202,6 +211,7 @@ impl DockerUtilError {
             | Self::ExecInspect { source, .. }
             | Self::PullFailed { source, .. }
             | Self::Network { source, .. }
+            | Self::OwnContainerInspect { source, .. }
             | Self::ImageInventory { source, .. } => source.to_string(),
             Self::PullStalled { idle_secs, .. } => {
                 format!("no progress from the Docker daemon for {idle_secs}s")
