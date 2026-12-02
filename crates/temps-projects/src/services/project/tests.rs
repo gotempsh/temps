@@ -4575,6 +4575,46 @@ async fn health_probe_updates_require_admin_on_socket_granted_projects() {
     }
 }
 
+/// A delete fences the project (`is_deleted`) before tearing it down, and every
+/// read answers as if it were already gone. The project count and the
+/// first-deploy signal on the dashboard must agree with the list.
+#[tokio::test]
+async fn project_counts_leave_out_a_project_fenced_for_deletion() {
+    use sea_orm::{DatabaseBackend, MockDatabase, Value};
+    let count = |n: i64| std::collections::BTreeMap::from([("num_items", Value::BigInt(Some(n)))]);
+    let db = Arc::new(
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![count(3)]])
+            .append_query_results([vec![count(3)]])
+            .append_query_results([Vec::<std::collections::BTreeMap<&str, Value>>::new()])
+            .into_connection(),
+    );
+    let service = create_test_services(db.clone(), Arc::new(MockJobQueue::new())).await;
+    assert_eq!(service.get_total_projects().await.unwrap(), 3);
+    let stats = service.get_project_statistics_excluding(&[]).await.unwrap();
+    assert_eq!(stats.total_count, 3);
+    assert!(!stats.has_completed_deployment);
+    drop(service);
+    let db = Arc::try_unwrap(db).expect("the service was dropped");
+    let statements: Vec<String> = db
+        .into_transaction_log()
+        .iter()
+        .flat_map(|t| {
+            t.statements()
+                .iter()
+                .map(|s| s.sql.clone())
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert_eq!(statements.len(), 3, "{statements:#?}");
+    for sql in &statements {
+        assert!(
+            sql.contains("\"is_deleted\" = $"),
+            "a read counted projects fenced for deletion: {sql}"
+        );
+    }
+}
+
 /// #1806: the stop timeout is saved through the deployment-config API like
 /// the startup timeout, and refused outside 1-3600 seconds.
 #[tokio::test]

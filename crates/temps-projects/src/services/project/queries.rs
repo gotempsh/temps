@@ -24,6 +24,14 @@ async fn has_ready_deployment(
                 "paused",
             ])),
     );
+    // A project fenced for deletion still has its deployments until the
+    // delete removes them; it no longer counts as having activated anything.
+    let live = sea_orm::sea_query::Query::select()
+        .column(projects::Column::Id)
+        .from(projects::Entity)
+        .and_where(projects::Column::IsDeleted.eq(false))
+        .to_owned();
+    let completed = completed.filter(deployments::Column::ProjectId.in_subquery(live));
     let completed = if hidden.is_empty() {
         completed
     } else {
@@ -421,8 +429,9 @@ impl ProjectService {
 
     pub async fn get_total_projects(&self) -> Result<i64, ProjectError> {
         use sea_orm::PaginatorTrait;
-        // Get total count of projects
-        let paginator = projects::Entity::find().paginate(self.db.as_ref(), 1);
+        // A project fenced for deletion is answered as gone everywhere else,
+        // so it is not counted either.
+        let paginator = Self::live_projects().paginate(self.db.as_ref(), 1);
         let total = paginator.num_items().await?;
 
         Ok(total as i64)
@@ -445,7 +454,7 @@ impl ProjectService {
     ) -> Result<ProjectStatistics, ProjectError> {
         use sea_orm::PaginatorTrait;
 
-        let query = projects::Entity::find();
+        let query = Self::live_projects();
         let query = if hidden.is_empty() {
             query
         } else {
@@ -696,6 +705,10 @@ mod tests {
             "{statements}"
         );
         assert!(statements.contains("project_id\" NOT IN"), "{statements}");
+        assert!(
+            statements.contains("\"is_deleted\" = $"),
+            "a deployment of a project fenced for deletion must not count: {statements}"
+        );
         assert!(statements.contains("state\" IN"), "{statements}");
         assert!(statements.contains("LIMIT"), "{statements}");
         assert!(!statements.contains("last_deployment"), "{statements}");
