@@ -3,7 +3,8 @@
 Use this journey when the user wants a Temps instance that does not exist yet:
 "install Temps", "self-host Temps", "set up Temps on my server", or a request
 started from the temps.sh install prompt. To connect to an instance that
-already exists, skip to [Connect the AI client](#connect-the-ai-client).
+already exists, skip to [Sign in](#sign-in), then
+[Connect the AI client](#connect-the-ai-client).
 
 On this computer one CLI command does the installation; on a server you run
 the steps below over SSH. Never pipe a downloaded script into a shell. This
@@ -61,10 +62,10 @@ bunx @temps-sdk/cli@beta start --email "$admin_email" --json
 
 `start` downloads the server, starts its database in Docker, completes setup,
 starts Temps in the background, signs the CLI in as the `local` context and
-installs this skill. It prints the admin email and a generated password for
-the first sign-in; tell the user where to find the password
-(`~/.temps/local/state.json`) rather than repeating it. `--email` only applies
-to a fresh install. A CLI before 0.2.0-beta.3 rejects `--email`: stop and tell the user rather
+installs this skill. Always pass `--json`: it reports where the generated
+admin password is kept (`credentials_file`), while the plain output prints the
+password itself. Tell the user to read it there (`~/.temps/local/state.json`);
+never open that file. `--email` only applies to a fresh install. A CLI before 0.2.0-beta.3 rejects `--email`: stop and tell the user rather
 than installing without their email (the admin would be `admin@localhost`). Running it again only starts what is stopped. Before it
 runs, tell the user it changes this computer: it pulls container images,
 creates a Docker volume and starts a background process. Read the options in
@@ -103,8 +104,8 @@ with `sudo -n`.
    the user how to fix it (key login; a host key they check against the
    provider's console by connecting once themselves; `ssh-keyscan` alone is
    not verification) and wait.
-   - Temps already running: connect to it with `login`
-     ([Connect the AI client](#connect-the-ai-client)); never reinstall it. If
+   - Temps already running: never reinstall it or change it. [Sign in](#sign-in)
+     and go on to the [first project](#6-first-project). If
      `console.<server-ip-with-dashes>.sslip.io` is not its console, ask the user
      for the address.
    - Pieces of a failed attempt: say what you found and ask whether to reuse
@@ -122,7 +123,8 @@ with `sudo -n`.
    - **Their own domain**: they create two DNS A records pointing at the server
      (`<domain>` and `*.<domain>`). Check both resolve before step 5.
 
-   Their answer is the go-ahead; do not ask again. Mention that inbound TCP 80
+   Choosing an address is the go-ahead; do not ask again. Change nothing if they
+   decline, or if the reply is a question or unclear: answer it first. Mention that inbound TCP 80
    and 443 must be open in the provider's firewall. On a private address say
    instead that Let's Encrypt cannot issue certificates for it, so the console
    and apps use plain `http://` and work only from that network.
@@ -204,8 +206,8 @@ The console is `https://console.<domain>` and apps are reachable at
 `https://<app>.<domain>` (`http://` for both on a private address). On a public
 address request the console until its certificate is issued before signing in:
 `curl -sS -o /dev/null --retry 12 --retry-delay 5 --retry-all-errors https://console.<domain>`.
-If that never succeeds, the usual cause is a firewall closing 80 or 443. Connect this computer with `login` as in
-[Connect the AI client](#connect-the-ai-client), using `--context production`.
+If that never succeeds, the usual cause is a firewall closing 80 or 443.
+Connect this computer as in [Sign in](#sign-in), using `--context production`.
 The server keeps the admin password in `/root/.temps/admin-password`: tell the
 user to read it there (`ssh <destination> cat /root/.temps/admin-password`).
 Never read, print or copy it, the database password or an API key, and never
@@ -232,7 +234,7 @@ the identity and console URL. Then request the console URL over HTTPS (HTTP for
 `local` and a private address) with a bounded retry, since the server's certificate is issued on the
 first request. Never disable TLS verification.
 
-## Connect the AI client
+## Sign in
 
 For an instance that exists but has no CLI context yet, sign in with browser
 device authorization. Your shell usually returns output only when a command
@@ -249,16 +251,22 @@ again rather than starting a new sign-in. If the CLI rejects `--no-wait` (releas
 0.2.0-beta.2), run `login` without it in a long-lived process instead and give
 the user the link it prints while it keeps waiting. A user message such as "approved" is
 a cue to resume, not proof of success. Never ask for an API key or password in
-chat. Then enable MCP once per instance
-(admin) and add it to the client in use:
+chat.
+
+## Connect the AI client
+
+Only when the user asked for this or accepted the offer at the end of the
+[first project](#6-first-project): it changes the instance and restarts the
+client. Enable MCP once per instance (admin) and add it to the client in use:
 
 ```bash
 bunx @temps-sdk/cli@beta --target-context "$context" mcp enable
 bunx @temps-sdk/cli@beta --target-context "$context" mcp add claude-code -y
 ```
 
-Without `-y` it stops at a prompt your shell cannot answer. `mcp add` accepts `claude-code`, `claude-desktop`, `codex`, `cursor`, `vscode`,
-`windsurf` and `zed`. It creates a scoped, read-only key unless the user asks
+Without `-y` it stops at a prompt your shell cannot answer. `mcp add` accepts
+`claude-code`, `claude-desktop`, `codex`, `cursor`, `vscode`, `windsurf` and
+`zed`. It creates a scoped, read-only key unless the user asks
 for write tools. Tell the user to restart the client afterwards. For Claude
 Desktop, the Temps extension (`temps.mcpb` on each release of
 gotempsh/temps) is an alternative: the user enters the console URL and a key
@@ -298,17 +306,25 @@ machine and the address.
      ```bash
      bunx @temps-sdk/cli@beta --target-context "$context" projects create --name "$project_name" --manual -y
      bunx @temps-sdk/cli@beta --target-context "$context" projects source --project "$project_name" --type uploaded_source
-     # For each database (postgres, mongodb, redis or s3):
-     bunx @temps-sdk/cli@beta --target-context "$context" services create -t postgres -n "$project_name-db" -y
+     # Repeat these three for each service the app uses, with its own <type>:
+     bunx @temps-sdk/cli@beta --target-context "$context" services create -t <type> -n "$project_name-<type>" -y
      bunx @temps-sdk/cli@beta --target-context "$context" services list --json   # its id, and status "running"
-     bunx @temps-sdk/cli@beta --target-context "$context" services link --id <id> -p "$project_name" --database-mode project --env-alias DATABASE_URL=POSTGRES_URL
+     bunx @temps-sdk/cli@beta --target-context "$context" services link --id <id> -p "$project_name" --env-alias <APP_NAME>=<INJECTED_NAME>
      # For each secret that can take a random value (stored, never shown):
      bunx @temps-sdk/cli@beta --target-context "$context" environments vars -p "$project_name" set <KEY> -e production --generate-secret
      bunx @temps-sdk/cli@beta --target-context "$context" drop "$project_dir" --project "$project_name"
      ```
 
-     `--env-alias` gives the app the name it reads; `services env --id <id> -p
-     "$project_name" --json` lists the names a service injects. Ask only for
+     | `<type>` | Injects | Alias, for an app that reads another name |
+     |----------|---------|--------------------------------------------|
+     | `postgres` | `POSTGRES_URL` | `DATABASE_URL=POSTGRES_URL` |
+     | `mongodb` | `MONGODB_URL` | `MONGO_URI=MONGODB_URL` |
+     | `redis` | `REDIS_URL` | `KV_URL=REDIS_URL` |
+     | `s3` | `S3_ENDPOINT`, `S3_ACCESS_KEY`, `S3_SECRET_KEY`, `S3_REGION` | one `--env-alias` per name |
+
+     Leave `--env-alias` out when the app already reads the injected name.
+     `services env --id <id> -p "$project_name" --json` lists every name a
+     service injects. Ask only for
      values you cannot generate or leave out. A secret the user owns (an API
      key) goes into the console's environment settings, never the chat.
 
