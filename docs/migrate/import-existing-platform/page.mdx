@@ -46,7 +46,8 @@ importer reads the config file instead of calling an API. See
    traffic stays there until you move DNS. But executing the import starts the
    app on Temps with the environment variables it copied: a bot, queue consumer
    or scheduler inside it begins working while the old copy is still running.
-   See [Cut over workers and data](#cut-over-workers-and-data).
+   To prevent that, [import without starting it](#import-without-starting-the-app),
+   and see [Cut over workers and data](#cut-over-workers-and-data).
 
 ## Step 1 — Choose the source
 
@@ -87,10 +88,12 @@ Select the application you want to migrate. The databases and domains in the
 same environment or stack are pulled in with it. You do not import a database on
 its own; it comes along with the app that uses it.
 
-The other apps in that environment or stack are counted in the plan but **not
-deployed**. Run the import again for each one. Every run creates its own managed
-services, so connect apps that share a database to the same one, and check that
-each domain ended up on the right project.
+One run imports one app. The other apps in that environment, stack, config or
+namespace are **not imported**: the plan lists each one by name and says how to
+move it. From Coolify and Dokploy, run the import again and pick that app. From
+Portainer, Kamal and Kubernetes the rest of the group cannot be picked on its
+own, so create a project for it yourself. Every run creates its own managed
+services, so connect apps that share a database to the same one.
 
 ## Step 4 — Link the repository
 
@@ -112,19 +115,51 @@ that will run, the risk of each, and what will *not* be migrated automatically.
 A plan for a Coolify environment with two apps and one database looks like this:
 
 ```text
-Migrate 'lab' from Coolify: 2 application(s), 1 database(s), 0 custom domain(s)
+Migrate 'lab' from Coolify: 1 application, 1 database(s), 1 custom domain(s)
 
 1. create-project          Create project 'lab'                    no risk
 2. configure-env-vars      Copy 3 environment variables            low
 3. create-service-lab-db   Create managed postgres service         high
 4. deploy-application      Deploy 'lab-shop'                       low
+
+Not imported
+  lab-whoami          application   Run the import again and select 'lab-whoami'
+
+Domains left out
+  whoami.example.com  belongs to 'lab-whoami'
 ```
+
+The headline and counts cover only what this import creates. Everything else in
+the group is under **Not imported**, and domains that belong to it are under
+**Domains left out** (see [Domains](#domains)).
 
 Read the **data implications** on any database step and the **critical
 warnings** in the summary. They tell you, in advance, exactly which data cannot
 be copied automatically and what to run by hand instead.
 
 ## Step 6 — Execute
+
+### Import without starting the app
+
+By default the import ends by starting the app with the environment variables it
+copied. The plan says so before you confirm. If the app contains a bot, a queue
+consumer or a scheduler, it would then run on Temps and on the old platform at
+the same time.
+
+To copy everything and start nothing, choose **Import without starting** in the
+wizard, or pass `--no-start` to the CLI (`start: false` in the API):
+
+```bash
+temps imports run --source coolify --workload <id> --no-start
+```
+
+The project, its variables, the managed services and their data, and the domains
+are created, but no container runs and automatic deployments are off, so a Git
+push does not start the app either. The result says it was imported and not
+started, and what to do next. When you are ready, change the variables you need
+to, then deploy the project from its page.
+
+### What runs
 
 Execution runs in this order:
 
@@ -135,7 +170,8 @@ Execution runs in this order:
 3. **Environment variables are rewritten** — connection strings that pointed at
    the old database now point at the new managed one, and addresses that
    embedded the old server's IP now point at your Temps preview domain.
-4. **The project, environment, and deployment are created.**
+4. **The project, environment, and deployment are created**, unless you chose not
+   to start the app; then there is no deployment.
 5. **Domains are registered** on the new environment.
 
 Every step reports its own outcome. A failed data copy does not abort the
@@ -180,6 +216,14 @@ disposable, and copying them is rarely worth it.
 
 ## Domains
 
+Only the domains that belong to the app you picked are planned. A domain of
+another app in the same environment or namespace is left out, and the plan names
+it and the app it belongs to. The same applies when the owner cannot be
+determined, as with a Kubernetes ingress whose Service matches several
+workloads: add the domain yourself once you know where it goes. A host that
+several apps share by path goes to the app that serves `/`; the other paths are
+listed, because a Temps domain points to one app.
+
 Two kinds of address show up, and they are treated differently.
 
 **Real domains** (`shop.example.com`) are registered on the new environment. The
@@ -217,19 +261,22 @@ The mapping is unusually clean, because Kamal is declarative:
 | --- | --- |
 | `service`, `image` | Project and deployment image |
 | `servers.web` | The main deployment |
-| Other roles with a `cmd` | Listed in the plan, not deployed: set them up yourself |
-| `proxy.host` | A real custom domain |
+| Other roles | Listed in the plan, not imported: set them up yourself |
+| `proxy.host` | A real custom domain, when it belongs to the imported role |
 | `env.clear` | Environment variables |
-| `env.secret` | Environment variables **flagged as secrets, with empty values** |
+| `env.secret` | **Not created.** The plan lists the names; add them yourself |
 | `accessories.*` | Managed database/cache services |
 | `builder.dockerfile` | Build configuration |
 
 Two things to know:
 
-**Secrets import empty.** Kamal keeps secret *values* in `.kamal/secrets`, which
-is deliberately not part of `deploy.yml`. Temps imports the names as secret
-placeholders and warns you — the app will not boot until you paste the values in
-from wherever you keep them (password manager, environment, 1Password).
+**Secrets are not created.** Kamal keeps secret *values* in `.kamal/secrets`,
+which is deliberately not part of `deploy.yml`. The plan lists the names, and no
+variable is created for them: add each one with its value from wherever you keep
+it (password manager, environment, 1Password). An app that needs them will not
+boot on its first deployment, so consider
+[importing without starting](#import-without-starting-the-app), adding them, and
+then deploying.
 
 **Accessories are never copied automatically.** Their passwords are Kamal
 secrets too, so Temps cannot authenticate to them. The plan gives you the dump
@@ -251,8 +298,9 @@ The plan lists these per source, but in general:
 
 - **Volume contents.** Only databases have a dump/restore path. Files on disk in
   a non-database container must be copied manually.
-- **Secrets stored outside the platform** — Kamal's `.kamal/secrets`, and any
-  variable your old platform marked write-only.
+- **Secret values the import cannot or does not read** — Kamal's
+  `.kamal/secrets`, Kubernetes Secrets (neither gets a variable in Temps; the
+  plan lists the names), and any variable your old platform marked write-only.
 - **Replica counts and placement rules.** Temps deploys one container per
   environment. If you were running a role across several hosts, the plan warns
   you; use Temps worker nodes for horizontal scale.
@@ -265,7 +313,7 @@ The plan lists these per source, but in general:
 1. Open the app on its Temps preview domain and exercise a real path — a login,
    a checkout, something that touches the database.
 2. Check the row counts in the migrated database against the source.
-3. Confirm every secret placeholder has a value.
+3. Confirm every secret the plan listed as not copied exists and has a value.
 4. Do the [worker and data cutover](#cut-over-workers-and-data) if it applies.
 5. Only then move DNS, and keep the old platform's data and backups for a few
    days as a fallback.
@@ -279,8 +327,9 @@ as the import. If any of this applies, do it before you move DNS:
 
 1. **Test Temps with production integrations off.** Use test credentials, or
    leave bot tokens, queue URLs and schedules unset. If the app consumes work on
-   its own, run the import after the old copy is stopped, because the import
-   starts it with the real values.
+   its own, [import it without starting it](#import-without-starting-the-app) and
+   set those values before its first deployment: a normal import starts it with
+   the real ones.
 2. **Stop the source from writing.** Use maintenance or read-only mode, or stop
    the app. Turn off consumers and schedules and let running jobs finish.
 3. **Make the final export** and restore it over the import's copy. Use

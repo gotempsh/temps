@@ -9,23 +9,25 @@ use tracing::{debug, info, warn};
 
 use temps_import_types::sanitize_slug;
 use temps_import_types::{
-    CredentialValidation, DataImplication, DataImplicationSeverity, DomainAction, DomainPlan,
-    DomainSnapshot, ImportContext, ImportCredentials, ImportError, ImportOutcome, ImportPlan,
-    ImportResult, ImportSelector, ImportServiceProvider, ImportSource, ImporterCapabilities,
-    ManualAction, ManualActionTiming, NetworkInfo, NetworkMode, ProjectSnapshot, ResourceInfo,
-    RestartPolicy, ServiceAction, ServicePlan, ServiceSnapshot, SnapshotServiceType, StepResult,
-    UnsupportedFeature, VolumeMount as SnapshotVolumeMount, VolumeType, WorkloadDescriptor,
-    WorkloadId, WorkloadImporter, WorkloadSnapshot, WorkloadStatus, WorkloadType,
+    split_domain_routes, CredentialValidation, DataImplication, DataImplicationSeverity,
+    DomainAction, DomainPlan, DomainSnapshot, ExcludedDomain, ImportContext, ImportCredentials,
+    ImportError, ImportOutcome, ImportPlan, ImportResult, ImportSelector, ImportServiceProvider,
+    ImportSource, ImporterCapabilities, ManualAction, ManualActionTiming, NetworkInfo, NetworkMode,
+    ProjectSnapshot, ResourceInfo, RestartPolicy, ServiceAction, ServicePlan, ServiceSnapshot,
+    SiblingWorkload, SnapshotServiceType, StepResult, UnsupportedFeature,
+    VolumeMount as SnapshotVolumeMount, VolumeType, WorkloadDescriptor, WorkloadId,
+    WorkloadImporter, WorkloadSnapshot, WorkloadStatus, WorkloadType,
 };
 
 use crate::client::KubeClient;
 use crate::cluster::{observe_cluster, ClusterObservation, CLUSTER_OBSERVATION_KEY};
 use crate::cost::compute_cost_analysis;
 use crate::error::KubernetesImportError;
+use crate::ingress::{ingress_routes, SelectableWorkload};
 use crate::kubeconfig::{resolve_kubeconfig, ResolvedKubeconfig};
 use crate::model::{
     bytes_to_mb, parse_cpu_millis, parse_memory_bytes, ConfigMap, Container, CronJob, Deployment,
-    HorizontalPodAutoscaler, Ingress, PodTemplateSpec, Secret, StatefulSet,
+    HorizontalPodAutoscaler, Ingress, PodTemplateSpec, Secret, Service, StatefulSet,
 };
 use crate::validation::KubernetesValidationRules;
 
@@ -49,6 +51,9 @@ const SIDECAR_CONTAINERS: &[&str] = &[
 
 /// Cap on additional workloads described per project snapshot
 const MAX_ADDITIONAL_WORKLOADS: usize = 10;
+
+/// Project snapshot metadata: IDs of siblings past that cap or unreadable
+const UNDESCRIBED_SIBLINGS_KEY: &str = "undescribed_siblings";
 
 // ---------------------------------------------------------------------------
 // Workload reference: "<namespace>/<kind>/<name>"
@@ -1025,15 +1030,24 @@ impl WorkloadImporter for KubernetesImporter {
         }
 
         let mut additional_workloads = Vec::new();
-        let truncated_siblings = sibling_refs.len().saturating_sub(MAX_ADDITIONAL_WORKLOADS);
-        for sibling in sibling_refs.into_iter().take(MAX_ADDITIONAL_WORKLOADS) {
+        // Siblings past the cap, or that could not be read, are still named in
+        // the plan: they are just as much not imported.
+        let mut undescribed_siblings: Vec<String> = Vec::new();
+        for (index, sibling) in sibling_refs.into_iter().enumerate() {
+            if index >= MAX_ADDITIONAL_WORKLOADS {
+                undescribed_siblings.push(sibling.id().to_string());
+                continue;
+            }
             match self.describe_internal(&client, &sibling).await {
                 Ok(snapshot) => additional_workloads.push(snapshot),
-                Err(e) => warn!(
-                    "Failed to describe sibling workload {}: {}",
-                    sibling.id(),
-                    e
-                ),
+                Err(e) => {
+                    warn!(
+                        "Failed to describe sibling workload {}: {}",
+                        sibling.id(),
+                        e
+                    );
+                    undescribed_siblings.push(sibling.id().to_string());
+                }
             }
         }
 
@@ -1048,25 +1062,27 @@ impl WorkloadImporter for KubernetesImporter {
                 debug!("Could not list ingresses in {}: {}", namespace, e);
                 vec![]
             });
-        let mut domains: Vec<DomainSnapshot> = Vec::new();
-        let mut seen_hosts = BTreeSet::new();
-        for ingress in &ingresses {
-            let Some(spec) = &ingress.spec else { continue };
-            for rule in &spec.rules {
-                let Some(host) = &rule.host else { continue };
-                if !seen_hosts.insert(host.clone()) {
-                    continue;
+        // Ingresses are namespace-wide. Only the hosts whose backend Service
+        // selects the imported workload's pods are its domains.
+        let namespace_services: Option<Vec<Service>> = if ingresses.is_empty() {
+            Some(vec![])
+        } else {
+            match client
+                .list(&format!("/api/v1/namespaces/{}/services", namespace))
+                .await
+            {
+                Ok(list) => Some(list),
+                Err(e) => {
+                    warn!("Could not list services in {}: {}", namespace, e);
+                    None
                 }
-                domains.push(DomainSnapshot {
-                    domain: host.clone(),
-                    is_apex: host.matches('.').count() <= 1,
-                    redirect_to: None,
-                    redirect_status_code: None,
-                    environment: Some("production".to_string()),
-                    verified: true,
-                });
             }
-        }
+        };
+        let (domains, excluded_domains) = namespace_domains(
+            &ingresses,
+            namespace_services.as_deref(),
+            &selectable_workloads(&workload_ref, &deployments, &statefulsets, &cronjobs),
+        );
 
         // -- HPAs (unsupported-feature reporting) ---------------------------
         let hpas: Vec<HorizontalPodAutoscaler> = client
@@ -1106,7 +1122,7 @@ impl WorkloadImporter for KubernetesImporter {
         let mut source_metadata = serde_json::json!({
             "namespace": namespace,
             "hpas": hpa_summaries,
-            "truncated_siblings": truncated_siblings,
+            UNDESCRIBED_SIBLINGS_KEY: undescribed_siblings,
         });
         if let Some(observation) = &observation {
             source_metadata[CLUSTER_OBSERVATION_KEY] =
@@ -1120,6 +1136,7 @@ impl WorkloadImporter for KubernetesImporter {
             additional_workloads,
             services,
             domains,
+            excluded_domains,
             git_info: None,
             detected_framework: None,
             source_metadata,
@@ -1152,9 +1169,22 @@ impl WorkloadImporter for KubernetesImporter {
             })
             .unwrap_or_default();
 
+        let undescribed_siblings: Vec<String> = snapshot
+            .source_metadata
+            .get(UNDESCRIBED_SIBLINGS_KEY)
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default();
+
         let extras = PlanExtras {
+            undescribed_siblings,
             services: snapshot.services.clone(),
             domains: snapshot.domains.clone(),
+            excluded_domains: snapshot.excluded_domains.clone(),
             additional_workloads: snapshot.additional_workloads.clone(),
             observation,
             hpas,
@@ -1166,6 +1196,11 @@ impl WorkloadImporter for KubernetesImporter {
             &source_id,
             extras,
         )
+    }
+
+    fn copies_secret_values(&self) -> bool {
+        // Never read out of the cluster.
+        false
     }
 
     fn validation_rules(&self) -> Vec<Box<dyn temps_import_types::ImportValidationRule>> {
@@ -1208,11 +1243,81 @@ impl KubernetesImportError {
 // Plan generation
 // ---------------------------------------------------------------------------
 
+/// Every workload of the namespace with its pod labels, marking the picked one.
+fn selectable_workloads(
+    picked: &WorkloadRef,
+    deployments: &[Deployment],
+    statefulsets: &[StatefulSet],
+    cronjobs: &[CronJob],
+) -> Vec<SelectableWorkload> {
+    let selectable =
+        |kind: WorkloadKind, name: &str, template: Option<&PodTemplateSpec>| SelectableWorkload {
+            name: name.to_string(),
+            pod_labels: template
+                .and_then(|template| template.metadata.as_ref())
+                .map(|metadata| metadata.labels.clone())
+                .unwrap_or_default(),
+            picked: kind == picked.kind && name == picked.name,
+        };
+    let mut workloads: Vec<SelectableWorkload> = Vec::new();
+    workloads.extend(deployments.iter().map(|deployment| {
+        selectable(
+            WorkloadKind::Deployment,
+            &deployment.metadata.name,
+            deployment.spec.as_ref().map(|spec| &spec.template),
+        )
+    }));
+    workloads.extend(statefulsets.iter().map(|statefulset| {
+        selectable(
+            WorkloadKind::StatefulSet,
+            &statefulset.metadata.name,
+            statefulset.spec.as_ref().map(|spec| &spec.template),
+        )
+    }));
+    workloads.extend(cronjobs.iter().map(|cronjob| {
+        selectable(
+            WorkloadKind::CronJob,
+            &cronjob.metadata.name,
+            cronjob
+                .spec
+                .as_ref()
+                .and_then(|spec| spec.job_template.spec.as_ref())
+                .map(|job| &job.template),
+        )
+    }));
+    workloads
+}
+
+/// Ingress hosts that are domains of the picked workload, and the ones that
+/// are not.
+fn namespace_domains(
+    ingresses: &[Ingress],
+    services: Option<&[Service]>,
+    workloads: &[SelectableWorkload],
+) -> (Vec<DomainSnapshot>, Vec<ExcludedDomain>) {
+    let (hosts, excluded) = split_domain_routes(&ingress_routes(ingresses, services, workloads));
+    let domains = hosts
+        .into_iter()
+        .map(|host| DomainSnapshot {
+            is_apex: host.matches('.').count() <= 1,
+            domain: host,
+            redirect_to: None,
+            redirect_status_code: None,
+            environment: Some("production".to_string()),
+            verified: true,
+        })
+        .collect();
+    (domains, excluded)
+}
+
 /// Project-level inputs beyond the primary workload
 #[derive(Debug, Default)]
 struct PlanExtras {
     services: Vec<ServiceSnapshot>,
     domains: Vec<DomainSnapshot>,
+    excluded_domains: Vec<ExcludedDomain>,
+    /// IDs of siblings found but not described
+    undescribed_siblings: Vec<String>,
     additional_workloads: Vec<WorkloadSnapshot>,
     observation: Option<ClusterObservation>,
     hpas: Vec<String>,
@@ -1343,6 +1448,7 @@ impl KubernetesImporter {
             .collect();
         let env_var_count = env_vars.len();
         let secret_count = env_vars.iter().filter(|e| e.is_secret).count();
+        let copied_count = env_var_count - secret_count;
 
         let mut ports: Vec<PortMapping> = snapshot
             .ports
@@ -1534,10 +1640,10 @@ impl KubernetesImporter {
             temps_import_types::MigrationStep {
                 order: 2,
                 id: "set-env-vars".to_string(),
-                title: format!("Set {} environment variables", env_var_count),
+                title: format!("Set {} environment variables", copied_count),
                 description: format!(
-                    "Copies {} environment variables resolved from the pod spec, ConfigMaps, and Secret key names. {} secret value(s) are NOT read from the cluster — re-enter them in temps.",
-                    env_var_count, secret_count
+                    "Copies {} environment variables resolved from the pod spec and ConfigMaps. {} secret value(s) are NOT read from the cluster and their variables are not created — add them in temps.",
+                    copied_count, secret_count
                 ),
                 resource_type: temps_import_types::StepResourceType::EnvironmentVariable,
                 risk: temps_import_types::RiskLevel::Low,
@@ -1554,19 +1660,17 @@ impl KubernetesImporter {
             temps_import_types::MigrationStep {
                 order: 3,
                 id: "create-deployment".to_string(),
-                title: format!("Record deployment from image '{}'", deployment.image),
-                description: "Records a deployment entry pointing at the existing image. No container is started — trigger a deploy in temps afterwards to pull the image and start it behind the proxy.".to_string(),
+                title: format!("Start the application from image '{}'", deployment.image),
+                description: "Starts one container from the image behind the temps proxy, or builds the repository if one is linked to the project. Secret values are not copied, so it starts without them.".to_string(),
                 resource_type: temps_import_types::StepResourceType::Deployment,
-                risk: temps_import_types::RiskLevel::None,
+                risk: temps_import_types::RiskLevel::Medium,
                 data_implications: vec![],
-                pre_conditions: vec![],
-                post_conditions: vec![
-                    "Trigger a deployment in temps to start the container".to_string()
-                ],
+                pre_conditions: vec!["The temps host can pull the image".to_string()],
+                post_conditions: vec!["Application responds on its temps domain".to_string()],
                 skippable: false,
                 skipped: false,
                 reversible: true,
-                estimated_duration: Some("< 1 second".to_string()),
+                estimated_duration: Some("image pull: seconds to minutes".to_string()),
             },
         ];
 
@@ -1622,23 +1726,17 @@ impl KubernetesImporter {
 
         // -- Summary ---------------------------------------------------------
         let mut critical_warnings = Vec::new();
-        let mut manual_actions = vec![ManualAction {
-            timing: ManualActionTiming::AfterMigration,
-            description: "Trigger the first deployment in temps to actually start the container"
-                .to_string(),
-            reason: "The import records configuration only — the image is pulled on first deploy"
-                .to_string(),
-        }];
+        let mut manual_actions: Vec<ManualAction> = Vec::new();
         let mut unsupported_features = Vec::new();
 
         if secret_count > 0 {
             manual_actions.push(ManualAction {
                 timing: ManualActionTiming::AfterMigration,
                 description: format!(
-                    "Re-enter {} secret environment value(s) in temps",
+                    "Add {} secret environment variable(s) in temps",
                     secret_count
                 ),
-                reason: "Secret values are never read out of the cluster by the importer"
+                reason: "Secret values are never read out of the cluster by the importer, so their variables are not created"
                     .to_string(),
             });
         }
@@ -1670,16 +1768,6 @@ impl KubernetesImporter {
                     domain_plans.len()
                 ),
                 reason: "DNS is controlled outside both platforms".to_string(),
-            });
-        }
-        for workload in &extras.additional_workloads {
-            manual_actions.push(ManualAction {
-                timing: ManualActionTiming::AfterMigration,
-                description: format!(
-                    "Import sibling workload '{}' as its own temps project",
-                    workload.id
-                ),
-                reason: "temps deploys one primary container per project".to_string(),
             });
         }
         for hpa in &extras.hpas {
@@ -1740,8 +1828,8 @@ impl KubernetesImporter {
             resource_counts: temps_import_types::ResourceCounts {
                 projects: 1,
                 environments: 1,
-                deployments: 1 + additional_deployments.len(),
-                environment_variables: env_var_count,
+                deployments: 1,
+                environment_variables: copied_count,
                 services: service_plans.len(),
                 domains: domain_plans.len(),
             },
@@ -1750,10 +1838,7 @@ impl KubernetesImporter {
             unsupported_features,
         };
 
-        let complexity_score = service_plans.len()
-            + domain_plans.len()
-            + additional_deployments.len()
-            + deployment.volumes.len();
+        let complexity_score = service_plans.len() + domain_plans.len() + deployment.volumes.len();
         let metadata = PlanMetadata {
             generated_at: chrono::Utc::now(),
             generator_version: self.version.clone(),
@@ -1779,7 +1864,7 @@ impl KubernetesImporter {
             },
         };
 
-        Ok(ImportPlan {
+        let mut plan = ImportPlan {
             version: "1.0".to_string(),
             source: "kubernetes".to_string(),
             source_id: source_id.to_string(),
@@ -1789,11 +1874,30 @@ impl KubernetesImporter {
             services: service_plans,
             domains: domain_plans,
             additional_deployments,
+            not_imported: vec![],
+            excluded_domains: vec![],
+            start_notice: None,
             steps,
             summary,
             metadata,
             cost_analysis,
-        })
+        };
+        let described = extras.additional_workloads.iter().map(|workload| {
+            SiblingWorkload::import_again(
+                workload
+                    .name
+                    .clone()
+                    .unwrap_or_else(|| workload.id.as_str().to_string()),
+                workload.id.as_str(),
+            )
+        });
+        let undescribed = extras.undescribed_siblings.iter().map(|id| {
+            let name = id.rsplit('/').next().unwrap_or(id.as_str());
+            SiblingWorkload::import_again(name, id.as_str())
+        });
+        plan.leave_out_workloads(described.chain(undescribed));
+        plan.leave_out_domains(extras.excluded_domains);
+        Ok(plan)
     }
 }
 
@@ -1801,26 +1905,8 @@ impl KubernetesImporter {
 // Execution (mirrors the Docker importer's record-only execution)
 // ---------------------------------------------------------------------------
 
-async fn execute_plan(
-    _importer: &KubernetesImporter,
-    context: ImportContext,
-    plan: ImportPlan,
-    services: &dyn ImportServiceProvider,
-) -> ImportResult<ImportOutcome> {
-    use sea_orm::{ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, QueryFilter};
-    use std::time::Instant;
-    use temps_entities::{
-        deployment_containers, deployments, environments, prelude::DeploymentMetadata,
-        project_deployment_counters, projects,
-    };
-
-    let start_time = Instant::now();
-    info!(
-        "Executing Kubernetes import for session: {} (dry_run: {})",
-        context.session_id, context.dry_run
-    );
-
-    // Manual steps reported honestly in the outcome
+/// Steps the importer does not perform itself, reported in the outcome.
+fn manual_steps(plan: &ImportPlan) -> (Vec<StepResult>, Vec<String>) {
     let mut step_results: Vec<StepResult> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
     for service_plan in plan
@@ -1863,6 +1949,30 @@ async fn execute_plan(
             duration_seconds: 0.0,
         });
     }
+
+    (step_results, warnings)
+}
+
+async fn execute_plan(
+    _importer: &KubernetesImporter,
+    context: ImportContext,
+    plan: ImportPlan,
+    services: &dyn ImportServiceProvider,
+) -> ImportResult<ImportOutcome> {
+    use sea_orm::{ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, QueryFilter};
+    use std::time::Instant;
+    use temps_entities::{
+        deployment_containers, deployments, environments, prelude::DeploymentMetadata,
+        project_deployment_counters, projects,
+    };
+
+    let start_time = Instant::now();
+    info!(
+        "Executing Kubernetes import for session: {} (dry_run: {})",
+        context.session_id, context.dry_run
+    );
+
+    let (step_results, mut warnings) = manual_steps(&plan);
 
     if context.dry_run {
         info!(
@@ -1923,7 +2033,7 @@ async fn execute_plan(
                 })
                 .collect(),
         ),
-        automatic_deploy: true,
+        automatic_deploy: context.start_application,
         storage_service_ids: vec![],
         storage_service_env_aliases: Default::default(),
         storage_service_claim_ids: vec![],
@@ -1946,7 +2056,7 @@ async fn execute_plan(
     };
 
     let project = project_service
-        .create_project(create_project_request)
+        .create_imported_project(create_project_request, context.start_application)
         .await
         .map_err(|e| ImportError::ExecutionFailed(format!("Failed to create project: {}", e)))?;
 
@@ -1978,6 +2088,20 @@ async fn execute_plan(
         resource_id: environment.id,
         resource_name: environment.name.clone(),
     });
+
+    // Importing without starting ends here: there is no deployment to record,
+    // and a placeholder row would show up as one that is about to run.
+    if !context.start_application {
+        return Ok(ImportOutcome::not_started(
+            &context,
+            project.id,
+            environment.id,
+            warnings,
+            created_resources,
+            step_results,
+            start_time.elapsed().as_secs_f64(),
+        ));
+    }
 
     let deployment_slug =
         project_deployment_counters::allocate_deployment_slug(db, project.id, &project.slug)
@@ -2186,7 +2310,7 @@ mod tests {
         let mut source_metadata = serde_json::json!({
             "namespace": "shop",
             "hpas": ["storefront → Deployment/storefront (1..3 replicas)"],
-            "truncated_siblings": 0,
+            UNDESCRIBED_SIBLINGS_KEY: ["shop/cronjob/nightly-report"],
         });
         source_metadata[CLUSTER_OBSERVATION_KEY] = serde_json::to_value(observation()).unwrap();
         ProjectSnapshot {
@@ -2213,6 +2337,7 @@ mod tests {
                 environment: Some("production".to_string()),
                 verified: true,
             }],
+            excluded_domains: vec![],
             git_info: None,
             detected_framework: None,
             source_metadata,
@@ -2265,6 +2390,8 @@ mod tests {
         assert_eq!(plan.services.len(), 1);
         assert_eq!(plan.domains.len(), 1);
         assert_eq!(plan.additional_deployments.len(), 1);
+        // Only the picked workload is deployed, so only it is counted.
+        assert_eq!(plan.summary.resource_counts.deployments, 1);
 
         // Steps: project, env vars, deployment, 1 service, 1 domain
         assert_eq!(plan.steps.len(), 5);
@@ -2309,6 +2436,128 @@ mod tests {
             plan.summary.overall_risk,
             temps_import_types::RiskLevel::High
         );
+    }
+
+    #[test]
+    fn siblings_are_listed_as_not_imported_even_when_they_were_not_described() {
+        let importer = KubernetesImporter::new();
+        let plan = importer.generate_project_plan(project_snapshot()).unwrap();
+
+        let not_imported: Vec<(&str, Option<&str>)> = plan
+            .not_imported
+            .iter()
+            .map(|w| (w.name.as_str(), w.workload_id.as_deref()))
+            .collect();
+        assert_eq!(
+            not_imported,
+            vec![
+                ("api", Some("shop/deployment/api")),
+                ("nightly-report", Some("shop/cronjob/nightly-report")),
+            ]
+        );
+        for workload in &plan.not_imported {
+            assert!(workload.how_to_move.contains("Run the import again"));
+            assert!(
+                plan.summary.manual_actions_required.iter().any(|action| {
+                    action
+                        .description
+                        .contains(&format!("Import sibling workload '{}'", workload.name))
+                        && action.description.contains("NOT imported")
+                }),
+                "no manual action for {}",
+                workload.name
+            );
+        }
+    }
+
+    #[test]
+    fn the_plan_does_not_claim_secrets_are_copied_or_that_nothing_starts() {
+        let importer = KubernetesImporter::new();
+        let mut plan = importer.generate_project_plan(project_snapshot()).unwrap();
+        let secrets = plan
+            .deployment
+            .env_vars
+            .iter()
+            .filter(|variable| variable.is_secret)
+            .count();
+        assert!(secrets > 0);
+        assert_eq!(
+            plan.summary.resource_counts.environment_variables,
+            plan.deployment.env_vars.len() - secrets
+        );
+        let text = serde_json::to_string(&plan).unwrap();
+        assert!(!text.contains("No container is started"));
+        assert!(!text.contains("Trigger the first deployment"));
+
+        plan.announce_start(importer.copies_secret_values());
+        let notice = plan.start_notice.unwrap();
+        assert!(notice.contains(&format!("{secrets} secret value(s) are NOT copied")));
+    }
+
+    #[test]
+    fn ingress_hosts_of_other_workloads_are_not_domains_of_the_picked_one() {
+        let deployment = |name: &str| -> Deployment {
+            serde_json::from_value(serde_json::json!({
+                // Labels on the Deployment itself do not matter to a Service.
+                "metadata": { "name": name, "labels": { "app": "storefront" } },
+                "spec": {
+                    "replicas": 1,
+                    "selector": { "matchLabels": { "app": name } },
+                    "template": {
+                        "metadata": { "labels": { "app": name } },
+                        "spec": { "containers": [{ "name": "main", "image": "nginx:1" }] }
+                    }
+                }
+            }))
+            .unwrap()
+        };
+        let service = |name: &str| -> Service {
+            serde_json::from_value(serde_json::json!({
+                "metadata": { "name": name },
+                "spec": { "selector": { "app": name }, "ports": [{ "port": 80 }] }
+            }))
+            .unwrap()
+        };
+        let ingress: Ingress = serde_json::from_value(serde_json::json!({
+            "metadata": { "name": "main" },
+            "spec": { "rules": [
+                { "host": "shop.example.com", "http": { "paths": [{
+                    "path": "/", "pathType": "Prefix",
+                    "backend": { "service": { "name": "storefront", "port": { "number": 80 } } } }] } },
+                { "host": "api.example.com", "http": { "paths": [{
+                    "path": "/", "pathType": "Prefix",
+                    "backend": { "service": { "name": "api", "port": { "number": 80 } } } }] } },
+            ] }
+        }))
+        .unwrap();
+
+        let picked = WorkloadRef::parse(&WorkloadId::new("shop/deployment/storefront")).unwrap();
+        let workloads = selectable_workloads(
+            &picked,
+            &[deployment("storefront"), deployment("api")],
+            &[],
+            &[],
+        );
+        let (domains, excluded) = namespace_domains(
+            &[ingress],
+            Some(&[service("storefront"), service("api")]),
+            &workloads,
+        );
+        assert_eq!(domains.len(), 1);
+        assert_eq!(domains[0].domain, "shop.example.com");
+        assert_eq!(excluded.len(), 1);
+        assert_eq!(excluded[0].domain, "api.example.com");
+        assert_eq!(excluded[0].belongs_to.as_deref(), Some("api"));
+
+        // And the plan reports it.
+        let mut snapshot = project_snapshot();
+        snapshot.domains = domains;
+        snapshot.excluded_domains = excluded;
+        let plan = KubernetesImporter::new()
+            .generate_project_plan(snapshot)
+            .unwrap();
+        assert_eq!(plan.summary.resource_counts.domains, 1);
+        assert_eq!(plan.excluded_domains.len(), 1);
     }
 
     #[test]
@@ -2428,6 +2677,7 @@ mod tests {
             session_id: "test-session".to_string(),
             user_id: 1,
             dry_run: true,
+            start_application: true,
             project_name: "storefront".to_string(),
             preset: "docker".to_string(),
             directory: ".".to_string(),

@@ -85,6 +85,20 @@ impl KamalRole {
         }
     }
 
+    /// Hosts of the role's own `proxy:` block, which replace the top-level
+    /// ones for this role. `None` when the role declares none.
+    pub fn proxy_hosts(&self) -> Option<Vec<String>> {
+        let KamalRole::Detailed(detail) = self else {
+            return None;
+        };
+        let proxy = detail.proxy.as_ref()?;
+        let mut hosts = split_hosts(proxy.get("host").and_then(|v| v.as_str()).unwrap_or(""));
+        if let Some(list) = proxy.get("hosts").and_then(|v| v.as_sequence()) {
+            hosts.extend(list.iter().filter_map(|v| v.as_str()).flat_map(split_hosts));
+        }
+        (!hosts.is_empty()).then_some(hosts)
+    }
+
     /// Kamal's own rule: the `web` role is web-facing by default; other roles
     /// are only web-facing if they explicitly enable the proxy.
     pub fn is_web_facing(&self, role_name: &str) -> bool {
@@ -115,14 +129,16 @@ pub struct KamalProxy {
 impl KamalProxy {
     /// Hosts declared on the proxy (Kamal accepts a comma-separated list)
     pub fn hosts(&self) -> Vec<String> {
-        self.host
-            .as_deref()
-            .unwrap_or("")
-            .split(',')
-            .map(|h| h.trim().to_string())
-            .filter(|h| !h.is_empty())
-            .collect()
+        split_hosts(self.host.as_deref().unwrap_or(""))
     }
+}
+
+fn split_hosts(hosts: &str) -> Vec<String> {
+    hosts
+        .split(',')
+        .map(|h| h.trim().to_string())
+        .filter(|h| !h.is_empty())
+        .collect()
 }
 
 #[derive(Debug, Clone, Deserialize)]

@@ -29,6 +29,7 @@
 pub mod cost;
 pub mod error;
 pub mod importer;
+pub mod left_out;
 pub mod plan;
 pub mod slug;
 pub mod snapshot;
@@ -48,6 +49,12 @@ pub use importer::{
     CreatedResource, CredentialValidation, ImportContext, ImportCredentials, ImportOutcome,
     ImportSelector, ImportServiceProvider, ImportSource, ImporterCapabilities, StepResult,
     WorkloadImporter,
+};
+
+// What a plan leaves out
+pub use left_out::{
+    split_domain_routes, DomainRoute, ExcludedDomain, NotImportedWorkload, RouteTarget,
+    SiblingRoute, SiblingWorkload,
 };
 
 // Plan types

@@ -110,6 +110,32 @@ impl ProjectService {
             .await
     }
 
+    /// Create the project of a platform import.
+    ///
+    /// With `start` this is [`Self::create_project`]. Without it nothing is
+    /// deployed: the initial deployment is not queued, and automatic deploys
+    /// are off, so a later Git push does not start the application either
+    /// until someone turns them on or deploys it by hand.
+    pub async fn create_imported_project(
+        &self,
+        mut request: CreateProjectRequest,
+        start: bool,
+    ) -> Result<Project, ProjectError> {
+        if !start {
+            request.automatic_deploy = false;
+        }
+        self.create_project_with_identity(
+            request,
+            None,
+            &SlugClaimCaller::project_writer(),
+            !start,
+            None,
+            NewManagedServices::default(),
+        )
+        .await
+        .map(|(project, _)| project)
+    }
+
     /// Create a template-backed service project from an immutable resolved
     /// release. Generic project creation cannot supply this identity, so a
     /// caller cannot turn an arbitrary image project into a trusted service.

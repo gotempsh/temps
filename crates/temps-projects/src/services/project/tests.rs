@@ -780,6 +780,76 @@ async fn an_external_project_is_not_deployed_on_creation() {
     assert_eq!(external.hosting, temps_entities::types::Hosting::External);
 }
 
+fn imported_project_request(name: &str) -> CreateProjectRequest {
+    CreateProjectRequest {
+        cloudflare_enabled: None,
+        delivery_provider: None,
+        name: name.to_string(),
+        expected_slug: None,
+        repo_name: Some("shop".to_string()),
+        repo_owner: Some("acme".to_string()),
+        directory: "/".to_string(),
+        main_branch: "main".to_string(),
+        preset: Preset::Nixpacks.to_string(),
+        preset_config: None,
+        environment_variables: None,
+        git_url: None,
+        git_provider_connection_id: None,
+        automatic_deploy: true,
+        exposed_port: None,
+        cpu_request: None,
+        cpu_limit: None,
+        memory_request: None,
+        memory_limit: None,
+        is_public_repo: None,
+        storage_service_ids: vec![],
+        storage_service_env_aliases: Default::default(),
+        storage_service_claim_ids: vec![],
+        storage_service_claim_user_id: None,
+        source_type: temps_entities::source_type::SourceType::Git,
+        template_slug: None,
+        hosting: Default::default(),
+    }
+}
+
+/// An import that is not started queues no deployment and turns automatic
+/// deploys off; one that is started keeps doing both.
+#[tokio::test]
+async fn an_imported_project_is_deployed_only_when_it_is_started() {
+    let Ok(test_db) = TestDatabase::with_migrations().await else {
+        eprintln!("Test database unavailable, skipping");
+        return;
+    };
+    let db = test_db.db.clone();
+
+    for start in [false, true] {
+        let queue = Arc::new(MockJobQueue::new());
+        let service = create_test_services(db.clone(), queue.clone()).await;
+        let project = service
+            .create_imported_project(imported_project_request(&format!("Import {start}")), start)
+            .await
+            .unwrap();
+
+        let deploys = queue
+            .get_jobs()
+            .await
+            .into_iter()
+            .filter(|job| matches!(job, Job::GitPushEvent(_)))
+            .count();
+        assert_eq!(deploys, usize::from(start), "start: {start}");
+        let stored = projects::Entity::find_by_id(project.id)
+            .one(db.as_ref())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            stored.deployment_config.and_then(|c| c.automatic_deploy),
+            Some(start),
+            "start: {start}"
+        );
+    }
+}
+
 fn template_service_request(name: &str, slug: &str) -> CreateProjectRequest {
     CreateProjectRequest {
         cloudflare_enabled: None,
