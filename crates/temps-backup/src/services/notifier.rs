@@ -50,7 +50,7 @@ impl BackupNotificationAdapter {
     /// What `backup` backs up. `None` when it cannot be told: the alarm is then
     /// matched on its backup row alone.
     async fn scope_of(&self, backup: &temps_entities::backups::Model) -> Option<BackupScope> {
-        match children_services(self.db.as_ref(), vec![backup.id]).await {
+        match children_services(self.db.as_ref(), &[backup.id]).await {
             Ok(services) => BackupScope::of(backup, services.get(&backup.id).copied()),
             Err(e) => {
                 error!(

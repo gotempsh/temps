@@ -12,6 +12,7 @@ use temps_test_utils::TestDatabase;
 
 use super::*;
 use crate::execution::{BackupFailureContext, BackupFailureNotifier};
+use crate::services::backup::test_support::make_scope_test_service;
 use crate::services::BackupNotificationAdapter;
 
 struct NoNotifications;
@@ -148,9 +149,121 @@ fn a_backup_row_tells_what_it_holds() {
         target(r#"{"engine":"redis","service_id":8}"#, None),
         Some(BackupTarget::Service(8))
     );
-    // Neither is guessed to be the control plane.
-    assert_eq!(target(r#"{"engine":"redis"}"#, None), None);
-    assert_eq!(target("not json", None), None);
+    // Written before rows named their engine.
+    for legacy in [
+        r#"{"size_bytes":10}"#,
+        r#"{"service_id":null}"#,
+        r#"{"dump":{"engine":"redis","service_id":8}}"#,
+    ] {
+        assert_eq!(
+            target(legacy, None),
+            Some(BackupTarget::ControlPlane),
+            "{legacy}"
+        );
+    }
+    // None is guessed to be the control plane.
+    for unreadable in [
+        r#"{"engine":"redis"}"#,
+        r#"{"engine":7}"#,
+        r#"{"engine":"control_plane","service_id":"8"}"#,
+        r#"{"service_id":8.5}"#,
+        r#"{"service_id":4294967296}"#,
+        r#"["engine","control_plane"]"#,
+        r#""control_plane""#,
+        r#"{"engine":"control_plane""#,
+        "not json",
+        "null",
+        "",
+    ] {
+        assert_eq!(target(unreadable, None), None, "{unreadable}");
+    }
+}
+
+/// Half a scope is a wider one: an unreadable schedule must not turn a
+/// scheduled failure into an ad-hoc one, nor a service into the control plane.
+#[test]
+fn an_unreadable_recorded_scope_falls_back_to_the_backup() {
+    let mut complete = json!({"backup_id": 5});
+    BackupScope {
+        target: BackupTarget::Service(9),
+        schedule_id: Some(3),
+        s3_source_id: 4,
+        started_at: hours_ago(1),
+    }
+    .record_in(&mut complete);
+    assert!(BackupScope::recorded_in(&complete).is_some());
+
+    let backups = HashMap::from([(5, backup_row(5, CONTROL_PLANE))]);
+    let of_the_row = BackupScope::of(&backups[&5], None).map(Failure::Of);
+    let services = HashMap::new();
+    let mut unreadable = Vec::new();
+    for key in ["service_id", "schedule_id", "s3_source_id"] {
+        let mut missing = complete.clone();
+        missing.as_object_mut().expect("object").remove(key);
+        unreadable.push((key, missing));
+        for invalid in [
+            json!("9"),
+            json!(1.5),
+            json!(4_294_967_296_i64),
+            json!({}),
+            json!(true),
+        ] {
+            let mut changed = complete.clone();
+            changed[key] = invalid;
+            unreadable.push((key, changed));
+        }
+    }
+    let mut no_source = complete.clone();
+    no_source["s3_source_id"] = JsonValue::Null;
+    unreadable.push(("s3_source_id", no_source));
+
+    for (key, mut metadata) in unreadable {
+        assert_eq!(
+            BackupScope::recorded_in(&metadata),
+            None,
+            "{key}: {metadata}"
+        );
+        assert_eq!(
+            Some(failure_of(
+                &alarm_with(metadata.clone()),
+                &backups,
+                &services
+            )),
+            of_the_row,
+            "{key}: {metadata}"
+        );
+        // Without the row either, it says more than its backup being gone.
+        metadata["backup_id"] = json!(99);
+        assert_eq!(
+            failure_of(&alarm_with(metadata.clone()), &backups, &services),
+            Failure::Unknown,
+            "{key}: {metadata}"
+        );
+    }
+}
+
+#[test]
+fn a_row_belongs_to_the_schedule_it_was_run_for() {
+    let schedule = |schedule_id, metadata: &str| {
+        let mut row = backup_row(5, metadata);
+        row.schedule_id = schedule_id;
+        BackupScope::of(&row, Some(9))
+            .expect("has a child")
+            .schedule_id
+    };
+    assert_eq!(schedule(None, r#"{"on_behalf_of_schedule_id":3}"#), Some(3));
+    assert_eq!(
+        schedule(Some(4), r#"{"on_behalf_of_schedule_id":3}"#),
+        Some(4)
+    );
+    for none in [
+        r#"{"on_behalf_of_schedule_id":null}"#,
+        r#"{"on_behalf_of_schedule_id":"3"}"#,
+        r#"{"run":{"on_behalf_of_schedule_id":3}}"#,
+        "not json",
+    ] {
+        assert_eq!(schedule(None, none), None, "{none}");
+    }
 }
 
 #[test]
@@ -195,13 +308,27 @@ fn recovered(successes: &[(Option<i32>, i32, Option<i32>, i64)]) -> Recoveries {
         s3_sources: HashSet::from([100, 101]),
         ..Default::default()
     };
+    use BackupTarget::{ControlPlane, Service};
+    let origins = [
+        Origin::Schedule(1),
+        Origin::Schedule(2),
+        Origin::S3Source(100),
+        Origin::S3Source(101),
+    ];
     for &(schedule_id, s3_source_id, service_id, started_hours_ago) in successes {
-        recoveries.add(LatestSuccess {
+        let candidate = Candidate {
+            lookup: 0,
             schedule_id,
             s3_source_id,
-            service_id,
+            metadata: CONTROL_PLANE.to_string(),
             started_at: hours_ago(started_hours_ago),
-        });
+            service_id,
+        };
+        for origin in origins {
+            for target in [ControlPlane, Service(10), Service(11)] {
+                recoveries.add((origin, target), &candidate);
+            }
+        }
     }
     recoveries
 }
@@ -420,8 +547,20 @@ impl Fixture {
             Some(id) => json!({"engine": "postgres_walg", "service_id": id}).to_string(),
             None => CONTROL_PLANE.to_string(),
         };
+        self.child_backup(schedule_id, service_id, &metadata, state, started_hours_ago)
+            .await
+    }
+
+    async fn child_backup(
+        &self,
+        schedule_id: Option<i32>,
+        service_id: Option<i32>,
+        metadata: &str,
+        state: &str,
+        started_hours_ago: i64,
+    ) -> i32 {
         let id = self
-            .row(schedule_id, &metadata, state, started_hours_ago)
+            .row(schedule_id, metadata, state, started_hours_ago)
             .await;
         if let Some(service_id) = service_id {
             external_service_backups::ActiveModel {
@@ -634,11 +773,171 @@ async fn only_control_plane_rows_close_a_control_plane_failure() {
         assert!(f.sweep().await.is_empty(), "{not_control_plane}");
     }
 
-    // A row that is not JSON does not keep every other alarm open.
-    f.row(None, r#"{"engine":"control_plane""#, "failed", 5)
-        .await;
     f.row(None, r#"{"size_bytes":10}"#, "completed", 5).await;
     assert_eq!(f.sweep().await, vec![alarm]);
+}
+
+/// A completed row nobody can read is no success, and neither fails the sweep
+/// nor hides the success behind it.
+#[tokio::test]
+async fn a_malformed_completed_row_is_no_success() {
+    let Some(f) = fixture().await else {
+        return;
+    };
+    let (_, alarm) = f.failure(None, None, 10).await;
+    for malformed in [
+        r#"{"engine":"control_plane""#,
+        r#"["engine","control_plane"]"#,
+        "",
+        "not json",
+        r#"{"engine":["control_plane"]}"#,
+    ] {
+        f.row(None, malformed, "completed", 5).await;
+        assert!(f.sweep().await.is_empty(), "{malformed}");
+    }
+    f.row(None, CONTROL_PLANE, "completed", 6).await;
+    assert_eq!(f.sweep().await, vec![alarm]);
+}
+
+/// What is read is bounded by the open alarms, not by the history behind them.
+#[tokio::test]
+async fn only_successes_of_open_alarms_are_read() {
+    let Some(f) = fixture().await else {
+        return;
+    };
+    let nightly = Some(f.schedule);
+    for hours in 1..=30 {
+        f.backup(nightly, None, "completed", hours).await;
+        f.backup(None, Some(f.service_a), "completed", hours).await;
+    }
+    f.backup(nightly, Some(f.service_b), "completed", 1).await;
+
+    let scheduled = (Origin::Schedule(f.schedule), BackupTarget::ControlPlane);
+    let ad_hoc = (
+        Origin::S3Source(f.source),
+        BackupTarget::Service(f.service_b),
+    );
+    let rows = candidates(
+        f.db.as_ref(),
+        &[(scheduled, hours_ago(100)), (ad_hoc, hours_ago(100))],
+    )
+    .await
+    .expect("query");
+    let of = |lookup| rows.iter().filter(move |row| row.lookup == lookup);
+    assert_eq!(of(0).count(), CANDIDATES_PER_LOOKUP);
+    assert!(of(0).all(|row| row.schedule_id == nightly && row.service_id.is_none()));
+    assert_eq!(of(1).count(), 1);
+    assert!(of(1).all(|row| row.service_id == Some(f.service_b)));
+    assert_eq!(rows.len(), CANDIDATES_PER_LOOKUP + 1);
+}
+
+/// More alarms than one statement looks up at once.
+#[tokio::test]
+async fn more_failures_than_one_statement_holds_are_all_judged() {
+    let Some(f) = fixture().await else {
+        return;
+    };
+    let failure = |schedule_id| BackupScope {
+        target: BackupTarget::ControlPlane,
+        schedule_id: Some(schedule_id),
+        s3_source_id: f.source,
+        started_at: hours_ago(5),
+    };
+    f.backup(Some(f.schedule), None, "completed", 1).await;
+    let mut failures: Vec<BackupScope> = (0..1_100).map(|n| failure(1_000_000 + n)).collect();
+    failures.push(failure(f.schedule));
+    let recoveries = recoveries(f.db.as_ref(), &failures).await.expect("read");
+    assert_eq!(recoveries.schedules, HashSet::from([f.schedule]));
+    assert_eq!(recoveries.successes.len(), 1);
+    assert!(recoveries.ended(&failure(f.schedule)));
+}
+
+/// The service backups of a whole-instance run have no `schedule_id`, and must
+/// not get one: the schedule's retention would then delete them. They still
+/// recover the schedule's failure of that service.
+#[tokio::test]
+async fn a_row_run_on_behalf_of_a_schedule_recovers_it_outside_its_retention() {
+    let Some(f) = fixture().await else {
+        return;
+    };
+    let alarm = |schedule_id| {
+        let mut metadata = json!({"schedule_name": "External Service: orders-db"});
+        BackupScope {
+            target: BackupTarget::Service(f.service_a),
+            schedule_id,
+            s3_source_id: f.source,
+            started_at: hours_ago(30 * 24),
+        }
+        .record_in(&mut metadata);
+        f.alarm(metadata)
+    };
+    let scheduled = alarm(Some(f.schedule)).await;
+
+    // Ad hoc, and on behalf of another schedule whose id starts the same.
+    f.backup(None, Some(f.service_a), "completed", 20 * 24)
+        .await;
+    let on_behalf_of =
+        |schedule: String| format!(r#"{{"on_behalf_of_schedule_id":{schedule},"service_id":1}}"#);
+    f.child_backup(
+        None,
+        Some(f.service_a),
+        &on_behalf_of(format!("{}0", f.schedule)),
+        "completed",
+        20 * 24,
+    )
+    .await;
+    assert!(f.sweep().await.is_empty());
+
+    // Older than the schedule's retention of 7 days.
+    let recovered = f
+        .child_backup(
+            None,
+            Some(f.service_a),
+            &on_behalf_of(f.schedule.to_string()),
+            "completed",
+            20 * 24,
+        )
+        .await;
+    assert_eq!(f.sweep().await, vec![scheduled]);
+
+    let expired = f.backup(Some(f.schedule), None, "completed", 20 * 24).await;
+    let preview = make_scope_test_service(f.db.clone())
+        .preview_retention(Some(f.schedule))
+        .await
+        .expect("preview");
+    let uuid = |id| {
+        let db = f.db.clone();
+        async move {
+            backups::Entity::find_by_id(id)
+                .one(db.as_ref())
+                .await
+                .expect("query")
+                .expect("row")
+                .backup_id
+        }
+    };
+    assert_eq!(preview.candidate_backup_ids, vec![uuid(expired).await]);
+    assert_ne!(uuid(recovered).await, uuid(expired).await);
+}
+
+/// The oldest go first; the rest follow on later passes, and alarms that stay
+/// open do not use up the pass.
+#[tokio::test]
+async fn one_pass_closes_a_bounded_number_of_alarms_oldest_first() {
+    let Some(f) = fixture().await else {
+        return;
+    };
+    for _ in 0..MAX_CLOSED_PER_PASS {
+        f.alarm(json!({"schedule_id": -1})).await;
+    }
+    let mut ended = Vec::new();
+    for _ in 0..MAX_CLOSED_PER_PASS + 3 {
+        ended.push(f.alarm(json!({"backup_id": 987_654})).await);
+    }
+    let (first, rest) = ended.split_at(MAX_CLOSED_PER_PASS);
+    assert_eq!(f.sweep().await, first);
+    assert_eq!(f.sweep().await, rest);
+    assert!(f.sweep().await.is_empty());
 }
 
 #[tokio::test]

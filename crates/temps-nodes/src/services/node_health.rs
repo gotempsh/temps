@@ -14,6 +14,10 @@ use temps_monitoring::alarm_service::{AlarmService, AlarmType};
 
 use crate::services::node_service::node_is_unreachable;
 
+/// Most alarms one recovery pass closes. Each sends a notification, so a
+/// backlog (the first pass after an upgrade) is worked off over several.
+const MAX_CLOSED_PER_PASS: usize = 20;
+
 /// What an outage of a node raises, and what closes when it ends.
 const OUTAGE_ALARMS: [AlarmType; 2] = [AlarmType::NodeOffline, AlarmType::NodeFailover];
 
@@ -53,10 +57,10 @@ pub async fn notify_node_recovered(
 
 /// Close the open outage alarms of nodes that are back or were removed.
 ///
-/// Runs on every health tick, judging each open alarm against the node as it is
+/// Run by [`spawn_node_alarm_recovery`], judging each open alarm against the node as it is
 /// now, so an alarm whose [`notify_node_recovered`] was missed (a restart, a
 /// failed write, an alarm raised before that code existed) does not stay
-/// open for good. Whichever of the two closes an alarm sends its recovery
+/// open for good. Closes at most [`MAX_CLOSED_PER_PASS`], oldest first. Whichever of the two closes an alarm sends its recovery
 /// notification; the other finds it closed. Best-effort: failures are logged and
 /// the next tick retries.
 pub async fn close_recovered_node_alarms(
@@ -95,14 +99,18 @@ pub async fn close_recovered_node_alarms(
     };
 
     let now = Utc::now();
+    let mut budget = MAX_CLOSED_PER_PASS;
     for (alarm_type, alarms) in open {
-        let ended: Vec<alarms::Model> = alarms
+        let mut ended: Vec<alarms::Model> = alarms
             .into_iter()
             .filter(|alarm| {
                 alarm_node_id(alarm)
                     .is_some_and(|node_id| outage_ended(alarm, nodes.get(&node_id), now))
             })
             .collect();
+        ended.sort_by_key(|alarm| alarm.id);
+        ended.truncate(budget);
+        budget -= ended.len();
         if ended.is_empty() {
             continue;
         }
@@ -121,6 +129,25 @@ pub async fn close_recovered_node_alarms(
             ),
         }
     }
+}
+
+/// Run [`close_recovered_node_alarms`] every `every`, in a task of its own: a
+/// slow notification provider must not delay the health check's offline
+/// detection and failover. One pass at a time, and a pass that overruns the
+/// interval is followed by a full interval, not by the ticks it missed.
+pub fn spawn_node_alarm_recovery(
+    db: std::sync::Arc<DatabaseConnection>,
+    alarm_service: std::sync::Arc<AlarmService>,
+    every: std::time::Duration,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(every);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            interval.tick().await;
+            close_recovered_node_alarms(db.as_ref(), &alarm_service).await;
+        }
+    })
 }
 
 /// The node an outage alarm is about.
@@ -403,6 +430,106 @@ mod tests {
         .await;
         assert!(!sql.contains("FROM \\\"nodes\\\""), "{sql}");
         assert!(!sql.contains("UPDATE"), "{sql}");
+    }
+
+    #[tokio::test]
+    async fn one_pass_closes_a_bounded_number_of_alarms_oldest_first() {
+        let max = i32::try_from(MAX_CLOSED_PER_PASS).expect("fits");
+        let ids = |range: std::ops::RangeInclusive<i32>| range.collect::<Vec<_>>();
+        // Newest first as read; three more of the other type than the budget.
+        let offline = ids(1..=max - 3);
+        let failover = ids(100..=110);
+        let sql = swept(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([
+                    offline
+                        .iter()
+                        .rev()
+                        .map(|id| outage_alarm(*id, AlarmType::NodeOffline, 7, 600))
+                        .collect::<Vec<_>>(),
+                    failover
+                        .iter()
+                        .rev()
+                        .map(|id| outage_alarm(*id, AlarmType::NodeFailover, 7, 600))
+                        .collect(),
+                ])
+                .append_query_results([vec![node(7, "active", Some(10))]])
+                .append_query_results([closed_ids(&offline), closed_ids(&[100, 101, 102])]),
+        )
+        .await;
+        assert!(sql.contains("WHERE id IN (100, 101, 102) "), "{sql}");
+    }
+
+    /// Never answers, as a provider that hangs.
+    #[derive(Default)]
+    struct HangingNotifications {
+        sends: std::sync::atomic::AtomicU32,
+    }
+
+    #[async_trait::async_trait]
+    impl temps_core::notifications::NotificationService for HangingNotifications {
+        async fn send_notification(
+            &self,
+            _notification: temps_core::notifications::NotificationData,
+        ) -> Result<(), temps_core::notifications::NotificationError> {
+            self.sends.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::future::pending().await
+        }
+        async fn send_email(
+            &self,
+            _message: temps_core::notifications::EmailMessage,
+        ) -> Result<(), temps_core::notifications::NotificationError> {
+            Ok(())
+        }
+        async fn is_configured(
+            &self,
+        ) -> Result<bool, temps_core::notifications::NotificationError> {
+            Ok(true)
+        }
+    }
+
+    /// The caller (the health check's start-up) goes on while a recovery
+    /// notification hangs, and no second pass starts beside the first.
+    #[tokio::test]
+    async fn a_hanging_notification_holds_only_the_recovery_task() {
+        let pass = || {
+            [
+                vec![outage_alarm(1, AlarmType::NodeOffline, 7, 600)],
+                vec![],
+            ]
+        };
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results(pass())
+                .append_query_results([vec![node(7, "active", Some(10))]])
+                .append_query_results([closed_ids(&[1])])
+                .append_query_results(pass())
+                .append_query_results([vec![node(7, "active", Some(10))]])
+                .append_query_results([closed_ids(&[1])])
+                .into_connection(),
+        );
+        let notifications = Arc::new(HangingNotifications::default());
+        let alarms = Arc::new(AlarmService::new(
+            db.clone(),
+            notifications.clone(),
+            Arc::new(NoQueue),
+        ));
+        let every = std::time::Duration::from_millis(10);
+        let task = spawn_node_alarm_recovery(db, alarms, every);
+
+        let sent = || {
+            notifications
+                .sends
+                .load(std::sync::atomic::Ordering::SeqCst)
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while sent() == 0 && std::time::Instant::now() < deadline {
+            tokio::time::sleep(every).await;
+        }
+        tokio::time::sleep(every * 10).await;
+        assert_eq!(sent(), 1);
+        assert!(!task.is_finished());
+        task.abort();
     }
 
     /// Not being able to read the nodes is not the same as none existing.

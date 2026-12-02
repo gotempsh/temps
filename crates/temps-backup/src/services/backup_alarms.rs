@@ -3,8 +3,8 @@
 
 //! Closing backup-failed alarms once their condition ends.
 //!
-//! [`close_recovered_backup_alarms`] runs on the 5-minute backup alert tick and
-//! judges every open alarm against the `backups` table as it is, rather than
+//! [`close_recovered_backup_alarms`] runs every few minutes, in a task of its
+//! own, and judges every open alarm against the `backups` table as it is, rather than
 //! reacting to a completion event: whichever path completed the backup, and
 //! whatever restarted between its completion and the alarm, the next tick
 //! finds the completed row.
@@ -23,6 +23,9 @@
 //! - for an ad-hoc run, the S3 source. Any run to it counts, scheduled ones
 //!   included, as nobody may ever repeat the ad-hoc one.
 //!
+//! A row nobody can read (its `metadata` is not a JSON object, or names an
+//! invalid service) is never taken for a success.
+//!
 //! A service is matched without its engine, which changes when the service moves
 //! node or image while the question stays "is this service backed up?".
 //!
@@ -33,24 +36,32 @@ use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 use sea_orm::{
-    sea_query::Expr, ColumnTrait, Condition, DatabaseConnection, DbErr, EntityTrait,
-    FromQueryResult, JoinType, QueryFilter, QuerySelect, RelationTrait,
+    ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseConnection, DbErr, EntityTrait,
+    FromQueryResult, QueryFilter, QuerySelect, Statement, Value as DbValue,
 };
+use serde_json::Value as JsonValue;
 use temps_alarms::alarm_service::{AlarmError, AlarmService, AlarmType};
 use temps_entities::{
     alarms, backup_schedules, backups, external_service_backups, external_services, s3_sources,
 };
 use thiserror::Error;
 
-/// Rows of `backups` that hold the control plane itself. Like the run listing,
-/// a row without an engine counts as one; unlike it, not when it names a
-/// service. Matched as text: `metadata` is a text column, and casting it would
-/// let one malformed row fail the whole sweep.
-const CONTROL_PLANE_BACKUP: &str = r#"(
-    "backups"."metadata" ~ '"engine"[[:space:]]*:[[:space:]]*"control_plane"'
-    OR ("backups"."metadata" !~ '"engine"[[:space:]]*:'
-        AND "backups"."metadata" NOT LIKE '%service_id"%')
-)"#;
+/// Most alarms one pass closes. Each sends a notification, so a backlog (the
+/// first pass after an upgrade) is worked off over several.
+const MAX_CLOSED_PER_PASS: usize = 20;
+
+/// Most ids or lookups put into one statement, to stay far below the number of
+/// bind parameters PostgreSQL accepts.
+const BATCH: usize = 500;
+
+/// Newest completed backups read per thing that failed. The newest decides;
+/// more are read because one that turns out unreadable must not hide it.
+const CANDIDATES_PER_LOOKUP: usize = 20;
+
+/// Key in a backup's `metadata` naming the schedule whose run it belongs to,
+/// for a row whose `schedule_id` is empty. Filling that column instead would
+/// put the row under the schedule's retention, which deletes backups.
+pub(crate) const ON_BEHALF_OF_SCHEDULE: &str = "on_behalf_of_schedule_id";
 
 #[derive(Debug, Error)]
 pub enum BackupAlarmError {
@@ -84,6 +95,13 @@ impl BackupTarget {
     fn of_service(service_id: Option<i32>) -> Self {
         service_id.map_or(Self::ControlPlane, Self::Service)
     }
+
+    fn service_id(self) -> Option<i32> {
+        match self {
+            Self::ControlPlane => None,
+            Self::Service(service_id) => Some(service_id),
+        }
+    }
 }
 
 /// What a backup run was for, and when it started.
@@ -96,49 +114,81 @@ pub(crate) struct BackupScope {
     pub started_at: DateTime<Utc>,
 }
 
-fn id_at(value: &serde_json::Value, key: &str) -> Option<i32> {
-    i32::try_from(value.get(key)?.as_i64()?).ok()
+/// The id at `key`: `None` when it is missing or no id, `Some(None)` when it
+/// is an explicit `null`.
+fn optional_id(value: &JsonValue, key: &str) -> Option<Option<i32>> {
+    match value.get(key)? {
+        JsonValue::Null => Some(None),
+        id => i32::try_from(id.as_i64()?).ok().map(Some),
+    }
+}
+
+/// What a `backups` row without a child row holds, as its `metadata` tells.
+fn target_named_in(metadata: &JsonValue) -> Option<BackupTarget> {
+    if !metadata.is_object() {
+        return None;
+    }
+    if metadata.get("service_id").is_some() {
+        if let Some(service_id) = optional_id(metadata, "service_id")? {
+            return Some(BackupTarget::Service(service_id));
+        }
+    }
+    match metadata.get("engine") {
+        // Control-plane rows did not always name their engine.
+        None => Some(BackupTarget::ControlPlane),
+        Some(engine) => (engine == "control_plane").then_some(BackupTarget::ControlPlane),
+    }
 }
 
 impl BackupScope {
     /// The scope of a `backups` row whose child row, if any, is for
     /// `child_service_id`. `None` when the row does not tell what it holds.
     pub(crate) fn of(backup: &backups::Model, child_service_id: Option<i32>) -> Option<Self> {
-        let metadata: serde_json::Value =
-            serde_json::from_str(&backup.metadata).unwrap_or_default();
-        let service_id = child_service_id.or_else(|| id_at(&metadata, "service_id"));
-        let target = match (service_id, metadata.get("engine").and_then(|e| e.as_str())) {
-            (Some(service_id), _) => BackupTarget::Service(service_id),
-            (None, Some("control_plane")) => BackupTarget::ControlPlane,
-            (None, _) => return None,
-        };
+        Self::of_row(
+            &backup.metadata,
+            backup.schedule_id,
+            backup.s3_source_id,
+            backup.started_at,
+            child_service_id,
+        )
+    }
+
+    fn of_row(
+        metadata: &str,
+        schedule_id: Option<i32>,
+        s3_source_id: i32,
+        started_at: DateTime<Utc>,
+        child_service_id: Option<i32>,
+    ) -> Option<Self> {
+        let metadata: JsonValue = serde_json::from_str(metadata).unwrap_or_default();
         Some(Self {
-            target,
-            schedule_id: backup.schedule_id,
-            s3_source_id: backup.s3_source_id,
-            started_at: backup.started_at,
+            target: match child_service_id {
+                Some(service_id) => BackupTarget::Service(service_id),
+                None => target_named_in(&metadata)?,
+            },
+            schedule_id: schedule_id
+                .or_else(|| optional_id(&metadata, ON_BEHALF_OF_SCHEDULE).flatten()),
+            s3_source_id,
+            started_at,
         })
     }
 
     /// Write the scope into an alarm's `metadata`.
-    pub(crate) fn record_in(&self, metadata: &mut serde_json::Value) {
-        let service_id = match self.target {
-            BackupTarget::ControlPlane => None,
-            BackupTarget::Service(service_id) => Some(service_id),
-        };
-        metadata["service_id"] = service_id.into();
+    pub(crate) fn record_in(&self, metadata: &mut JsonValue) {
+        metadata["service_id"] = self.target.service_id().into();
         metadata["schedule_id"] = self.schedule_id.into();
         metadata["s3_source_id"] = self.s3_source_id.into();
         metadata["backup_started_at"] = self.started_at.to_rfc3339().into();
     }
 
-    /// The scope [`Self::record_in`] wrote, if it did.
-    fn recorded_in(metadata: &serde_json::Value) -> Option<Self> {
+    /// The scope [`Self::record_in`] wrote. `None` when it did not, or when any
+    /// part of it is missing or unreadable: half a scope would be a wider one.
+    fn recorded_in(metadata: &JsonValue) -> Option<Self> {
         let started_at = metadata.get("backup_started_at")?.as_str()?;
         Some(Self {
-            target: BackupTarget::of_service(id_at(metadata, "service_id")),
-            schedule_id: id_at(metadata, "schedule_id"),
-            s3_source_id: id_at(metadata, "s3_source_id")?,
+            target: BackupTarget::of_service(optional_id(metadata, "service_id")?),
+            schedule_id: optional_id(metadata, "schedule_id")?,
+            s3_source_id: optional_id(metadata, "s3_source_id")??,
             started_at: DateTime::parse_from_rfc3339(started_at)
                 .ok()?
                 .with_timezone(&Utc),
@@ -161,20 +211,25 @@ enum Failure {
 /// The service of each of `backup_ids` that has a child row.
 pub(crate) async fn children_services(
     db: &DatabaseConnection,
-    backup_ids: Vec<i32>,
+    backup_ids: &[i32],
 ) -> Result<HashMap<i32, i32>, DbErr> {
-    let children = external_service_backups::Entity::find()
-        .filter(external_service_backups::Column::BackupId.is_in(backup_ids))
-        .all(db)
-        .await?;
-    Ok(children
-        .into_iter()
-        .map(|child| (child.backup_id, child.service_id))
-        .collect())
+    let mut services = HashMap::new();
+    for batch in backup_ids.chunks(BATCH) {
+        let children = external_service_backups::Entity::find()
+            .filter(external_service_backups::Column::BackupId.is_in(batch.iter().copied()))
+            .all(db)
+            .await?;
+        services.extend(
+            children
+                .into_iter()
+                .map(|child| (child.backup_id, child.service_id)),
+        );
+    }
+    Ok(services)
 }
 
 fn alarm_backup_id(alarm: &alarms::Model) -> Option<i32> {
-    id_at(alarm.metadata.as_ref()?, "backup_id")
+    optional_id(alarm.metadata.as_ref()?, "backup_id")?
 }
 
 fn failure_of(
@@ -183,6 +238,10 @@ fn failure_of(
     services: &HashMap<i32, i32>,
 ) -> Failure {
     let recorded = alarm.metadata.as_ref().and_then(BackupScope::recorded_in);
+    let was_recorded = alarm
+        .metadata
+        .as_ref()
+        .is_some_and(|metadata| metadata.get("backup_started_at").is_some());
     let Some(backup_id) = alarm_backup_id(alarm) else {
         return recorded.map_or(Failure::Unknown, Failure::Of);
     };
@@ -190,17 +249,53 @@ fn failure_of(
         (_, Some(scope)) => Failure::Of(scope),
         (Some(backup), None) => BackupScope::of(backup, services.get(&backup_id).copied())
             .map_or(Failure::Unknown, Failure::Of),
+        // It says more, only not readably.
+        (None, None) if was_recorded => Failure::Unknown,
         (None, None) => Failure::BackupDeleted,
     }
 }
 
-/// The newest completed backup of one schedule, S3 source and target.
+/// What a success must match to end a failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Origin {
+    Schedule(i32),
+    S3Source(i32),
+}
+
+/// The thing that failed. Open alarms about the same one share a lookup.
+type Subject = (Origin, BackupTarget);
+
+impl BackupScope {
+    fn origin(&self) -> Origin {
+        match self.schedule_id {
+            Some(schedule_id) => Origin::Schedule(schedule_id),
+            None => Origin::S3Source(self.s3_source_id),
+        }
+    }
+
+    fn subject(&self) -> Subject {
+        (self.origin(), self.target)
+    }
+
+    /// Whether this run, had it completed, is one of `subject`.
+    fn is_of(&self, (origin, target): Subject) -> bool {
+        self.target == target
+            && match origin {
+                Origin::Schedule(schedule_id) => self.schedule_id == Some(schedule_id),
+                Origin::S3Source(s3_source_id) => self.s3_source_id == s3_source_id,
+            }
+    }
+}
+
+/// A completed backup that may be one of the subject it was looked up for.
 #[derive(Debug, FromQueryResult)]
-struct LatestSuccess {
+struct Candidate {
+    lookup: i32,
     schedule_id: Option<i32>,
     s3_source_id: i32,
-    service_id: Option<i32>,
+    metadata: String,
     started_at: DateTime<Utc>,
+    service_id: Option<i32>,
 }
 
 /// What exists and what succeeded, for the failures under judgement.
@@ -209,146 +304,197 @@ struct Recoveries {
     schedules: HashSet<i32>,
     services: HashSet<i32>,
     s3_sources: HashSet<i32>,
-    by_schedule: HashMap<(i32, BackupTarget), DateTime<Utc>>,
-    by_source: HashMap<(i32, BackupTarget), DateTime<Utc>>,
+    /// Start of the newest success of each subject.
+    successes: HashMap<Subject, DateTime<Utc>>,
 }
 
 impl Recoveries {
-    fn add(&mut self, success: LatestSuccess) {
-        let target = BackupTarget::of_service(success.service_id);
-        let keep_newest = |newest: &mut DateTime<Utc>| {
-            *newest = (*newest).max(success.started_at);
-        };
-        keep_newest(
-            self.by_source
-                .entry((success.s3_source_id, target))
-                .or_insert(success.started_at),
+    /// Count `candidate` as a success of `subject` if it is one.
+    fn add(&mut self, subject: Subject, candidate: &Candidate) {
+        let success = BackupScope::of_row(
+            &candidate.metadata,
+            candidate.schedule_id,
+            candidate.s3_source_id,
+            candidate.started_at,
+            candidate.service_id,
         );
-        if let Some(schedule_id) = success.schedule_id {
-            keep_newest(
-                self.by_schedule
-                    .entry((schedule_id, target))
-                    .or_insert(success.started_at),
-            );
-        }
+        let Some(success) = success.filter(|success| success.is_of(subject)) else {
+            return;
+        };
+        let newest = self.successes.entry(subject).or_insert(success.started_at);
+        *newest = (*newest).max(success.started_at);
     }
 
     /// Whether the condition behind `failure` is over.
     fn ended(&self, failure: &BackupScope) -> bool {
-        if let BackupTarget::Service(service_id) = failure.target {
-            if !self.services.contains(&service_id) {
-                return true;
-            }
-        }
-        let newest = match failure.schedule_id {
-            Some(schedule_id) => {
-                if !self.schedules.contains(&schedule_id) {
-                    return true;
-                }
-                self.by_schedule.get(&(schedule_id, failure.target))
-            }
-            None => {
-                if !self.s3_sources.contains(&failure.s3_source_id) {
-                    return true;
-                }
-                self.by_source.get(&(failure.s3_source_id, failure.target))
-            }
+        let deleted = match failure.target {
+            BackupTarget::Service(service_id) => !self.services.contains(&service_id),
+            BackupTarget::ControlPlane => false,
+        } || match failure.origin() {
+            Origin::Schedule(schedule_id) => !self.schedules.contains(&schedule_id),
+            Origin::S3Source(s3_source_id) => !self.s3_sources.contains(&s3_source_id),
         };
-        newest.is_some_and(|started_at| *started_at > failure.started_at)
+        deleted
+            || self
+                .successes
+                .get(&failure.subject())
+                .is_some_and(|started_at| *started_at > failure.started_at)
     }
 }
 
-/// Read what decides whether `failures` are over, in a fixed number of queries.
+/// Which of `ids` exist.
+async fn existing<E: EntityTrait>(
+    db: &DatabaseConnection,
+    id_column: E::Column,
+    ids: HashSet<i32>,
+    operation: &'static str,
+) -> Result<HashSet<i32>, BackupAlarmError> {
+    let ids: Vec<i32> = ids.into_iter().collect();
+    let mut found = HashSet::new();
+    for batch in ids.chunks(BATCH) {
+        found.extend(
+            E::find()
+                .select_only()
+                .column(id_column)
+                .filter(id_column.is_in(batch.iter().copied()))
+                .into_tuple::<i32>()
+                .all(db)
+                .await
+                .map_err(database_error(operation))?,
+        );
+    }
+    Ok(found)
+}
+
+/// The newest completed backups that may be of each of `subjects`, started
+/// after the time given with it: at most [`CANDIDATES_PER_LOOKUP`] rows each,
+/// however long the history is. `lookup` is the index into `subjects`.
+///
+/// The conditions on `metadata` only narrow the rows down ([`Recoveries::add`]
+/// decides). They match it as text: casting the text column would let one
+/// malformed row fail the whole sweep.
+async fn candidates(
+    db: &DatabaseConnection,
+    subjects: &[(Subject, DateTime<Utc>)],
+) -> Result<Vec<Candidate>, DbErr> {
+    let mut lookups = Vec::with_capacity(subjects.len());
+    let mut values: Vec<DbValue> = Vec::with_capacity(subjects.len() * 4);
+    for (index, ((origin, target), after)) in subjects.iter().enumerate() {
+        let first = values.len() + 1;
+        lookups.push(format!(
+            "({index}, ${}::integer, ${}::integer, ${}::integer, ${}::timestamptz)",
+            first,
+            first + 1,
+            first + 2,
+            first + 3,
+        ));
+        let (schedule_id, s3_source_id) = match *origin {
+            Origin::Schedule(schedule_id) => (Some(schedule_id), None),
+            Origin::S3Source(s3_source_id) => (None, Some(s3_source_id)),
+        };
+        values.extend([
+            schedule_id.into(),
+            s3_source_id.into(),
+            target.service_id().into(),
+            (*after).into(),
+        ]);
+    }
+    let sql = format!(
+        r#"SELECT l.lookup, c.*
+           FROM (VALUES {lookups}) AS l(lookup, schedule_id, s3_source_id, service_id, after)
+           CROSS JOIN LATERAL (
+               SELECT b.schedule_id, b.s3_source_id, b.metadata, b.started_at, child.service_id
+               FROM backups b
+               LEFT JOIN external_service_backups child ON child.backup_id = b.id
+               WHERE b.state = 'completed'
+                 AND b.started_at > l.after
+                 AND child.service_id IS NOT DISTINCT FROM l.service_id
+                 AND (l.service_id IS NOT NULL OR b.metadata NOT LIKE '%"service_id"%')
+                 AND (b.s3_source_id = l.s3_source_id
+                      OR b.schedule_id = l.schedule_id
+                      OR (b.schedule_id IS NULL
+                          AND b.metadata ~ ('"{ON_BEHALF_OF_SCHEDULE}":' || l.schedule_id || '[,}}]')))
+               ORDER BY b.started_at DESC
+               LIMIT {CANDIDATES_PER_LOOKUP}
+           ) c"#,
+        lookups = lookups.join(", "),
+    );
+    db.query_all(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        sql,
+        values,
+    ))
+    .await?
+    .iter()
+    .map(|row| Candidate::from_query_result(row, ""))
+    .collect()
+}
+
+/// Read what decides whether `failures` are over.
 async fn recoveries(
     db: &DatabaseConnection,
     failures: &[BackupScope],
 ) -> Result<Recoveries, BackupAlarmError> {
-    let mut recoveries = Recoveries::default();
-    let Some(oldest) = failures.iter().map(|failure| failure.started_at).min() else {
-        return Ok(recoveries);
+    let mut schedules = HashSet::new();
+    let mut s3_sources = HashSet::new();
+    let mut services = HashSet::new();
+    let mut oldest: HashMap<Subject, DateTime<Utc>> = HashMap::new();
+    for failure in failures {
+        match failure.origin() {
+            Origin::Schedule(schedule_id) => schedules.insert(schedule_id),
+            Origin::S3Source(s3_source_id) => s3_sources.insert(s3_source_id),
+        };
+        services.extend(failure.target.service_id());
+        let after = oldest
+            .entry(failure.subject())
+            .or_insert(failure.started_at);
+        *after = (*after).min(failure.started_at);
+    }
+
+    let mut recoveries = Recoveries {
+        schedules: existing::<backup_schedules::Entity>(
+            db,
+            backup_schedules::Column::Id,
+            schedules,
+            "read the schedules",
+        )
+        .await?,
+        services: existing::<external_services::Entity>(
+            db,
+            external_services::Column::Id,
+            services,
+            "read the services",
+        )
+        .await?,
+        s3_sources: existing::<s3_sources::Entity>(
+            db,
+            s3_sources::Column::Id,
+            s3_sources,
+            "read the S3 sources",
+        )
+        .await?,
+        successes: HashMap::new(),
     };
-    let schedules: HashSet<i32> = failures.iter().filter_map(|f| f.schedule_id).collect();
-    let services: HashSet<i32> = failures
-        .iter()
-        .filter_map(|failure| match failure.target {
-            BackupTarget::Service(service_id) => Some(service_id),
-            BackupTarget::ControlPlane => None,
-        })
-        .collect();
-    let s3_sources: HashSet<i32> = failures
-        .iter()
-        .filter(|failure| failure.schedule_id.is_none())
-        .map(|failure| failure.s3_source_id)
-        .collect();
-
-    recoveries.schedules = backup_schedules::Entity::find()
-        .select_only()
-        .column(backup_schedules::Column::Id)
-        .filter(backup_schedules::Column::Id.is_in(schedules.iter().copied()))
-        .into_tuple::<i32>()
-        .all(db)
-        .await
-        .map_err(database_error("read the schedules"))?
-        .into_iter()
-        .collect();
-    recoveries.services = external_services::Entity::find()
-        .select_only()
-        .column(external_services::Column::Id)
-        .filter(external_services::Column::Id.is_in(services))
-        .into_tuple::<i32>()
-        .all(db)
-        .await
-        .map_err(database_error("read the services"))?
-        .into_iter()
-        .collect();
-    recoveries.s3_sources = s3_sources::Entity::find()
-        .select_only()
-        .column(s3_sources::Column::Id)
-        .filter(s3_sources::Column::Id.is_in(s3_sources.iter().copied()))
-        .into_tuple::<i32>()
-        .all(db)
-        .await
-        .map_err(database_error("read the S3 sources"))?
-        .into_iter()
-        .collect();
-
-    let successes = backups::Entity::find()
-        .select_only()
-        .column(backups::Column::ScheduleId)
-        .column(backups::Column::S3SourceId)
-        .column(external_service_backups::Column::ServiceId)
-        .column_as(backups::Column::StartedAt.max(), "started_at")
-        .join(
-            JoinType::LeftJoin,
-            backups::Relation::ExternalServiceBackups.def(),
-        )
-        .filter(backups::Column::State.eq("completed"))
-        .filter(backups::Column::StartedAt.gt(oldest))
-        .filter(
-            Condition::any()
-                .add(backups::Column::ScheduleId.is_in(schedules))
-                .add(backups::Column::S3SourceId.is_in(s3_sources)),
-        )
-        .filter(
-            Condition::any()
-                .add(external_service_backups::Column::ServiceId.is_not_null())
-                .add(Expr::cust(CONTROL_PLANE_BACKUP)),
-        )
-        .group_by(backups::Column::ScheduleId)
-        .group_by(backups::Column::S3SourceId)
-        .group_by(external_service_backups::Column::ServiceId)
-        .into_model::<LatestSuccess>()
-        .all(db)
-        .await
-        .map_err(database_error("read the completed backups"))?;
-    for success in successes {
-        recoveries.add(success);
+    let subjects: Vec<(Subject, DateTime<Utc>)> = oldest.into_iter().collect();
+    for batch in subjects.chunks(BATCH) {
+        let candidates = candidates(db, batch)
+            .await
+            .map_err(database_error("read the completed backups"))?;
+        for candidate in &candidates {
+            let looked_up = usize::try_from(candidate.lookup)
+                .ok()
+                .and_then(|index| batch.get(index));
+            if let Some((subject, _)) = looked_up {
+                recoveries.add(*subject, candidate);
+            }
+        }
     }
     Ok(recoveries)
 }
 
 /// Close the open backup-failed alarms whose condition is over (see the module
-/// documentation), returning their ids. Safe to repeat: a failed pass closes
+/// documentation), at most [`MAX_CLOSED_PER_PASS`] of them, oldest first. Returns
+/// the ids of the closed ones. Safe to repeat: a failed pass closes
 /// nothing it should not and the next one starts from the rows again.
 pub async fn close_recovered_backup_alarms(
     db: &DatabaseConnection,
@@ -366,15 +512,16 @@ pub async fn close_recovered_backup_alarms(
         return Ok(Vec::new());
     }
 
-    let backups: HashMap<i32, backups::Model> = backups::Entity::find()
-        .filter(backups::Column::Id.is_in(backup_ids.iter().copied()))
-        .all(db)
-        .await
-        .map_err(database_error("read the failed backups"))?
-        .into_iter()
-        .map(|backup| (backup.id, backup))
-        .collect();
-    let services = children_services(db, backup_ids)
+    let mut backups: HashMap<i32, backups::Model> = HashMap::new();
+    for batch in backup_ids.chunks(BATCH) {
+        let rows = backups::Entity::find()
+            .filter(backups::Column::Id.is_in(batch.iter().copied()))
+            .all(db)
+            .await
+            .map_err(database_error("read the failed backups"))?;
+        backups.extend(rows.into_iter().map(|backup| (backup.id, backup)));
+    }
+    let services = children_services(db, &backup_ids)
         .await
         .map_err(database_error("read the services of the failed backups"))?;
 
@@ -394,7 +541,7 @@ pub async fn close_recovered_backup_alarms(
         .collect();
     let recoveries = recoveries(db, &scopes).await?;
 
-    let ended: Vec<alarms::Model> = failures
+    let mut ended: Vec<alarms::Model> = failures
         .into_iter()
         .filter(|(_, failure)| match failure {
             Failure::Of(scope) => recoveries.ended(scope),
@@ -403,6 +550,8 @@ pub async fn close_recovered_backup_alarms(
         })
         .map(|(alarm, _)| alarm)
         .collect();
+    ended.sort_by_key(|alarm| alarm.id);
+    ended.truncate(MAX_CLOSED_PER_PASS);
     alarm_service
         .resolve_open_alarms(ended, AlarmType::BackupFailed)
         .await

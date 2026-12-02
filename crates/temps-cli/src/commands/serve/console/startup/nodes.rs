@@ -153,12 +153,6 @@ pub(super) fn start_node_control(
                     }
                 }
 
-                // Close the offline and failover alarms whose outage is over and
-                // that the recovering heartbeat did not close.
-                if let Some(ref alarm_service) = health_alarm_service {
-                    close_recovered_node_alarms(health_db.as_ref(), alarm_service).await;
-                }
-
                 // Alert on node resource pressure (CPU/mem/disk) against the
                 // operator-configurable thresholds in settings.multi_node.
                 if let (Some(ref alarm_service), Some(ref config_service)) =
@@ -195,6 +189,18 @@ pub(super) fn start_node_control(
             }
         });
         debug!("Node health check scheduler with failover started (every 60s)");
+    }
+
+    // Close the offline and failover alarms whose outage is over and that the
+    // recovering heartbeat did not close. Runs as long as the process, like
+    // the health check above, but apart from it.
+    if let Some(alarm_service) = service_context.get_service::<AlarmService>() {
+        spawn_node_alarm_recovery(
+            db.clone(),
+            alarm_service,
+            std::time::Duration::from_secs(60),
+        );
+        debug!("Node alarm recovery started (every 60s)");
     }
 
     // Remove containers of superseded deployments that their deploy could

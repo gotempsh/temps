@@ -89,7 +89,7 @@ mod schedule_runs;
 mod scheduler;
 mod schedules;
 #[cfg(test)]
-mod test_support;
+pub(super) mod test_support;
 mod types;
 mod walg;
 mod walg_deletion;

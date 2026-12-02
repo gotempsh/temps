@@ -764,6 +764,8 @@ impl AlarmService {
         alarm_id: i32,
         project_id: Option<i32>,
     ) -> Result<(), AlarmError> {
+        use sea_orm::sea_query::Expr;
+
         let alarm = alarms::Entity::find_by_id(alarm_id)
             .filter(project_id_filter(project_id))
             .one(self.db.as_ref())
@@ -777,16 +779,27 @@ impl AlarmService {
             return Ok(());
         }
 
-        let mut active: alarms::ActiveModel = alarm.clone().into();
-        active.status = Set(AlarmStatus::Resolved.as_str().to_string());
-        active.resolved_at = Set(Some(Utc::now()));
-        active
-            .update(self.db.as_ref())
+        // Decided by the write: a sweep or another operator may resolve it
+        // after the read above, and only one of them announces it.
+        let now = Utc::now();
+        let resolved = alarms::Entity::update_many()
+            .col_expr(
+                alarms::Column::Status,
+                Expr::value(AlarmStatus::Resolved.as_str()),
+            )
+            .col_expr(alarms::Column::ResolvedAt, Expr::value(Some(now)))
+            .col_expr(alarms::Column::UpdatedAt, Expr::value(now))
+            .filter(alarms::Column::Id.eq(alarm_id))
+            .filter(alarms::Column::Status.ne(AlarmStatus::Resolved.as_str()))
+            .exec_with_returning(self.db.as_ref())
             .await
             .map_err(|e| AlarmError::Database {
                 operation: format!("resolve alarm {}", alarm_id),
                 reason: e.to_string(),
             })?;
+        if resolved.is_empty() {
+            return Ok(());
+        }
 
         info!("Alarm resolved: id={}, type={}", alarm_id, alarm.alarm_type);
 
@@ -1165,6 +1178,8 @@ impl AlarmService {
         project_id: Option<i32>,
         user_id: i32,
     ) -> Result<(), AlarmError> {
+        use sea_orm::sea_query::Expr;
+
         let alarm = alarms::Entity::find_by_id(alarm_id)
             .filter(project_id_filter(project_id))
             .one(self.db.as_ref())
@@ -1178,17 +1193,28 @@ impl AlarmService {
             return Ok(());
         }
 
-        let mut active: alarms::ActiveModel = alarm.into();
-        active.status = Set(AlarmStatus::Acknowledged.as_str().to_string());
-        active.acknowledged_at = Set(Some(Utc::now()));
-        active.acknowledged_by = Set(Some(user_id));
-        active
-            .update(self.db.as_ref())
+        // Decided by the write: an alarm resolved after the read above must
+        // not be reopened as acknowledged.
+        let now = Utc::now();
+        let acknowledged = alarms::Entity::update_many()
+            .col_expr(
+                alarms::Column::Status,
+                Expr::value(AlarmStatus::Acknowledged.as_str()),
+            )
+            .col_expr(alarms::Column::AcknowledgedAt, Expr::value(Some(now)))
+            .col_expr(alarms::Column::AcknowledgedBy, Expr::value(Some(user_id)))
+            .col_expr(alarms::Column::UpdatedAt, Expr::value(now))
+            .filter(alarms::Column::Id.eq(alarm_id))
+            .filter(alarms::Column::Status.eq(AlarmStatus::Firing.as_str()))
+            .exec_with_returning(self.db.as_ref())
             .await
             .map_err(|e| AlarmError::Database {
                 operation: format!("acknowledge alarm {}", alarm_id),
                 reason: e.to_string(),
             })?;
+        if acknowledged.is_empty() {
+            return Ok(());
+        }
 
         info!("Alarm acknowledged: id={}, by user {}", alarm_id, user_id);
 
@@ -3674,6 +3700,100 @@ mod tests {
         ids.iter()
             .map(|id| std::collections::BTreeMap::from([("id", sea_orm::Value::from(*id))]))
             .collect()
+    }
+
+    /// Runs `action` on an alarm that read as firing and was resolved before
+    /// the write, and returns the statements, notifications and jobs.
+    async fn after_losing_to_a_resolve<F, Fut>(action: F) -> (String, u32, u32)
+    where
+        F: FnOnce(Arc<AlarmService>) -> Fut,
+        Fut: std::future::Future<Output = Result<(), AlarmError>>,
+    {
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([
+                    vec![sample_alarm(5, "node_offline", "critical", "firing")],
+                    // The conditional update matches no row.
+                    vec![],
+                ])
+                .into_connection(),
+        );
+        let notifications = Arc::new(TrackingNotificationService::new());
+        let jobs = Arc::new(TrackingJobQueue::new());
+        let service = Arc::new(AlarmService::new(
+            db.clone(),
+            notifications.clone(),
+            jobs.clone(),
+        ));
+        action(service).await.expect("losing the race is a no-op");
+        let log = Arc::try_unwrap(db)
+            .expect("service dropped its connection clone")
+            .into_transaction_log();
+        (
+            format!("{log:?}"),
+            notifications.send_count(),
+            jobs.send_count(),
+        )
+    }
+
+    /// An alarm a sweep resolved meanwhile stays resolved.
+    #[tokio::test]
+    async fn acknowledging_never_reopens_an_alarm_resolved_meanwhile() {
+        for project_id in [Some(1), None] {
+            let (sql, _, _) = after_losing_to_a_resolve(move |service| async move {
+                service.acknowledge_alarm(5, project_id, 1).await
+            })
+            .await;
+            let update = &sql[sql.find("UPDATE").expect("an update")..];
+            let condition = &update[update.find("WHERE").expect("a condition")..];
+            assert!(condition.contains("status"), "{condition}");
+            assert!(condition.contains("firing"), "{condition}");
+        }
+    }
+
+    /// The recovery is announced by whoever resolved it, not again here.
+    #[tokio::test]
+    async fn resolving_an_alarm_resolved_meanwhile_announces_nothing() {
+        let (sql, notifications, jobs) =
+            after_losing_to_a_resolve(
+                |service| async move { service.resolve_alarm(5, Some(1)).await },
+            )
+            .await;
+        assert!(sql.contains("UPDATE"), "{sql}");
+        assert_eq!((notifications, jobs), (0, 0));
+    }
+
+    /// Silencing writes the silence alone: losing to a resolve cannot reopen
+    /// the alarm.
+    #[tokio::test]
+    async fn silencing_does_not_write_the_status() {
+        let alarm = sample_alarm(5, "node_offline", "critical", "firing");
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![alarm.clone()], vec![alarm]])
+                .into_connection(),
+        );
+        let service = AlarmService::new(
+            db.clone(),
+            Arc::new(TrackingNotificationService::new()),
+            Arc::new(TrackingJobQueue::new()),
+        );
+        service
+            .silence_alarm(5, Some(1), Duration::hours(1))
+            .await
+            .unwrap();
+        drop(service);
+        let log = Arc::try_unwrap(db)
+            .expect("service dropped its connection clone")
+            .into_transaction_log();
+        let update = log
+            .iter()
+            .flat_map(|transaction| transaction.statements())
+            .find(|statement| statement.sql.starts_with("UPDATE"))
+            .expect("an update");
+        let set = &update.sql[..update.sql.find("WHERE").expect("a condition")];
+        assert!(set.contains("silenced_until"), "{set}");
+        assert!(!set.contains("\"status\""), "{set}");
     }
 
     /// A recovery two callers find at once is announced once: only the alarms

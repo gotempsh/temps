@@ -24,8 +24,8 @@ use temps_monitoring::alarm_service::{AlarmService, AlarmSeverity, AlarmType, Fi
 use crate::services::node_service::{FailedOverReplica, NodeService, RetireReason};
 use crate::DeploymentService;
 pub use temps_nodes::services::node_health::{
-    close_recovered_node_alarms, latest_control_plane_metrics, notify_node_recovered,
-    refresh_control_plane_metrics,
+    latest_control_plane_metrics, notify_node_recovered, refresh_control_plane_metrics,
+    spawn_node_alarm_recovery,
 };
 
 /// Threshold in seconds — nodes with older heartbeats are marked offline.
