@@ -7,6 +7,7 @@
 
 use serde::Deserialize;
 use temps_config::{CloudExternalUrl, ConfigService};
+use temps_core::route_table::RouteTableRefresher;
 
 /// What the bootstrap file's `external_url` did. Files without the field --
 /// and every self-hosted instance, which never gets a file -- change nothing.
@@ -30,7 +31,7 @@ pub enum SuppliedExternalUrl {
     /// Something else on this instance answers at the hostname.
     HostnameInUse {
         hostname: String,
-        claimed_by: &'static str,
+        claimed_by: String,
     },
     /// Not an address to use.
     Refused { reason: String },
@@ -74,6 +75,7 @@ fn https_origin(raw: &str) -> Option<String> {
 /// Save the address the file named. Never fails the bootstrap.
 pub(crate) async fn apply_supplied_external_url(
     config: &ConfigService,
+    route_table: &dyn RouteTableRefresher,
     raw: &str,
 ) -> SuppliedExternalUrl {
     let Some(url) = https_origin(raw) else {
@@ -81,7 +83,12 @@ pub(crate) async fn apply_supplied_external_url(
             reason: format!("{raw:?} is not a bare https origin (https://<host name>)"),
         };
     };
-    match config.apply_cloud_external_url(&url).await {
+    let host = url.strip_prefix("https://").unwrap_or(&url);
+    let application_use = route_table
+        .application_serving_host(host)
+        .await
+        .map_err(|error| error.to_string());
+    match config.apply_cloud_external_url(&url, application_use).await {
         Ok(CloudExternalUrl::Applied { previous }) => {
             SuppliedExternalUrl::Applied { previous, url }
         }

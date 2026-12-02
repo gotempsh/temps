@@ -837,8 +837,10 @@ plane can be expected to find that setting.
    it hands it back to the next file: on the next upgrade, or on the next start of
    a plane whose host delivers the file on every start.
 3. Only a bare `https` origin with a host name is stored, and only when nothing
-   on the instance claims that hostname: project and environment domains, custom
-   routes and status pages are checked under the lock their claims take.
+   on the instance claims that hostname: the route table is asked what it serves
+   there, generated environment hostnames included, and project and environment
+   domains, custom routes and status pages are checked under the lock their
+   claims take. A route table that cannot answer leaves the address unset.
 4. It is applied **after** the console-access part and never fails it. A refused
    or failed address is logged with the remedy (set one in Settings), and the
    write is audited as `CLOUD_EXTERNAL_URL_SUPPLIED` (actor: unattended

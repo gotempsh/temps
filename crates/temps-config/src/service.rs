@@ -321,6 +321,12 @@ pub enum ConfigServiceError {
     #[error("Public ingress hostname '{hostname}' is attached to a status page")]
     PublicIngressHostnameInUse { hostname: String },
 
+    #[error(
+        "Could not check whether an application on this instance serves '{hostname}', so it was \
+         not taken for the console: {reason}"
+    )]
+    HostnameUnverifiable { hostname: String, reason: String },
+
     #[error("Cluster CA is not initialized")]
     ClusterCaNotInitialized,
 
@@ -1028,7 +1034,7 @@ pub enum CloudExternalUrl {
     /// written.
     HostnameInUse {
         hostname: String,
-        claimed_by: &'static str,
+        claimed_by: String,
     },
 }
 
@@ -3085,9 +3091,16 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
     /// one: only while it is unset, or still what Cloud supplied before. One locked
     /// transaction over the raw document, like
     /// [`Self::grant_bootstrap_telemetry_consent`] and for the same reason.
+    ///
+    /// `application_use` is the route table's word on `url`'s hostname
+    /// (`RouteTableRefresher::application_serving_host`), or why it has none.
+    /// The caller asks first: the table loads on a connection of its own, which
+    /// the transaction must not wait for while it holds one. It only matters
+    /// when there is an address to write.
     pub async fn apply_cloud_external_url(
         &self,
         url: &str,
+        application_use: Result<Option<String>, String>,
     ) -> Result<CloudExternalUrl, ConfigServiceError> {
         let transaction = self.db.begin().await?;
         let query = settings::Entity::find_by_id(1);
@@ -3139,16 +3152,33 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
             return Ok(CloudExternalUrl::Unchanged);
         }
         // The console host becomes a reserved hostname, so it must be nobody
-        // else's. Claims of it take this lock too.
-        if let Some(host) = url.strip_prefix("https://").filter(|_| self.is_postgres()) {
-            temps_entities::status_page_domains::lock_hostname_claim(&transaction, host).await?;
-            if let Some(claimed_by) = Self::hostname_claimed_by_on(&transaction, host).await? {
+        // else's: no application's, and no stored record's. Claims of the
+        // latter take this lock too.
+        let host = url.strip_prefix("https://").unwrap_or(url);
+        let claimed_by = match application_use {
+            Err(reason) => {
                 transaction.rollback().await?;
-                return Ok(CloudExternalUrl::HostnameInUse {
+                return Err(ConfigServiceError::HostnameUnverifiable {
                     hostname: host.to_string(),
-                    claimed_by,
+                    reason,
                 });
             }
+            Ok(Some(application)) => Some(application),
+            Ok(None) if self.is_postgres() => {
+                temps_entities::status_page_domains::lock_hostname_claim(&transaction, host)
+                    .await?;
+                Self::hostname_claimed_by_on(&transaction, host)
+                    .await?
+                    .map(str::to_string)
+            }
+            Ok(None) => None,
+        };
+        if let Some(claimed_by) = claimed_by {
+            transaction.rollback().await?;
+            return Ok(CloudExternalUrl::HostnameInUse {
+                hostname: host.to_string(),
+                claimed_by,
+            });
         }
         cloud.insert(
             "supplied_external_url".to_string(),
@@ -4361,6 +4391,7 @@ mod tests {
     async fn cloud_external_url_over(
         external_url: serde_json::Value,
         supplied: Option<&str>,
+        application_use: Result<Option<String>, String>,
     ) -> (Result<CloudExternalUrl, ConfigServiceError>, Option<String>) {
         let mut row = settings_row("kept.example.com");
         row.data["rate_limiting"] = serde_json::json!("not-an-object");
@@ -4384,7 +4415,7 @@ mod tests {
         );
         let svc = ConfigService::new(test_config(), db.clone());
         let outcome = svc
-            .apply_cloud_external_url("https://plane.console.example.com")
+            .apply_cloud_external_url("https://plane.console.example.com", application_use)
             .await;
         drop(svc);
         let written = Arc::try_unwrap(db)
@@ -4410,7 +4441,8 @@ mod tests {
             (serde_json::json!(null), Some(old), None),
             (serde_json::json!(old), Some(old), Some(old.to_string())),
         ] {
-            let (outcome, written) = cloud_external_url_over(current.clone(), supplied).await;
+            let (outcome, written) =
+                cloud_external_url_over(current.clone(), supplied, Ok(None)).await;
             assert_eq!(
                 outcome.expect("applied"),
                 CloudExternalUrl::Applied { previous },
@@ -4475,12 +4507,12 @@ mod tests {
             let db = Arc::new(db.into_connection());
             let svc = ConfigService::new(test_config(), db.clone());
             assert_eq!(
-                svc.apply_cloud_external_url("https://plane.console.example.com")
+                svc.apply_cloud_external_url("https://plane.console.example.com", Ok(None))
                     .await
                     .expect("refused, not failed"),
                 CloudExternalUrl::HostnameInUse {
                     hostname: "plane.console.example.com".to_string(),
-                    claimed_by,
+                    claimed_by: claimed_by.to_string(),
                 }
             );
             drop(svc);
@@ -4497,6 +4529,48 @@ mod tests {
                 .position(|sql| sql.contains("project_custom_domains"));
             assert!(lock.is_some() && lock < check, "{sql:?}");
             assert!(!sql.iter().any(|sql| sql.starts_with("UPDATE ")), "{sql:?}");
+        }
+    }
+
+    /// A hostname generated for an environment is in no domain record; only
+    /// the route table knows it. Not knowing is not "free".
+    #[tokio::test]
+    async fn a_cloud_external_url_never_takes_an_applications_hostname() {
+        let application = "an environment's generated hostname".to_string();
+        let (outcome, written) =
+            cloud_external_url_over(serde_json::json!(null), None, Ok(Some(application.clone())))
+                .await;
+        assert_eq!(
+            outcome.expect("refused, not failed"),
+            CloudExternalUrl::HostnameInUse {
+                hostname: "plane.console.example.com".to_string(),
+                claimed_by: application.clone(),
+            }
+        );
+        assert_eq!(written, None);
+
+        let unknown = || Err("route load timed out".to_string());
+        let (outcome, written) =
+            cloud_external_url_over(serde_json::json!(null), None, unknown()).await;
+        let error = outcome.expect_err("not verified").to_string();
+        for part in ["plane.console.example.com", "route load timed out"] {
+            assert!(error.contains(part), "{error}");
+        }
+        assert_eq!(written, None);
+
+        // With nothing to write, neither answer matters.
+        for application_use in [Ok(Some(application)), unknown()] {
+            let (outcome, written) = cloud_external_url_over(
+                serde_json::json!("https://temps.example.org"),
+                None,
+                application_use,
+            )
+            .await;
+            assert_eq!(
+                outcome.expect("the operator's stands"),
+                CloudExternalUrl::OperatorChose
+            );
+            assert_eq!(written, None);
         }
     }
 
@@ -4539,17 +4613,18 @@ mod tests {
         let own = "https://temps.example.org";
         for supplied in [None, Some("https://plane.console.example.com")] {
             let (outcome, written) =
-                cloud_external_url_over(serde_json::json!(own), supplied).await;
+                cloud_external_url_over(serde_json::json!(own), supplied, Ok(None)).await;
             assert_eq!(outcome.expect("kept"), CloudExternalUrl::OperatorChose);
             assert!(written.is_none(), "{written:?}");
         }
         let current = "https://plane.console.example.com";
         let (outcome, written) =
-            cloud_external_url_over(serde_json::json!(current), Some(current)).await;
+            cloud_external_url_over(serde_json::json!(current), Some(current), Ok(None)).await;
         assert_eq!(outcome.expect("unchanged"), CloudExternalUrl::Unchanged);
         assert!(written.is_none(), "{written:?}");
 
-        let (outcome, written) = cloud_external_url_over(serde_json::json!(7), None).await;
+        let (outcome, written) =
+            cloud_external_url_over(serde_json::json!(7), None, Ok(None)).await;
         assert!(matches!(
             outcome,
             Err(ConfigServiceError::MalformedSettingsSection {

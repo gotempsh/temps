@@ -979,7 +979,12 @@ async fn bootstrap_console_oidc_from_file(
         return;
     };
     let path = data_dir.join(CONSOLE_OIDC_BOOTSTRAP_FILENAME);
-    match cloud_service.apply_console_oidc_bootstrap_file(&path).await {
+    let route_table =
+        service_context.require_service::<dyn temps_core::route_table::RouteTableRefresher>();
+    match cloud_service
+        .apply_console_oidc_bootstrap_file(&path, route_table.as_ref())
+        .await
+    {
         Ok(ConsoleOidcBootstrapOutcome::NotPresent) => {}
         Ok(ConsoleOidcBootstrapOutcome::Applied {
             issuer,
@@ -3805,7 +3810,7 @@ mod console_oidc_bootstrap_audit_tests {
             SuppliedExternalUrl::OperatorChose,
             SuppliedExternalUrl::HostnameInUse {
                 hostname: "plane.console.example.com".to_string(),
-                claimed_by: "a custom route",
+                claimed_by: "a custom route".to_string(),
             },
             SuppliedExternalUrl::Refused { reason: reason() },
             SuppliedExternalUrl::Failed { reason: reason() },
