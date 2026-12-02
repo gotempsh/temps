@@ -9,6 +9,7 @@
  * holds the tree's rules, apart from how it is drawn.
  */
 
+import { usesRuntimeHealth } from '@/components/dashboard/project-card-health'
 import { resolveConsoleScope } from '@/lib/console-scope'
 import { resolveServerLocation } from '@/lib/server-navigation'
 import { orderProjectList, type Deployed } from '@/lib/project-order'
@@ -86,13 +87,14 @@ const state = (tone: TreeState['tone'], label: string): TreeState => ({
 /**
  * A service's state from its uptime monitors. A service nothing checks has
  * none: the tree does not claim it is healthy. One with no address to check
- * (a private worker) is read from the health checks its worker reports.
+ * (a private worker) or no port (a background worker) is read from the health
+ * checks reported for its containers.
  */
 export function serviceState(
   status: string | undefined,
   runtimeStatus?: string | null
 ): TreeState | undefined {
-  if (status === 'no_address')
+  if (usesRuntimeHealth(status))
     switch (runtimeStatus) {
       case 'healthy':
         return state('ok', 'Healthy')

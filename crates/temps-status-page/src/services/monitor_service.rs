@@ -211,6 +211,9 @@ impl UptimeCoverage {
 /// - `no_address`: every deployed monitor's environment has no address
 ///   anyone can reach (ADR 068 D4), so there is nothing to probe. Neutral,
 ///   never `down`; such monitors are left out of the other tallies.
+/// - `not_applicable`: every deployed monitor's environment runs a background
+///   worker with no port, whose HTTP monitor is retired. Neutral, and left
+///   out of the other tallies, like `no_address`.
 /// - `degraded`: anything in between.
 fn project_monitor_status(
     monitor_count: i64,
@@ -218,12 +221,15 @@ fn project_monitor_status(
     operational_count: i64,
     major_outage_count: i64,
     no_address_count: i64,
+    not_applicable_count: i64,
 ) -> &'static str {
-    let checked = monitor_count - undeployed_count - no_address_count;
+    let checked = monitor_count - undeployed_count - no_address_count - not_applicable_count;
     if monitor_count == 0 {
         "no_monitors"
     } else if checked <= 0 && no_address_count > 0 {
         "no_address"
+    } else if checked <= 0 && not_applicable_count > 0 {
+        "not_applicable"
     } else if checked <= 0 {
         "not_deployed"
     } else if operational_count == checked {
@@ -243,7 +249,7 @@ fn runtime_monitor_status(
     healthy: i64,
     unhealthy: i64,
 ) -> Option<&'static str> {
-    if external != "no_address" || count == 0 {
+    if !matches!(external, "no_address" | "not_applicable") || count == 0 {
         return None;
     }
     Some(if unhealthy > 0 {
@@ -844,7 +850,8 @@ impl MonitorService {
     /// Get production health for multiple projects in one query.
     /// Checks only monitors linked to the "production" environment.
     /// Returns a simple status per project: operational, degraded, down,
-    /// not_deployed, or no_monitors (see [`project_monitor_status`]).
+    /// not_deployed, no_address, not_applicable, or no_monitors (see
+    /// [`project_monitor_status`]).
     pub async fn get_projects_monitor_health(
         &self,
         project_ids: &[i32],
@@ -899,6 +906,7 @@ impl MonitorService {
             operational_count: i64,
             major_outage_count: i64,
             no_address_count: i64,
+            not_applicable_count: i64,
             runtime_count: i64,
             runtime_healthy: i64,
             runtime_unhealthy: i64,
@@ -923,6 +931,21 @@ impl MonitorService {
         // probed (the checker skips it), so its missing check is "nothing to
         // check yet", not an outage: it is counted separately and kept out of
         // the operational/outage tallies.
+        //
+        // So is the monitor of a background worker (`worker`): the checker
+        // retires it with a single `unknown` row and then writes nothing
+        // (`check_monitor_with`), so its latest check is neither a failure
+        // nor, once that row is a day old, a missed check. Whether the HTTP
+        // check applies is therefore read from the current deployment, with
+        // `HealthCheckService::is_portless_deployment`'s rule, and not from
+        // the checks: a later deployment with a port counts again at once,
+        // and one without stops counting at once.
+        //
+        // With no uptime check, runtime health answers. For a workload on a
+        // worker node it always does (`unknown` without a fresh observation).
+        // For a background worker on this host it does once something has
+        // observed it, while runtime monitoring is on: before that there is
+        // no claim to make, and an observation that expired is `unknown`.
         let sql = format!(
             r#"
             SELECT
@@ -930,19 +953,22 @@ impl MonitorService {
                 COUNT(sm.id) as monitor_count,
                 COUNT(sm.id) FILTER (WHERE e.current_deployment_id IS NULL) as undeployed_count,
                 COUNT(lc.status) FILTER (
-                    WHERE e.current_deployment_id IS NOT NULL AND lc.status = 'operational'
+                    WHERE e.current_deployment_id IS NOT NULL AND worker.deployment_id IS NULL
+                      AND lc.status = 'operational'
                 ) as operational_count,
                 COUNT(*) FILTER (
-                    WHERE e.current_deployment_id IS NOT NULL
+                    WHERE e.current_deployment_id IS NOT NULL AND worker.deployment_id IS NULL
                       AND (lc.status = 'major_outage' OR lc.status IS NULL)
                 ) as major_outage_count,
                 COUNT(lc.status) FILTER (
-                    WHERE e.current_deployment_id IS NOT NULL AND lc.status = 'no_address'
+                    WHERE e.current_deployment_id IS NOT NULL AND worker.deployment_id IS NULL
+                      AND lc.status = 'no_address'
                 ) as no_address_count,
-                COUNT(*) FILTER (WHERE lc.status = 'no_address' AND rh.has_worker) AS runtime_count,
-                COUNT(*) FILTER (WHERE lc.status = 'no_address' AND rh.has_worker AND rh.state = 'healthy') AS runtime_healthy,
-                COUNT(*) FILTER (WHERE lc.status = 'no_address' AND rh.has_worker AND rh.state = 'unhealthy') AS runtime_unhealthy,
-                MIN(rh.reason) FILTER (WHERE lc.status = 'no_address' AND rh.has_worker AND rh.state = 'unhealthy') AS runtime_reason
+                COUNT(*) FILTER (WHERE worker.deployment_id IS NOT NULL) as not_applicable_count,
+                COUNT(*) FILTER (WHERE rh.answers) AS runtime_count,
+                COUNT(*) FILTER (WHERE rh.answers AND rh.state = 'healthy') AS runtime_healthy,
+                COUNT(*) FILTER (WHERE rh.answers AND rh.state = 'unhealthy') AS runtime_unhealthy,
+                MIN(rh.reason) FILTER (WHERE rh.answers AND rh.state = 'unhealthy') AS runtime_reason
             FROM status_monitors sm
             JOIN environments e ON e.id = sm.environment_id
                 AND e.project_id = sm.project_id
@@ -956,11 +982,29 @@ impl MonitorService {
                 ORDER BY sc.checked_at DESC
                 LIMIT 1
             ) lc ON true
+            LEFT JOIN (
+                SELECT d.id AS deployment_id
+                FROM environments we
+                JOIN deployments d ON d.id = we.current_deployment_id
+                    AND d.static_dir_location IS NULL
+                JOIN deployment_containers c ON c.deployment_id = d.id
+                    AND c.deleted_at IS NULL
+                WHERE we.project_id IN ({placeholders})
+                  AND we.deleted_at IS NULL
+                GROUP BY d.id
+                HAVING COUNT(c.container_port) = 0
+            ) worker ON worker.deployment_id = e.current_deployment_id
             LEFT JOIN LATERAL (
                 SELECT
-                    EXISTS (SELECT 1 FROM deployment_containers c
+                    (EXISTS (SELECT 1 FROM deployment_containers c
                         WHERE c.deployment_id = e.current_deployment_id
-                          AND c.deleted_at IS NULL AND c.node_id IS NOT NULL) AS has_worker,
+                          AND c.deleted_at IS NULL AND c.node_id IS NOT NULL)
+                      OR (worker.deployment_id IS NOT NULL
+                          AND COALESCE(h.enabled, TRUE) AND NOT COALESCE(h.paused, FALSE)
+                          AND EXISTS (SELECT 1 FROM runtime_health_assignments a
+                            WHERE a.revision_id = r.id AND a.retired_at IS NULL
+                              AND a.observed_at IS NOT NULL))
+                    ) AS answers,
                     CASE WHEN h.enabled AND NOT h.paused AND NOT e.sleeping
                         AND h.valid_until > NOW() AND h.revision_id = r.id
                         AND r.configuration->>'unavailable_reason' IS NULL
@@ -989,7 +1033,7 @@ impl MonitorService {
                     AND r.environment_id = e.id AND r.project_id = e.project_id
                 LEFT JOIN runtime_health_environments h ON h.environment_id = e.id
                 WHERE d.id = e.current_deployment_id AND d.state IN ('completed', 'deployed')
-            ) rh ON lc.status = 'no_address'
+            ) rh ON lc.status = 'no_address' OR worker.deployment_id IS NOT NULL
             WHERE sm.project_id IN ({placeholders})
               AND sm.is_active = true
             GROUP BY sm.project_id
@@ -1020,6 +1064,7 @@ impl MonitorService {
                 r.operational_count,
                 r.major_outage_count,
                 r.no_address_count,
+                r.not_applicable_count,
             );
 
             health_map.insert(
@@ -1835,7 +1880,7 @@ mod tests {
             );
         }
     }
-    use sea_orm::{ActiveModelTrait, PaginatorTrait, Set};
+    use sea_orm::{ActiveModelTrait, ConnectionTrait, PaginatorTrait, Set};
     use temps_entities::{environments, projects, upstream_config::UpstreamList};
     use temps_test_utils::TestDatabase;
 
@@ -3756,51 +3801,487 @@ mod tests {
         assert_eq!(health[0].status, "down");
     }
 
+    // ── Background workers: a retired HTTP monitor ─────────────
+
+    /// What `retire_http_monitor` (temps-monitoring) writes, once, when the
+    /// environment's deployment exposes no port.
+    async fn retire_monitor(db: &Arc<DatabaseConnection>, monitor_id: i32, age: &str) {
+        db.execute(sea_orm::Statement::from_sql_and_values(
+            sea_orm::DatabaseBackend::Postgres,
+            "INSERT INTO status_checks (monitor_id, status, checked_at, error_message) \
+             VALUES ($1, 'unknown', NOW() - $2::interval, \
+                     'HTTP monitoring does not apply to a background worker')",
+            [monitor_id.into(), age.into()],
+        ))
+        .await
+        .unwrap();
+    }
+
+    /// The environment's monitor as the scheduler sees it, without
+    /// `create_monitor`'s bootstrap check.
+    async fn insert_monitor(
+        db: &Arc<DatabaseConnection>,
+        environment: &environments::Model,
+    ) -> i32 {
+        status_monitors::ActiveModel {
+            project_id: Set(environment.project_id),
+            environment_id: Set(Some(environment.id)),
+            name: Set("Production Monitor".to_string()),
+            monitor_type: Set("web".to_string()),
+            check_interval_seconds: Set(60),
+            is_active: Set(true),
+            is_managed: Set(true),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .unwrap()
+        .id
+    }
+
+    /// One container row of the environment's current deployment, on this
+    /// host (`node_id` NULL); a background worker's has no port.
+    async fn insert_container(
+        db: &Arc<DatabaseConnection>,
+        deployment_id: i32,
+        port: Option<i32>,
+    ) -> temps_entities::deployment_containers::Model {
+        let name = format!(
+            "worker-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        );
+        temps_entities::deployment_containers::ActiveModel {
+            deployment_id: Set(deployment_id),
+            container_id: Set(name.clone()),
+            container_name: Set(name),
+            container_port: Set(port),
+            status: Set(Some("running".to_string())),
+            deployed_at: Set(Utc::now()),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .unwrap()
+    }
+
+    /// The single answer of the health query for `project_id`.
+    async fn project_health(
+        service: &MonitorService,
+        project_id: i32,
+    ) -> super::super::types::ProjectMonitorHealth {
+        let mut health = service
+            .get_projects_monitor_health(&[project_id])
+            .await
+            .unwrap();
+        assert_eq!(health.len(), 1);
+        health.remove(0)
+    }
+
+    /// A database with a project whose production environment runs a
+    /// background worker, or `None` without a container runtime.
+    async fn worker_project() -> Option<(
+        TestDatabase,
+        Arc<DatabaseConnection>,
+        MonitorService,
+        environments::Model,
+        i32,
+    )> {
+        let test_db = migrated_test_db().await?;
+        let db = test_db.connection_arc();
+        let service = MonitorService::new(db.clone(), create_mock_config_service(&db));
+        let project = create_test_project(&db).await;
+        let environment = create_production_environment(&db, project.id, true).await;
+        let deployment_id = environment.current_deployment_id.unwrap();
+        Some((test_db, db, service, environment, deployment_id))
+    }
+
+    /// The reported sequence: one retirement row, then nothing. The status
+    /// must not change with that row's age: it used to read "degraded" for a
+    /// day and "down" from then on.
+    #[tokio::test]
+    async fn retired_worker_monitor_is_not_applicable_however_old_its_retirement_is() {
+        let Some((_test_db, db, service, environment, deployment_id)) = worker_project().await
+        else {
+            return;
+        };
+        insert_container(&db, deployment_id, None).await;
+        let monitor_id = insert_monitor(&db, &environment).await;
+
+        // Before the first cycle, right after it, and past the query's
+        // one-day window.
+        let before = project_health(&service, environment.project_id).await;
+        retire_monitor(&db, monitor_id, "25 hours").await;
+        let next_day = project_health(&service, environment.project_id).await;
+        retire_monitor(&db, monitor_id, "1 minute").await;
+        let first_day = project_health(&service, environment.project_id).await;
+
+        assert_eq!(
+            [
+                before.status.as_str(),
+                first_day.status.as_str(),
+                next_day.status.as_str()
+            ],
+            ["not_applicable"; 3]
+        );
+        // No runtime probe was ever recorded for it: no claim either way.
+        assert_eq!(first_day.runtime_status, None);
+    }
+
+    /// HTTP failures recorded before the environment became a worker do not
+    /// outlive the endpoint they were about.
+    #[tokio::test]
+    async fn http_failures_before_the_worker_deployment_do_not_count() {
+        let Some((_test_db, db, service, environment, deployment_id)) = worker_project().await
+        else {
+            return;
+        };
+        insert_container(&db, deployment_id, None).await;
+        let monitor_id = insert_monitor(&db, &environment).await;
+        service
+            .record_check(monitor_id, "major_outage".to_string(), None, None)
+            .await
+            .unwrap();
+
+        let health = project_health(&service, environment.project_id).await;
+        assert_eq!(health.status, "not_applicable");
+    }
+
+    /// A later deployment with a port uses the same monitor again, in both
+    /// directions.
+    #[tokio::test]
+    async fn a_later_deployment_with_a_port_uses_the_monitor_again() {
+        let Some((_test_db, db, service, environment, worker)) = worker_project().await else {
+            return;
+        };
+        insert_container(&db, worker, None).await;
+        let monitor_id = insert_monitor(&db, &environment).await;
+        retire_monitor(&db, monitor_id, "2 minutes").await;
+        let project_id = environment.project_id;
+
+        let web = temps_entities::deployments::ActiveModel {
+            project_id: Set(project_id),
+            environment_id: Set(environment.id),
+            slug: Set(format!("{}-web", environment.slug)),
+            state: Set("completed".to_string()),
+            metadata: Set(Some(
+                temps_entities::deployments::DeploymentMetadata::default(),
+            )),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .unwrap();
+        insert_container(&db, web.id, Some(3000)).await;
+        let mut active: environments::ActiveModel = environment.clone().into();
+        active.current_deployment_id = Set(Some(web.id));
+        active.update(db.as_ref()).await.unwrap();
+
+        service
+            .record_check(monitor_id, "major_outage".to_string(), None, None)
+            .await
+            .unwrap();
+        assert_eq!(project_health(&service, project_id).await.status, "down");
+        service
+            .record_check(monitor_id, "operational".to_string(), Some(20), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            project_health(&service, project_id).await.status,
+            "operational"
+        );
+
+        // Rolled back to the worker.
+        let mut active: environments::ActiveModel = environment.into();
+        active.current_deployment_id = Set(Some(worker));
+        active.update(db.as_ref()).await.unwrap();
+        assert_eq!(
+            project_health(&service, project_id).await.status,
+            "not_applicable"
+        );
+    }
+
+    /// Whether the HTTP monitor applies is decided as the checker decides it:
+    /// only a deployment whose live containers all declare no port, and which
+    /// serves no static files, is a background worker.
+    #[tokio::test]
+    async fn only_what_the_checker_calls_portless_is_not_applicable() {
+        let Some((_test_db, db, service, environment, deployment_id)) = worker_project().await
+        else {
+            return;
+        };
+        let monitor_id = insert_monitor(&db, &environment).await;
+        service
+            .record_check(monitor_id, "major_outage".to_string(), None, None)
+            .await
+            .unwrap();
+        let project_id = environment.project_id;
+        let agree = |status: &'static str| {
+            let (db, service) = (db.clone(), &service);
+            async move {
+                assert_eq!(project_health(service, project_id).await.status, status);
+                assert_eq!(
+                    super::super::health_check_service::HealthCheckService::is_portless_deployment(
+                        db.as_ref(),
+                        deployment_id
+                    )
+                    .await
+                    .unwrap(),
+                    status == "not_applicable"
+                );
+            }
+        };
+
+        // No container rows: nothing says it is a worker.
+        agree("down").await;
+        let worker = insert_container(&db, deployment_id, None).await;
+        agree("not_applicable").await;
+        // One replica that declares a port keeps the HTTP check.
+        let web = insert_container(&db, deployment_id, Some(8080)).await;
+        agree("down").await;
+        // ... until it is gone.
+        let mut web: temps_entities::deployment_containers::ActiveModel = web.into();
+        web.deleted_at = Set(Some(Utc::now()));
+        web.update(db.as_ref()).await.unwrap();
+        agree("not_applicable").await;
+        // A stopped worker is still a worker.
+        let mut stopped: temps_entities::deployment_containers::ActiveModel = worker.into();
+        stopped.status = Set(Some("stopped".to_string()));
+        stopped.update(db.as_ref()).await.unwrap();
+        agree("not_applicable").await;
+
+        // Static files are served over HTTP whatever the containers declare.
+        temps_entities::deployments::Entity::update_many()
+            .col_expr(
+                temps_entities::deployments::Column::StaticDirLocation,
+                Expr::value("/srv/static"),
+            )
+            .filter(temps_entities::deployments::Column::Id.eq(deployment_id))
+            .exec(db.as_ref())
+            .await
+            .unwrap();
+        assert_eq!(project_health(&service, project_id).await.status, "down");
+    }
+
+    /// A worker on this host is read from its own runtime health, exactly as
+    /// one on a worker node is, and only while that observation is fresh.
+    #[tokio::test]
+    async fn a_local_worker_reports_its_runtime_health() {
+        let Some((_test_db, db, service, environment, deployment_id)) = worker_project().await
+        else {
+            return;
+        };
+        let container = insert_container(&db, deployment_id, None).await;
+        let monitor_id = insert_monitor(&db, &environment).await;
+        retire_monitor(&db, monitor_id, "1 minute").await;
+        let project_id = environment.project_id;
+        let sql = |statement: String| {
+            let db = db.clone();
+            async move { db.execute_unprepared(&statement).await.unwrap() }
+        };
+        const REVISION: &str = "00000000-0000-4000-8000-000000000001";
+        sql(format!(
+            "INSERT INTO runtime_health_revisions \
+             (id, deployment_id, environment_id, project_id, configuration) \
+             VALUES ('{REVISION}', {deployment_id}, {}, {project_id}, '{{\"kind\":\"process\"}}')",
+            environment.id
+        ))
+        .await;
+        sql(format!(
+            "INSERT INTO runtime_health_assignments \
+             (id, revision_id, container_record_id) \
+             VALUES (gen_random_uuid(), '{REVISION}', {})",
+            container.id
+        ))
+        .await;
+
+        // The deployment records what to observe. Until something does (it
+        // never might), there is no claim either way and the console falls
+        // back to the containers' own state: after the deployment, once the
+        // environment is accounted for, and with the probe authorized.
+        let health = project_health(&service, project_id).await;
+        assert_eq!(health.status, "not_applicable");
+        assert_eq!(health.runtime_status, None, "recorded");
+        sql(format!(
+            "INSERT INTO runtime_health_environments \
+             (environment_id, revision_id, state, reason, accounted_at) \
+             VALUES ({}, '{REVISION}', 'unknown', 'not_checked', NOW())",
+            environment.id
+        ))
+        .await;
+        let health = project_health(&service, project_id).await;
+        assert_eq!(health.runtime_status, None, "accounted");
+        sql(
+            "UPDATE runtime_health_assignments SET lease_until = NOW() + INTERVAL '1 hour', \
+             activated_at = NOW()"
+                .into(),
+        )
+        .await;
+        let health = project_health(&service, project_id).await;
+        assert_eq!(health.runtime_status, None, "authorized");
+
+        sql(
+            "UPDATE runtime_health_assignments SET state = 'healthy', reason = 'passed', \
+             observed_at = NOW(), valid_until = NOW() + INTERVAL '1 hour'"
+                .into(),
+        )
+        .await;
+        sql(
+            "UPDATE runtime_health_environments SET state = 'healthy', reason = 'passed', \
+             valid_until = NOW() + INTERVAL '1 hour', accounted_at = NOW()"
+                .into(),
+        )
+        .await;
+
+        let health = project_health(&service, project_id).await;
+        assert_eq!(health.status, "not_applicable");
+        assert_eq!(health.runtime_status.as_deref(), Some("healthy"));
+        assert_eq!(health.runtime_reason, None);
+
+        sql(
+            "UPDATE runtime_health_assignments SET state = 'unhealthy', reason = 'not_running'"
+                .into(),
+        )
+        .await;
+        sql(
+            "UPDATE runtime_health_environments SET state = 'unhealthy', reason = 'probe_failed'"
+                .into(),
+        )
+        .await;
+        let health = project_health(&service, project_id).await;
+        assert_eq!(health.runtime_status.as_deref(), Some("unhealthy"));
+        assert_eq!(
+            health.runtime_reason.as_deref(),
+            Some("The worker reports that the container is not running.")
+        );
+
+        // An expired observation is not evidence of anything.
+        sql(
+            "UPDATE runtime_health_environments SET valid_until = NOW() - INTERVAL '1 second'"
+                .into(),
+        )
+        .await;
+        let health = project_health(&service, project_id).await;
+        assert_eq!(health.runtime_status.as_deref(), Some("unknown"));
+
+        // Runtime monitoring turned off: nothing observes the worker, so the
+        // console falls back to the containers' own state.
+        for policy in ["enabled = FALSE", "enabled = TRUE, paused = TRUE"] {
+            sql(format!("UPDATE runtime_health_environments SET {policy}")).await;
+            let health = project_health(&service, project_id).await;
+            assert_eq!(health.status, "not_applicable", "{policy}");
+            assert_eq!(health.runtime_status, None, "{policy}");
+        }
+    }
+
+    /// On a worker node, runtime health is the only view of the workload: with
+    /// nothing observed it is unknown, whether the environment has a port
+    /// nobody can reach yet or is a background worker.
+    #[tokio::test]
+    async fn a_workload_on_a_worker_node_without_observations_is_unknown() {
+        let Some((_test_db, db, service, environment, deployment_id)) = worker_project().await
+        else {
+            return;
+        };
+        let container = insert_container(&db, deployment_id, Some(8080)).await;
+        let monitor_id = insert_monitor(&db, &environment).await;
+        service
+            .record_check(monitor_id, "no_address".to_string(), None, None)
+            .await
+            .unwrap();
+        let project_id = environment.project_id;
+
+        // On this host, a port nobody can reach is not read from runtime
+        // health.
+        let health = project_health(&service, project_id).await;
+        assert_eq!(health.status, "no_address");
+        assert_eq!(health.runtime_status, None);
+
+        let node = temps_entities::nodes::ActiveModel {
+            name: Set("worker-a".to_string()),
+            address: Set("https://192.0.2.10:3100".to_string()),
+            private_address: Set("192.0.2.10".to_string()),
+            token_hash: Set("hash".to_string()),
+            status: Set("active".to_string()),
+            role: Set("worker".to_string()),
+            labels: Set(serde_json::json!({})),
+            capacity: Set(serde_json::json!({})),
+            created_at: Set(Utc::now()),
+            updated_at: Set(Utc::now()),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .unwrap();
+        let mut remote: temps_entities::deployment_containers::ActiveModel = container.into();
+        remote.node_id = Set(Some(node.id));
+        let container = remote.update(db.as_ref()).await.unwrap();
+        let health = project_health(&service, project_id).await;
+        assert_eq!(health.status, "no_address");
+        assert_eq!(health.runtime_status.as_deref(), Some("unknown"));
+
+        let mut portless: temps_entities::deployment_containers::ActiveModel = container.into();
+        portless.container_port = Set(None);
+        portless.update(db.as_ref()).await.unwrap();
+        let health = project_health(&service, project_id).await;
+        assert_eq!(health.status, "not_applicable");
+        assert_eq!(health.runtime_status.as_deref(), Some("unknown"));
+    }
+
     // ── project_monitor_status ──────────────────────────────────────────────
 
     #[test]
     fn never_deployed_project_is_not_deployed_rather_than_down() {
         // One managed production monitor, environment never deployed: the
         // checker skips it, so there is no check row at all.
-        assert_eq!(project_monitor_status(1, 1, 0, 0, 0), "not_deployed");
+        assert_eq!(project_monitor_status(1, 1, 0, 0, 0, 0), "not_deployed");
     }
 
     #[test]
     fn project_without_monitors_is_no_monitors() {
-        assert_eq!(project_monitor_status(0, 0, 0, 0, 0), "no_monitors");
+        assert_eq!(project_monitor_status(0, 0, 0, 0, 0, 0), "no_monitors");
     }
 
     #[test]
     fn deployed_project_with_all_checks_passing_is_operational() {
-        assert_eq!(project_monitor_status(1, 0, 1, 0, 0), "operational");
+        assert_eq!(project_monitor_status(1, 0, 1, 0, 0, 0), "operational");
     }
 
     #[test]
     fn deployed_project_with_all_checks_failing_is_down() {
-        assert_eq!(project_monitor_status(2, 0, 0, 2, 0), "down");
+        assert_eq!(project_monitor_status(2, 0, 0, 2, 0, 0), "down");
     }
 
     /// An undeployed monitor alongside a healthy deployed one must not drag
     /// the project to "degraded".
     #[test]
     fn undeployed_monitors_do_not_count_against_deployed_ones() {
-        assert_eq!(project_monitor_status(2, 1, 1, 0, 0), "operational");
-        assert_eq!(project_monitor_status(2, 1, 0, 1, 0), "down");
+        assert_eq!(project_monitor_status(2, 1, 1, 0, 0, 0), "operational");
+        assert_eq!(project_monitor_status(2, 1, 0, 1, 0, 0), "down");
     }
 
     #[test]
     fn mixed_results_are_degraded() {
-        assert_eq!(project_monitor_status(3, 0, 1, 1, 0), "degraded");
+        assert_eq!(project_monitor_status(3, 0, 1, 1, 0, 0), "degraded");
     }
 
     /// ADR 068 D4: a monitor with nothing to probe is grey, never down, and
     /// never drags a checked one down.
     #[test]
     fn no_address_is_neutral() {
-        assert_eq!(project_monitor_status(1, 0, 0, 0, 1), "no_address");
-        assert_eq!(project_monitor_status(2, 1, 0, 0, 1), "no_address");
-        assert_eq!(project_monitor_status(2, 0, 1, 0, 1), "operational");
-        assert_eq!(project_monitor_status(2, 0, 0, 1, 1), "down");
+        assert_eq!(project_monitor_status(1, 0, 0, 0, 1, 0), "no_address");
+        assert_eq!(project_monitor_status(2, 1, 0, 0, 1, 0), "no_address");
+        assert_eq!(project_monitor_status(2, 0, 1, 0, 1, 0), "operational");
+        assert_eq!(project_monitor_status(2, 0, 0, 1, 1, 0), "down");
+    }
+
+    /// A background worker's retired HTTP monitor is neutral in the same way.
+    #[test]
+    fn not_applicable_is_neutral() {
+        assert_eq!(project_monitor_status(1, 0, 0, 0, 0, 1), "not_applicable");
+        assert_eq!(project_monitor_status(2, 1, 0, 0, 0, 1), "not_applicable");
+        assert_eq!(project_monitor_status(2, 0, 1, 0, 0, 1), "operational");
+        assert_eq!(project_monitor_status(2, 0, 0, 1, 0, 1), "down");
+        assert_eq!(project_monitor_status(2, 0, 0, 0, 1, 1), "no_address");
     }
 }
 
@@ -3821,6 +4302,11 @@ mod worker_runtime_status_tests {
             runtime_monitor_status("no_address", 2, 1, 0),
             Some("unknown")
         );
+        assert_eq!(
+            runtime_monitor_status("not_applicable", 1, 1, 0),
+            Some("healthy")
+        );
+        assert_eq!(runtime_monitor_status("not_applicable", 0, 0, 0), None);
         assert_eq!(runtime_monitor_status("down", 1, 1, 0), None);
         assert_eq!(runtime_monitor_status("no_address", 0, 0, 0), None);
     }

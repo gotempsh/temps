@@ -269,6 +269,38 @@ describe('worker runtime health', () => {
       })
     ).toMatchObject({ tone: 'idle', label: 'Health unknown' })
   })
+  test('a background worker is read from its runtime health', () => {
+    const healthy = projectHealthIndicator({
+      health: summary({ status: 'unknown', total_requests: 0 }),
+      monitor: { status: 'not_applicable', runtime_status: 'healthy' },
+    })
+    expect(healthy).toMatchObject({ tone: 'healthy', label: 'Healthy' })
+    // It has no address, and never will: reachability is not its next step.
+    expect(healthy.detail).not.toContain('reachability')
+    expect(
+      projectHealthIndicator({
+        monitor: {
+          status: 'not_applicable',
+          runtime_status: 'unhealthy',
+          runtime_reason: 'The container is not running.',
+        },
+      })
+    ).toMatchObject({ tone: 'down', detail: 'The container is not running.' })
+    expect(
+      projectHealthIndicator({
+        monitor: { status: 'not_applicable', runtime_status: 'unknown' },
+      })
+    ).toMatchObject({ tone: 'idle', label: 'Health unknown' })
+  })
+  test('a background worker nothing observes is neutral and not sent to add a monitor', () => {
+    const idle = projectHealthIndicator({
+      health: summary({ status: 'unknown', total_requests: 0 }),
+      monitor: { status: 'not_applicable', runtime_status: null },
+    })
+    expect(idle).toMatchObject({ tone: 'idle', label: 'Background worker' })
+    expect(idle.detail).not.toContain('Add an uptime monitor')
+    expect(idle.detail).not.toContain('nobody can reach')
+  })
   test('a passing worker does not hide a failed public check', () => {
     expect(
       projectHealthIndicator({

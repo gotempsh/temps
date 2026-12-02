@@ -2,7 +2,12 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { describe, expect, test } from 'bun:test'
-import { canDeleteProjects, isInstanceAdmin } from './instance-admin'
+import {
+  canCreateApiKeys,
+  canDeleteProjects,
+  canGrantProjectWrites,
+  isInstanceAdmin,
+} from './instance-admin'
 
 describe('isInstanceAdmin', () => {
   test('admin and platform_admin administer the instance', () => {
@@ -49,4 +54,18 @@ describe('canDeleteProjects', () => {
     expect(canDeleteProjects(undefined)).toBe(false)
     expect(canDeleteProjects(null)).toBe(false)
   })
+})
+
+test('a reader cannot create API keys, so it cannot connect an agent', () => {
+  for (const role of ['admin', 'platform_admin', 'user'])
+    expect(canCreateApiKeys(role)).toBe(true)
+  for (const role of ['reader', 'api_reader', 'custom', 'demo', undefined])
+    expect(canCreateApiKeys(role)).toBe(false)
+})
+
+test('a platform administrator creates keys, but none that change projects', () => {
+  expect(canGrantProjectWrites('admin')).toBe(true)
+  expect(canGrantProjectWrites('user')).toBe(true)
+  for (const role of ['platform_admin', 'reader', undefined])
+    expect(canGrantProjectWrites(role)).toBe(false)
 })

@@ -4,6 +4,7 @@
 //! Control-plane backups (`create_backup`), the pg_dump sidecar and the upload
 //! to S3.
 
+use super::super::backup_alarms::{BackupScope, BackupTarget};
 use super::*;
 
 /// Longest engine error kept per service in an aggregated failure message.
@@ -20,11 +21,63 @@ fn bounded_failure_cause(cause: &str) -> String {
 }
 
 impl BackupService {
-    /// Send a backup failure notification
-    pub async fn send_backup_failure_notification(
+    /// Back up one service of a whole-instance run, raising an alarm when that
+    /// fails.
+    async fn backup_service_or_alarm(
+        &self,
+        service: &temps_entities::external_services::Model,
+        s3_source_id: i32,
+        backup_type: &str,
+        created_by: i32,
+        schedule_id: Option<i32>,
+    ) -> Result<temps_entities::external_service_backups::Model, BackupError> {
+        // Before the attempt: a success is newer than this failure when it
+        // started after it, and one may start while this attempt still runs.
+        let attempt_started_at = Utc::now();
+        let error = match self
+            .backup_external_service(service, s3_source_id, backup_type, created_by, schedule_id)
+            .await
+        {
+            Ok(backup) => return Ok(backup),
+            Err(error) => error,
+        };
+
+        let failure_data = BackupFailureData {
+            schedule_id: schedule_id.unwrap_or(-1),
+            schedule_name: format!("External Service: {}", service.name),
+            backup_type: backup_type.to_string(),
+            error: format!("External service backup failed: {}", error),
+            timestamp: Utc::now(),
+        };
+        let scope = BackupScope {
+            target: BackupTarget::Service(service.id),
+            schedule_id,
+            s3_source_id,
+            started_at: attempt_started_at,
+        };
+        if let Err(notify_err) = self
+            .send_backup_failure_notification(failure_data, scope)
+            .await
+        {
+            error!("Failed to send backup failure notification: {}", notify_err);
+        }
+        Err(error)
+    }
+
+    /// Send a backup failure notification. `scope` is what failed: a later
+    /// success of the same thing closes the alarm.
+    pub(crate) async fn send_backup_failure_notification(
         &self,
         backup_failure_data: BackupFailureData,
+        scope: BackupScope,
     ) -> Result<(), BackupError> {
+        let mut metadata = json!({
+            "schedule_name": backup_failure_data.schedule_name,
+            "backup_type": backup_failure_data.backup_type,
+            "timestamp": Utc::now().to_rfc3339(),
+        });
+        scope.record_in(&mut metadata);
+
         let request = FireAlarmRequest {
             project_id: None,
             environment_id: None,
@@ -40,12 +93,7 @@ impl BackupService {
                 backup_failure_data.backup_type,
                 backup_failure_data.error
             ),
-            metadata: Some(json!({
-                "schedule_id": backup_failure_data.schedule_id,
-                "schedule_name": backup_failure_data.schedule_name,
-                "backup_type": backup_failure_data.backup_type,
-                "timestamp": Utc::now().to_rfc3339(),
-            })),
+            metadata: Some(metadata),
         };
 
         self.alarm_service
@@ -216,7 +264,13 @@ impl BackupService {
 
         for service in external_services {
             match self
-                .backup_external_service(&service, s3_source_id, backup_type, created_by)
+                .backup_service_or_alarm(
+                    &service,
+                    s3_source_id,
+                    backup_type,
+                    created_by,
+                    schedule_id,
+                )
                 .await
             {
                 Ok(backup) => {
@@ -233,22 +287,6 @@ impl BackupService {
                         service.name,
                         bounded_failure_cause(&e.to_string())
                     ));
-
-                    // Send notification about this specific failure
-                    let error_msg = format!("External service backup failed: {}", e);
-                    let failure_data = BackupFailureData {
-                        schedule_id: schedule_id.unwrap_or(-1),
-                        schedule_name: format!("External Service: {}", service.name),
-                        backup_type: backup_type.to_string(),
-                        error: error_msg.clone(),
-                        timestamp: Utc::now(),
-                    };
-
-                    if let Err(notify_err) =
-                        self.send_backup_failure_notification(failure_data).await
-                    {
-                        error!("Failed to send backup failure notification: {}", notify_err);
-                    }
 
                     // Continue with next service instead of stopping
                 }
@@ -450,7 +488,9 @@ impl BackupService {
             )
         })?;
         let backup_filename = format!("{}.sql.gz", uuid::Uuid::new_v4());
-        let host_backup_path = backup_dir.join(&backup_filename);
+        // Deletes the dump on every path out of here, a partial one included.
+        let host_backup_path =
+            tempfile::TempPath::try_from_path(backup_dir.join(&backup_filename))?;
         let container_backup_path = format!("/backup/{}", backup_filename);
 
         // Create container config with version-matched postgres image (includes pg_dump).
@@ -465,13 +505,15 @@ impl BackupService {
             cmd: Some(vec!["86400".to_string()]), // 24h: must outlive pg_dump on large DBs (42+ GB)
             env: Some(env_vars),
             user: Some("root".to_string()), // Run as root to ensure write access to bind mount
-            host_config: Some(bollard::models::HostConfig {
-                network_mode: Some("host".to_string()),
-                auto_remove: Some(true),
-                oom_score_adj: Some(-500),
-                binds: Some(vec![format!("{}:/backup:rw", backup_dir.display())]),
-                ..Default::default()
-            }),
+            host_config: Some(temps_docker_util::helper_limits::with_helper_memory_limit(
+                bollard::models::HostConfig {
+                    network_mode: Some("host".to_string()),
+                    auto_remove: Some(true),
+                    oom_score_adj: Some(-500),
+                    binds: Some(vec![format!("{}:/backup:rw", backup_dir.display())]),
+                    ..Default::default()
+                },
+            )),
             ..Default::default()
         };
 
@@ -538,9 +580,13 @@ impl BackupService {
         let stderr_path = format!("/backup/{}", stderr_file_name);
         // pg_dumpall dumps the entire cluster: all databases, roles, and tablespaces.
         // `--database` is only the bootstrap connection target used to enumerate DBs.
-        let pg_dump_shell_cmd = format!(
-            "pg_dumpall --clean --if-exists --no-password --host={} --port={} --username={} --database={} 2>{} | gzip > {}",
-            shell_escape(host), shell_escape(&port_str), shell_escape(username), shell_escape(database), stderr_path, container_backup_path
+        let pg_dump_shell_cmd = temps_docker_util::dump_script::gzip_output_script(
+            &format!(
+                "pg_dumpall --clean --if-exists --no-password --host={} --port={} --username={} --database={} 2>{}",
+                shell_escape(host), shell_escape(&port_str), shell_escape(username), shell_escape(database), stderr_path
+            ),
+            &container_backup_path,
+            "/tmp/temps-dump.status",
         );
 
         let exec = docker
@@ -587,17 +633,9 @@ impl BackupService {
 
         // Check if command was successful
         let exec_inspect = docker.inspect_exec(&exec.id).await?;
-        if let Some(exit_code) = exec_inspect.exit_code {
-            if exit_code != 0 {
-                let stderr = String::from_utf8_lossy(&stderr_data);
-                remove_sidecar(docker.clone(), container_name.clone()).await;
-                let _ = tokio::fs::remove_file(&host_backup_path).await;
-                return Err(anyhow::anyhow!(
-                    "pg_dump failed with exit code {}: {}",
-                    exit_code,
-                    stderr
-                ));
-            }
+        if let Err(reason) = dump_outcome(exec_inspect.exit_code, &stderr_data) {
+            remove_sidecar(docker.clone(), container_name.clone()).await;
+            return Err(anyhow::anyhow!(reason));
         }
 
         // Clean up sidecar container
@@ -614,9 +652,6 @@ impl BackupService {
                     e
                 )
             })?;
-
-        // Clean up the bind-mount backup file
-        let _ = tokio::fs::remove_file(&host_backup_path).await;
 
         info!("PostgreSQL backup completed successfully");
         Ok(())
@@ -658,6 +693,25 @@ impl BackupService {
     }
 }
 
+/// Whether the dump's script succeeded. Docker reporting no exit code is a
+/// failure: nothing says the dump is complete.
+fn dump_outcome(exit_code: Option<i64>, stderr: &[u8]) -> std::result::Result<(), String> {
+    match exit_code {
+        Some(0) => Ok(()),
+        Some(code) => {
+            let stderr = String::from_utf8_lossy(stderr);
+            let hint = temps_docker_util::helper_limits::killed_helper_hint(code)
+                .map(|hint| format!(" ({hint})"))
+                .unwrap_or_default();
+            Err(format!(
+                "pg_dumpall failed with exit code {code}{hint}: {}",
+                stderr.trim()
+            ))
+        }
+        None => Err("pg_dumpall ended without an exit code".to_string()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::deletion::validated_snapshot_prefix;
@@ -665,6 +719,19 @@ mod tests {
     use super::*;
     use sea_orm::{DatabaseBackend, MockDatabase};
     use temps_core::EncryptionService;
+
+    #[test]
+    fn only_a_dump_that_exited_zero_is_a_backup() {
+        assert_eq!(dump_outcome(Some(0), b"a warning"), Ok(()));
+        let killed = dump_outcome(Some(137), b"").expect_err("killed");
+        assert!(killed.contains("memory limit"), "{killed}");
+        let failed = dump_outcome(Some(1), b"connection refused\n").expect_err("failed");
+        assert!(
+            failed.ends_with("exit code 1: connection refused"),
+            "{failed}"
+        );
+        assert!(dump_outcome(None, b"").is_err());
+    }
 
     /// #1355: a whole-instance failure names each failed service with its
     /// own cause, trimmed so one verbose engine error cannot bury the rest.
@@ -1161,6 +1228,244 @@ mod tests {
             Arc::new(EncryptionService::new("test_encryption_key_1234567890ab").unwrap()),
             Arc::new(NoopJobQueue),
         )
+    }
+
+    /// The row of a service backed up in a schedule's run names the schedule,
+    /// so a success of it ends the schedule's failure; its `schedule_id` stays
+    /// empty, or the schedule's retention would delete it. The alarm of a
+    /// failure dates from before the attempt: a success that started while it
+    /// ran is newer.
+    #[tokio::test]
+    async fn a_service_backup_names_its_schedule_and_fails_as_of_its_start() {
+        let key = "test_encryption_key_1234567890ab";
+        let encrypted = EncryptionService::new(key)
+            .unwrap()
+            .encrypt_string("test-credential")
+            .unwrap();
+        let now = Utc::now();
+        let source = temps_entities::s3_sources::Model {
+            id: 4,
+            name: "source".to_string(),
+            bucket_name: "bucket".to_string(),
+            region: "test-region-1".to_string(),
+            endpoint: Some("http://127.0.0.1:9".to_string()),
+            bucket_path: String::new(),
+            access_key_id: encrypted.clone(),
+            secret_key: encrypted,
+            session_token: None,
+            credentials_expire_at: None,
+            force_path_style: None,
+            is_default: false,
+            managed_by_cloud: false,
+            lifecycle_reconcile_failed_at: None,
+            lifecycle_reconcile_generation: 0,
+            created_at: now,
+            updated_at: now,
+            backing_service_id: None,
+            worker_credentials: temps_entities::s3_sources::WORKER_CREDENTIALS_SCOPED.to_string(),
+        };
+        for schedule_id in [Some(3), None] {
+            let db = Arc::new(
+                MockDatabase::new(DatabaseBackend::Postgres)
+                    .append_query_results([vec![source.clone()]])
+                    .append_query_results([vec![redis_service(now)]])
+                    .append_query_results([vec![redis_service(now)]])
+                    .append_query_errors([sea_orm::DbErr::Custom("disk full".to_string())])
+                    .into_connection(),
+            );
+            let alarm_db = Arc::new(
+                MockDatabase::new(DatabaseBackend::Postgres)
+                    .append_query_results([[std::collections::BTreeMap::from([(
+                        "num_items",
+                        sea_orm::Value::BigInt(Some(0)),
+                    )])]])
+                    .append_query_errors([sea_orm::DbErr::Custom("down".to_string())])
+                    .into_connection(),
+            );
+            let service = service_with_alarm_db(db.clone(), alarm_db.clone());
+            let error = service
+                .backup_service_or_alarm(&redis_service(now), 4, "full", 1, schedule_id)
+                .await
+                .expect_err("the row cannot be written");
+            assert!(error.to_string().contains("disk full"), "{error}");
+            drop(service);
+
+            let row = inserted(db);
+            let metadata: serde_json::Value = row
+                .iter()
+                .find_map(|value| match value {
+                    sea_orm::Value::String(Some(text)) => serde_json::from_str(text)
+                        .ok()
+                        .filter(serde_json::Value::is_object),
+                    _ => None,
+                })
+                .expect("the row has metadata");
+            assert_eq!(metadata["service_id"], 7);
+            assert_eq!(
+                metadata["on_behalf_of_schedule_id"],
+                serde_json::json!(schedule_id)
+            );
+            assert!(
+                !row.contains(&sea_orm::Value::Int(Some(3))),
+                "the column stays empty: {row:?}"
+            );
+            let row_started_at = row
+                .iter()
+                .find_map(|value| match value {
+                    sea_orm::Value::ChronoDateTimeUtc(Some(at)) => Some(**at),
+                    _ => None,
+                })
+                .expect("the row has a start");
+
+            let alarm = inserted(alarm_db)
+                .into_iter()
+                .find_map(|value| match value {
+                    sea_orm::Value::Json(Some(metadata)) => Some(*metadata),
+                    _ => None,
+                })
+                .expect("the alarm has metadata");
+            assert_eq!(alarm["schedule_id"], serde_json::json!(schedule_id));
+            let alarm_started_at = chrono::DateTime::parse_from_rfc3339(
+                alarm["backup_started_at"].as_str().expect("a start"),
+            )
+            .expect("a time");
+            assert!(alarm_started_at <= row_started_at);
+        }
+    }
+
+    /// Values of the one row inserted on `db`.
+    fn inserted(db: Arc<sea_orm::DatabaseConnection>) -> Vec<sea_orm::Value> {
+        Arc::try_unwrap(db)
+            .expect("the service released its handle")
+            .into_transaction_log()
+            .iter()
+            .flat_map(|transaction| transaction.statements())
+            .find(|statement| statement.sql.starts_with("INSERT"))
+            .and_then(|statement| statement.values.clone())
+            .expect("a row was inserted")
+            .0
+    }
+
+    fn redis_service(now: chrono::DateTime<Utc>) -> temps_entities::external_services::Model {
+        temps_entities::external_services::Model {
+            id: 7,
+            name: "sessions".to_string(),
+            service_type: "redis".to_string(),
+            topology: "standalone".to_string(),
+            status: "running".to_string(),
+            created_at: now,
+            updated_at: now,
+            node_id: None,
+            version: None,
+            slug: None,
+            config: Some(
+                EncryptionService::new(MANAGER_KEY)
+                    .unwrap()
+                    .encrypt_string("{}")
+                    .unwrap(),
+            ),
+            error_message: None,
+            health_status: None,
+            last_health_check_at: None,
+            last_health_error: None,
+            consecutive_health_failures: 0,
+            health_metadata: None,
+            metrics_enabled: false,
+            default_backup_provisioned: false,
+            created_by_user_id: None,
+            container_name: None,
+            continuous_archive_s3_source_id: None,
+            continuous_archive_pinned_at: None,
+            workload_mode: Default::default(),
+            log_ingest_lines_per_sec: None,
+            log_ingest_kib_per_sec: None,
+            healthcheck_interval_secs: None,
+            healthcheck_start_interval_secs: None,
+            healthcheck_start_period_secs: None,
+            healthcheck_timeout_secs: None,
+            healthcheck_retries: None,
+        }
+    }
+
+    fn service_with_alarm_db(
+        db: Arc<sea_orm::DatabaseConnection>,
+        alarm_db: Arc<sea_orm::DatabaseConnection>,
+    ) -> BackupService {
+        BackupService::new(
+            db.clone(),
+            create_mock_external_service_manager(db),
+            Arc::new(AlarmService::new(
+                alarm_db,
+                Arc::new(TestNotificationService),
+                Arc::new(NoopJobQueue),
+            )),
+            create_mock_config_service(),
+            Arc::new(EncryptionService::new("test_encryption_key_1234567890ab").unwrap()),
+            Arc::new(NoopJobQueue),
+        )
+    }
+
+    /// Without its scope nothing could tell which later success ends it.
+    #[tokio::test]
+    async fn a_failure_notification_records_what_failed() {
+        let alarm_db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([[std::collections::BTreeMap::from([(
+                    "num_items",
+                    sea_orm::Value::BigInt(Some(0)),
+                )])]])
+                .append_query_errors([sea_orm::DbErr::Custom("connection reset".to_string())])
+                .into_connection(),
+        );
+        let db = Arc::new(MockDatabase::new(DatabaseBackend::Postgres).into_connection());
+        let service = service_with_alarm_db(db, alarm_db.clone());
+        let scope = BackupScope {
+            target: BackupTarget::Service(7),
+            schedule_id: None,
+            s3_source_id: 4,
+            started_at: Utc::now(),
+        };
+
+        // The insert itself fails: an alarm that cannot be raised is an error.
+        let error = service
+            .send_backup_failure_notification(
+                BackupFailureData {
+                    schedule_id: -1,
+                    schedule_name: "External Service: orders-db".to_string(),
+                    backup_type: "full".to_string(),
+                    error: "bucket unreachable".to_string(),
+                    timestamp: scope.started_at,
+                },
+                scope,
+            )
+            .await
+            .expect_err("the alarm row is not written");
+        assert!(error.to_string().contains("connection reset"), "{error}");
+
+        drop(service);
+        let log = Arc::try_unwrap(alarm_db)
+            .expect("the service released its handle")
+            .into_transaction_log();
+        let mut recorded = serde_json::json!({});
+        scope.record_in(&mut recorded);
+        let insert = log
+            .iter()
+            .flat_map(|transaction| transaction.statements())
+            .find(|statement| statement.sql.starts_with("INSERT"))
+            .expect("an alarm was inserted");
+        let metadata = insert
+            .values
+            .as_ref()
+            .and_then(|values| {
+                values.0.iter().find_map(|value| match value {
+                    sea_orm::Value::Json(Some(metadata)) => Some(metadata.as_ref().clone()),
+                    _ => None,
+                })
+            })
+            .expect("the alarm has metadata");
+        for (key, value) in recorded.as_object().expect("a scope is an object") {
+            assert_eq!(&metadata[key], value, "{key}");
+        }
     }
 
     /// The main Temps database always runs on TimescaleDB, so the pg_dump sidecar

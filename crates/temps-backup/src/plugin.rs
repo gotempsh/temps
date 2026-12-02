@@ -31,8 +31,8 @@ use crate::{
     handlers::{self, create_backup_app_state, BackupAppState},
     managed_schedule::ManagedScheduleProvisioner,
     services::{
-        sweep_backup_alerts, BackupNotificationAdapter, BackupService, RestoreService,
-        S3LifecycleService,
+        close_recovered_backup_alarms, sweep_backup_alerts, BackupNotificationAdapter,
+        BackupService, RestoreService, S3LifecycleService,
     },
 };
 use temps_providers::externalsvc::postgres_upgrade::{
@@ -688,6 +688,13 @@ impl TempsPlugin for BackupPlugin {
                 ),
             }
 
+            // Closes the failure alarms a later backup made obsolete.
+            spawn_backup_alarm_recovery(
+                db.clone(),
+                context.require_service::<temps_alarms::alarm_service::AlarmService>(),
+                std::time::Duration::from_secs(5 * 60),
+            );
+
             // Alert watcher: detects overdue schedules and stalled jobs. Fires
             // every 5 minutes; `Skip` so a slow DB doesn't accumulate ticks.
             let alert_db = db.clone();
@@ -988,6 +995,39 @@ async fn reconcile_restores_with_retry(
     );
 }
 
+/// Run [`close_recovered_backup_alarms`] every `every`, in a task of its own: a
+/// slow notification provider must not delay the checks that open alerts. One
+/// pass at a time, and a pass that overruns the interval is followed by a full
+/// interval, not by the ticks it missed.
+fn spawn_backup_alarm_recovery(
+    db: Arc<sea_orm::DatabaseConnection>,
+    alarm_service: Arc<temps_alarms::alarm_service::AlarmService>,
+    every: std::time::Duration,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(every);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let failures = FailureLatch::default();
+        loop {
+            tick.tick().await;
+            match close_recovered_backup_alarms(db.as_ref(), alarm_service.as_ref()).await {
+                Ok(closed) => {
+                    report_periodic_success(&failures, "backup alarm sweep");
+                    if !closed.is_empty() {
+                        info!(
+                            alarm_ids = ?closed,
+                            "backup alarm sweep: closed failures that no longer hold"
+                        );
+                    }
+                }
+                Err(e) => {
+                    report_periodic_failure(&failures, "backup alarm sweep", &e);
+                }
+            }
+        }
+    })
+}
+
 const HOURLY_SWEEP_REMINDER: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 
 /// Log a failed run of a periodic backup task on state transitions only.
@@ -1063,6 +1103,104 @@ fn report_lifecycle_reconcile_failure(
 #[cfg(test)]
 mod tests {
     use temps_config::EnvSettingMigration;
+
+    /// Never answers, as a provider that hangs.
+    #[derive(Default)]
+    struct HangingNotifications {
+        sends: std::sync::atomic::AtomicU32,
+    }
+
+    #[async_trait::async_trait]
+    impl temps_core::notifications::NotificationService for HangingNotifications {
+        async fn send_notification(
+            &self,
+            _notification: temps_core::notifications::NotificationData,
+        ) -> Result<(), temps_core::notifications::NotificationError> {
+            self.sends.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::future::pending().await
+        }
+        async fn send_email(
+            &self,
+            _message: temps_core::notifications::EmailMessage,
+        ) -> Result<(), temps_core::notifications::NotificationError> {
+            Ok(())
+        }
+        async fn is_configured(
+            &self,
+        ) -> Result<bool, temps_core::notifications::NotificationError> {
+            Ok(true)
+        }
+    }
+
+    struct NoQueue;
+
+    #[async_trait::async_trait]
+    impl temps_core::JobQueue for NoQueue {
+        async fn send(&self, _job: temps_core::Job) -> Result<(), temps_core::QueueError> {
+            Ok(())
+        }
+        fn subscribe(&self) -> Box<dyn temps_core::JobReceiver> {
+            unimplemented!("not needed for these tests")
+        }
+    }
+
+    /// The caller, and with it the alert checks, goes on while a recovery
+    /// notification hangs, and no second pass starts beside the first.
+    #[tokio::test(start_paused = true)]
+    async fn a_hanging_notification_holds_only_the_recovery_task() {
+        use std::sync::{atomic::Ordering, Arc};
+
+        let now = chrono::Utc::now();
+        // Its backup row is gone: closed on the first pass.
+        let alarm = temps_entities::alarms::Model {
+            id: 1,
+            project_id: None,
+            environment_id: None,
+            deployment_id: None,
+            container_id: None,
+            service_id: None,
+            alarm_type: "backup_failed".to_string(),
+            severity: "critical".to_string(),
+            status: "firing".to_string(),
+            title: "Backup Failed: nightly".to_string(),
+            message: None,
+            metadata: Some(serde_json::json!({"backup_id": 5})),
+            fired_at: now,
+            acknowledged_at: None,
+            acknowledged_by: None,
+            resolved_at: None,
+            silenced_until: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let mut db = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres);
+        for _pass in 0..2 {
+            db = db
+                .append_query_results([vec![alarm.clone()]])
+                .append_query_results([Vec::<temps_entities::backups::Model>::new()])
+                .append_query_results([
+                    Vec::<temps_entities::external_service_backups::Model>::new(),
+                ])
+                .append_query_results([[std::collections::BTreeMap::from([(
+                    "id",
+                    sea_orm::Value::Int(Some(1)),
+                )])]]);
+        }
+        let db = Arc::new(db.into_connection());
+        let notifications = Arc::new(HangingNotifications::default());
+        let alarms = Arc::new(temps_alarms::alarm_service::AlarmService::new(
+            db.clone(),
+            notifications.clone(),
+            Arc::new(NoQueue),
+        ));
+        let every = std::time::Duration::from_secs(300);
+        let task = super::spawn_backup_alarm_recovery(db, alarms, every);
+
+        tokio::time::sleep(every * 5).await;
+        assert_eq!(notifications.sends.load(Ordering::SeqCst), 1);
+        assert!(!task.is_finished());
+        task.abort();
+    }
 
     #[test]
     fn backup_executor_env_is_persisted_when_the_setting_is_unset() {

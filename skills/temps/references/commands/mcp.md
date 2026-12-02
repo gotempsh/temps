@@ -53,6 +53,7 @@ Configure an AI client to connect to this Temps instance over MCP. Clients: clau
 | `-u, --url <url>` | Target this Temps instance directly (e.g. copied from the Settings UI), without needing a saved CLI context or changing the active one. Defaults to the current context/login when omitted. | - | No |
 | `-y, --yes` | Skip prompts and confirmation (uses defaults; requires --api-key or an existing login; creates a key for the app: read-only, or with --write one that can make changes) | - | No |
 | `-d, --deploy-folder <dir>` | Let the agent deploy project folders from this computer, from inside this folder (repeatable). The app then runs the Temps bridge locally (temps mcp bridge) instead of connecting over HTTP. Implies --write | - | No |
+| `-p, --plugin <name>` | Connect to the MCP endpoint this plugin serves itself instead of to Temps: its tools appear by name and run without Temps confirming them. Creates a 90-day key with projects:read (and projects:write with --write). Clients: claude-code, claude-desktop, cursor, vscode, windsurf, zed | - | No |
 | `--api-key-file <path>` | Read the API key from a file (- reads stdin) instead of --api-key | - | No |
 | `--api-key-stdin` | Read the API key from stdin instead of --api-key | - | No |
 | `--trim-trailing-newline` | Drop exactly one trailing newline (\n or \r\n) from a value read from a file or stdin (kept byte-for-byte by default) | - | No |
@@ -72,7 +73,13 @@ Run the Temps MCP server on this computer over stdio, adding a tool that deploys
 
 Remove the Temps MCP server from an AI client
 
-**Usage:** `mcp remove [client]`
+**Usage:** `mcp remove [client] [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --plugin <name>` | Remove this plugin's own MCP endpoint instead (see mcp add --plugin) | - | No |
 
 ### `mcp status`
 

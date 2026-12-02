@@ -1804,7 +1804,7 @@ impl HealthCheckService {
 
     /// Whether the deployment has containers but none declares a port.
     /// Static deployments are handled by the caller because they need no container.
-    async fn is_portless_deployment(
+    pub(super) async fn is_portless_deployment(
         db: &DatabaseConnection,
         deployment_id: i32,
     ) -> Result<bool, sea_orm::DbErr> {

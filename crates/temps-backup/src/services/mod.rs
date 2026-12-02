@@ -3,6 +3,7 @@
 
 mod alerts;
 mod backup;
+mod backup_alarms;
 mod capability;
 mod notifier;
 mod restore;
@@ -23,6 +24,7 @@ pub use backup::{
     ScheduleRunResponse, ScheduleRunSummary, ScheduleRunSummaryList, ServiceBackupEntry,
     ServiceProjectScope, TriggerSource, NO_ARCHIVE_DESTINATION_COMMAND,
 };
+pub use backup_alarms::{close_recovered_backup_alarms, BackupAlarmError};
 pub use capability::{BackupCapabilityError, ExternalServiceBackupCapability};
 pub use notifier::BackupNotificationAdapter;
 pub use restore::{

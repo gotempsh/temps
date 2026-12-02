@@ -77,6 +77,7 @@ When the user opts in:
 |---|---|
 | Install or self-host Temps (this computer, an existing server, or a new one), or follow the temps.sh install prompt | [howtos/install-temps.md](howtos/install-temps.md) |
 | Connect Claude Code, Claude Desktop, Codex, Cursor or another AI client to a Temps instance | [howtos/install-temps.md](howtos/install-temps.md#connect-the-ai-client), then [references/commands/mcp.md](references/commands/mcp.md) |
+| Use the tools of a plugin (Agent Board and others) from Claude Code or another agent | [howtos/plugin-tools.md](howtos/plugin-tools.md) |
 | Authenticate, select a server, or execute CLI operations | [references/cli-runtime.md](references/cli-runtime.md), then [references/commands/INDEX.md](references/commands/INDEX.md) |
 | Provision a catalog application such as Keycloak or Browserless, including a single-service template | [howtos/curated-services.md](howtos/curated-services.md) |
 | Create, link, deploy, or migrate an application | [howtos/deploy-application.md](howtos/deploy-application.md), [references/runtime-contract.md](references/runtime-contract.md) |

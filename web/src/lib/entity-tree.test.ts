@@ -99,6 +99,16 @@ describe('states', () => {
     expect(serviceState('no_address')).toBeUndefined()
   })
 
+  test('a background worker is read from its runtime health', () => {
+    expect(serviceState('not_applicable', 'unhealthy')?.tone).toBe('bad')
+    expect(serviceState('not_applicable', 'healthy')).toEqual({
+      tone: 'ok',
+      label: 'Healthy',
+    })
+    expect(serviceState('not_applicable', 'unknown')).toBeUndefined()
+    expect(serviceState('not_applicable')).toBeUndefined()
+  })
+
   test('databases, domains and servers each say theirs in words', () => {
     expect(databaseState('running')?.label).toBe('Running')
     expect(databaseState('failed')?.tone).toBe('bad')

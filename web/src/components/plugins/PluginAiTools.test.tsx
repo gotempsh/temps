@@ -4,6 +4,7 @@
 import { afterEach, expect, spyOn, test } from 'bun:test'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { cleanup, fireEvent, render, waitFor } from '@testing-library/react'
+import { MemoryRouter } from 'react-router'
 import { toast } from 'sonner'
 import { installBrowserWindow } from '@/test/dom'
 import { jsonResponse, mockApi } from '@/test/fetch-mock'
@@ -36,7 +37,12 @@ const settings = {
   ],
 }
 const trigger = { name: /AI access/ }
-function mount(open = true, role = 'admin', defaultOpen = false) {
+function mount(
+  open = true,
+  role = 'admin',
+  defaultOpen = false,
+  onConnect?: () => void
+) {
   const client = new QueryClient({
     defaultOptions: {
       queries: { retry: false },
@@ -61,10 +67,13 @@ function mount(open = true, role = 'admin', defaultOpen = false) {
           refetch: () => {},
         }}
       >
-        <PluginAiTools
-          name="reports"
-          openForLink={defaultOpen ? 'entry' : null}
-        />
+        <MemoryRouter>
+          <PluginAiTools
+            name="reports"
+            openForLink={defaultOpen ? 'entry' : null}
+            onConnect={onConnect}
+          />
+        </MemoryRouter>
       </AuthContext.Provider>
     </QueryClientProvider>
   )
@@ -78,7 +87,7 @@ test('keeps an always-visible compact entry point without opening optional setti
   // The state is read off the control itself; the count is its tooltip.
   expect(await view.findByText('Off')).toBeTruthy()
   expect(view.getByRole('button', trigger).getAttribute('title')).toBe(
-    'AI chat cannot use the 2 tools of this plugin'
+    'AI chat and agents connected through Temps cannot use the 2 tools of this plugin'
   )
   expect(view.queryByRole('dialog')).toBeNull()
   expect(view.queryByRole('checkbox')).toBeNull()
@@ -95,7 +104,7 @@ test('says when access is on, and how many tools that covers', async () => {
   const view = mount(false)
   expect(await view.findByText('On')).toBeTruthy()
   expect(view.getByRole('button', trigger).getAttribute('title')).toBe(
-    'AI chat can use 1 tool of this plugin'
+    'AI chat and agents connected through Temps can use 1 tool of this plugin'
   )
 })
 
@@ -143,7 +152,7 @@ test('lists read/write tools and saves consent with actor identity and success f
   expect(await view.findByText('List reports')).toBeTruthy()
   expect(view.getByText('write')).toBeTruthy()
   const toggle = view.getByRole('checkbox', {
-    name: 'Allow AI chat to use these tools',
+    name: 'Allow AI to use these tools',
   })
   expect(toggle.getAttribute('aria-checked')).toBe('false')
   // Consent that takes effect with Save is a checkbox, never a switch, which
@@ -294,4 +303,28 @@ test('does not request or show admin consent settings for non-administrators', a
   await new Promise((resolve) => setTimeout(resolve, 10))
   expect(view.queryByRole('button', trigger)).toBeNull()
   expect(requests).toBe(0)
+})
+
+test('says coding agents use the tools too, and leads to connecting one', async () => {
+  mockApi({ 'GET /x/plugins/reports/ai-tools': () => jsonResponse(settings) })
+  let connecting = 0
+  const view = mount(true, 'admin', false, () => connecting++)
+  const said = view.getByText(/coding agents connected through Temps/)
+  // Turning it off does not reach an agent connected to the plugin itself.
+  expect(said.textContent).toContain(
+    'keeps access until its API key is deleted'
+  )
+  fireEvent.click(await view.findByRole('button', { name: 'Connect agent' }))
+  expect(connecting).toBe(1)
+  await waitFor(() => expect(view.queryByRole('dialog')).toBeNull())
+})
+
+test('a plugin without tools offers no agent to connect', async () => {
+  mockApi({
+    'GET /x/plugins/reports/ai-tools': () =>
+      jsonResponse({ ...settings, tools: [] }),
+  })
+  const view = mount(true, 'admin', false, () => {})
+  await view.findByText('This plugin declares no AI tools.')
+  expect(view.queryByRole('button', { name: 'Connect agent' })).toBeNull()
 })

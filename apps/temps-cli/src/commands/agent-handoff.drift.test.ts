@@ -10,8 +10,8 @@
  *
  * This test parses every command the builder can emit against the commands
  * and flags registered in `createProgram()`. It lives with the CLI because
- * it needs the CLI's definitions; the builder has no imports, so it loads
- * here as it is.
+ * it needs the CLI's definitions; the builders import only each other, so they
+ * load here as they are.
  */
 
 import { describe, expect, test } from 'bun:test'
@@ -24,6 +24,14 @@ import {
   type HandoffCommand,
   type HandoffSubject,
 } from '../../../../web/src/lib/agent-handoff.ts'
+import {
+  connectsDirectly,
+  MCP_ADD_CLIENTS,
+  MCP_PLUGIN_CLIENTS,
+  planMcpConnect,
+} from '../../../../web/src/lib/agent-mcp-connect.ts'
+import { CLIENT_ADAPTERS } from './mcp/clients/index.js'
+import { PLUGIN_CLIENT_IDS, pluginNameProblem } from './mcp/plugin.js'
 
 interface ResolvedCommand {
   /** `sandbox fs read` */
@@ -204,6 +212,34 @@ describe('the commands are the ones the prompt describes', () => {
       for (const command of subjects.flatMap((s) => resolved(s).slice(3))) {
         expect(command.flags.includes('--json'), command.path).toBe(!textOnly.has(command.path))
       }
+    }
+  })
+})
+
+describe('the prompt that connects an agent over MCP', () => {
+  for (const access of ['read', 'write'] as const) {
+    for (const route of ['temps', 'plugin'] as const) {
+      test(`${access}, ${route}: every command exists in this CLI`, () => {
+        const plugin = { name: 'reports', route }
+        const plan = planMcpConnect({ origin: ORIGIN, cliVersion: '0.0.0', access, plugin })
+        const direct = route === 'plugin' ? ['--plugin'] : []
+        const at = (command: HandoffCommand) => resolveAgainstCli(program, command.args)
+        expect(at(plan.status)).toEqual({ path: 'mcp status', flags: ['--url'], positionals: 0 })
+        expect(at(plan.remove)).toEqual({ path: 'mcp remove', flags: direct, positionals: 1 })
+        expect(at(plan.add)).toEqual({
+          path: 'mcp add',
+          flags: [...direct, '--url', ...(access === 'write' ? ['--write'] : []), '--yes'],
+          positionals: 1,
+        })
+      })
+    }
+  }
+
+  test('names exactly the clients this CLI configures, and plugins exactly as it does', () => {
+    expect<string[]>([...MCP_ADD_CLIENTS].sort()).toEqual(CLIENT_ADAPTERS.map((c) => c.id).sort())
+    expect<string[]>([...MCP_PLUGIN_CLIENTS]).toEqual([...PLUGIN_CLIENT_IDS])
+    for (const name of ['reports', 'a', 'a-', '-a', 'A', '', 'a_b', 'temps', 'plugins', 'a'.repeat(64), 'a'.repeat(65)]) {
+      expect(connectsDirectly(name), name).toBe(pluginNameProblem(name) === undefined)
     }
   })
 })

@@ -852,3 +852,42 @@ test('the Codex token export shows only a key this command minted', () => {
   expect(supplied).not.toContain(key)
   expect(supplied).toContain('<your Temps API key>')
 })
+
+test('of two accounts on one instance, the one in use is the one a key is made with', async () => {
+  const { Command } = await import('commander')
+  const contexts = await import('../../config/contexts.js')
+  const api = await import('../../lib/api-client.js')
+  const probe = await import('./probe.js')
+  const url = 'https://temps.example.test'
+  const account = (name: string) => ({ name, url, apiKey: `key-of-${name}`, email: `${name}@example.test` })
+  const spies = [
+    spyOn(contexts, 'listContexts').mockResolvedValue([account('first'), account('second')]),
+    spyOn(contexts, 'getActiveContext').mockResolvedValue(account('second')),
+    spyOn(probe, 'probeMcpEndpoint').mockResolvedValue({ supported: false, reason: 'off' }),
+    spyOn(console, 'log').mockImplementation(() => {}),
+    spyOn(console, 'warn').mockImplementation(() => {}),
+  ]
+  const setup = spyOn(api, 'setupClient').mockResolvedValue(undefined)
+  try {
+    const program = new Command().exitOverride()
+    registerMcpCommands(program)
+    await program.parseAsync(['mcp', 'add', 'cursor', '--url', url, '-y'], { from: 'user' })
+    expect(setup).toHaveBeenCalledWith(url, 'key-of-second')
+  } finally {
+    setup.mockRestore()
+    spies.forEach((spy) => spy.mockRestore())
+  }
+})
+
+test('an app this system cannot have is not configured, rather than an error', async () => {
+  const { ClaudeDesktopAdapter } = await import('./clients/claude-desktop.js')
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform') as PropertyDescriptor
+  Object.defineProperty(process, 'platform', { value: 'linux' })
+  try {
+    const adapter = new ClaudeDesktopAdapter()
+    expect(await adapter.isServerInstalled()).toBe(false)
+    expect(await adapter.getServerUrl()).toBeNull()
+  } finally {
+    Object.defineProperty(process, 'platform', platform)
+  }
+})

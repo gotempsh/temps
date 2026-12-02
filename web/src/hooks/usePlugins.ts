@@ -6,12 +6,17 @@ import {
   approvePluginUpdate,
   disablePlugin,
   enablePlugin,
+  getPluginServices,
   listExternalPlugins,
   openPluginPage,
   reloadPlugins,
   uninstallPlugin,
 } from '@/api/client/sdk.gen'
-import type { AddServicePlugin, ReloadResponse } from '@/api/client/types.gen'
+import type {
+  AddServicePlugin,
+  PluginServicesResponse,
+  ReloadResponse,
+} from '@/api/client/types.gen'
 import { getProjectsQueryKey } from '@/api/client/@tanstack/react-query.gen'
 import {
   addPluginFromImage,
@@ -58,6 +63,30 @@ export function usePluginServices(enabled = true, name?: string) {
     enabled,
     retry: false,
     refetchOnWindowFocus: 'always',
+  })
+}
+
+/**
+ * Whether this server can run plugins as services, and why not: what every
+ * page of the list says, without reading the list.
+ */
+export function usePluginServicesCapability() {
+  const queryClient = useQueryClient()
+  return useQuery({
+    // What the list that led here already knows, until it is read again.
+    placeholderData: () =>
+      queryClient.getQueryData<PluginServicesResponse>(
+        PLUGIN_SERVICES_QUERY_KEY
+      ),
+    queryKey: [...PLUGIN_SERVICES_QUERY_KEY, { capability: true }],
+    queryFn: async () =>
+      (
+        await getPluginServices({
+          query: { page: 1, page_size: 1 },
+          throwOnError: true,
+        })
+      ).data,
+    retry: false,
   })
 }
 

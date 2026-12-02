@@ -6,7 +6,9 @@
 //!
 //! Lives in `temps-backup` so it can reach:
 //! - [`temps_alarms::alarm_service::AlarmService`] (for persistence + dispatch)
-//! - The `backups` entity (to look up schedule name)
+//! - The `backups` and `external_service_backups` entities (to record what
+//!   failed, so a later success of the same thing closes the alarm: see
+//!   [`super::backup_alarms`])
 //! - The `backup_schedules` entity (to look up schedule name for the notification)
 //!
 //! The adapter is wired into the `BackupRunner` via `runner.with_notifier(...)` in
@@ -18,6 +20,7 @@
 
 use std::sync::Arc;
 
+use super::backup_alarms::{children_services, BackupScope};
 use crate::execution::{BackupFailureContext, BackupFailureNotifier};
 use sea_orm::{DatabaseConnection, EntityTrait};
 use temps_alarms::alarm_service::{AlarmService, AlarmSeverity, AlarmType, FireAlarmRequest};
@@ -26,8 +29,9 @@ use tracing::{debug, error, info};
 /// Dispatches a [`FireAlarmRequest`] via [`AlarmService`] whenever a backup
 /// job reaches the terminal `failed` state.
 ///
-/// The adapter performs a DB lookup to enrich the alarm with the schedule
-/// name (when available).  Any internal error is logged via `tracing::error!`
+/// The adapter performs DB lookups to enrich the alarm with the schedule name
+/// (when available) and with the scope a later success is matched on.  Any
+/// internal error is logged via `tracing::error!`
 /// and swallowed — a notification failure must never surface to the caller.
 pub struct BackupNotificationAdapter {
     alarm_service: Arc<AlarmService>,
@@ -42,6 +46,22 @@ impl BackupNotificationAdapter {
     pub fn new(alarm_service: Arc<AlarmService>, db: Arc<DatabaseConnection>) -> Self {
         Self { alarm_service, db }
     }
+
+    /// What `backup` backs up. `None` when it cannot be told: the alarm is then
+    /// matched on its backup row alone.
+    async fn scope_of(&self, backup: &temps_entities::backups::Model) -> Option<BackupScope> {
+        match children_services(self.db.as_ref(), &[backup.id]).await {
+            Ok(services) => BackupScope::of(backup, services.get(&backup.id).copied()),
+            Err(e) => {
+                error!(
+                    backup_id = backup.id,
+                    error = %e,
+                    "BackupNotificationAdapter: failed to look up the service of a failed backup",
+                );
+                None
+            }
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -53,12 +73,14 @@ impl BackupFailureNotifier for BackupNotificationAdapter {
     /// synthetic names gracefully — the notification is always sent even if
     /// lookups fail.
     async fn notify_failed(&self, ctx: BackupFailureContext) {
+        let mut scope = None;
         // Look up the parent backups row to retrieve schedule_id.
         let schedule_name = match temps_entities::backups::Entity::find_by_id(ctx.backup_id)
             .one(self.db.as_ref())
             .await
         {
             Ok(Some(backup)) => {
+                scope = self.scope_of(&backup).await;
                 if let Some(sid) = backup.schedule_id {
                     match temps_entities::backup_schedules::Entity::find_by_id(sid)
                         .one(self.db.as_ref())
@@ -101,6 +123,17 @@ impl BackupFailureNotifier for BackupNotificationAdapter {
             schedule_name, ctx.engine, ctx.attempts, ctx.max_attempts, ctx.error_message,
         );
 
+        let mut metadata = serde_json::json!({
+            "backup_id": ctx.backup_id,
+            "engine": ctx.engine,
+            "attempts": ctx.attempts,
+            "max_attempts": ctx.max_attempts,
+            "failed_at": ctx.failed_at.to_rfc3339(),
+        });
+        if let Some(scope) = scope {
+            scope.record_in(&mut metadata);
+        }
+
         let request = FireAlarmRequest {
             project_id: None,
             environment_id: None,
@@ -111,13 +144,7 @@ impl BackupFailureNotifier for BackupNotificationAdapter {
             severity: AlarmSeverity::Critical,
             title,
             message,
-            metadata: Some(serde_json::json!({
-                "backup_id": ctx.backup_id,
-                "engine": ctx.engine,
-                "attempts": ctx.attempts,
-                "max_attempts": ctx.max_attempts,
-                "failed_at": ctx.failed_at.to_rfc3339(),
-            })),
+            metadata: Some(metadata),
         };
 
         match self.alarm_service.fire_alarm(request).await {
