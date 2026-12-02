@@ -202,6 +202,7 @@ ExecStart=/usr/local/bin/temps serve \
   --console-address 0.0.0.0:8081
 Restart=always
 RestartSec=10
+LimitNOFILE=65536
 
 [Install]
 WantedBy=multi-user.target
