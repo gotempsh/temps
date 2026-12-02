@@ -577,6 +577,16 @@ jobs:
             fi
             echo "Environment ID: $ENV_ID"
 
+            # The label the environment is served under, as the API reports it
+            # (e.g. nextjs-e2e-production).
+            ENV_SUBDOMAIN=$(echo "$ENV_RESPONSE" | jq -r '(if type == "array" then .[0] else .environments[0] end).subdomain // empty' 2>/dev/null || true)
+            if [ -z "$ENV_SUBDOMAIN" ]; then
+              echo "FAIL: Environment $ENV_ID of project $PROJECT_ID reports no subdomain"
+              RESULTS+=("$APP_NAME: FAIL (no subdomain)")
+              FAILED=$((FAILED + 1))
+              continue
+            fi
+
             # Project creation emits a GitPushEvent which is gated by
             # automatic_deploy. We pass automatic_deploy=true above so the
             # event creates the initial deployment.
@@ -630,7 +640,7 @@ jobs:
             # --- Verify app is reachable ---
             # Even after deployment.status=completed the route table propagation and
             # container HTTP readiness can lag a few seconds; retry up to ~60s.
-            APP_URL="https://$APP_NAME.localho.st:3443/"
+            APP_URL="https://$ENV_SUBDOMAIN.localho.st:3443/"
             echo "Verifying app at $APP_URL ..."
 
             VERIFY_DEADLINE=$((SECONDS + 60))
