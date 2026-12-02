@@ -10,25 +10,33 @@ use temps_monitoring::alarm_service::{AlarmService, AlarmType};
 /// Notify operators that a worker node came back online (ADR-020 / monitoring).
 ///
 /// Called from the heartbeat handler when a node transitions offline->active
-/// (the `was_offline` signal). Sends one Info-priority notification through the
-/// shared notification pipeline — the recovery counterpart to
+/// (the `was_offline` signal). Closes what the outage raised: the offline
+/// alarm, and the failover alarm when the outage lasted long enough for one.
+/// Sends one Info-priority notification per alarm through the shared
+/// notification pipeline — the recovery counterpart to
 /// [`notify_nodes_offline`]. Best-effort: failures are logged, never fatal.
 pub async fn notify_node_recovered(
     node_id: i32,
     node_name: &str,
     alarm_service: &std::sync::Arc<AlarmService>,
 ) {
-    match alarm_service
-        .resolve_node_alarms(node_id, AlarmType::NodeOffline)
-        .await
-    {
-        Ok(_) => tracing::info!(node_id, node_name = %node_name, "Resolved node-offline alarm(s)"),
-        Err(e) => tracing::error!(
-            node_id,
-            node_name = %node_name,
-            "Failed to resolve node-offline alarm(s): {}",
-            e
-        ),
+    for alarm_type in [AlarmType::NodeOffline, AlarmType::NodeFailover] {
+        match alarm_service.resolve_node_alarms(node_id, alarm_type).await {
+            Ok(resolved) => tracing::info!(
+                node_id,
+                node_name = %node_name,
+                alarm = alarm_type.as_str(),
+                count = resolved.len(),
+                "Node recovered; resolved its open alarms"
+            ),
+            Err(e) => tracing::error!(
+                node_id,
+                node_name = %node_name,
+                alarm = alarm_type.as_str(),
+                "Failed to resolve a recovered node's alarms: {}",
+                e
+            ),
+        }
     }
 }
 
@@ -104,6 +112,70 @@ pub fn refresh_control_plane_metrics() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sea_orm::{DatabaseBackend, MockDatabase};
+    use std::sync::Arc;
+
+    struct NoNotifications;
+
+    #[async_trait::async_trait]
+    impl temps_core::notifications::NotificationService for NoNotifications {
+        async fn send_notification(
+            &self,
+            _notification: temps_core::notifications::NotificationData,
+        ) -> Result<(), temps_core::notifications::NotificationError> {
+            Ok(())
+        }
+        async fn send_email(
+            &self,
+            _message: temps_core::notifications::EmailMessage,
+        ) -> Result<(), temps_core::notifications::NotificationError> {
+            Ok(())
+        }
+        async fn is_configured(
+            &self,
+        ) -> Result<bool, temps_core::notifications::NotificationError> {
+            Ok(false)
+        }
+    }
+
+    struct NoQueue;
+
+    #[async_trait::async_trait]
+    impl temps_core::JobQueue for NoQueue {
+        async fn send(&self, _job: temps_core::Job) -> Result<(), temps_core::QueueError> {
+            Ok(())
+        }
+        fn subscribe(&self) -> Box<dyn temps_core::JobReceiver> {
+            unimplemented!("not needed for these tests")
+        }
+    }
+
+    /// The failover an outage caused ends with the outage: left firing, it
+    /// stayed on the dashboard as a critical problem for good.
+    #[tokio::test]
+    async fn a_recovered_node_closes_its_offline_and_failover_alarms() {
+        let none = Vec::<temps_entities::alarms::Model>::new();
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([none.clone(), none])
+                .into_connection(),
+        );
+        let alarms = Arc::new(AlarmService::new(
+            db.clone(),
+            Arc::new(NoNotifications),
+            Arc::new(NoQueue),
+        ));
+        notify_node_recovered(7, "worker", &alarms).await;
+        drop(alarms);
+
+        let log = Arc::try_unwrap(db)
+            .expect("service dropped its connection clone")
+            .into_transaction_log();
+        let sql = format!("{log:?}");
+        assert!(sql.contains("node_offline"), "{sql}");
+        assert!(sql.contains("node_failover"), "{sql}");
+        assert!(sql.contains("\"7\""), "bound to this node: {sql}");
+    }
 
     #[test]
     fn test_refresh_control_plane_metrics_populates_cache() {

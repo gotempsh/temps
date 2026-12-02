@@ -724,6 +724,20 @@ async fn read_capped(mut response: reqwest::Response, max: usize) -> Result<Vec<
     Ok(body)
 }
 
+/// Why `node` runs no resolver, when where it runs rules one out.
+///
+/// The resolver listens on the node's container overlay bridge. A Mac worker
+/// takes no part in that overlay (ADR 090): its containers live in the Docker
+/// app's virtual machine.
+fn unsupported_resolver(node: &nodes::Model) -> Option<&'static str> {
+    node.is_mac_worker().then_some(
+        "A Mac worker's containers run in the Docker app's virtual machine, outside the \
+         cluster network, so it runs no internal DNS resolver: apps on it cannot use \
+         .temps.local names. They reach containers on the same Mac by container name, and \
+         other workers through published ports and the proxy",
+    )
+}
+
 /// The console's view of internal DNS.
 pub struct ClusterDnsService {
     db: Arc<DatabaseConnection>,
@@ -788,6 +802,11 @@ impl ClusterDnsService {
     /// Pull one worker's report, continuing from what is stored.
     pub async fn pull(&self, node: &nodes::Model) -> ReportOutcome {
         let failed = |state, reason: String| ReportOutcome::Failed { state, reason };
+        // Its agent answers with a resolver that is not running, which reads
+        // as an outage nobody can end.
+        if let Some(reason) = unsupported_resolver(node) {
+            return failed(ReportState::Unsupported, reason.to_string());
+        }
         let stored = dns_resolver_reports::Entity::find_by_id(node.id)
             .one(self.db.as_ref())
             .await
@@ -1534,6 +1553,55 @@ mod tests {
 
         let note = sandbox_resolution_note(&sandbox(None), 0, "db.internal.example", false);
         assert!(note.contains("any other private name is refused"), "{note}");
+    }
+
+    fn node_with_capacity(capacity: serde_json::Value) -> nodes::Model {
+        serde_json::from_value(serde_json::json!({
+            "id": 7,
+            "name": "worker",
+            "token_hash": "unused",
+            "address": "https://10.100.0.9:3100",
+            "private_address": "10.100.0.9",
+            "role": "worker",
+            "status": "active",
+            "labels": {},
+            "capacity": capacity,
+            "dns_resolver_consecutive_failures": 0,
+            "public_ingress_enabled": false,
+            "public_ingress_unsupported_reasons": [],
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-01T00:00:00Z",
+        }))
+        .expect("test node")
+    }
+
+    /// A Mac worker can never run the resolver, so reporting it as down was
+    /// an alarm nobody could close.
+    #[test]
+    fn a_mac_workers_resolver_is_unsupported_not_down() {
+        let mac = node_with_capacity(serde_json::json!({
+            "host": {"os": "macos", "docker_app": "colima"},
+        }));
+        let reason = unsupported_resolver(&mac).expect("unsupported on a Mac worker");
+        assert!(reason.contains(".temps.local"), "{reason}");
+        let now = Utc::now();
+        let stored = dns_resolver_reports::Model {
+            last_error: Some(reason.to_string()),
+            ..report(ReportState::Unsupported.as_str(), now)
+        };
+        let (health, _) = resolver_health(&HealthInput {
+            node_id: mac.id,
+            cluster_dns_enabled: true,
+            node_status: &mac.status,
+            report: Some(&stored),
+            heartbeat_running: None,
+            interval_secs: 30,
+            now,
+        });
+        assert_eq!(health, ResolverHealth::Unsupported);
+
+        let linux = node_with_capacity(serde_json::json!({"cpu_cores": 4}));
+        assert_eq!(unsupported_resolver(&linux), None);
     }
 
     /// What an agent from before ADR-098 reports when port 80 is held.

@@ -16,7 +16,7 @@
 //! .node_failover_after_secs` (default 300s) and runs once per outage.
 
 use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use temps_entities::nodes;
 use temps_monitoring::alarm_service::{AlarmService, AlarmSeverity, AlarmType, FireAlarmRequest};
@@ -231,7 +231,7 @@ pub async fn notify_nodes_offline(
 
 /// Send one resource-pressure alert. The title is STABLE (value lives in the
 /// body) so the notification pipeline's batch-key throttle collapses repeated
-/// alerts for the same node+metric instead of firing every 60s cycle.
+/// alerts for the same node+metric.
 async fn send_node_resource_alert(
     alarm_service: &std::sync::Arc<AlarmService>,
     node_name: &str,
@@ -240,9 +240,9 @@ async fn send_node_resource_alert(
     value: f64,
     threshold: f64,
 ) {
-    // Same system-wide-scope limitation as `notify_nodes_offline`: no
-    // node/metric-scope column exists on `alarms`, so a breach on one
-    // node+metric shares its cooldown bucket with breaches on any other.
+    // The node scopes its cooldown; the metric does not, so a second metric
+    // breaching on the same node waits out the cooldown and fires on a later
+    // tick.
     let request = FireAlarmRequest {
         project_id: None,
         environment_id: None,
@@ -271,51 +271,288 @@ async fn send_node_resource_alert(
     }
 }
 
+/// Health ticks in a row a metric must be at or under its threshold before
+/// its alarm closes, so one quiet sample of a busy node does not close it.
+const RESOURCE_CLEAR_TICKS: u32 = 5;
+
+/// How long each open resource alarm's metric has been back under its
+/// threshold. Owned by the health loop; losing it (a restart) only delays
+/// closing an alarm by [`RESOURCE_CLEAR_TICKS`].
+#[derive(Debug, Default)]
+pub struct NodeResourceWatch {
+    clear_ticks: HashMap<(i32, String), u32>,
+}
+
+/// A node whose resource usage is judged on this tick.
+struct ResourceNode<'a> {
+    id: i32,
+    name: &'a str,
+    capacity: &'a serde_json::Value,
+}
+
+/// The operator's alert thresholds (`settings.multi_node.node_*_alert_percent`,
+/// 90% by default). `None` disables alerting for that metric.
+#[derive(Debug, Clone, Copy)]
+struct ResourceThresholds {
+    cpu: Option<f64>,
+    memory: Option<f64>,
+    disk: Option<f64>,
+}
+
+impl ResourceThresholds {
+    fn of(settings: &temps_config::MultiNodeSettings) -> Self {
+        Self {
+            cpu: settings.node_cpu_alert_percent,
+            memory: settings.node_memory_alert_percent,
+            disk: settings.node_disk_alert_percent,
+        }
+    }
+
+    /// Whether the operator turned alerting on `metric` off. `false` for a
+    /// metric this build does not know.
+    fn turned_off(self, metric: &str) -> bool {
+        match metric {
+            "CPU" => self.cpu.is_none(),
+            "memory" => self.memory.is_none(),
+            "disk" => self.disk.is_none(),
+            _ => false,
+        }
+    }
+}
+
+/// What a check knows about a node it does not judge on this tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NodeStanding {
+    /// No such node any more: its alarms close.
+    Removed,
+    /// Known but not active. Its last numbers are old, so they close nothing
+    /// and count for nothing.
+    Inactive,
+    /// Another check judges it.
+    Elsewhere,
+}
+
+/// Node and metric of a resource alarm. `None` for metadata this build does
+/// not write.
+fn resource_alarm_scope(alarm: &temps_entities::alarms::Model) -> Option<(i32, String)> {
+    let metadata = alarm.metadata.as_ref()?;
+    let node_id = i32::try_from(metadata.get("node_id")?.as_i64()?).ok()?;
+    let metric = metadata.get("metric")?.as_str()?;
+    Some((node_id, metric.to_string()))
+}
+
+impl NodeResourceWatch {
+    /// Whether the open alarm on `(node_id, metric)` closes now, given what
+    /// `node` reports. Call once per alarmed metric and tick.
+    fn closes(
+        &mut self,
+        node: &ResourceNode<'_>,
+        metric: &str,
+        thresholds: ResourceThresholds,
+    ) -> bool {
+        let key = (node.id, metric.to_string());
+        let reading = resource_readings(node.capacity, thresholds)
+            .into_iter()
+            .find(|reading| reading.metric == metric);
+        let closes = match reading {
+            // Alerting on it was turned off: nothing would ever close it.
+            Some(ResourceReading {
+                threshold: None, ..
+            }) => true,
+            Some(ResourceReading {
+                value: Some(value),
+                threshold: Some(threshold),
+                ..
+            }) if value <= threshold => {
+                let ticks = self.clear_ticks.entry(key.clone()).or_default();
+                *ticks = ticks.saturating_add(1);
+                *ticks >= RESOURCE_CLEAR_TICKS
+            }
+            Some(ResourceReading { value: Some(_), .. }) => {
+                self.clear_ticks.remove(&key);
+                false
+            }
+            // Not reported on this beat, or not a metric this build knows.
+            // It may have been over its threshold meanwhile.
+            Some(ResourceReading { value: None, .. }) | None => {
+                self.clear_ticks.remove(&key);
+                false
+            }
+        };
+        if closes {
+            self.clear_ticks.remove(&key);
+        }
+        closes
+    }
+}
+
+/// Raise an alarm for each metric of `nodes` over its threshold that has none
+/// open, and close the open ones whose metric is back under it.
+async fn evaluate_node_resources(
+    alarm_service: &std::sync::Arc<AlarmService>,
+    watch: &mut NodeResourceWatch,
+    nodes: &[ResourceNode<'_>],
+    standing: impl Fn(i32) -> NodeStanding,
+    thresholds: ResourceThresholds,
+) {
+    let open = match alarm_service
+        .open_system_alarms(AlarmType::NodeResourcePressure)
+        .await
+    {
+        Ok(open) => open,
+        Err(e) => {
+            tracing::error!("Node resource check: failed to read open alarms: {}", e);
+            return;
+        }
+    };
+    // A count belongs to an open alarm: one closed elsewhere (by hand) takes
+    // its count with it, so the next breach starts from nothing.
+    let alarmed: HashSet<(i32, String)> = open.iter().filter_map(resource_alarm_scope).collect();
+    watch.clear_ticks.retain(|scope, _| alarmed.contains(scope));
+    let mut open_scopes: HashSet<(i32, String)> = HashSet::new();
+    let mut verdicts: HashMap<(i32, String), bool> = HashMap::new();
+    let mut closing = Vec::new();
+    for alarm in open {
+        let Some((node_id, metric)) = resource_alarm_scope(&alarm) else {
+            continue;
+        };
+        let scope = (node_id, metric);
+        let closes = match nodes.iter().find(|node| node.id == node_id) {
+            // Builds before this one raised several alarms for one breach:
+            // they share one verdict.
+            Some(node) => *verdicts
+                .entry(scope.clone())
+                .or_insert_with(|| watch.closes(node, &scope.1, thresholds)),
+            None => match standing(node_id) {
+                NodeStanding::Removed => true,
+                NodeStanding::Inactive => {
+                    watch.clear_ticks.remove(&scope);
+                    thresholds.turned_off(&scope.1)
+                }
+                NodeStanding::Elsewhere => false,
+            },
+        };
+        if closes {
+            closing.push(alarm);
+        } else {
+            open_scopes.insert(scope);
+        }
+    }
+    if !closing.is_empty() {
+        let count = closing.len();
+        match alarm_service
+            .resolve_open_alarms(closing, AlarmType::NodeResourcePressure)
+            .await
+        {
+            Ok(_) => tracing::info!(
+                count,
+                "Node resource usage is back to normal; alarms closed"
+            ),
+            Err(e) => tracing::error!("Failed to close node resource alarms: {}", e),
+        }
+    }
+
+    for node in nodes {
+        for (metric, value, threshold) in resource_breaches(node.capacity, thresholds) {
+            if open_scopes.contains(&(node.id, metric.to_string())) {
+                continue;
+            }
+            send_node_resource_alert(alarm_service, node.name, node.id, metric, value, threshold)
+                .await;
+        }
+    }
+}
+
 /// Check active nodes' resource usage (CPU / memory / disk from the heartbeat
 /// `capacity`) against operator-configurable thresholds, alerting on breaches
-/// (ADR-020 / monitoring). Runs in the 60s health loop after the offline check.
-/// Best-effort: query/delivery failures are logged, never fatal.
+/// (ADR-020 / monitoring) and closing the alerts that are over, those of
+/// removed nodes included. Runs in the 60s health loop after the offline
+/// check. Best-effort: query/delivery failures are logged, never fatal.
 pub async fn check_node_resources(
     db: &DatabaseConnection,
     config_service: &temps_config::ConfigService,
     alarm_service: &std::sync::Arc<AlarmService>,
+    watch: &mut NodeResourceWatch,
 ) {
-    // Operator-configurable thresholds (settings.multi_node.node_*_alert_percent);
-    // `None` disables alerting for that metric. Defaults to 90%.
-    let settings = match config_service.get_settings().await {
-        Ok(s) => s,
+    let thresholds = match config_service.get_settings().await {
+        Ok(s) => ResourceThresholds::of(&s.multi_node),
         Err(e) => {
             tracing::error!("Node resource check: failed to read settings: {}", e);
             return;
         }
     };
-    let cpu_threshold = settings.multi_node.node_cpu_alert_percent;
-    let mem_threshold = settings.multi_node.node_memory_alert_percent;
-    let disk_threshold = settings.multi_node.node_disk_alert_percent;
-    if cpu_threshold.is_none() && mem_threshold.is_none() && disk_threshold.is_none() {
-        return; // all node resource alerts disabled
-    }
 
-    let active = match nodes::Entity::find()
-        .filter(nodes::Column::Status.eq("active"))
-        .all(db)
-        .await
-    {
+    let nodes = match nodes::Entity::find().all(db).await {
         Ok(n) => n,
         Err(e) => {
-            tracing::error!("Node resource check: failed to query active nodes: {}", e);
+            tracing::error!("Node resource check: failed to query nodes: {}", e);
             return;
         }
     };
+    let known: HashSet<i32> = nodes.iter().map(|node| node.id).collect();
+    // An offline node's last numbers are old: they neither raise nor close.
+    let active: Vec<ResourceNode<'_>> = nodes
+        .iter()
+        .filter(|node| node.status == "active")
+        .map(|node| ResourceNode {
+            id: node.id,
+            name: &node.name,
+            capacity: &node.capacity,
+        })
+        .collect();
+    evaluate_node_resources(
+        alarm_service,
+        watch,
+        &active,
+        |node_id| {
+            if node_id == CONTROL_PLANE_NODE_ID {
+                NodeStanding::Elsewhere
+            } else if known.contains(&node_id) {
+                NodeStanding::Inactive
+            } else {
+                NodeStanding::Removed
+            }
+        },
+        thresholds,
+    )
+    .await;
+}
 
-    for node in &active {
-        for (metric, value, threshold) in
-            resource_breaches(&node.capacity, cpu_threshold, mem_threshold, disk_threshold)
-        {
-            send_node_resource_alert(alarm_service, &node.name, node.id, metric, value, threshold)
-                .await;
-        }
-    }
+/// One metric of a node: what it reports, and when that alerts.
+struct ResourceReading {
+    metric: &'static str,
+    value: Option<f64>,
+    threshold: Option<f64>,
+}
+
+/// A node's metrics from its heartbeat `capacity`. A missing field or a zero
+/// total has no value.
+fn resource_readings(
+    capacity: &serde_json::Value,
+    thresholds: ResourceThresholds,
+) -> [ResourceReading; 3] {
+    let pct = |used_key: &str, total_key: &str| -> Option<f64> {
+        let used = capacity.get(used_key).and_then(|v| v.as_f64())?;
+        let total = capacity.get(total_key).and_then(|v| v.as_f64())?;
+        (total > 0.0).then(|| used / total * 100.0)
+    };
+    [
+        ResourceReading {
+            metric: "CPU",
+            value: capacity.get("cpu_percent").and_then(|v| v.as_f64()),
+            threshold: thresholds.cpu,
+        },
+        ResourceReading {
+            metric: "memory",
+            value: pct("memory_used_bytes", "memory_total_bytes"),
+            threshold: thresholds.memory,
+        },
+        ResourceReading {
+            metric: "disk",
+            value: pct("disk_used_bytes", "disk_total_bytes"),
+            threshold: thresholds.disk,
+        },
+    ]
 }
 
 /// Pure threshold evaluation for a node's heartbeat `capacity` JSON. Returns
@@ -325,43 +562,15 @@ pub async fn check_node_resources(
 /// without a DB / config / notification service.
 fn resource_breaches(
     capacity: &serde_json::Value,
-    cpu_threshold: Option<f64>,
-    mem_threshold: Option<f64>,
-    disk_threshold: Option<f64>,
+    thresholds: ResourceThresholds,
 ) -> Vec<(&'static str, f64, f64)> {
-    let mut breaches = Vec::new();
-
-    if let Some(threshold) = cpu_threshold {
-        if let Some(cpu) = capacity.get("cpu_percent").and_then(|v| v.as_f64()) {
-            if cpu > threshold {
-                breaches.push(("CPU", cpu, threshold));
-            }
-        }
-    }
-
-    let pct = |used_key: &str, total_key: &str| -> Option<f64> {
-        let used = capacity.get(used_key).and_then(|v| v.as_f64())?;
-        let total = capacity.get(total_key).and_then(|v| v.as_f64())?;
-        (total > 0.0).then(|| used / total * 100.0)
-    };
-
-    if let Some(threshold) = mem_threshold {
-        if let Some(pct) = pct("memory_used_bytes", "memory_total_bytes") {
-            if pct > threshold {
-                breaches.push(("memory", pct, threshold));
-            }
-        }
-    }
-
-    if let Some(threshold) = disk_threshold {
-        if let Some(pct) = pct("disk_used_bytes", "disk_total_bytes") {
-            if pct > threshold {
-                breaches.push(("disk", pct, threshold));
-            }
-        }
-    }
-
-    breaches
+    resource_readings(capacity, thresholds)
+        .into_iter()
+        .filter_map(|reading| {
+            let (value, threshold) = reading.value.zip(reading.threshold)?;
+            (value > threshold).then_some((reading.metric, value, threshold))
+        })
+        .collect()
 }
 
 // ── Control-plane self-metrics ──────────────────────────────────────────────
@@ -382,6 +591,7 @@ const CONTROL_PLANE_NODE_ID: i32 = 0;
 pub async fn check_control_plane_resources(
     config_service: &temps_config::ConfigService,
     alarm_service: &std::sync::Arc<AlarmService>,
+    watch: &mut NodeResourceWatch,
 ) {
     let Some((capacity, _)) = latest_control_plane_metrics() else {
         return;
@@ -396,22 +606,18 @@ pub async fn check_control_plane_resources(
             return;
         }
     };
-    for (metric, value, threshold) in resource_breaches(
-        &capacity,
-        settings.multi_node.node_cpu_alert_percent,
-        settings.multi_node.node_memory_alert_percent,
-        settings.multi_node.node_disk_alert_percent,
-    ) {
-        send_node_resource_alert(
-            alarm_service,
-            "control-plane",
-            CONTROL_PLANE_NODE_ID,
-            metric,
-            value,
-            threshold,
-        )
-        .await;
-    }
+    evaluate_node_resources(
+        alarm_service,
+        watch,
+        &[ResourceNode {
+            id: CONTROL_PLANE_NODE_ID,
+            name: "control-plane",
+            capacity: &capacity,
+        }],
+        |_| NodeStanding::Elsewhere,
+        ResourceThresholds::of(&settings.multi_node),
+    )
+    .await;
 }
 
 /// Check all draining nodes for drain completion and transition them
@@ -1399,10 +1605,268 @@ mod tests {
 
     // ── Resource-alert threshold evaluation (resource_breaches) ──────────
 
+    fn limits(cpu: Option<f64>, memory: Option<f64>, disk: Option<f64>) -> ResourceThresholds {
+        ResourceThresholds { cpu, memory, disk }
+    }
+
+    fn cpu_at(percent: f64) -> serde_json::Value {
+        serde_json::json!({ "cpu_percent": percent })
+    }
+
+    fn closes_at(watch: &mut NodeResourceWatch, percent: f64) -> bool {
+        let capacity = cpu_at(percent);
+        let node = ResourceNode {
+            id: 1,
+            name: "worker",
+            capacity: &capacity,
+        };
+        watch.closes(&node, "CPU", limits(Some(90.0), None, None))
+    }
+
+    #[test]
+    fn a_resource_alarm_closes_only_after_the_metric_stays_under_its_threshold() {
+        let mut watch = NodeResourceWatch::default();
+        for _ in 1..RESOURCE_CLEAR_TICKS {
+            assert!(!closes_at(&mut watch, 40.0));
+        }
+        // Back over it: the count starts again.
+        assert!(!closes_at(&mut watch, 95.0));
+        for _ in 1..RESOURCE_CLEAR_TICKS {
+            assert!(!closes_at(&mut watch, 90.0));
+        }
+        assert!(closes_at(&mut watch, 90.0));
+        assert!(watch.clear_ticks.is_empty(), "a closed alarm is forgotten");
+    }
+
+    #[test]
+    fn a_missing_reading_starts_the_count_again() {
+        let mut watch = NodeResourceWatch::default();
+        for _ in 1..RESOURCE_CLEAR_TICKS {
+            assert!(!closes_at(&mut watch, 40.0));
+        }
+        let capacity = serde_json::json!({});
+        let silent = ResourceNode {
+            id: 1,
+            name: "worker",
+            capacity: &capacity,
+        };
+        assert!(!watch.closes(&silent, "CPU", limits(Some(90.0), None, None)));
+        for _ in 1..RESOURCE_CLEAR_TICKS {
+            assert!(!closes_at(&mut watch, 40.0));
+        }
+        assert!(closes_at(&mut watch, 40.0));
+    }
+
+    struct NoNotifications;
+
+    #[async_trait::async_trait]
+    impl temps_core::notifications::NotificationService for NoNotifications {
+        async fn send_notification(
+            &self,
+            _notification: temps_core::notifications::NotificationData,
+        ) -> Result<(), temps_core::notifications::NotificationError> {
+            Ok(())
+        }
+        async fn send_email(
+            &self,
+            _message: temps_core::notifications::EmailMessage,
+        ) -> Result<(), temps_core::notifications::NotificationError> {
+            Ok(())
+        }
+        async fn is_configured(
+            &self,
+        ) -> Result<bool, temps_core::notifications::NotificationError> {
+            Ok(false)
+        }
+    }
+
+    struct NoQueue;
+
+    #[async_trait::async_trait]
+    impl temps_core::JobQueue for NoQueue {
+        async fn send(&self, _job: temps_core::Job) -> Result<(), temps_core::QueueError> {
+            Ok(())
+        }
+        fn subscribe(&self) -> Box<dyn temps_core::JobReceiver> {
+            unimplemented!("not needed for these tests")
+        }
+    }
+
+    fn cpu_alarm(id: i32, node_id: i32) -> temps_entities::alarms::Model {
+        let now = chrono::Utc::now();
+        temps_entities::alarms::Model {
+            id,
+            project_id: None,
+            environment_id: None,
+            deployment_id: None,
+            container_id: None,
+            service_id: None,
+            alarm_type: "node_resource_pressure".to_string(),
+            severity: "warning".to_string(),
+            status: "firing".to_string(),
+            title: "CPU usage is high".to_string(),
+            message: None,
+            metadata: Some(serde_json::json!({ "node_id": node_id, "metric": "CPU" })),
+            fired_at: now,
+            acknowledged_at: None,
+            acknowledged_by: None,
+            resolved_at: None,
+            silenced_until: None,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    /// Evaluates `nodes` once against `open` alarms and returns the SQL.
+    async fn evaluated(
+        mock: MockDatabase,
+        watch: &mut NodeResourceWatch,
+        capacity: serde_json::Value,
+        thresholds: ResourceThresholds,
+    ) -> String {
+        let db = std::sync::Arc::new(mock.into_connection());
+        let alarms = std::sync::Arc::new(AlarmService::new(
+            db.clone(),
+            std::sync::Arc::new(NoNotifications),
+            std::sync::Arc::new(NoQueue),
+        ));
+        evaluate_node_resources(
+            &alarms,
+            watch,
+            &[ResourceNode {
+                id: 1,
+                name: "worker",
+                capacity: &capacity,
+            }],
+            |node_id| match node_id {
+                9 => NodeStanding::Removed,
+                2 => NodeStanding::Inactive,
+                _ => NodeStanding::Elsewhere,
+            },
+            thresholds,
+        )
+        .await;
+        drop(alarms);
+        let log = std::sync::Arc::try_unwrap(db)
+            .expect("service dropped its connection clone")
+            .into_transaction_log();
+        format!("{log:?}")
+    }
+
+    #[tokio::test]
+    async fn a_breach_with_an_open_alarm_raises_no_second_one() {
+        let sql = evaluated(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![cpu_alarm(5, 1)]]),
+            &mut NodeResourceWatch::default(),
+            cpu_at(97.0),
+            limits(Some(90.0), None, None),
+        )
+        .await;
+        assert!(!sql.contains("INSERT"), "{sql}");
+        assert!(!sql.contains("UPDATE"), "still breached: {sql}");
+    }
+
+    #[tokio::test]
+    async fn every_duplicate_of_a_cleared_alarm_and_a_removed_nodes_alarm_close() {
+        // Two alarms of one breach, as older builds raised them; one tick
+        // short of closing, so both must count as one.
+        let mut watch = NodeResourceWatch::default();
+        watch
+            .clear_ticks
+            .insert((1, "CPU".to_string()), RESOURCE_CLEAR_TICKS - 1);
+        let sql = evaluated(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![cpu_alarm(5, 1), cpu_alarm(6, 1), cpu_alarm(7, 9)]])
+                .append_exec_results([sea_orm::MockExecResult {
+                    last_insert_id: 0,
+                    rows_affected: 3,
+                }]),
+            &mut watch,
+            cpu_at(20.0),
+            limits(Some(90.0), None, None),
+        )
+        .await;
+        assert!(sql.contains("WHERE id IN (5, 6, 7)"), "{sql}");
+    }
+
+    #[tokio::test]
+    async fn an_alarm_whose_alert_is_turned_off_closes_though_its_node_is_not_active() {
+        let sql = evaluated(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![cpu_alarm(5, 2)]])
+                .append_exec_results([sea_orm::MockExecResult {
+                    last_insert_id: 0,
+                    rows_affected: 1,
+                }]),
+            &mut NodeResourceWatch::default(),
+            cpu_at(20.0),
+            limits(None, Some(90.0), Some(90.0)),
+        )
+        .await;
+        assert!(sql.contains("WHERE id IN (5)"), "{sql}");
+    }
+
+    #[tokio::test]
+    async fn a_count_ends_with_its_alarm_and_while_its_node_is_not_active() {
+        let mut watch = NodeResourceWatch::default();
+        for node_id in [1, 2, 3] {
+            watch
+                .clear_ticks
+                .insert((node_id, "CPU".to_string()), RESOURCE_CLEAR_TICKS - 1);
+        }
+        // Node 1's alarm was closed by hand, node 2 is not active, and node
+        // 3 is for another check to judge.
+        let sql = evaluated(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![cpu_alarm(5, 2), cpu_alarm(6, 3)]]),
+            &mut watch,
+            cpu_at(20.0),
+            limits(Some(90.0), None, None),
+        )
+        .await;
+        assert!(!sql.contains("UPDATE"), "{sql}");
+        assert_eq!(
+            watch.clear_ticks,
+            HashMap::from([((3, "CPU".to_string()), RESOURCE_CLEAR_TICKS - 1)])
+        );
+    }
+
+    #[tokio::test]
+    async fn an_alarm_of_a_node_that_is_not_active_stays_open() {
+        let mut watch = NodeResourceWatch::default();
+        for _ in 0..RESOURCE_CLEAR_TICKS {
+            let sql = evaluated(
+                MockDatabase::new(DatabaseBackend::Postgres)
+                    .append_query_results([vec![cpu_alarm(5, 2)]]),
+                &mut watch,
+                cpu_at(20.0),
+                limits(Some(90.0), None, None),
+            )
+            .await;
+            assert!(!sql.contains("UPDATE"), "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_resource_alarm_closes_when_its_alert_is_turned_off_and_stays_without_a_reading() {
+        let mut watch = NodeResourceWatch::default();
+        let capacity = serde_json::json!({});
+        let node = ResourceNode {
+            id: 1,
+            name: "worker",
+            capacity: &capacity,
+        };
+        assert!(watch.closes(&node, "disk", limits(None, None, None)));
+        for _ in 0..RESOURCE_CLEAR_TICKS * 2 {
+            assert!(!watch.closes(&node, "disk", limits(None, None, Some(90.0))));
+        }
+    }
+
     #[test]
     fn test_resource_breaches_cpu_above_and_below() {
         let cap = serde_json::json!({ "cpu_percent": 95.0 });
-        let breaches = resource_breaches(&cap, Some(90.0), None, None);
+        let breaches = resource_breaches(&cap, limits(Some(90.0), None, None));
         assert_eq!(breaches.len(), 1);
         assert_eq!(breaches[0].0, "CPU");
         assert!((breaches[0].1 - 95.0).abs() < f64::EPSILON);
@@ -1410,16 +1874,12 @@ mod tests {
         // Below threshold → no breach. Exactly-at threshold is not a breach (>).
         assert!(resource_breaches(
             &serde_json::json!({"cpu_percent": 85.0}),
-            Some(90.0),
-            None,
-            None
+            limits(Some(90.0), None, None)
         )
         .is_empty());
         assert!(resource_breaches(
             &serde_json::json!({"cpu_percent": 90.0}),
-            Some(90.0),
-            None,
-            None
+            limits(Some(90.0), None, None)
         )
         .is_empty());
     }
@@ -1433,7 +1893,7 @@ mod tests {
             "disk_used_bytes": 1_000_000_000.0,
             "disk_total_bytes": 10_000_000_000.0,
         });
-        let breaches = resource_breaches(&cap, None, Some(85.0), Some(85.0));
+        let breaches = resource_breaches(&cap, limits(None, Some(85.0), Some(85.0)));
         // memory 90% > 85% breaches; disk 10% does not.
         assert_eq!(breaches.len(), 1);
         assert_eq!(breaches[0].0, "memory");
@@ -1444,15 +1904,16 @@ mod tests {
     fn test_resource_breaches_disabled_and_missing_fields() {
         let cap = serde_json::json!({ "cpu_percent": 99.0 });
         // All thresholds None → nothing evaluated even though CPU is pegged.
-        assert!(resource_breaches(&cap, None, None, None).is_empty());
+        assert!(resource_breaches(&cap, limits(None, None, None)).is_empty());
         // Threshold set but the capacity field is absent → no breach, no panic.
-        assert!(
-            resource_breaches(&serde_json::json!({}), Some(90.0), Some(90.0), Some(90.0))
-                .is_empty()
-        );
+        assert!(resource_breaches(
+            &serde_json::json!({}),
+            limits(Some(90.0), Some(90.0), Some(90.0))
+        )
+        .is_empty());
         // Zero total guards against divide-by-zero.
         let zero = serde_json::json!({"memory_used_bytes": 5.0, "memory_total_bytes": 0.0});
-        assert!(resource_breaches(&zero, None, Some(90.0), None).is_empty());
+        assert!(resource_breaches(&zero, limits(None, Some(90.0), None)).is_empty());
     }
 
     #[test]
@@ -1462,7 +1923,7 @@ mod tests {
             "memory_used_bytes": 95.0, "memory_total_bytes": 100.0,
             "disk_used_bytes": 91.0, "disk_total_bytes": 100.0,
         });
-        let breaches = resource_breaches(&cap, Some(90.0), Some(90.0), Some(90.0));
+        let breaches = resource_breaches(&cap, limits(Some(90.0), Some(90.0), Some(90.0)));
         assert_eq!(breaches.len(), 3);
         let metrics: Vec<&str> = breaches.iter().map(|b| b.0).collect();
         assert!(

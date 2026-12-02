@@ -118,7 +118,10 @@ const CHOICE_ORDER: [(Audience, GateKind); 5] = [
 /// How often orphaned runs are reconciled and expired plans purged.
 pub const RECONCILE_EVERY: Duration = Duration::from_secs(60);
 const RECOVERING: &str = "Recovering an interrupted setup: Temps is checking what its unfinished \
-                          steps made before it can be resumed or undone.";
+                              steps made before it can be resumed or undone.";
+
+/// The states of a run something is carrying, or must recover.
+const UNFINISHED: [&str; 3] = ["running", "undoing", "recovering"];
 
 #[derive(Debug, Error)]
 pub enum ReachabilityError {
@@ -199,16 +202,67 @@ pub struct ReachabilityDeps {
     pub public_address: Arc<dyn temps_core::server_public_address::ServerPublicAddress>,
 }
 
-/// An undo's hold on its environment. Dropping it, however the undo ends,
-/// frees the environment for other runs and forgets the answers cached for
-/// it: what the undo removed answers differently now.
-struct UndoClaim {
+/// A run's or an undo's hold on its environment, from before it changes
+/// anything until it is over. Dropping it, however that ends (done, failed,
+/// panicked, or cancelled with its request while starting), frees the
+/// environment for other runs and forgets the answers cached for it: what
+/// changed answers differently now. A run left `running` by one that ended
+/// early is then the reconciler's to recover.
+struct EnvironmentClaim {
     active: Arc<Mutex<HashSet<i32>>>,
     probes: Arc<Probes>,
     environment_id: i32,
 }
 
-impl Drop for UndoClaim {
+impl EnvironmentClaim {
+    /// Hold the environment for a new run, a resume or an undo. `busy` says
+    /// what is holding it when something is.
+    ///
+    /// Held before looking for an unfinished run, so a run that is still
+    /// going answers `busy`; one nothing carries any more (cancelled while it
+    /// was being recorded, or cut off by a restart) is refused until the
+    /// reconciler has settled what it made. Starting before that could make
+    /// the same things twice, and would keep the reconciler away from it.
+    async fn for_run(
+        db: &sea_orm::DatabaseConnection,
+        active: &Arc<Mutex<HashSet<i32>>>,
+        probes: &Arc<Probes>,
+        environment_id: i32,
+        busy: &str,
+    ) -> Result<Self, ReachabilityError> {
+        let claim = Self::take(active, probes, environment_id)?
+            .ok_or_else(|| ReachabilityError::Conflict(busy.to_string()))?;
+        let unfinished = reachability_runs::Entity::find()
+            .filter(reachability_runs::Column::EnvironmentId.eq(environment_id))
+            .filter(reachability_runs::Column::State.is_in(UNFINISHED))
+            .one(db)
+            .await?;
+        if unfinished.is_some() {
+            return Err(ReachabilityError::Conflict(format!(
+                "{RECOVERING} Try again in a minute."
+            )));
+        }
+        Ok(claim)
+    }
+
+    /// Hold the environment, unless something already does.
+    fn take(
+        active: &Arc<Mutex<HashSet<i32>>>,
+        probes: &Arc<Probes>,
+        environment_id: i32,
+    ) -> Result<Option<Self>, ReachabilityError> {
+        let mut held = active
+            .lock()
+            .map_err(|_| ReachabilityError::Conflict("Try again in a moment.".into()))?;
+        Ok(held.insert(environment_id).then(|| Self {
+            active: Arc::clone(active),
+            probes: Arc::clone(probes),
+            environment_id,
+        }))
+    }
+}
+
+impl Drop for EnvironmentClaim {
     fn drop(&mut self) {
         if let Ok(mut active) = self.active.lock() {
             active.remove(&self.environment_id);
@@ -321,7 +375,7 @@ impl ReachabilityService {
             Err(error) => warn!(%error, "could not purge expired reachability plans"),
         }
         let orphans = match reachability_runs::Entity::find()
-            .filter(reachability_runs::Column::State.is_in(["running", "undoing", "recovering"]))
+            .filter(reachability_runs::Column::State.is_in(UNFINISHED))
             .all(db)
             .await
         {
@@ -2277,7 +2331,7 @@ impl ReachabilityService {
             ));
         }
 
-        self.claim(environment_id, &scope.environment.name).await?;
+        let claim = self.claim(environment_id, &scope.environment.name).await?;
         // The plan is used once: a second apply of it gets a new plan.
         let used = reachability_plans::Entity::update_many()
             .col_expr(
@@ -2291,15 +2345,12 @@ impl ReachabilityService {
         match used {
             Ok(done) if done.rows_affected == 1 => {}
             Ok(_) => {
-                self.release(environment_id);
+                drop(claim);
                 return Err(self
                     .stale(&scope, &facts, user_id, "That plan was already applied.")
                     .await);
             }
-            Err(error) => {
-                self.release(environment_id);
-                return Err(error.into());
-            }
+            Err(error) => return Err(error.into()),
         }
         let record = RunRecord::new(&input.steps);
         let now = Utc::now();
@@ -2326,24 +2377,12 @@ impl ReachabilityService {
         }
         .insert(db)
         .await;
-        let row = match inserted {
-            Ok(row) => row,
-            Err(error) => {
-                self.release(environment_id);
-                return Err(error.into());
-            }
-        };
+        let row = inserted?;
         input.run_id = row.id;
         // What a resume needs; the token is never part of it.
         let mut with_context: reachability_runs::ActiveModel = row.clone().into();
         with_context.context = Set(serde_json::to_value(&input).unwrap_or(Value::Null));
-        let row = match with_context.update(db).await {
-            Ok(row) => row,
-            Err(error) => {
-                self.release(environment_id);
-                return Err(error.into());
-            }
-        };
+        let row = with_context.update(db).await?;
         info!(
             run_id = row.id,
             project_id,
@@ -2352,7 +2391,7 @@ impl ReachabilityService {
             "starting a reachability run"
         );
         let view = run_view(&row);
-        self.spawn(input, None);
+        self.spawn(claim, input, None);
         Ok(view)
     }
 
@@ -2572,42 +2611,31 @@ impl ReachabilityService {
             .unwrap_or(base))
     }
 
-    /// One run at a time per environment, and none while one is recovering.
-    async fn claim(&self, environment_id: i32, name: &str) -> Result<(), ReachabilityError> {
-        let recovering = reachability_runs::Entity::find()
-            .filter(reachability_runs::Column::EnvironmentId.eq(environment_id))
-            .filter(reachability_runs::Column::State.eq(RunState::Recovering.as_str()))
-            .one(self.deps.db.as_ref())
-            .await?;
-        if recovering.is_some() {
-            return Err(ReachabilityError::Conflict(format!(
-                "{RECOVERING} Try again in a minute."
-            )));
-        }
-        let mut active = self
-            .active
-            .lock()
-            .map_err(|_| ReachabilityError::Conflict("Try again in a moment.".into()))?;
-        if !active.insert(environment_id) {
-            return Err(ReachabilityError::Conflict(format!(
-                "{name} is already being set up. Wait for that run to finish."
-            )));
-        }
-        Ok(())
+    /// One run at a time per environment, and none while one is unfinished.
+    async fn claim(
+        &self,
+        environment_id: i32,
+        name: &str,
+    ) -> Result<EnvironmentClaim, ReachabilityError> {
+        EnvironmentClaim::for_run(
+            self.deps.db.as_ref(),
+            &self.active,
+            &self.probes,
+            environment_id,
+            &format!("{name} is already being set up. Wait for that run to finish."),
+        )
+        .await
     }
 
-    /// Carry out `input` in the background: from the start, or on from
-    /// `record`.
-    fn spawn(&self, input: RunInput, record: Option<RunRecord>) {
+    /// Carry out `input` in the background, holding `claim` until it is
+    /// over: from the start, or on from `record`.
+    fn spawn(&self, claim: EnvironmentClaim, input: RunInput, record: Option<RunRecord>) {
         let ops = self.ops(Some(input.project_id), Some(input.environment_id));
         let sink = DbSink {
             db: self.deps.db.clone(),
             run_id: input.run_id,
         };
-        let active = self.active.clone();
-        let probes = self.probes.clone();
         let timing = self.timing;
-        let environment_id = input.environment_id;
         tokio::spawn(async move {
             let record = match record {
                 None => execute(&input, &ops, &sink, timing).await,
@@ -2618,11 +2646,7 @@ impl ReachabilityService {
                 state = record.state.as_str(),
                 "reachability run finished"
             );
-            if let Ok(mut active) = active.lock() {
-                active.remove(&environment_id);
-            }
-            // What the run changed answers differently now.
-            probes.forget_environment(environment_id);
+            drop(claim);
         });
     }
 
@@ -2731,32 +2755,20 @@ impl ReachabilityService {
             let credential = self.tailnet.pasted_credential(answer, true).await?;
             input.tailscale_credential = Some(credential);
         }
-        self.claim(environment_id, &scope.environment.name).await?;
+        let claim = self.claim(environment_id, &scope.environment.name).await?;
         let mut active: reachability_runs::ActiveModel = row.into();
         active.state = Set(RunState::Running.as_str().to_string());
         active.error = Set(None);
         active.updated_at = Set(Utc::now());
         active.finished_at = Set(None);
-        let row = match active.update(self.deps.db.as_ref()).await {
-            Ok(row) => row,
-            Err(error) => {
-                self.release(environment_id);
-                return Err(error.into());
-            }
-        };
+        let row = active.update(self.deps.db.as_ref()).await?;
         info!(
             run_id,
             project_id, environment_id, "resuming a reachability run"
         );
         let view = run_view(&row);
-        self.spawn(input, Some(record));
+        self.spawn(claim, input, Some(record));
         Ok(view)
-    }
-
-    fn release(&self, environment_id: i32) {
-        if let Ok(mut active) = self.active.lock() {
-            active.remove(&environment_id);
-        }
     }
 
     async fn find_run(
@@ -2836,25 +2848,16 @@ impl ReachabilityService {
                 "Nothing is left to undo: everything this run created is already gone.".into(),
             ));
         }
-        {
-            let mut active = self
-                .active
-                .lock()
-                .map_err(|_| ReachabilityError::Conflict("Try again in a moment.".into()))?;
-            if !active.insert(environment_id) {
-                return Err(ReachabilityError::Conflict(
-                    "Another run on this environment is going. Wait for it to finish.".into(),
-                ));
-            }
-        }
-        // Frees the environment and forgets its answers however the undo
-        // ends: done, failed, or cancelled with its request after removing
-        // some of what the run created.
-        let claim = UndoClaim {
-            active: Arc::clone(&self.active),
-            probes: Arc::clone(&self.probes),
+        // Held until the undo ends: done, failed, or cancelled with its
+        // request after removing some of what the run created.
+        let claim = EnvironmentClaim::for_run(
+            self.deps.db.as_ref(),
+            &self.active,
+            &self.probes,
             environment_id,
-        };
+            "Another run on this environment is going. Wait for it to finish.",
+        )
+        .await?;
         let ops = self.ops(row.project_id, row.environment_id);
         let mut journal = record.journal.clone();
         let sink = DbSink {
@@ -3113,7 +3116,7 @@ fn password_protected(project: &projects::Model, environment: &environments::Mod
 }
 
 pub async fn private_rule(
-    db: &DatabaseConnection,
+    db: &sea_orm::DatabaseConnection,
     project_id: i32,
     environment_id: i32,
 ) -> Result<Option<PrivateAllowList>, sea_orm::DbErr> {
@@ -5105,7 +5108,7 @@ mod tests {
     async fn a_cancelled_undo_frees_its_environment() {
         let active = Arc::new(Mutex::new(HashSet::from([7, 8])));
         let undo = {
-            let claim = UndoClaim {
+            let claim = EnvironmentClaim {
                 active: Arc::clone(&active),
                 probes: Arc::new(Probes::default()),
                 environment_id: 7,
@@ -5128,5 +5131,92 @@ mod tests {
             active.contains(&8),
             "another environment's run was freed too"
         );
+    }
+
+    /// A run holds its environment from the claim, through the writes that
+    /// record it, to the end of the task that carries it out.
+    #[tokio::test]
+    async fn a_run_frees_its_environment_however_it_ends() {
+        let active = Arc::new(Mutex::new(HashSet::new()));
+        let probes = Arc::new(Probes::default());
+        let take = || EnvironmentClaim::take(&active, &probes, 7).expect("lock");
+
+        // Cancelled with its request while it is being recorded.
+        let claim = take().expect("free");
+        assert!(take().is_none(), "one run at a time");
+        let start = async move {
+            std::future::pending::<()>().await;
+            drop(claim);
+        };
+        assert!(tokio::time::timeout(Duration::from_millis(10), start)
+            .await
+            .is_err());
+
+        // A write fails before the run starts.
+        let start = {
+            let claim = take().expect("a cancelled start kept its environment busy");
+            async move {
+                let _claim = claim;
+                Err::<(), _>("the database went away")
+            }
+        };
+        assert!(start.await.is_err());
+
+        // The task carrying it out panics.
+        let claim = take().expect("a failed start kept its environment busy");
+        let run = tokio::spawn(async move {
+            let _claim = claim;
+            panic!("a step panicked");
+        });
+        assert!(run.await.is_err());
+        assert!(take().is_some(), "a panicked run kept its environment busy");
+    }
+
+    /// A run cancelled after its row was written leaves the row `running`
+    /// with nothing carrying it: the next one waits for the reconciler.
+    #[tokio::test]
+    async fn an_environment_with_an_unfinished_run_nothing_carries_is_not_claimed() {
+        let active = Arc::new(Mutex::new(HashSet::new()));
+        let probes = Arc::new(Probes::default());
+        for state in UNFINISHED {
+            assert!(RunState::parse(state).is_active(), "{state}");
+            let mut orphan = run_row(serde_json::json!([]), serde_json::json!([]));
+            orphan.state = state.to_string();
+            let db = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results([vec![orphan]])
+                .into_connection();
+            let refused = EnvironmentClaim::for_run(&db, &active, &probes, 1, "busy")
+                .await
+                .err();
+            assert!(
+                matches!(
+                    &refused,
+                    Some(ReachabilityError::Conflict(why)) if why.starts_with(RECOVERING)
+                ),
+                "{state}: {refused:?}"
+            );
+            // Not kept: the reconciler skips an environment something holds.
+            assert!(active.lock().expect("lock").is_empty(), "{state}");
+        }
+
+        // Once it is settled the environment is free, and held while one runs.
+        let db = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+            .append_query_results([Vec::<reachability_runs::Model>::new()])
+            .into_connection();
+        let claim = EnvironmentClaim::for_run(&db, &active, &probes, 1, "busy")
+            .await
+            .expect("free");
+        let refused = EnvironmentClaim::for_run(&db, &active, &probes, 1, "busy")
+            .await
+            .err();
+        assert!(
+            matches!(&refused, Some(ReachabilityError::Conflict(why)) if why == "busy"),
+            "{refused:?}"
+        );
+        drop(claim);
+        let log = format!("{:?}", db.into_transaction_log());
+        for state in UNFINISHED {
+            assert!(log.contains(state), "{log}");
+        }
     }
 }

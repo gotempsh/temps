@@ -89,7 +89,7 @@ use temps_deployments::handlers::nodes::NodeAppState;
 use temps_deployments::jobs::node_health_check::{
     check_control_plane_resources, check_drain_completion, check_node_health, check_node_resources,
     failover_due_nodes, notify_nodes_offline, refresh_control_plane_metrics,
-    restore_recovered_replicas, HeartbeatWatch,
+    restore_recovered_replicas, HeartbeatWatch, NodeResourceWatch,
 };
 use temps_deployments::services::node_service::NodeService;
 use utoipa_swagger_ui::SwaggerUi;
