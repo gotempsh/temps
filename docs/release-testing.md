@@ -42,7 +42,7 @@ candidate results unless the reviewer explicitly documents why evidence applies.
 | Seeded upgrade from v0.0.8 | Previous released binary and candidate digests; migrations, pre-migration backup, projects/environments/secrets/services/deployments preserved; app served through proxy | Untested |
 | Actual rollback to v0.0.8 | Restore pre-migration database and matching data directory with the old binary, read back seeded data and app response; verify schema-ahead refusal without data mutation | Untested |
 | Healthy 24-hour workload soak | Continuous workload health, deployed app requests, service checks, deploy/error/upgrade metrics, bounded memory/disk/log growth, no unexplained restart or stuck jobs; log report and UTC window | Untested; no 24-hour run claimed |
-| Security | GA-scope findings reviewed, external penetration test report and remediation/retest, authorization/SSRF/secret masking/defaults reviewed independently of labels | External assessment and sign-off pending (#1210, #1216) |
+| Security | GA-scope findings reviewed, authorization/SSRF/secret masking/defaults reviewed independently of labels. An external penetration test is not a v0.1.0 gate (#1216) | Sign-off pending (#1210) |
 | Release packaging | Required architecture binaries/images, checksums, signatures, SBOM and provenance verified for candidate artifacts; installer channel behavior and upgrade policy reviewed | Candidate artifact verification pending (#1207, #1208, #1213) |
 | Maturity and actual defaults | Maintainer approves scope; source registry, UI/API/CLI consistency and each experimental capability's actual enablement, prerequisites and authorization checked | Decision and defaults audit pending (#1214) |
 
@@ -776,10 +776,10 @@ test the supported WireGuard setup: an operator-run tunnel plus direct mode.
 
 ### 10.10 External penetration test (#1216)
 
-**Pending external evidence.** No assessor engagement, budget approval, test
-report, or independent retest is recorded by this checklist. If budgeted,
-arrange the engagement during hardening and leave time to fix findings before
-RC; automated regression tests do not fulfill this external assessment.
+**Not a v0.1.0 gate.** The maintainers deferred the external assessment past
+v0.1.0, and the v0.1.0 release notes say that no external penetration test has
+been done. Automated regression tests do not fulfill it. When it is arranged,
+use the scope below.
 
 - **Before testing**: Record the authorized assessor, exact candidate commit
   and artifact digests, dates, staging hosts, permitted techniques, request
