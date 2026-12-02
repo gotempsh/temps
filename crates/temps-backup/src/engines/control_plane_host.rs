@@ -16,7 +16,8 @@
 //!
 //! ## What it produces
 //!
-//! The same file the sidecar produces: globals, then the single-database
+//! The same file the sidecar produces: globals (when the dump includes them,
+//! see [`ClusterGlobals`]), then the single-database
 //! plain-SQL dump with the high-volume tables schema-only, gzip-compressed.
 //! Restore therefore cannot tell which path wrote a backup.
 //!
@@ -35,7 +36,7 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
-use super::control_plane::ControlPlaneTarget;
+use super::control_plane::{ClusterGlobals, ControlPlaneTarget};
 use super::dump_capture::WorkdirGuard;
 use super::pg_client_tools::{self, HostTool, HostToolProbe};
 use crate::execution::engine_v2::BackupError;
@@ -249,6 +250,8 @@ pub(crate) struct HostDumpRequest<'a> {
     pub pg_dumpall: &'a HostTool,
     pub target: &'a ControlPlaneTarget,
     pub exclude_patterns: &'a [String],
+    /// Whether `pg_dumpall` runs at all, and what `pg_dump` leaves out.
+    pub globals: ClusterGlobals,
     /// Uncompressed SQL, removed once compressed. Must not exist yet.
     pub sql_path: PathBuf,
     /// The gzip-compressed dump. Must not exist yet.
@@ -278,15 +281,19 @@ pub(crate) fn pg_dumpall_args(target: &ControlPlaneTarget) -> Vec<String> {
 pub(crate) fn pg_dump_args(
     target: &ControlPlaneTarget,
     exclude_patterns: &[String],
+    globals: ClusterGlobals,
 ) -> Vec<String> {
     let mut args = vec![
         "--clean".to_string(),
         "--if-exists".to_string(),
         "--no-password".to_string(),
+    ];
+    args.extend(globals.pg_dump_args().iter().map(|flag| flag.to_string()));
+    args.extend([
         format!("--host={}", target.host),
         format!("--port={}", target.port),
         format!("--username={}", target.username),
-    ];
+    ]);
     args.extend(
         exclude_patterns
             .iter()
@@ -296,7 +303,8 @@ pub(crate) fn pg_dump_args(
     args
 }
 
-/// Run `pg_dumpall --globals-only` then `pg_dump` into `sql_path`, gzip it
+/// Run `pg_dumpall --globals-only` (unless `request.globals` omits it) then
+/// `pg_dump` into `sql_path`, gzip it
 /// into `gz_path` and return the compressed size.
 ///
 /// Both children are killed, and the compression stops, when `cancel` fires
@@ -313,19 +321,21 @@ pub(crate) async fn run_host_dump(
         stderr_path: &request.stderr_path,
     };
     let password = request.target.password.as_str();
-    run_tool(
-        PG_DUMPALL,
-        request.pg_dumpall,
-        pg_dumpall_args(request.target),
-        password,
-        &outputs,
-        cancel,
-    )
-    .await?;
+    if request.globals == ClusterGlobals::Include {
+        run_tool(
+            PG_DUMPALL,
+            request.pg_dumpall,
+            pg_dumpall_args(request.target),
+            password,
+            &outputs,
+            cancel,
+        )
+        .await?;
+    }
     run_tool(
         PG_DUMP,
         request.pg_dump,
-        pg_dump_args(request.target, request.exclude_patterns),
+        pg_dump_args(request.target, request.exclude_patterns, request.globals),
         password,
         &outputs,
         cancel,
@@ -781,6 +791,7 @@ mod tests {
                 "public.proxy_logs".to_string(),
                 "_timescaledb_internal._hyper_3_*".to_string(),
             ],
+            ClusterGlobals::Include,
         );
         assert_eq!(
             dump,
@@ -910,6 +921,7 @@ mod tests {
                 pg_dumpall,
                 target,
                 exclude_patterns: excludes,
+                globals: ClusterGlobals::Include,
                 sql_path: work.host_path("backup.sql"),
                 gz_path: work.host_path("backup.sql.gz"),
                 stderr_path: work.host_path("pg_dump.stderr"),
@@ -959,6 +971,34 @@ mod tests {
                 "{sql}"
             );
             assert!(!sql.contains(PASSWORD), "{sql}");
+        }
+
+        /// A user that does not administer its cluster may not read the role
+        /// passwords `pg_dumpall` asks for: the tool must not run at all, and
+        /// the dump must not name owners its restore may not have.
+        #[tokio::test]
+        async fn without_globals_only_pg_dump_runs_and_names_no_owner() {
+            let bin = tempfile::tempdir().expect("bin");
+            let (_parent, work) = attempt("no-globals");
+            let pg_dumpall = write_tool(
+                bin.path(),
+                PG_DUMPALL,
+                "#!/bin/sh\necho 'permission denied for table pg_authid' >&2; exit 1\n",
+            );
+            let pg_dump = script(bin.path(), PG_DUMP, "-- DATABASE");
+            let target = target(PASSWORD);
+            let mut req = request(&work, &pg_dump, &pg_dumpall, &target, &[]);
+            req.globals = ClusterGlobals::Omit;
+            let gz_path = req.gz_path.clone();
+
+            run_host_dump(req, &CancellationToken::new())
+                .await
+                .expect("a dump without globals never runs pg_dumpall");
+
+            let sql = gunzip(&gz_path);
+            assert!(sql.contains("-- DATABASE"), "{sql}");
+            assert!(sql.contains("--no-owner --no-acl"), "{sql}");
+            assert!(!sql.contains("--globals-only"), "{sql}");
         }
 
         #[tokio::test]

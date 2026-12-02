@@ -7,7 +7,8 @@
 //! ## Flow
 //!
 //! 1. Validate S3 source + bucket reachability.
-//! 2. Run `pg_dumpall --globals-only` + `pg_dump | gzip` as a one-shot Docker
+//! 2. Run `pg_dumpall --globals-only` (when the cluster is this server's own,
+//!    see [`ClusterGlobals`]) + `pg_dump | gzip` as a one-shot Docker
 //!    container (host networking) whose entrypoint is the backup command
 //!    itself. The dump stays in the sidecar's own filesystem and is streamed
 //!    out through the Docker archive API into an attempt-scoped host dir
@@ -216,6 +217,15 @@ impl BackupEngine for ControlPlaneEngine {
             DumpAttempt::new_in(&backup_dir, CONTROL_PLANE_TOOL, ENGINE_KEY, &backup_uuid)?;
         let host_dump_path = attempt.host_path(SIDECAR_DUMP_GZ);
 
+        let globals = resolve_cluster_globals(deps.db.as_ref()).await?;
+        if globals == ClusterGlobals::Omit {
+            info!(
+                backup_id,
+                "ControlPlaneEngine: the database user does not administer its PostgreSQL \
+                 cluster, dumping this database without the cluster's roles",
+            );
+        }
+
         let excluded = resolve_excluded_data(deps.db.as_ref()).await?;
         info!(
             backup_id,
@@ -232,6 +242,7 @@ impl BackupEngine for ControlPlaneEngine {
                     &image_tag,
                     &target,
                     &excluded.patterns,
+                    globals,
                 );
 
                 let docker = match &deps.docker {
@@ -279,6 +290,7 @@ impl BackupEngine for ControlPlaneEngine {
                         pg_dumpall,
                         target: &target,
                         exclude_patterns: &excluded.patterns,
+                        globals,
                         sql_path: attempt.host_path(SIDECAR_DUMP_SQL),
                         gz_path: host_dump_path.clone(),
                         stderr_path: attempt.host_path(SIDECAR_STDERR),
@@ -348,6 +360,7 @@ impl BackupEngine for ControlPlaneEngine {
             "gzip",
             Some(serde_json::json!({
                 "excluded_table_data": excluded.tables,
+                "cluster_globals": globals.as_str(),
             })),
         )
         .await?;
@@ -439,9 +452,73 @@ impl ControlPlaneTarget {
     }
 }
 
+/// Whether the dump carries the PostgreSQL cluster's globals (roles and their
+/// passwords, memberships, tablespaces).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClusterGlobals {
+    /// The control plane administers its cluster: dump them, and keep the
+    /// owners and grants that refer to them.
+    Include,
+    /// The database is one of several in a cluster somebody else administers
+    /// (a managed PostgreSQL service, a hosted plane's shared cluster). Its
+    /// roles are not this control plane's: the server refuses to list their
+    /// passwords, a dump must not carry the names of the other databases'
+    /// users, and dropping or creating them on restore would fail. Dump this
+    /// database alone, without owners and grants, so it restores under
+    /// whichever user replays it.
+    Omit,
+}
+
+impl ClusterGlobals {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Include => "included",
+            Self::Omit => "omitted",
+        }
+    }
+
+    /// The `pg_dump` arguments that go with it.
+    pub(crate) fn pg_dump_args(self) -> &'static [&'static str] {
+        match self {
+            Self::Include => &[],
+            Self::Omit => &["--no-owner", "--no-acl"],
+        }
+    }
+}
+
+/// Whether this control plane's user can read `pg_authid`, which
+/// `pg_dumpall --globals-only` needs: superusers can, and nobody else can by
+/// default.
+async fn resolve_cluster_globals(db: &DatabaseConnection) -> Result<ClusterGlobals, BackupError> {
+    use sea_orm::{DatabaseBackend, FromQueryResult, Statement};
+
+    #[derive(FromQueryResult)]
+    struct PrivilegeRow {
+        readable: bool,
+    }
+
+    let row = PrivilegeRow::find_by_statement(Statement::from_string(
+        DatabaseBackend::Postgres,
+        "SELECT has_table_privilege('pg_catalog.pg_authid', 'SELECT') AS readable",
+    ))
+    .one(db)
+    .await
+    .map_err(|e| BackupError::Failed {
+        reason: format!(
+            "could not tell whether the control plane's database user may dump its \
+             PostgreSQL cluster's roles: {e}"
+        ),
+    })?;
+    Ok(match row {
+        Some(PrivilegeRow { readable: true }) => ClusterGlobals::Include,
+        Some(PrivilegeRow { readable: false }) | None => ClusterGlobals::Omit,
+    })
+}
+
 /// The control-plane dump sidecar.
 ///
-/// Globals (roles) via `pg_dumpall`, then a single-database `pg_dump` with
+/// Globals (roles) via `pg_dumpall` when `globals` includes them, then a
+/// single-database `pg_dump` with
 /// the heavy tables dumped schema-only. Both restore through the same
 /// `psql --dbname=<cp-db> --file=dump.sql` path as the old `pg_dumpall`
 /// format. Everything is written into this attempt's directory inside the
@@ -453,27 +530,40 @@ fn control_plane_dump_spec(
     image: &str,
     target: &ControlPlaneTarget,
     exclude_patterns: &[String],
+    globals: ClusterGlobals,
 ) -> OneShotSpec {
     let exclude_flags = exclude_patterns
         .iter()
         .map(|p| format!("--exclude-table-data={}", v2_common::shell_escape(p)))
         .collect::<Vec<_>>()
         .join(" ");
+    let connection = format!(
+        "--host={} --port={} --username={}",
+        v2_common::shell_escape(&target.host),
+        v2_common::shell_escape(&target.port.to_string()),
+        v2_common::shell_escape(&target.username),
+    );
+    let db = v2_common::shell_escape(&target.database);
+    let stderr = v2_common::shell_escape(&attempt.container_path(SIDECAR_STDERR));
+    let out = v2_common::shell_escape(&attempt.container_path(SIDECAR_DUMP_SQL));
+    let globals_cmd = match globals {
+        ClusterGlobals::Include => format!(
+            "pg_dumpall --globals-only --clean --if-exists --no-password \
+             {connection} --database={db} 2>>{stderr} >> {out} && "
+        ),
+        ClusterGlobals::Omit => String::new(),
+    };
+    let scope_flags: String = globals
+        .pg_dump_args()
+        .iter()
+        .map(|flag| format!("{flag} "))
+        .collect();
     let pg_dump_cmd = format!(
-        "mkdir -p {dir} && pg_dumpall --globals-only --clean --if-exists --no-password \
-         --host={host} --port={port} --username={user} --database={db} \
-         2>{stderr} > {out} \
-         && pg_dump --clean --if-exists --no-password \
-         --host={host} --port={port} --username={user} {excludes} --dbname={db} \
+        "mkdir -p {dir} && {globals_cmd}\
+         pg_dump --clean --if-exists --no-password {scope_flags}\
+         {connection} {exclude_flags} --dbname={db} \
          2>>{stderr} >> {out} && gzip {out}",
         dir = v2_common::shell_escape(&attempt.container_dir()),
-        host = v2_common::shell_escape(&target.host),
-        port = v2_common::shell_escape(&target.port.to_string()),
-        user = v2_common::shell_escape(&target.username),
-        db = v2_common::shell_escape(&target.database),
-        excludes = exclude_flags,
-        stderr = v2_common::shell_escape(&attempt.container_path(SIDECAR_STDERR)),
-        out = v2_common::shell_escape(&attempt.container_path(SIDECAR_DUMP_SQL)),
     );
     OneShotSpec {
         image: image.to_string(),
@@ -837,8 +927,22 @@ mod dump_tests {
         ];
         let target = target("127.0.0.1", 5432, "pa's$word");
 
-        let spec = control_plane_dump_spec(&first, 7, "postgres:18", &target, &excludes);
-        let retry_spec = control_plane_dump_spec(&retry, 7, "postgres:18", &target, &excludes);
+        let spec = control_plane_dump_spec(
+            &first,
+            7,
+            "postgres:18",
+            &target,
+            &excludes,
+            ClusterGlobals::Include,
+        );
+        let retry_spec = control_plane_dump_spec(
+            &retry,
+            7,
+            "postgres:18",
+            &target,
+            &excludes,
+            ClusterGlobals::Include,
+        );
 
         assert!(
             spec.binds.is_empty(),
@@ -893,6 +997,31 @@ mod dump_tests {
             "the password must stay out of argv: {cmd}"
         );
         assert_eq!(spec.env, vec!["PGPASSWORD=pa's$word".to_string()]);
+    }
+
+    #[test]
+    fn a_dump_without_globals_never_runs_pg_dumpall() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let attempt = DumpAttempt::new_in(dir.path(), CONTROL_PLANE_TOOL, ENGINE_KEY, "b-uuid")
+            .expect("attempt");
+        let spec = control_plane_dump_spec(
+            &attempt,
+            7,
+            "postgres:18",
+            &target("127.0.0.1", 5432, TEST_PASSWORD),
+            &["public.proxy_logs".to_string()],
+            ClusterGlobals::Omit,
+        );
+        let cmd = &spec.cmd[0];
+        assert!(!cmd.contains("pg_dumpall"), "{cmd}");
+        assert!(
+            cmd.contains("pg_dump --clean --if-exists --no-password --no-owner --no-acl --host="),
+            "{cmd}"
+        );
+        assert!(
+            cmd.contains("--exclude-table-data='public.proxy_logs'"),
+            "{cmd}"
+        );
     }
 
     #[test]
@@ -1324,6 +1453,7 @@ mod dump_tests {
             SIDECAR_IMAGE,
             &target("127.0.0.1", cp.port, TEST_PASSWORD),
             &["public.proxy_logs".to_string()],
+            ClusterGlobals::Include,
         );
         let sidecar = spec.name.clone();
         let _sidecar_leftover = DockerLeftovers {
@@ -1374,6 +1504,131 @@ mod dump_tests {
         assert!(!host_dir.exists(), "attempt dir not cleaned up");
     }
 
+    /// A hosted plane's database user owns its database and nothing else in
+    /// the cluster: `pg_dumpall` fails there on `pg_authid`. The dump must
+    /// still be taken, carry no other user of the cluster, and restore as a
+    /// user that has none of the source's roles.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_user_that_does_not_administer_its_cluster_gets_a_dump_that_restores() {
+        use base64::Engine as _;
+        let Some(docker) =
+            docker_or_skip("a_user_that_does_not_administer_its_cluster_gets_a_dump_that_restores")
+                .await
+        else {
+            return;
+        };
+        let run_id = uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
+        let cp = seeded_control_plane(&docker, &run_id).await;
+        let container = format!("temps-test-cp-pg-{run_id}");
+        let psql = |user: &'static str, database: &'static str, sql: String| {
+            let docker = docker.clone();
+            let container = container.clone();
+            async move {
+                // Through a file descriptor, so a dump's COPY blocks and psql
+                // meta-commands work.
+                let encoded = base64::engine::general_purpose::STANDARD.encode(sql);
+                let command = format!(
+                    "echo {encoded} | base64 -d | PGPASSWORD={TEST_PASSWORD} psql -X -q -At \
+                     -h 127.0.0.1 -U {user} -d {database} -v ON_ERROR_STOP=1"
+                );
+                exec_in(&docker, &container, &["sh", "-c", &command]).await
+            }
+        };
+        let (code, output) = psql(
+            "postgres",
+            "temps",
+            format!(
+                "CREATE ROLE plane_a LOGIN PASSWORD '{TEST_PASSWORD}';
+                 CREATE ROLE plane_b LOGIN PASSWORD '{TEST_PASSWORD}';
+                 CREATE DATABASE plane_a_db OWNER plane_a;
+                 CREATE DATABASE plane_b_db OWNER plane_b;"
+            ),
+        )
+        .await;
+        assert_eq!(code, 0, "creating the plane databases failed: {output}");
+        let (code, output) = psql(
+            "plane_a",
+            "plane_a_db",
+            "CREATE TABLE projects (id int PRIMARY KEY, name text);
+             INSERT INTO projects VALUES (1, 'kept-project-row');
+             GRANT SELECT ON projects TO plane_b;"
+                .to_string(),
+        )
+        .await;
+        assert_eq!(code, 0, "seeding the plane database failed: {output}");
+
+        for (user, database, expected) in [
+            ("postgres", "temps", ClusterGlobals::Include),
+            ("plane_a", "plane_a_db", ClusterGlobals::Omit),
+        ] {
+            let db = sea_orm::Database::connect(format!(
+                "postgres://{user}:{TEST_PASSWORD}@127.0.0.1:{}/{database}",
+                cp.port
+            ))
+            .await
+            .expect("connect");
+            assert_eq!(
+                resolve_cluster_globals(&db).await.expect("privilege"),
+                expected,
+                "{user}"
+            );
+        }
+
+        let backup_dir = tempfile::tempdir().expect("backup tmpdir");
+        let dump = |globals: ClusterGlobals, label: &str| {
+            let attempt = DumpAttempt::new_in(
+                backup_dir.path(),
+                CONTROL_PLANE_TOOL,
+                ENGINE_KEY,
+                &format!("{label}-{run_id}"),
+            )
+            .expect("attempt");
+            let plane = ControlPlaneTarget {
+                database: "plane_a_db".to_string(),
+                username: "plane_a".to_string(),
+                ..target("127.0.0.1", cp.port, TEST_PASSWORD)
+            };
+            let spec = control_plane_dump_spec(&attempt, 0, SIDECAR_IMAGE, &plane, &[], globals);
+            let leftover = DockerLeftovers {
+                containers: vec![spec.name.clone()],
+            };
+            let docker = docker.clone();
+            async move {
+                let _leftover = leftover;
+                let captured = capture_dump(
+                    &docker,
+                    request(&attempt, spec),
+                    &tokio_util::sync::CancellationToken::new(),
+                )
+                .await;
+                captured.map(|_| gunzip_to_string(&attempt.host_path(SIDECAR_DUMP_GZ)))
+            }
+        };
+
+        let refused = dump(ClusterGlobals::Include, "globals")
+            .await
+            .expect_err("this user may not read the cluster's role passwords");
+        assert!(refused.to_string().contains("pg_authid"), "{refused}");
+
+        let sql = dump(ClusterGlobals::Omit, "database")
+            .await
+            .expect("a dump of the plane's own database");
+        assert!(sql.contains("kept-project-row"), "{sql}");
+        assert!(!sql.contains("ROLE"), "no cluster roles: {sql}");
+        assert!(!sql.contains("plane_b"), "no other user's name: {sql}");
+        assert!(!sql.contains("OWNER TO"), "no source owner: {sql}");
+
+        let (code, output) = psql("plane_b", "plane_b_db", sql).await;
+        assert_eq!(code, 0, "restoring as another user failed: {output}");
+        let (_, rows) = psql(
+            "plane_b",
+            "plane_b_db",
+            "SELECT name FROM projects;".to_string(),
+        )
+        .await;
+        assert!(rows.contains("kept-project-row"), "{rows}");
+    }
+
     /// The fallback a plane without Docker takes: the host's own
     /// `pg_dumpall` + `pg_dump` against a real server. The server still runs
     /// in Docker here; only the client tools are the host's. Skips when the
@@ -1421,6 +1676,7 @@ mod dump_tests {
                 pg_dumpall: &pg_dumpall,
                 target: &target,
                 exclude_patterns: &excludes,
+                globals: ClusterGlobals::Include,
                 sql_path: attempt.host_path(SIDECAR_DUMP_SQL),
                 gz_path: host_path.clone(),
                 stderr_path: attempt.host_path(SIDECAR_STDERR),
@@ -1468,6 +1724,7 @@ mod dump_tests {
                 pg_dumpall: &pg_dumpall,
                 target: &wrong,
                 exclude_patterns: &[],
+                globals: ClusterGlobals::Include,
                 sql_path: retry.host_path(SIDECAR_DUMP_SQL),
                 gz_path: retry.host_path(SIDECAR_DUMP_GZ),
                 stderr_path: retry.host_path(SIDECAR_STDERR),
@@ -1549,6 +1806,7 @@ mod dump_tests {
             SIDECAR_IMAGE,
             &target("127.0.0.1", 1, TEST_PASSWORD),
             &[],
+            ClusterGlobals::Include,
         );
         let first_sidecar = spec.name.clone();
         leftovers.containers.push(first_sidecar.clone());
@@ -1591,6 +1849,7 @@ mod dump_tests {
             SIDECAR_IMAGE,
             &target("127.0.0.1", cp.port, TEST_PASSWORD),
             &[],
+            ClusterGlobals::Include,
         );
         let second_sidecar = spec.name.clone();
         leftovers.containers.push(second_sidecar.clone());
