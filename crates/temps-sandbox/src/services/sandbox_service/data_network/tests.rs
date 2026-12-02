@@ -1454,3 +1454,284 @@ async fn a_stopped_project_sandbox_that_cannot_be_reconciled_does_not_block_the_
 
     assert!(networks.lock().expect("network log").is_empty());
 }
+
+/// Who may reach the sandbox's project.
+enum Access {
+    Allowed,
+    Denied,
+    Unknown,
+}
+
+#[async_trait::async_trait]
+impl temps_core::ProjectAccessChecker for Access {
+    async fn user_can_access_project(
+        &self,
+        _user_id: i32,
+        _project_id: i32,
+    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+        match self {
+            Self::Allowed => Ok(true),
+            Self::Denied => Ok(false),
+            Self::Unknown => Err("access could not be read".into()),
+        }
+    }
+}
+
+/// How many roles the owner holds that make them an administrator.
+fn admin_grants(count: i64) -> Vec<std::collections::BTreeMap<&'static str, sea_orm::Value>> {
+    vec![std::collections::BTreeMap::from([(
+        "num_items",
+        sea_orm::Value::from(count),
+    )])]
+}
+
+/// The containers a joined sandbox with a project link is given, when its
+/// owner's access is `access`.
+async fn containers_for_owner(
+    access: Access,
+    admin: Option<i64>,
+) -> Result<Vec<String>, SandboxError> {
+    let mut db =
+        MockDatabase::new(DatabaseBackend::Postgres).append_query_results([vec![joined_event()]]);
+    if let Some(admin) = admin {
+        db = db.append_query_results([admin_grants(admin)]);
+    }
+    if matches!(access, Access::Allowed) || admin == Some(1) {
+        db = db
+            .append_query_results([vec![link(1, PROJECT, POSTGRES_SERVICE)]])
+            .append_query_results([vec![service(POSTGRES_SERVICE, "main", "postgres")]])
+            .append_query_results([Vec::<service_members::Model>::new()]);
+    }
+    db = db.append_query_results([vec![project_link(S3_SERVICE)]]);
+    if let Some(admin) = admin {
+        db = db.append_query_results([admin_grants(admin)]);
+    }
+    let authorized = if matches!(access, Access::Allowed) || admin == Some(1) {
+        vec![link(2, PROJECT, S3_SERVICE)]
+    } else {
+        Vec::new()
+    };
+    let db = db.append_query_results([authorized]);
+    let (service, _) = service_with(Arc::new(db.into_connection()));
+    service.set_project_access(Arc::new(access));
+    service.rebuild_network(&sandbox_row()).await
+}
+
+#[tokio::test]
+async fn a_sandbox_gets_no_project_service_once_its_owner_lost_the_project() {
+    let both = vec!["postgres-main".to_string(), "rustfs-files".to_string()];
+    assert_eq!(
+        containers_for_owner(Access::Allowed, None).await.unwrap(),
+        both
+    );
+    assert_eq!(
+        containers_for_owner(Access::Denied, Some(1)).await.unwrap(),
+        both,
+        "administrators are not restricted by membership"
+    );
+    assert_eq!(
+        containers_for_owner(Access::Denied, Some(0)).await.unwrap(),
+        Vec::<String>::new()
+    );
+    let error = containers_for_owner(Access::Unknown, None)
+        .await
+        .expect_err("an unknown answer grants nothing");
+    assert!(
+        matches!(error, SandboxError::Unavailable { .. }),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn disconnecting_a_sandbox_from_its_project_is_not_undone_by_the_rebuild() {
+    let left = || sandbox_events::Model {
+        id: 2,
+        event_type: DATA_NETWORK_LEFT.to_string(),
+        ..joined_event()
+    };
+    let db = Arc::new(
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![sandbox_row()]])
+            .append_query_results([vec![project_link(S3_SERVICE)]])
+            // It had joined, and leaving is recorded.
+            .append_query_results([vec![joined_event()]])
+            .append_query_results([vec![left()]])
+            // The rebuild: it left, and has no links.
+            .append_query_results([vec![left()]])
+            .append_query_results([Vec::<sandbox_services::Model>::new()])
+            .append_query_results([Vec::<sandbox_services::Model>::new()])
+            .append_exec_results([sea_orm::MockExecResult {
+                last_insert_id: 0,
+                rows_affected: 1,
+            }])
+            .into_connection(),
+    );
+    let (service, networks) = service_with(db.clone());
+
+    let (removed, _) = service
+        .unlink_project(1, SANDBOX, PROJECT)
+        .await
+        .expect("disconnected");
+
+    assert_eq!(removed, vec![S3_SERVICE]);
+    assert_eq!(
+        *networks.lock().expect("network log"),
+        vec![(NETWORK.to_string(), Vec::new())],
+        "the project's services must not come back through the sandbox's own project"
+    );
+    drop(service);
+    let log = format!(
+        "{:?}",
+        Arc::try_unwrap(db)
+            .expect("only handle")
+            .into_transaction_log()
+    );
+    assert!(log.contains("INSERT") && log.contains(DATA_NETWORK_LEFT));
+    assert!(
+        log.replace('\\', "").contains(
+            r#"ORDER BY "sandbox_events"."event_type" = $5 ASC, "sandbox_events"."id" DESC"#
+        ),
+        "an issuance that ends after the sandbox left must not outrank that: {log}"
+    );
+}
+
+#[tokio::test]
+async fn a_topology_change_is_applied_although_its_request_went_away() {
+    use temps_core::ApplicationDataNetworkReconciler;
+
+    let db = Arc::new(
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![candidate(&sandbox_row())]])
+            .append_query_results([vec![sandbox_row()]])
+            .append_query_results([vec![joined_event()]])
+            .append_query_results([Vec::<project_services::Model>::new()])
+            .append_query_results([Vec::<sandbox_services::Model>::new()])
+            .append_query_results([Vec::<ai_application_projects::Model>::new()])
+            .into_connection(),
+    );
+    let (service, networks) = service_with(db);
+
+    let busy = service.lock_application_workspace(SANDBOX).await;
+    let request = tokio::time::timeout(
+        std::time::Duration::from_millis(50),
+        service.project_topology_changed(PROJECT),
+    )
+    .await;
+    assert!(request.is_err(), "it waits for the busy sandbox");
+    drop(busy);
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while networks.lock().expect("network log").is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the revocation ends without its request");
+}
+
+/// What reconciling the project does to a stopped application workspace.
+async fn reconcile_stopped_workspace(
+    provider: RecordingProvider,
+    service_id: i32,
+) -> (Result<(), SandboxError>, Vec<(String, Vec<String>)>, String) {
+    let now = Utc::now();
+    let application = ai_applications::Model {
+        id: 5,
+        public_id: "app_example".to_string(),
+        name: "Example".to_string(),
+        description: None,
+        status: "active".to_string(),
+        created_by: 1,
+        created_at: now,
+        updated_at: now,
+    };
+    let application_project = ai_application_projects::Model {
+        id: 1,
+        application_id: 5,
+        project_id: PROJECT,
+        is_primary: true,
+        created_at: now,
+    };
+    let workspace = sandboxes::Model {
+        name: "ai-application:app_example".to_string(),
+        ..stopped_row()
+    };
+    let mut db = MockDatabase::new(DatabaseBackend::Postgres)
+        .append_query_results([Vec::<std::collections::BTreeMap<String, sea_orm::Value>>::new()])
+        .append_query_results([vec![application_project.clone()]])
+        .append_query_results([vec![application]])
+        .append_query_results([vec![application_project]])
+        .append_query_results([vec![workspace.clone()]])
+        .append_query_results([vec![workspace]])
+        .append_query_results([vec![link(1, PROJECT, service_id)]])
+        .append_query_results([vec![service(service_id, "files", "s3")]])
+        .append_query_results([Vec::<service_members::Model>::new()]);
+    if service_id == BROKEN_SERVICE {
+        // Read again: it still exists, so it cannot just be left off.
+        db = db.append_query_results([vec![service(service_id, "files", "s3")]]);
+    }
+    let db = Arc::new(
+        db.append_exec_results([sea_orm::MockExecResult {
+            last_insert_id: 0,
+            rows_affected: 1,
+        }])
+        .into_connection(),
+    );
+    let (service, networks) = service_with_provider(db.clone(), provider);
+    let result = service
+        .reconcile_application_networks_for_project(PROJECT)
+        .await;
+    let applied = networks.lock().expect("network log").clone();
+    drop(service);
+    let log = Arc::try_unwrap(db)
+        .expect("only handle")
+        .into_transaction_log();
+    (result, applied, format!("{log:?}"))
+}
+
+#[tokio::test]
+async fn a_workspace_being_started_is_reconciled_although_its_row_says_stopped() {
+    let (result, applied, _) =
+        reconcile_stopped_workspace(RecordingProvider::default(), S3_SERVICE).await;
+    result.expect("reconciled");
+    assert_eq!(
+        applied,
+        vec![(NETWORK.to_string(), vec!["rustfs-files".to_string()])]
+    );
+}
+
+#[tokio::test]
+async fn a_stopped_workspace_without_a_data_network_is_left_alone() {
+    let (result, applied, _) = reconcile_stopped_workspace(
+        RecordingProvider {
+            no_network: true,
+            ..Default::default()
+        },
+        S3_SERVICE,
+    )
+    .await;
+    result.expect("nothing to reconcile");
+    assert!(applied.is_empty());
+}
+
+#[tokio::test]
+async fn a_stopped_workspace_whose_topology_cannot_be_resolved_loses_its_services() {
+    let (result, applied, log) =
+        reconcile_stopped_workspace(RecordingProvider::default(), BROKEN_SERVICE).await;
+    result.expect("a stopped workspace must not block the change");
+    assert_eq!(applied, vec![(NETWORK.to_string(), Vec::new())]);
+    assert!(!log.contains("quarantined"), "{log}");
+}
+
+#[tokio::test]
+async fn a_stopped_workspace_that_cannot_be_detached_is_stopped_and_quarantined() {
+    let provider = RecordingProvider {
+        fail_network: true,
+        ..Default::default()
+    };
+    let stops = provider.stops.clone();
+    let (result, _, log) = reconcile_stopped_workspace(provider, S3_SERVICE).await;
+    result.expect_err("it may still reach the service");
+    assert_eq!(stops.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(log.contains("quarantined"), "{log}");
+}

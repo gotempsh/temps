@@ -257,7 +257,8 @@ impl SandboxService {
         self.rebuild_scoped(&row).await
     }
 
-    /// Remove every link of `sandbox_public_id` made through `project_id`.
+    /// Remove every link of `sandbox_public_id` made through `project_id`, and
+    /// the connection to its services if it is the sandbox's own project.
     /// Returns the services that were unlinked.
     pub async fn unlink_project(
         &self,
@@ -275,6 +276,10 @@ impl SandboxService {
             .filter(|link| link.project_id == Some(project_id))
             .map(|link| link.service_id)
             .collect::<Vec<_>>();
+        if row.project_id == Some(project_id) {
+            // Or the rebuild would give it the project's services again.
+            self.record_data_network_left(&row).await?;
+        }
         self.delete_links(row.id, &removed).await?;
         let runtime = self.rebuild_scoped(&row).await?;
         Ok((removed, runtime))

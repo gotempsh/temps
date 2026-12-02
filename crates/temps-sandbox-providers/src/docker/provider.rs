@@ -314,7 +314,7 @@ impl SandboxProvider for DockerSandboxProvider {
             });
 
         let mut revoked = Vec::new();
-        let mut unaliased = Vec::new();
+        let mut retained = Vec::new();
         for (container_id, name) in self
             .application_network_members(network_name, network_containers)
             .await?
@@ -324,11 +324,8 @@ impl SandboxProvider for DockerSandboxProvider {
             }
             if !allowed_names.contains(name.as_str()) {
                 revoked.push(container_id);
-            } else if !self
-                .has_application_alias(network_name, &container_id, &name)
-                .await?
-            {
-                unaliased.push(container_id);
+            } else {
+                retained.push((container_id, name));
             }
         }
 
@@ -357,25 +354,21 @@ impl SandboxProvider for DockerSandboxProvider {
                 })?;
         }
 
+        for container_id in revoked {
+            self.detach_from_application_network(handle, network_name, &container_id)
+                .await?;
+        }
+        // Only now: nothing about a service that stays may delay a revocation.
         // One attached without the alias it is dialled by is reattached with it
         // below; only its own connections drop.
-        for container_id in revoked.into_iter().chain(unaliased) {
-            self.docker
-                .disconnect_network(
-                    network_name,
-                    bollard::models::NetworkDisconnectRequest {
-                        container: container_id.clone(),
-                        force: Some(true),
-                    },
-                )
-                .await
-                .map_err(|error| AgentError::SandboxExecFailed {
-                    run_id: 0,
-                    sandbox_id: handle.sandbox_id.clone(),
-                    reason: format!(
-                        "detach stale container '{container_id}' from application network '{network_name}': {error}"
-                    ),
-                })?;
+        for (container_id, name) in retained {
+            if !self
+                .has_application_alias(network_name, &container_id, &name)
+                .await?
+            {
+                self.detach_from_application_network(handle, network_name, &container_id)
+                    .await?;
+            }
         }
 
         for container in

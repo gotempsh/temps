@@ -483,6 +483,9 @@ pub struct SandboxService {
     /// recorder enforces the new policy before the change is reported done.
     /// Set once the local recorder runs.
     egress_observer: Arc<std::sync::OnceLock<Arc<dyn EgressPolicyObserver>>>,
+    /// Who may reach which project, when a plugin restricts that. Set once,
+    /// after every plugin has registered its services.
+    project_access: Arc<std::sync::OnceLock<Arc<dyn temps_core::ProjectAccessChecker>>>,
 }
 
 /// What must follow a recorded sandbox's new egress policy at once: the
@@ -607,12 +610,19 @@ impl SandboxService {
             creations: Arc::default(),
             control_plane_runs_no_workloads: false,
             egress_observer: Arc::new(std::sync::OnceLock::new()),
+            project_access: Arc::new(std::sync::OnceLock::new()),
         }
     }
 
     /// Wires what a recorded sandbox's policy change refreshes. Set once.
     pub fn set_egress_observer(&self, observer: Arc<dyn EgressPolicyObserver>) {
         let _ = self.egress_observer.set(observer);
+    }
+
+    /// Wires the check that a sandbox's owner may still reach a project before
+    /// its data network is given that project's services. Set once.
+    pub fn set_project_access(&self, checker: Arc<dyn temps_core::ProjectAccessChecker>) {
+        let _ = self.project_access.set(checker);
     }
 
     /// Whether this server runs workloads itself (ADR 063). With `false`,

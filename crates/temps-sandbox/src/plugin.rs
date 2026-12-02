@@ -206,6 +206,12 @@ impl TempsPlugin for SandboxPlugin {
     ) -> Pin<Box<dyn Future<Output = Result<(), PluginError>> + Send + 'a>> {
         Box::pin(async move {
             wire_egress_recording(context).await;
+            if let (Some(service), Some(checker)) = (
+                context.get_service::<SandboxService>(),
+                context.get_service::<dyn temps_core::ProjectAccessChecker>(),
+            ) {
+                service.set_project_access(checker);
+            }
 
             // Recover live handles for any sandbox row still marked running.
             // Without this, a server restart leaves zombie DB rows whose

@@ -13,9 +13,15 @@ use temps_sandbox_providers::docker::SANDBOX_NO_PROXY;
 /// sandbox has a data network at all is Docker's answer, never the timeline's.
 const DATA_NETWORK_JOINED: &str = "data_network_joined";
 
-/// The events that show a sandbox joined its project's services. Sandboxes
-/// that joined before [`DATA_NETWORK_JOINED`] existed only have the other.
-const JOIN_EVENTS: [&str; 2] = [DATA_NETWORK_JOINED, "runtime_credentials_issued"];
+/// Recorded when an ordinary sandbox is disconnected from its own project, so
+/// a rebuild does not bring the project's services back. The later of this and
+/// [`DATA_NETWORK_JOINED`] decides.
+const DATA_NETWORK_LEFT: &str = "data_network_left";
+
+/// All that a sandbox that joined before [`DATA_NETWORK_JOINED`] existed has.
+/// It is recorded when an issuance ends, so it never outranks the other two:
+/// the sandbox may have been disconnected meanwhile.
+const RUNTIME_CREDENTIALS_ISSUED: &str = "runtime_credentials_issued";
 
 impl SandboxService {
     /// Put the workspace and only the databases linked to its application
@@ -94,7 +100,13 @@ impl SandboxService {
         row: &sandboxes::Model,
     ) -> Result<Vec<String>, SandboxError> {
         let mut containers = match row.project_id {
-            Some(project_id) if self.has_joined_data_network(row.id).await? => {
+            Some(project_id)
+                if self.has_joined_data_network(row.id).await?
+                    && self
+                        .projects_owner_may_reach(row, &[project_id])
+                        .await?
+                        .contains(&project_id) =>
+            {
                 self.application_data_service_containers(&[project_id])
                     .await?
             }
@@ -141,9 +153,33 @@ impl SandboxService {
         {
             return Ok(());
         }
+        self.record_data_network_event(row.id, DATA_NETWORK_JOINED)
+            .await
+    }
+
+    /// Record that an ordinary sandbox was disconnected from its project's
+    /// services, if it had joined them.
+    pub(super) async fn record_data_network_left(
+        &self,
+        row: &sandboxes::Model,
+    ) -> Result<(), SandboxError> {
+        if managed_application_id_from_name(&row.name).is_some()
+            || !self.has_joined_data_network(row.id).await?
+        {
+            return Ok(());
+        }
+        self.record_data_network_event(row.id, DATA_NETWORK_LEFT)
+            .await
+    }
+
+    async fn record_data_network_event(
+        &self,
+        sandbox_id: i32,
+        event_type: &str,
+    ) -> Result<(), SandboxError> {
         sandbox_events::ActiveModel {
-            sandbox_id: Set(row.id),
-            event_type: Set(DATA_NETWORK_JOINED.to_string()),
+            sandbox_id: Set(sandbox_id),
+            event_type: Set(event_type.to_string()),
             detail: Set(None),
             created_at: Set(Utc::now()),
             ..Default::default()
@@ -156,10 +192,65 @@ impl SandboxService {
     async fn has_joined_data_network(&self, sandbox_id: i32) -> Result<bool, SandboxError> {
         Ok(sandbox_events::Entity::find()
             .filter(sandbox_events::Column::SandboxId.eq(sandbox_id))
-            .filter(sandbox_events::Column::EventType.is_in(JOIN_EVENTS))
+            .filter(sandbox_events::Column::EventType.is_in([
+                DATA_NETWORK_JOINED,
+                DATA_NETWORK_LEFT,
+                RUNTIME_CREDENTIALS_ISSUED,
+            ]))
+            .order_by_asc(sandbox_events::Column::EventType.eq(RUNTIME_CREDENTIALS_ISSUED))
+            .order_by_desc(sandbox_events::Column::Id)
             .one(self.db.as_ref())
             .await?
-            .is_some())
+            .is_some_and(|event| event.event_type != DATA_NETWORK_LEFT))
+    }
+
+    /// The projects among `project_ids` that the sandbox's owner may reach, by
+    /// the rules of `project_access_guard!`. Joining a project's services was
+    /// authorized once; every later change to the data network asks again, so
+    /// one whose owner lost the project gets none of its services. A failed
+    /// check is an error.
+    async fn projects_owner_may_reach(
+        &self,
+        row: &sandboxes::Model,
+        project_ids: &[i32],
+    ) -> Result<std::collections::HashSet<i32>, SandboxError> {
+        let all = || project_ids.iter().copied().collect();
+        if project_ids.is_empty() {
+            return Ok(all());
+        }
+        let Some(checker) = self.project_access.get() else {
+            return Ok(all());
+        };
+        let Some(user_id) = row.user_id else {
+            return Ok(Default::default());
+        };
+        let unchecked = |reason: String| SandboxError::Unavailable {
+            reason: format!(
+                "access of user {user_id} to projects {project_ids:?} could not be checked for \
+                 sandbox {}: {reason}",
+                row.public_id
+            ),
+        };
+        let access = checker
+            .user_can_access_projects(user_id, project_ids)
+            .await
+            .map_err(|error| unchecked(error.to_string()))?;
+        let reachable = project_ids
+            .iter()
+            .copied()
+            .filter(|project_id| access.get(project_id).copied().unwrap_or(false))
+            .collect::<std::collections::HashSet<_>>();
+        if project_ids.iter().all(|id| reachable.contains(id)) {
+            return Ok(reachable);
+        }
+        // Instance administrators are never restricted by team membership.
+        let role = temps_auth::current_session_role(self.db.as_ref(), user_id)
+            .await
+            .map_err(|error| unchecked(error.to_string()))?;
+        if role == temps_auth::permissions::Role::Admin {
+            return Ok(all());
+        }
+        Ok(reachable)
     }
 
     /// Bring a stopped sandbox's data network up to date with its links before
@@ -258,8 +349,8 @@ impl SandboxService {
     /// The containers of the services the sandbox is linked to, as each
     /// service's engine names them. A service no engine covers contributes
     /// none, so it stays off the sandbox's network. Neither does a link made
-    /// through a project the service is no longer linked to: the project is
-    /// what authorized it.
+    /// through a project the service is no longer linked to, or that the
+    /// sandbox's owner can no longer reach: the project is what authorized it.
     async fn scoped_service_containers(
         &self,
         row: &sandboxes::Model,
@@ -268,8 +359,11 @@ impl SandboxService {
         let project_ids = links
             .iter()
             .filter_map(|link| link.project_id)
-            .collect::<std::collections::HashSet<_>>();
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
         if !project_ids.is_empty() {
+            let project_ids = self.projects_owner_may_reach(row, &project_ids).await?;
             let authorized = project_services::Entity::find()
                 .filter(project_services::Column::ProjectId.is_in(project_ids))
                 .filter(
@@ -440,7 +534,7 @@ impl SandboxService {
         Ok(containers)
     }
 
-    /// Reconcile every running application workspace linked to a project
+    /// Reconcile every sandbox and application workspace that uses a project
     /// after that project's service topology changes. Revocations are applied
     /// from the committed database topology; if Docker cannot confirm the
     /// narrower membership, compute is stopped so existing sockets cannot
@@ -616,72 +710,161 @@ impl SandboxService {
 
         let mut first_error = None;
         for application in applications {
-            let project_ids = ai_application_projects::Entity::find()
-                .filter(ai_application_projects::Column::ApplicationId.eq(application.id))
-                .all(self.db.as_ref())
-                .await?
-                .into_iter()
-                .map(|link| link.project_id)
-                .collect::<Vec<_>>();
-            let Some(summary) = self
-                .application_workspace_summary(application.created_by, &application.public_id)
-                .await?
-                .filter(|summary| matches!(summary.status.as_str(), "running" | "recovering"))
-            else {
-                continue;
-            };
-            if let Err(error) = self
-                .synchronize_application_data_network(
-                    application.created_by,
-                    &application.public_id,
-                    &summary.public_id,
-                    &project_ids,
-                )
-                .await
-            {
-                let quarantine_error = format!(
-                    "Application data-network reconciliation failed; workspace compute was stopped: {error}"
-                );
-                if let Err(persist_error) = ai_application_workspaces::Entity::update_many()
-                    .col_expr(
-                        ai_application_workspaces::Column::DesiredState,
-                        Expr::value("quarantined"),
-                    )
-                    .col_expr(
-                        ai_application_workspaces::Column::LastError,
-                        Expr::value(Some(quarantine_error)),
-                    )
-                    .col_expr(
-                        ai_application_workspaces::Column::UpdatedAt,
-                        Expr::value(Utc::now()),
-                    )
-                    .filter(ai_application_workspaces::Column::ApplicationId.eq(application.id))
-                    .exec(self.db.as_ref())
-                    .await
-                {
-                    tracing::error!(
-                        application_id = %application.public_id,
-                        error = %persist_error,
-                        "Failed to persist fail-closed application workspace quarantine"
-                    );
-                }
-                if let Err(stop_error) = self
-                    .pause_sandbox(&summary.public_id, application.created_by)
-                    .await
-                {
-                    tracing::error!(
-                        application_id = %application.public_id,
-                        sandbox_id = %summary.public_id,
-                        error = %stop_error,
-                        "Failed to stop workspace after data-network reconciliation failure"
-                    );
-                }
+            if let Err(error) = self.reconcile_workspace_network(&application).await {
                 first_error.get_or_insert(error);
             }
         }
         match first_error {
             Some(error) => Err(error),
             None => Ok(()),
+        }
+    }
+
+    /// Reconcile one application's workspace, whether it runs or not: the row
+    /// of one that is being started still says `stopped`, and a wake uses the
+    /// memberships it finds. The lock it takes excludes the request preparing
+    /// the workspace, which read the topology before it.
+    async fn reconcile_workspace_network(
+        &self,
+        application: &ai_applications::Model,
+    ) -> Result<(), SandboxError> {
+        let project_ids = ai_application_projects::Entity::find()
+            .filter(ai_application_projects::Column::ApplicationId.eq(application.id))
+            .all(self.db.as_ref())
+            .await?
+            .into_iter()
+            .map(|link| link.project_id)
+            .collect::<Vec<_>>();
+        let Some(summary) = self
+            .application_workspace_summary(application.created_by, &application.public_id)
+            .await?
+        else {
+            return Ok(());
+        };
+        if !matches!(summary.status.as_str(), "running" | "recovering") {
+            return self
+                .reconcile_stopped_workspace_network(application, &summary.public_id, &project_ids)
+                .await;
+        }
+        let Err(error) = self
+            .synchronize_application_data_network(
+                application.created_by,
+                &application.public_id,
+                &summary.public_id,
+                &project_ids,
+            )
+            .await
+        else {
+            return Ok(());
+        };
+        self.quarantine_workspace(application, &error).await;
+        if let Err(stop_error) = self
+            .pause_sandbox(&summary.public_id, application.created_by)
+            .await
+        {
+            tracing::error!(
+                application_id = %application.public_id,
+                sandbox_id = %summary.public_id,
+                error = %stop_error,
+                "Failed to stop workspace after data-network reconciliation failure"
+            );
+        }
+        Err(error)
+    }
+
+    /// [`Self::reconcile_workspace_network`] for a workspace whose row does not
+    /// say `running`. One without a data network is left alone. One whose
+    /// topology cannot be applied loses all its data services until the next
+    /// request prepares it; if that fails too, whatever compute it has is
+    /// stopped and the workspace quarantined.
+    async fn reconcile_stopped_workspace_network(
+        &self,
+        application: &ai_applications::Model,
+        sandbox_public_id: &str,
+        project_ids: &[i32],
+    ) -> Result<(), SandboxError> {
+        let _workspace_mutation = self
+            .lock_application_workspace(&application.public_id)
+            .await;
+        let row = self
+            .find_by_public_id(sandbox_public_id, application.created_by)
+            .await?;
+        let network_name = sandbox_data_network_name(&row.public_id)?;
+        let exists = self
+            .registry
+            .has_application_network(row.id, &row.public_id, &network_name)
+            .await
+            .map_err(|error| from_agent_error(&row.public_id, error));
+        let reconciled = match exists {
+            Ok(false) => return Ok(()),
+            Ok(true) => self
+                .configure_application_data_network_locked(&row, project_ids)
+                .await
+                .map(|_| ()),
+            Err(error) => Err(error),
+        };
+        let Err(error) = reconciled else {
+            return Ok(());
+        };
+        tracing::error!(
+            application_id = %application.public_id,
+            sandbox_id = %row.public_id,
+            error = %error,
+            "could not reconcile the data network of a stopped workspace after a topology \
+             change; taking it off its data services"
+        );
+        let Err(detach_error) = self.apply_data_network(row.id, &row.public_id, &[]).await else {
+            return Ok(());
+        };
+        tracing::error!(
+            application_id = %application.public_id,
+            sandbox_id = %row.public_id,
+            error = %detach_error,
+            "failed to take a stopped workspace off its data services; stopping any compute it has"
+        );
+        self.quarantine_workspace(application, &error).await;
+        match self.registry.stop(row.id, &row.public_id).await {
+            Ok(()) | Err(temps_agent_core::error::AgentError::SandboxNotFound { .. }) => {}
+            Err(stop_error) => tracing::error!(
+                application_id = %application.public_id,
+                sandbox_id = %row.public_id,
+                error = %stop_error,
+                "Failed to stop workspace after data-network reconciliation failure"
+            ),
+        }
+        Err(error)
+    }
+
+    async fn quarantine_workspace(
+        &self,
+        application: &ai_applications::Model,
+        error: &SandboxError,
+    ) {
+        let reason = format!(
+            "Application data-network reconciliation failed; workspace compute was stopped: {error}"
+        );
+        if let Err(persist_error) = ai_application_workspaces::Entity::update_many()
+            .col_expr(
+                ai_application_workspaces::Column::DesiredState,
+                Expr::value("quarantined"),
+            )
+            .col_expr(
+                ai_application_workspaces::Column::LastError,
+                Expr::value(Some(reason)),
+            )
+            .col_expr(
+                ai_application_workspaces::Column::UpdatedAt,
+                Expr::value(Utc::now()),
+            )
+            .filter(ai_application_workspaces::Column::ApplicationId.eq(application.id))
+            .exec(self.db.as_ref())
+            .await
+        {
+            tracing::error!(
+                application_id = %application.public_id,
+                error = %persist_error,
+                "Failed to persist fail-closed application workspace quarantine"
+            );
         }
     }
 }
@@ -692,9 +875,17 @@ impl temps_core::ApplicationDataNetworkReconciler for SandboxService {
         &self,
         project_id: i32,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        self.reconcile_application_networks_for_project(project_id)
-            .await
-            .map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>)
+        // In a task of its own: the change is committed, and a request that
+        // goes away while a sandbox is busy must not end the revocation of the
+        // others.
+        let service = self.clone();
+        tokio::spawn(async move {
+            service
+                .reconcile_application_networks_for_project(project_id)
+                .await
+        })
+        .await?
+        .map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>)
     }
 }
 

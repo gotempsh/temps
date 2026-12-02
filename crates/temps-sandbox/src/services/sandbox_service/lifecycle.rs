@@ -160,9 +160,8 @@ impl SandboxService {
                 timeout_secs: START_DEADLINE.as_secs(),
             }),
         };
-        // An application workspace is serialized with topology changes by its
-        // caller. Without one its data network may be out of date, and a
-        // change made while its row said `stopped` did not visit it.
+        // An application workspace's start belongs to a request that prepares
+        // it under the workspace lock. Once that is gone nobody will use it.
         let started = started.and_then(|()| {
             if !network_locked && caller.strong_count() == 0 {
                 return Err(SandboxError::InvalidState {

@@ -308,3 +308,135 @@ async fn only_a_revocation_drops_a_sandboxs_open_connections() {
         Err(panic) => std::panic::resume_unwind(panic.into_panic()),
     }
 }
+
+/// A Docker daemon whose data network holds the sandbox, a database and a
+/// dotted service, and which answers inspecting the latter with `status`.
+/// Returns its client and the requests it was sent, oldest first.
+async fn daemon_failing_alias_inspection(
+    network: &'static str,
+    dotted: &'static str,
+    status: &'static str,
+) -> (Docker, Arc<std::sync::Mutex<Vec<String>>>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind a fake daemon");
+    let address = listener.local_addr().expect("fake daemon address");
+    let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorder = requests.clone();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let recorder = recorder.clone();
+            tokio::spawn(async move {
+                let mut request = Vec::new();
+                let mut chunk = [0; 4096];
+                // Headers and the body, as long as they say it is.
+                let (line, body) = loop {
+                    let Ok(read) = socket.read(&mut chunk).await else {
+                        return;
+                    };
+                    if read == 0 {
+                        return;
+                    }
+                    request.extend_from_slice(&chunk[..read]);
+                    let text = String::from_utf8_lossy(&request).to_string();
+                    let Some((head, body)) = text.split_once("\r\n\r\n") else {
+                        continue;
+                    };
+                    let length = head
+                        .to_ascii_lowercase()
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length:").map(str::to_string))
+                        .and_then(|length| length.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    if body.len() >= length {
+                        let line = head.lines().next().unwrap_or_default().to_string();
+                        break (line, body.to_string());
+                    }
+                };
+                let (status, answer) = if line.contains("/containers/json") {
+                    ("200 OK", "[]".to_string())
+                } else if line.contains(&format!("/containers/{dotted}-id/json")) {
+                    (status, r#"{"message":"inspection failed"}"#.to_string())
+                } else if line.starts_with("GET") && line.contains(&format!("/networks/{network}"))
+                {
+                    (
+                        "200 OK",
+                        serde_json::json!({
+                            "Name": network, "Driver": "bridge",
+                            "Internal": true, "EnableIPv6": false,
+                            "Labels": {"sh.temps.sandbox-data-network": "true"},
+                            "Containers": {
+                                "sandbox-id": {"Name": "sandbox"},
+                                "database-id": {"Name": "database"},
+                                (format!("{dotted}-id")): {"Name": dotted},
+                            },
+                        })
+                        .to_string(),
+                    )
+                } else if line.starts_with("GET") {
+                    ("200 OK", serde_json::json!([{"Name": network}]).to_string())
+                } else {
+                    ("200 OK", String::new())
+                };
+                recorder
+                    .lock()
+                    .expect("requests")
+                    .push(format!("{line} {body}"));
+                let answer = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{answer}",
+                    answer.len()
+                );
+                let _ = socket.write_all(answer.as_bytes()).await;
+            });
+        }
+    });
+    let docker = Docker::connect_with_http(
+        &format!("http://{address}"),
+        5,
+        bollard::API_DEFAULT_VERSION,
+    )
+    .expect("fake daemon client");
+    (docker, requests)
+}
+
+/// A service that stays, but cannot be inspected, must not keep one that was
+/// unlinked on the network.
+#[tokio::test]
+async fn a_failed_alias_inspection_does_not_delay_a_revocation() {
+    const NETWORK: &str = "temps-sandbox-data-fake";
+    const DOTTED: &str = "rustfs-files.prod";
+    for (status, succeeds) in [
+        // Replaced since the network was read.
+        ("404 Not Found", true),
+        ("500 Internal Server Error", false),
+    ] {
+        let (docker, requests) = daemon_failing_alias_inspection(NETWORK, DOTTED, status).await;
+        let provider = DockerSandboxProvider::new(Arc::new(docker), DockerSandboxConfig::default());
+        let handle = SandboxHandle {
+            node_id: None,
+            sandbox_id: "sandbox-id".to_string(),
+            sandbox_name: "sandbox".to_string(),
+            work_dir: std::path::PathBuf::from("/workspace"),
+            backend: crate::SandboxBackend::Docker,
+            image: IMAGE.to_string(),
+            conditions: Vec::new(),
+        };
+
+        let result = provider
+            .configure_application_network(&handle, NETWORK, &[DOTTED.to_string()])
+            .await;
+
+        assert_eq!(result.is_ok(), succeeds, "{status}: {result:?}");
+        let requests = requests.lock().expect("requests").clone();
+        for detached in ["sandbox-id", "database-id"] {
+            assert!(
+                requests
+                    .iter()
+                    .any(|request| request.contains("/disconnect") && request.contains(detached)),
+                "{status}: {detached} is detached: {requests:?}"
+            );
+        }
+    }
+}
