@@ -144,6 +144,7 @@ pub mod recreate_guard;
 pub mod restore_helper;
 pub mod restore_image;
 pub mod restore_staging;
+pub mod s3_multipart;
 pub mod s3_util;
 pub mod server_tls;
 pub mod walg_fetch;

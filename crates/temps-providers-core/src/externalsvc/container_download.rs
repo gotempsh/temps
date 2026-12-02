@@ -148,6 +148,134 @@ pub async fn copy_file_out_of_container(
     Err(failure)
 }
 
+/// Size of one compressed chunk [`gzip_file_out_of_container`] sends.
+const GZIP_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Stream one regular file out of a container (running or exited), gzipped,
+/// into `out`. Returns the file's uncompressed size.
+///
+/// Nothing is written to the host and memory use does not depend on the
+/// file's size: every stage is a bounded channel, so a slow receiver slows the
+/// download down. Compression runs on the blocking pool. `out` is closed when
+/// this returns; the receiver must treat its chunks as a complete file only if
+/// this returned `Ok`.
+pub async fn gzip_file_out_of_container(
+    docker: &Docker,
+    container: &str,
+    container_path: &str,
+    out: tokio::sync::mpsc::Sender<Bytes>,
+) -> Result<u64, CopyOutFailure> {
+    let expected_name = Path::new(container_path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| {
+            CopyOutFailure::Failed(format!(
+                "'{container_path}' does not name a file inside the container"
+            ))
+        })?
+        .to_string();
+    let stream = docker.download_from_container(
+        container,
+        Some(
+            DownloadFromContainerOptionsBuilder::new()
+                .path(container_path)
+                .build(),
+        ),
+    );
+    gzip_tar_stream(stream, expected_name, out).await
+}
+
+/// [`gzip_file_out_of_container`] over the tar stream Docker answers with.
+async fn gzip_tar_stream<E: std::fmt::Display>(
+    stream: impl futures::Stream<Item = Result<Bytes, E>>,
+    expected_name: String,
+    out: tokio::sync::mpsc::Sender<Bytes>,
+) -> Result<u64, CopyOutFailure> {
+    let (tx, rx) = tokio::sync::mpsc::channel(DOWNLOAD_CHANNEL_CAPACITY);
+    let compressor = tokio::task::spawn_blocking(move || {
+        gzip_single_file(ChannelReader::new(rx), &expected_name, out)
+    });
+    let mut download_error: Option<String> = None;
+    let mut stream = std::pin::pin!(stream);
+    while let Some(next) = stream.next().await {
+        match next {
+            Ok(chunk) => {
+                // The compressor stops reading once it has the file (or has
+                // failed); its own result is reported below.
+                if tx.send(Ok(chunk)).await.is_err() {
+                    break;
+                }
+            }
+            Err(error) => {
+                let message = error.to_string();
+                let _ = tx.send(Err(std::io::Error::other(message.clone()))).await;
+                download_error = Some(message);
+                break;
+            }
+        }
+    }
+    // Closing the channel ends the compressor's input, so it always returns.
+    drop(tx);
+    let compressed = compressor.await.map_err(|join_error| {
+        CopyOutFailure::Failed(format!("the compression task failed: {join_error}"))
+    })?;
+    if let Some(message) = download_error {
+        return Err(CopyOutFailure::Failed(format!(
+            "the Docker archive download failed: {message}"
+        )));
+    }
+    compressed.map_err(CopyOutFailure::Failed)
+}
+
+/// Gzip the single regular file `expected_name` of a tar stream into `out`.
+/// Fails, rather than ending `out` early, when the stream stops before the
+/// entry's declared size.
+fn gzip_single_file<R: Read>(
+    reader: R,
+    expected_name: &str,
+    out: tokio::sync::mpsc::Sender<Bytes>,
+) -> Result<u64, String> {
+    let mut archive = tar::Archive::new(reader);
+    let (mut entry, declared) = single_file_entry(&mut archive, expected_name)?;
+    let sink = std::io::BufWriter::with_capacity(GZIP_CHUNK_BYTES, ChannelWriter { tx: out });
+    let mut encoder = flate2::write::GzEncoder::new(sink, flate2::Compression::default());
+    let copied = std::io::copy(&mut entry, &mut encoder)
+        .map_err(|e| format!("compressing '{expected_name}' failed: {e}"))?;
+    if copied != declared {
+        return Err(format!(
+            "the tar stream for '{expected_name}' ended after {copied} of {declared} bytes"
+        ));
+    }
+    encoder
+        .finish()
+        .and_then(|mut sink| sink.flush())
+        .map_err(|e| format!("compressing '{expected_name}' failed: {e}"))?;
+    Ok(copied)
+}
+
+/// Blocking `Write` into a bounded channel of chunks. Fails once the receiver
+/// is gone, which ends the writer.
+struct ChannelWriter {
+    tx: tokio::sync::mpsc::Sender<Bytes>,
+}
+
+impl Write for ChannelWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if !buf.is_empty() {
+            self.tx
+                .blocking_send(Bytes::copy_from_slice(buf))
+                .map_err(|_| {
+                    std::io::Error::new(std::io::ErrorKind::BrokenPipe, "the upload stopped")
+                })?;
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Result of [`extract_single_file`], plus whether it created `dest` (and
 /// so owns any partial file left there on failure).
 struct Extracted {
@@ -179,11 +307,46 @@ fn extract_single_file_inner<R: Read>(
     created: &mut bool,
 ) -> Result<u64, String> {
     let mut archive = tar::Archive::new(reader);
+    let (mut entry, declared) = single_file_entry(&mut archive, expected_name)?;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dest)
+        .map_err(|e| {
+            format!(
+                "could not create '{}' on the Temps host: {e}",
+                dest.display()
+            )
+        })?;
+    *created = true;
+    let copied = std::io::copy(&mut entry, &mut file).map_err(|e| {
+        format!(
+            "copying '{expected_name}' into '{}' failed: {e}",
+            dest.display()
+        )
+    })?;
+    if copied != declared {
+        return Err(format!(
+            "the tar stream for '{expected_name}' ended after {copied} of {declared} bytes"
+        ));
+    }
+    file.flush()
+        .and_then(|()| file.sync_all())
+        .map_err(|e| format!("could not flush '{}' to disk: {e}", dest.display()))?;
+    Ok(copied)
+}
+
+/// The first regular file of `archive`, which must be `expected_name`, and its
+/// declared size.
+fn single_file_entry<'a, R: Read>(
+    archive: &'a mut tar::Archive<R>,
+    expected_name: &str,
+) -> Result<(tar::Entry<'a, R>, u64), String> {
     let entries = archive
         .entries()
         .map_err(|e| format!("could not read the tar archive returned by Docker: {e}"))?;
     for entry in entries {
-        let mut entry =
+        let entry =
             entry.map_err(|e| format!("could not read the tar archive returned by Docker: {e}"))?;
         if !entry.header().entry_type().is_file() {
             continue;
@@ -206,32 +369,7 @@ fn extract_single_file_inner<R: Read>(
             .header()
             .size()
             .map_err(|e| format!("the tar entry for '{expected_name}' has an invalid size: {e}"))?;
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(dest)
-            .map_err(|e| {
-                format!(
-                    "could not create '{}' on the Temps host: {e}",
-                    dest.display()
-                )
-            })?;
-        *created = true;
-        let copied = std::io::copy(&mut entry, &mut file).map_err(|e| {
-            format!(
-                "copying '{expected_name}' into '{}' failed: {e}",
-                dest.display()
-            )
-        })?;
-        if copied != declared {
-            return Err(format!(
-                "the tar stream for '{expected_name}' ended after {copied} of {declared} bytes"
-            ));
-        }
-        file.flush()
-            .and_then(|()| file.sync_all())
-            .map_err(|e| format!("could not flush '{}' to disk: {e}", dest.display()))?;
-        return Ok(copied);
+        return Ok((entry, declared));
     }
     Err(format!(
         "the tar archive returned by Docker contained no regular file named '{expected_name}'"
@@ -427,5 +565,159 @@ mod tests {
         let extracted = extractor.await.expect("join");
         let reason = extracted.result.expect_err("download broke");
         assert!(reason.contains("connection reset by daemon"), "{reason}");
+    }
+
+    // ── Gzip streaming ───────────────────────────────────────────────────
+
+    fn gunzip(compressed: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        flate2::read::GzDecoder::new(compressed)
+            .read_to_end(&mut out)
+            .expect("valid gzip");
+        out
+    }
+
+    async fn gzip_collected(
+        tar: Vec<u8>,
+        expected_name: &str,
+    ) -> (Result<u64, CopyOutFailure>, Vec<u8>) {
+        let chunks: Vec<Result<Bytes, String>> = tar
+            .chunks(4096)
+            .map(|chunk| Ok(Bytes::copy_from_slice(chunk)))
+            .collect();
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Bytes>(2);
+        let collect = async {
+            let mut all = Vec::new();
+            while let Some(chunk) = rx.recv().await {
+                all.extend_from_slice(&chunk);
+            }
+            all
+        };
+        tokio::join!(
+            gzip_tar_stream(futures::stream::iter(chunks), expected_name.to_string(), tx),
+            collect
+        )
+    }
+
+    #[tokio::test]
+    async fn gzips_the_file_byte_for_byte() {
+        let payload: Vec<u8> = (0..300_000_u32).flat_map(u32::to_le_bytes).collect();
+
+        let (result, compressed) = gzip_collected(
+            tar_with(&[("mysql-bin.000001", payload.as_slice())]),
+            "mysql-bin.000001",
+        )
+        .await;
+
+        assert_eq!(result, Ok(payload.len() as u64));
+        assert_eq!(gunzip(&compressed), payload);
+    }
+
+    #[tokio::test]
+    async fn gzipping_a_truncated_or_wrong_archive_fails() {
+        let mut truncated = tar_with(&[("mysql-bin.000001", &[7_u8; 4096])]);
+        truncated.truncate(512 + 2048);
+        let (result, _) = gzip_collected(truncated, "mysql-bin.000001").await;
+        assert!(
+            matches!(result, Err(CopyOutFailure::Failed(_))),
+            "{result:?}"
+        );
+
+        let (result, _) =
+            gzip_collected(tar_with(&[("other.bin", b"x")]), "mysql-bin.000001").await;
+        let Err(CopyOutFailure::Failed(reason)) = result else {
+            panic!("a different file must be refused");
+        };
+        assert!(reason.contains("other.bin"), "{reason}");
+    }
+
+    #[tokio::test]
+    async fn a_failed_download_is_reported_while_gzipping() {
+        let archive = tar_with(&[("mysql-bin.000001", &[7_u8; 4096])]);
+        let stream = futures::stream::iter(vec![
+            Ok(Bytes::copy_from_slice(&archive[..1024])),
+            Err("connection reset".to_string()),
+        ]);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+        let drain = async { while rx.recv().await.is_some() {} };
+
+        let (result, ()) = tokio::join!(
+            gzip_tar_stream(stream, "mysql-bin.000001".to_string(), tx),
+            drain
+        );
+
+        let Err(CopyOutFailure::Failed(reason)) = result else {
+            panic!("a failed download must fail the copy");
+        };
+        assert!(reason.contains("connection reset"), "{reason}");
+    }
+
+    /// The download must wait for the upload: with nothing reading the output,
+    /// only a bounded part of a large file may ever be pulled from Docker.
+    #[tokio::test]
+    async fn gzipping_pulls_only_a_bounded_amount_ahead_of_the_receiver() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        const FILE_BYTES: usize = 64 * 1024 * 1024;
+        let mut header = tar::Header::new_gnu();
+        header.set_path("mysql-bin.000001").expect("path");
+        header.set_size(FILE_BYTES as u64);
+        header.set_mode(0o644);
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_cksum();
+        let pulled = Arc::new(AtomicUsize::new(0));
+        let counter = pulled.clone();
+        // Incompressible, so the output backs up instead of shrinking away.
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let body = (0..FILE_BYTES / 65_536).map(move |_| {
+            counter.fetch_add(65_536, Ordering::SeqCst);
+            let mut chunk = Vec::with_capacity(65_536);
+            while chunk.len() < 65_536 {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                chunk.extend_from_slice(&state.to_le_bytes());
+            }
+            Ok::<_, String>(Bytes::from(chunk))
+        });
+        let stream = futures::stream::iter(
+            std::iter::once(Ok(Bytes::copy_from_slice(header.as_bytes()))).chain(body),
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let task = tokio::spawn(gzip_tar_stream(stream, "mysql-bin.000001".to_string(), tx));
+
+        // Wait until the pipeline is full: it stops pulling.
+        let mut before = usize::MAX;
+        while before != pulled.load(Ordering::SeqCst) || before == 0 {
+            before = pulled.load(Ordering::SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+        assert!(
+            before <= 4 * 1024 * 1024,
+            "{before} bytes pulled with nothing read"
+        );
+
+        while rx.recv().await.is_some() {}
+        assert_eq!(task.await.expect("task"), Ok(FILE_BYTES as u64));
+    }
+
+    #[tokio::test]
+    async fn gzipping_stops_when_the_receiver_is_gone() {
+        let payload = vec![1_u8; 1024 * 1024];
+        let archive = tar_with(&[("mysql-bin.000001", payload.as_slice())]);
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        drop(rx);
+
+        let result = gzip_tar_stream(
+            futures::stream::iter(vec![Ok::<_, String>(Bytes::from(archive))]),
+            "mysql-bin.000001".to_string(),
+            tx,
+        )
+        .await;
+
+        assert!(
+            matches!(result, Err(CopyOutFailure::Failed(_))),
+            "{result:?}"
+        );
     }
 }
