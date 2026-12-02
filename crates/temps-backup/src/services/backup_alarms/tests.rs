@@ -318,6 +318,7 @@ fn recovered(successes: &[(Option<i32>, i32, Option<i32>, i64)]) -> Recoveries {
     for &(schedule_id, s3_source_id, service_id, started_hours_ago) in successes {
         let candidate = Candidate {
             lookup: 0,
+            id: 1,
             schedule_id,
             s3_source_id,
             metadata: CONTROL_PLANE.to_string(),
@@ -806,13 +807,46 @@ async fn rows_of_deleted_services_hide_no_control_plane_success() {
         return;
     };
     let (_, alarm) = f.failure(None, None, 10).await;
-    for _ in 0..CANDIDATES_PER_LOOKUP + 1 {
+    let success = f.row(None, CONTROL_PLANE, "completed", 11).await;
+    for _ in 0..2 * CANDIDATES_PER_LOOKUP {
         f.row(None, r#"{"engine":"redis","service_id":8}"#, "completed", 1)
             .await;
     }
     assert!(f.sweep().await.is_empty());
-    f.row(None, CONTROL_PLANE, "completed", 5).await;
+    // All at one instant, so that only their ids tell the pages apart.
+    backups::Entity::update_many()
+        .col_expr(
+            backups::Column::StartedAt,
+            sea_orm::sea_query::Expr::value(hours_ago(5)),
+        )
+        .filter(backups::Column::Id.gte(success))
+        .exec(f.db.as_ref())
+        .await
+        .expect("move the rows");
     assert_eq!(f.sweep().await, vec![alarm]);
+}
+
+/// Several failures of one thing are looked up from the oldest on: however many
+/// successes followed that one, the newest is the one that counts.
+#[tokio::test]
+async fn the_newest_success_counts_before_older_ones() {
+    let Some(f) = fixture().await else {
+        return;
+    };
+    let (_, old) = f.failure(None, None, 100).await;
+    let (_, new) = f.failure(None, None, 10).await;
+    for hours in 0..CANDIDATES_PER_LOOKUP {
+        let hours = i64::try_from(hours).expect("fits");
+        f.row(None, CONTROL_PLANE, "completed", 90 - hours).await;
+    }
+    f.row(
+        None,
+        r#"{"engine":"control_plane","dump":{"service_id":8}}"#,
+        "completed",
+        1,
+    )
+    .await;
+    assert_eq!(f.sweep().await, vec![old, new]);
 }
 
 #[tokio::test]
@@ -884,12 +918,14 @@ async fn only_successes_of_open_alarms_are_read() {
         Origin::S3Source(f.source),
         BackupTarget::Service(f.service_b),
     );
-    let rows = candidates(
-        f.db.as_ref(),
-        &[(scheduled, hours_ago(100)), (ad_hoc, hours_ago(100))],
-    )
-    .await
-    .expect("query");
+    let lookup = |subject| Lookup {
+        subject,
+        after: hours_ago(100),
+        before: None,
+    };
+    let rows = candidates(f.db.as_ref(), &[lookup(scheduled), lookup(ad_hoc)])
+        .await
+        .expect("query");
     let of = |lookup| rows.iter().filter(move |row| row.lookup == lookup);
     assert_eq!(of(0).count(), CANDIDATES_PER_LOOKUP);
     assert!(of(0).all(|row| row.schedule_id == nightly && row.service_id.is_none()));

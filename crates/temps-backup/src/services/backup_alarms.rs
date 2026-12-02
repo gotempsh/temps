@@ -54,8 +54,8 @@ const MAX_CLOSED_PER_PASS: usize = 20;
 /// bind parameters PostgreSQL accepts.
 const BATCH: usize = 500;
 
-/// Newest completed backups read per thing that failed. The newest decides;
-/// more are read because one that turns out unreadable must not hide it.
+/// Completed backups read at once per thing that failed, newest first. The
+/// newest one that counts decides; older ones are read only while none does.
 const CANDIDATES_PER_LOOKUP: usize = 20;
 
 /// Key in a backup's `metadata` naming the schedule whose run it belongs to,
@@ -291,6 +291,7 @@ impl BackupScope {
 #[derive(Debug, FromQueryResult)]
 struct Candidate {
     lookup: i32,
+    id: i32,
     schedule_id: Option<i32>,
     s3_source_id: i32,
     metadata: String,
@@ -366,30 +367,38 @@ async fn existing<E: EntityTrait>(
     Ok(found)
 }
 
-/// The newest completed backups that may be of each of `subjects`, started
-/// after the time given with it: at most [`CANDIDATES_PER_LOOKUP`] rows each,
-/// however long the history is. `lookup` is the index into `subjects`.
+/// Completed backups to read: those of `subject` that started after `after`
+/// and, past the first page, come before the row (its start and id) `before`.
+#[derive(Debug, Clone, Copy)]
+struct Lookup {
+    subject: Subject,
+    after: DateTime<Utc>,
+    before: Option<(DateTime<Utc>, i32)>,
+}
+
+/// The newest completed backups that may be what each of `lookups` asks for, at
+/// most [`CANDIDATES_PER_LOOKUP`] rows each.
 ///
 /// [`Recoveries::add`] decides what `metadata` says. Here it is only matched as
-/// text, to find the rows run on behalf of a schedule and to read those that
-/// name a service last when the control plane is looked up: casting the text
-/// column would let one malformed row fail the whole sweep.
-async fn candidates(
-    db: &DatabaseConnection,
-    subjects: &[(Subject, DateTime<Utc>)],
-) -> Result<Vec<Candidate>, DbErr> {
-    let mut lookups = Vec::with_capacity(subjects.len());
-    let mut values: Vec<DbValue> = Vec::with_capacity(subjects.len() * 4);
-    for (index, ((origin, target), after)) in subjects.iter().enumerate() {
+/// text, to find the rows run on behalf of a schedule: casting the text column
+/// would let one malformed row fail the whole sweep.
+async fn candidates(db: &DatabaseConnection, lookups: &[Lookup]) -> Result<Vec<Candidate>, DbErr> {
+    let mut rows = Vec::with_capacity(lookups.len());
+    let mut values: Vec<DbValue> = Vec::with_capacity(lookups.len() * 6);
+    for (index, lookup) in lookups.iter().enumerate() {
+        let (origin, target) = lookup.subject;
         let first = values.len() + 1;
-        lookups.push(format!(
-            "({index}, ${}::integer, ${}::integer, ${}::integer, ${}::timestamptz)",
+        rows.push(format!(
+            "({index}, ${}::integer, ${}::integer, ${}::integer, ${}::timestamptz, \
+             ${}::timestamptz, ${}::integer)",
             first,
             first + 1,
             first + 2,
             first + 3,
+            first + 4,
+            first + 5,
         ));
-        let (schedule_id, s3_source_id) = match *origin {
+        let (schedule_id, s3_source_id) = match origin {
             Origin::Schedule(schedule_id) => (Some(schedule_id), None),
             Origin::S3Source(s3_source_id) => (None, Some(s3_source_id)),
         };
@@ -397,30 +406,34 @@ async fn candidates(
             schedule_id.into(),
             s3_source_id.into(),
             target.service_id().into(),
-            (*after).into(),
+            lookup.after.into(),
+            lookup.before.map(|(started_at, _)| started_at).into(),
+            lookup.before.map(|(_, id)| id).into(),
         ]);
     }
     let sql = format!(
         r#"SELECT l.lookup, c.*
-           FROM (VALUES {lookups}) AS l(lookup, schedule_id, s3_source_id, service_id, after)
+           FROM (VALUES {rows}) AS l(lookup, schedule_id, s3_source_id, service_id, after,
+                                     before_start, before_id)
            CROSS JOIN LATERAL (
-               SELECT b.schedule_id, b.s3_source_id, b.metadata, b.started_at, child.service_id
+               SELECT b.id, b.schedule_id, b.s3_source_id, b.metadata, b.started_at,
+                      child.service_id
                FROM backups b
                LEFT JOIN external_service_backups child ON child.backup_id = b.id
                WHERE b.state = 'completed'
                  AND b.started_at > l.after
+                 AND (l.before_id IS NULL
+                      OR (b.started_at, b.id) < (l.before_start, l.before_id))
                  AND child.service_id IS NOT DISTINCT FROM l.service_id
                  AND (b.s3_source_id = l.s3_source_id
                       OR b.schedule_id = l.schedule_id
                       OR (b.schedule_id IS NULL
                           AND b.metadata ~ ('"{ON_BEHALF_OF_SCHEDULE}"[[:space:]]*:[[:space:]]*'
                                               || l.schedule_id || '[[:space:]]*[,}}]')))
-               ORDER BY l.service_id IS NULL
-                            AND b.metadata ~ '"service_id"[[:space:]]*:[[:space:]]*[0-9]',
-                        b.started_at DESC
+               ORDER BY b.started_at DESC, b.id DESC
                LIMIT {CANDIDATES_PER_LOOKUP}
            ) c"#,
-        lookups = lookups.join(", "),
+        rows = rows.join(", "),
     );
     db.query_all(Statement::from_sql_and_values(
         DatabaseBackend::Postgres,
@@ -478,19 +491,44 @@ async fn recoveries(
         .await?,
         successes: HashMap::new(),
     };
-    let subjects: Vec<(Subject, DateTime<Utc>)> = oldest.into_iter().collect();
-    for batch in subjects.chunks(BATCH) {
-        let candidates = candidates(db, batch)
-            .await
-            .map_err(database_error("read the completed backups"))?;
-        for candidate in &candidates {
-            let looked_up = usize::try_from(candidate.lookup)
-                .ok()
-                .and_then(|index| batch.get(index));
-            if let Some((subject, _)) = looked_up {
-                recoveries.add(*subject, candidate);
+    let mut lookups: Vec<Lookup> = oldest
+        .into_iter()
+        .map(|(subject, after)| Lookup {
+            subject,
+            after,
+            before: None,
+        })
+        .collect();
+    while !lookups.is_empty() {
+        let mut older = Vec::new();
+        for batch in lookups.chunks(BATCH) {
+            let candidates = candidates(db, batch)
+                .await
+                .map_err(database_error("read the completed backups"))?;
+            let mut pages: HashMap<usize, (usize, (DateTime<Utc>, i32))> = HashMap::new();
+            for candidate in &candidates {
+                let index = usize::try_from(candidate.lookup).ok();
+                let Some((index, lookup)) = index.and_then(|i| Some((i, batch.get(i)?))) else {
+                    continue;
+                };
+                recoveries.add(lookup.subject, candidate);
+                let row = (candidate.started_at, candidate.id);
+                let (rows, last) = pages.entry(index).or_insert((0, row));
+                *rows += 1;
+                *last = (*last).min(row);
             }
+            // The first success found is the newest. Go on while there is none.
+            older.extend(pages.into_iter().filter_map(|(index, (rows, last))| {
+                let lookup = batch.get(index)?;
+                let go_on = rows == CANDIDATES_PER_LOOKUP
+                    && !recoveries.successes.contains_key(&lookup.subject);
+                go_on.then_some(Lookup {
+                    before: Some(last),
+                    ..*lookup
+                })
+            }));
         }
+        lookups = older;
     }
     Ok(recoveries)
 }
