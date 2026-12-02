@@ -336,7 +336,7 @@ impl TimescaleDbStorage {
         for p in points {
             // ── Serialise JSONB fields (never .unwrap() — fall back to null) ──
 
-            let attrs_json = serde_json::to_value(&p.attributes).unwrap_or_default();
+            let attrs_json = json_object(&p.attributes);
 
             let bounds_json = p
                 .histogram_bounds
@@ -415,7 +415,7 @@ impl TimescaleDbStorage {
             ]);
         }
 
-        let statement = json_rows_statement(&METRIC_INSERT, &rows, &METRIC_INSERT_COLUMNS)?;
+        let statement = json_rows_statement(&METRIC_INSERT, &rows)?;
         let result = db.execute(statement).await?;
 
         Ok(result.rows_affected())
@@ -471,8 +471,8 @@ impl TimescaleDbStorage {
         let mut rows: Vec<Vec<sea_orm::Value>> = Vec::with_capacity(spans.len());
 
         for s in spans {
-            let attrs_json = serde_json::to_value(&s.attributes).unwrap_or_default();
-            let events_json = serde_json::to_value(&s.events).unwrap_or_default();
+            let attrs_json = json_object(&s.attributes);
+            let events_json = json_array(&s.events);
 
             let mut values: Vec<sea_orm::Value> = Vec::with_capacity(SPAN_INSERT_COLUMNS.len());
             values.extend_from_slice(&[
@@ -501,7 +501,7 @@ impl TimescaleDbStorage {
             rows.push(values);
         }
 
-        let statement = json_rows_statement(&SPAN_INSERT, &rows, &SPAN_INSERT_COLUMNS)?;
+        let statement = json_rows_statement(&SPAN_INSERT, &rows)?;
         let result = db.execute(statement).await?;
 
         Ok(result.rows_affected())
@@ -571,7 +571,7 @@ impl TimescaleDbStorage {
             ]);
         }
 
-        let statement = json_rows_statement(&TRACE_SUMMARY_UPSERT, &rows, &TRACE_SUMMARY_COLUMNS)?;
+        let statement = json_rows_statement(&TRACE_SUMMARY_UPSERT, &rows)?;
         let result = db.execute(statement).await?;
 
         Ok(result.rows_affected())
@@ -608,7 +608,7 @@ impl TimescaleDbStorage {
         let mut rows: Vec<Vec<sea_orm::Value>> = Vec::with_capacity(records.len());
 
         for r in records {
-            let attrs_json = serde_json::to_value(&r.attributes).unwrap_or_default();
+            let attrs_json = json_object(&r.attributes);
 
             rows.push(vec![
                 r.project_id.into(),
@@ -624,9 +624,7 @@ impl TimescaleDbStorage {
                 r.trace_id.clone().into(),
                 r.span_id.clone().into(),
                 attrs_json.into(),
-                serde_json::to_value(&r.attribute_types)
-                    .unwrap_or_default()
-                    .into(),
+                json_object(&r.attribute_types).into(),
                 r.workload
                     .map(|workload| workload.kind.as_str().to_string())
                     .into(),
@@ -634,7 +632,7 @@ impl TimescaleDbStorage {
             ]);
         }
 
-        let statement = json_rows_statement(&LOG_INSERT, &rows, &LOG_INSERT_COLUMNS)?;
+        let statement = json_rows_statement(&LOG_INSERT, &rows)?;
         let result = db.execute(statement).await?;
 
         Ok(result.rows_affected())
@@ -4768,19 +4766,36 @@ static TRACE_SUMMARY_UPSERT: BatchInsert = LazyLock::new(|| {
     })
 });
 
-/// The statement inserting `rows` (one value per column of `columns`, in
-/// order) through `insert`.
+/// The statement inserting `rows` (one value per column the insert was
+/// built with, in order) through `insert`.
 fn json_rows_statement(
     insert: &BatchInsert,
     rows: &[Vec<sea_orm::Value>],
-    columns: &[&str],
 ) -> Result<Statement, sea_orm::DbErr> {
     let insert = insert.as_ref().map_err(|error| {
         sea_orm::DbErr::Custom(format!("OTEL batch insert could not be built: {error}"))
     })?;
     insert
-        .statement_from_values(Vec::new(), rows, columns)
+        .statement_from_values(Vec::new(), rows)
         .map_err(|error| sea_orm::DbErr::Custom(error.to_string()))
+}
+
+/// A map column as a JSON object. Serializing a map cannot fail; if it ever
+/// did, the row keeps an empty object rather than a JSON `null`, which the
+/// batch insert refuses because it would be stored as SQL `NULL`.
+fn json_object<T: serde::Serialize>(map: &T) -> serde_json::Value {
+    serde_json::to_value(map)
+        .ok()
+        .filter(serde_json::Value::is_object)
+        .unwrap_or_else(|| serde_json::Value::Object(serde_json::Map::new()))
+}
+
+/// A list column as a JSON array, on the same terms as [`json_object`].
+fn json_array<T: serde::Serialize>(list: &[T]) -> serde_json::Value {
+    serde_json::to_value(list)
+        .ok()
+        .filter(serde_json::Value::is_array)
+        .unwrap_or_else(|| serde_json::Value::Array(Vec::new()))
 }
 
 /// Rows per metric insert statement. The statement text no longer depends
@@ -4826,15 +4841,14 @@ mod tests {
         ];
         for (insert, columns) in cases {
             let row = vec![sea_orm::Value::Int(None); columns.len()];
-            let one = json_rows_statement(insert, std::slice::from_ref(&row), columns).unwrap();
-            let many = json_rows_statement(insert, &vec![row; 3_000], columns).unwrap();
+            let one = json_rows_statement(insert, std::slice::from_ref(&row)).unwrap();
+            let many = json_rows_statement(insert, &vec![row; 3_000]).unwrap();
             assert_eq!(one.sql, many.sql);
             assert_eq!(many.values.map(|values| values.0.len()), Some(1));
         }
         let upsert = json_rows_statement(
             &TRACE_SUMMARY_UPSERT,
             &[vec![sea_orm::Value::Int(None); TRACE_SUMMARY_COLUMNS.len()]],
-            &TRACE_SUMMARY_COLUMNS,
         )
         .unwrap();
         assert!(upsert
@@ -4844,8 +4858,7 @@ mod tests {
 
     #[test]
     fn a_row_with_the_wrong_number_of_values_is_refused() {
-        let error = json_rows_statement(&LOG_INSERT, &[vec![1i32.into()]], &LOG_INSERT_COLUMNS)
-            .unwrap_err();
+        let error = json_rows_statement(&LOG_INSERT, &[vec![1i32.into()]]).unwrap_err();
         assert!(error.to_string().contains("otel_log_events"), "{error}");
     }
     use crate::storage::histogram_window::histogram_quantile;

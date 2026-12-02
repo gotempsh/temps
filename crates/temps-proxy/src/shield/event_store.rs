@@ -312,6 +312,7 @@ static SHIELD_EVENT_INSERT: LazyLock<Result<JsonRowsInsert, JsonRowsInsertError>
 /// A `shield_events` row as sent to PostgreSQL, keyed by column name.
 #[derive(Serialize)]
 struct PgShieldEventRow<'a> {
+    #[serde(serialize_with = "temps_database::serialize_timestamp")]
     timestamp: chrono::DateTime<chrono::Utc>,
     project_id: i32,
     environment_id: i32,

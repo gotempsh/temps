@@ -20,7 +20,8 @@
 //! which callers that sort rows into a lock order rely on.
 
 use sea_orm::{DatabaseBackend, Statement, Value};
-use serde::Serialize;
+use serde::ser::{Error as _, SerializeMap, SerializeSeq};
+use serde::{Serialize, Serializer};
 
 /// A fixed-shape `INSERT` of rows passed as a `jsonb` array of objects.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,6 +29,7 @@ pub struct JsonRowsInsert {
     table: String,
     sql: String,
     shared_columns: usize,
+    row_columns: Vec<String>,
 }
 
 /// Why a [`JsonRowsInsert`] could not be built.
@@ -105,6 +107,10 @@ impl JsonRowsInsert {
             table: table.to_string(),
             sql,
             shared_columns: shared_columns.len(),
+            row_columns: row_columns
+                .iter()
+                .map(|column| column.to_string())
+                .collect(),
         })
     }
 
@@ -134,14 +140,58 @@ impl JsonRowsInsert {
         shared: Vec<Value>,
         rows: &[T],
     ) -> Result<Statement, JsonRowsInsertError> {
+        self.statement_with_payload(shared, rows, rows.len())
+    }
+
+    /// Like [`Self::statement`], for callers that already build one
+    /// `Vec<Value>` per row: `rows[i][j]` is row `i`'s value for the `j`-th
+    /// per-row column given to [`Self::new`]. Each value is written straight
+    /// into the one JSON payload, as [`value_to_json`] would convert it,
+    /// without building a second set of row objects.
+    pub fn statement_from_values(
+        &self,
+        shared: Vec<Value>,
+        rows: &[Vec<Value>],
+    ) -> Result<Statement, JsonRowsInsertError> {
+        if let Some((index, row)) = rows
+            .iter()
+            .enumerate()
+            .find(|(_, row)| row.len() != self.row_columns.len())
+        {
+            return Err(JsonRowsInsertError::Encode {
+                table: self.table.clone(),
+                rows: rows.len(),
+                reason: format!(
+                    "row {index} has {} values for the {} columns {:?}",
+                    row.len(),
+                    self.row_columns.len(),
+                    self.row_columns
+                ),
+            });
+        }
+        let payload = PositionalRows {
+            columns: &self.row_columns,
+            rows,
+        };
+        self.statement_with_payload(shared, &payload, rows.len())
+    }
+
+    /// The statement binding `shared` and then `payload`, which serializes
+    /// to the JSON array of `rows` row objects.
+    fn statement_with_payload<P: Serialize + ?Sized>(
+        &self,
+        shared: Vec<Value>,
+        payload: &P,
+        rows: usize,
+    ) -> Result<Statement, JsonRowsInsertError> {
         debug_assert_eq!(
             shared.len(),
             self.shared_columns,
             "one value per shared column"
         );
-        let json = serde_json::to_string(rows).map_err(|error| JsonRowsInsertError::Encode {
+        let json = serde_json::to_string(payload).map_err(|error| JsonRowsInsertError::Encode {
             table: self.table.clone(),
-            rows: rows.len(),
+            rows,
             reason: error.to_string(),
         })?;
         let mut values = shared;
@@ -154,109 +204,229 @@ impl JsonRowsInsert {
     }
 }
 
-impl JsonRowsInsert {
-    /// Like [`Self::statement`], for callers that already build one
-    /// `Vec<Value>` per row: `rows[i][j]` is row `i`'s value for the `j`-th
-    /// per-row column. Values convert with [`value_to_json`].
-    pub fn statement_from_values(
-        &self,
-        shared: Vec<Value>,
-        rows: &[Vec<Value>],
-        row_columns: &[&str],
-    ) -> Result<Statement, JsonRowsInsertError> {
-        let encode_error = |reason: String| JsonRowsInsertError::Encode {
-            table: self.table.clone(),
-            rows: rows.len(),
-            reason,
-        };
-        let mut objects = Vec::with_capacity(rows.len());
-        for (index, row) in rows.iter().enumerate() {
-            if row.len() != row_columns.len() {
-                return Err(encode_error(format!(
-                    "row {index} has {} values for {} columns",
-                    row.len(),
-                    row_columns.len()
-                )));
-            }
-            let mut object = serde_json::Map::with_capacity(row.len());
-            for (column, value) in row_columns.iter().zip(row) {
-                let json = value_to_json(value)
-                    .map_err(|reason| encode_error(format!("row {index}, {column}: {reason}")))?;
-                object.insert((*column).to_string(), json);
-            }
-            objects.push(serde_json::Value::Object(object));
+/// Rows of positional values, serialized as the JSON array of objects keyed
+/// by column name, one row at a time into the output buffer.
+struct PositionalRows<'a> {
+    columns: &'a [String],
+    rows: &'a [Vec<Value>],
+}
+
+impl Serialize for PositionalRows<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(self.rows.len()))?;
+        for (index, row) in self.rows.iter().enumerate() {
+            seq.serialize_element(&PositionalRow {
+                index,
+                columns: self.columns,
+                values: row,
+            })?;
         }
-        self.statement(shared, &objects)
+        seq.end()
+    }
+}
+
+struct PositionalRow<'a> {
+    index: usize,
+    columns: &'a [String],
+    values: &'a [Value],
+}
+
+impl Serialize for PositionalRow<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(self.columns.len()))?;
+        for (column, value) in self.columns.iter().zip(self.values) {
+            map.serialize_key(column)?;
+            map.serialize_value(&ColumnValue {
+                index: self.index,
+                column,
+                value,
+            })?;
+        }
+        map.end()
+    }
+}
+
+/// One row's value for one column; an encoding error names both.
+struct ColumnValue<'a> {
+    index: usize,
+    column: &'a str,
+    value: &'a Value,
+}
+
+impl Serialize for ColumnValue<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match unsupported(self.value) {
+            Some(reason) => Err(S::Error::custom(format!(
+                "row {}, {}: {reason}",
+                self.index, self.column
+            ))),
+            None => BoundValue(self.value).serialize(serializer),
+        }
+    }
+}
+
+/// Why `value` cannot be written as JSON that reads back as itself, if so.
+fn unsupported(value: &Value) -> Option<String> {
+    match value {
+        // `jsonb_populate_record` reads a JSON `null` field as SQL `NULL`, so
+        // a JSON `null` value cannot be stored as itself this way: refuse it
+        // rather than silently storing something else.
+        Value::Json(Some(json)) if json.is_null() => Some(
+            "a JSON null value would be stored as SQL NULL; bind None for NULL instead".to_string(),
+        ),
+        Value::Array(_, Some(items)) => items.iter().find_map(unsupported),
+        Value::Bool(_)
+        | Value::TinyInt(_)
+        | Value::SmallInt(_)
+        | Value::Int(_)
+        | Value::BigInt(_)
+        | Value::TinyUnsigned(_)
+        | Value::SmallUnsigned(_)
+        | Value::Unsigned(_)
+        | Value::BigUnsigned(_)
+        | Value::Float(_)
+        | Value::Double(_)
+        | Value::String(_)
+        | Value::Char(_)
+        | Value::Json(_)
+        | Value::ChronoDateTimeUtc(_)
+        | Value::ChronoDateTimeWithTimeZone(_)
+        | Value::ChronoDate(_)
+        | Value::Uuid(_)
+        | Value::Array(_, None) => None,
+        other => Some(format!("unsupported value kind {other:?}")),
+    }
+}
+
+/// A value [`unsupported`] accepts, written as the JSON
+/// `jsonb_populate_record` reads back into the same column type.
+struct BoundValue<'a>(&'a Value);
+
+impl Serialize for BoundValue<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        fn or_null<S: Serializer, T>(
+            serializer: S,
+            value: &Option<T>,
+            write: impl FnOnce(S, &T) -> Result<S::Ok, S::Error>,
+        ) -> Result<S::Ok, S::Error> {
+            match value {
+                Some(value) => write(serializer, value),
+                None => serializer.serialize_none(),
+            }
+        }
+        fn float<S: Serializer>(serializer: S, value: f64) -> Result<S::Ok, S::Error> {
+            match float_spelling(value) {
+                Some(spelling) => serializer.serialize_str(spelling),
+                None => serializer.serialize_f64(value),
+            }
+        }
+        match self.0 {
+            Value::Bool(v) => or_null(serializer, v, |s, v| s.serialize_bool(*v)),
+            Value::TinyInt(v) => or_null(serializer, v, |s, v| s.serialize_i8(*v)),
+            Value::SmallInt(v) => or_null(serializer, v, |s, v| s.serialize_i16(*v)),
+            Value::Int(v) => or_null(serializer, v, |s, v| s.serialize_i32(*v)),
+            Value::BigInt(v) => or_null(serializer, v, |s, v| s.serialize_i64(*v)),
+            Value::TinyUnsigned(v) => or_null(serializer, v, |s, v| s.serialize_u8(*v)),
+            Value::SmallUnsigned(v) => or_null(serializer, v, |s, v| s.serialize_u16(*v)),
+            Value::Unsigned(v) => or_null(serializer, v, |s, v| s.serialize_u32(*v)),
+            Value::BigUnsigned(v) => or_null(serializer, v, |s, v| s.serialize_u64(*v)),
+            Value::Float(v) => or_null(serializer, v, |s, v| float(s, f64::from(*v))),
+            Value::Double(v) => or_null(serializer, v, |s, v| float(s, *v)),
+            Value::String(v) => or_null(serializer, v, |s, v| s.serialize_str(v)),
+            Value::Char(v) => or_null(serializer, v, |s, v| s.serialize_char(*v)),
+            Value::Json(v) => or_null(serializer, v, |s, v| v.serialize(s)),
+            Value::ChronoDateTimeUtc(v) => {
+                or_null(serializer, v, |s, v| s.serialize_str(&json_timestamp(v)))
+            }
+            Value::ChronoDateTimeWithTimeZone(v) => or_null(serializer, v, |s, v| {
+                s.serialize_str(&json_timestamp(&v.with_timezone(&chrono::Utc)))
+            }),
+            Value::ChronoDate(v) => {
+                or_null(serializer, v, |s, v| s.collect_str(&v.format("%Y-%m-%d")))
+            }
+            Value::Uuid(v) => or_null(serializer, v, |s, v| s.collect_str(v)),
+            Value::Array(_, items) => or_null(serializer, items, |s, items| {
+                let mut seq = s.serialize_seq(Some(items.len()))?;
+                for item in items.iter() {
+                    seq.serialize_element(&BoundValue(item))?;
+                }
+                seq.end()
+            }),
+            other => Err(S::Error::custom(format!(
+                "unsupported value kind {other:?}"
+            ))),
+        }
     }
 }
 
 /// A bound value as the JSON `jsonb_populate_record` reads back into the
-/// same column type: numbers and booleans as JSON, timestamps at microsecond
-/// precision, floats through [`json_float`], `NULL`s as `null`. Kinds no
-/// writer here binds (raw bytes, decimals, ...) are refused rather than
-/// guessed at.
+/// same column type: numbers and booleans as JSON, timestamps at the
+/// microsecond a bound parameter stores, floats through [`json_float`],
+/// `NULL`s as `null`. Kinds no writer here binds (raw bytes, decimals, ...)
+/// and a JSON `null` value (which would be stored as SQL `NULL`) are refused
+/// rather than guessed at.
 pub fn value_to_json(value: &Value) -> Result<serde_json::Value, String> {
-    use serde_json::Value as Json;
-    Ok(match value {
-        Value::Bool(v) => v.map_or(Json::Null, Json::Bool),
-        Value::TinyInt(v) => v.map_or(Json::Null, Json::from),
-        Value::SmallInt(v) => v.map_or(Json::Null, Json::from),
-        Value::Int(v) => v.map_or(Json::Null, Json::from),
-        Value::BigInt(v) => v.map_or(Json::Null, Json::from),
-        Value::TinyUnsigned(v) => v.map_or(Json::Null, Json::from),
-        Value::SmallUnsigned(v) => v.map_or(Json::Null, Json::from),
-        Value::Unsigned(v) => v.map_or(Json::Null, Json::from),
-        Value::BigUnsigned(v) => v.map_or(Json::Null, Json::from),
-        Value::Float(v) => v.map_or(Json::Null, |v| json_float(f64::from(v))),
-        Value::Double(v) => v.map_or(Json::Null, json_float),
-        Value::String(v) => v
-            .as_ref()
-            .map_or(Json::Null, |v| Json::String(v.as_ref().clone())),
-        Value::Char(v) => v.map_or(Json::Null, |v| Json::String(v.to_string())),
-        Value::Json(v) => v.as_ref().map_or(Json::Null, |v| v.as_ref().clone()),
-        Value::ChronoDateTimeUtc(v) => v
-            .as_ref()
-            .map_or(Json::Null, |v| Json::String(json_timestamp(v))),
-        Value::ChronoDateTimeWithTimeZone(v) => v.as_ref().map_or(Json::Null, |v| {
-            Json::String(json_timestamp(&v.with_timezone(&chrono::Utc)))
-        }),
-        Value::ChronoDate(v) => v.as_ref().map_or(Json::Null, |v| {
-            Json::String(v.format("%Y-%m-%d").to_string())
-        }),
-        Value::Uuid(v) => v
-            .as_ref()
-            .map_or(Json::Null, |v| Json::String(v.to_string())),
-        Value::Array(_, None) => Json::Null,
-        Value::Array(_, Some(items)) => Json::Array(
-            items
-                .iter()
-                .map(value_to_json)
-                .collect::<Result<Vec<_>, _>>()?,
-        ),
-        other => return Err(format!("unsupported value kind {other:?}")),
-    })
+    if let Some(reason) = unsupported(value) {
+        return Err(reason);
+    }
+    serde_json::to_value(BoundValue(value)).map_err(|error| error.to_string())
 }
 
 /// A float as a JSON value PostgreSQL reads back exactly: a number when it
-/// is finite, otherwise the `'NaN'` / `'Infinity'` / `'-Infinity'` spelling
-/// (JSON has no such numbers, and `serde_json` would write `null`).
+/// is finite and not negative zero, otherwise its `'NaN'` / `'Infinity'` /
+/// `'-Infinity'` / `'-0'` spelling. JSON has no such numbers (`serde_json`
+/// would write `null`), and a JSON `-0` loses its sign in `jsonb`.
 pub fn json_float(value: f64) -> serde_json::Value {
-    if value.is_finite() {
-        serde_json::Value::from(value)
-    } else if value.is_nan() {
-        serde_json::Value::from("NaN")
-    } else if value > 0.0 {
-        serde_json::Value::from("Infinity")
-    } else {
-        serde_json::Value::from("-Infinity")
+    match float_spelling(value) {
+        Some(spelling) => serde_json::Value::from(spelling),
+        None => serde_json::Value::from(value),
     }
 }
 
-/// A timestamp as JSON text with exactly the microsecond precision a
-/// `timestamptz` stores, truncated the way a bound parameter is, so a value
-/// that is part of a key compares equal whichever way it was written.
+/// The text spelling of a float a JSON number cannot carry.
+fn float_spelling(value: f64) -> Option<&'static str> {
+    if value.is_nan() {
+        Some("NaN")
+    } else if value == f64::INFINITY {
+        Some("Infinity")
+    } else if value == f64::NEG_INFINITY {
+        Some("-Infinity")
+    } else if value == 0.0 && value.is_sign_negative() {
+        Some("-0")
+    } else {
+        None
+    }
+}
+
+/// A timestamp as JSON text with exactly the microsecond a bound parameter
+/// stores, so a value that is part of a key compares equal whichever way it
+/// was written. sqlx binds the whole microseconds since PostgreSQL's epoch
+/// (2000-01-01), truncated toward zero: a sub-microsecond remainder rounds
+/// down after the epoch and up before it.
 pub fn json_timestamp(value: &chrono::DateTime<chrono::Utc>) -> String {
-    value.format("%Y-%m-%dT%H:%M:%S%.6fZ").to_string()
+    let bound = postgres_epoch().and_then(|epoch| {
+        let micros = value.signed_duration_since(epoch).num_microseconds()?;
+        epoch.checked_add_signed(chrono::TimeDelta::microseconds(micros))
+    });
+    bound
+        .unwrap_or(*value)
+        .format("%Y-%m-%dT%H:%M:%S%.6fZ")
+        .to_string()
+}
+
+/// [`json_timestamp`] as a `serialize_with` function, for timestamp fields of
+/// row structs passed to [`JsonRowsInsert::statement`].
+pub fn serialize_timestamp<S: Serializer>(
+    value: &chrono::DateTime<chrono::Utc>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(&json_timestamp(value))
+}
+
+fn postgres_epoch() -> Option<chrono::DateTime<chrono::Utc>> {
+    chrono::NaiveDate::from_ymd_opt(2000, 1, 1)?
+        .and_hms_opt(0, 0, 0)
+        .map(|epoch| epoch.and_utc())
 }
 
 #[cfg(test)]
@@ -318,10 +488,13 @@ mod tests {
     async fn rows_land_typed_with_nulls_in_array_order() {
         let test_db = match temps_test_utils::TestDatabase::new().await {
             Ok(db) => db,
-            Err(error) => {
-                eprintln!("Skipping JSON rows insert test: {error}");
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                eprintln!("Skipping JSON rows insert test, no container runtime: {error}");
                 return;
             }
+            Err(error) => panic!("test database could not be set up: {error}"),
         };
         let db = test_db.connection_arc().clone();
         db.execute_unprepared(
@@ -351,10 +524,16 @@ mod tests {
         let at = chrono::DateTime::parse_from_rfc3339("2026-01-02T03:04:05Z")
             .unwrap()
             .with_timezone(&chrono::Utc);
+        // Half a microsecond before PostgreSQL's epoch: a bound parameter
+        // stores 2000-01-01 00:00:00, and so must the JSON path.
+        let before_epoch = chrono::DateTime::parse_from_rfc3339("1999-12-31T23:59:59.999999500Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
         let rows = [
             serde_json::json!({"name": "third", "code": 3, "big": 9_007_199_254_740_993_i64, "flag": true, "doc": {"k": [1, 2]}, "ratio": json_float(0.5)}),
             serde_json::json!({"name": "first", "code": null, "flag": null, "ratio": json_float(f64::NAN)}),
             serde_json::json!({"name": "second", "big": -1, "flag": false, "doc": "text", "ratio": json_float(f64::NEG_INFINITY), "seen": json_timestamp(&at)}),
+            serde_json::json!({"name": "fourth", "ratio": json_float(-0.0), "seen": json_timestamp(&before_epoch)}),
         ];
         db.execute(insert.statement(vec![Value::from(at)], &rows).unwrap())
             .await
@@ -377,7 +556,11 @@ mod tests {
             .iter()
             .map(|row| row.try_get::<String>("", "name").unwrap())
             .collect();
-        assert_eq!(names, ["third", "first", "second"], "array order kept");
+        assert_eq!(
+            names,
+            ["third", "first", "second", "fourth"],
+            "array order kept"
+        );
         for row in &found {
             assert_eq!(
                 row.try_get::<chrono::DateTime<chrono::Utc>>("", "at")
@@ -411,7 +594,23 @@ mod tests {
             .iter()
             .map(|row| row.try_get::<String>("", "ratio").unwrap())
             .collect();
-        assert_eq!(ratios, ["0.5", "NaN", "-Infinity"]);
+        assert_eq!(ratios, ["0.5", "NaN", "-Infinity", "-0"]);
+        let same_as_bound = db
+            .query_one(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT COUNT(*)::bigint AS n FROM json_rows_insert_probe \
+                 WHERE name = 'fourth' AND seen = $1",
+                [Value::from(before_epoch)],
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get::<i64>("", "n")
+            .unwrap();
+        assert_eq!(
+            same_as_bound, 1,
+            "pre-epoch timestamp matches its bound form"
+        );
         assert_eq!(
             found[2]
                 .try_get::<Option<chrono::DateTime<chrono::Utc>>>("", "seen")
@@ -440,7 +639,7 @@ mod tests {
             .unwrap()
             .try_get::<i64>("", "n")
             .unwrap();
-        assert_eq!(count, 3);
+        assert_eq!(count, 4);
     }
 
     #[test]
@@ -471,16 +670,51 @@ mod tests {
             assert_eq!(value_to_json(&value).unwrap(), expected, "{value:?}");
         }
         assert!(value_to_json(&Value::Bytes(Some(Box::new(vec![0xff])))).is_err());
-
-        let insert = JsonRowsInsert::new("events", &[], &["a", "b"]).unwrap();
-        let ok = insert.statement_from_values(
-            vec![],
-            &[vec![Value::from(1i32), Value::from("x")]],
-            &["a", "b"],
+        assert_eq!(value_to_json(&Value::from(-0.0f64)).unwrap(), "-0");
+        assert_eq!(
+            value_to_json(&Value::Json(None)).unwrap(),
+            serde_json::Value::Null
         );
-        assert!(ok.is_ok());
-        let short = insert.statement_from_values(vec![], &[vec![Value::from(1i32)]], &["a", "b"]);
-        assert!(matches!(short, Err(JsonRowsInsertError::Encode { .. })));
+        assert!(
+            value_to_json(&Value::from(serde_json::Value::Null)).is_err(),
+            "a JSON null value cannot be told apart from SQL NULL"
+        );
+    }
+
+    #[test]
+    fn positional_rows_use_the_builder_columns() {
+        let insert = JsonRowsInsert::new("events", &[], &["a", "b"]).unwrap();
+        let statement = insert
+            .statement_from_values(
+                vec![],
+                &[
+                    vec![Value::from(1i32), Value::from("x")],
+                    vec![Value::Int(None), Value::from(-0.0f64)],
+                ],
+            )
+            .unwrap();
+        let payload = match statement.values.unwrap().0.pop() {
+            Some(Value::String(Some(json))) => *json,
+            other => panic!("expected the JSON payload, got {other:?}"),
+        };
+        assert_eq!(payload, r#"[{"a":1,"b":"x"},{"a":null,"b":"-0"}]"#);
+
+        let short = insert.statement_from_values(vec![], &[vec![Value::from(1i32)]]);
+        assert!(
+            matches!(&short, Err(JsonRowsInsertError::Encode { reason, .. }) if reason.contains("row 0 has 1 values")),
+            "{short:?}"
+        );
+        let null_json = insert.statement_from_values(
+            vec![],
+            &[vec![
+                Value::from(1i32),
+                Value::from(serde_json::Value::Null),
+            ]],
+        );
+        assert!(
+            matches!(&null_json, Err(JsonRowsInsertError::Encode { reason, .. }) if reason.contains("row 0, b:")),
+            "{null_json:?}"
+        );
     }
 
     #[test]
@@ -496,5 +730,17 @@ mod tests {
             .unwrap()
             .with_timezone(&chrono::Utc);
         assert_eq!(json_timestamp(&ts), "2026-01-02T03:04:05.123456Z");
+        assert_eq!(json_float(-0.0), serde_json::json!("-0"));
+        assert_eq!(json_float(0.0), serde_json::json!(0.0));
+        // Before PostgreSQL's epoch the remainder truncates toward the epoch,
+        // as sqlx does for a bound parameter.
+        let before = chrono::DateTime::parse_from_rfc3339("1999-12-31T23:59:59.999999500Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        assert_eq!(json_timestamp(&before), "2000-01-01T00:00:00.000000Z");
+        let aligned = chrono::DateTime::parse_from_rfc3339("1970-01-01T00:00:00.000001Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        assert_eq!(json_timestamp(&aligned), "1970-01-01T00:00:00.000001Z");
     }
 }

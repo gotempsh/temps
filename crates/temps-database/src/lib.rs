@@ -23,5 +23,6 @@ pub use connection::{
     DEFAULT_MIN_CONNECTIONS,
 };
 pub use json_rows_insert::{
-    json_float, json_timestamp, value_to_json, JsonRowsInsert, JsonRowsInsertError,
+    json_float, json_timestamp, serialize_timestamp, value_to_json, JsonRowsInsert,
+    JsonRowsInsertError,
 };
