@@ -290,6 +290,30 @@ test('the prompt leads to AI access while the tools are not allowed', async () =
   expect(screen.queryByTestId('connect-agent-prompt')).toBeNull()
 })
 
+test('AI access that could not be read is said, and read again from the prompt', async () => {
+  let broken = true
+  page(
+    {
+      'GET /x/plugins/reports/ai-tools': () =>
+        broken
+          ? jsonResponse({ title: 'Broken' }, 500)
+          : jsonResponse({ ...AI_TOOLS, enabled: false }),
+    },
+    '/plugins/reports',
+    { role: 'admin' }
+  )
+  fireEvent.click(await screen.findByRole('button', { name: 'Connect agent' }))
+  const dialog = within(await screen.findByRole('dialog'))
+  const retry = await dialog.findByRole('button', { name: /retry/i })
+  expect(dialog.getByTestId('connect-agent-prompt')).toBeTruthy()
+  broken = false
+  fireEvent.click(retry)
+  expect(
+    await dialog.findByText('AI access is off for this plugin')
+  ).toBeTruthy()
+  expect(dialog.queryByRole('button', { name: /retry/i })).toBeNull()
+})
+
 test('a plugin that draws its own header keeps its controls, and only those', async () => {
   const admin = page(
     { 'GET /x/plugins/reports/ai-tools': () => jsonResponse(AI_TOOLS) },

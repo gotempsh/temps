@@ -52,10 +52,13 @@ function routeLine(route: McpRoute, access: McpAccess): string {
 export function ConnectAgentPanel({
   plugin,
   aiAccessOff,
+  aiAccessUnread,
 }: {
   plugin?: string
   /** Shown when the plugin's tools are not allowed yet: how to allow them. */
   aiAccessOff?: ReactNode
+  /** Shown when that could not be read: not known is not allowed. */
+  aiAccessUnread?: ReactNode
 }) {
   const promptId = useId()
   const isAdmin = useIsInstanceAdmin()
@@ -163,6 +166,7 @@ export function ConnectAgentPanel({
           </AlertDescription>
         </Alert>
       )}
+      {route === 'temps' && aiAccessUnread}
       {route === 'temps' && aiAccessOff && (
         <Alert>
           <Info className="size-4" />

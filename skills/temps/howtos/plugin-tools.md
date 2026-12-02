@@ -69,7 +69,8 @@ with `mcp remove claude-code --plugin agent-board`, which deletes the key too.
 - **The section is missing**: the plugin declares no tools, or only write tools
   and the client is connected read only.
 - **`temps_write` is missing**: the client was connected without `--write`. Run
-  `mcp add` again with it.
+  `mcp add` again with it. Claude Code keeps the entry it has: once the user
+  agreed, run `mcp remove claude-code` first.
 - **403**: the API key or the plugin refuses the caller. Name the permission;
   do not switch to a broader key without being asked.
 

@@ -3,6 +3,7 @@
 
 import { ConnectAgentPanel } from '@/components/agent-handoff/ConnectAgentPanel'
 import { Button } from '@/components/ui/button'
+import { ReadFailure } from '@/components/ui/read-failure'
 import {
   Dialog,
   DialogContent,
@@ -62,6 +63,16 @@ export function PluginConnectAgent({
           </DialogHeader>
           <ConnectAgentPanel
             plugin={name}
+            aiAccessUnread={
+              tools.isError && tools.data === undefined ? (
+                <ReadFailure
+                  resource="the plugin's AI access"
+                  error={tools.error}
+                  onRetry={() => void tools.refetch()}
+                  retrying={tools.isFetching}
+                />
+              ) : undefined
+            }
             aiAccessOff={
               off ? (
                 <>

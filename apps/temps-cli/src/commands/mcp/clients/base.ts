@@ -124,6 +124,7 @@ export async function restoreBridgeKeyFile(file: string, previous: string | null
   else await replaceKeyFile(file, previous)
 }
 
+/** Write `file` at 0600 and move it into place: no reader, and no crash, meets half of it. */
 async function replaceKeyFile(file: string, content: string): Promise<void> {
   const temporary = `${file}.${process.pid}.tmp`
   await fs.promises.rm(temporary, { force: true })
@@ -285,6 +286,15 @@ export function ownEntry(servers: unknown, name: string): Record<string, unknown
     : undefined
 }
 
+/** Replace an app's settings file, through a link to it (dotfiles) if it is one. */
+async function replaceConfig(file: string, content: string): Promise<void> {
+  const real = await fs.promises.realpath(file).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === 'ENOENT') return file
+    throw error
+  })
+  await replaceKeyFile(real, content)
+}
+
 /** Longest a change of a settings file waits for another, and how old a lock left behind may get. */
 const LOCK_WAIT_MS = 10_000
 const LOCK_STALE_MS = 30_000
@@ -297,7 +307,8 @@ async function lockFile(file: string): Promise<() => Promise<void>> {
   for (;;) {
     try {
       await (await fs.promises.open(lock, 'wx', 0o600)).close()
-      return () => fs.promises.rm(lock, { force: true })
+      // One that cannot be removed goes stale; the change itself was made.
+      return () => fs.promises.rm(lock, { force: true }).catch(() => undefined)
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
     }
@@ -422,13 +433,7 @@ export abstract class JsonConfigMcpClientAdapter implements McpClientAdapter {
         formattingOptions: { tabSize: 2, insertSpaces: true },
       })
       const updated = jsonc.applyEdits(content, edits)
-      // Brand-new file: pass `mode` so open()'s O_CREAT path creates it at
-      // 0o600 atomically -- there is no window where the credential sits on
-      // disk at a looser mode. The chmod afterward is a cheap no-op in that
-      // case, and a safety net in general (e.g. a platform where `mode` on
-      // writeFile isn't fully honored).
-      await fs.promises.writeFile(configPath, updated, { encoding: 'utf8', mode: 0o600 })
-      await fs.promises.chmod(configPath, 0o600)
+      await replaceConfig(configPath, updated)
       return { success: true }
     } catch (error) {
       return { success: false, reason: redactSecrets(error instanceof Error ? error.message : String(error)) }
@@ -456,8 +461,7 @@ export abstract class JsonConfigMcpClientAdapter implements McpClientAdapter {
         formattingOptions: { tabSize: 2, insertSpaces: true },
       })
       const updated = jsonc.applyEdits(content, edits)
-      await fs.promises.writeFile(configPath, updated, { encoding: 'utf8', mode: 0o600 })
-      await fs.promises.chmod(configPath, 0o600)
+      await replaceConfig(configPath, updated)
       return { success: true }
     } catch (error) {
       return { success: false, reason: redactSecrets(error instanceof Error ? error.message : String(error)) }

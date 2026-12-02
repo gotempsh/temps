@@ -2,7 +2,18 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
-import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Command } from 'commander'
@@ -173,7 +184,7 @@ describe('mcp add --plugin', () => {
 
   async function run(
     argv: string[],
-    { supported = true, url, confirm }: { supported?: boolean; url?: string; confirm?: (message: string) => boolean } = {},
+    { supported = true, url, confirm, seen }: { supported?: boolean; url?: string; confirm?: (message: string) => boolean; seen?: { created: number; deleted: number[] } } = {},
   ) {
     const prompts = await import('../../ui/prompts.js')
     const contexts = await import('../../config/contexts.js')
@@ -207,10 +218,12 @@ describe('mcp add --plugin', () => {
       spyOn(ledger, 'forgetMintedKey').mockResolvedValue(undefined),
       spyOn(sdk, 'createApiKey').mockImplementation((async ({ body }: { body: Record<string, unknown> }) => {
         created.push(body)
+        if (seen) seen.created++
         return { data: { id: 50, api_key: 'tk_new_secret', name: body.name, key_prefix: 'tk_new' } }
       }) as never),
       spyOn(sdk, 'deleteApiKey').mockImplementation((async ({ path }: { path: { id: number } }) => {
         deleted.push(path.id)
+        seen?.deleted.push(path.id)
         return {}
       }) as never),
       spyOn(prompts, 'promptConfirm').mockImplementation(async ({ message }) => confirm?.(message) ?? true),
@@ -339,6 +352,49 @@ describe('mcp add --plugin', () => {
     const declined = await run(argv, { confirm: () => false })
     expect(declined.created).toHaveLength(1)
     expect(declined.deleted).toEqual([50])
+  })
+
+  test('whatever throws after the key was made, the key goes', async () => {
+    const { addServer } = CursorAdapter.prototype
+    CursorAdapter.prototype.addServer = async () => {
+      throw new Error('disk on fire')
+    }
+    try {
+      const seen = { created: 0, deleted: [] as number[] }
+      await expect(run(add('cursor'), { seen })).rejects.toThrow('disk on fire')
+      expect(seen).toEqual({ created: 1, deleted: [50] })
+    } finally {
+      CursorAdapter.prototype.addServer = addServer
+    }
+  })
+
+  test('an app this system cannot have is refused before a key exists', async () => {
+    const { describeTarget } = CursorAdapter.prototype
+    CursorAdapter.prototype.describeTarget = async () => {
+      throw new Error('only available on another system')
+    }
+    try {
+      const { created, printed, exitCode } = await run(add('cursor'))
+      expect({ created, exitCode }).toEqual({ created: [], exitCode: 1 })
+      expect(printed).toContain('only available on another system')
+    } finally {
+      CursorAdapter.prototype.describeTarget = describeTarget
+    }
+  })
+
+  test('settings behind a link stay behind it, whole and private', async () => {
+    writeFileSync(join(dir, 'real.json'), '{"mcpServers":{"other":{}}}', { mode: 0o644 })
+    symlinkSync(join(dir, 'real.json'), join(dir, 'cursor.json'))
+    for (const argv of [add('cursor'), ['remove', 'cursor', '--plugin', 'reports']]) {
+      const inode = statSync(join(dir, 'real.json')).ino
+      expect((await run(argv)).exitCode).toBe(0)
+      expect(lstatSync(join(dir, 'cursor.json')).isSymbolicLink()).toBe(true)
+      // Another file moved into place, never this one half written.
+      expect(statSync(join(dir, 'real.json')).ino).not.toBe(inode)
+      expect(statSync(join(dir, 'real.json')).mode & 0o777).toBe(0o600)
+    }
+    expect(JSON.parse(file('real.json'))).toEqual({ mcpServers: { other: {} } })
+    expect(readdirSync(dir).filter((name) => /\.tmp$|-lock$/.test(name))).toEqual([])
   })
 
   test("a project's server of the same name never decides what happens to the user's", async () => {

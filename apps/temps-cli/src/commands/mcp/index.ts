@@ -533,6 +533,14 @@ async function addAction(clientArg: string | undefined, options: AddOptions): Pr
           default: false,
         }))
 
+  // Before any key exists: this throws for an app this system cannot have.
+  let installTarget: string
+  try {
+    installTarget = await adapter.describeTarget()
+  } catch (error) {
+    return refuse(error instanceof Error ? error.message : String(error))
+  }
+
   let apiKey = options.apiKey
   // Whether this command minted the key: only then may it be shown, once.
   let mintedKey = false
@@ -592,53 +600,62 @@ async function addAction(clientArg: string | undefined, options: AddOptions): Pr
   const bridge =
     deployFolders.length > 0 ? { folders: deployFolders, packageSpec: bridgePackageSpec(cliVersion) } : undefined
 
-  newline()
-  header(`Configure ${adapter.label}`)
-  const installTarget = await adapter.describeTarget()
-  keyValue('Target', installTarget)
-  keyValue('URL', url)
-  if (bridge) {
-    keyValue('Runs locally', `npx ${bridge.packageSpec} mcp bridge`)
-    keyValue('Deploys from', bridge.folders.join(', '))
-  }
-  keyValue(
-    'Primary tools',
-    plugin !== undefined
-      ? `${plugin}'s own (${write ? 'read and write' : 'read-only'})`
-      : bridge
-        ? 'temps, temps_write, confirm_action, temps_deploy_folder'
-        : write
-          ? 'temps, temps_write, confirm_action'
-          : 'temps (read-only)',
-  )
-  if (options.groups) keyValue('Legacy groups', groups.join(', '))
-  if (plugin === undefined) info('Start with temps --help. Available operations follow the API key permissions.')
-  newline()
-
-  if (!options.yes) {
-    const proceed = await promptConfirm({
-      message: 'Apply this configuration?',
-      default: true,
-    })
-    if (!proceed) {
-      if (mintedKeyId !== undefined) await deleteMintedKey(mintedKeyId)
-      info('Cancelled -- no changes made.')
-      return
+  const key = apiKey
+  const install = async () => {
+    newline()
+    header(`Configure ${adapter.label}`)
+    keyValue('Target', installTarget)
+    keyValue('URL', url)
+    if (bridge) {
+      keyValue('Runs locally', `npx ${bridge.packageSpec} mcp bridge`)
+      keyValue('Deploys from', bridge.folders.join(', '))
     }
+    keyValue(
+      'Primary tools',
+      plugin !== undefined
+        ? `${plugin}'s own (${write ? 'read and write' : 'read-only'})`
+        : bridge
+          ? 'temps, temps_write, confirm_action, temps_deploy_folder'
+          : write
+            ? 'temps, temps_write, confirm_action'
+            : 'temps (read-only)',
+    )
+    if (options.groups) keyValue('Legacy groups', groups.join(', '))
+    if (plugin === undefined) info('Start with temps --help. Available operations follow the API key permissions.')
+    newline()
+
+    if (!options.yes) {
+      const proceed = await promptConfirm({
+        message: 'Apply this configuration?',
+        default: true,
+      })
+      if (!proceed) {
+        if (mintedKeyId !== undefined) await deleteMintedKey(mintedKeyId)
+        info('Cancelled -- no changes made.')
+        return undefined
+      }
+    }
+
+    // The key the entry sends now, and its record when `mcp add` minted it
+    // for this very install: read before the entry is replaced.
+    const scope = installScope(adapter.id, installTarget)
+    // The keys recorded already: any recorded from now on is another install
+    // running at the same time.
+    // `null` when the ledger cannot be listed: then no key recorded by
+    // another install is deleted, as none can be told from an older one.
+    const earlier = await recordedDigests(scope).catch(() => null)
+    const before = await adapter.installedApiKey().catch(() => undefined)
+    const recorded = await mintedKeyFor(scope, before)
+
+    return { scope, earlier, before, recorded, result: await adapter.addServer({ url, apiKey: key, bridge }) }
   }
-
-  // The key the entry sends now, and its record when `mcp add` minted it
-  // for this very install: read before the entry is replaced.
-  const scope = installScope(adapter.id, installTarget)
-  // The keys recorded already: any recorded from now on is another install
-  // running at the same time.
-  // `null` when the ledger cannot be listed: then no key recorded by
-  // another install is deleted, as none can be told from an older one.
-  const earlier = await recordedDigests(scope).catch(() => null)
-  const before = await adapter.installedApiKey().catch(() => undefined)
-  const recorded = await mintedKeyFor(scope, before)
-
-  const result = await adapter.addServer({ url, apiKey, bridge })
+  const installed = await install().catch(async (error: unknown) => {
+    // Nothing is known to send the key, and nothing would find it later.
+    if (mintedKeyId !== undefined) await deleteMintedKey(mintedKeyId)
+    throw error
+  })
+  if (!installed) return
+  const { scope, earlier, before, recorded, result } = installed
   if (!result.success) {
     warning(`Failed to configure ${adapter.label}: ${result.reason}`)
     if (mintedKeyId !== undefined) await deleteMintedKey(mintedKeyId)

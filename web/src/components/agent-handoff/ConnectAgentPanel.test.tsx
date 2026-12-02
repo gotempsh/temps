@@ -25,7 +25,11 @@ afterEach(() => {
 })
 
 function mount(
-  props: { plugin?: string; aiAccessOff?: ReactNode } = {},
+  props: {
+    plugin?: string
+    aiAccessOff?: ReactNode
+    aiAccessUnread?: ReactNode
+  } = {},
   { enabled = true, role = 'admin' } = {}
 ) {
   const written: unknown[] = []
@@ -104,6 +108,14 @@ test('AI access that is off is said for the route that needs it', async () => {
   expect(screen.getByText('AI access is off for this plugin')).toBeTruthy()
   fireEvent.click(screen.getByRole('radio', { name: 'Plugin endpoint' }))
   expect(screen.queryByText('AI access is off for this plugin')).toBeNull()
+})
+
+test('AI access that could not be read is said for the route that needs it', async () => {
+  mount({ plugin: 'reports', aiAccessUnread: 'not read' })
+  await text()
+  expect(screen.getByText('not read')).toBeTruthy()
+  fireEvent.click(screen.getByRole('radio', { name: 'Plugin endpoint' }))
+  expect(screen.queryByText('not read')).toBeNull()
 })
 
 test('someone who cannot read settings gets a prompt all the same', async () => {
