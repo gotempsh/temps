@@ -59,48 +59,44 @@ Every release ships a build-time feature maturity registry. The console, the
 OpenAPI description, and the Temps CLI read the same registry so the promise is
 consistent across interfaces.
 
-## v0.1.0 scope decision remains pending
+## v0.1.0 scope
 
-The proposed GA target is **single-node core**: deployments, managed services,
-backups, proxy, domains, authentication and authorization, logs, uptime,
-transactional email, blob/KV, feature flags, audit, CLI and console core. This is
-proposed release scope, not a claim that each capability has qualified.
+The maintainers decided the v0.1.0 scope in
+[#1214](https://github.com/gotempsh/temps/issues/1214). The GA target is
+**single-node core**: deployments, managed services, backups, proxy, domains,
+authentication and authorization, logs, uptime, transactional email, blob/KV,
+feature flags, audit, CLI and console core. These are the Stable entries in the
+registry.
 
-Analytics, error tracking and [status pages](/docs/status-pages) can graduate only if their reliability
-and privacy gates pass; they currently remain Beta. Multi-node, advanced
-observability, teams and curated service templates remain Beta candidates.
-Database HA/failover is currently **Experimental** in the registry; a proposal to
-label it Beta requires a separate evidence-backed decision. The Temps
-assistant and the AI gateway (providers, usage, limits and activity) are Beta.
-Agents, sandboxes, revenue, plugins and vulnerability scanning remain
-Experimental.
-MCP surfaces require an explicit scope/defaults audit rather than an assumed
-registry entry or implied GA promise.
+Analytics, error tracking and [status pages](/docs/status-pages) stay Beta for
+v0.1.0, as do multi-node, advanced observability, teams, curated service
+templates, the Temps assistant and the AI gateway (providers, usage, limits and
+activity). Static file hosting is Beta: static sites deploy in the first-run
+suite and survive the upgrade test, and the static bundle API may still change.
+Agents, sandboxes and preview environments, database HA/failover, revenue,
+plugins and vulnerability scanning remain Experimental. MCP surfaces have no
+registry entry and no GA promise.
 
 The source registry in `crates/temps-core/src/feature_maturity.rs` describes the
-labels this build actually exposes. It is discovery input, not release evidence.
-Do not promote registry tiers solely to match this proposal. Maintainers must
-approve the final list, supported topologies and known limitations after reviewing
-[release qualification](https://github.com/gotempsh/temps/blob/main/docs/release-testing.md)
-and [the scope decision](https://github.com/gotempsh/temps/issues/1214).
+labels each build actually exposes. It is discovery input, not release evidence;
+see [release qualification](https://github.com/gotempsh/temps/blob/main/docs/release-testing.md).
 
-The launch gate also requires an independent inventory of experimental
-capabilities: actual default state, configuration prerequisites, UI onboarding,
-API permission checks and explicit opt-in behavior. Any feature that is enabled
-by default must be fixed or called out as an unresolved release blocker; a badge
-or missing provider configuration does not establish that it is disabled.
+### Defaults of Experimental capabilities
 
-### Known default-state gaps to qualify
+A badge does not turn a feature off. These are the actual defaults:
 
-Source inspection at the qualification base (`e70c36a78`) found the following;
-these are not live execution results and do not close the defaults audit:
-
-| Capability | Observed source default | Release gate |
+| Capability | Default | How to change it |
 | --- | --- | --- |
-| Workspace preview gateway | `PreviewGatewaySettings::default()` has `enabled: true` and `auto_upgrade: true`; legacy settings also deserialize enabled | Verify bootstrap behavior and require an explicit opt-in decision/change for the Experimental preview surface |
-| Agent sandbox creation | `AgentSandboxSettings::default()` has `allowed_node_ids: None` (all nodes eligible); the legacy `enabled` field is always true and ignored at runtime | Verify creation permissions and placement controls; the legacy field is not an off switch |
+| Workspace preview gateway | Off on a new install and on an upgrade from a release that never ran it; an install that already ran it keeps its setting | AI runtime settings &rarr; Preview Gateway |
+| Agent sandbox creation | `AgentSandboxSettings::default()` has `allowed_node_ids: None` (all nodes eligible); the legacy `enabled` field is always true and ignored at runtime | Sandbox settings placement controls; the legacy field is not an off switch |
 
-Both definitions are in `crates/temps-config/src/app_settings/mod.rs`. Missing AI
+On a single-admin installation, Temps adopts the Git credential of the account
+that runs it (the GitHub or GitLab CLI login, or a token in its environment) once,
+on first start, and records it in the audit log. Remove that Git provider in the
+console if you do not want it.
+
+The gateway and sandbox settings are defined in
+`crates/temps-config/src/app_settings/mod.rs`. Missing AI
 credentials may prevent an agent run, but do not prove sandbox creation or
 preview infrastructure is disabled. Retest fresh and upgraded settings after any
 default change, preserving explicit operator choices and visible onboarding.
