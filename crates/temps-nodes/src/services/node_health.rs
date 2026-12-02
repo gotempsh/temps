@@ -57,12 +57,13 @@ pub async fn notify_node_recovered(
 
 /// Close the open outage alarms of nodes that are back or were removed.
 ///
-/// Run by [`spawn_node_alarm_recovery`], judging each open alarm against the node as it is
-/// now, so an alarm whose [`notify_node_recovered`] was missed (a restart, a
-/// failed write, an alarm raised before that code existed) does not stay
-/// open for good. Closes at most [`MAX_CLOSED_PER_PASS`], oldest first. Whichever of the two closes an alarm sends its recovery
-/// notification; the other finds it closed. Best-effort: failures are logged and
-/// the next tick retries.
+/// Run by [`spawn_node_alarm_recovery`], judging each open alarm against the
+/// node as it is now, so an alarm whose [`notify_node_recovered`] was missed (a
+/// restart, a failed write, an alarm raised before that code existed) does not
+/// stay open for good. Closes at most [`MAX_CLOSED_PER_PASS`], oldest first.
+/// Whichever of the two closes an alarm sends its recovery notification; the
+/// other finds it closed. Best-effort: failures are logged and the next tick
+/// retries.
 pub async fn close_recovered_node_alarms(
     db: &DatabaseConnection,
     alarm_service: &std::sync::Arc<AlarmService>,
