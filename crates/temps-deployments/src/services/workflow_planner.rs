@@ -3066,46 +3066,53 @@ fn image_ref_release(image_ref: &str) -> Option<String> {
 /// deployment on the control plane uses when no external URL is reachable.
 const CONTROL_PLANE_LOCAL_HOSTS: [&str; 3] = ["host.docker.internal", "localhost", "127.0.0.1"];
 
+/// `value` with its URL host replaced by `private_address` when that host is
+/// exactly one of [`CONTROL_PLANE_LOCAL_HOSTS`]; `None` otherwise. Only the
+/// host changes: scheme, user info (a DSN's key), port, path and query are
+/// kept as written, so `localhost.example.com` or a path that mentions
+/// `localhost` is never touched.
+fn with_private_host(value: &str, private_address: &str) -> Option<String> {
+    let authority_start = value.find("://")? + 3;
+    let authority_len = value[authority_start..]
+        .find(['/', '?', '#'])
+        .unwrap_or(value.len() - authority_start);
+    let authority = &value[authority_start..authority_start + authority_len];
+    let host_start = authority_start + authority.rfind('@').map_or(0, |at| at + 1);
+    let host_and_port = &value[host_start..authority_start + authority_len];
+    let host_len = host_and_port.find(':').unwrap_or(host_and_port.len());
+    let host = &host_and_port[..host_len];
+    if !CONTROL_PLANE_LOCAL_HOSTS
+        .iter()
+        .any(|local| host.eq_ignore_ascii_case(local))
+    {
+        return None;
+    }
+    Some(format!(
+        "{}{}{}",
+        &value[..host_start],
+        private_address,
+        &value[host_start + host_len..]
+    ))
+}
+
 /// Point the control-plane addresses a deployment received at
 /// `private_address` for a replica running on a worker node.
 ///
-/// `TEMPS_API_URL` and the OTLP endpoint derived from it are rewritten when
-/// the API URL names the control plane by a local-only host. The server-side
-/// `SENTRY_DSN` is rewritten when it uses the container-host name, which is
-/// only chosen when no reachable external URL exists. Reachable public URLs
-/// are left as they are.
+/// `TEMPS_API_URL`, the OTLP endpoint derived from it and the server-side
+/// `SENTRY_DSN` are each rewritten when their host is a local-only name for
+/// the control plane (a loopback address, or the container-host name chosen
+/// when no reachable external URL exists). Reachable public URLs, including
+/// ones whose name merely contains a local name, are left as they are.
 fn rewrite_control_plane_addresses_for_worker(
     variables: &mut std::collections::HashMap<String, String>,
     private_address: &str,
 ) {
-    let to_private = |value: &str| {
-        CONTROL_PLANE_LOCAL_HOSTS
-            .iter()
-            .fold(value.to_string(), |value, host| {
-                value.replace(host, private_address)
-            })
-    };
-    let names_local_host = |value: &str| {
-        CONTROL_PLANE_LOCAL_HOSTS
-            .iter()
-            .any(|host| value.contains(host))
-    };
-
-    if let Some(api_url) = variables.get("TEMPS_API_URL").cloned() {
-        if names_local_host(&api_url) {
-            variables.insert("TEMPS_API_URL".to_string(), to_private(&api_url));
-            // The OTLP endpoint is derived from TEMPS_API_URL.
-            if let Some(otel_url) = variables.get("OTEL_EXPORTER_OTLP_ENDPOINT").cloned() {
-                variables.insert(
-                    "OTEL_EXPORTER_OTLP_ENDPOINT".to_string(),
-                    to_private(&otel_url),
-                );
-            }
-        }
-    }
-    if let Some(dsn) = variables.get("SENTRY_DSN").cloned() {
-        if dsn.contains("host.docker.internal") {
-            variables.insert("SENTRY_DSN".to_string(), to_private(&dsn));
+    for key in ["TEMPS_API_URL", "OTEL_EXPORTER_OTLP_ENDPOINT", "SENTRY_DSN"] {
+        if let Some(rewritten) = variables
+            .get(key)
+            .and_then(|value| with_private_host(value, private_address))
+        {
+            variables.insert(key.to_string(), rewritten);
         }
     }
 }
@@ -3161,6 +3168,53 @@ mod tests {
         let before = public.clone();
         rewrite_control_plane_addresses_for_worker(&mut public, "10.0.0.2");
         assert_eq!(public, before);
+    }
+
+    /// Only a host that is exactly a local-only name is rewritten: a public
+    /// name that contains one is not, and a loopback server DSN goes to the
+    /// control plane like the API URL does.
+    #[test]
+    fn worker_rewrites_match_the_whole_host_only() {
+        let mut lookalikes = std::collections::HashMap::from([
+            (
+                "TEMPS_API_URL".to_string(),
+                "https://localhost.example.com/api".to_string(),
+            ),
+            (
+                "OTEL_EXPORTER_OTLP_ENDPOINT".to_string(),
+                "https://host.docker.internal.example.test/api/otel".to_string(),
+            ),
+            (
+                "SENTRY_DSN".to_string(),
+                "https://localhost@errors.example.test/localhost/7".to_string(),
+            ),
+        ]);
+        let before = lookalikes.clone();
+        rewrite_control_plane_addresses_for_worker(&mut lookalikes, "10.0.0.2");
+        assert_eq!(lookalikes, before);
+
+        let mut local = std::collections::HashMap::from([
+            (
+                "TEMPS_API_URL".to_string(),
+                "http://localhost:8080".to_string(),
+            ),
+            (
+                "SENTRY_DSN".to_string(),
+                "http://key@127.0.0.1:8080/7?x=localhost".to_string(),
+            ),
+        ]);
+        rewrite_control_plane_addresses_for_worker(&mut local, "10.0.0.2");
+        assert_eq!(local["TEMPS_API_URL"], "http://10.0.0.2:8080");
+        assert_eq!(
+            local["SENTRY_DSN"],
+            "http://key@10.0.0.2:8080/7?x=localhost"
+        );
+
+        assert_eq!(with_private_host("not a url", "10.0.0.2"), None);
+        assert_eq!(
+            with_private_host("http://LOCALHOST/", "10.0.0.2").as_deref(),
+            Some("http://10.0.0.2/")
+        );
     }
     use chrono::Utc;
     use sea_orm::Set;
