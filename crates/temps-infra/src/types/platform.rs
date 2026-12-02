@@ -7,12 +7,30 @@ use utoipa::ToSchema;
 /// Platform compatibility information
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct PlatformInfo {
+    /// Version of the Temps server answering (e.g., "0.1.0-beta.67"), so a
+    /// client can check "is this server new enough" with any key.
+    pub version: String,
     /// Operating system type (e.g., "linux", "windows", "darwin")
     pub os_type: String,
     /// System architecture (e.g., "x86_64", "aarch64")
     pub architecture: String,
     /// List of supported platforms in "os/arch" format (e.g., ["linux/amd64"])
     pub platforms: Vec<String>,
+}
+
+impl PlatformInfo {
+    /// The compatibility answer for a Docker daemon reporting `os_type` and
+    /// `architecture`, stamped with this server's version.
+    pub fn for_daemon(os_type: String, architecture: String) -> Self {
+        // Construct platform string in the format "os/arch"
+        let platform = format!("{}/{}", os_type.to_lowercase(), architecture.to_lowercase());
+        Self {
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            os_type,
+            architecture,
+            platforms: vec![platform],
+        }
+    }
 }
 
 /// Which capabilities this server process actually provides.

@@ -474,6 +474,24 @@ pub struct CreateProjectRequest {
     pub hosting: temps_entities::types::Hosting,
 }
 
+/// A managed service to create together with a new project and link to it.
+pub struct NewManagedService {
+    /// What to create. Project creation only creates standalone services on
+    /// this server; a cluster starts in the background and cannot be undone
+    /// with the project, so it is created on its own and linked by id.
+    pub request: temps_providers::CreateExternalServiceRequest,
+    /// Variable aliases for the service's link: app name → injected name.
+    pub env_aliases: BTreeMap<String, String>,
+}
+
+/// The managed services a project creation creates, and on whose behalf.
+#[derive(Default)]
+pub struct NewManagedServices {
+    pub services: Vec<NewManagedService>,
+    /// Recorded as each service's creator; `None` for paths with no user.
+    pub created_by_user_id: Option<i32>,
+}
+
 /// `app.example.com (binding 3), www.example.com (binding 4)` -- names both
 /// the hostname a user recognises and the binding id an administrator acts on.
 pub(crate) fn describe_delivery_bindings(hostnames: &[String], binding_ids: &[i32]) -> String {
@@ -542,6 +560,47 @@ pub enum ProjectError {
         project_id: i32,
         service_ids: Vec<i32>,
         reason: String,
+    },
+
+    /// A managed service requested with a new project cannot be created as
+    /// asked. Checked before anything is created.
+    #[error("Managed service '{service_name}' for project '{project_name}' is invalid: {reason}")]
+    ManagedServiceInvalid {
+        project_name: String,
+        service_name: String,
+        reason: String,
+    },
+
+    /// Another managed service already has the name a new project asked for.
+    #[error(
+        "Managed service '{service_name}' for project '{project_name}' cannot be created: service {existing_service_id} already has that name"
+    )]
+    ManagedServiceNameTaken {
+        project_name: String,
+        service_name: String,
+        existing_service_id: i32,
+    },
+
+    /// Creating a managed service for a new project failed. The project and
+    /// every service created for it were removed.
+    #[error(
+        "Failed to create managed service '{service_name}' for project {project_id}: {reason}"
+    )]
+    ManagedServiceCreationFailed {
+        project_id: i32,
+        service_name: String,
+        reason: String,
+    },
+
+    /// Project creation failed and undoing what it had created failed too:
+    /// `leftovers` names what is still there, for the operator to remove.
+    #[error(
+        "Creating project {project_id} failed ({cause}), and cleaning up after it also failed: {leftovers}"
+    )]
+    CreationRollbackIncomplete {
+        project_id: i32,
+        cause: Box<ProjectError>,
+        leftovers: String,
     },
 
     /// A project update does not change its storage links, so it cannot
@@ -624,6 +683,24 @@ pub enum ProjectError {
         project_id: i32,
         /// `table.constraint` of each foreign key still in place.
         foreign_keys: Vec<String>,
+    },
+
+    /// The final delete of a fenced project kept meeting a deadlock or a
+    /// serialization failure with concurrent work on the same project. Every
+    /// attempt of that final transaction rolled back, so the project's rows
+    /// are all still there; its workloads and archives were already torn
+    /// down before it. The project stays marked deleted, which every read
+    /// answers as gone, and a later delete finishes it.
+    #[error(
+        "Project {project_id} could not be deleted: concurrent work on it conflicted with the \
+         final delete {attempts} time(s) in a row ({source}). Its rows were not removed, but its \
+         containers and archives may already be; it stays marked deleted and is answered as not \
+         found, and deleting it again will finish the delete"
+    )]
+    DeleteContended {
+        project_id: i32,
+        attempts: u32,
+        source: sea_orm::DbErr,
     },
 
     #[error("Other error: {0}")]

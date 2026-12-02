@@ -816,17 +816,15 @@ const client = new TempsClient({
 });
 ```
 
-**Environment Variables:**
-```bash
-TEMPS_API_URL=https://your-temps-instance.com
-TEMPS_API_KEY=your-api-key
-# or
-TEMPS_TOKEN=your-deployment-token
-```
+**From environment variables:** `TempsClient` does not read the environment
+itself; pass the values in. A deployment receives `TEMPS_API_URL` and
+`TEMPS_API_TOKEN`:
 
 ```typescript
-// Automatically uses environment variables
-const client = new TempsClient();
+const client = new TempsClient({
+  baseUrl: process.env.TEMPS_API_URL!,
+  apiKey: process.env.TEMPS_API_TOKEN,
+});
 ```
 
 ---
@@ -1134,7 +1132,7 @@ TEMPS_API_URL=https://your-temps-instance.com
 # Authentication (choose one)
 TEMPS_API_KEY=your-api-key
 # or
-TEMPS_TOKEN=your-deployment-token
+TEMPS_API_TOKEN=your-deployment-token
 
 # Optional (for API keys)
 TEMPS_PROJECT_ID=1

@@ -400,8 +400,14 @@ Use `bunx @temps-sdk/cli configure show` to view current configuration.
 | Variable           | Description                               |
 | ------------------ | ----------------------------------------- |
 | `TEMPS_API_URL`    | Your Temps API URL                        |
-| `TEMPS_TOKEN`      | Your API key or deployment token          |
+| `TEMPS_API_TOKEN`  | Your API key or deployment token (set for you in a deployment; the older `TEMPS_TOKEN` is still read) |
 | `TEMPS_PROJECT_ID` | Project ID (optional, can be set in code) |
+
+When both token variables are set, the KV and Blob SDKs use `TEMPS_API_TOKEN`
+(the one a deployment receives) and the `temps` CLI uses `TEMPS_TOKEN`. A
+deployment that set its own `TEMPS_TOKEN` and relied on the SDKs reading it
+now gets the injected `TEMPS_API_TOKEN` instead; pass `token` to the client
+to choose one explicitly.
 
 ### React Analytics SDK
 
@@ -415,7 +421,7 @@ Use `bunx @temps-sdk/cli configure show` to view current configuration.
 ```bash
 # Node.js SDK
 export TEMPS_API_URL=https://app.temps.davidviejo.dev
-export TEMPS_TOKEN=your-token-here
+export TEMPS_API_TOKEN=your-token-here
 
 # Next.js with React Analytics
 export NEXT_PUBLIC_TEMPS_API_URL=https://app.temps.davidviejo.dev

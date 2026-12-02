@@ -1457,19 +1457,69 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
 
     /// The address deployed containers are given to call Temps
     /// (`TEMPS_API_URL`), with whether it can work from inside a container
-    /// at all: an unset external URL or a name for "this machine" cannot.
+    /// at all.
     pub async fn workload_api_address(
         &self,
     ) -> Result<temps_core::workload_api_address::WorkloadApiAddress, ConfigServiceError> {
         let settings = self.get_settings().await?;
-        let configured = settings
-            .external_url
-            .as_deref()
-            .is_some_and(|url| !url.trim().is_empty());
-        let base = settings
-            .external_url
-            .unwrap_or_else(|| "http://localho.st".to_string());
+        let (base, configured) =
+            self.container_reachable_base(&settings, settings.external_url.as_deref());
         Ok(temps_core::workload_api_address::WorkloadApiAddress::from_base_url(&base, configured))
+    }
+
+    /// Base URL a deployed container calls Temps on: `TEMPS_API_URL` (with
+    /// `/api`) and its telemetry endpoint. No trailing slash.
+    ///
+    /// The external URL when containers can reach it. When it is unset, or
+    /// names the machine itself (`localhost`, a `localho.st` name), it would
+    /// point a container at itself, so the internal URL is used instead
+    /// ([`Self::resolve_internal_url`]: the `internal_url` setting, else
+    /// `host.docker.internal` on the proxy port).
+    pub async fn workload_api_base_url(&self) -> Result<String, ConfigServiceError> {
+        let settings = self.get_settings().await?;
+        Ok(self
+            .container_reachable_base(&settings, settings.external_url.as_deref())
+            .0)
+    }
+
+    /// Base URL of the error-reporting DSN a deployed container's own server
+    /// code reports to (`SENTRY_DSN`): the public ingress URL when containers
+    /// can reach it, the internal URL when it is unset or names the machine
+    /// itself. Browser bundles keep the public ingress URL
+    /// ([`Self::get_public_ingress_url`]): a browser runs outside the
+    /// container.
+    pub async fn workload_error_reporting_base_url(&self) -> Result<String, ConfigServiceError> {
+        let settings = self.get_settings().await?;
+        let configured = settings.configured_public_ingress_url();
+        Ok(self
+            .container_reachable_base(&settings, configured.as_deref())
+            .0)
+    }
+
+    /// `configured_url` when a container can reach it, else the internal URL.
+    /// Also says whether the returned URL was set by an operator (the
+    /// internal URL always counts as set: it has a working default).
+    fn container_reachable_base(
+        &self,
+        settings: &AppSettings,
+        configured_url: Option<&str>,
+    ) -> (String, bool) {
+        use temps_core::workload_api_address::{WorkloadApiAddress, WorkloadApiAddressProblem};
+
+        let configured_url = configured_url
+            .map(|url| url.trim().trim_end_matches('/'))
+            .filter(|url| !url.is_empty());
+        let base = configured_url.unwrap_or("http://localho.st");
+        let address = WorkloadApiAddress::from_base_url(base, configured_url.is_some());
+        match address.problem {
+            Some(WorkloadApiAddressProblem::NotConfigured)
+            | Some(WorkloadApiAddressProblem::PointsAtItself) => {
+                (settings.resolve_internal_url(self.proxy_port()), true)
+            }
+            Some(WorkloadApiAddressProblem::Invalid) | None => {
+                (base.to_string(), configured_url.is_some())
+            }
+        }
     }
 
     /// Base URL handed to third parties that call back into Temps (ADR-051):
@@ -7579,33 +7629,79 @@ mod tests {
     async fn workload_api_address_says_whether_containers_can_use_the_external_url() {
         use temps_core::workload_api_address::WorkloadApiAddressProblem;
 
+        // An unset external URL, or one naming the machine itself, would
+        // point a container at itself: containers get the internal URL.
+        let internal = "http://host.docker.internal:3000".to_string();
         let cases = [
-            (
-                None,
-                "http://localho.st/api",
-                Some(WorkloadApiAddressProblem::NotConfigured),
-            ),
+            (None, format!("{internal}/api"), None),
             (
                 Some("http://localhost:3000"),
-                "http://localhost:3000/api",
-                Some(WorkloadApiAddressProblem::PointsAtItself),
+                format!("{internal}/api"),
+                None,
+            ),
+            (
+                Some("http://app.localho.st:8080"),
+                format!("{internal}/api"),
+                None,
             ),
             (
                 Some("https://console.example.com/"),
-                "https://console.example.com/api",
+                "https://console.example.com/api".to_string(),
                 None,
+            ),
+            (
+                Some("not a url"),
+                "not a url/api".to_string(),
+                Some(WorkloadApiAddressProblem::Invalid),
             ),
         ];
         for (external, api_url, problem) in cases {
             let db = MockDatabase::new(DatabaseBackend::Postgres)
                 .append_query_results(vec![vec![settings_row_with_urls(external, None)]])
+                .append_query_results(vec![vec![settings_row_with_urls(external, None)]])
                 .into_connection();
             let svc = ConfigService::new(test_config(), Arc::new(db));
 
             let address = svc.workload_api_address().await.expect("address");
-
-            assert_eq!(address.api_url, api_url);
+            assert_eq!(address.api_url, api_url, "external URL {external:?}");
             assert_eq!(address.problem, problem, "external URL {external:?}");
+
+            let base = svc.workload_api_base_url().await.expect("base");
+            assert_eq!(format!("{base}/api"), api_url, "external URL {external:?}");
+        }
+    }
+
+    /// The server-side error-reporting DSN follows the public ingress URL,
+    /// and falls back to the internal URL only when that would point a
+    /// container at itself.
+    #[tokio::test]
+    async fn workload_error_reporting_base_url_replaces_only_unreachable_addresses() {
+        let internal = "http://host.docker.internal:3000".to_string();
+        let cases = [
+            (None, None, internal.clone()),
+            (Some("http://localho.st"), None, internal.clone()),
+            (
+                Some("http://localho.st"),
+                Some("https://hooks.example.com"),
+                "https://hooks.example.com".to_string(),
+            ),
+            (
+                Some("https://console.example.com"),
+                None,
+                "https://console.example.com".to_string(),
+            ),
+        ];
+        for (external, ingress, expected) in cases {
+            let db = MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results(vec![vec![settings_row_with_urls(external, ingress)]])
+                .into_connection();
+            let svc = ConfigService::new(test_config(), Arc::new(db));
+
+            assert_eq!(
+                svc.workload_error_reporting_base_url().await.expect("base"),
+                expected,
+                "external {external:?}, ingress {ingress:?}"
+            );
         }
     }
 

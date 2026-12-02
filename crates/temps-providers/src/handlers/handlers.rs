@@ -1679,70 +1679,178 @@ async fn migrate_s3_service(
     Ok((StatusCode::OK, Json(report)))
 }
 
+/// Query of `DELETE /external-services/{id}`.
+#[derive(Debug, Default, serde::Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct DeleteServiceQuery {
+    /// Also unlink the service from every project it is linked to, in the
+    /// same transaction. Needs `external_services:write` on each of those
+    /// projects (what unlinking one requires). Without it a linked service
+    /// is refused with 400.
+    #[serde(default)]
+    pub unlink: bool,
+}
+
 /// Delete external service
+///
+/// A linked service is refused unless `unlink=true`, which removes its
+/// project links in the same transaction as the service and needs
+/// `external_services:write` on every linked project.
 #[utoipa::path(
     delete,
     path = "/external-services/{id}",
     tag = "External Services",
     responses(
         (status = 204, description = "Service deleted successfully"),
-        (status = 400, description = "Cannot delete: service is still linked to projects"),
+        (status = 400, description = "Cannot delete: service is still linked to projects (pass unlink=true)"),
+        (status = 401, description = "Authentication required"),
+        (status = 403, description = "Insufficient permission to delete this service, or to unlink it from a linked project"),
         (status = 409, description = "An active restore uses this service, or duplicate service names prevent safe resource control"),
         (status = 404, description = "Service not found"),
         (status = 500, description = "Internal server error")
     ),
     params(
-        ("id" = i32, Path, description = "External service ID")
+        ("id" = i32, Path, description = "External service ID"),
+        DeleteServiceQuery
     )
 )]
 async fn delete_service(
     State(app_state): State<Arc<AppState>>,
     Path(id): Path<i32>,
+    Query(query): Query<DeleteServiceQuery>,
     RequireAuth(auth): RequireAuth,
     Extension(metadata): Extension<RequestMetadata>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, ExternalServicesDelete);
     super::metrics_handlers::assert_service_owned_by_caller(id, &auth, &app_state).await?;
-    match app_state
+
+    // Unlinking a project as part of the delete is authorized exactly like
+    // `DELETE /external-services/{id}/projects/{project_id}`, for every
+    // linked project: access to one of them is not enough.
+    let unlinked_projects = if query.unlink {
+        let project_ids = app_state
+            .external_service_manager
+            .linked_project_ids(id)
+            .await
+            .map_err(|e| {
+                external_service_problem(
+                    &e,
+                    format!("Failed to list the projects of service {}: {}", id, e),
+                )
+            })?;
+        for project_id in &project_ids {
+            let project_id = *project_id;
+            project_permission_guard!(
+                auth,
+                ExternalServicesWrite,
+                project_id,
+                app_state.project_access_checker
+            );
+            project_scope_guard!(auth, project_id);
+        }
+        project_ids
+    } else {
+        Vec::new()
+    };
+
+    let service_details = app_state
         .external_service_manager
         .get_service_details(id)
         .await
-    {
-        Ok(service_details) => {
-            match app_state.external_service_manager.delete_service(id).await {
-                Ok(_) => {
-                    // Create audit log with metadata
-                    let audit = ExternalServiceDeletedAudit {
-                        context: AuditContext {
-                            user_id: auth.user_id(),
-                            ip_address: Some(metadata.ip_address.clone()),
-                            user_agent: metadata.user_agent.clone(),
-                        },
-                        service_id: id,
-                        name: service_details.service.name,
-                        service_type: service_details.service.service_type.to_string(),
-                    };
-
-                    if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
-                        error!("Failed to create audit log: {}", e);
-                    }
-
-                    Ok(StatusCode::NO_CONTENT)
-                }
-                Err(e @ crate::services::ExternalServiceError::ServiceHasLinkedProjects { .. }) => {
-                    Err(bad_request().detail(e.to_string()).build())
-                }
-                Err(e) => Err(external_service_problem(
-                    &e,
-                    format!("Failed to delete service: {}", e),
-                )),
-            }
+        .map_err(|e| {
+            external_service_problem(&e, format!("Failed to get service details: {}", e))
+        })?;
+    let deleted = if query.unlink {
+        app_state
+            .external_service_manager
+            .delete_service_and_links(id, &unlinked_projects)
+            .await
+    } else {
+        app_state.external_service_manager.delete_service(id).await
+    };
+    match deleted {
+        Ok(()) => {}
+        Err(e @ crate::services::ExternalServiceError::ServiceHasLinkedProjects { .. }) => {
+            let hint = if query.unlink {
+                ""
+            } else {
+                "; pass unlink=true to unlink it from them in the same call"
+            };
+            return Err(bad_request().detail(format!("{e}{hint}")).build());
         }
-        Err(e) => Err(external_service_problem(
-            &e,
-            format!("Failed to get service details: {}", e),
-        )),
+        Err(e) => {
+            return Err(external_service_problem(
+                &e,
+                format!("Failed to delete service: {}", e),
+            ))
+        }
     }
+
+    let context = AuditContext {
+        user_id: auth.user_id(),
+        ip_address: Some(metadata.ip_address.clone()),
+        user_agent: metadata.user_agent.clone(),
+    };
+    for project_id in &unlinked_projects {
+        let audit = ExternalServiceProjectUnlinkedAudit {
+            context: context.clone(),
+            service_id: id,
+            service_name: service_details.service.name.clone(),
+            project_id: *project_id,
+        };
+        if let Err(error) = app_state.audit_service.create_audit_log(&audit).await {
+            error!(service_id = id, project_id, error = %error, "failed to audit service unlink");
+        }
+    }
+    let audit = ExternalServiceDeletedAudit {
+        context,
+        service_id: id,
+        name: service_details.service.name,
+        service_type: service_details.service.service_type.to_string(),
+    };
+    if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
+        error!("Failed to create audit log: {}", e);
+    }
+
+    // As after an unlink: the projects' application networks lose the service.
+    // Every project is reconciled even when an earlier one fails: the service
+    // and its links are already gone, so a retried delete answers 404 and
+    // could never reach the projects skipped here.
+    reconcile_unlinked_projects(
+        app_state.application_network_reconciler.as_ref(),
+        id,
+        &unlinked_projects,
+    )
+    .await?;
+
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Reconcile the application network of every project service `service_id`
+/// was unlinked from, attempting each one. Each project fails closed on its
+/// own (its workspaces are stopped when revocation cannot be confirmed); the
+/// error names every project whose reconciliation failed.
+async fn reconcile_unlinked_projects(
+    reconciler: Option<&Arc<dyn temps_core::ApplicationDataNetworkReconciler>>,
+    service_id: i32,
+    unlinked_projects: &[i32],
+) -> Result<(), Problem> {
+    let mut failures = Vec::new();
+    for project_id in unlinked_projects {
+        if let Err(error) = reconcile_application_network(reconciler, *project_id).await {
+            failures.push(format!("project {project_id}: {error}"));
+        }
+    }
+    if failures.is_empty() {
+        return Ok(());
+    }
+    Err(internal_server_error()
+        .detail(format!(
+            "Service {service_id} was deleted and unlinked from projects {unlinked_projects:?}, but network revocation could not be confirmed for {}, so their application workspaces were stopped: {}",
+            if failures.len() == 1 { "one project" } else { "several projects" },
+            failures.join("; ")
+        ))
+        .build())
 }
 
 /// Check service health
@@ -4314,6 +4422,34 @@ mod tests {
         }
     }
 
+    /// A delete that unlinked several projects reconciles every one of them,
+    /// even when an earlier one fails: the service is already gone, so a
+    /// retried delete could never reach a project skipped here.
+    #[tokio::test]
+    async fn a_failed_reconciliation_still_reconciles_every_other_unlinked_project() {
+        let recorder = Arc::new(RecordingNetworkReconciler {
+            project_ids: Mutex::new(Vec::new()),
+            fail: true,
+        });
+        let reconciler: Arc<dyn temps_core::ApplicationDataNetworkReconciler> = recorder.clone();
+
+        let problem = super::reconcile_unlinked_projects(Some(&reconciler), 7, &[99, 100])
+            .await
+            .expect_err("a failed reconciliation is reported");
+
+        assert_eq!(
+            *recorder.project_ids.lock().unwrap(),
+            vec![99, 100],
+            "the second project is reconciled after the first failed"
+        );
+        assert_eq!(problem.status_code, StatusCode::INTERNAL_SERVER_ERROR);
+        let detail = problem.body["detail"].as_str().unwrap_or_default();
+        assert!(
+            detail.contains("project 99") && detail.contains("project 100"),
+            "{detail}"
+        );
+    }
+
     #[tokio::test]
     async fn service_topology_change_reconciles_application_data_network() {
         let recorder = Arc::new(RecordingNetworkReconciler {
@@ -5670,6 +5806,7 @@ mod tests {
         let result = delete_service(
             State(state),
             Path(17),
+            Query(DeleteServiceQuery::default()),
             admin(),
             Extension(test_request_metadata()),
         )
@@ -5684,7 +5821,163 @@ mod tests {
         );
         let detail = problem.body.get("detail").and_then(|v| v.as_str());
         assert!(
-            detail.is_some_and(|detail| detail.contains("17")),
+            detail.is_some_and(|detail| detail.contains("17") && detail.contains("unlink=true")),
+            "{problem:?}"
+        );
+    }
+
+    /// A custom key holding exactly what deleting and unlinking need.
+    fn service_deleter_key() -> temps_auth::AuthContext {
+        let user = match test_auth_context_with_role(temps_auth::Role::User).user {
+            Some(user) => user,
+            None => panic!("session context has a user"),
+        };
+        temps_auth::AuthContext::new_api_key(
+            user,
+            None,
+            Some(vec![
+                temps_auth::Permission::ExternalServicesRead,
+                temps_auth::Permission::ExternalServicesWrite,
+                temps_auth::Permission::ExternalServicesDelete,
+            ]),
+            "service-deleter".to_string(),
+            31,
+        )
+    }
+
+    /// The service of `preview_service`, linked to projects 99 and 100.
+    fn service_linked_to_two_projects() -> (
+        Arc<temps_core::EncryptionService>,
+        external_services::Model,
+        Vec<project_services::Model>,
+    ) {
+        let encryption_service = Arc::new(temps_core::EncryptionService::new_from_password(
+            "delete-unlink-service-test",
+        ));
+        let (service, link) = preview_service(&encryption_service);
+        let mut other = link.clone();
+        other.id = 2;
+        other.project_id = 100;
+        (encryption_service, service, vec![link, other])
+    }
+
+    async fn delete_with_unlink(
+        state: Arc<AppState>,
+        auth: temps_auth::AuthContext,
+    ) -> Result<axum::response::Response, Problem> {
+        delete_service(
+            State(state),
+            Path(17),
+            Query(DeleteServiceQuery { unlink: true }),
+            RequireAuth(auth),
+            Extension(test_request_metadata()),
+        )
+        .await
+        .map(IntoResponse::into_response)
+    }
+
+    /// Every statement the refused call sent: none may delete or unlink.
+    fn assert_nothing_deleted(db: Arc<sea_orm::DatabaseConnection>) {
+        let Ok(db) = Arc::try_unwrap(db) else {
+            panic!("the handler state still holds the mock database");
+        };
+        let statements = format!("{:?}", db.into_transaction_log());
+        assert!(
+            !statements.to_ascii_uppercase().contains("DELETE"),
+            "a refused delete must not unlink or delete anything: {statements}"
+        );
+    }
+
+    /// Before: deleting needed zero links, so a linked service could only be
+    /// removed in two steps, the second reachable only by its creator or an
+    /// administrator. After: `unlink=true` does both, but only for a caller
+    /// allowed to unlink every linked project. Access to one is not enough,
+    /// and nothing is deleted or audited when refused.
+    #[tokio::test]
+    async fn delete_with_unlink_needs_write_on_every_linked_project() {
+        let (encryption_service, service, links) = service_linked_to_two_projects();
+        let db = MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+            // The ownership guard: the service and its links.
+            .append_query_results([vec![service]])
+            .append_query_results([links.clone()])
+            // The projects the delete would unlink.
+            .append_query_results([links])
+            .into_connection();
+        let db = Arc::new(db);
+        let state = preview_state(db.clone(), encryption_service, vec![99]);
+
+        let Err(problem) = delete_with_unlink(state, service_deleter_key()).await else {
+            panic!("a key without access to project 100 must not unlink it");
+        };
+        assert_eq!(
+            problem.status_code,
+            axum::http::StatusCode::FORBIDDEN,
+            "{problem:?}"
+        );
+        assert_nothing_deleted(db);
+    }
+
+    /// A key scoped to one project cannot unlink a service from another one,
+    /// even when its user could.
+    #[tokio::test]
+    async fn delete_with_unlink_refuses_a_key_scoped_to_one_of_the_projects() {
+        let (encryption_service, service, links) = service_linked_to_two_projects();
+        let db = MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+            // A scoped key's guard checks the link to its own project.
+            .append_query_results([vec![links[0].clone()]])
+            .append_query_results([links])
+            .append_query_results([vec![service]])
+            .into_connection();
+        let db = Arc::new(db);
+        let state = preview_state(db.clone(), encryption_service, vec![99, 100]);
+        let key = service_deleter_key().with_api_key_scope(Some(temps_auth::ApiKeyScope {
+            project_id: 99,
+            environment_id: None,
+        }));
+
+        let Err(problem) = delete_with_unlink(state, key).await else {
+            panic!("a key scoped to project 99 must not unlink project 100");
+        };
+        assert_eq!(
+            problem.status_code,
+            axum::http::StatusCode::FORBIDDEN,
+            "{problem:?}"
+        );
+        assert!(
+            problem
+                .body
+                .get("type")
+                .and_then(|v| v.as_str())
+                .is_some_and(|t| t.ends_with("cross-project-access-denied")),
+            "{problem:?}"
+        );
+        assert_nothing_deleted(db);
+    }
+
+    /// A key without `external_services:delete` is refused before anything
+    /// is read, with or without `unlink`.
+    #[tokio::test]
+    async fn delete_service_refuses_a_key_without_external_services_delete() {
+        let (encryption_service, _, _) = service_linked_to_two_projects();
+        let db = MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection();
+        let state = preview_state(Arc::new(db), encryption_service, vec![99, 100]);
+        let user = match test_auth_context_with_role(temps_auth::Role::User).user {
+            Some(user) => user,
+            None => panic!("session context has a user"),
+        };
+        let key = temps_auth::AuthContext::new_api_key(
+            user,
+            None,
+            Some(vec![temps_auth::Permission::ExternalServicesWrite]),
+            "no-delete".to_string(),
+            32,
+        );
+        let Err(problem) = delete_with_unlink(state, key).await else {
+            panic!("deleting needs external_services:delete");
+        };
+        assert_eq!(
+            problem.status_code,
+            axum::http::StatusCode::FORBIDDEN,
             "{problem:?}"
         );
     }

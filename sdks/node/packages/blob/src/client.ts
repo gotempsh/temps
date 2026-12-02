@@ -24,7 +24,8 @@ export class BlobClient {
 
   constructor(config: BlobClientConfig = {}) {
     const apiUrl = config.apiUrl || process.env.TEMPS_API_URL;
-    const token = config.token || process.env.TEMPS_TOKEN;
+    // A deployment is given TEMPS_API_TOKEN; TEMPS_TOKEN is the older name, still read.
+    const token = config.token || process.env.TEMPS_API_TOKEN || process.env.TEMPS_TOKEN;
     const projectId = config.projectId ?? (process.env.TEMPS_PROJECT_ID ? parseInt(process.env.TEMPS_PROJECT_ID, 10) : undefined);
 
     if (!apiUrl) {

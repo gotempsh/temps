@@ -14,7 +14,7 @@ use axum::{
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use temps_authz::{permission_guard, RequireAuth};
+use temps_authz::{permission_guard, project_access_guard, project_scope_guard, RequireAuth, Role};
 use temps_core::{
     error_builder::{bad_request, conflict, forbidden, internal_server_error, not_found},
     problemdetails::Problem,
@@ -98,10 +98,10 @@ pub fn routes() -> Router<Arc<AppState>> {
         ("Idempotency-Key" = Option<String>, Header, description = "Required for deployment-token requests. Reusing a key with the same payload returns the original delivery; reusing it with a different payload returns 409.")
     ),
     responses(
-        (status = 201, description = "Email sent successfully", body = SendEmailResponseBody),
+        (status = 201, description = "Email sent, or captured without delivery (`status` says which; with no email provider configured every email is captured)", body = SendEmailResponseBody),
         (status = 400, description = "Invalid request or domain not verified"),
         (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Insufficient permissions"),
+        (status = 403, description = "Insufficient permissions, or a deployment token sending from a domain not granted to its project while an email provider is configured"),
         (status = 409, description = "Idempotency key was already used with a different payload"),
         (status = 500, description = "Internal server error")
     ),
@@ -309,14 +309,23 @@ pub async fn list_emails(
     Query(query): Query<ListEmailsQuery>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, EmailsRead);
+    // A credential bound to one project lists only that project's emails,
+    // and asking for a project the caller cannot access is refused.
+    if let Some(project_id) = query.project_id {
+        project_scope_guard!(auth, project_id);
+        project_access_guard!(auth, project_id, state.project_access_checker);
+    }
+    let project_id = auth.project_id().or(query.project_id);
+    let hidden_project_ids = hidden_email_project_ids(&state, &auth).await?;
 
     let options = ListEmailsOptions {
         domain_id: query.domain_id,
-        project_id: query.project_id,
+        project_id,
         status: query.status,
         from_address: query.from_address,
         page: query.page,
         page_size: query.page_size,
+        hidden_project_ids,
     };
 
     let (emails, total) = state.email_service.list(options).await.map_err(|e| {
@@ -399,6 +408,20 @@ pub async fn get_email(
         error!("Failed to get email: {}", e);
         not_found().detail("Email not found").build()
     })?;
+    // Another project's email reads as missing, so its existence is not
+    // revealed either.
+    let hidden_project_ids = hidden_email_project_ids(&state, &auth).await?;
+    let visible = match email.project_id {
+        Some(project_id) => {
+            auth.is_scoped_to_project(project_id) && !hidden_project_ids.contains(&project_id)
+        }
+        None => auth.project_id().is_none(),
+    };
+    if !visible {
+        return Err(not_found()
+            .detail(format!("Email {email_id} not found"))
+            .build());
+    }
 
     let response = EmailResponse {
         id: email.id.to_string(),
@@ -430,6 +453,37 @@ pub async fn get_email(
     };
 
     Ok(Json(response))
+}
+
+/// Projects whose emails this caller may not read: those the project access
+/// checker hides from a user who is not an instance or platform
+/// administrator. Fails closed when the check cannot be completed.
+async fn hidden_email_project_ids(
+    state: &AppState,
+    auth: &temps_authz::AuthContext,
+) -> Result<Vec<i32>, Problem> {
+    if auth.is_admin() || auth.has_role(&Role::PlatformAdmin) {
+        return Ok(Vec::new());
+    }
+    let (Some(checker), Some(user_id)) =
+        (state.project_access_checker.as_ref(), auth.user_id_opt())
+    else {
+        return Ok(Vec::new());
+    };
+    let hidden = checker.hidden_project_ids(user_id).await.map_err(|error| {
+        error!(
+            user_id,
+            error = %error,
+            "Project visibility check failed while reading emails"
+        );
+        internal_server_error()
+            .title("Project Access Check Failed")
+            .detail(format!(
+                "Could not verify which projects' emails user {user_id} may read"
+            ))
+            .build()
+    })?;
+    Ok(hidden.unwrap_or_default())
 }
 
 /// Resend a captured email
@@ -604,7 +658,7 @@ fn parse_json_map(value: serde_json::Value) -> Option<std::collections::HashMap<
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     #[test]
@@ -645,7 +699,7 @@ mod tests {
     use sea_orm::{
         ActiveModelTrait, ActiveValue::Set, ConnectionTrait, DatabaseBackend, Statement,
     };
-    use temps_authz::{AuthContext, Role};
+    use temps_authz::AuthContext;
     use temps_core::{AuditLogger, AuditOperation, RequestMetadata};
     use temps_entities::{deployment_tokens::DeploymentTokenPermission, email_domains, users};
     use temps_test_utils::TestDatabase;
@@ -715,7 +769,7 @@ mod tests {
         Arc::new(temps_core::EncryptionService::new(key).unwrap())
     }
 
-    fn test_request_metadata() -> RequestMetadata {
+    pub(in crate::handlers) fn test_request_metadata() -> RequestMetadata {
         RequestMetadata {
             ip_address: "127.0.0.1".to_string(),
             user_agent: "test-agent".to_string(),
@@ -729,7 +783,7 @@ mod tests {
         }
     }
 
-    fn test_user() -> users::Model {
+    pub(in crate::handlers) fn test_user() -> users::Model {
         users::Model {
             id: 1,
             name: "Test User".to_string(),
@@ -754,6 +808,13 @@ mod tests {
 
     async fn setup_test_env_with_audit(
         audit_service: Arc<dyn AuditLogger>,
+    ) -> Option<(TestDatabase, Arc<AppState>)> {
+        setup_test_env_with(audit_service, None).await
+    }
+
+    async fn setup_test_env_with(
+        audit_service: Arc<dyn AuditLogger>,
+        project_access_checker: Option<Arc<dyn temps_core::ProjectAccessChecker>>,
     ) -> Option<(TestDatabase, Arc<AppState>)> {
         let db = match TestDatabase::with_migrations().await {
             Ok(db) => db,
@@ -832,7 +893,7 @@ mod tests {
             validation_service,
             tracking_service,
             audit_service,
-            project_access_checker: None,
+            project_access_checker,
             dns_provider_service: None,
             telemetry: Arc::new(temps_core::telemetry::NoopTelemetryReporter),
             tracking_setup_service,
@@ -842,7 +903,7 @@ mod tests {
         Some((db, app_state))
     }
 
-    async fn setup_test_env() -> Option<(TestDatabase, Arc<AppState>)> {
+    pub(in crate::handlers) async fn setup_test_env() -> Option<(TestDatabase, Arc<AppState>)> {
         setup_test_env_with_audit(Arc::new(MockAuditLogger)).await
     }
 
@@ -889,7 +950,9 @@ mod tests {
         domain.insert(db.as_ref()).await.unwrap()
     }
 
-    async fn create_test_project(db: &Arc<sea_orm::DatabaseConnection>) -> i32 {
+    pub(in crate::handlers) async fn create_test_project(
+        db: &Arc<sea_orm::DatabaseConnection>,
+    ) -> i32 {
         let slug = format!("email-handler-test-{}", uuid::Uuid::new_v4());
         let row = db
             .query_one(Statement::from_string(
@@ -933,12 +996,19 @@ mod tests {
     /// Build the `/emails` route with a regular session auth context, for
     /// comparison against the deployment-token path.
     fn build_session_app(state: Arc<AppState>) -> Router {
+        build_session_app_as(state, Role::Admin)
+    }
+
+    fn build_session_app_as(state: Arc<AppState>, role: Role) -> Router {
         let auth_middleware = middleware::from_fn(
-            |mut req: Request<Body>, next: axum::middleware::Next| async move {
-                let auth_context = AuthContext::new_session(test_user(), Role::Admin);
-                req.extensions_mut().insert(auth_context);
-                req.extensions_mut().insert(test_request_metadata());
-                next.run(req).await
+            move |mut req: Request<Body>, next: axum::middleware::Next| {
+                let role = role.clone();
+                async move {
+                    let auth_context = AuthContext::new_session(test_user(), role);
+                    req.extensions_mut().insert(auth_context);
+                    req.extensions_mut().insert(test_request_metadata());
+                    next.run(req).await
+                }
             },
         );
 
@@ -1128,5 +1198,139 @@ mod tests {
             .unwrap();
 
         assert_eq!(response.status(), StatusCode::CREATED);
+    }
+
+    /// Hides one project from every user it is asked about.
+    struct HidesProject(i32);
+
+    #[async_trait::async_trait]
+    impl temps_core::ProjectAccessChecker for HidesProject {
+        async fn user_can_access_project(
+            &self,
+            _user_id: i32,
+            project_id: i32,
+        ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+            Ok(project_id != self.0)
+        }
+
+        async fn hidden_project_ids(
+            &self,
+            _user_id: i32,
+        ) -> Result<Option<Vec<i32>>, Box<dyn std::error::Error + Send + Sync>> {
+            Ok(Some(vec![self.0]))
+        }
+    }
+
+    fn get(uri: &str) -> Request<Body> {
+        Request::builder().uri(uri).body(Body::empty()).unwrap()
+    }
+
+    async fn json_body(response: axum::response::Response) -> serde_json::Value {
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    /// With no email provider configured, a deployment's send is captured,
+    /// with no sender domain or grant to set up, and the project's emails are
+    /// readable through `GET /emails`. The deployment token itself cannot read
+    /// the email history.
+    #[tokio::test]
+    async fn without_a_provider_a_deployment_send_is_captured_and_listed() {
+        let Some((db, state)) = setup_test_env().await else {
+            return;
+        };
+        let project_id = create_test_project(&db.db).await;
+
+        let response = build_deployment_token_app(state.clone(), project_id)
+            .oneshot(send_request("not-set-up.example.com", Some("capture-1")))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let sent = json_body(response).await;
+        assert_eq!(sent["status"], "captured");
+
+        let listed = build_session_app(state.clone())
+            .oneshot(get(&format!("/emails?project_id={project_id}")))
+            .await
+            .unwrap();
+        assert_eq!(listed.status(), StatusCode::OK);
+        let listed = json_body(listed).await;
+        assert_eq!(listed["total"], 1);
+        assert_eq!(listed["data"][0]["id"], sent["id"]);
+        assert_eq!(listed["data"][0]["project_id"], project_id);
+        assert_eq!(listed["data"][0]["status"], "captured");
+        assert!(listed["data"][0]["error_message"]
+            .as_str()
+            .is_some_and(|message| message.contains("No email provider is configured")));
+
+        let token_read = build_deployment_token_app(state, project_id)
+            .oneshot(get("/emails"))
+            .await
+            .unwrap();
+        assert_eq!(token_read.status(), StatusCode::FORBIDDEN);
+    }
+
+    /// One project's captured email is invisible to a user who cannot see
+    /// that project: missing from an unfiltered list, a 403 when asked for by
+    /// project and a 404 by ID. The other project's email stays readable.
+    #[tokio::test]
+    async fn a_user_cannot_read_the_emails_of_a_project_hidden_from_them() {
+        let Some((db, admin_state)) = setup_test_env().await else {
+            return;
+        };
+        let hidden_project = create_test_project(&db.db).await;
+        let visible_project = create_test_project(&db.db).await;
+        let mut ids = Vec::new();
+        for (project_id, key) in [(hidden_project, "hidden-1"), (visible_project, "visible-1")] {
+            let response = build_deployment_token_app(admin_state.clone(), project_id)
+                .oneshot(send_request("not-set-up.example.com", Some(key)))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::CREATED);
+            ids.push(
+                json_body(response).await["id"]
+                    .as_str()
+                    .unwrap()
+                    .to_string(),
+            );
+        }
+
+        let state = Arc::new(AppState {
+            provider_service: admin_state.provider_service.clone(),
+            domain_service: admin_state.domain_service.clone(),
+            email_service: admin_state.email_service.clone(),
+            validation_service: admin_state.validation_service.clone(),
+            tracking_service: admin_state.tracking_service.clone(),
+            audit_service: admin_state.audit_service.clone(),
+            project_access_checker: Some(Arc::new(HidesProject(hidden_project))),
+            dns_provider_service: None,
+            telemetry: Arc::new(temps_core::telemetry::NoopTelemetryReporter),
+            tracking_setup_service: admin_state.tracking_setup_service.clone(),
+            config_service: admin_state.config_service.clone(),
+        });
+        let app = build_session_app_as(state, Role::User);
+
+        let listed = json_body(app.clone().oneshot(get("/emails")).await.unwrap()).await;
+        assert_eq!(listed["total"], 1);
+        assert_eq!(listed["data"][0]["id"], ids[1].as_str());
+
+        let filtered = app
+            .clone()
+            .oneshot(get(&format!("/emails?project_id={hidden_project}")))
+            .await
+            .unwrap();
+        assert_eq!(filtered.status(), StatusCode::FORBIDDEN);
+
+        let hidden = app
+            .clone()
+            .oneshot(get(&format!("/emails/{}", ids[0])))
+            .await
+            .unwrap();
+        assert_eq!(hidden.status(), StatusCode::NOT_FOUND);
+        let visible = app
+            .oneshot(get(&format!("/emails/{}", ids[1])))
+            .await
+            .unwrap();
+        assert_eq!(visible.status(), StatusCode::OK);
     }
 }

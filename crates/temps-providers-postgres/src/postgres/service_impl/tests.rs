@@ -313,19 +313,20 @@ fn test_parameter_schema_includes_docker_image() {
 }
 
 #[test]
-fn test_parameter_schema_matches_required_creation_credentials() {
+fn test_parameter_schema_documents_optional_creation_credentials() {
     let docker = Arc::new(Docker::connect_with_local_defaults().unwrap());
     let service = PostgresService::new("test-required-schema".to_string(), docker);
 
     let schema = service
         .get_parameter_schema()
         .expect("PostgreSQL creation schema should exist");
-    let required = schema["required"]
-        .as_array()
-        .expect("PostgreSQL creation schema should declare required fields");
-
-    assert!(required.iter().any(|field| field == "database"));
-    assert!(required.iter().any(|field| field == "username"));
+    // Creation fills `database` and `username` with the documented defaults,
+    // so the schema must document those defaults and not require the fields.
+    let required = schema["required"].as_array().cloned().unwrap_or_default();
+    assert!(!required.iter().any(|field| field == "database"));
+    assert!(!required.iter().any(|field| field == "username"));
+    assert_eq!(schema["properties"]["database"]["default"], "postgres");
+    assert_eq!(schema["properties"]["username"]["default"], "postgres");
 }
 
 #[cfg(feature = "docker-tests")]

@@ -92,14 +92,18 @@ pub struct PlatformInfoApiDoc;
 // Handlers
 // ---------------------------------------------------------------------------
 
-/// Get platform information
+/// Get platform compatibility information, including the server version
+///
+/// Readable by any authenticated caller, whatever its permissions: a tool
+/// that only needs to know "is this server new enough" must not need a
+/// permission that reads instance settings. It carries the version, OS and
+/// architecture, nothing per-tenant.
 #[utoipa::path(
     get,
     path = "/.well-known/temps.json",
     responses(
         (status = 200, description = "Successfully retrieved platform information", body = PlatformInfo),
         (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Insufficient permissions"),
         (status = 409, description = "Docker daemon unavailable in this profile"),
         (status = 500, description = "Internal server error"),
     ),
@@ -113,9 +117,12 @@ pub async fn get_platform_info<T>(
 where
     T: InfraAppState,
 {
-    permission_guard!(auth, PlatformInfoRead);
-
-    info!("Getting platform info");
+    // Authentication only (the extractor answers 401 without it); no
+    // permission is checked on purpose, see the doc comment above.
+    debug!(
+        user_id = ?auth.user_id_opt(),
+        "Getting platform compatibility info"
+    );
 
     let platform_info = app_state
         .platform_info_service()
@@ -402,6 +409,40 @@ mod tests {
 
     fn admin() -> Option<AuthContext> {
         Some(AuthContext::new_session(user(), Role::Admin))
+    }
+
+    async fn platform_info(auth: Option<AuthContext>) -> StatusCode {
+        let app = configure_platform_routes::<TestState>()
+            .with_state(Arc::new(TestState(PlatformInfoService::without_docker())));
+        let mut request = Request::builder()
+            .uri("/.well-known/temps.json")
+            .body(Body::empty())
+            .expect("request");
+        if let Some(auth) = auth {
+            request.extensions_mut().insert(auth);
+        }
+        app.oneshot(request).await.expect("response").status()
+    }
+
+    #[tokio::test]
+    async fn platform_info_refuses_anonymous_callers() {
+        assert_eq!(platform_info(None).await, StatusCode::UNAUTHORIZED);
+    }
+
+    /// A key holding no platform or settings permission still reaches the
+    /// compatibility answer. Without a daemon in this test the answer is the
+    /// typed 409; a 403 would mean the permission gate refused it.
+    #[tokio::test]
+    async fn platform_info_is_readable_by_a_key_without_platform_read() {
+        let key = AuthContext::new_api_key(
+            user(),
+            None,
+            Some(vec![Permission::ProjectsRead]),
+            "projects-only".into(),
+            8,
+        );
+        assert_eq!(platform_info(Some(key)).await, StatusCode::CONFLICT);
+        assert_eq!(platform_info(admin()).await, StatusCode::CONFLICT);
     }
 
     #[tokio::test]

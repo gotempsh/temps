@@ -93,7 +93,10 @@ fn is_valid_pg_password(s: &str) -> Result<(), String> {
 /// Postgres services (standalone and cluster). See module-level
 /// rationale.
 fn validate_postgres_credentials(params: &HashMap<String, JsonValue>) -> Result<(), String> {
-    if let Some(JsonValue::String(user)) = params.get("username") {
+    // An empty name means "use the default", which `auto_generate_missing` fills.
+    if let Some(JsonValue::String(user)) =
+        params.get("username").filter(|v| !is_empty_value(Some(v)))
+    {
         if !is_valid_pg_identifier(user) {
             return Err(format!(
                 "invalid 'username' {:?}: must match ^[A-Za-z_][A-Za-z0-9_]{{0,62}}$ (Postgres identifier rules; we deliberately reject quoted/dotted names to keep the cluster startup script and psql -U safe)",
@@ -101,7 +104,8 @@ fn validate_postgres_credentials(params: &HashMap<String, JsonValue>) -> Result<
             ));
         }
     }
-    if let Some(JsonValue::String(db)) = params.get("database") {
+    if let Some(JsonValue::String(db)) = params.get("database").filter(|v| !is_empty_value(Some(v)))
+    {
         if !is_valid_pg_identifier(db) {
             return Err(format!(
                 "invalid 'database' {:?}: must match ^[A-Za-z_][A-Za-z0-9_]{{0,62}}$ — values containing '=' would be parsed by libpq as a connstring, redirecting psql to a different host",
@@ -369,6 +373,12 @@ pub trait ParameterStrategy: Send + Sync {
     fn service_name(&self) -> &'static str;
 }
 
+/// Database name a PostgreSQL service gets when creation does not name one;
+/// the same value the engine's published parameter schema documents.
+pub const POSTGRES_DEFAULT_DATABASE: &str = "postgres";
+/// Username a PostgreSQL service gets when creation does not name one.
+pub const POSTGRES_DEFAULT_USERNAME: &str = "postgres";
+
 /// PostgreSQL parameter strategy
 pub struct PostgresParameterStrategy;
 
@@ -381,13 +391,9 @@ impl ParameterStrategy for PostgresParameterStrategy {
             &["container_name", "server_tls_mode", "server_tls_material"],
         )?;
         reject_non_loopback_host(params)?;
-        if !params.contains_key("database") || is_empty_value(params.get("database")) {
-            return Err("'database' is required for PostgreSQL".to_string());
-        }
-        if !params.contains_key("username") || is_empty_value(params.get("username")) {
-            return Err("'username' is required for PostgreSQL".to_string());
-        }
-        // Password is optional - will be auto-generated if not provided.
+        // `database` and `username` default to the documented
+        // `POSTGRES_DEFAULT_DATABASE` / `POSTGRES_DEFAULT_USERNAME`, and the
+        // password is auto-generated, all in `auto_generate_missing`.
         // When supplied, validate it can't break the cluster startup
         // script or be parsed as a libpq connstring (see module docs).
         validate_postgres_credentials(params)?;
@@ -395,6 +401,19 @@ impl ParameterStrategy for PostgresParameterStrategy {
     }
 
     fn auto_generate_missing(&self, params: &mut HashMap<String, JsonValue>) -> Result<(), String> {
+        if is_empty_value(params.get("database")) {
+            params.insert(
+                "database".to_string(),
+                JsonValue::String(POSTGRES_DEFAULT_DATABASE.to_string()),
+            );
+        }
+        if is_empty_value(params.get("username")) {
+            params.insert(
+                "username".to_string(),
+                JsonValue::String(POSTGRES_DEFAULT_USERNAME.to_string()),
+            );
+        }
+
         // Auto-assign port if not provided
         if is_empty_value(params.get("port")) {
             if let Some(port) = find_available_port(5432) {
@@ -460,17 +479,19 @@ impl ParameterStrategy for PostgresParameterStrategy {
         Some(json!({
             "type": "object",
             "title": "PostgreSQL Parameters",
-            "required": ["database", "username"],
+            "required": [],
             "properties": {
                 "database": {
                     "type": "string",
                     "description": "Database name (read-only after creation)",
-                    "example": "myapp_db"
+                    "example": "myapp_db",
+                    "default": POSTGRES_DEFAULT_DATABASE
                 },
                 "username": {
                     "type": "string",
                     "description": "Database user (read-only after creation)",
-                    "example": "postgres"
+                    "example": "postgres",
+                    "default": POSTGRES_DEFAULT_USERNAME
                 },
                 "password": {
                     "type": "string",
@@ -1713,6 +1734,47 @@ mod tests {
             let updates = HashMap::from([(key.to_string(), JsonValue::String("off".into()))]);
             assert!(strategy.validate_for_update(&updates).is_err());
         }
+    }
+
+    /// The published schema documents `postgres` as the default database and
+    /// username; creation without them must apply those defaults, not refuse.
+    #[test]
+    fn test_postgres_creation_applies_documented_database_and_username_defaults() {
+        let strategy = PostgresParameterStrategy;
+        for mut params in [
+            HashMap::new(),
+            HashMap::from([
+                ("database".to_string(), JsonValue::String(String::new())),
+                ("username".to_string(), JsonValue::Null),
+            ]),
+        ] {
+            strategy
+                .validate_for_creation(&params)
+                .expect("database and username are optional at creation");
+            strategy.auto_generate_missing(&mut params).unwrap();
+            assert_eq!(params["database"], JsonValue::String("postgres".into()));
+            assert_eq!(params["username"], JsonValue::String("postgres".into()));
+        }
+        let schema = strategy.get_schema().unwrap();
+        assert_eq!(schema["required"], serde_json::json!([]));
+        assert_eq!(schema["properties"]["database"]["default"], "postgres");
+        assert_eq!(schema["properties"]["username"]["default"], "postgres");
+    }
+
+    #[test]
+    fn test_postgres_creation_keeps_explicit_database_and_username() {
+        let strategy = PostgresParameterStrategy;
+        let mut params = HashMap::from([
+            ("database".to_string(), JsonValue::String("app".into())),
+            ("username".to_string(), JsonValue::String("app_user".into())),
+        ]);
+        strategy.validate_for_creation(&params).unwrap();
+        strategy.auto_generate_missing(&mut params).unwrap();
+        assert_eq!(params["database"], JsonValue::String("app".into()));
+        assert_eq!(params["username"], JsonValue::String("app_user".into()));
+
+        let bad = HashMap::from([("database".to_string(), JsonValue::String("a=b".into()))]);
+        assert!(strategy.validate_for_creation(&bad).is_err());
     }
 
     #[test]

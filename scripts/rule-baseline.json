@@ -202,6 +202,7 @@
       "lazy_error_variants": 17
     },
     "temps-infra": {
+      "unguarded_require_auth": 1,
       "anyhow_in_library": 3
     },
     "temps-ingress": {

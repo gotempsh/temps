@@ -298,7 +298,7 @@ await blob.del(url)`}
                 <CodeBlock
                   code={`# Required
 TEMPS_API_URL=https://your-instance.temps.dev   # API endpoint
-TEMPS_TOKEN=your-token                          # API key or deployment token
+TEMPS_API_TOKEN=your-token                          # API key or deployment token
 
 # Required for API keys (deployment tokens embed the project ID)
 TEMPS_PROJECT_ID=42`}
@@ -317,7 +317,7 @@ TEMPS_PROJECT_ID=42`}
 
 const storage = createClient({
   apiUrl: 'https://your-instance.temps.dev',
-  token: process.env.TEMPS_TOKEN,
+  token: process.env.TEMPS_API_TOKEN,
   projectId: 42, // optional with deployment tokens
 })`}
                   language="typescript"

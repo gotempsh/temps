@@ -85,6 +85,17 @@ impl ApiKeyScope {
             // No artifact listing, retrieval or other upload namespace is open.
             Some("upload") => segments.next() == Some("static") && segments.next().is_none(),
             Some("trigger-pipeline") => segments.next().is_none(),
+            // A project key may register a new sender domain for its own
+            // project and verify a domain granted to that project. Granting an
+            // existing domain stays under /email-domains, which is refused.
+            Some("email-domains") if self.environment_id.is_none() => match segments.next() {
+                None => true,
+                Some(domain_id) => {
+                    domain_id.parse::<i32>().is_ok_and(|id| id > 0)
+                        && segments.next() == Some("verify")
+                        && segments.next().is_none()
+                }
+            },
             resource if self.environment_id.is_none() => matches!(
                 resource,
                 None | Some(
@@ -327,6 +338,53 @@ mod tests {
             "/projects/invalid",
             "/projects/7/ai/chat",
             "/projects/7/new-unreviewed-feature",
+        ] {
+            assert!(!scope.allows_path(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn project_keys_can_register_and_verify_only_their_own_sender_domains() {
+        let scope = ApiKeyScope {
+            project_id: 7,
+            environment_id: None,
+        };
+        for path in [
+            "/api/projects/7/email-domains",
+            "/projects/7/email-domains",
+            "/api/projects/7/email-domains/12/verify",
+        ] {
+            assert!(scope.allows_path(path), "{path}");
+        }
+        for path in [
+            "/api/projects/8/email-domains",
+            "/api/projects/8/email-domains/12/verify",
+            "/api/projects/7/email-domains/",
+            "/api/projects/7/email-domains/12",
+            "/api/projects/7/email-domains/12/projects/7",
+            "/api/projects/7/email-domains/12/setup-dns",
+            "/api/projects/7/email-domains/12/verify/extra",
+            "/api/projects/7/email-domains/0/verify",
+            "/api/projects/7/email-domains/-1/verify",
+            "/api/projects/7/email-domains/import",
+            "/api/email-domains",
+            "/api/email-domains/12/verify",
+            "/api/email-domains/12/projects/7",
+            "/api/email-providers",
+        ] {
+            assert!(!scope.allows_path(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn environment_keys_cannot_register_or_verify_sender_domains() {
+        let scope = ApiKeyScope {
+            project_id: 7,
+            environment_id: Some(9),
+        };
+        for path in [
+            "/api/projects/7/email-domains",
+            "/api/projects/7/email-domains/12/verify",
         ] {
             assert!(!scope.allows_path(path), "{path}");
         }

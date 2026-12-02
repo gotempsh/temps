@@ -550,6 +550,8 @@ async fn canonical_template_app_url(
         schemas(
             temps_core::repo_config::HealthCheckConfig,
             CreateProjectRequest,
+            super::types::CreateProjectManagedService,
+            temps_providers::handlers::types::CreatableServiceTypeRoute,
             super::types::ProjectEnvVarInput,
             DropInspectionResponse,
             DropPresetCandidate,
@@ -1091,6 +1093,62 @@ pub async fn get_cloudflare_project_capability(
     ))
 }
 
+/// What creating a project needs, checked before anything is created: each
+/// part of the request needs what it would need on its own. Variables need
+/// `environments:create`, as on `POST /projects/{id}/env-vars`; creating
+/// managed services needs `external_services:create` and, to link them,
+/// `external_services:write`, as on `POST /external-services` with a
+/// `project_id`. Linking existing services (`external_services:write` and
+/// access to each one) is checked by the handler itself.
+fn require_project_creation_permissions(
+    auth: &temps_auth::AuthContext,
+    project: &CreateProjectRequest,
+    assistant_call: bool,
+) -> Result<(), Problem> {
+    permission_guard!(auth, ProjectsCreate);
+    if project
+        .environment_variables
+        .as_ref()
+        .is_some_and(|variables| !variables.is_empty())
+    {
+        permission_guard!(auth, EnvironmentsCreate);
+    }
+    if !project.managed_services.is_empty() {
+        permission_guard!(auth, ExternalServicesCreate);
+        permission_guard!(auth, ExternalServicesWrite);
+        if assistant_call {
+            for service in &project.managed_services {
+                refuse_assistant_supplied_service_secrets(&service.name, &service.parameters)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The assistant may not type a managed service's credentials: the same rule
+/// as `POST /external-services`, so creating the service through a project
+/// does not get around it. Names the parameters, never their values.
+fn refuse_assistant_supplied_service_secrets(
+    service_name: &str,
+    parameters: &std::collections::HashMap<String, serde_json::Value>,
+) -> Result<(), Problem> {
+    let supplied =
+        temps_providers::ExternalServiceManager::supplied_sensitive_parameters(parameters);
+    if supplied.is_empty() {
+        return Ok(());
+    }
+    Err(temps_core::error_builder::bad_request()
+        .title("Credentials Are Generated")
+        .detail(format!(
+            "Leave out {} for managed service '{service_name}': Temps generates a service's \
+             credentials, and a value the assistant passes would go through the chat. The user \
+             can change them in the console afterwards.",
+            supplied.join(", ")
+        ))
+        .value("parameters", supplied)
+        .build())
+}
+
 /// Create a new project
 #[utoipa::path(
     post,
@@ -1098,12 +1156,12 @@ pub async fn get_cloudflare_project_capability(
     tag = "Projects",
     request_body = CreateProjectRequest,
     responses(
-        (status = 200, description = "Project created successfully", body = ProjectResponse),
-        (status = 400, description = "Invalid input"),
-        (status = 403, description = "Insufficient permissions, or the slug is reserved for host Docker access and only an instance admin may claim it (ADR 045)"),
-        (status = 409, description = "Expected project slug is already in use"),
+        (status = 200, description = "Project created successfully, with its variables, service links and any managed services it asked for", body = ProjectResponse),
+        (status = 400, description = "Invalid input, including an invalid managed service or variable; nothing was created"),
+        (status = 403, description = "Insufficient permissions: `projects:create`, plus `environments:create` for variables, `external_services:write` for linked services and `external_services:create` for managed services; or the slug is reserved for host Docker access and only an instance admin may claim it (ADR 045)"),
+        (status = 409, description = "Expected project slug, or a managed service name, is already in use"),
         (status = 428, description = "The reserved slug requires a recently MFA-verified session; complete step-up verification and retry (ADR 045)"),
-        (status = 500, description = "Internal server error")
+        (status = 500, description = "Internal server error. A failure after the project was inserted removes it and every service the request created; the detail says if anything could not be removed")
     ),
     security(
         ("bearer_auth" = [])
@@ -1113,10 +1171,11 @@ pub async fn create_project(
     State(state): State<Arc<AppState>>,
     RequireAuth(auth): RequireAuth,
     Extension(metadata): Extension<RequestMetadata>,
+    ai_call: Option<Extension<temps_core::ai_tool_call::AiToolCall>>,
     Json(project): Json<CreateProjectRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     super::compose_security::reject_legacy_sandbox_grants(project.preset_config.as_ref())?;
-    permission_guard!(auth, ProjectsCreate);
+    require_project_creation_permissions(&auth, &project, ai_call.is_some())?;
     let storage_service_claim_ids = if !project.storage_service_ids.is_empty() {
         permission_guard!(auth, ExternalServicesWrite);
         require_storage_services_access(state.as_ref(), &auth, &project.storage_service_ids).await?
@@ -1176,29 +1235,123 @@ pub async fn create_project(
         template_slug: None,
         hosting: project.hosting,
     };
+    let managed_services = crate::services::types::NewManagedServices {
+        services: project
+            .managed_services
+            .into_iter()
+            .map(|service| crate::services::types::NewManagedService {
+                request: temps_providers::CreateExternalServiceRequest {
+                    name: service.name,
+                    service_type: service.service_type.into(),
+                    version: service.version,
+                    parameters: service.parameters,
+                    node_id: None,
+                    topology: "standalone".to_string(),
+                    members: Vec::new(),
+                },
+                env_aliases: service.env_aliases,
+            })
+            .collect(),
+        created_by_user_id: Some(auth.user_id()),
+    };
 
-    let new_project = state
-        .project_service
-        // ADR 045: only an instance admin may claim a slug this host grants
-        // host Docker access to — including one derived from the name — and
-        // only with a recently MFA-verified session.
-        .create_project_as(
-            project_req,
-            &crate::services::types::SlugClaimCaller::from_request(
-                &auth,
-                state.sensitive_action_authorizer.as_ref(),
-            ),
-        )
-        .await
-        .inspect_err(|error| log_reserved_slug_refusal(error, auth.user_id(), None))
-        .map_err(Problem::from)?;
-
-    // Create audit event
     let audit_context = AuditContext {
         user_id: auth.user_id(),
         ip_address: Some(metadata.ip_address.to_string()),
         user_agent: metadata.user_agent,
     };
+
+    // Run the creation and its audit in their own task: services start
+    // containers, and a client that disconnects midway would otherwise drop
+    // the future between creating them and removing them on failure, or
+    // after creating everything but before recording it. The task always
+    // finishes: it undoes what it created, or it records what it created.
+    let creation = {
+        let project_service = state.project_service.clone();
+        let audit_service = state.audit_service.clone();
+        let authorizer = state.sensitive_action_authorizer.clone();
+        let auth = auth.clone();
+        tokio::spawn(async move {
+            let created = project_service
+                // ADR 045: only an instance admin may claim a slug this host
+                // grants host Docker access to — including one derived from
+                // the name — and only with a recently MFA-verified session.
+                .create_project_with_services_as(
+                    project_req,
+                    managed_services,
+                    &crate::services::types::SlugClaimCaller::from_request(
+                        &auth,
+                        authorizer.as_ref(),
+                    ),
+                )
+                .await;
+            if let Ok((new_project, created_services)) = &created {
+                audit_project_creation(
+                    audit_service.as_ref(),
+                    audit_context,
+                    new_project,
+                    created_services,
+                )
+                .await;
+            }
+            created
+        })
+    };
+    let (new_project, _created_services) = creation
+        .await
+        .map_err(|error| {
+            temps_core::error_builder::internal_server_error()
+                .title("Project Creation Failed")
+                .detail(format!(
+                    "The project creation task stopped unexpectedly: {error}"
+                ))
+                .build()
+        })?
+        .inspect_err(|error| log_reserved_slug_refusal(error, auth.user_id(), None))
+        .map_err(Problem::from)?;
+
+    state.telemetry.report(
+        temps_core::telemetry::TelemetryEvent::new(
+            temps_core::telemetry::TelemetryEventKind::ProjectCreated,
+        )
+        .with("source_type", new_project.source_type.to_string())
+        .with_opt("preset", new_project.preset.clone()),
+    );
+
+    Ok(Json(ProjectResponse::map_from_project(new_project)))
+}
+
+/// Audit a project created by `POST /projects` and every managed service it
+/// created. A failed audit write is logged and the creation still stands.
+async fn audit_project_creation(
+    audit_service: &dyn temps_core::AuditLogger,
+    audit_context: AuditContext,
+    new_project: &crate::services::types::Project,
+    created_services: &[temps_providers::ExternalServiceInfo],
+) {
+    for service in created_services {
+        let audit = temps_providers::handlers::ExternalServiceCreatedAudit {
+            context: temps_core::AuditContext {
+                user_id: audit_context.user_id,
+                ip_address: audit_context.ip_address.clone(),
+                user_agent: audit_context.user_agent.clone(),
+            },
+            service_id: service.id,
+            name: service.name.clone(),
+            service_type: service.service_type.to_string(),
+            version: service.version.clone(),
+        };
+        if let Err(e) = audit_service.create_audit_log(&audit).await {
+            error!(
+                project_id = new_project.id,
+                service_id = service.id,
+                "Failed to create audit log for managed service {} created with project {}: {:?}",
+                service.id,
+                new_project.id,
+                e
+            );
+        }
+    }
 
     let audit_event = ProjectCreatedAudit {
         context: audit_context,
@@ -1212,21 +1365,12 @@ pub async fn create_project(
         preset: new_project.preset.clone(),
         automatic_deploy: new_project.automatic_deploy,
     };
-
-    if let Err(e) = state.audit_service.create_audit_log(&audit_event).await {
-        error!("Failed to create audit log: {:?}", e);
-        // Continue with the operation even if audit logging fails
+    if let Err(e) = audit_service.create_audit_log(&audit_event).await {
+        error!(
+            project_id = new_project.id,
+            "Failed to create audit log for project {} creation: {:?}", new_project.id, e
+        );
     }
-
-    state.telemetry.report(
-        temps_core::telemetry::TelemetryEvent::new(
-            temps_core::telemetry::TelemetryEventKind::ProjectCreated,
-        )
-        .with("source_type", new_project.source_type.to_string())
-        .with_opt("preset", new_project.preset.clone()),
-    );
-
-    Ok(Json(ProjectResponse::map_from_project(new_project)))
 }
 
 /// Project ids to exclude from a listing for this caller.
@@ -1496,7 +1640,7 @@ pub async fn get_project_by_slug(
     request_body = CreateProjectRequest,
     responses(
         (status = 200, description = "Project updated successfully", body = ProjectResponse),
-        (status = 400, description = "Invalid update, such as storage variable aliases, which are set on the service link"),
+        (status = 400, description = "Invalid update, such as storage variable aliases, which are set on the service link, or managed services, which are only created with a new project"),
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Forbidden"),
         (status = 404, description = "Project not found"),
@@ -1517,6 +1661,17 @@ pub async fn update_project(
     super::compose_security::reject_legacy_sandbox_grants(project.preset_config.as_ref())?;
     project_permission_guard!(auth, ProjectsWrite, id, state.project_access_checker);
     project_scope_guard!(auth, id);
+    if !project.managed_services.is_empty() {
+        // Refused rather than ignored: an update answering success without
+        // creating them would look like it had.
+        return Err(temps_core::error_builder::bad_request()
+            .title("Managed Services Are Created With A Project")
+            .detail(format!(
+                "Updating project {id} does not create managed services. Create each with \
+                 `POST /external-services` and `project_id` {id} to create and link it in one call."
+            ))
+            .build());
+    }
 
     let project_req = crate::services::types::CreateProjectRequest {
         cloudflare_enabled: None,
@@ -1996,7 +2151,7 @@ async fn run_project_teardown(
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Forbidden"),
         (status = 404, description = "Project not found"),
-        (status = 409, description = "Project still has CDN delivery bindings, or containers on a node that can't be reached right now; remove the bindings, or bring the node back or remove it, and retry"),
+        (status = 409, description = "Project still has CDN delivery bindings, containers on a node that can't be reached right now, or concurrent work that kept conflicting with the final delete (its rows were not removed, but its containers and archives may already be; it is answered as not found meanwhile, and deleting it again finishes it); remove the bindings, or bring the node back or remove it, and retry"),
         (status = 500, description = "Internal server error")
     ),
     security(
@@ -2012,8 +2167,9 @@ pub async fn delete_project(
     project_permission_guard!(auth, ProjectsDelete, id, state.project_access_checker);
     project_scope_guard!(auth, id);
 
-    // Get project details before deletion
-    let project = state.project_service.get_project(id).await?;
+    // Get project details before deletion. A project a previous delete
+    // left marked deleted is still found here, so deleting it again finishes.
+    let project = state.project_service.get_project_for_deletion(id).await?;
 
     let audit_context = AuditContext {
         user_id: auth.user_id(),
@@ -4253,6 +4409,181 @@ mod tests {
             Permission::DeploymentsCreate,
         ]);
         assert!(require_template_creation_permissions(&authorized).is_ok());
+    }
+
+    fn project_creation_request(extra: serde_json::Value) -> super::CreateProjectRequest {
+        let mut body = serde_json::json!({
+            "name": "shop",
+            "repo_name": "shop",
+            "repo_owner": "example",
+        });
+        if let (Some(body), Some(extra)) = (body.as_object_mut(), extra.as_object()) {
+            body.extend(extra.clone());
+        }
+        serde_json::from_value(body).expect("a valid create-project body")
+    }
+
+    /// Creating a project with its variables and services needs what each
+    /// part needs on its own; a caller missing one is refused before the
+    /// handler calls the service, so nothing is created.
+    #[test]
+    fn creating_a_project_needs_the_permission_of_every_part_it_sets_up() {
+        use super::require_project_creation_permissions;
+
+        let bare = project_creation_request(serde_json::json!({}));
+        let variables = project_creation_request(serde_json::json!({
+            "environment_variables": [{"key": "API_URL", "value": "https://api.example.com"}],
+        }));
+        let managed = project_creation_request(serde_json::json!({
+            "managed_services": [{"name": "shop-db", "service_type": "postgres"}],
+        }));
+        let refused = |auth: &AuthContext, request: &super::CreateProjectRequest| {
+            let problem = require_project_creation_permissions(auth, request, false)
+                .expect_err("a missing permission refuses the request");
+            assert_eq!(problem.status_code, StatusCode::FORBIDDEN);
+        };
+
+        let projects_only = custom_api_key(vec![Permission::ProjectsCreate]);
+        assert!(require_project_creation_permissions(&projects_only, &bare, false).is_ok());
+        refused(&projects_only, &variables);
+        refused(&projects_only, &managed);
+
+        // Creating a service and linking it are two permissions, as on
+        // `POST /external-services` with a `project_id`.
+        let create_only = custom_api_key(vec![
+            Permission::ProjectsCreate,
+            Permission::ExternalServicesCreate,
+        ]);
+        refused(&create_only, &managed);
+        let write_only = custom_api_key(vec![
+            Permission::ProjectsCreate,
+            Permission::ExternalServicesWrite,
+        ]);
+        refused(&write_only, &managed);
+
+        let everything = custom_api_key(vec![
+            Permission::ProjectsCreate,
+            Permission::EnvironmentsCreate,
+            Permission::ExternalServicesCreate,
+            Permission::ExternalServicesWrite,
+        ]);
+        for request in [&bare, &variables, &managed] {
+            assert!(require_project_creation_permissions(&everything, request, false).is_ok());
+        }
+    }
+
+    /// A caller refused any part of a one-call project setup is refused
+    /// before anything is written: every permission check runs before the
+    /// creation task starts, and the creation is the handler's only write.
+    /// Once it has run, the project and its services are audited inside the
+    /// same task, so a client that disconnects cannot skip the audit.
+    #[test]
+    fn one_call_setup_checks_every_permission_before_creating_and_audits_in_the_task() {
+        let source = include_str!("handlers.rs");
+        let start = source
+            .find("pub async fn create_project(")
+            .expect("create_project exists");
+        let tail = &source[start..];
+        let handler = &tail[..tail.find("\n}\n").expect("end of create_project")];
+
+        let permissions = handler
+            .find("require_project_creation_permissions(&auth, &project, ai_call.is_some())?;")
+            .expect("the handler checks the permission of every part");
+        let linked_access = handler
+            .find("require_storage_services_access(")
+            .expect("linked services are checked for access");
+        let spawn = handler
+            .find("tokio::spawn(")
+            .expect("the creation runs in its own task");
+        let create = handler
+            .find(".create_project_with_services_as(")
+            .expect("the creation");
+        let audit = handler
+            .find("audit_project_creation(")
+            .expect("the creation is audited");
+        let awaited = handler
+            .find("creation\n        .await")
+            .expect("the handler awaits the task");
+        assert!(permissions < linked_access && linked_access < spawn);
+        assert!(spawn < create && create < audit && audit < awaited);
+        assert_eq!(
+            handler.matches("state.project_service.").count(),
+            1,
+            "the creation task is the only use of the project service"
+        );
+    }
+
+    /// The assistant may not type a managed service's credentials through
+    /// project creation either; the refusal names the parameter, not its value.
+    #[test]
+    fn the_assistant_cannot_supply_a_managed_service_credential() {
+        let request = project_creation_request(serde_json::json!({
+            "managed_services": [{
+                "name": "shop-db",
+                "service_type": "postgres",
+                "parameters": {"password": "typed-in-chat"},
+            }],
+        }));
+        let auth = custom_api_key(vec![
+            Permission::ProjectsCreate,
+            Permission::ExternalServicesCreate,
+            Permission::ExternalServicesWrite,
+        ]);
+        assert!(super::require_project_creation_permissions(&auth, &request, false).is_ok());
+        let problem = super::require_project_creation_permissions(&auth, &request, true)
+            .expect_err("an assistant-supplied password is refused");
+        assert_eq!(problem.status_code, StatusCode::BAD_REQUEST);
+        let detail = problem
+            .body
+            .get("detail")
+            .and_then(|detail| detail.as_str())
+            .unwrap_or_default()
+            .to_string();
+        assert!(detail.contains("password"), "{detail}");
+        assert!(detail.contains("shop-db"), "{detail}");
+        assert!(!detail.contains("typed-in-chat"), "{detail}");
+    }
+
+    /// The new failure kinds map to the status a caller can act on.
+    #[test]
+    fn managed_service_failures_map_to_actionable_statuses() {
+        use crate::services::types::ProjectError;
+        let status = |error: ProjectError| {
+            let problem: temps_core::problemdetails::Problem = error.into();
+            problem.status_code
+        };
+        assert_eq!(
+            status(ProjectError::ManagedServiceInvalid {
+                project_name: "shop".into(),
+                service_name: "shop-db".into(),
+                reason: "bad".into(),
+            }),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            status(ProjectError::ManagedServiceNameTaken {
+                project_name: "shop".into(),
+                service_name: "shop-db".into(),
+                existing_service_id: 9,
+            }),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            status(ProjectError::ManagedServiceCreationFailed {
+                project_id: 4,
+                service_name: "shop-db".into(),
+                reason: "image not found".into(),
+            }),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert_eq!(
+            status(ProjectError::CreationRollbackIncomplete {
+                project_id: 4,
+                cause: Box::new(ProjectError::InvalidInput("x".into())),
+                leftovers: "managed service 9 ('shop-db')".into(),
+            }),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
     }
 
     #[test]

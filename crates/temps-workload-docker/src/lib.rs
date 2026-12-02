@@ -132,6 +132,33 @@ fn protocol(protocol: PortProtocol) -> &'static str {
     }
 }
 
+/// Name a deployed container reaches the host it runs on by, mapped to
+/// Docker's host gateway. Docker Desktop resolves it already; on Linux it
+/// only resolves with this entry. A deployment whose instance has no
+/// external URL is given `TEMPS_API_URL` on this name (the internal URL).
+pub const DEPLOYMENT_HOST_GATEWAY: &str = "host.docker.internal:host-gateway";
+
+/// `extra_hosts` for `spec`: the host-gateway name for deployments, which
+/// call the Temps API on it; nothing for sandboxes (they manage their own
+/// egress), databases, or a container sharing another's network namespace
+/// (Docker refuses host entries there).
+fn deployment_host_gateway(spec: &InstanceSpec, attach: &Attachments) -> Option<Vec<String>> {
+    let shares_namespace = attach
+        .network
+        .primary
+        .as_deref()
+        .is_some_and(|mode| mode.starts_with("container:"));
+    match spec.security {
+        SecurityProfile::Trusted | SecurityProfile::HostPrivileged if !shares_namespace => {
+            Some(vec![DEPLOYMENT_HOST_GATEWAY.to_string()])
+        }
+        SecurityProfile::Trusted
+        | SecurityProfile::HostPrivileged
+        | SecurityProfile::Untrusted
+        | SecurityProfile::Data => None,
+    }
+}
+
 /// The container-create request for `spec`.
 ///
 /// `binds` are the caller's host-local binds (the secrets directory, the
@@ -178,6 +205,7 @@ pub fn container_create_body(
     }
     let host_config = HostConfig {
         port_bindings: Some(port_bindings),
+        extra_hosts: deployment_host_gateway(spec, attach),
         network_mode: attach.network.primary.clone(),
         dns_search: attach
             .network
@@ -951,6 +979,29 @@ mod tests {
             },
             volumes: vec!["temps-vol-1:/data".into()],
         }
+    }
+
+    /// A deployment resolves the host by `host.docker.internal` on Linux
+    /// too, which is where its `TEMPS_API_URL` points without an external
+    /// URL; a sandbox does not get the entry.
+    #[test]
+    fn deployments_resolve_the_host_gateway_and_sandboxes_do_not() {
+        let body = container_create_body(&spec(), &attach(), vec![]);
+        let host_config = body.host_config.expect("host config");
+        assert_eq!(
+            host_config.extra_hosts,
+            Some(vec!["host.docker.internal:host-gateway".to_string()])
+        );
+
+        let mut sandbox = spec();
+        sandbox.security = SecurityProfile::Untrusted;
+        let body = container_create_body(&sandbox, &attach(), vec![]);
+        assert_eq!(body.host_config.expect("host config").extra_hosts, None);
+
+        let mut shared = attach();
+        shared.network.primary = Some("container:sidecar".into());
+        let body = container_create_body(&spec(), &shared, vec![]);
+        assert_eq!(body.host_config.expect("host config").extra_hosts, None);
     }
 
     #[test]

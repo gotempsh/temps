@@ -48,7 +48,7 @@ Use this index or search for a top-level command heading to load only the releva
 - [`context`](#context) - Manage CLI contexts (one set of credentials per Temps server)
 - [`configure`](#configure) - Configure CLI settings (AWS-style wizard)
 - [`projects`](#projects-alias-project-p) - Manage services: each one deployable app (the console calls these Services). To group services that ship together into a Project, as the console calls it, use `project-groups`.
-- [`drop`](#drop) - Detect and deploy a local source directory or ZIP without Git
+- [`drop`](#drop) - Detect and deploy a local source directory or ZIP without Git (a directory honours .gitignore and .tempsignore; a ZIP is uploaded as it is)
 - [`deploy`](#deploy) - Deploy a project from git
 - [`deploy:static`](#deploystatic-alias-deploy-static) - Deploy static files (tar.gz, zip, or directory)
 - [`deploy:image`](#deployimage-alias-deploy-image) - Deploy a pre-built Docker image
@@ -477,6 +477,7 @@ Create a new service (git-based or manual deployment); add it to a project with 
 | `--no-is-public-repo` | Set is_public_repo to false | - | No |
 | `--is-web-app` | The app serves HTTP (false for a worker with no port) | - | No |
 | `--no-is-web-app` | Set is_web_app to false | - | No |
+| `--managed-services <json>` | Managed services to create with the project and link to it; on a failure what was created is removed, and an error names anything that could not be, e.g. [{"name":"shop-db","service_type":"postgres","env_aliases":{"DATABASE_URL":"POSTGRES_URL"}}] (JSON) | - | No |
 | `--performance-metrics-enabled` | Collect web performance metrics | - | No |
 | `--no-performance-metrics-enabled` | Set performance_metrics_enabled to false | - | No |
 | `--storage-service-env-aliases <json>` | Variable aliases per linked storage service, keyed by service id: app name to injected name, e.g. {"12":{"DATABASE_URL":"POSTGRES_URL"}} (JSON) | - | No |
@@ -1029,7 +1030,7 @@ Upgrade project service template
 
 ## `drop`
 
-Detect and deploy a local source directory or ZIP without Git
+Detect and deploy a local source directory or ZIP without Git (a directory honours .gitignore and .tempsignore; a ZIP is uploaded as it is)
 
 **Usage:** `drop <path> [options]`
 
@@ -15128,6 +15129,7 @@ Manage email domains for transactional email
 - `dns-records` - Get DNS records for an email domain
 - `setup-dns` - Setup DNS records using a configured DNS provider
 - `verify` - Verify an email domain DNS configuration
+- `register` - Register a new sender domain for one project and grant it to that project only (works with a project-scoped API key); it sends nothing until verified
 - `projects` - List projects authorized to send through an email domain
 - `authorize-project` - Authorize a project to send through an email domain
 - `revoke-project` - Revoke a project's permission to send through an email domain
@@ -15233,6 +15235,19 @@ Verify an email domain DNS configuration
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `--id <id>` | Email domain ID | - | Yes |
+| `--project-id <id>` | Verify a domain granted to this project through the project route (works with a project-scoped API key) | - | No |
+
+### `email-domains register`
+
+Register a new sender domain for one project and grant it to that project only (works with a project-scoped API key); it sends nothing until verified
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--project-id <id>` | Project ID | - | Yes |
+| `-d, --domain <domain>` | Domain name (e.g., mail.example.com) | - | Yes |
+| `--provider-id <id>` | Email provider ID (optional when exactly one active provider exists) | - | No |
 
 ### `email-domains projects`
 

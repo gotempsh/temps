@@ -414,6 +414,22 @@ const REVIEWED_FREE_FORM: &[(&str, &str)] = &[
         "shared with create_project's request but ignored on update, which never changes a link's aliases",
     ),
     (
+        "create_project:managed_services.[].parameters",
+        "service settings; the handler refuses a sensitive parameter from the assistant, as on create_service, and Temps generates the credentials",
+    ),
+    (
+        "create_project:managed_services.[].env_aliases",
+        "variable names onto variable names; the service refuses anything that is not a variable name and never takes a value",
+    ),
+    (
+        "update_project:managed_services.[].parameters",
+        "shared with create_project's request; the update handler refuses any managed service before reading it",
+    ),
+    (
+        "update_project:managed_services.[].env_aliases",
+        "shared with create_project's request; the update handler refuses any managed service before reading it",
+    ),
+    (
         "link_service_to_project:env_aliases",
         "variable names onto variable names; the handler refuses anything that is not a variable name and never takes a value",
     ),

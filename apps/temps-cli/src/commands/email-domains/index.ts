@@ -17,6 +17,8 @@ import {
   listEmailDomainProjects,
   authorizeEmailDomainProject,
   revokeEmailDomainProject,
+  createProjectEmailDomain,
+  verifyProjectEmailDomain,
 } from '../../api/sdk.gen.js'
 import type { AuthorizedEmailDomainProjectResponse, EmailDomainResponse, DnsRecordResponse } from '../../api/types.gen.js'
 import { withSpinner } from '../../ui/spinner.js'
@@ -69,6 +71,13 @@ interface SetupDnsOptions {
 
 interface VerifyOptions {
   id: string
+  projectId?: string
+}
+
+interface RegisterOptions {
+  projectId: string
+  domain: string
+  providerId?: string
 }
 
 interface ProjectAuthorizationOptions {
@@ -157,7 +166,21 @@ export function registerEmailDomainsCommands(program: Command): void {
     .command('verify')
     .description('Verify an email domain DNS configuration')
     .requiredOption('--id <id>', 'Email domain ID')
+    .option(
+      '--project-id <id>',
+      'Verify a domain granted to this project through the project route (works with a project-scoped API key)'
+    )
     .action(verifyDomainAction)
+
+  emailDomains
+    .command('register')
+    .description(
+      'Register a new sender domain for one project and grant it to that project only (works with a project-scoped API key); it sends nothing until verified'
+    )
+    .requiredOption('--project-id <id>', 'Project ID')
+    .requiredOption('-d, --domain <domain>', 'Domain name (e.g., mail.example.com)')
+    .option('--provider-id <id>', 'Email provider ID (optional when exactly one active provider exists)')
+    .action(registerProjectDomainAction)
 
   emailDomains
     .command('projects')
@@ -722,6 +745,51 @@ async function setupDnsAction(options: SetupDnsOptions): Promise<void> {
   newline()
 }
 
+async function registerProjectDomainAction(options: RegisterOptions): Promise<void> {
+  await requireAuth()
+  await setupClient()
+
+  const projectId = parsePositiveSafeInteger(options.projectId)
+  if (projectId === undefined) {
+    warning('Project ID must be a positive integer')
+    process.exitCode = 1
+    return
+  }
+  let providerId: number | undefined
+  if (options.providerId !== undefined) {
+    providerId = parsePositiveSafeInteger(options.providerId)
+    if (providerId === undefined) {
+      warning('Provider ID must be a positive integer')
+      process.exitCode = 1
+      return
+    }
+  }
+
+  const result = await withSpinner('Registering sender domain...', async () => {
+    const { data, error } = await createProjectEmailDomain({
+      client,
+      path: { project_id: projectId },
+      body: { domain: options.domain, provider_id: providerId },
+    })
+    if (error) throw new Error(getErrorMessage(error))
+    return data
+  })
+
+  newline()
+  success(`Sender domain ${options.domain} registered for project ${projectId}; it sends nothing until verified`)
+  if (result?.dns_records && result.dns_records.length > 0) {
+    newline()
+    info('DNS records to configure:')
+    for (const record of result.dns_records) {
+      keyValue(`${record.record_type}`, `${record.name} -> ${record.value}`)
+    }
+    newline()
+    info(
+      `Run "temps email-domains verify --id ${result.domain.id} --project-id ${projectId}" after DNS is configured`
+    )
+  }
+}
+
 async function verifyDomainAction(options: VerifyOptions): Promise<void> {
   await requireAuth()
   await setupClient()
@@ -731,12 +799,21 @@ async function verifyDomainAction(options: VerifyOptions): Promise<void> {
     warning('Invalid domain ID')
     return
   }
+  let projectId: number | undefined
+  if (options.projectId !== undefined) {
+    projectId = parsePositiveSafeInteger(options.projectId)
+    if (projectId === undefined) {
+      warning('Project ID must be a positive integer')
+      process.exitCode = 1
+      return
+    }
+  }
 
   const result = await withSpinner('Verifying email domain...', async () => {
-    const { data, error } = await verifyEmailDomain({
-      client,
-      path: { id },
-    })
+    const { data, error } =
+      projectId === undefined
+        ? await verifyEmailDomain({ client, path: { id } })
+        : await verifyProjectEmailDomain({ client, path: { project_id: projectId, domain_id: id } })
     if (error) throw new Error(getErrorMessage(error))
     return data
   })

@@ -426,7 +426,7 @@ late writes before pointing applications at the new service.
 
 ```bash
 curl -X POST "$TEMPS_URL/api/external-services/$TARGET_ID/migrate-s3" \
-  -H "Authorization: Bearer $TEMPS_TOKEN" \
+  -H "Authorization: Bearer ${TEMPS_API_TOKEN:-$TEMPS_TOKEN}" \
   -H "Content-Type: application/json" \
   -d "{\"source_service_id\": $SOURCE_ID}"
 ```

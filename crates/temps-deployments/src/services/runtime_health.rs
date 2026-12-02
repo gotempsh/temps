@@ -793,6 +793,11 @@ pub struct RuntimeProbeDisplay {
     pub kind: String,
     pub source: String,
     pub description: String,
+    /// Path an HTTP probe requests, without its query string (a query can
+    /// carry a token, so it is never returned). `None` unless `kind` is `http`.
+    pub path: Option<String>,
+    /// Status an HTTP probe expects. `None` unless `kind` is `http`.
+    pub expected_status: Option<u16>,
     pub interval_seconds: u64,
     pub timeout_seconds: u64,
     pub failure_threshold: u32,
@@ -804,6 +809,16 @@ pub struct RuntimeProbeDisplay {
 
 impl EffectiveProbeRevision {
     fn display(&self, required: u32) -> RuntimeProbeDisplay {
+        let (http_path, http_status) = match &self.probe {
+            Some(Probe::Http {
+                path,
+                expected_status,
+            }) => (
+                Some(path.split('?').next().unwrap_or("/").to_string()),
+                Some(*expected_status),
+            ),
+            _ => (None, None),
+        };
         let description = match &self.probe {
             Some(Probe::Process { stable_for_secs }) => format!("Container Running with unchanged restart count for {stable_for_secs}s. This does not check application progress."),
             Some(Probe::Http { path, expected_status }) => format!("HTTP GET {} → {expected_status}", path.split('?').next().unwrap_or("/")),
@@ -814,6 +829,8 @@ impl EffectiveProbeRevision {
             kind: self.kind.clone(),
             source: self.source.clone(),
             description,
+            path: http_path,
+            expected_status: http_status,
             interval_seconds: self.interval_seconds,
             timeout_seconds: self.timeout_seconds,
             failure_threshold: self.failure_threshold,
@@ -1847,6 +1864,37 @@ mod tests {
         assert!(!serde_json::to_string(&display)
             .unwrap()
             .contains("private-value"));
+    }
+
+    /// The effective health check is readable as fields, not only as prose:
+    /// the deploy-time override path (as `effective_health_path`) wins over
+    /// the repository's, and the query string stays hidden.
+    #[test]
+    fn probe_display_exposes_the_effective_http_path_and_status() {
+        let http = HealthCheckConfig {
+            path: "/from-repository".into(),
+            ..Default::default()
+        };
+        let display = EffectiveProbeRevision::resolve(
+            &http,
+            Some(8080),
+            Some("/api/healthz?token=private-value"),
+            "repository",
+            1,
+        )
+        .display(1);
+        assert_eq!(display.kind, "http");
+        assert_eq!(display.path.as_deref(), Some("/api/healthz"));
+        assert_eq!(display.expected_status, Some(http.status));
+        let json = serde_json::to_value(&display).unwrap();
+        assert_eq!(json["path"], "/api/healthz");
+        assert!(!json.to_string().contains("private-value"));
+
+        let portless =
+            EffectiveProbeRevision::resolve(&http, None, None, "automatic", 1).display(1);
+        assert_ne!(portless.kind, "http");
+        assert_eq!(portless.path, None);
+        assert_eq!(portless.expected_status, None);
     }
     #[tokio::test]
     async fn pause_closes_prior_coverage_and_rejects_fresh_samples_until_resumed(

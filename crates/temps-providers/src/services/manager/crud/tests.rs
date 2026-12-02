@@ -124,6 +124,106 @@ impl Drop for NameRaceResources {
     }
 }
 
+/// Containers and volumes on the test's Docker whose name carries `name`,
+/// removed before returning so a failing assertion leaves nothing behind.
+/// The names are unique to one test, so nothing else is touched.
+#[cfg(feature = "docker-tests")]
+async fn take_resources_named(docker: &Docker, name: &str) -> (Vec<String>, Vec<String>) {
+    let filters = HashMap::from([("name".to_string(), vec![name.to_string()])]);
+    let containers: Vec<String> = docker
+        .list_containers(Some(
+            bollard::query_parameters::ListContainersOptionsBuilder::new()
+                .all(true)
+                .filters(&filters)
+                .build(),
+        ))
+        .await
+        .expect("listing containers")
+        .into_iter()
+        .flat_map(|container| container.names.unwrap_or_default())
+        .collect();
+    let volumes: Vec<String> = docker
+        .list_volumes(Some(
+            bollard::query_parameters::ListVolumesOptionsBuilder::new()
+                .filters(&filters)
+                .build(),
+        ))
+        .await
+        .expect("listing volumes")
+        .volumes
+        .unwrap_or_default()
+        .into_iter()
+        .map(|volume| volume.name)
+        .collect();
+    for container in &containers {
+        let _ = docker
+            .remove_container(
+                container.trim_start_matches('/'),
+                Some(bollard::query_parameters::RemoveContainerOptions {
+                    force: true,
+                    v: true,
+                    ..Default::default()
+                }),
+            )
+            .await;
+    }
+    for volume in &volumes {
+        let _ = docker
+            .remove_volume(
+                volume,
+                None::<bollard::query_parameters::RemoveVolumeOptions>,
+            )
+            .await;
+    }
+    (containers, volumes)
+}
+
+/// A new service whose container is created but cannot start (an image
+/// without the engine's server binary) leaves no container or volume behind
+/// and no row, so the same name can be created again.
+#[cfg(feature = "docker-tests")]
+#[tokio::test]
+async fn a_service_whose_container_cannot_start_leaves_nothing_behind() {
+    let (manager, _test_db) = setup_test_manager_or_skip!();
+    let name = format!("start-fail-{}", uuid::Uuid::new_v4().simple());
+    let docker = manager.require_docker().unwrap();
+
+    let error = manager
+        .create_service(CreateExternalServiceRequest {
+            name: name.clone(),
+            service_type: ServiceType::Redis,
+            version: None,
+            parameters: HashMap::from([(
+                "docker_image".to_string(),
+                serde_json::json!("busybox:1.36"),
+            )]),
+            node_id: None,
+            topology: "standalone".to_string(),
+            members: vec![],
+        })
+        .await
+        .expect_err("an image without redis-server cannot start");
+
+    let (containers, volumes) = take_resources_named(docker.as_ref(), &name).await;
+    assert!(
+        matches!(error, ExternalServiceError::InitializationFailed { .. }),
+        "{error:?}"
+    );
+    assert!(
+        containers.is_empty() && volumes.is_empty(),
+        "the failed service left {containers:?} and {volumes:?}"
+    );
+    assert_eq!(
+        external_services::Entity::find()
+            .filter(external_services::Column::Name.eq(&name))
+            .count(manager.db.as_ref())
+            .await
+            .unwrap(),
+        0,
+        "the row is gone"
+    );
+}
+
 #[cfg(feature = "docker-tests")]
 #[tokio::test]
 async fn concurrent_duplicate_service_names_preserve_original_database() {
@@ -1701,11 +1801,13 @@ async fn test_invalid_service_type() {
 
 #[cfg(feature = "docker-tests")]
 #[tokio::test]
-async fn test_validate_parameters_fails_with_missing_required() {
+async fn test_validate_parameters_fails_with_an_invalid_value() {
     let (manager, _test_db) = setup_test_manager_or_skip!();
 
-    // Create a postgres service without required parameters
-    let params = HashMap::new(); // Empty parameters
+    // PostgreSQL needs no parameter (database and username default to
+    // `postgres`), so validation is exercised with a value it refuses: a
+    // username that is not a plain identifier.
+    let params = HashMap::from([("username".to_string(), serde_json::json!("app;drop"))]);
 
     let request = CreateExternalServiceRequest {
         name: "invalid-service".to_string(),
@@ -2582,4 +2684,295 @@ fn a_numeric_port_on_update_is_stored_as_a_string() {
         .expect("valid update");
     strategy.merge_updates(&mut stored, updates).expect("merge");
     assert_eq!(stored["port"], JsonValue::from("6543"));
+}
+
+/// A service linked to its project is deleted in one call with its link:
+/// afterwards nothing is left, not the row, not the link, not the container.
+/// A link to a project the caller was not authorized for refuses the delete
+/// and changes nothing.
+#[cfg(feature = "docker-tests")]
+#[tokio::test]
+async fn delete_service_and_links_removes_the_link_the_row_and_the_container() {
+    use temps_entities::{preset::Preset, project_services, projects};
+
+    let (manager, test_db) = setup_test_manager_or_skip!();
+    let suffix = Utc::now().timestamp_millis();
+    let mut project_ids = Vec::new();
+    for name in ["owned", "other"] {
+        let project = projects::ActiveModel {
+            name: Set(format!("delete-with-links-{name}")),
+            preset: Set(Preset::Static),
+            slug: Set(format!("delete-with-links-{name}-{suffix}")),
+            directory: Set(".".to_string()),
+            main_branch: Set("main".to_string()),
+            repo_name: Set("test-repo".to_string()),
+            repo_owner: Set("test-owner".to_string()),
+            ..Default::default()
+        }
+        .insert(test_db.db.as_ref())
+        .await
+        .expect("insert project");
+        project_ids.push(project.id);
+    }
+    let (owned, other) = (project_ids[0], project_ids[1]);
+
+    let service_name = format!("test-redis-unlink-{suffix}");
+    let service = manager
+        .create_service(CreateExternalServiceRequest {
+            name: service_name.clone(),
+            service_type: ServiceType::Redis,
+            version: Some("7".to_string()),
+            parameters: HashMap::from([(
+                "port".to_string(),
+                JsonValue::String(get_unused_port().to_string()),
+            )]),
+            node_id: None,
+            topology: "standalone".to_string(),
+            members: Vec::new(),
+        })
+        .await
+        .expect("create Redis service");
+    let container_name = crate::externalsvc::redis::redis_container_name(&service_name);
+    let docker = Docker::connect_with_local_defaults().expect("docker client");
+
+    let result = async {
+        manager
+            .link_service_to_project(service.id, owned)
+            .await
+            .map_err(|e| format!("link owned project: {e}"))?;
+        manager
+            .link_service_to_project(service.id, other)
+            .await
+            .map_err(|e| format!("link other project: {e}"))?;
+
+        // Authorized for one of two linked projects: refused, nothing changed.
+        match manager.delete_service_and_links(service.id, &[owned]).await {
+            Err(ExternalServiceError::ServiceHasLinkedProjects {
+                project_count: 1, ..
+            }) => {}
+            other => {
+                return Err(format!(
+                    "expected a refusal naming 1 project, got {other:?}"
+                ))
+            }
+        }
+        let links = project_services::Entity::find()
+            .filter(project_services::Column::ServiceId.eq(service.id))
+            .count(test_db.db.as_ref())
+            .await
+            .map_err(|e| e.to_string())?;
+        if links != 2 {
+            return Err(format!(
+                "a refused delete must keep both links, found {links}"
+            ));
+        }
+        docker
+            .inspect_container(
+                &container_name,
+                None::<bollard::query_parameters::InspectContainerOptions>,
+            )
+            .await
+            .map_err(|e| format!("a refused delete must keep the container: {e}"))?;
+
+        manager
+            .delete_service_and_links(service.id, &[owned, other])
+            .await
+            .map_err(|e| format!("delete with links: {e}"))?;
+
+        if external_services::Entity::find_by_id(service.id)
+            .one(test_db.db.as_ref())
+            .await
+            .map_err(|e| e.to_string())?
+            .is_some()
+        {
+            return Err("the service row survived".to_string());
+        }
+        let links = project_services::Entity::find()
+            .filter(project_services::Column::ServiceId.eq(service.id))
+            .count(test_db.db.as_ref())
+            .await
+            .map_err(|e| e.to_string())?;
+        if links != 0 {
+            return Err(format!("{links} project link(s) survived"));
+        }
+        match docker
+            .inspect_container(
+                &container_name,
+                None::<bollard::query_parameters::InspectContainerOptions>,
+            )
+            .await
+        {
+            Err(bollard::errors::Error::DockerResponseServerError {
+                status_code: 404, ..
+            }) => Ok(()),
+            other => Err(format!("container {container_name} survived: {other:?}")),
+        }
+    }
+    .await;
+
+    if result.is_err() {
+        // Before the delete committed, the manager removes everything; after
+        // it, the row is gone and only the container may be left, so remove
+        // that by its name too. Best effort: the test's own error is the one
+        // that matters.
+        let _ = manager
+            .delete_service_and_links(service.id, &[owned, other])
+            .await;
+        let _ = docker
+            .remove_container(
+                &container_name,
+                Some(
+                    bollard::query_parameters::RemoveContainerOptionsBuilder::default()
+                        .force(true)
+                        .v(true)
+                        .build(),
+                ),
+            )
+            .await;
+    }
+    result.expect("delete with links");
+}
+
+/// Revocation runs one environment at a time, so a failure on a project's
+/// second environment leaves its first one revoked: the error never says
+/// nothing was revoked, names the project that failed part-way and every
+/// project revoked before it, and says how their credentials come back.
+#[test]
+fn a_delete_stopped_mid_revocation_names_every_project_it_touched() {
+    let error = ExternalServiceError::InternalError {
+        reason: "storage engine unreachable".to_string(),
+    };
+
+    let first = super::partial_revocation_reason(9, 4, &[], &error);
+    assert!(!first.contains("no project"), "{first}");
+    assert!(
+        first.contains(
+            "project 4 may already have lost the credentials of some of its environments"
+        ),
+        "{first}"
+    );
+    assert!(first.contains("next deployment"), "{first}");
+    assert!(first.contains("storage engine unreachable"), "{first}");
+    assert!(first.contains("service 9"), "{first}");
+
+    let later = super::partial_revocation_reason(9, 6, &[4, 5], &error);
+    assert!(later.contains("project 6 may already have lost"), "{later}");
+    assert!(
+        later.contains("projects [4, 5] lost all of theirs"),
+        "{later}"
+    );
+}
+
+/// A delete a restore still needs is refused before any linked project's
+/// storage credentials are revoked, so a refused delete takes no project's
+/// access; the check is repeated under the row lock for a restore that
+/// starts in between.
+#[test]
+fn a_delete_refused_for_an_active_restore_revokes_nothing_first() {
+    let source = include_str!("../crud.rs");
+    let start = source
+        .find("async fn delete_service_inner(")
+        .expect("delete_service_inner exists");
+    let body = &source[start..];
+    let first_restore_check = body
+        .find("Self::refuse_active_restore(")
+        .expect("the delete checks for an active restore");
+    let revocation = body
+        .find(".revoke_managed_s3_credentials(")
+        .expect("the delete revokes linked projects' credentials");
+    let locked_check = body[revocation..]
+        .find("Self::refuse_active_restore(txn,")
+        .expect("the check is repeated under the row lock");
+    assert!(first_restore_check < revocation);
+    assert!(locked_check > 0);
+}
+
+fn standalone_request(
+    service_type: ServiceType,
+    parameters: serde_json::Value,
+) -> CreateExternalServiceRequest {
+    CreateExternalServiceRequest {
+        name: "app-cache".to_string(),
+        service_type,
+        version: None,
+        parameters: serde_json::from_value(parameters).expect("parameters are an object"),
+        node_id: None,
+        topology: "standalone".to_string(),
+        members: Vec::new(),
+    }
+}
+
+/// A caller creating several resources at once (a project with its
+/// services) checks every service request up front. The check answers
+/// without touching the database: the mock has no results queued, so any
+/// query would fail the valid case.
+#[tokio::test]
+async fn validate_create_request_refuses_what_creation_would_without_writing() {
+    let db =
+        Arc::new(sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection());
+    let enc = Arc::new(temps_core::EncryptionService::new_from_password(
+        "validate-create-request-test",
+    ));
+    let local = ExternalServiceManager::new_with_handle(
+        db.clone(),
+        enc,
+        Arc::new(DockerHandle::disabled(
+            temps_core::PROFILE_CONTROL_PLANE,
+            temps_core::CONTROL_PLANE_DOCKER_REASON,
+        )),
+        true,
+        Arc::new(temps_dns::DnsRegistry::new(db.clone())),
+    );
+
+    local
+        .validate_create_request(&standalone_request(
+            ServiceType::Redis,
+            serde_json::json!({}),
+        ))
+        .expect("a redis service with generated parameters is valid");
+
+    let internal_key = local
+        .validate_create_request(&standalone_request(
+            ServiceType::Redis,
+            serde_json::json!({"container_name": "someone-elses-container"}),
+        ))
+        .expect_err("an internal-only parameter is refused");
+    assert!(
+        matches!(
+            &internal_key,
+            ExternalServiceError::ParameterValidationFailed { .. }
+        ),
+        "{internal_key}"
+    );
+    assert!(
+        internal_key.to_string().contains("container_name"),
+        "{internal_key}"
+    );
+
+    #[allow(
+        deprecated,
+        reason = "MinIO creation is refused; this asserts the refusal"
+    )]
+    let minio = local
+        .validate_create_request(&standalone_request(
+            ServiceType::Minio,
+            serde_json::json!({}),
+        ))
+        .expect_err("MinIO creation is deprecated");
+    assert!(minio.to_string().contains("deprecated"), "{minio}");
+
+    let control_plane = control_plane_manager_with_db(db);
+    let disabled = control_plane
+        .validate_create_request(&standalone_request(
+            ServiceType::Redis,
+            serde_json::json!({}),
+        ))
+        .expect_err("this server runs no local workloads");
+    assert!(
+        matches!(
+            &disabled,
+            ExternalServiceError::LocalWorkloadsDisabled { name } if name == "app-cache"
+        ),
+        "{disabled}"
+    );
 }

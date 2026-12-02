@@ -72,6 +72,17 @@ describe('projects request fields', () => {
     expect(run.error).toBeUndefined()
     expect(run.bodies[0]?.body).toMatchObject({ name: 'site', hosting: 'external', performance_metrics_enabled: true, expected_slug: 'site' })
   })
+
+  test('create sends the managed services to set up with the project', async () => {
+    const services = [{ name: 'shop-db', service_type: 'postgres', env_aliases: { DATABASE_URL: 'POSTGRES_URL' } }]
+    const run = await runWithApi(
+      registerProjectsCommands,
+      ['projects', 'create', '--manual', '--name', 'shop', '--managed-services', JSON.stringify(services), '--yes'],
+      { 'POST /projects': { id: 9, slug: 'shop', name: 'shop' } },
+    )
+    expect(run.error).toBeUndefined()
+    expect(run.bodies[0]?.body).toMatchObject({ name: 'shop', managed_services: services })
+  })
 })
 
 describe('projects git request fields', () => {
