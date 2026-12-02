@@ -2385,8 +2385,8 @@ const PREVIEW_UNAVAILABLE_PAGE: &str = concat!(
     "</div></body></html>"
 );
 
-/// An administrator turned the preview gateway off (the default on a new
-/// install), so the proxy does not forward workspace previews at all.
+/// An administrator turned the preview gateway off, so the proxy does not
+/// forward this host's workspace previews.
 const PREVIEW_DISABLED_PAGE: &str = concat!(
     "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>Previews Turned Off</title>",
     "<style>body{font-family:-apple-system,BlinkMacSystemFont,sans-serif;display:flex;",
@@ -2702,12 +2702,18 @@ impl LoadBalancer {
                         response.insert_header("Content-Length", page.len().to_string())?;
                         response.insert_header("Cache-Control", "private, no-store")?;
                         response.insert_header("X-Request-ID", &ctx.request_id)?;
+                        let head_only = ctx.method == "HEAD";
                         session
-                            .write_response_header(Box::new(response), false)
+                            .write_response_header(Box::new(response), head_only)
                             .await?;
-                        session
-                            .write_response_body(Some(Bytes::from_static(page.as_bytes())), true)
-                            .await?;
+                        if !head_only {
+                            session
+                                .write_response_body(
+                                    Some(Bytes::from_static(page.as_bytes())),
+                                    true,
+                                )
+                                .await?;
+                        }
                         return Ok(true);
                     }
                     ctx.preview_gateway_port = Some(settings.preview_gateway.effective_host_port());
