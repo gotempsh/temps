@@ -384,10 +384,9 @@ impl PostgresSource {
     /// Execute a raw SQL statement (no result rows expected).
     /// Used for DDL/admin operations like creating roles and granting privileges.
     pub async fn execute_raw(&self, sql: &str) -> Result<()> {
-        self.client
-            .batch_execute(sql)
-            .await
-            .map_err(|e| DataError::QueryFailed(format!("Execute failed: {}", e)))?;
+        self.client.batch_execute(sql).await.map_err(|e| {
+            DataError::QueryFailed(format!("Execute failed: {}", describe_statement_error(&e)))
+        })?;
         Ok(())
     }
 }
@@ -417,6 +416,78 @@ fn format_chain<E: std::error::Error>(err: &E) -> String {
         cause = c.source();
     }
     out
+}
+
+/// Describe a failed *catalog* query: PostgreSQL's own message and SQLSTATE for
+/// a server error (whose `Display` is only "db error"), the cause chain for a
+/// client-side one.
+///
+/// Only for the fixed catalog statements in this file. PostgreSQL messages can
+/// quote statement tokens and values, so a statement that embeds a credential
+/// or evaluates user data goes through [`describe_statement_error`] instead.
+/// DETAIL, HINT, context and statement text are left out for the same reason.
+fn describe_catalog_error(error: &tokio_postgres::Error) -> String {
+    match error.as_db_error() {
+        Some(db) => format!("{} (SQLSTATE {})", db.message(), db.code().code()),
+        None => format_chain(error),
+    }
+}
+
+/// Describe a failed statement whose text or data may be sensitive: the
+/// SQLSTATE identifies the cause, while PostgreSQL's message is withheld because
+/// it can quote a password from the statement or a value from a row.
+fn describe_statement_error(error: &tokio_postgres::Error) -> String {
+    match error.as_db_error() {
+        Some(db) => format!("PostgreSQL error (SQLSTATE {})", db.code().code()),
+        None => format_chain(error),
+    }
+}
+
+/// Columns [`database_container`] reads from `pg_database`.
+///
+/// `pg_database_size` raises an error, failing the whole query, unless the role
+/// has CONNECT on that database or the privileges of `pg_read_all_stats`. The
+/// condition mirrors that check, so an unreadable size is NULL instead.
+const DATABASE_CONTAINER_COLUMNS: &str = "\
+    datname, \
+    CASE WHEN has_database_privilege(oid, 'CONNECT') \
+              OR pg_has_role('pg_read_all_stats', 'USAGE') \
+         THEN pg_database_size(oid) \
+    END AS size_bytes, \
+    pg_get_userbyid(datdba) AS owner, \
+    pg_encoding_to_char(encoding) AS encoding";
+
+/// Build the container for one [`DATABASE_CONTAINER_COLUMNS`] row. A size the
+/// role cannot read is left out of the metadata rather than reported as zero.
+fn database_container(row: &tokio_postgres::Row) -> ContainerInfo {
+    let name: String = row.get(0);
+    let size_bytes: Option<i64> = row.try_get(1).ok();
+    let owner: Option<String> = row.try_get(2).ok();
+    let encoding: Option<String> = row.try_get(3).ok();
+
+    let mut metadata = HashMap::new();
+    if let Some(size) = size_bytes {
+        metadata.insert("size_bytes".to_string(), serde_json::json!(size));
+    }
+    if let Some(own) = owner {
+        metadata.insert("owner".to_string(), serde_json::json!(own));
+    }
+    if let Some(enc) = encoding {
+        metadata.insert("encoding".to_string(), serde_json::json!(enc));
+    }
+
+    ContainerInfo {
+        name,
+        container_type: ContainerType::Database,
+        capabilities: ContainerCapabilities {
+            can_contain_containers: true,
+            can_contain_entities: false,
+            child_container_type: Some(ContainerType::Schema),
+            entity_type_label: None,
+            entity_count_hint: None,
+        },
+        metadata,
+    }
 }
 
 /// Reject subqueries and function-call syntax in an already string-stripped,
@@ -1545,54 +1616,19 @@ impl DataSource for PostgresSource {
             0 => {
                 debug!("Listing PostgreSQL databases");
 
-                let query = r#"
-                    SELECT
-                        datname,
-                        pg_database_size(datname) as size_bytes,
-                        pg_get_userbyid(datdba) as owner,
-                        pg_encoding_to_char(encoding) as encoding
-                    FROM pg_database
-                    WHERE datistemplate = false
-                    ORDER BY datname
-                "#;
+                let query = format!(
+                    "SELECT {DATABASE_CONTAINER_COLUMNS} FROM pg_database \
+                     WHERE datistemplate = false ORDER BY datname"
+                );
 
-                let rows = client.query(query, &[]).await.map_err(|e| {
-                    DataError::QueryFailed(format!("Failed to list databases: {}", e))
+                let rows = client.query(&query, &[]).await.map_err(|e| {
+                    DataError::QueryFailed(format!(
+                        "Failed to list databases: {}",
+                        describe_catalog_error(&e)
+                    ))
                 })?;
 
-                let databases: Vec<ContainerInfo> = rows
-                    .iter()
-                    .map(|row| {
-                        let name: String = row.get(0);
-                        let size_bytes: Option<i64> = row.try_get(1).ok();
-                        let owner: Option<String> = row.try_get(2).ok();
-                        let encoding: Option<String> = row.try_get(3).ok();
-
-                        let mut metadata = HashMap::new();
-                        if let Some(size) = size_bytes {
-                            metadata.insert("size_bytes".to_string(), serde_json::json!(size));
-                        }
-                        if let Some(own) = owner {
-                            metadata.insert("owner".to_string(), serde_json::json!(own));
-                        }
-                        if let Some(enc) = encoding {
-                            metadata.insert("encoding".to_string(), serde_json::json!(enc));
-                        }
-
-                        ContainerInfo {
-                            name,
-                            container_type: ContainerType::Database,
-                            capabilities: ContainerCapabilities {
-                                can_contain_containers: true,
-                                can_contain_entities: false,
-                                child_container_type: Some(ContainerType::Schema),
-                                entity_type_label: None,
-                                entity_count_hint: None,
-                            },
-                            metadata,
-                        }
-                    })
-                    .collect();
+                let databases: Vec<ContainerInfo> = rows.iter().map(database_container).collect();
 
                 debug!("Found {} databases", databases.len());
                 Ok(databases)
@@ -1630,7 +1666,10 @@ impl DataSource for PostgresSource {
                 "#;
 
                 let rows = client.query(query, &[]).await.map_err(|e| {
-                    DataError::QueryFailed(format!("Failed to list schemas: {}", e))
+                    DataError::QueryFailed(format!(
+                        "Failed to list schemas: {}",
+                        describe_catalog_error(&e)
+                    ))
                 })?;
 
                 let schemas: Vec<ContainerInfo> = rows
@@ -1679,54 +1718,25 @@ impl DataSource for PostgresSource {
             1 => {
                 let database_name = &path.segments[0];
 
-                let query = r#"
-                    SELECT
-                        datname,
-                        pg_database_size(datname) as size_bytes,
-                        pg_get_userbyid(datdba) as owner,
-                        pg_encoding_to_char(encoding) as encoding
-                    FROM pg_database
-                    WHERE datname = $1
-                "#;
+                let query = format!(
+                    "SELECT {DATABASE_CONTAINER_COLUMNS} FROM pg_database WHERE datname = $1"
+                );
 
                 let row = client
-                    .query_one(query, &[database_name])
+                    .query_opt(&query, &[database_name])
                     .await
                     .map_err(|e| {
-                        DataError::NotFound(format!(
-                            "Database '{}' not found: {}",
-                            database_name, e
+                        DataError::QueryFailed(format!(
+                            "Failed to get info for database '{}': {}",
+                            database_name,
+                            describe_catalog_error(&e)
                         ))
+                    })?
+                    .ok_or_else(|| {
+                        DataError::NotFound(format!("Database '{}' not found", database_name))
                     })?;
 
-                let name: String = row.get(0);
-                let size_bytes: Option<i64> = row.try_get(1).ok();
-                let owner: Option<String> = row.try_get(2).ok();
-                let encoding: Option<String> = row.try_get(3).ok();
-
-                let mut metadata = HashMap::new();
-                if let Some(size) = size_bytes {
-                    metadata.insert("size_bytes".to_string(), serde_json::json!(size));
-                }
-                if let Some(own) = owner {
-                    metadata.insert("owner".to_string(), serde_json::json!(own));
-                }
-                if let Some(enc) = encoding {
-                    metadata.insert("encoding".to_string(), serde_json::json!(enc));
-                }
-
-                Ok(ContainerInfo {
-                    name,
-                    container_type: ContainerType::Database,
-                    capabilities: ContainerCapabilities {
-                        can_contain_containers: true,
-                        can_contain_entities: false,
-                        child_container_type: Some(ContainerType::Schema),
-                        entity_type_label: None,
-                        entity_count_hint: None,
-                    },
-                    metadata,
-                })
+                Ok(database_container(&row))
             }
 
             // Depth 2: Get schema info
@@ -1748,7 +1758,12 @@ impl DataSource for PostgresSource {
                 "#;
 
                 let row = client.query_one(query, &[schema_name]).await.map_err(|e| {
-                    DataError::NotFound(format!("Schema '{}' not found: {}", schema_name, e))
+                    // COUNT(*) always returns a row, so this is never an absence.
+                    DataError::QueryFailed(format!(
+                        "Failed to get info for schema '{}': {}",
+                        schema_name,
+                        describe_catalog_error(&e)
+                    ))
                 })?;
 
                 let entity_count: i64 = row.get(0);
@@ -1828,7 +1843,8 @@ impl DataSource for PostgresSource {
         let rows = client.query(query, &[schema_name]).await.map_err(|e| {
             DataError::QueryFailed(format!(
                 "Failed to list tables in schema '{}': {}",
-                schema_name, e
+                schema_name,
+                describe_catalog_error(&e)
             ))
         })?;
 
@@ -1910,13 +1926,18 @@ impl DataSource for PostgresSource {
         "#;
 
         let row = client
-            .query_one(query, &[schema_name, &entity_name])
+            .query_opt(query, &[schema_name, &entity_name])
             .await
             .map_err(|e| {
-                DataError::NotFound(format!(
-                    "Table '{}.{}' not found: {}",
-                    schema_name, entity_name, e
+                DataError::QueryFailed(format!(
+                    "Failed to get info for table '{}.{}': {}",
+                    schema_name,
+                    entity_name,
+                    describe_catalog_error(&e)
                 ))
+            })?
+            .ok_or_else(|| {
+                DataError::NotFound(format!("Table '{}.{}' not found", schema_name, entity_name))
             })?;
 
         let table_type: String = row.get(0);
@@ -1979,7 +2000,9 @@ impl DataSource for PostgresSource {
             .map_err(|e| {
                 DataError::SchemaError(format!(
                     "Failed to get schema for table '{}.{}': {}",
-                    schema_name, entity_name, e
+                    schema_name,
+                    entity_name,
+                    describe_catalog_error(&e)
                 ))
             })?;
 
@@ -2055,7 +2078,10 @@ impl Introspect for PostgresSource {
             .query_one(query, &[schema_name, &entity_name, &field])
             .await
             .map_err(|e| {
-                DataError::QueryFailed(format!("Failed to check field existence: {}", e))
+                DataError::QueryFailed(format!(
+                    "Failed to check field existence: {}",
+                    describe_catalog_error(&e)
+                ))
             })?;
 
         let count: i64 = row.get(0);
@@ -2082,12 +2108,21 @@ impl Introspect for PostgresSource {
         "#;
 
         let row = client
-            .query_one(query, &[schema_name, &entity_name, &field])
+            .query_opt(query, &[schema_name, &entity_name, &field])
             .await
             .map_err(|e| {
+                DataError::QueryFailed(format!(
+                    "Failed to get the type of field '{}' in table '{}.{}': {}",
+                    field,
+                    schema_name,
+                    entity_name,
+                    describe_catalog_error(&e)
+                ))
+            })?
+            .ok_or_else(|| {
                 DataError::NotFound(format!(
-                    "Field '{}' not found in table '{}.{}': {}",
-                    field, schema_name, entity_name, e
+                    "Field '{}' not found in table '{}.{}'",
+                    field, schema_name, entity_name
                 ))
             })?;
 
@@ -2343,10 +2378,12 @@ impl Queryable for PostgresSource {
             warn!("Failed to set statement_timeout for data browser count: {e}");
         }
 
-        let row = client
-            .query_one(&sql, &[])
-            .await
-            .map_err(|e| DataError::QueryFailed(format!("Count query failed: {}", e)))?;
+        let row = client.query_one(&sql, &[]).await.map_err(|e| {
+            DataError::QueryFailed(format!(
+                "Count query failed: {}",
+                describe_statement_error(&e)
+            ))
+        })?;
 
         let count: i64 = row.get(0);
         Ok(count as u64)
@@ -2373,7 +2410,12 @@ impl Queryable for PostgresSource {
         let row = client
             .query_one(query, &[schema_name, &entity_name])
             .await
-            .map_err(|e| DataError::QueryFailed(format!("Entity existence check failed: {}", e)))?;
+            .map_err(|e| {
+                DataError::QueryFailed(format!(
+                    "Entity existence check failed: {}",
+                    describe_catalog_error(&e)
+                ))
+            })?;
 
         let count: i64 = row.get(0);
         Ok(count > 0)
@@ -3625,6 +3667,368 @@ mod tests {
                 .expect_err("count path must reject a quoted function identifier");
             assert!(matches!(count_error, DataError::InvalidQuery(_)));
         }
+    }
+
+    /// A real PostgreSQL seen by the data browser: an administrator, and a
+    /// role that is neither a superuser nor a member of `pg_read_all_stats`.
+    /// The `restricted` database refuses `CONNECT` to everyone but its owner.
+    struct BrowserFixture {
+        _container: testcontainers::ContainerAsync<GenericImage>,
+        host: String,
+        port: u16,
+        admin: PostgresSource,
+        browser: PostgresSource,
+    }
+
+    impl BrowserFixture {
+        /// `None` when no container runtime is available; the caller skips.
+        async fn start(test: &str) -> Option<Self> {
+            let container = match GenericImage::new("postgres", "18-alpine")
+                .with_exposed_port(ContainerPort::Tcp(5432))
+                .with_wait_for(WaitFor::message_on_stderr(
+                    "database system is ready to accept connections",
+                ))
+                .with_env_var("POSTGRES_DB", "postgres")
+                .with_env_var("POSTGRES_USER", "postgres")
+                .with_env_var("POSTGRES_HOST_AUTH_METHOD", "trust")
+                .with_test_labels()
+                .start()
+                .await
+            {
+                Ok(container) => container,
+                Err(error) if container_runtime_unavailable(&error.to_string()) => {
+                    eprintln!("Docker unavailable; skipping {test}: {error}");
+                    return None;
+                }
+                Err(error) => panic!("failed to start the PostgreSQL container: {error}"),
+            };
+            let host = container
+                .get_host()
+                .await
+                .expect("started PostgreSQL container must expose its host")
+                .to_string();
+            let port = container
+                .get_host_port_ipv4(5432)
+                .await
+                .expect("started PostgreSQL container must expose port 5432");
+
+            // The image's temporary init server also logs "ready"; the final
+            // server is the one that listens on TCP.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            let admin = loop {
+                match PostgresSource::connect(&host, port, "postgres", "", "postgres").await {
+                    Ok(admin) => break admin,
+                    Err(error) if std::time::Instant::now() > deadline => {
+                        panic!("PostgreSQL never accepted a connection: {error}")
+                    }
+                    Err(_) => tokio::time::sleep(std::time::Duration::from_millis(250)).await,
+                }
+            };
+            for statement in [
+                "CREATE ROLE browser LOGIN",
+                // CREATE DATABASE cannot share a batch with other statements.
+                "CREATE DATABASE restricted",
+                "REVOKE CONNECT ON DATABASE restricted FROM PUBLIC",
+                "CREATE TABLE public.items (id integer)",
+                "GRANT SELECT ON public.items TO browser",
+            ] {
+                admin
+                    .client
+                    .batch_execute(statement)
+                    .await
+                    .unwrap_or_else(|error| panic!("{statement}: {error:?}"));
+            }
+            let browser = PostgresSource::connect(&host, port, "browser", "", "postgres")
+                .await
+                .expect("the browser role must be able to connect");
+
+            Some(Self {
+                _container: container,
+                host,
+                port,
+                admin,
+                browser,
+            })
+        }
+
+        async fn admin_execute(&self, statement: &str) {
+            self.admin
+                .client
+                .batch_execute(statement)
+                .await
+                .unwrap_or_else(|error| panic!("{statement}: {error:?}"));
+        }
+    }
+
+    fn assert_query_failed(error: DataError, expected: &[&str]) {
+        let DataError::QueryFailed(message) = error else {
+            panic!("expected QueryFailed, got {error:?}");
+        };
+        for part in expected {
+            assert!(
+                message.contains(part),
+                "'{part}' is missing from: {message}"
+            );
+        }
+        assert!(!message.contains("db error"), "opaque message: {message}");
+    }
+
+    #[tokio::test]
+    async fn databases_whose_size_cannot_be_read_are_listed_without_a_size() {
+        let Some(fixture) = BrowserFixture::start("unreadable database size test").await else {
+            return;
+        };
+        let restricted = ContainerPath::from_slice(&["restricted"]);
+
+        // The premise: PostgreSQL refuses the size of this database to this role.
+        let refusal = fixture
+            .browser
+            .client
+            .query("SELECT pg_database_size('restricted')", &[])
+            .await
+            .expect_err("the size of a database without CONNECT must be refused");
+        assert_eq!(
+            refusal.code(),
+            Some(&tokio_postgres::error::SqlState::INSUFFICIENT_PRIVILEGE)
+        );
+
+        let databases = fixture
+            .browser
+            .list_containers(&ContainerPath::from_slice(&[]))
+            .await
+            .expect("one unreadable size must not fail the listing");
+        let names: Vec<&str> = databases.iter().map(|db| db.name.as_str()).collect();
+        assert_eq!(names, ["postgres", "restricted"]);
+        assert!(
+            databases[0].metadata["size_bytes"]
+                .as_i64()
+                .is_some_and(|size| size > 0),
+            "a readable size is still reported: {:?}",
+            databases[0].metadata
+        );
+        assert!(!databases[1].metadata.contains_key("size_bytes"));
+        assert_eq!(databases[1].metadata["owner"], "postgres");
+        assert_eq!(databases[1].metadata["encoding"], "UTF8");
+
+        let info = fixture
+            .browser
+            .get_container_info(&restricted)
+            .await
+            .expect("an unreadable size must not fail the database info");
+        assert_eq!(info.name, "restricted");
+        assert!(!info.metadata.contains_key("size_bytes"));
+        assert_eq!(info.metadata["owner"], "postgres");
+
+        // pg_read_all_stats lifts the restriction without granting CONNECT.
+        fixture
+            .admin_execute("GRANT pg_read_all_stats TO browser")
+            .await;
+        let databases = fixture
+            .browser
+            .list_containers(&ContainerPath::from_slice(&[]))
+            .await
+            .expect("databases must be listed");
+        assert!(databases
+            .iter()
+            .all(|db| db.metadata.contains_key("size_bytes")));
+        let info = fixture
+            .browser
+            .get_container_info(&restricted)
+            .await
+            .expect("database info must be read");
+        assert!(info.metadata.contains_key("size_bytes"));
+    }
+
+    #[tokio::test]
+    async fn failed_navigation_reports_postgres_message_and_only_absence_is_not_found() {
+        let Some(fixture) = BrowserFixture::start("navigation error test").await else {
+            return;
+        };
+        let browser = &fixture.browser;
+        let root = ContainerPath::from_slice(&[]);
+        let database = ContainerPath::from_slice(&["postgres"]);
+        let schema = ContainerPath::from_slice(&["postgres", "public"]);
+
+        // Absence is NotFound.
+        let error = browser
+            .get_container_info(&ContainerPath::from_slice(&["absent"]))
+            .await
+            .expect_err("an absent database must not be found");
+        assert!(
+            matches!(&error, DataError::NotFound(message) if message.contains("'absent'")),
+            "{error:?}"
+        );
+        let error = browser
+            .get_entity_info(&schema, "absent")
+            .await
+            .expect_err("an absent table must not be found");
+        assert!(
+            matches!(&error, DataError::NotFound(message) if message.contains("'public.absent'")),
+            "{error:?}"
+        );
+        let error = browser
+            .get_field_type(&schema, "items", "absent")
+            .await
+            .expect_err("an absent field must not be found");
+        assert!(
+            matches!(&error, DataError::NotFound(message) if message.contains("'absent'")),
+            "{error:?}"
+        );
+
+        // Anything else is QueryFailed with PostgreSQL's own message.
+        fixture
+            .admin_execute(
+                "REVOKE EXECUTE ON FUNCTION pg_encoding_to_char(integer) FROM PUBLIC; \
+                 REVOKE SELECT ON information_schema.tables, information_schema.columns, \
+                 information_schema.schemata FROM PUBLIC",
+            )
+            .await;
+        let refused = |object| [object, "SQLSTATE 42501"];
+        let function = refused("permission denied for function pg_encoding_to_char");
+        let tables = refused("permission denied for view tables");
+        let columns = refused("permission denied for view columns");
+
+        assert_query_failed(
+            browser.list_containers(&root).await.expect_err("refused"),
+            &function,
+        );
+        assert_query_failed(
+            browser
+                .get_container_info(&database)
+                .await
+                .expect_err("refused"),
+            &function,
+        );
+        assert_query_failed(
+            browser
+                .list_containers(&database)
+                .await
+                .expect_err("refused"),
+            &["permission denied for view", "SQLSTATE 42501"],
+        );
+        assert_query_failed(
+            browser
+                .get_container_info(&schema)
+                .await
+                .expect_err("refused"),
+            &tables,
+        );
+        assert_query_failed(
+            browser.list_entities(&schema).await.expect_err("refused"),
+            &tables,
+        );
+        assert_query_failed(
+            browser
+                .get_entity_info(&schema, "items")
+                .await
+                .expect_err("refused"),
+            &tables,
+        );
+        assert_query_failed(
+            browser
+                .entity_exists(&schema, "items")
+                .await
+                .expect_err("refused"),
+            &tables,
+        );
+        assert_query_failed(
+            browser
+                .field_exists(&schema, "items", "id")
+                .await
+                .expect_err("refused"),
+            &columns,
+        );
+        assert_query_failed(
+            browser
+                .get_field_type(&schema, "items", "id")
+                .await
+                .expect_err("refused"),
+            &columns,
+        );
+        let error = browser
+            .get_schema(&schema, "items")
+            .await
+            .expect_err("refused");
+        assert!(
+            matches!(&error, DataError::SchemaError(message)
+                if columns.iter().all(|part| message.contains(part))),
+            "{error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_lost_connection_is_not_reported_as_a_missing_database() {
+        let Some(fixture) = BrowserFixture::start("lost connection test").await else {
+            return;
+        };
+        let doomed =
+            PostgresSource::connect(&fixture.host, fixture.port, "browser", "", "postgres")
+                .await
+                .expect("the browser role must be able to connect");
+        let pid: i32 = doomed
+            .client
+            .query_one("SELECT pg_backend_pid()", &[])
+            .await
+            .expect("backend pid")
+            .get(0);
+        fixture
+            .admin_execute(&format!("SELECT pg_terminate_backend({pid})"))
+            .await;
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !doomed.client.is_closed() {
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("the terminated connection must close");
+
+        // "connection closed" is what the query service matches to reconnect.
+        assert_query_failed(
+            doomed
+                .get_container_info(&ContainerPath::from_slice(&["postgres"]))
+                .await
+                .expect_err("a closed connection must fail"),
+            &["'postgres'", "connection closed"],
+        );
+    }
+
+    #[tokio::test]
+    async fn statement_errors_carry_the_sqlstate_but_never_statement_or_row_text() {
+        let Some(fixture) = BrowserFixture::start("error redaction test").await else {
+            return;
+        };
+
+        // PostgreSQL quotes the offending token of a statement, and callers of
+        // `execute_raw` write passwords into theirs.
+        let error = fixture
+            .admin
+            .execute_raw("CREATE ROLE other LOGIN PASSWORD synthetic_secret")
+            .await
+            .expect_err("an unquoted password is a syntax error");
+        assert!(!error.to_string().contains("synthetic_secret"), "{error}");
+        assert_query_failed(error, &["SQLSTATE 42601"]);
+
+        // A view's own expressions can quote row values.
+        fixture
+            .admin_execute(
+                "CREATE TABLE public.notes (body text); \
+                 INSERT INTO public.notes VALUES ('synthetic_secret'); \
+                 CREATE VIEW public.numbers AS \
+                 SELECT DISTINCT body::integer AS number FROM public.notes; \
+                 GRANT SELECT ON public.numbers TO browser",
+            )
+            .await;
+        let error = fixture
+            .browser
+            .count(
+                &ContainerPath::from_slice(&["postgres", "public"]),
+                "numbers",
+                None,
+            )
+            .await
+            .expect_err("the view's cast must fail");
+        assert!(!error.to_string().contains("synthetic_secret"), "{error}");
+        assert_query_failed(error, &["SQLSTATE 22P02"]);
     }
 
     #[test]
