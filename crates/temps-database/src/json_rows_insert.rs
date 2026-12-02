@@ -341,9 +341,7 @@ impl Serialize for BoundValue<'_> {
             Value::ChronoDateTimeWithTimeZone(v) => or_null(serializer, v, |s, v| {
                 s.serialize_str(&json_timestamp(&v.with_timezone(&chrono::Utc)))
             }),
-            Value::ChronoDate(v) => {
-                or_null(serializer, v, |s, v| s.collect_str(&v.format("%Y-%m-%d")))
-            }
+            Value::ChronoDate(v) => or_null(serializer, v, |s, v| s.serialize_str(&json_date(v))),
             Value::Uuid(v) => or_null(serializer, v, |s, v| s.collect_str(v)),
             Value::Array(_, items) => or_null(serializer, items, |s, items| {
                 let mut seq = s.serialize_seq(Some(items.len()))?;
@@ -404,14 +402,44 @@ fn float_spelling(value: f64) -> Option<&'static str> {
 /// (2000-01-01), truncated toward zero: a sub-microsecond remainder rounds
 /// down after the epoch and up before it.
 pub fn json_timestamp(value: &chrono::DateTime<chrono::Utc>) -> String {
-    let bound = postgres_epoch().and_then(|epoch| {
-        let micros = value.signed_duration_since(epoch).num_microseconds()?;
-        epoch.checked_add_signed(chrono::TimeDelta::microseconds(micros))
-    });
-    bound
-        .unwrap_or(*value)
-        .format("%Y-%m-%dT%H:%M:%S%.6fZ")
-        .to_string()
+    use chrono::Timelike;
+    let bound = postgres_epoch()
+        .and_then(|epoch| {
+            let micros = value.signed_duration_since(epoch).num_microseconds()?;
+            epoch.checked_add_signed(chrono::TimeDelta::microseconds(micros))
+        })
+        .unwrap_or(*value);
+    let (date, era) = postgres_date_parts(&bound.date_naive());
+    format!(
+        "{date}T{:02}:{:02}:{:02}.{:06}Z{era}",
+        bound.hour(),
+        bound.minute(),
+        bound.second(),
+        bound.nanosecond() % 1_000_000_000 / 1_000,
+    )
+}
+
+/// A date in PostgreSQL's input notation: `YYYY-MM-DD`, with years up to
+/// 1 BC (chrono's year 0 and earlier) written as the positive year followed
+/// by ` BC`, which is the only way PostgreSQL reads them as text.
+pub fn json_date(value: &chrono::NaiveDate) -> String {
+    let (date, era) = postgres_date_parts(value);
+    format!("{date}{era}")
+}
+
+/// `YYYY-MM-DD` and the era suffix (`""` or `" BC"`) of `value`.
+fn postgres_date_parts(value: &chrono::NaiveDate) -> (String, &'static str) {
+    use chrono::Datelike;
+    let year = value.year();
+    let (year, era) = if year <= 0 {
+        (1 - i64::from(year), " BC")
+    } else {
+        (i64::from(year), "")
+    };
+    (
+        format!("{year:04}-{:02}-{:02}", value.month(), value.day()),
+        era,
+    )
 }
 
 /// [`json_timestamp`] as a `serialize_with` function, for timestamp fields of
@@ -488,8 +516,11 @@ mod tests {
     async fn rows_land_typed_with_nulls_in_array_order() {
         let test_db = match temps_test_utils::TestDatabase::new().await {
             Ok(db) => db,
+            // Only a missing local container runtime skips: with an external
+            // database configured, every setup error is a failure.
             Err(error)
-                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+                if !temps_test_utils::external_database_configured()
+                    && temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
             {
                 eprintln!("Skipping JSON rows insert test, no container runtime: {error}");
                 return;
@@ -508,6 +539,7 @@ mod tests {
                 doc jsonb,
                 ratio real NOT NULL,
                 seen timestamptz,
+                day date,
                 UNIQUE (name)
             )",
         )
@@ -517,7 +549,7 @@ mod tests {
         let insert = JsonRowsInsert::new(
             "json_rows_insert_probe",
             &["at"],
-            &["name", "code", "big", "flag", "doc", "ratio", "seen"],
+            &["name", "code", "big", "flag", "doc", "ratio", "seen", "day"],
         )
         .unwrap()
         .with_suffix("ON CONFLICT (name) DO NOTHING");
@@ -529,11 +561,18 @@ mod tests {
         let before_epoch = chrono::DateTime::parse_from_rfc3339("1999-12-31T23:59:59.999999500Z")
             .unwrap()
             .with_timezone(&chrono::Utc);
+        // 1 BC (chrono's year 0), which PostgreSQL reads only as `... BC`.
+        let bc = chrono::NaiveDate::from_ymd_opt(0, 2, 29)
+            .unwrap()
+            .and_hms_micro_opt(1, 2, 3, 4)
+            .unwrap()
+            .and_utc();
         let rows = [
             serde_json::json!({"name": "third", "code": 3, "big": 9_007_199_254_740_993_i64, "flag": true, "doc": {"k": [1, 2]}, "ratio": json_float(0.5)}),
             serde_json::json!({"name": "first", "code": null, "flag": null, "ratio": json_float(f64::NAN)}),
             serde_json::json!({"name": "second", "big": -1, "flag": false, "doc": "text", "ratio": json_float(f64::NEG_INFINITY), "seen": json_timestamp(&at)}),
             serde_json::json!({"name": "fourth", "ratio": json_float(-0.0), "seen": json_timestamp(&before_epoch)}),
+            serde_json::json!({"name": "fifth", "ratio": 1, "seen": json_timestamp(&bc), "day": json_date(&bc.date_naive())}),
         ];
         db.execute(insert.statement(vec![Value::from(at)], &rows).unwrap())
             .await
@@ -558,7 +597,7 @@ mod tests {
             .collect();
         assert_eq!(
             names,
-            ["third", "first", "second", "fourth"],
+            ["third", "first", "second", "fourth", "fifth"],
             "array order kept"
         );
         for row in &found {
@@ -594,7 +633,23 @@ mod tests {
             .iter()
             .map(|row| row.try_get::<String>("", "ratio").unwrap())
             .collect();
-        assert_eq!(ratios, ["0.5", "NaN", "-Infinity", "-0"]);
+        assert_eq!(ratios, ["0.5", "NaN", "-Infinity", "-0", "1"]);
+        let bc_as_bound = db
+            .query_one(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT COUNT(*)::bigint AS n FROM json_rows_insert_probe \
+                 WHERE name = 'fifth' AND seen = $1 AND day = $2",
+                [Value::from(bc), Value::from(bc.date_naive())],
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get::<i64>("", "n")
+            .unwrap();
+        assert_eq!(
+            bc_as_bound, 1,
+            "BC timestamp and date match their bound forms"
+        );
         let same_as_bound = db
             .query_one(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
@@ -639,7 +694,7 @@ mod tests {
             .unwrap()
             .try_get::<i64>("", "n")
             .unwrap();
-        assert_eq!(count, 4);
+        assert_eq!(count, 5);
     }
 
     #[test]
@@ -742,5 +797,17 @@ mod tests {
             .unwrap()
             .with_timezone(&chrono::Utc);
         assert_eq!(json_timestamp(&aligned), "1970-01-01T00:00:00.000001Z");
+        // Chrono's year 0 is 1 BC, which PostgreSQL reads only with a suffix.
+        let year_zero = chrono::NaiveDate::from_ymd_opt(0, 3, 4)
+            .unwrap()
+            .and_hms_micro_opt(5, 6, 7, 8)
+            .unwrap()
+            .and_utc();
+        assert_eq!(json_timestamp(&year_zero), "0001-03-04T05:06:07.000008Z BC");
+        let date = |y, m, d| chrono::NaiveDate::from_ymd_opt(y, m, d).unwrap();
+        assert_eq!(json_date(&date(2026, 1, 2)), "2026-01-02");
+        assert_eq!(json_date(&date(0, 1, 1)), "0001-01-01 BC");
+        assert_eq!(json_date(&date(-44, 3, 15)), "0045-03-15 BC");
+        assert_eq!(json_date(&date(12_345, 6, 7)), "12345-06-07");
     }
 }
