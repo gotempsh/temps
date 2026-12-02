@@ -322,6 +322,25 @@ impl StandaloneSandboxRegistry {
         Ok(handle)
     }
 
+    /// Whether the sandbox's data network exists. A sandbox whose compute is
+    /// gone has nothing left that could use one.
+    pub async fn has_application_network(
+        &self,
+        id: i32,
+        public_id: &str,
+        network_name: &str,
+    ) -> Result<bool, AgentError> {
+        match self.get_or_recover(id, public_id).await {
+            Ok(handle) => {
+                self.provider
+                    .has_application_network(&handle, network_name)
+                    .await
+            }
+            Err(AgentError::SandboxNotFound { .. }) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Reconcile the isolated data-plane network for an application workspace.
     pub async fn configure_application_network(
         &self,

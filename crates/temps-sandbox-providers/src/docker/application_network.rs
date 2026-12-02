@@ -15,7 +15,14 @@ use futures::StreamExt;
 
 const IMAGE: &str = "alpine:3.20";
 
-async fn start(docker: &Docker, name: &str) -> Result<String, bollard::errors::Error> {
+/// The containers this test created, for its cleanup.
+type Created = Arc<std::sync::Mutex<Vec<String>>>;
+
+async fn start(
+    docker: &Docker,
+    created_ids: &Created,
+    name: &str,
+) -> Result<String, bollard::errors::Error> {
     let created = docker
         .create_container(
             Some(CreateContainerOptionsBuilder::new().name(name).build()),
@@ -30,6 +37,10 @@ async fn start(docker: &Docker, name: &str) -> Result<String, bollard::errors::E
             },
         )
         .await?;
+    created_ids
+        .lock()
+        .expect("created containers")
+        .push(created.id.clone());
     docker.start_container(name, None).await?;
     // `none` cannot be combined with another network.
     docker
@@ -95,6 +106,7 @@ async fn resolves(docker: &Docker, container: &str, host: &str) -> bool {
 
 async fn exercise(
     docker: &Arc<Docker>,
+    created: &Created,
     network: &str,
     sandbox: &str,
     database: &str,
@@ -103,7 +115,9 @@ async fn exercise(
     let provider = DockerSandboxProvider::new(docker.clone(), DockerSandboxConfig::default());
     let handle = SandboxHandle {
         node_id: None,
-        sandbox_id: start(docker, sandbox).await.expect("start the sandbox"),
+        sandbox_id: start(docker, created, sandbox)
+            .await
+            .expect("start the sandbox"),
         sandbox_name: sandbox.to_string(),
         work_dir: std::path::PathBuf::from("/workspace"),
         backend: crate::SandboxBackend::Docker,
@@ -111,7 +125,9 @@ async fn exercise(
         conditions: Vec::new(),
     };
     for service in [database, dotted] {
-        start(docker, service).await.expect("start a service");
+        start(docker, created, service)
+            .await
+            .expect("start a service");
     }
     let both = [database.to_string(), dotted.to_string()];
 
@@ -135,6 +151,11 @@ async fn exercise(
     provider
         .configure_application_network(&handle, network, &both)
         .await?;
+    assert_eq!(
+        endpoint_id(docker, network, sandbox).await,
+        first,
+        "giving a service its alias keeps the connections to the others"
+    );
     let alias = temps_core::sandbox_host_name(dotted);
     assert!(
         resolves(docker, sandbox, &alias).await,
@@ -179,6 +200,35 @@ async fn exercise(
         "adding a service keeps the sandbox's open connections"
     );
     assert!(endpoint_id(docker, network, database).await.is_some());
+
+    docker
+        .stop_container(
+            database,
+            Some(bollard::query_parameters::StopContainerOptions {
+                t: Some(0),
+                ..Default::default()
+            }),
+        )
+        .await
+        .expect("stop the database");
+    provider
+        .configure_application_network(&handle, network, &both[1..])
+        .await?;
+    docker
+        .start_container(database, None)
+        .await
+        .expect("start the database");
+    assert_eq!(
+        endpoint_id(docker, network, database).await,
+        None,
+        "a service revoked while it was stopped must not rejoin when it starts"
+    );
+    assert!(provider.has_application_network(&handle, network).await?);
+    assert!(
+        !provider
+            .has_application_network(&handle, &format!("{network}-absent"))
+            .await?
+    );
     Ok(())
 }
 
@@ -232,18 +282,19 @@ async fn only_a_revocation_drops_a_sandboxs_open_connections() {
     let database = format!("data-net-postgres-{id}");
     let dotted = format!("data-net-rustfs-{id}.prod");
 
+    let created = Created::default();
     // In a task, so a failed assertion still reaches the cleanup below.
     let outcome = tokio::spawn({
-        let (docker, network) = (docker.clone(), network.clone());
-        let (sandbox, database, dotted) = (sandbox.clone(), database.clone(), dotted.clone());
-        async move { exercise(&docker, &network, &sandbox, &database, &dotted).await }
+        let (docker, network, created) = (docker.clone(), network.clone(), created.clone());
+        async move { exercise(&docker, &created, &network, &sandbox, &database, &dotted).await }
     })
     .await;
 
-    for container in [&sandbox, &database, &dotted] {
+    let created = created.lock().expect("created containers").clone();
+    for container in created {
         let _ = docker
             .remove_container(
-                container,
+                &container,
                 Some(RemoveContainerOptions {
                     force: true,
                     ..Default::default()

@@ -867,8 +867,6 @@ async fn resolve_id_wakes_a_stopped_workspace() {
     let db = MockDatabase::new(DatabaseBackend::Postgres)
         // find_by_public_id → a suspended workspace
         .append_query_results([vec![row_with(PUBLIC_ID, "workspace", "stopped")]])
-        // It never joined a data network.
-        .append_query_results([Vec::<sandbox_events::Model>::new()])
         // wake_workspace's status update (RETURNING the running row)
         .append_query_results([vec![row_with(PUBLIC_ID, "workspace", "running")]])
         .into_connection();
@@ -946,8 +944,6 @@ async fn resolve_id_wakes_workspace_when_row_is_running_but_provider_is_stopped(
     let db = MockDatabase::new(DatabaseBackend::Postgres)
         // resolve_id ownership lookup returns the stale DB state.
         .append_query_results([vec![stale_row]])
-        // It never joined a data network.
-        .append_query_results([Vec::<sandbox_events::Model>::new()])
         // wake_workspace status reconciliation returns a live row.
         .append_query_results([vec![recovered_row]])
         .into_connection();
@@ -983,8 +979,6 @@ async fn resolve_id_wakes_workspace_when_local_liveness_check_fails() {
     let recovered_row = stale_row.clone();
     let db = MockDatabase::new(DatabaseBackend::Postgres)
         .append_query_results([vec![stale_row]])
-        // It never joined a data network.
-        .append_query_results([Vec::<sandbox_events::Model>::new()])
         .append_query_results([vec![recovered_row]])
         .into_connection();
 
@@ -1012,8 +1006,6 @@ async fn resolve_id_surfaces_a_failed_wake_instead_of_swallowing_it() {
     let data_root = unique_data_root("wake-fails");
     let db = MockDatabase::new(DatabaseBackend::Postgres)
         .append_query_results([vec![row_with(PUBLIC_ID, "workspace", "stopped")]])
-        // It never joined a data network.
-        .append_query_results([Vec::<sandbox_events::Model>::new()])
         .into_connection();
 
     let provider = FakeProvider {
@@ -1355,8 +1347,6 @@ async fn resume_boots_a_running_row_whose_vm_is_down() {
         .append_query_results([vec![row_with(PUBLIC_ID, "ephemeral", "stopped")]])
         // its `vm_lost` event.
         .append_query_results([vec![destroyed_event()]])
-        // It never joined a data network.
-        .append_query_results([Vec::<sandbox_events::Model>::new()])
         // resume: stopped -> running update.
         .append_query_results([vec![row_with(PUBLIC_ID, "ephemeral", "running")]])
         // its `resumed` event.
@@ -3247,8 +3237,6 @@ async fn resume_does_not_resurrect_a_sandbox_destroyed_meanwhile() {
     let data_root = unique_data_root("resume-destroyed");
     let db = MockDatabase::new(DatabaseBackend::Postgres)
         .append_query_results([vec![live_row("stopped")]])
-        // It never joined a data network.
-        .append_query_results([Vec::<sandbox_events::Model>::new()])
         .append_query_results([Vec::<sandboxes::Model>::new()])
         .append_query_results([vec![live_row("destroyed")]])
         .into_connection();
@@ -3499,8 +3487,6 @@ async fn resume_reapplies_a_stored_restricted_policy() {
     let stopped = with_egress(row_with(PUBLIC_ID, "ephemeral", "stopped"), &policy);
     let db = MockDatabase::new(DatabaseBackend::Postgres)
         .append_query_results([vec![stopped.clone()]])
-        // It never joined a data network.
-        .append_query_results([Vec::<sandbox_events::Model>::new()])
         // enforce_stored_egress_policy re-reads the row.
         .append_query_results([vec![stopped.clone()]])
         .append_query_results([vec![with_egress(
@@ -3533,8 +3519,6 @@ async fn resume_stops_a_sandbox_whose_restricted_policy_cannot_be_reapplied() {
     let db = Arc::new(
         MockDatabase::new(DatabaseBackend::Postgres)
             .append_query_results([vec![stopped.clone()]])
-            // It never joined a data network.
-            .append_query_results([Vec::<sandbox_events::Model>::new()])
             .append_query_results([vec![stopped.clone()]])
             // mark_stopped_for_egress_failure: the row and its event.
             .append_query_results([vec![stopped]])
@@ -3636,8 +3620,6 @@ async fn resume_of_an_internet_sandbox_does_not_touch_its_policy() {
     let data_root = unique_data_root("egress-resume-internet");
     let db = MockDatabase::new(DatabaseBackend::Postgres)
         .append_query_results([vec![row_with(PUBLIC_ID, "ephemeral", "stopped")]])
-        // It never joined a data network.
-        .append_query_results([Vec::<sandbox_events::Model>::new()])
         .append_query_results([vec![row_with(PUBLIC_ID, "ephemeral", "running")]])
         .append_query_results([vec![destroyed_event()]])
         .into_connection();
@@ -4664,6 +4646,17 @@ async fn a_link_that_cannot_be_given_credentials_is_removed_again() {
         .append_query_results([Vec::<sandbox_services::Model>::new()])
         .append_query_results([vec![link_row(1, 4, Some(9))]])
         .append_query_results([vec![link_row(1, 4, Some(9))]])
+        // The project still links the service.
+        .append_query_results([vec![project_services::Model {
+            id: 1,
+            project_id: 9,
+            service_id: 4,
+            database_provisioning_mode: "shared".to_string(),
+            custom_database_name: None,
+            env_aliases: serde_json::json!({}),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        }]])
         .append_exec_results([sea_orm::MockExecResult {
             last_insert_id: 0,
             rows_affected: 1,

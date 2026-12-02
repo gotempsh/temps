@@ -153,6 +153,17 @@ impl SandboxProvider for NodeRoutingSandboxProvider {
             .await
     }
 
+    async fn has_application_network(
+        &self,
+        handle: &SandboxHandle,
+        network_name: &str,
+    ) -> Result<bool, AgentError> {
+        self.owner_of(handle)
+            .await?
+            .has_application_network(handle, network_name)
+            .await
+    }
+
     async fn configure_application_network(
         &self,
         handle: &SandboxHandle,

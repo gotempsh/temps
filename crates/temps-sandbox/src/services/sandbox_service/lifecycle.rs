@@ -450,8 +450,10 @@ impl SandboxService {
         // Bounded: a wake happens inline on a user's request, and a wedged
         // container runtime would otherwise hang that request forever with no
         // way for the caller to tell a slow start from a dead daemon.
+        let starting = std::sync::atomic::AtomicBool::new(false);
         let start = async {
             let guard = self.reconcile_data_network_before_start(&row).await?;
+            starting.store(true, std::sync::atomic::Ordering::Relaxed);
             self.registry
                 .start(sandbox_id, &public_id_value)
                 .await
@@ -464,10 +466,8 @@ impl SandboxService {
                 return Err(SandboxError::InvalidState {
                     sandbox_id: public_id_value.clone(),
                     state: "stopped".to_string(),
-                    operation: format!(
-                        "wake timed out after {}s; the container runtime did not \
-                         start the workspace. Check the daemon, then retry",
-                        WAKE_TIMEOUT.as_secs()
+                    operation: wake_timeout_message(
+                        starting.load(std::sync::atomic::Ordering::Relaxed),
                     ),
                 });
             }
@@ -497,5 +497,30 @@ impl SandboxService {
         err: temps_agent_core::error::AgentError,
     ) -> SandboxError {
         from_agent_error(public_id_value, err)
+    }
+}
+
+/// What a wake that ran out of time was doing: starting the workspace, or
+/// still preparing its data network.
+fn wake_timeout_message(starting: bool) -> String {
+    let cause = if starting {
+        "the container runtime did not start the workspace. Check the daemon, then retry"
+    } else {
+        "its data network was not ready, so the workspace was not started. Another operation on \
+         it may still be running, or its linked services may be unreachable; retry"
+    };
+    format!("wake timed out after {}s; {cause}", WAKE_TIMEOUT.as_secs())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_wake_timeout_only_blames_the_container_runtime_for_the_start() {
+        assert!(wake_timeout_message(true).contains("container runtime"));
+        let preparing = wake_timeout_message(false);
+        assert!(preparing.contains("data network"), "{preparing}");
+        assert!(!preparing.contains("container runtime"), "{preparing}");
     }
 }

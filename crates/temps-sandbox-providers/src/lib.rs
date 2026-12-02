@@ -1065,6 +1065,17 @@ pub trait SandboxProvider: Send + Sync {
         Ok(registered_url.to_string())
     }
 
+    /// Whether the sandbox's application network exists, so it may be attached
+    /// to data services. A provider that cannot create one has none.
+    async fn has_application_network(
+        &self,
+        handle: &SandboxHandle,
+        network_name: &str,
+    ) -> Result<bool, AgentError> {
+        let _ = (handle, network_name);
+        Ok(false)
+    }
+
     /// Attach a sandbox and a bounded set of application-owned data services
     /// to an isolated per-application network. The default rejects the
     /// operation; only providers capable of enforcing network membership

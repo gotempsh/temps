@@ -806,6 +806,15 @@ pub trait SandboxExt: RuntimeDriver {
         ))
     }
 
+    async fn has_application_network(
+        &self,
+        handle: &InstanceHandle,
+        network_name: &str,
+    ) -> Result<bool, DriverError> {
+        let _ = (handle, network_name);
+        Ok(false)
+    }
+
     async fn configure_application_network(
         &self,
         handle: &InstanceHandle,

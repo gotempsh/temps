@@ -27,6 +27,8 @@ const DELETED_SERVICE: i32 = 14;
 const BROKEN_SERVICE: i32 = 15;
 /// A legacy MinIO service with its container name stored.
 const MINIO_SERVICE: i32 = 16;
+/// An S3 service whose name has a dot.
+const DOTTED_SERVICE: i32 = 18;
 /// A service on another node.
 const REMOTE_SERVICE: i32 = 17;
 
@@ -52,6 +54,7 @@ impl temps_core::SandboxRuntimeCredentialsProvider for FakeCredentials {
     ) -> Result<Vec<String>, SandboxRuntimeCredentialsError> {
         match service_id {
             S3_SERVICE => Ok(vec!["rustfs-files".to_string()]),
+            DOTTED_SERVICE => Ok(vec!["rustfs-files.prod".to_string()]),
             POSTGRES_SERVICE => Err(SandboxRuntimeCredentialsError::Provider {
                 service_id,
                 reason: "a service named from storage must not be asked".to_string(),
@@ -71,7 +74,7 @@ impl temps_core::SandboxRuntimeCredentialsProvider for FakeCredentials {
         _scope: &SandboxScope,
     ) -> Result<HashMap<String, String>, SandboxRuntimeCredentialsError> {
         match service_id {
-            S3_SERVICE => Ok(HashMap::from([
+            S3_SERVICE | DOTTED_SERVICE => Ok(HashMap::from([
                 (
                     "S3_ENDPOINT".to_string(),
                     "http://rustfs-files:9000".to_string(),
@@ -92,6 +95,10 @@ struct RecordingProvider {
     networks: NetworkLog,
     /// Docker refuses every network change.
     fail_network: bool,
+    /// No sandbox has a data network yet.
+    no_network: bool,
+    /// The compute is not running.
+    down: bool,
     stops: Arc<std::sync::atomic::AtomicUsize>,
 }
 
@@ -127,6 +134,14 @@ impl SandboxProvider for RecordingProvider {
         })
     }
 
+    async fn has_application_network(
+        &self,
+        _handle: &SandboxHandle,
+        _network_name: &str,
+    ) -> Result<bool, AgentError> {
+        Ok(!self.no_network)
+    }
+
     async fn configure_application_network(
         &self,
         _handle: &SandboxHandle,
@@ -146,7 +161,7 @@ impl SandboxProvider for RecordingProvider {
     }
 
     async fn is_alive(&self, _handle: &SandboxHandle) -> Result<bool, AgentError> {
-        Ok(true)
+        Ok(!self.down)
     }
 
     async fn stop(&self, _handle: &SandboxHandle) -> Result<(), AgentError> {
@@ -664,17 +679,45 @@ fn database_error() -> sea_orm::DbErr {
 
 const NETWORK: &str = "temps-sandbox-data-deadbeef01234567";
 
+/// What the reconciliation selects of `row`.
+fn candidate(row: &sandboxes::Model) -> std::collections::BTreeMap<String, sea_orm::Value> {
+    std::collections::BTreeMap::from([
+        ("id".to_string(), row.id.into()),
+        ("public_id".to_string(), row.public_id.clone().into()),
+        ("name".to_string(), row.name.clone().into()),
+    ])
+}
+
+fn project_link(service_id: i32) -> sandbox_services::Model {
+    sandbox_services::Model {
+        project_id: Some(PROJECT),
+        ..explicit_link(service_id)
+    }
+}
+
+fn second_sandbox() -> sandboxes::Model {
+    sandboxes::Model {
+        id: 9,
+        public_id: "sbx_cafebabe01234567".to_string(),
+        name: "sbx-9".to_string(),
+        ..sandbox_row()
+    }
+}
+
 #[tokio::test]
 async fn an_unlinked_service_is_taken_off_a_project_sandbox_that_joined() {
-    let mut workspace = sandbox_row();
-    workspace.id = 8;
-    workspace.public_id = "sbx_feedface01234567".to_string();
-    workspace.name = "ai-application:app_example".to_string();
+    let workspace = sandboxes::Model {
+        id: 8,
+        public_id: "sbx_feedface01234567".to_string(),
+        name: "ai-application:app_example".to_string(),
+        ..sandbox_row()
+    };
     let db = Arc::new(
         MockDatabase::new(DatabaseBackend::Postgres)
-            // The project's sandboxes that joined; the workspace among them
-            // is left to the workspace path, which spans all its projects.
-            .append_query_results([vec![sandbox_row(), workspace]])
+            // The workspace among them is left to the workspace path, which
+            // spans all its projects.
+            .append_query_results([vec![candidate(&sandbox_row()), candidate(&workspace)]])
+            .append_query_results([vec![sandbox_row()]])
             .append_query_results([vec![joined_event()]])
             // The project's topology after the unlink: nothing.
             .append_query_results([Vec::<project_services::Model>::new()])
@@ -698,14 +741,46 @@ async fn an_unlinked_service_is_taken_off_a_project_sandbox_that_joined() {
 }
 
 #[tokio::test]
-async fn only_project_sandboxes_that_joined_are_read() {
+async fn a_sandbox_attached_before_its_issuance_failed_is_reconciled_too() {
     let db = Arc::new(
         MockDatabase::new(DatabaseBackend::Postgres)
-            .append_query_results([Vec::<sandboxes::Model>::new()])
+            .append_query_results([vec![candidate(&sandbox_row())]])
+            .append_query_results([vec![sandbox_row()]])
+            // Nothing on its timeline says it joined, but the network exists.
+            .append_query_results([Vec::<sandbox_events::Model>::new()])
+            .append_query_results([Vec::<sandbox_services::Model>::new()])
             .append_query_results([Vec::<ai_application_projects::Model>::new()])
             .into_connection(),
     );
-    let (service, networks) = service_with(db.clone());
+    let (service, networks) = service_with(db);
+
+    service
+        .reconcile_application_networks_for_project(PROJECT)
+        .await
+        .expect("reconciled");
+
+    assert_eq!(
+        *networks.lock().expect("network log"),
+        vec![(NETWORK.to_string(), Vec::new())]
+    );
+}
+
+#[tokio::test]
+async fn a_sandbox_without_a_data_network_is_left_alone() {
+    let db = Arc::new(
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![candidate(&sandbox_row())]])
+            .append_query_results([vec![sandbox_row()]])
+            .append_query_results([Vec::<ai_application_projects::Model>::new()])
+            .into_connection(),
+    );
+    let (service, networks) = service_with_provider(
+        db,
+        RecordingProvider {
+            no_network: true,
+            ..Default::default()
+        },
+    );
 
     service
         .reconcile_application_networks_for_project(PROJECT)
@@ -716,13 +791,31 @@ async fn only_project_sandboxes_that_joined_are_read() {
         networks.lock().expect("network log").is_empty(),
         "a sandbox with no data network must not be given one"
     );
+}
+
+#[tokio::test]
+async fn sandboxes_linked_through_the_project_are_reconciled_whatever_project_they_belong_to() {
+    let db = Arc::new(
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([
+                Vec::<std::collections::BTreeMap<String, sea_orm::Value>>::new(),
+            ])
+            .append_query_results([Vec::<ai_application_projects::Model>::new()])
+            .into_connection(),
+    );
+    let (service, _) = service_with(db.clone());
+
+    service
+        .reconcile_application_networks_for_project(PROJECT)
+        .await
+        .expect("nothing to reconcile");
+
     drop(service);
     let log = Arc::try_unwrap(db)
         .expect("the service is dropped")
         .into_transaction_log();
     let query = format!("{:?}", log[0]);
-    assert!(query.contains("data_network_joined"), "{query}");
-    assert!(query.contains("runtime_credentials_issued"), "{query}");
+    assert!(query.contains("sandbox_services"), "{query}");
 }
 
 #[tokio::test]
@@ -738,7 +831,7 @@ async fn a_sandbox_that_cannot_be_recorded_as_joined_is_not_attached() {
     let error = service
         .configure_application_data_network_locked(&sandbox_row(), &[PROJECT])
         .await
-        .expect_err("an unlink could never find a sandbox that was not recorded");
+        .expect_err("the next rebuild would take its project's services off");
 
     assert!(matches!(error, SandboxError::Database(_)), "{error:?}");
     assert!(networks.lock().expect("network log").is_empty());
@@ -748,6 +841,7 @@ async fn a_sandbox_that_cannot_be_recorded_as_joined_is_not_attached() {
 async fn a_service_linked_to_the_sandbox_itself_stays_when_the_project_changes() {
     let db = Arc::new(
         MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![candidate(&sandbox_row())]])
             .append_query_results([vec![sandbox_row()]])
             .append_query_results([vec![joined_event()]])
             .append_query_results([vec![link(1, PROJECT, POSTGRES_SERVICE)]])
@@ -774,9 +868,104 @@ async fn a_service_linked_to_the_sandbox_itself_stays_when_the_project_changes()
 }
 
 #[tokio::test]
+async fn a_link_made_through_a_project_ends_with_the_projects_own_link() {
+    let db = Arc::new(
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![candidate(&sandbox_row())]])
+            .append_query_results([vec![sandbox_row()]])
+            .append_query_results([Vec::<sandbox_events::Model>::new()])
+            // The sandbox's link outlives the project's.
+            .append_query_results([vec![project_link(S3_SERVICE)]])
+            .append_query_results([Vec::<project_services::Model>::new()])
+            .append_query_results([Vec::<ai_application_projects::Model>::new()])
+            .into_connection(),
+    );
+    let (service, networks) = service_with(db);
+
+    service
+        .reconcile_application_networks_for_project(PROJECT)
+        .await
+        .expect("reconciled");
+
+    assert_eq!(
+        *networks.lock().expect("network log"),
+        vec![(NETWORK.to_string(), Vec::new())],
+        "a credential issued before the unlink must not keep its route"
+    );
+}
+
+#[tokio::test]
+async fn changing_a_sandboxs_own_links_keeps_its_projects_services() {
+    let db = Arc::new(
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![joined_event()]])
+            .append_query_results([vec![link(1, PROJECT, POSTGRES_SERVICE)]])
+            .append_query_results([vec![service(POSTGRES_SERVICE, "main", "postgres")]])
+            .append_query_results([Vec::<service_members::Model>::new()])
+            .append_query_results([vec![project_link(S3_SERVICE)]])
+            .append_query_results([vec![link(2, PROJECT, S3_SERVICE)]])
+            .into_connection(),
+    );
+    let (service, _) = service_with(db);
+
+    let containers = service
+        .rebuild_network(&sandbox_row())
+        .await
+        .expect("both resolve");
+
+    assert_eq!(containers, vec!["postgres-main", "rustfs-files"]);
+}
+
+#[tokio::test]
+async fn a_sandbox_that_only_has_its_own_links_gets_no_other_project_service() {
+    let db = Arc::new(
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([Vec::<sandbox_events::Model>::new()])
+            .append_query_results([vec![explicit_link(S3_SERVICE)]])
+            .into_connection(),
+    );
+    let (service, _) = service_with(db);
+
+    let containers = service
+        .rebuild_network(&sandbox_row())
+        .await
+        .expect("resolves");
+
+    assert_eq!(containers, vec!["rustfs-files"]);
+}
+
+#[tokio::test]
+async fn a_dotted_service_gets_its_alias_before_its_credentials_name_it() {
+    let db = Arc::new(
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![sandbox_row()]])
+            .append_query_results([vec![explicit_link(DOTTED_SERVICE)]])
+            // The rebuild: it did not join its project's services.
+            .append_query_results([Vec::<sandbox_events::Model>::new()])
+            .append_query_results([vec![explicit_link(DOTTED_SERVICE)]])
+            .append_query_results([vec![joined_event()]])
+            .into_connection(),
+    );
+    let (service, networks) = service_with(db);
+
+    let runtime = service
+        .scoped_runtime_variables(1, SANDBOX)
+        .await
+        .expect("issued");
+
+    assert_eq!(runtime.connected_service_ids, vec![DOTTED_SERVICE]);
+    assert_eq!(
+        *networks.lock().expect("network log"),
+        vec![(NETWORK.to_string(), vec!["rustfs-files.prod".to_string()])],
+        "a container attached by an earlier version has no alias yet"
+    );
+}
+
+#[tokio::test]
 async fn a_running_sandbox_that_cannot_be_reconciled_is_detached_stopped_and_reported() {
     let db = Arc::new(
         MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![candidate(&sandbox_row())]])
             .append_query_results([vec![sandbox_row()]])
             .append_query_results([vec![joined_event()]])
             // A linked service that cannot be resolved.
@@ -784,8 +973,7 @@ async fn a_running_sandbox_that_cannot_be_reconciled_is_detached_stopped_and_rep
             .append_query_results([vec![service(BROKEN_SERVICE, "broken", "s3")]])
             .append_query_results([Vec::<service_members::Model>::new()])
             .append_query_results([vec![service(BROKEN_SERVICE, "broken", "s3")]])
-            // Its status, then `pause_sandbox`: the row, the update, the event.
-            .append_query_results([vec![sandbox_row()]])
+            // `pause_sandbox`: the row, the update, the event.
             .append_query_results([vec![sandbox_row()]])
             .append_query_results([vec![stopped_row()]])
             .append_query_results([vec![joined_event()]])
@@ -818,10 +1006,43 @@ async fn a_running_sandbox_that_cannot_be_reconciled_is_detached_stopped_and_rep
 }
 
 #[tokio::test]
+async fn one_sandbox_that_cannot_be_read_does_not_keep_the_others_from_being_revoked() {
+    let second = second_sandbox();
+    let db = Arc::new(
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![candidate(&sandbox_row()), candidate(&second)]])
+            .append_query_errors([database_error()])
+            .append_query_results([vec![second.clone()]])
+            .append_query_results([vec![joined_event()]])
+            .append_query_results([Vec::<project_services::Model>::new()])
+            .append_query_results([Vec::<sandbox_services::Model>::new()])
+            .append_query_results([Vec::<ai_application_projects::Model>::new()])
+            .into_connection(),
+    );
+    let (service, networks) = service_with(db);
+
+    service
+        .reconcile_application_networks_for_project(PROJECT)
+        .await
+        .expect_err("the first one's failure is reported");
+
+    assert_eq!(
+        *networks.lock().expect("network log"),
+        vec![
+            (NETWORK.to_string(), Vec::new()),
+            (
+                "temps-sandbox-data-cafebabe01234567".to_string(),
+                Vec::new()
+            ),
+        ],
+        "the first is detached without its row, and the second is reconciled"
+    );
+}
+
+#[tokio::test]
 async fn a_stopped_sandbox_catches_up_with_its_links_before_it_starts() {
     let db = Arc::new(
         MockDatabase::new(DatabaseBackend::Postgres)
-            .append_query_results([vec![joined_event()]])
             .append_query_results([vec![joined_event()]])
             // The service was unlinked while it was stopped.
             .append_query_results([Vec::<project_services::Model>::new()])
@@ -846,12 +1067,16 @@ async fn a_stopped_sandbox_catches_up_with_its_links_before_it_starts() {
 async fn a_sandbox_whose_links_cannot_be_resolved_starts_without_data_services() {
     let db = Arc::new(
         MockDatabase::new(DatabaseBackend::Postgres)
-            .append_query_results([vec![joined_event()]])
-            .append_query_results([vec![joined_event()]])
             .append_query_errors([database_error()])
             .into_connection(),
     );
-    let (service, networks) = service_with(db);
+    let (service, networks) = service_with_provider(
+        db,
+        RecordingProvider {
+            down: true,
+            ..Default::default()
+        },
+    );
 
     service
         .reconcile_data_network_before_start(&stopped_row())
@@ -865,10 +1090,60 @@ async fn a_sandbox_whose_links_cannot_be_resolved_starts_without_data_services()
 }
 
 #[tokio::test]
+async fn a_second_wake_does_not_detach_a_workspace_the_first_one_started() {
+    let db = Arc::new(
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_errors([database_error()])
+            .into_connection(),
+    );
+    // Alive: another request started it while this one held a stale row.
+    let (service, networks) = service_with(db);
+
+    service
+        .reconcile_data_network_before_start(&stopped_row())
+        .await
+        .expect_err("its failure is reported");
+
+    assert!(
+        networks.lock().expect("network log").is_empty(),
+        "live compute keeps the services it was started with"
+    );
+}
+
+#[tokio::test]
+async fn compute_that_cannot_be_detached_is_stopped_whatever_its_row_says() {
+    let db = Arc::new(
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![
+                candidate(&stopped_row()),
+                candidate(&second_sandbox()),
+            ]])
+            .append_query_results([vec![stopped_row()]])
+            .append_query_errors([database_error()])
+            // The second one's row cannot even be read.
+            .append_query_errors([database_error()])
+            .append_query_results([Vec::<ai_application_projects::Model>::new()])
+            .into_connection(),
+    );
+    let provider = RecordingProvider {
+        fail_network: true,
+        ..Default::default()
+    };
+    let stops = provider.stops.clone();
+    let (service, _) = service_with_provider(db, provider);
+
+    service
+        .reconcile_application_networks_for_project(PROJECT)
+        .await
+        .expect_err("the one whose state is unknown is reported");
+
+    assert_eq!(stops.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
 async fn a_sandbox_that_cannot_be_detached_does_not_start() {
     let db = Arc::new(
         MockDatabase::new(DatabaseBackend::Postgres)
-            .append_query_results([vec![joined_event()]])
             .append_query_results([vec![joined_event()]])
             .append_query_results([Vec::<project_services::Model>::new()])
             .append_query_results([Vec::<sandbox_services::Model>::new()])
@@ -878,6 +1153,7 @@ async fn a_sandbox_that_cannot_be_detached_does_not_start() {
         db,
         RecordingProvider {
             fail_network: true,
+            down: true,
             ..Default::default()
         },
     );
@@ -886,23 +1162,6 @@ async fn a_sandbox_that_cannot_be_detached_does_not_start() {
         .reconcile_data_network_before_start(&stopped_row())
         .await
         .expect_err("it would regain a service that was unlinked while it was stopped");
-}
-
-#[tokio::test]
-async fn a_sandbox_that_never_joined_starts_without_a_data_network() {
-    let db = Arc::new(
-        MockDatabase::new(DatabaseBackend::Postgres)
-            .append_query_results([Vec::<sandbox_events::Model>::new()])
-            .into_connection(),
-    );
-    let (service, networks) = service_with(db);
-
-    service
-        .reconcile_data_network_before_start(&stopped_row())
-        .await
-        .expect("nothing to reconcile");
-
-    assert!(networks.lock().expect("network log").is_empty());
 }
 
 #[test]
@@ -929,12 +1188,11 @@ fn no_proxy_takes_the_single_label_alias_of_a_dotted_name() {
 async fn a_stopped_project_sandbox_that_cannot_be_reconciled_does_not_block_the_change() {
     let db = Arc::new(
         MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![candidate(&stopped_row())]])
             .append_query_results([vec![stopped_row()]])
             .append_query_results([vec![joined_event()]])
             .append_query_results([Vec::<project_services::Model>::new()])
             .append_query_results([Vec::<sandbox_services::Model>::new()])
-            // Its status after the failure.
-            .append_query_results([vec![stopped_row()]])
             .append_query_results([Vec::<ai_application_projects::Model>::new()])
             .into_connection(),
     );

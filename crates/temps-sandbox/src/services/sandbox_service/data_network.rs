@@ -8,12 +8,13 @@ use super::*;
 use sea_orm::QueryTrait;
 use temps_sandbox_providers::docker::SANDBOX_NO_PROXY;
 
-/// Recorded once, before an ordinary sandbox's first attachment to its data
-/// network, so a topology change or a resume knows to reconcile it.
+/// Recorded once, before an ordinary sandbox is first attached to its
+/// project's services, so a rebuild of its data network keeps them. Whether a
+/// sandbox has a data network at all is Docker's answer, never the timeline's.
 const DATA_NETWORK_JOINED: &str = "data_network_joined";
 
-/// The events that show a sandbox may be on its data network. Sandboxes that
-/// joined before [`DATA_NETWORK_JOINED`] existed only have the issuance event.
+/// The events that show a sandbox joined its project's services. Sandboxes
+/// that joined before [`DATA_NETWORK_JOINED`] existed only have the other.
 const JOIN_EVENTS: [&str; 2] = [DATA_NETWORK_JOINED, "runtime_credentials_issued"];
 
 impl SandboxService {
@@ -56,9 +57,6 @@ impl SandboxService {
     ) -> Result<Vec<String>, SandboxError> {
         let ordinary = managed_application_id_from_name(&row.name).is_none();
         if ordinary {
-            // Before the links are read: a concurrent unlink either commits
-            // first and is seen below, or finds this sandbox when it
-            // reconciles the project.
             self.record_data_network_joined(row).await?;
         }
         let mut containers = self
@@ -71,26 +69,66 @@ impl SandboxService {
             containers.sort();
             containers.dedup();
         }
-        self.apply_data_network(row, &containers).await?;
+        self.apply_data_network(row.id, &row.public_id, &containers)
+            .await?;
         Ok(containers)
     }
 
     async fn apply_data_network(
         &self,
-        row: &sandboxes::Model,
+        sandbox_id: i32,
+        public_id: &str,
         containers: &[String],
     ) -> Result<(), SandboxError> {
-        let network_name = sandbox_data_network_name(&row.public_id)?;
+        let network_name = sandbox_data_network_name(public_id)?;
         self.registry
-            .configure_application_network(row.id, &row.public_id, &network_name, containers)
+            .configure_application_network(sandbox_id, public_id, &network_name, containers)
             .await
-            .map_err(|error| from_agent_error(&row.public_id, error))
+            .map_err(|error| from_agent_error(public_id, error))
     }
 
-    /// Record that `row` may be on its data network. Unlike the rest of the
-    /// timeline this is not best-effort: revocation depends on it, so a sandbox
-    /// that cannot be recorded is not attached. Only a local Docker container
-    /// can be attached, so nothing is recorded for other backends.
+    /// The containers an ordinary sandbox may reach: its project's services,
+    /// when it joined them, and the services linked to the sandbox itself.
+    async fn ordinary_sandbox_containers(
+        &self,
+        row: &sandboxes::Model,
+    ) -> Result<Vec<String>, SandboxError> {
+        let mut containers = match row.project_id {
+            Some(project_id) if self.has_joined_data_network(row.id).await? => {
+                self.application_data_service_containers(&[project_id])
+                    .await?
+            }
+            _ => Vec::new(),
+        };
+        containers.extend(self.scoped_service_containers(row).await?);
+        containers.sort();
+        containers.dedup();
+        Ok(containers)
+    }
+
+    /// Bring an ordinary sandbox's data network up to date with its links, if
+    /// it has one. Hold its lock: an attachment in progress either read its
+    /// links after the change being applied, or is on the network by now.
+    async fn reconcile_existing_data_network_locked(
+        &self,
+        row: &sandboxes::Model,
+    ) -> Result<(), SandboxError> {
+        let network_name = sandbox_data_network_name(&row.public_id)?;
+        let exists = self
+            .registry
+            .has_application_network(row.id, &row.public_id, &network_name)
+            .await
+            .map_err(|error| from_agent_error(&row.public_id, error))?;
+        if !exists {
+            return Ok(());
+        }
+        let containers = self.ordinary_sandbox_containers(row).await?;
+        self.apply_data_network(row.id, &row.public_id, &containers)
+            .await
+    }
+
+    /// Record that `row` joined its project's services. Only a local Docker
+    /// container can, so nothing is recorded for other backends.
     async fn record_data_network_joined(&self, row: &sandboxes::Model) -> Result<(), SandboxError> {
         let handle = self
             .registry
@@ -140,21 +178,20 @@ impl SandboxService {
             return Ok(None);
         }
         let guard = self.lock_application_workspace(&row.public_id).await;
-        if self.has_joined_data_network(row.id).await? {
-            let project_ids = row.project_id.into_iter().collect::<Vec<_>>();
-            if let Err(error) = self
-                .configure_application_data_network_locked(row, &project_ids)
-                .await
-            {
-                tracing::warn!(
-                    sandbox_id = %row.public_id,
-                    ?project_ids,
-                    error = %error,
-                    "could not reconcile a sandbox's data network before starting it; starting \
-                     it without its data services"
-                );
-                self.apply_data_network(row, &[]).await?;
+        if let Err(error) = self.reconcile_existing_data_network_locked(row).await {
+            // Another request started it while this one waited for the lock:
+            // what that one attached must not be taken off live compute.
+            if let VmProbe::Alive(_) = self.registry.probe(row.id, &row.public_id).await {
+                return Err(error);
             }
+            tracing::warn!(
+                sandbox_id = %row.public_id,
+                project_id = ?row.project_id,
+                error = %error,
+                "could not reconcile a sandbox's data network before starting it; starting it \
+                 without its data services"
+            );
+            self.apply_data_network(row.id, &row.public_id, &[]).await?;
         }
         Ok(Some(guard))
     }
@@ -172,24 +209,53 @@ impl SandboxService {
     }
 
     /// Rebuild the private network from the sandbox's links and return the
-    /// containers now on it.
+    /// containers now on it. An ordinary sandbox that joined its project's
+    /// services keeps them.
     pub(super) async fn rebuild_network(
         &self,
         row: &sandboxes::Model,
     ) -> Result<Vec<String>, SandboxError> {
-        let containers = self.scoped_service_containers(row).await?;
-        self.apply_data_network(row, &containers).await?;
+        let containers = if managed_application_id_from_name(&row.name).is_none() {
+            self.ordinary_sandbox_containers(row).await?
+        } else {
+            self.scoped_service_containers(row).await?
+        };
+        self.apply_data_network(row.id, &row.public_id, &containers)
+            .await?;
         Ok(containers)
     }
 
     /// The containers of the services the sandbox is linked to, as each
     /// service's engine names them. A service no engine covers contributes
-    /// none, so it stays off the sandbox's network.
+    /// none, so it stays off the sandbox's network. Neither does a link made
+    /// through a project the service is no longer linked to: the project is
+    /// what authorized it.
     async fn scoped_service_containers(
         &self,
         row: &sandboxes::Model,
     ) -> Result<Vec<String>, SandboxError> {
-        let links = self.linked_services_of(row.id).await?;
+        let mut links = self.linked_services_of(row.id).await?;
+        let project_ids = links
+            .iter()
+            .filter_map(|link| link.project_id)
+            .collect::<std::collections::HashSet<_>>();
+        if !project_ids.is_empty() {
+            let authorized = project_services::Entity::find()
+                .filter(project_services::Column::ProjectId.is_in(project_ids))
+                .filter(
+                    project_services::Column::ServiceId
+                        .is_in(links.iter().map(|link| link.service_id)),
+                )
+                .all(self.db.as_ref())
+                .await?
+                .into_iter()
+                .map(|link| (link.project_id, link.service_id))
+                .collect::<std::collections::HashSet<_>>();
+            links.retain(|link| {
+                link.project_id
+                    .is_none_or(|project_id| authorized.contains(&(project_id, link.service_id)))
+            });
+        }
         self.containers_of_links(row, &links).await
     }
 
@@ -360,90 +426,141 @@ impl SandboxService {
         sandboxes_result.and(workspaces_result)
     }
 
-    /// Reconcile the data network of every sandbox attached to `project_id`
-    /// that joined one, so a service unlinked from the project is taken off
-    /// those networks too, not only off application workspaces'. A sandbox
-    /// that never joined is left alone: it has no data network to narrow, and
-    /// creating one would spend the daemon's finite address pool. Application
-    /// workspaces are reconciled across all their projects by the workspace
-    /// path instead.
+    /// Reconcile the data network of every ordinary sandbox attached to
+    /// `project_id`, or linked to a service through it, so a service unlinked
+    /// from the project is taken off those networks too, not only off
+    /// application workspaces'. A sandbox without a data network is left
+    /// alone. Application workspaces are reconciled across all their projects
+    /// by the workspace path instead.
     ///
     /// A sandbox whose network cannot be reconciled loses all its data
-    /// services, and a running one is also stopped and reported. A stopped one
-    /// is not reported, so one whose container is gone cannot block linking
+    /// services, and a running one is also stopped and reported. One stopped
+    /// already is reported only if it could neither be taken off its data
+    /// services nor confirmed stopped, so a stale one cannot block linking
     /// services: [`Self::reconcile_data_network_before_start`] repeats this
-    /// before its compute can use the network again.
+    /// before its compute can use the network again. One failure never keeps
+    /// the others from being reconciled.
     async fn reconcile_project_sandbox_networks(
         &self,
         project_id: i32,
     ) -> Result<(), SandboxError> {
-        let joined = sandbox_events::Entity::find()
+        let linked = sandbox_services::Entity::find()
             .select_only()
-            .column(sandbox_events::Column::SandboxId)
-            .filter(sandbox_events::Column::EventType.is_in(JOIN_EVENTS))
+            .column(sandbox_services::Column::SandboxId)
+            .filter(sandbox_services::Column::ProjectId.eq(project_id))
             .into_query();
-        let rows = sandboxes::Entity::find()
-            .filter(sandboxes::Column::ProjectId.eq(project_id))
+        // Only what locks and detaches a sandbox; each row is read under its
+        // lock, one at a time. A data network is a local Docker network.
+        let candidates = sandboxes::Entity::find()
+            .select_only()
+            .column(sandboxes::Column::Id)
+            .column(sandboxes::Column::Name)
+            .column(sandboxes::Column::PublicId)
+            .filter(
+                sandboxes::Column::ProjectId
+                    .eq(project_id)
+                    .or(sandboxes::Column::Id.in_subquery(linked)),
+            )
             .filter(sandboxes::Column::Status.ne("destroyed"))
-            .filter(sandboxes::Column::Id.in_subquery(joined))
+            .filter(sandboxes::Column::NodeId.is_null())
+            .filter(
+                sandboxes::Column::Backend
+                    .is_null()
+                    .or(sandboxes::Column::Backend.eq("docker")),
+            )
+            .into_tuple::<(i32, String, String)>()
             .all(self.db.as_ref())
             .await?;
         let mut first_error = None;
-        for row in rows
-            .into_iter()
-            .filter(|row| managed_application_id_from_name(&row.name).is_none())
-        {
-            let _sandbox_mutation = self.lock_application_workspace(&row.public_id).await;
-            let Err(error) = self
-                .configure_application_data_network_locked(&row, &[project_id])
+        for (sandbox_id, name, public_id) in candidates {
+            if managed_application_id_from_name(&name).is_some() {
+                continue;
+            }
+            if let Err(error) = self
+                .reconcile_or_stop_sandbox_network(sandbox_id, &public_id)
                 .await
-            else {
-                continue;
-            };
-            tracing::error!(
-                sandbox_id = %row.public_id,
-                project_id,
-                error = %error,
-                "could not reconcile a project sandbox's data network after a topology change; \
-                 taking it off its data services and stopping its compute"
-            );
-            if let Err(detach_error) = self.apply_data_network(&row, &[]).await {
-                tracing::error!(
-                    sandbox_id = %row.public_id,
-                    error = %detach_error,
-                    "failed to take a sandbox off its data services"
-                );
+            {
+                first_error.get_or_insert(error);
             }
-            // Under the lock, so a resume that was starting it has finished.
-            let status = sandboxes::Entity::find_by_id(row.id)
-                .one(self.db.as_ref())
-                .await?
-                .map(|current| current.status);
-            if status.as_deref() != Some("running") {
-                continue;
-            }
-            match row.user_id {
-                Some(user_id) => {
-                    if let Err(stop_error) = self.pause_sandbox(&row.public_id, user_id).await {
-                        tracing::error!(
-                            sandbox_id = %row.public_id,
-                            error = %stop_error,
-                            "failed to stop a sandbox after its data-network reconciliation failed"
-                        );
-                    }
-                }
-                None => tracing::error!(
-                    sandbox_id = %row.public_id,
-                    "a sandbox without an owner cannot be stopped after its data-network \
-                     reconciliation failed"
-                ),
-            }
-            first_error.get_or_insert(error);
         }
         match first_error {
             Some(error) => Err(error),
             None => Ok(()),
         }
+    }
+
+    async fn reconcile_or_stop_sandbox_network(
+        &self,
+        sandbox_id: i32,
+        public_id: &str,
+    ) -> Result<(), SandboxError> {
+        let _sandbox_mutation = self.lock_application_workspace(public_id).await;
+        // Read under the lock, so a resume that was starting it has finished.
+        let row = match sandboxes::Entity::find_by_id(sandbox_id)
+            .one(self.db.as_ref())
+            .await
+        {
+            Ok(Some(row)) if row.status != "destroyed" => Ok(row),
+            Ok(_) => return Ok(()),
+            Err(error) => Err(SandboxError::from(error)),
+        };
+        let (row, error) = match row {
+            Ok(row) => match self.reconcile_existing_data_network_locked(&row).await {
+                Ok(()) => return Ok(()),
+                Err(error) => (Some(row), error),
+            },
+            Err(error) => (None, error),
+        };
+        tracing::error!(
+            sandbox_id = %public_id,
+            error = %error,
+            "could not reconcile a sandbox's data network after a topology change; taking it \
+             off its data services and stopping its compute"
+        );
+        let detached = match self.apply_data_network(sandbox_id, public_id, &[]).await {
+            Ok(()) => true,
+            Err(detach_error) => {
+                tracing::error!(
+                    sandbox_id = %public_id,
+                    error = %detach_error,
+                    "failed to take a sandbox off its data services"
+                );
+                false
+            }
+        };
+        let running = row.as_ref().filter(|row| row.status == "running");
+        if let Some(user_id) = running.and_then(|row| row.user_id) {
+            match self.pause_sandbox(public_id, user_id).await {
+                Ok(_) => return Err(error),
+                Err(stop_error) => tracing::error!(
+                    sandbox_id = %public_id,
+                    error = %stop_error,
+                    "failed to stop a sandbox after its data-network reconciliation failed"
+                ),
+            }
+        }
+        // Compute that may still reach a revoked service is stopped whatever
+        // its row says: a start that failed after the container came up leaves
+        // a stopped row over running compute.
+        let mut stopped = true;
+        if !detached {
+            stopped = match self.registry.stop(sandbox_id, public_id).await {
+                Ok(()) | Err(temps_agent_core::error::AgentError::SandboxNotFound { .. }) => true,
+                Err(stop_error) => {
+                    tracing::error!(
+                        sandbox_id = %public_id,
+                        error = %stop_error,
+                        "failed to stop the compute of a sandbox that could not be taken off \
+                         its data services"
+                    );
+                    false
+                }
+            };
+        }
+        if row.is_some() && running.is_none() && stopped {
+            return Ok(());
+        }
+        Err(error)
     }
 
     async fn reconcile_workspace_networks_for_project(

@@ -272,6 +272,47 @@ pub(super) fn network_labelled_for_another_gateway<'a>(
 }
 
 impl DockerSandboxProvider {
+    /// The containers attached to an application network, as id and name.
+    /// Docker's own list of a network's endpoints leaves out stopped
+    /// containers, which keep their membership and use it again when they
+    /// start, so those are read from the containers instead.
+    pub(super) async fn application_network_members(
+        &self,
+        network_name: &str,
+        endpoints: HashMap<String, bollard::models::EndpointResource>,
+    ) -> Result<HashMap<String, String>, AgentError> {
+        let mut members = endpoints
+            .into_iter()
+            .map(|(id, endpoint)| (id, endpoint.name.unwrap_or_default()))
+            .collect::<HashMap<_, _>>();
+        let containers = self
+            .docker
+            .list_containers(Some(bollard::query_parameters::ListContainersOptions {
+                all: true,
+                filters: Some(HashMap::from([(
+                    "network".to_string(),
+                    vec![network_name.to_string()],
+                )])),
+                ..Default::default()
+            }))
+            .await
+            .map_err(|error| AgentError::SandboxProviderUnavailable {
+                provider: "docker".to_string(),
+                reason: format!(
+                    "list the containers on application network '{network_name}': {error}"
+                ),
+            })?;
+        for container in containers {
+            let Some(id) = container.id else { continue };
+            let name = container
+                .names
+                .and_then(|names| names.into_iter().next())
+                .unwrap_or_default();
+            members.insert(id, name.trim_start_matches('/').to_string());
+        }
+        Ok(members)
+    }
+
     /// Whether the endpoint of `container_id` (named `name`) on an application
     /// network has the alias sandboxes dial it by. Always so for a container
     /// dialled by its own name.

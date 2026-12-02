@@ -281,7 +281,8 @@ impl SandboxService {
     }
 
     /// The variables for running a command in `sandbox_public_id`, resolved
-    /// fresh from its links and without touching the network.
+    /// fresh from its links. The network is left alone unless a container is
+    /// dialled by an alias, which one attached by an earlier version lacks.
     pub async fn scoped_runtime_variables(
         &self,
         user_id: i32,
@@ -319,9 +320,28 @@ impl SandboxService {
             })
     }
 
+    /// Make sure the aliases `containers` are dialled by exist on the sandbox's
+    /// data network. Application workspaces are reconciled by their own path,
+    /// across all their projects.
+    async fn install_service_aliases(
+        &self,
+        row: &sandboxes::Model,
+        containers: &[String],
+    ) -> Result<(), SandboxError> {
+        let aliased = containers
+            .iter()
+            .any(|name| temps_core::sandbox_host_name(name) != name.as_str());
+        if aliased && managed_application_id_from_name(&row.name).is_none() {
+            let _sandbox_mutation = self.lock_application_workspace(&row.public_id).await;
+            self.rebuild_network(row).await?;
+        }
+        Ok(())
+    }
+
     /// Issue the variables for the sandbox's links. `containers` are the ones
     /// on its data network, which the variables let clients dial directly;
-    /// `None` resolves them from the links without touching the network.
+    /// `None` resolves them from the links, touching the network only to give
+    /// a container the alias its credentials name it by.
     async fn issue_scoped(
         &self,
         row: &sandboxes::Model,
@@ -334,7 +354,11 @@ impl SandboxService {
         }
         let containers = match containers {
             Some(containers) => containers,
-            None => self.containers_of_links(row, &links).await?,
+            None => {
+                let containers = self.containers_of_links(row, &links).await?;
+                self.install_service_aliases(row, &containers).await?;
+                containers
+            }
         };
         let provider = self.credentials_provider()?;
         for link in &links {

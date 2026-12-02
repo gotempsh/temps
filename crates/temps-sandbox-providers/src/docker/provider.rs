@@ -206,6 +206,28 @@ impl SandboxProvider for DockerSandboxProvider {
         })
     }
 
+    async fn has_application_network(
+        &self,
+        _handle: &SandboxHandle,
+        network_name: &str,
+    ) -> Result<bool, AgentError> {
+        match self
+            .docker
+            .inspect_network(
+                network_name,
+                None::<bollard::query_parameters::InspectNetworkOptions>,
+            )
+            .await
+        {
+            Ok(_) => Ok(true),
+            Err(error) if docker_error_is_not_found(&error) => Ok(false),
+            Err(error) => Err(AgentError::SandboxProviderUnavailable {
+                provider: "docker".to_string(),
+                reason: format!("inspect application network '{network_name}': {error}"),
+            }),
+        }
+    }
+
     async fn configure_application_network(
         &self,
         handle: &SandboxHandle,
@@ -291,22 +313,22 @@ impl SandboxProvider for DockerSandboxProvider {
                 is_sandbox.then(|| container_id.clone())
             });
 
-        let mut stale = Vec::new();
-        for (container_id, endpoint) in &network_containers {
-            let is_sandbox = container_id == &handle.sandbox_id
-                || endpoint.name.as_deref() == Some(handle.sandbox_name.as_str());
-            if is_sandbox {
+        let mut revoked = Vec::new();
+        let mut unaliased = Vec::new();
+        for (container_id, name) in self
+            .application_network_members(network_name, network_containers)
+            .await?
+        {
+            if container_id == handle.sandbox_id || name == handle.sandbox_name {
                 continue;
             }
-            let current = match endpoint.name.as_deref() {
-                Some(name) if allowed_names.contains(name) => {
-                    self.has_application_alias(network_name, container_id, name)
-                        .await?
-                }
-                _ => false,
-            };
-            if !current {
-                stale.push(container_id.clone());
+            if !allowed_names.contains(name.as_str()) {
+                revoked.push(container_id);
+            } else if !self
+                .has_application_alias(network_name, &container_id, &name)
+                .await?
+            {
+                unaliased.push(container_id);
             }
         }
 
@@ -316,7 +338,7 @@ impl SandboxProvider for DockerSandboxProvider {
         // connections before the new allow-list is installed. A change that
         // only adds services has nothing to tear down, and keeps the
         // connections to the services that stay.
-        if let Some(container_id) = sandbox_endpoint.filter(|_| !stale.is_empty()) {
+        if let Some(container_id) = sandbox_endpoint.filter(|_| !revoked.is_empty()) {
             self.docker
                 .disconnect_network(
                     network_name,
@@ -335,7 +357,9 @@ impl SandboxProvider for DockerSandboxProvider {
                 })?;
         }
 
-        for container_id in stale {
+        // One attached without the alias it is dialled by is reattached with it
+        // below; only its own connections drop.
+        for container_id in revoked.into_iter().chain(unaliased) {
             self.docker
                 .disconnect_network(
                     network_name,
