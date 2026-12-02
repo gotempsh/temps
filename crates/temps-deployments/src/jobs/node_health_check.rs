@@ -307,6 +307,29 @@ impl ResourceThresholds {
             disk: settings.node_disk_alert_percent,
         }
     }
+
+    /// Whether the operator turned alerting on `metric` off. `false` for a
+    /// metric this build does not know.
+    fn turned_off(self, metric: &str) -> bool {
+        match metric {
+            "CPU" => self.cpu.is_none(),
+            "memory" => self.memory.is_none(),
+            "disk" => self.disk.is_none(),
+            _ => false,
+        }
+    }
+}
+
+/// What a check knows about a node it does not judge on this tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NodeStanding {
+    /// No such node any more: its alarms close.
+    Removed,
+    /// Known but not active. Its last numbers are old, so they close nothing
+    /// and count for nothing.
+    Inactive,
+    /// Another check judges it.
+    Elsewhere,
 }
 
 /// Node and metric of a resource alarm. `None` for metadata this build does
@@ -350,7 +373,11 @@ impl NodeResourceWatch {
                 false
             }
             // Not reported on this beat, or not a metric this build knows.
-            Some(ResourceReading { value: None, .. }) | None => false,
+            // It may have been over its threshold meanwhile.
+            Some(ResourceReading { value: None, .. }) | None => {
+                self.clear_ticks.remove(&key);
+                false
+            }
         };
         if closes {
             self.clear_ticks.remove(&key);
@@ -365,7 +392,7 @@ async fn evaluate_node_resources(
     alarm_service: &std::sync::Arc<AlarmService>,
     watch: &mut NodeResourceWatch,
     nodes: &[ResourceNode<'_>],
-    is_gone: impl Fn(i32) -> bool,
+    standing: impl Fn(i32) -> NodeStanding,
     thresholds: ResourceThresholds,
 ) {
     let open = match alarm_service
@@ -378,6 +405,10 @@ async fn evaluate_node_resources(
             return;
         }
     };
+    // A count belongs to an open alarm: one closed elsewhere (by hand) takes
+    // its count with it, so the next breach starts from nothing.
+    let alarmed: HashSet<(i32, String)> = open.iter().filter_map(resource_alarm_scope).collect();
+    watch.clear_ticks.retain(|scope, _| alarmed.contains(scope));
     let mut open_scopes: HashSet<(i32, String)> = HashSet::new();
     let mut verdicts: HashMap<(i32, String), bool> = HashMap::new();
     let mut closing = Vec::new();
@@ -392,7 +423,14 @@ async fn evaluate_node_resources(
             Some(node) => *verdicts
                 .entry(scope.clone())
                 .or_insert_with(|| watch.closes(node, &scope.1, thresholds)),
-            None => is_gone(node_id),
+            None => match standing(node_id) {
+                NodeStanding::Removed => true,
+                NodeStanding::Inactive => {
+                    watch.clear_ticks.remove(&scope);
+                    thresholds.turned_off(&scope.1)
+                }
+                NodeStanding::Elsewhere => false,
+            },
         };
         if closes {
             closing.push(alarm);
@@ -466,7 +504,15 @@ pub async fn check_node_resources(
         alarm_service,
         watch,
         &active,
-        |node_id| node_id != CONTROL_PLANE_NODE_ID && !known.contains(&node_id),
+        |node_id| {
+            if node_id == CONTROL_PLANE_NODE_ID {
+                NodeStanding::Elsewhere
+            } else if known.contains(&node_id) {
+                NodeStanding::Inactive
+            } else {
+                NodeStanding::Removed
+            }
+        },
         thresholds,
     )
     .await;
@@ -568,7 +614,7 @@ pub async fn check_control_plane_resources(
             name: "control-plane",
             capacity: &capacity,
         }],
-        |_| false,
+        |_| NodeStanding::Elsewhere,
         ResourceThresholds::of(&settings.multi_node),
     )
     .await;
@@ -1592,6 +1638,25 @@ mod tests {
         assert!(watch.clear_ticks.is_empty(), "a closed alarm is forgotten");
     }
 
+    #[test]
+    fn a_missing_reading_starts_the_count_again() {
+        let mut watch = NodeResourceWatch::default();
+        for _ in 1..RESOURCE_CLEAR_TICKS {
+            assert!(!closes_at(&mut watch, 40.0));
+        }
+        let capacity = serde_json::json!({});
+        let silent = ResourceNode {
+            id: 1,
+            name: "worker",
+            capacity: &capacity,
+        };
+        assert!(!watch.closes(&silent, "CPU", limits(Some(90.0), None, None)));
+        for _ in 1..RESOURCE_CLEAR_TICKS {
+            assert!(!closes_at(&mut watch, 40.0));
+        }
+        assert!(closes_at(&mut watch, 40.0));
+    }
+
     struct NoNotifications;
 
     #[async_trait::async_trait]
@@ -1657,6 +1722,7 @@ mod tests {
         mock: MockDatabase,
         watch: &mut NodeResourceWatch,
         capacity: serde_json::Value,
+        thresholds: ResourceThresholds,
     ) -> String {
         let db = std::sync::Arc::new(mock.into_connection());
         let alarms = std::sync::Arc::new(AlarmService::new(
@@ -1672,8 +1738,12 @@ mod tests {
                 name: "worker",
                 capacity: &capacity,
             }],
-            |node_id| node_id == 9,
-            limits(Some(90.0), None, None),
+            |node_id| match node_id {
+                9 => NodeStanding::Removed,
+                2 => NodeStanding::Inactive,
+                _ => NodeStanding::Elsewhere,
+            },
+            thresholds,
         )
         .await;
         drop(alarms);
@@ -1690,6 +1760,7 @@ mod tests {
                 .append_query_results([vec![cpu_alarm(5, 1)]]),
             &mut NodeResourceWatch::default(),
             cpu_at(97.0),
+            limits(Some(90.0), None, None),
         )
         .await;
         assert!(!sql.contains("INSERT"), "{sql}");
@@ -1713,9 +1784,52 @@ mod tests {
                 }]),
             &mut watch,
             cpu_at(20.0),
+            limits(Some(90.0), None, None),
         )
         .await;
         assert!(sql.contains("WHERE id IN (5, 6, 7)"), "{sql}");
+    }
+
+    #[tokio::test]
+    async fn an_alarm_whose_alert_is_turned_off_closes_though_its_node_is_not_active() {
+        let sql = evaluated(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![cpu_alarm(5, 2)]])
+                .append_exec_results([sea_orm::MockExecResult {
+                    last_insert_id: 0,
+                    rows_affected: 1,
+                }]),
+            &mut NodeResourceWatch::default(),
+            cpu_at(20.0),
+            limits(None, Some(90.0), Some(90.0)),
+        )
+        .await;
+        assert!(sql.contains("WHERE id IN (5)"), "{sql}");
+    }
+
+    #[tokio::test]
+    async fn a_count_ends_with_its_alarm_and_while_its_node_is_not_active() {
+        let mut watch = NodeResourceWatch::default();
+        for node_id in [1, 2, 3] {
+            watch
+                .clear_ticks
+                .insert((node_id, "CPU".to_string()), RESOURCE_CLEAR_TICKS - 1);
+        }
+        // Node 1's alarm was closed by hand, node 2 is not active, and node
+        // 3 is for another check to judge.
+        let sql = evaluated(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![cpu_alarm(5, 2), cpu_alarm(6, 3)]]),
+            &mut watch,
+            cpu_at(20.0),
+            limits(Some(90.0), None, None),
+        )
+        .await;
+        assert!(!sql.contains("UPDATE"), "{sql}");
+        assert_eq!(
+            watch.clear_ticks,
+            HashMap::from([((3, "CPU".to_string()), RESOURCE_CLEAR_TICKS - 1)])
+        );
     }
 
     #[tokio::test]
@@ -1727,6 +1841,7 @@ mod tests {
                     .append_query_results([vec![cpu_alarm(5, 2)]]),
                 &mut watch,
                 cpu_at(20.0),
+                limits(Some(90.0), None, None),
             )
             .await;
             assert!(!sql.contains("UPDATE"), "{sql}");

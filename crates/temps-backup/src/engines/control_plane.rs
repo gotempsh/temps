@@ -464,8 +464,8 @@ pub(crate) enum ClusterGlobals {
     /// roles are not this control plane's: the server refuses to list their
     /// passwords, a dump must not carry the names of the other databases'
     /// users, and dropping or creating them on restore would fail. Dump this
-    /// database alone, without owners and grants, so it restores under
-    /// whichever user replays it.
+    /// database alone, without owners, grants and tablespaces, so it restores
+    /// under whichever user replays it.
     Omit,
 }
 
@@ -481,7 +481,7 @@ impl ClusterGlobals {
     pub(crate) fn pg_dump_args(self) -> &'static [&'static str] {
         match self {
             Self::Include => &[],
-            Self::Omit => &["--no-owner", "--no-acl"],
+            Self::Omit => &["--no-owner", "--no-acl", "--no-tablespaces"],
         }
     }
 }
@@ -1015,7 +1015,7 @@ mod dump_tests {
         let cmd = &spec.cmd[0];
         assert!(!cmd.contains("pg_dumpall"), "{cmd}");
         assert!(
-            cmd.contains("pg_dump --clean --if-exists --no-password --no-owner --no-acl --host="),
+            cmd.contains("pg_dump --clean --if-exists --no-password --no-owner --no-acl --no-tablespaces --host="),
             "{cmd}"
         );
         assert!(
@@ -1534,6 +1534,17 @@ mod dump_tests {
                 exec_in(&docker, &container, &["sh", "-c", &command]).await
             }
         };
+        let (code, output) = exec_in(
+            &docker,
+            &container,
+            &[
+                "sh",
+                "-c",
+                "mkdir /tmp/plane-a-space && chown postgres /tmp/plane-a-space",
+            ],
+        )
+        .await;
+        assert_eq!(code, 0, "preparing the tablespace failed: {output}");
         let (code, output) = psql(
             "postgres",
             "temps",
@@ -1541,7 +1552,8 @@ mod dump_tests {
                 "CREATE ROLE plane_a LOGIN PASSWORD '{TEST_PASSWORD}';
                  CREATE ROLE plane_b LOGIN PASSWORD '{TEST_PASSWORD}';
                  CREATE DATABASE plane_a_db OWNER plane_a;
-                 CREATE DATABASE plane_b_db OWNER plane_b;"
+                 CREATE DATABASE plane_b_db OWNER plane_b;
+                 CREATE TABLESPACE plane_a_space OWNER plane_a LOCATION '/tmp/plane-a-space';"
             ),
         )
         .await;
@@ -1549,7 +1561,8 @@ mod dump_tests {
         let (code, output) = psql(
             "plane_a",
             "plane_a_db",
-            "CREATE TABLE projects (id int PRIMARY KEY, name text);
+            "CREATE TABLE projects (id int PRIMARY KEY, name text) TABLESPACE plane_a_space;
+             CREATE INDEX projects_name ON projects (name) TABLESPACE plane_a_space;
              INSERT INTO projects VALUES (1, 'kept-project-row');
              GRANT SELECT ON projects TO plane_b;"
                 .to_string(),
@@ -1617,6 +1630,7 @@ mod dump_tests {
         assert!(!sql.contains("ROLE"), "no cluster roles: {sql}");
         assert!(!sql.contains("plane_b"), "no other user's name: {sql}");
         assert!(!sql.contains("OWNER TO"), "no source owner: {sql}");
+        assert!(!sql.contains("plane_a_space"), "no tablespace: {sql}");
 
         let (code, output) = psql("plane_b", "plane_b_db", sql).await;
         assert_eq!(code, 0, "restoring as another user failed: {output}");

@@ -997,7 +997,10 @@ mod tests {
 
             let sql = gunzip(&gz_path);
             assert!(sql.contains("-- DATABASE"), "{sql}");
-            assert!(sql.contains("--no-owner --no-acl"), "{sql}");
+            assert!(
+                sql.contains("--no-owner --no-acl --no-tablespaces"),
+                "{sql}"
+            );
             assert!(!sql.contains("--globals-only"), "{sql}");
         }
 
