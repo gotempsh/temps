@@ -806,6 +806,15 @@ pub trait SandboxExt: RuntimeDriver {
         ))
     }
 
+    async fn application_network_containers(
+        &self,
+        handle: &InstanceHandle,
+        network_name: &str,
+    ) -> Result<Option<Vec<String>>, DriverError> {
+        let _ = (handle, network_name);
+        Ok(None)
+    }
+
     async fn configure_application_network(
         &self,
         handle: &InstanceHandle,

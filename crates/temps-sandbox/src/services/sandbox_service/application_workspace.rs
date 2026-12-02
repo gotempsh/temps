@@ -242,10 +242,27 @@ pub(super) fn application_workspace_mutex(
 }
 
 impl SandboxService {
+    /// Lock the workspace of `application_id`, or the ordinary sandbox of that
+    /// public id. A start that outlived its caller no longer holds the lock, so
+    /// this also waits for it: until it has recorded or undone what it started,
+    /// the next holder must not touch that compute.
     pub(super) async fn lock_application_workspace(
         &self,
         application_id: &str,
     ) -> tokio::sync::OwnedMutexGuard<()> {
+        let guard = self.lock_by_key(application_id).await;
+        drop(self.lock_start(application_id).await);
+        guard
+    }
+
+    /// Held by a start of the compute of `key` (as for
+    /// [`Self::lock_application_workspace`]) until it has ended. Taken after
+    /// that lock, never before it.
+    pub(super) async fn lock_start(&self, key: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        self.lock_by_key(&format!("start:{key}")).await
+    }
+
+    async fn lock_by_key(&self, application_id: &str) -> tokio::sync::OwnedMutexGuard<()> {
         let lock = {
             let mut locks = self.application_workspace_locks.lock().await;
             application_workspace_mutex(&mut locks, application_id)
@@ -870,17 +887,27 @@ impl SandboxService {
         Ok(SandboxSummary::from(&updated))
     }
 
+    pub(super) async fn application_workspace_row(
+        &self,
+        user_id: i32,
+        application_public_id: &str,
+    ) -> Result<Option<sandboxes::Model>, SandboxError> {
+        let name = format!("{APPLICATION_WORKSPACE_NAME_PREFIX}{application_public_id}");
+        Ok(sandboxes::Entity::find()
+            .filter(sandboxes::Column::UserId.eq(Some(user_id)))
+            .filter(sandboxes::Column::Name.eq(name))
+            .filter(sandboxes::Column::Status.ne("destroyed"))
+            .one(self.db.as_ref())
+            .await?)
+    }
+
     pub async fn application_workspace_summary(
         &self,
         user_id: i32,
         application_public_id: &str,
     ) -> Result<Option<SandboxSummary>, SandboxError> {
-        let name = format!("{APPLICATION_WORKSPACE_NAME_PREFIX}{application_public_id}");
-        let row = sandboxes::Entity::find()
-            .filter(sandboxes::Column::UserId.eq(Some(user_id)))
-            .filter(sandboxes::Column::Name.eq(name))
-            .filter(sandboxes::Column::Status.ne("destroyed"))
-            .one(self.db.as_ref())
+        let row = self
+            .application_workspace_row(user_id, application_public_id)
             .await?;
         let Some(row) = row else {
             return Ok(None);

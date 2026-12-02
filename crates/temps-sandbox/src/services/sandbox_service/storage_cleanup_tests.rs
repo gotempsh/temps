@@ -64,6 +64,8 @@ struct FakeProvider {
     egress_calls: Arc<Mutex<Vec<temps_sandbox_providers::SandboxEgressPolicy>>>,
     /// Refuse restricted policies, like a backend without allow-lists.
     fail_egress: bool,
+    /// How many stops fail before one works.
+    failing_stops: std::sync::atomic::AtomicUsize,
     /// `create` takes this long, like a first image build.
     create_delay: Option<Duration>,
     /// The backends this host registered; `None` claims every one.
@@ -94,6 +96,7 @@ impl FakeProvider {
             alive_check_fails: Arc::new(AtomicBool::new(false)),
             egress_calls: Arc::new(Mutex::new(Vec::new())),
             fail_egress: false,
+            failing_stops: Default::default(),
             create_delay: None,
             backends: None,
             execs: Arc::new(Mutex::new(Vec::new())),
@@ -278,6 +281,16 @@ impl SandboxProvider for FakeProvider {
             .lock()
             .expect("lifecycle call mutex")
             .push("stop");
+        let order = std::sync::atomic::Ordering::SeqCst;
+        if self
+            .failing_stops
+            .try_update(order, order, |left| left.checked_sub(1))
+            .is_ok()
+        {
+            return Err(AgentError::Validation {
+                message: "the daemon is busy".to_string(),
+            });
+        }
         Ok(())
     }
 
@@ -3615,6 +3628,57 @@ async fn restart_marks_stopped_a_sandbox_whose_restricted_policy_cannot_be_reapp
     let _ = std::fs::remove_dir_all(&data_root);
 }
 
+/// A row that says `running` keeps every later step from stopping compute that
+/// lost its policy, so one failed stop must not be the last attempt.
+#[tokio::test]
+async fn a_failed_stop_of_a_sandbox_without_its_egress_policy_is_retried() {
+    for (failing, marked) in [(2, true), (9, false)] {
+        let data_root = unique_data_root("egress-stop-retry");
+        let running = with_egress(
+            row_with(PUBLIC_ID, "ephemeral", "running"),
+            &restricted_egress(),
+        );
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![running.clone()]])
+                .append_query_results([vec![running.clone()]])
+                .append_query_results([vec![running]])
+                .append_query_results([vec![destroyed_event()]])
+                .into_connection(),
+        );
+        let provider = FakeProvider {
+            fail_egress: true,
+            failing_stops: failing.into(),
+            ..FakeProvider::new()
+        };
+        let lifecycle = provider.lifecycle_calls.clone();
+        let (service, _) = build_service_shared(db.clone(), provider, data_root.clone());
+        let row = service
+            .find_by_public_id(PUBLIC_ID, 1)
+            .await
+            .expect("sandbox");
+
+        service
+            .enforce_stored_egress_policy(&row)
+            .await
+            .expect_err("never runs with wider egress");
+
+        assert_eq!(
+            *lifecycle.lock().expect("calls"),
+            vec!["stop", "stop", "stop"]
+        );
+        drop(service);
+        let sql = format!(
+            "{:?}",
+            Arc::try_unwrap(db)
+                .expect("only handle")
+                .into_transaction_log()
+        );
+        assert_eq!(sql.contains(EGRESS_POLICY_REAPPLY_FAILED), marked, "{sql}");
+        let _ = std::fs::remove_dir_all(&data_root);
+    }
+}
+
 #[tokio::test]
 async fn resume_of_an_internet_sandbox_does_not_touch_its_policy() {
     let data_root = unique_data_root("egress-resume-internet");
@@ -4646,6 +4710,17 @@ async fn a_link_that_cannot_be_given_credentials_is_removed_again() {
         .append_query_results([Vec::<sandbox_services::Model>::new()])
         .append_query_results([vec![link_row(1, 4, Some(9))]])
         .append_query_results([vec![link_row(1, 4, Some(9))]])
+        // The project still links the service.
+        .append_query_results([vec![project_services::Model {
+            id: 1,
+            project_id: 9,
+            service_id: 4,
+            database_provisioning_mode: "shared".to_string(),
+            custom_database_name: None,
+            env_aliases: serde_json::json!({}),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        }]])
         .append_exec_results([sea_orm::MockExecResult {
             last_insert_id: 0,
             rows_affected: 1,

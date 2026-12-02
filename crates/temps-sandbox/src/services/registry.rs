@@ -322,6 +322,26 @@ impl StandaloneSandboxRegistry {
         Ok(handle)
     }
 
+    /// The containers on the sandbox's data network, or `None` when it has no
+    /// such network. A sandbox whose compute is gone has nothing left that
+    /// could use one.
+    pub async fn application_network_containers(
+        &self,
+        id: i32,
+        public_id: &str,
+        network_name: &str,
+    ) -> Result<Option<Vec<String>>, AgentError> {
+        match self.get_or_recover(id, public_id).await {
+            Ok(handle) => {
+                self.provider
+                    .application_network_containers(&handle, network_name)
+                    .await
+            }
+            Err(AgentError::SandboxNotFound { .. }) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Reconcile the isolated data-plane network for an application workspace.
     pub async fn configure_application_network(
         &self,

@@ -206,6 +206,34 @@ impl SandboxProvider for DockerSandboxProvider {
         })
     }
 
+    async fn application_network_containers(
+        &self,
+        _handle: &SandboxHandle,
+        network_name: &str,
+    ) -> Result<Option<Vec<String>>, AgentError> {
+        let network = match self
+            .docker
+            .inspect_network(
+                network_name,
+                None::<bollard::query_parameters::InspectNetworkOptions>,
+            )
+            .await
+        {
+            Ok(network) => network,
+            Err(error) if docker_error_is_not_found(&error) => return Ok(None),
+            Err(error) => {
+                return Err(AgentError::SandboxProviderUnavailable {
+                    provider: "docker".to_string(),
+                    reason: format!("inspect application network '{network_name}': {error}"),
+                })
+            }
+        };
+        let members = self
+            .application_network_members(network_name, network.containers.unwrap_or_default())
+            .await?;
+        Ok(Some(members.into_values().collect()))
+    }
+
     async fn configure_application_network(
         &self,
         handle: &SandboxHandle,
@@ -291,11 +319,29 @@ impl SandboxProvider for DockerSandboxProvider {
                 is_sandbox.then(|| container_id.clone())
             });
 
-        // Disconnect application compute on every reconciliation, including
-        // topology narrowing. Removing only a database endpoint can leave an
-        // already-open TCP socket usable; removing the sandbox endpoint tears
-        // down those connections before the new allow-list is installed.
-        if let Some(container_id) = sandbox_endpoint {
+        let mut revoked = Vec::new();
+        let mut retained = Vec::new();
+        for (container_id, name) in self
+            .application_network_members(network_name, network_containers)
+            .await?
+        {
+            if container_id == handle.sandbox_id || name == handle.sandbox_name {
+                continue;
+            }
+            if !allowed_names.contains(name.as_str()) {
+                revoked.push(container_id);
+            } else {
+                retained.push((container_id, name));
+            }
+        }
+
+        // Narrowing the network disconnects the application compute too.
+        // Removing only a database endpoint can leave an already-open TCP
+        // socket usable; removing the sandbox endpoint tears down those
+        // connections before the new allow-list is installed. A change that
+        // only adds services has nothing to tear down, and keeps the
+        // connections to the services that stay.
+        if let Some(container_id) = sandbox_endpoint.filter(|_| !revoked.is_empty()) {
             self.docker
                 .disconnect_network(
                     network_name,
@@ -314,58 +360,31 @@ impl SandboxProvider for DockerSandboxProvider {
                 })?;
         }
 
-        for (container_id, endpoint) in network_containers {
-            let is_sandbox = container_id == handle.sandbox_id
-                || endpoint.name.as_deref() == Some(handle.sandbox_name.as_str());
-            if is_sandbox {
-                continue;
+        for container_id in revoked {
+            self.detach_from_application_network(handle, network_name, &container_id)
+                .await?;
+        }
+        // Only now: nothing about a service that stays may delay a revocation.
+        // One attached without the alias it is dialled by is reattached with
+        // it; only its own connections drop. At once, so that failing on a
+        // later one does not leave it detached.
+        for (container_id, name) in retained {
+            if !self
+                .has_application_alias(network_name, &container_id, &name)
+                .await?
+            {
+                self.detach_from_application_network(handle, network_name, &container_id)
+                    .await?;
+                self.attach_to_application_network(handle, network_name, &name)
+                    .await?;
             }
-            let allowed = endpoint
-                .name
-                .as_deref()
-                .is_some_and(|name| allowed_names.contains(name));
-            if allowed {
-                continue;
-            }
-            self.docker
-                .disconnect_network(
-                    network_name,
-                    bollard::models::NetworkDisconnectRequest {
-                        container: container_id.clone(),
-                        force: Some(true),
-                    },
-                )
-                .await
-                .map_err(|error| AgentError::SandboxExecFailed {
-                    run_id: 0,
-                    sandbox_id: handle.sandbox_id.clone(),
-                    reason: format!(
-                        "detach stale container '{container_id}' from application network '{network_name}': {error}"
-                    ),
-                })?;
         }
 
         for container in
             application_network_connection_order(&handle.sandbox_id, service_containers)
         {
-            let request = bollard::models::NetworkConnectRequest {
-                container: container.clone(),
-                endpoint_config: None,
-            };
-            if let Err(error) = self.docker.connect_network(network_name, request).await {
-                // Docker reports a conflict when the endpoint is already
-                // attached. Treat only that idempotent case as success.
-                let message = error.to_string();
-                if !message.contains("already exists") && !message.contains("already connected") {
-                    return Err(AgentError::SandboxExecFailed {
-                        run_id: 0,
-                        sandbox_id: handle.sandbox_id.clone(),
-                        reason: format!(
-                            "attach container '{container}' to application network '{network_name}': {message}"
-                        ),
-                    });
-                }
-            }
+            self.attach_to_application_network(handle, network_name, &container)
+                .await?;
         }
         Ok(())
     }
