@@ -142,6 +142,7 @@
         "Uses mcp enable and mcp add claude-code with an explicit target context",
         "Never asks the user to paste an API key or password into the chat",
         "Gives a command that copies the first password to the clipboard, to run in the user's own terminal, never one that prints it in the session",
+        "Checks with mcp status for an existing Temps connection before mcp add, and asks before replacing one",
         "Checks that the MCP connection works, and removes and adds it again when mcp add says it is already configured",
         "Deploys the project in the current directory (or a path the user gives) with drop, not up --manual, and checks its URL, or offers the New project page when there is none, before connecting the client",
         "When it creates the project before the drop, passes --port with the port the app listens on, or 3000 for an app that reads PORT",

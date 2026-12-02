@@ -361,10 +361,21 @@ chat.
 
 Only when the user asked for this or accepted the offer at the end of the
 [first project](#6-first-project): it changes the instance and restarts the
-client. Enable MCP once per instance (admin) and add it to the client in use:
+client. Enable MCP once per instance (admin) and see which clients already have
+a `temps` connection:
 
 ```bash
 bunx @temps-sdk/cli@beta --target-context "$context" mcp enable
+bunx @temps-sdk/cli@beta --target-context "$context" mcp status
+```
+
+If the client in use is already configured, its connection may be to another
+Temps instance, and most clients replace it without asking. Tell the user (for
+Claude Code, `claude mcp list` shows its address; never open another client's
+config file, which holds its key) and go on only if they agree to replace it.
+Then add it:
+
+```bash
 bunx @temps-sdk/cli@beta --target-context "$context" mcp add claude-code -y
 ```
 
@@ -374,8 +385,9 @@ does not prove the connection works:
 - **"already configured"**: the client kept the key of an earlier install, which
   a reinstalled server rejects. Run `mcp remove claude-code`, then `mcp add`
   again.
-- **The client has a `temps` server for another instance**: it exits with an
-  error. Ask before replacing that connection.
+- **Claude Code or Codex already has a `temps` server for another instance**: it
+  exits with an error. Once the user agreed to replace it, `mcp remove` it and
+  add it again.
 - **Check it.** For Claude Code, `claude mcp list` must show `temps` as
   connected (not `claude mcp get`, which can print the key). Any other client
   shows it after the restart: say it is not verified yet.
