@@ -10,10 +10,12 @@ export const metadata = {
 # Migrate from Railway
 
 <Note>
-This guide is not written yet. It is planned for a future update of the documentation.
+The full guide is at [temps.sh/docs/from-railway](https://temps.sh/docs/from-railway). It covers databases, volumes, SQLite snapshots and the worker cutover.
 </Note>
 
-Until it is published:
+Before you change DNS, stop the workers, bots and schedules on Railway and make a final copy of your data. DNS only moves web traffic, so workers left running process the same jobs twice. See [Cut over workers and data](/docs/import-existing-platform#cut-over-workers-and-data).
+
+Related pages:
 
 - [Migrate from Heroku](/docs/from-heroku) walks through moving an application, its PostgreSQL database and its configuration, and applies to most Railway projects.
 - [Supported platforms](/docs/supported-platforms) lists the frameworks Temps detects and how each is built.
