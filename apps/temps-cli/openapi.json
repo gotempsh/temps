@@ -63060,14 +63060,14 @@
             ]
           },
           "runtime_status": {
-            "description": "Worker runtime health when external uptime has no address to check.",
+            "description": "Runtime health of the containers when no uptime check runs\n(\"no_address\" or \"not_applicable\") and something observes them.",
             "type": [
               "string",
               "null"
             ]
           },
           "status": {
-            "description": "Overall status: \"operational\", \"degraded\", \"down\", \"not_deployed\"\n(monitors exist but the environment has no deployment to check yet),\nor \"no_monitors\"",
+            "description": "Overall status: \"operational\", \"degraded\", \"down\", \"not_deployed\"\n(monitors exist but the environment has no deployment to check yet),\n\"no_address\" (nobody can reach the environment yet), \"not_applicable\"\n(it runs a background worker with no port, so there is no uptime check\nto run), or \"no_monitors\"",
             "type": "string"
           }
         },
