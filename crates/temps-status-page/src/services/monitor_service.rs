@@ -942,8 +942,10 @@ impl MonitorService {
         // and one without stops counting at once.
         //
         // With no uptime check, runtime health answers. For a workload on a
-        // worker node it always does (`unknown` without a fresh observation);
-        // a background worker on this host only while something observes it.
+        // worker node it always does (`unknown` without a fresh observation).
+        // For a background worker on this host it does once something has
+        // observed it, while runtime monitoring is on: before that there is
+        // no claim to make, and an observation that expired is `unknown`.
         let sql = format!(
             r#"
             SELECT
@@ -997,9 +999,11 @@ impl MonitorService {
                     (EXISTS (SELECT 1 FROM deployment_containers c
                         WHERE c.deployment_id = e.current_deployment_id
                           AND c.deleted_at IS NULL AND c.node_id IS NOT NULL)
-                      OR (worker.deployment_id IS NOT NULL AND r.id IS NOT NULL
-                          AND r.configuration->>'unavailable_reason' IS NULL
-                          AND COALESCE(h.enabled, TRUE) AND NOT COALESCE(h.paused, FALSE))
+                      OR (worker.deployment_id IS NOT NULL
+                          AND COALESCE(h.enabled, TRUE) AND NOT COALESCE(h.paused, FALSE)
+                          AND EXISTS (SELECT 1 FROM runtime_health_assignments a
+                            WHERE a.revision_id = r.id AND a.retired_at IS NULL
+                              AND a.observed_at IS NOT NULL))
                     ) AS answers,
                     CASE WHEN h.enabled AND NOT h.paused AND NOT e.sleeping
                         AND h.valid_until > NOW() AND h.revision_id = r.id
@@ -3874,7 +3878,7 @@ mod tests {
     }
 
     /// A database with a project whose production environment runs a
-    /// background worker, or `None` without Docker.
+    /// background worker, or `None` without a container runtime.
     async fn worker_project() -> Option<(
         TestDatabase,
         Arc<DatabaseConnection>,
@@ -3882,10 +3886,7 @@ mod tests {
         environments::Model,
         i32,
     )> {
-        let Ok(test_db) = TestDatabase::with_migrations().await else {
-            println!("Docker not available, skipping");
-            return None;
-        };
+        let test_db = migrated_test_db().await?;
         let db = test_db.connection_arc();
         let service = MonitorService::new(db.clone(), create_mock_config_service(&db));
         let project = create_test_project(&db).await;
@@ -4087,18 +4088,48 @@ mod tests {
         .await;
         sql(format!(
             "INSERT INTO runtime_health_assignments \
-             (id, revision_id, container_record_id, state, reason, observed_at, valid_until, lease_until) \
-             VALUES (gen_random_uuid(), '{REVISION}', {}, 'healthy', 'passed', NOW(), \
-                     NOW() + INTERVAL '1 hour', NOW() + INTERVAL '1 hour')",
+             (id, revision_id, container_record_id) \
+             VALUES (gen_random_uuid(), '{REVISION}', {})",
             container.id
         ))
         .await;
+
+        // The deployment records what to observe. Until something does (it
+        // never might), there is no claim either way and the console falls
+        // back to the containers' own state: after the deployment, once the
+        // environment is accounted for, and with the probe authorized.
+        let health = project_health(&service, project_id).await;
+        assert_eq!(health.status, "not_applicable");
+        assert_eq!(health.runtime_status, None, "recorded");
         sql(format!(
             "INSERT INTO runtime_health_environments \
-             (environment_id, revision_id, state, reason, valid_until, accounted_at) \
-             VALUES ({}, '{REVISION}', 'healthy', 'passed', NOW() + INTERVAL '1 hour', NOW())",
+             (environment_id, revision_id, state, reason, accounted_at) \
+             VALUES ({}, '{REVISION}', 'unknown', 'not_checked', NOW())",
             environment.id
         ))
+        .await;
+        let health = project_health(&service, project_id).await;
+        assert_eq!(health.runtime_status, None, "accounted");
+        sql(
+            "UPDATE runtime_health_assignments SET lease_until = NOW() + INTERVAL '1 hour', \
+             activated_at = NOW()"
+                .into(),
+        )
+        .await;
+        let health = project_health(&service, project_id).await;
+        assert_eq!(health.runtime_status, None, "authorized");
+
+        sql(
+            "UPDATE runtime_health_assignments SET state = 'healthy', reason = 'passed', \
+             observed_at = NOW(), valid_until = NOW() + INTERVAL '1 hour'"
+                .into(),
+        )
+        .await;
+        sql(
+            "UPDATE runtime_health_environments SET state = 'healthy', reason = 'passed', \
+             valid_until = NOW() + INTERVAL '1 hour', accounted_at = NOW()"
+                .into(),
+        )
         .await;
 
         let health = project_health(&service, project_id).await;

@@ -185,6 +185,19 @@ export function environmentLiveStatus(
       label: 'Sleeping',
       detail: 'Stopped while idle; the next request wakes it up.',
     }
+  // The containers' state is read live, so it outranks an observation that
+  // passed before they went down or has expired. A failing one is worse news.
+  const unhealthy = signals.unhealthyContainers ?? 0
+  const failingRuntimeHealth =
+    usesRuntimeHealth(signals.monitorStatus) &&
+    signals.runtimeStatus === 'unhealthy'
+  if (unhealthy > 0 && !failingRuntimeHealth)
+    return {
+      tone: 'warn',
+      label: 'Degraded',
+      detail: `${unhealthy} live ${unhealthy === 1 ? 'container is' : 'containers are'} down or restarting.`,
+      explainedAt: 'environment',
+    }
   if (
     signals.runtimeStatus != null &&
     signals.monitorStatus != null &&
@@ -210,14 +223,6 @@ export function environmentLiveStatus(
       explainedAt: 'monitors',
     }
   }
-  const unhealthy = signals.unhealthyContainers ?? 0
-  if (unhealthy > 0)
-    return {
-      tone: 'warn',
-      label: 'Degraded',
-      detail: `${unhealthy} live ${unhealthy === 1 ? 'container is' : 'containers are'} down or restarting.`,
-      explainedAt: 'environment',
-    }
   if (signals.monitorStatus === 'down')
     return {
       tone: 'error',

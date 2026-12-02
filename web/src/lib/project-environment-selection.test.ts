@@ -311,4 +311,36 @@ describe('worker health in the environment bar', () => {
       })
     ).toMatchObject({ tone: 'warn', label: 'Degraded' })
   })
+
+  test('a container that is down or restarting outranks runtime health that does not report it', () => {
+    const live = { sleeping: false, current_deployment_id: 1 }
+    for (const monitorStatus of ['not_applicable', 'no_address']) {
+      for (const runtimeStatus of ['healthy', 'unknown'])
+        expect(
+          environmentLiveStatus(live, {
+            monitorStatus,
+            runtimeStatus,
+            unhealthyContainers: 1,
+          })
+        ).toEqual({
+          tone: 'warn',
+          label: 'Degraded',
+          detail: '1 live container is down or restarting.',
+          explainedAt: 'environment',
+        })
+      // A failing health check is the worse news, and carries its reason.
+      expect(
+        environmentLiveStatus(live, {
+          monitorStatus,
+          runtimeStatus: 'unhealthy',
+          runtimeReason: 'Probe timed out',
+          unhealthyContainers: 1,
+        })
+      ).toMatchObject({
+        tone: 'error',
+        label: 'Unhealthy',
+        detail: 'Probe timed out',
+      })
+    }
+  })
 })
