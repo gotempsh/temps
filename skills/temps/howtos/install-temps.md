@@ -45,8 +45,9 @@ anything else: steps that need an answer ask when they come. Do not add
 questions about things this journey does not need, such as observability,
 Git providers or backups.
 
-Write every CLI command out in full. A command kept in a shell variable
-(`T="bunx ..."; $T services list`) fails in zsh.
+Write every CLI command out in full. zsh does not split a variable into words,
+so neither the command (`T="bunx ..."; $T services list`) nor its flags
+(`C="--target-context local"; bunx ... $C`) can be kept in one.
 
 ## 2. This computer
 
@@ -273,7 +274,7 @@ machine and the address.
    password (`~/.temps/local/state.json` for `start`;
    `/root/.temps/admin-password` on a server), and where apps will be
    reachable (this computer only for `start`; `https://<app>.<domain>` on a
-   server).
+   server, `http://` on a private address).
 2. Deploy their project. Use the one in the current directory when there is
    one, without asking; ask for a path only when the directory has no
    project or holds several:
