@@ -676,7 +676,9 @@ impl CloudService {
     /// moment it disconnects, with no separate start/stop wiring needed.
     ///
     /// Reports the worker count from the local database in the background.
-    pub fn start_heartbeat_sender(&self) {
+    /// Asks for the address Temps Cloud serves this plane under (ADR-124) only
+    /// on an instance with an auth plugin, which is what it is checked against.
+    pub fn start_heartbeat_sender(&self, audit: Arc<dyn temps_core::AuditLogger>) {
         let mut task = self
             .heartbeat_task
             .lock()
@@ -695,14 +697,20 @@ impl CloudService {
                     oidc.clone(),
                 )) as Arc<dyn temps_cloud_client::ConsoleLogoutSink>
             });
+            let hosted_defaults = self.oidc_provisioner.get().map(|oidc| {
+                Arc::new(crate::HostedDefaultsAdapter::new(
+                    self.config.clone(),
+                    oidc.clone(),
+                    audit,
+                )) as Arc<dyn temps_cloud_client::HostedDefaultsSink>
+            });
+            let sinks = temps_cloud_client::CloudFrameSinks {
+                console_logout,
+                hosted_defaults,
+            };
             *task = Some(tokio::spawn(async move {
-                temps_cloud_client::heartbeat::run_with_console_logout(
-                    link,
-                    cancel,
-                    Some(provider),
-                    console_logout,
-                )
-                .await;
+                temps_cloud_client::heartbeat::run_with_sinks(link, cancel, Some(provider), sinks)
+                    .await;
             }));
         } else {
             tracing::debug!("Cloud heartbeat sender task is already registered");

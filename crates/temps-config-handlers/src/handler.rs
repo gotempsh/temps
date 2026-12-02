@@ -2814,6 +2814,10 @@ fn preserve_cloud_settings_not_sent_by_every_client(
     // back to `false` would let the next upgrade re-grant telemetry export
     // the operator has since turned off.
     incoming.cloud.telemetry_consent_bootstrapped = current.cloud.telemetry_consent_bootstrapped;
+    // ADR-124: what Temps Cloud supplied is recorded only by
+    // `apply_cloud_external_url`. A request that could set it could pass the
+    // operator's own address off as Cloud's, for Cloud to replace.
+    incoming.cloud.supplied_external_url = current.cloud.supplied_external_url.clone();
 
     if !sent.backend_url {
         incoming.cloud.backend_url = current.cloud.backend_url.clone();

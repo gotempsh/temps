@@ -142,6 +142,7 @@ the number of the ADR they belong to; they do not take a number of their own.
 | [121](./121-external-plugins-run-in-containers.md) | External plugins run in containers | Superseded | superseded in part by [122](./122-a-plugin-is-a-temps-service.md) |
 | [122](./122-a-plugin-is-a-temps-service.md) | A plugin is a Temps service | Proposed | supersedes in part [121](./121-external-plugins-run-in-containers.md) |
 | [123](./123-mac-worker-edge-runs-in-the-vm.md) | A Mac worker's edge runs in the Docker app's VM | Proposed | amends [090](./090-macos-workers.md) |
+| [124](./124-hosted-control-plane-address-from-temps-cloud.md) | A hosted control plane takes its address from Temps Cloud | Proposed |  |
 
 ## Supporting documents
 

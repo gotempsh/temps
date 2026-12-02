@@ -44,20 +44,21 @@ pub use messages::{
     truncate_status_text, BackupCompression, BackupEngine, BackupFormat,
     BackupLifecycleEventAccepted, BackupLifecycleEventRequest, BackupLifecycleStage,
     BackupManifest, BackupManifestObjects, ConsoleLogout, ConsoleLogoutAck, ConsoleLogoutRejected,
-    EnrollRequest, EnrollResponse, Envelope, Heartbeat, HeartbeatAck, IngestAck,
-    ManagedAiAnalysisRequest, ManagedAiAnalysisResponse, ManagedAiCapability, ManagedAiChatRequest,
-    ManagedAiChatResponse, ManagedAiCitation, ManagedAiEvidence, ManagedAiTask,
-    ManagedBackupCapability, ManagedBackupScopedCredentials, ManagedBackupScopedCredentialsRequest,
-    ManagedNotificationAccepted, ManagedNotificationRequest, ManagedNotificationSeverity,
-    NativeSnapshot, NativeSnapshotIdentity, NativeSnapshotObjectDeclaration,
-    NativeSnapshotObjectKind, NativeSnapshotRequest, SpanRecord, StatusAvailableUpdate,
-    StatusReport, StatusRequest, StatusResourceSummary, StatusSelfUpdate, StatusSelfUpdateAttempt,
-    StatusSelfUpdateAttemptOutcome, StatusSelfUpdateBlocker, StatusSelfUpdatePhase,
-    StatusSelfUpdateRestartMode, StatusSupervisorKind, TelemetryBatch, WalGObjectCompleted,
-    WalGObjectDeclaration, WalGObjectKind, WalGObjectTarget, WalGObjectTargetRequest, WalGSnapshot,
-    WalGSnapshotCompleted, WalGSnapshotRequest, BACKUP_MANIFEST_VERSION, CONSOLE_LOGOUT_ACK_KIND,
-    CONSOLE_LOGOUT_KIND, CONSOLE_LOGOUT_REJECTED_KIND, MANIFEST_DECLARATION_THRESHOLD,
-    MAX_BACKUP_MANIFEST_BYTES, MAX_CONSOLE_LOGOUT_REJECTION_CHARS, MAX_STATUS_TEXT_CHARS,
+    EnrollRequest, EnrollResponse, Envelope, Heartbeat, HeartbeatAck, HostedDefaults,
+    HostedDefaultsRequest, IngestAck, ManagedAiAnalysisRequest, ManagedAiAnalysisResponse,
+    ManagedAiCapability, ManagedAiChatRequest, ManagedAiChatResponse, ManagedAiCitation,
+    ManagedAiEvidence, ManagedAiTask, ManagedBackupCapability, ManagedBackupScopedCredentials,
+    ManagedBackupScopedCredentialsRequest, ManagedNotificationAccepted, ManagedNotificationRequest,
+    ManagedNotificationSeverity, NativeSnapshot, NativeSnapshotIdentity,
+    NativeSnapshotObjectDeclaration, NativeSnapshotObjectKind, NativeSnapshotRequest, SpanRecord,
+    StatusAvailableUpdate, StatusReport, StatusRequest, StatusResourceSummary, StatusSelfUpdate,
+    StatusSelfUpdateAttempt, StatusSelfUpdateAttemptOutcome, StatusSelfUpdateBlocker,
+    StatusSelfUpdatePhase, StatusSelfUpdateRestartMode, StatusSupervisorKind, TelemetryBatch,
+    WalGObjectCompleted, WalGObjectDeclaration, WalGObjectKind, WalGObjectTarget,
+    WalGObjectTargetRequest, WalGSnapshot, WalGSnapshotCompleted, WalGSnapshotRequest,
+    BACKUP_MANIFEST_VERSION, CONSOLE_LOGOUT_ACK_KIND, CONSOLE_LOGOUT_KIND,
+    CONSOLE_LOGOUT_REJECTED_KIND, MANIFEST_DECLARATION_THRESHOLD, MAX_BACKUP_MANIFEST_BYTES,
+    MAX_CONSOLE_LOGOUT_REJECTION_CHARS, MAX_STATUS_TEXT_CHARS,
 };
 
 use serde::{Deserialize, Serialize};
@@ -123,6 +124,10 @@ pub enum Capability {
     /// receives one. The instance trusts the token's signature, never the
     /// channel it arrived on.
     ConsoleSessionLogout,
+    /// Instance asks the backend that hosts it which address it is served
+    /// under, and applies the answer to settings its operator has not chosen
+    /// (ADR-124). See [`crate::messages::HostedDefaults`].
+    HostedDefaults,
     /// A capability introduced by a newer peer. Older agents retain the
     /// connection and simply decline to negotiate the unknown feature.
     #[serde(other)]

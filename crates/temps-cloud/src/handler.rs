@@ -1052,6 +1052,64 @@ pub async fn record_telemetry_bootstrap_audit(
     }
 }
 
+/// Audit action recorded when Temps Cloud's address for a control plane it
+/// hosts becomes `external_url` (ADR-124).
+pub const CLOUD_EXTERNAL_URL_SUPPLIED: &str = "CLOUD_EXTERNAL_URL_SUPPLIED";
+
+/// User agent recorded on [`CLOUD_EXTERNAL_URL_SUPPLIED`] rows.
+const HOSTED_DEFAULTS_USER_AGENT: &str = "temps-serve/cloud-hosted-defaults";
+
+#[derive(Debug, Serialize)]
+struct CloudExternalUrlSuppliedAudit {
+    context: CloudAuditActor,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    previous_url: Option<String>,
+    new_url: String,
+}
+
+impl AuditOperation for CloudExternalUrlSuppliedAudit {
+    fn operation_type(&self) -> String {
+        CLOUD_EXTERNAL_URL_SUPPLIED.to_string()
+    }
+    fn user_id(&self) -> Option<i32> {
+        self.context.user_id
+    }
+    fn ip_address(&self) -> Option<String> {
+        self.context.ip_address.clone()
+    }
+    fn user_agent(&self) -> &str {
+        &self.context.user_agent
+    }
+    fn serialize(&self) -> temps_core::AuditResult<String> {
+        temps_core::serialize_audit_operation(self)
+    }
+}
+
+/// Record that `external_url` became the address Temps Cloud supplied. A
+/// failure to write the row is logged: the setting is already saved.
+pub(crate) async fn record_external_url_supplied_audit(
+    audit: &dyn AuditLogger,
+    previous_url: Option<String>,
+    new_url: &str,
+) {
+    let event = CloudExternalUrlSuppliedAudit {
+        context: CloudAuditActor {
+            user_id: None,
+            ip_address: None,
+            user_agent: HOSTED_DEFAULTS_USER_AGENT.to_string(),
+        },
+        previous_url,
+        new_url: new_url.to_string(),
+    };
+    if let Err(error) = audit.create_audit_log(&event).await {
+        tracing::error!(
+            %error,
+            new_url,
+            "failed to record CLOUD_EXTERNAL_URL_SUPPLIED audit event"
+        );
+    }
+}
+
 /// The Cloud routes.
 ///
 /// `activation` is optional and has **no route of its own** — it is reachable

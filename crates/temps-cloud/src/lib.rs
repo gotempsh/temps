@@ -14,6 +14,7 @@ pub mod console_oidc;
 mod console_oidc_bootstrap;
 pub mod console_sessions;
 mod handler;
+mod hosted_defaults;
 mod lifecycle_notify;
 mod plugin;
 mod scoped_credentials;
@@ -31,8 +32,10 @@ pub use handler::{
     record_enrollment_audit, record_link_connected_audit, record_telemetry_bootstrap_audit,
     CloudApiDoc, CloudEnrollmentActor, CLOUD_CONSOLE_ACCESS_BOOTSTRAP_FAILED,
     CLOUD_CONSOLE_ACCESS_ENABLED_BY_BOOTSTRAP, CLOUD_CONSOLE_OIDC_BOOTSTRAPPED,
-    CLOUD_TELEMETRY_ENABLED_BY_BOOTSTRAP, UNATTENDED_ENROLLMENT_USER_AGENT,
+    CLOUD_EXTERNAL_URL_SUPPLIED, CLOUD_TELEMETRY_ENABLED_BY_BOOTSTRAP,
+    UNATTENDED_ENROLLMENT_USER_AGENT,
 };
+pub use hosted_defaults::HostedDefaultsAdapter;
 pub use plugin::CloudPlugin;
 pub use scoped_credentials::{CloudScopedCredentialMinter, MAX_SCOPED_CREDENTIAL_LIFETIME};
 pub use service::{

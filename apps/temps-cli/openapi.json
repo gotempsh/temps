@@ -5708,6 +5708,7 @@
               "backups_enabled": false,
               "console_access_enabled": false,
               "notifications_enabled": false,
+              "supplied_external_url": null,
               "telemetry_bulk_anomaly_factor": null,
               "telemetry_bulk_rate_limit_spans_per_sec": null,
               "telemetry_consent_bootstrapped": false,
@@ -13248,6 +13249,14 @@
             "default": false,
             "description": "Explicit consent to send notifications through managed providers.",
             "type": "boolean"
+          },
+          "supplied_external_url": {
+            "default": null,
+            "description": "The `external_url` Temps Cloud last supplied to a control plane it\nhosts (ADR-124). While `external_url` still holds it, Cloud may replace\nit; a value the operator chose is never touched. Written only by\n`ConfigService::apply_cloud_external_url`. `None` on a self-hosted\ninstance.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "telemetry_bulk_anomaly_factor": {
             "default": null,
@@ -170975,7 +170984,7 @@
         "tags": [
           "Deployments"
         ],
-        "x-maturity": "experimental"
+        "x-maturity": "beta"
       }
     },
     "/projects/{project_id}/environments/{environment_id}/egress-recording": {
@@ -188678,7 +188687,7 @@
         "tags": [
           "Static Bundles"
         ],
-        "x-maturity": "experimental"
+        "x-maturity": "beta"
       }
     },
     "/projects/{project_id}/static-bundles/{bundle_id}": {
@@ -188730,7 +188739,7 @@
         "tags": [
           "Static Bundles"
         ],
-        "x-maturity": "experimental"
+        "x-maturity": "beta"
       },
       "get": {
         "operationId": "get_static_bundle",
@@ -188787,7 +188796,7 @@
         "tags": [
           "Static Bundles"
         ],
-        "x-maturity": "experimental"
+        "x-maturity": "beta"
       }
     },
     "/projects/{project_id}/status": {

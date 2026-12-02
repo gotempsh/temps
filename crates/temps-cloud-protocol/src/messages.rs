@@ -994,6 +994,49 @@ pub struct Heartbeat {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HeartbeatAck {
     pub received_at_millis: i64,
+    /// Which [`HostedDefaults`] Cloud would answer now. An instance that has
+    /// another one asks again. Absent from a backend that predates hosted
+    /// defaults, and for an instance Cloud does not host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub defaults_revision: Option<u64>,
+}
+
+// ---------------------------------------------------------------------------
+// Address defaults of a hosted control plane
+//
+// A request and its answer, never a command: the instance asks, checks what it
+// is told against what it already knows about itself, and writes a setting of
+// its own only while the operator has not chosen one (ADR-124).
+// ---------------------------------------------------------------------------
+
+/// Instance → backend: what address do you give this instance?
+///
+/// Sent only when both sides negotiated
+/// [`Capability::HostedDefaults`](crate::Capability::HostedDefaults).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostedDefaultsRequest {
+    pub instance_id: Uuid,
+}
+
+impl HostedDefaultsRequest {
+    pub const KIND: &'static str = "hosted_defaults_request";
+}
+
+/// Backend → instance: the answer to a [`HostedDefaultsRequest`].
+///
+/// An instance the backend does not host gets no addresses, and stays as it
+/// is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostedDefaults {
+    /// Changes whenever the answer does. Opaque: compare it, never order it.
+    pub revision: u64,
+    /// Where the backend serves this instance's console, `https://<host>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_url: Option<String>,
+}
+
+impl HostedDefaults {
+    pub const KIND: &'static str = "hosted_defaults";
 }
 
 // ---------------------------------------------------------------------------
@@ -1468,7 +1511,16 @@ mod tests {
 
     #[test]
     fn heartbeat_ack_is_additive_and_round_trips() {
+        // A backend that predates hosted defaults says nothing about them.
+        let old: HeartbeatAck = serde_json::from_str(r#"{"received_at_millis":1}"#).unwrap();
+        assert_eq!(old.defaults_revision, None);
+        assert_eq!(
+            serde_json::to_string(&old).unwrap(),
+            r#"{"received_at_millis":1}"#
+        );
+
         let ack = HeartbeatAck {
+            defaults_revision: Some(7),
             received_at_millis: 1_700_000_000_000,
         };
         let env = Envelope::new("heartbeat_ack", &ack).unwrap();

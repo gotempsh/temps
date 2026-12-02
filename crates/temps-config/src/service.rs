@@ -991,6 +991,17 @@ struct SettingsCacheState {
     generation: u64,
 }
 
+/// What [`ConfigService::apply_cloud_external_url`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CloudExternalUrl {
+    /// Written, over nothing or over what Cloud supplied before.
+    Applied { previous: Option<String> },
+    /// Already this address.
+    Unchanged,
+    /// The operator set another one; it stands.
+    OperatorChose,
+}
+
 /// What the analytics retention sweep needs from the settings row; see
 /// [`ConfigService::get_retention_policy`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2111,6 +2122,8 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
         // `update_managed_service_healthcheck_settings`, whose handler
         // validates and audits them.
         settings.managed_service_healthchecks = locked_settings.managed_service_healthchecks;
+        // What Temps Cloud supplied is recorded by `apply_cloud_external_url`.
+        settings.cloud.supplied_external_url = locked_settings.cloud.supplied_external_url.clone();
         // Shield's platform settings are owned by `update_shield_settings`
         // (`PUT /settings/shield`), which audits each change.
         settings.shield = locked_settings.shield.clone();
@@ -3036,6 +3049,93 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
         transaction.commit().await?;
         self.invalidate_settings_cache().await;
         Ok(Some(AppSettings::from_json(document)))
+    }
+
+    /// Set `external_url` to the address Temps Cloud serves this control
+    /// plane's console under (ADR-124), unless the operator chose one: only
+    /// while it is unset, or still what Cloud supplied before. One locked
+    /// transaction over the raw document, like
+    /// [`Self::grant_bootstrap_telemetry_consent`] and for the same reason.
+    pub async fn apply_cloud_external_url(
+        &self,
+        url: &str,
+    ) -> Result<CloudExternalUrl, ConfigServiceError> {
+        let transaction = self.db.begin().await?;
+        let query = settings::Entity::find_by_id(1);
+        let query = if self.is_postgres() {
+            query.lock_exclusive()
+        } else {
+            query
+        };
+        let existing = query.one(&transaction).await?;
+        let mut document = existing
+            .as_ref()
+            .map(|model| model.data.clone())
+            .unwrap_or_else(|| AppSettings::default().to_json());
+        let fields =
+            document
+                .as_object_mut()
+                .ok_or(ConfigServiceError::MalformedSettingsSection {
+                    section: "settings",
+                })?;
+        let current = match fields.get("external_url") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::String(value)) if value.trim().is_empty() => None,
+            Some(serde_json::Value::String(value)) => Some(value.clone()),
+            // Not a value this build wrote: not Cloud's to replace either.
+            Some(_) => {
+                return Err(ConfigServiceError::MalformedSettingsSection {
+                    section: "external_url",
+                })
+            }
+        };
+        let cloud = fields
+            .entry("cloud")
+            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+        if cloud.is_null() {
+            *cloud = serde_json::Value::Object(serde_json::Map::new());
+        }
+        let cloud = cloud
+            .as_object_mut()
+            .ok_or(ConfigServiceError::MalformedSettingsSection { section: "cloud" })?;
+        let supplied = cloud
+            .get("supplied_external_url")
+            .and_then(serde_json::Value::as_str);
+        if current.is_some() && current.as_deref() != supplied {
+            transaction.rollback().await?;
+            return Ok(CloudExternalUrl::OperatorChose);
+        }
+        if current.as_deref() == Some(url) {
+            transaction.rollback().await?;
+            return Ok(CloudExternalUrl::Unchanged);
+        }
+        cloud.insert(
+            "supplied_external_url".to_string(),
+            serde_json::Value::String(url.to_string()),
+        );
+        fields.insert(
+            "external_url".to_string(),
+            serde_json::Value::String(url.to_string()),
+        );
+        let now = Utc::now();
+        if let Some(model) = existing {
+            let mut active: settings::ActiveModel = model.into();
+            active.data = Set(document);
+            active.updated_at = Set(now);
+            active.update(&transaction).await?;
+        } else {
+            settings::ActiveModel {
+                id: Set(1),
+                data: Set(document),
+                created_at: Set(now),
+                updated_at: Set(now),
+            }
+            .insert(&transaction)
+            .await?;
+        }
+        transaction.commit().await?;
+        self.invalidate_settings_cache().await;
+        Ok(CloudExternalUrl::Applied { previous: current })
     }
 
     /// Persist only the console-access switch under the shared settings lock.
@@ -4213,6 +4313,95 @@ mod tests {
             .iter()
             .flat_map(|transaction| transaction.statements())
             .any(|statement| statement.to_string().starts_with("UPDATE ")));
+    }
+
+    /// Runs `apply_cloud_external_url` against a stored row and returns the
+    /// outcome with the document it wrote, if it wrote one.
+    async fn cloud_external_url_over(
+        external_url: serde_json::Value,
+        supplied: Option<&str>,
+    ) -> (Result<CloudExternalUrl, ConfigServiceError>, Option<String>) {
+        let mut row = settings_row("kept.example.com");
+        row.data["rate_limiting"] = serde_json::json!("not-an-object");
+        row.data["external_url"] = external_url;
+        row.data["cloud"]["supplied_external_url"] = serde_json::json!(supplied);
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Sqlite)
+                .append_query_results(vec![vec![row.clone()], vec![row.clone()], vec![row]])
+                .append_exec_results([sea_orm::MockExecResult {
+                    last_insert_id: 1,
+                    rows_affected: 1,
+                }])
+                .into_connection(),
+        );
+        let svc = ConfigService::new(test_config(), db.clone());
+        let outcome = svc
+            .apply_cloud_external_url("https://plane.console.example.com")
+            .await;
+        drop(svc);
+        let written = Arc::try_unwrap(db)
+            .expect("test should release database connection")
+            .into_transaction_log()
+            .iter()
+            .flat_map(|transaction| transaction.statements())
+            .map(ToString::to_string)
+            .find(|sql| sql.starts_with("UPDATE "));
+        (outcome, written)
+    }
+
+    /// Cloud's address fills an unset setting and replaces only what Cloud
+    /// supplied, writing nothing else of the document.
+    #[tokio::test]
+    async fn a_cloud_external_url_is_written_only_where_the_operator_chose_none() {
+        let old = "https://old.console.example.com";
+        for (current, supplied, previous) in [
+            (serde_json::json!(null), None, None),
+            (serde_json::json!("  "), None, None),
+            // Cleared by the operator after Cloud set it: handed back.
+            (serde_json::json!(null), Some(old), None),
+            (serde_json::json!(old), Some(old), Some(old.to_string())),
+        ] {
+            let (outcome, written) = cloud_external_url_over(current.clone(), supplied).await;
+            assert_eq!(
+                outcome.expect("applied"),
+                CloudExternalUrl::Applied { previous },
+                "{current}"
+            );
+            let sql = written.expect("settings update statement");
+            for kept in [
+                r#""external_url":"https://plane.console.example.com""#,
+                r#""supplied_external_url":"https://plane.console.example.com""#,
+                "kept.example.com",
+                "not-an-object",
+            ] {
+                assert!(sql.contains(kept), "{kept}: {sql}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_operators_external_url_is_never_replaced() {
+        let own = "https://temps.example.org";
+        for supplied in [None, Some("https://plane.console.example.com")] {
+            let (outcome, written) =
+                cloud_external_url_over(serde_json::json!(own), supplied).await;
+            assert_eq!(outcome.expect("kept"), CloudExternalUrl::OperatorChose);
+            assert!(written.is_none(), "{written:?}");
+        }
+        let current = "https://plane.console.example.com";
+        let (outcome, written) =
+            cloud_external_url_over(serde_json::json!(current), Some(current)).await;
+        assert_eq!(outcome.expect("unchanged"), CloudExternalUrl::Unchanged);
+        assert!(written.is_none(), "{written:?}");
+
+        let (outcome, written) = cloud_external_url_over(serde_json::json!(7), None).await;
+        assert!(matches!(
+            outcome,
+            Err(ConfigServiceError::MalformedSettingsSection {
+                section: "external_url"
+            })
+        ));
+        assert!(written.is_none(), "{written:?}");
     }
 
     /// Granting writes only the two telemetry keys: a malformed unrelated

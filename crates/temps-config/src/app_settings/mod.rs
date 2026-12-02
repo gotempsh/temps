@@ -423,6 +423,14 @@ pub struct CloudSettings {
     #[serde(default)]
     pub telemetry_consent_bootstrapped: bool,
 
+    /// The `external_url` Temps Cloud last supplied to a control plane it
+    /// hosts (ADR-124). While `external_url` still holds it, Cloud may replace
+    /// it; a value the operator chose is never touched. Written only by
+    /// `ConfigService::apply_cloud_external_url`. `None` on a self-hosted
+    /// instance.
+    #[serde(default)]
+    pub supplied_external_url: Option<String>,
+
     /// ADR-041 §3d: hard ceiling, in bytes, on the durable span outbox that
     /// backs Cloud-primary telemetry writes.
     ///
@@ -590,6 +598,7 @@ impl Default for CloudSettings {
             // Linking never changes this explicit operator consent.
             console_access_enabled: false,
             telemetry_consent_bootstrapped: false,
+            supplied_external_url: None,
             telemetry_outbox_max_bytes: DEFAULT_CLOUD_TELEMETRY_OUTBOX_MAX_BYTES,
             // ADR-042 §3: unthrottled by default. "Activate now" is what the
             // customer paid for, and a throttle nobody asked for makes a long

@@ -151,7 +151,9 @@ impl TempsPlugin for CloudPlugin {
                     context.require_service::<temps_core::EncryptionService>(),
                 );
                 service.start_backup_credential_rotation();
-                service.start_heartbeat_sender();
+                service.start_heartbeat_sender(
+                    context.require_service::<dyn temps_core::AuditLogger>(),
+                );
                 service.start_console_proxy_worker(
                     context
                         .require_service::<temps_cloud_client::ConsoleDispatchSlot>()

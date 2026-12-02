@@ -59,11 +59,11 @@ pub use installation_secrets::{
 pub use retention::{settings_retention_resolver, RETENTION_REFRESH_INTERVAL};
 pub use service::{
     anonymous_telemetry_preference, installation_mode, stateless_instance_id,
-    stateless_telemetry_anonymous_id, stored_clickhouse_compression, ClusterCaRotationResult,
-    ClusterNetworkState, ConfigService, ConfigServiceError, EffectiveTelemetryPolicies,
-    InstallationMode, RetentionPolicy, ServerConfig, SettingsRevisionCheck, SettingsUpdateResult,
-    TrustedPrivateNetworksIntent, TrustedProxyRangesIntent, AUTH_SECRET_FILE, ENCRYPTION_KEY_FILE,
-    PIPELINE_LOGS_DIR_NAME,
+    stateless_telemetry_anonymous_id, stored_clickhouse_compression, CloudExternalUrl,
+    ClusterCaRotationResult, ClusterNetworkState, ConfigService, ConfigServiceError,
+    EffectiveTelemetryPolicies, InstallationMode, RetentionPolicy, ServerConfig,
+    SettingsRevisionCheck, SettingsUpdateResult, TrustedPrivateNetworksIntent,
+    TrustedProxyRangesIntent, AUTH_SECRET_FILE, ENCRYPTION_KEY_FILE, PIPELINE_LOGS_DIR_NAME,
 };
 // Used by the settings handlers in `temps-config-handlers`.
 pub use service::preserve_provider_credential_proof;

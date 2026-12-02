@@ -68,9 +68,9 @@ use uuid::Uuid;
 
 use temps_cloud_protocol::{
     truncate_status_text, Capability, ConsoleLogout, ConsoleLogoutAck, ConsoleLogoutRejected,
-    Envelope, Heartbeat, HeartbeatAck, Hello, StatusReport, StatusRequest, StatusSelfUpdate,
-    CONSOLE_LOGOUT_ACK_KIND, CONSOLE_LOGOUT_KIND, CONSOLE_LOGOUT_REJECTED_KIND,
-    MAX_CONSOLE_LOGOUT_REJECTION_CHARS, PROTOCOL_VERSION,
+    Envelope, Heartbeat, HeartbeatAck, Hello, HostedDefaults, HostedDefaultsRequest, StatusReport,
+    StatusRequest, StatusSelfUpdate, CONSOLE_LOGOUT_ACK_KIND, CONSOLE_LOGOUT_KIND,
+    CONSOLE_LOGOUT_REJECTED_KIND, MAX_CONSOLE_LOGOUT_REJECTION_CHARS, PROTOCOL_VERSION,
 };
 
 use crate::link::CloudLink;
@@ -96,6 +96,48 @@ pub enum ConsoleLogoutOutcome {
     Rejected { jti: Uuid, reason: String },
     /// Not even a request id could be read. Nothing to answer.
     Unreadable,
+}
+
+/// Applies the addresses Cloud answers for an instance it hosts (ADR-124).
+/// Implemented by the host, which owns the settings; this crate only asks and
+/// carries the answer.
+#[async_trait::async_trait]
+pub trait HostedDefaultsSink: Send + Sync {
+    /// Whether the answer is dealt with: applied, refused, or not needed.
+    /// `false` when it could not be, so it is asked for again.
+    async fn apply(&self, defaults: &HostedDefaults) -> bool;
+}
+
+/// Bound on one [`HostedDefaultsSink::apply`], which runs on the heartbeat
+/// loop like [`ConsoleLogoutSink::apply`] does. On a timeout the defaults are
+/// asked for again after the next heartbeat.
+pub const HOSTED_DEFAULTS_APPLY_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// What the host does with the frames Cloud sends on the management channel.
+/// Each is optional, and advertised or asked for only when present.
+#[derive(Clone, Default)]
+pub struct CloudFrameSinks {
+    pub console_logout: Option<Arc<dyn ConsoleLogoutSink>>,
+    pub hosted_defaults: Option<Arc<dyn HostedDefaultsSink>>,
+}
+
+/// Where one connection stands with Cloud's hosted defaults.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct DefaultsExchange {
+    /// Asked and not answered yet.
+    waiting: bool,
+    /// The revision last dealt with.
+    settled: Option<u64>,
+}
+
+impl DefaultsExchange {
+    /// Whether to ask, now that an acknowledgement says Cloud's newest answer
+    /// is `revision`. A request still open is asked again: Cloud deals with
+    /// frames in order, so a request it has not answered by the time it
+    /// acknowledges a heartbeat is one it could not answer.
+    fn should_ask(&self, revision: Option<u64>) -> bool {
+        revision.is_some() && revision != self.settled
+    }
 }
 
 /// Bound on one [`ConsoleLogoutSink::apply`], which runs on this loop like
@@ -224,18 +266,19 @@ pub async fn run(
     cancel: watch::Receiver<bool>,
     status_provider: Option<Arc<dyn StatusProvider>>,
 ) {
-    run_with_console_logout(link, cancel, status_provider, None).await;
+    run_with_sinks(link, cancel, status_provider, CloudFrameSinks::default()).await;
 }
 
-/// [`run`], also applying `console_logout` frames through `console_logout`
-/// (ADR-094). With a sink, the `Hello` advertises
-/// [`Capability::ConsoleSessionLogout`]; without one it does not, and the
-/// backend never sends the frame.
-pub async fn run_with_console_logout(
+/// [`run`], also handing Cloud's frames to `sinks`. With a console logout sink
+/// (ADR-094) the `Hello` advertises [`Capability::ConsoleSessionLogout`], and
+/// with a hosted defaults one (ADR-124) it offers
+/// [`Capability::HostedDefaults`]; without one it does not, and the backend
+/// never sends the frame.
+pub async fn run_with_sinks(
     link: Arc<CloudLink>,
     mut cancel: watch::Receiver<bool>,
     status_provider: Option<Arc<dyn StatusProvider>>,
-    console_logout: Option<Arc<dyn ConsoleLogoutSink>>,
+    sinks: CloudFrameSinks,
 ) {
     tracing::info!("Cloud heartbeat sender started");
     // Approximates process uptime: this task is spawned once, unconditionally,
@@ -261,7 +304,7 @@ pub async fn run_with_console_logout(
                     continue;
                 }
                 tracing::debug!("Cloud heartbeat connection cycle starting");
-                let outcome = connection_cycle_with(&link, &mut cancel, status_provider.as_ref(), console_logout.as_ref(), started_at, &mut outage).await;
+                let outcome = connection_cycle_with(&link, &mut cancel, status_provider.as_ref(), &sinks, started_at, &mut outage).await;
                 tracing::debug!(outcome = ?outcome, "Cloud heartbeat connection cycle finished");
                 if outcome == CycleOutcome::Cancelled {
                     tracing::info!("Cloud heartbeat sender stopped after shutdown request");
@@ -322,14 +365,22 @@ async fn connection_cycle(
     started_at: Instant,
     outage: &mut Outage,
 ) -> CycleOutcome {
-    connection_cycle_with(link, cancel, status_provider, None, started_at, outage).await
+    connection_cycle_with(
+        link,
+        cancel,
+        status_provider,
+        &CloudFrameSinks::default(),
+        started_at,
+        outage,
+    )
+    .await
 }
 
 async fn connection_cycle_with(
     link: &Arc<CloudLink>,
     cancel: &mut watch::Receiver<bool>,
     status_provider: Option<&Arc<dyn StatusProvider>>,
-    console_logout: Option<&Arc<dyn ConsoleLogoutSink>>,
+    sinks: &CloudFrameSinks,
     started_at: Instant,
     outage: &mut Outage,
 ) -> CycleOutcome {
@@ -365,7 +416,7 @@ async fn connection_cycle_with(
         }
     };
 
-    let negotiated = match handshake(link, &mut write, &mut read, console_logout.is_some()).await {
+    let negotiated = match handshake(link, &mut write, &mut read, sinks).await {
         Ok(negotiated) => negotiated,
         Err(error) => {
             tracing::warn!(%error, "Cloud heartbeat handshake failed; will retry");
@@ -395,7 +446,7 @@ async fn connection_cycle_with(
         instance_id,
         &negotiated,
         status_provider,
-        console_logout,
+        sinks,
         started_at,
         &mut write,
         &mut read,
@@ -464,7 +515,7 @@ async fn handshake(
     link: &CloudLink,
     write: &mut WsWrite,
     read: &mut WsRead,
-    console_logout: bool,
+    sinks: &CloudFrameSinks,
 ) -> Result<Vec<Capability>, HeartbeatError> {
     let server_hello = tokio::time::timeout(HANDSHAKE_TIMEOUT, read.next())
         .await
@@ -473,15 +524,18 @@ async fn handshake(
         .map_err(|source| HeartbeatError::Connect { source })
         .and_then(|message| decode_hello(&message))?;
 
-    let our_capabilities = vec![
+    let mut our_capabilities = vec![
         Capability::TelemetryShipping,
         Capability::ManagedAiInference,
         Capability::InstanceStatusReporting,
     ];
+    if sinks.hosted_defaults.is_some() {
+        our_capabilities.push(Capability::HostedDefaults);
+    }
     // Advertised, not negotiated: the frame authenticates itself, so the
     // backend only needs to know this instance will act on it.
     let mut advertised = our_capabilities.clone();
-    if console_logout {
+    if sinks.console_logout.is_some() {
         advertised.push(Capability::ConsoleSessionLogout);
     }
     let hello = Hello {
@@ -595,7 +649,7 @@ async fn heartbeat_loop(
     instance_id: Uuid,
     negotiated: &[Capability],
     status_provider: Option<&Arc<dyn StatusProvider>>,
-    console_logout: Option<&Arc<dyn ConsoleLogoutSink>>,
+    sinks: &CloudFrameSinks,
     started_at: Instant,
     write: &mut WsWrite,
     read: &mut WsRead,
@@ -617,6 +671,22 @@ async fn heartbeat_loop(
     // connect" behavior for free, matching the heartbeat ticker above.
     let mut status_ticker = tokio::time::interval(STATUS_REPORT_INTERVAL);
     status_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    // Asked once per connection, so after a start and after linking, and again
+    // whenever an acknowledgement names an answer this instance does not have.
+    let hosted_defaults = sinks
+        .hosted_defaults
+        .as_ref()
+        .filter(|_| negotiated.contains(&Capability::HostedDefaults));
+    let mut defaults = DefaultsExchange::default();
+    if hosted_defaults.is_some() {
+        let request = HostedDefaultsRequest { instance_id };
+        if let Err(error) = send_envelope(write, HostedDefaultsRequest::KIND, &request).await {
+            tracing::debug!(%error, "Cloud hosted defaults request failed; will reconnect");
+            return CycleOutcome::Disconnected;
+        }
+        defaults.waiting = true;
+    }
 
     loop {
         tokio::select! {
@@ -672,6 +742,18 @@ async fn heartbeat_loop(
                                 received_at_millis = ack.received_at_millis,
                                 "Cloud heartbeat acknowledged"
                             );
+                            if hosted_defaults.is_some()
+                                && defaults.should_ask(ack.defaults_revision)
+                            {
+                                let request = HostedDefaultsRequest { instance_id };
+                                if let Err(error) =
+                                    send_envelope(write, HostedDefaultsRequest::KIND, &request).await
+                                {
+                                    tracing::debug!(%error, "Cloud hosted defaults request failed; will reconnect");
+                                    return CycleOutcome::Disconnected;
+                                }
+                                defaults.waiting = true;
+                            }
                         } else if decode_status_request(&message).is_some() {
                             // A request, not a command (see `StatusRequest`'s
                             // own doc comment): we honor it on a best-effort
@@ -696,11 +778,20 @@ async fn heartbeat_loop(
                             }
                         }
                         else if let Some(logout) = decode_console_logout(&message) {
-                            if let Some(sink) = console_logout {
+                            if let Some(sink) = &sinks.console_logout {
                                 if let Err(error) = apply_console_logout(write, sink, &logout).await {
                                     tracing::debug!(%error, "Cloud console logout answer failed; will reconnect");
                                     return CycleOutcome::Disconnected;
                                 }
+                            }
+                        }
+                        else if let Some(answer) = decode_hosted_defaults(&message) {
+                            // Only an answer to a question this connection
+                            // asked is listened to.
+                            if let Some(sink) = hosted_defaults.filter(|_| defaults.waiting) {
+                                defaults.waiting = false;
+                                defaults.settled =
+                                    settle_hosted_defaults(sink, &answer).await;
                             }
                         }
                         // Any other frame kind (a future addition, a ping the
@@ -764,6 +855,29 @@ fn decode_status_request(message: &Message) -> Option<StatusRequest> {
 
 fn decode_console_logout(message: &Message) -> Option<ConsoleLogout> {
     decode_envelope(message)?.decode::<ConsoleLogout>(CONSOLE_LOGOUT_KIND)
+}
+
+fn decode_hosted_defaults(message: &Message) -> Option<HostedDefaults> {
+    decode_envelope(message)?.decode::<HostedDefaults>(HostedDefaults::KIND)
+}
+
+/// Hand one answer to `sink`, bounded. The revision it settled, `None` when
+/// it has to be asked for again.
+async fn settle_hosted_defaults(
+    sink: &Arc<dyn HostedDefaultsSink>,
+    defaults: &HostedDefaults,
+) -> Option<u64> {
+    match tokio::time::timeout(HOSTED_DEFAULTS_APPLY_TIMEOUT, sink.apply(defaults)).await {
+        Ok(true) => Some(defaults.revision),
+        Ok(false) => None,
+        Err(_) => {
+            tracing::warn!(
+                timeout_secs = HOSTED_DEFAULTS_APPLY_TIMEOUT.as_secs(),
+                "applying Temps Cloud's address defaults timed out; will ask again"
+            );
+            None
+        }
+    }
 }
 
 /// Apply one logout through `sink`, bounded, and answer it. An `Err` is a
@@ -993,6 +1107,13 @@ mod tests {
         console_logout_token: Arc<Mutex<Option<String>>>,
         console_logout_acks: Arc<Mutex<Vec<ConsoleLogoutAck>>>,
         console_logout_rejections: Arc<Mutex<Vec<ConsoleLogoutRejected>>>,
+        /// What the server answers hosted defaults requests with.
+        hosted_defaults: Arc<Mutex<Option<HostedDefaults>>>,
+        /// `defaults_revision` of every acknowledgement.
+        defaults_revision: Arc<Mutex<Option<u64>>>,
+        defaults_requests: Arc<AtomicU64>,
+        /// Sent unasked, right after the instance's `Hello`.
+        unasked_defaults: Arc<Mutex<Option<HostedDefaults>>>,
     }
 
     async fn management_socket(state: State<Stub>, ws: WebSocketUpgrade) -> impl IntoResponse {
@@ -1041,6 +1162,20 @@ mod tests {
                         .capabilities
                         .contains(&Capability::ConsoleSessionLogout),
                 );
+                let unasked = stub.unasked_defaults.lock().expect("unasked lock").clone();
+                if let Some(defaults) = unasked {
+                    let frame = Envelope::new(HostedDefaults::KIND, &defaults)
+                        .expect("hosted defaults must encode");
+                    if socket
+                        .send(AxumMessage::Text(
+                            serde_json::to_string(&frame).unwrap().into(),
+                        ))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
                 let token = stub
                     .console_logout_token
                     .lock()
@@ -1082,6 +1217,7 @@ mod tests {
                 }
                 let ack = HeartbeatAck {
                     received_at_millis: 42,
+                    defaults_revision: *stub.defaults_revision.lock().expect("revision lock"),
                 };
                 let ack_envelope = Envelope::new("heartbeat_ack", &ack).expect("ack must encode");
                 if socket
@@ -1092,6 +1228,25 @@ mod tests {
                     .is_err()
                 {
                     return;
+                }
+            } else if envelope
+                .decode::<HostedDefaultsRequest>(HostedDefaultsRequest::KIND)
+                .is_some()
+            {
+                stub.defaults_requests.fetch_add(1, Ordering::SeqCst);
+                let answer = stub.hosted_defaults.lock().expect("defaults lock").clone();
+                if let Some(answer) = answer {
+                    let frame = Envelope::new(HostedDefaults::KIND, &answer)
+                        .expect("hosted defaults must encode");
+                    if socket
+                        .send(AxumMessage::Text(
+                            serde_json::to_string(&frame).unwrap().into(),
+                        ))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
                 }
             } else if let Some(report) = envelope.decode::<StatusReport>("status_report") {
                 let count = stub.status_reports_received.fetch_add(1, Ordering::SeqCst) + 1;
@@ -1856,7 +2011,10 @@ mod tests {
                 &link,
                 &mut cancel,
                 None,
-                sink.as_ref(),
+                &CloudFrameSinks {
+                    console_logout: sink,
+                    hosted_defaults: None,
+                },
                 Instant::now(),
                 &mut Outage::default(),
             )
@@ -1957,5 +2115,150 @@ mod tests {
         );
         assert!(stub.console_logout_acks.lock().unwrap().is_empty());
         assert!(stub.console_logout_rejections.lock().unwrap().is_empty());
+    }
+
+    /// Records the answers it is handed and whether it deals with them.
+    struct RecordingDefaultsSink {
+        answers: Mutex<Vec<HostedDefaults>>,
+        settles: bool,
+    }
+
+    #[async_trait]
+    impl HostedDefaultsSink for RecordingDefaultsSink {
+        async fn apply(&self, defaults: &HostedDefaults) -> bool {
+            self.answers
+                .lock()
+                .expect("answers lock")
+                .push(defaults.clone());
+            self.settles
+        }
+    }
+
+    /// Run one connection with a hosted defaults sink until `done`, and
+    /// return what the sink was handed. `None` without a network.
+    async fn defaults_exchange(
+        stub: &Stub,
+        settles: bool,
+        done: impl Fn(&Stub, usize) -> bool,
+    ) -> Option<Vec<HostedDefaults>> {
+        let backend_url = serve(stub.clone()).await?;
+        let (link, _directory) = linked_test_link(&backend_url).await;
+        let (cancel_tx, mut cancel) = watch::channel(false);
+        let sink = Arc::new(RecordingDefaultsSink {
+            answers: Mutex::new(Vec::new()),
+            settles,
+        });
+        let sinks = CloudFrameSinks {
+            console_logout: None,
+            hosted_defaults: Some(sink.clone()),
+        };
+        let cycle = tokio::spawn(async move {
+            connection_cycle_with(
+                &link,
+                &mut cancel,
+                None,
+                &sinks,
+                Instant::now(),
+                &mut Outage::default(),
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !done(stub, sink.answers.lock().expect("answers lock").len()) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the hosted defaults exchange must complete promptly");
+        cancel_tx.send(true).expect("send shutdown signal");
+        tokio::time::timeout(Duration::from_secs(5), cycle)
+            .await
+            .expect("connection cycle must stop promptly on cancellation")
+            .expect("connection cycle must not panic");
+        let answers = sink.answers.lock().expect("answers lock").clone();
+        Some(answers)
+    }
+
+    fn hosted_defaults(revision: u64) -> HostedDefaults {
+        HostedDefaults {
+            revision,
+            external_url: Some("https://console.example.com".to_string()),
+        }
+    }
+
+    #[tokio::test]
+    async fn hosted_defaults_are_asked_for_on_connect_and_applied() {
+        let stub = Stub {
+            extra_server_capabilities: Arc::new(Mutex::new(vec![Capability::HostedDefaults])),
+            hosted_defaults: Arc::new(Mutex::new(Some(hosted_defaults(3)))),
+            defaults_revision: Arc::new(Mutex::new(Some(3))),
+            ..Default::default()
+        };
+        let Some(answers) = defaults_exchange(&stub, true, |stub, answers| {
+            answers > 0 && stub.heartbeats_received.load(Ordering::SeqCst) > 0
+        })
+        .await
+        else {
+            return;
+        };
+        assert_eq!(answers, vec![hosted_defaults(3)]);
+        assert_eq!(stub.defaults_requests.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn hosted_defaults_are_never_asked_for_unless_the_backend_offers_them() {
+        // Nor is an answer nobody asked for listened to.
+        let stub = Stub {
+            unasked_defaults: Arc::new(Mutex::new(Some(hosted_defaults(1)))),
+            defaults_revision: Arc::new(Mutex::new(Some(1))),
+            ..Default::default()
+        };
+        let Some(answers) = defaults_exchange(&stub, true, |stub, _| {
+            stub.heartbeats_received.load(Ordering::SeqCst) > 0
+        })
+        .await
+        else {
+            return;
+        };
+        assert!(answers.is_empty(), "{answers:?}");
+        assert_eq!(stub.defaults_requests.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn hosted_defaults_are_asked_for_again_only_for_a_revision_not_dealt_with() {
+        let settled = DefaultsExchange {
+            waiting: false,
+            settled: Some(3),
+        };
+        assert!(!settled.should_ask(Some(3)));
+        assert!(settled.should_ask(Some(4)));
+        // An instance Cloud does not host is never told a revision.
+        assert!(!settled.should_ask(None));
+        // Not dealt with (a failed write): the next heartbeat asks again.
+        assert!(DefaultsExchange::default().should_ask(Some(3)));
+        let waiting = DefaultsExchange {
+            waiting: true,
+            settled: None,
+        };
+        // An acknowledgement that overtook the answer: Cloud had none to give.
+        assert!(waiting.should_ask(Some(3)));
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_was_not_dealt_with_settles_nothing() {
+        struct Fixed(bool);
+        #[async_trait]
+        impl HostedDefaultsSink for Fixed {
+            async fn apply(&self, _defaults: &HostedDefaults) -> bool {
+                self.0
+            }
+        }
+        for (settles, expected) in [(true, Some(3)), (false, None)] {
+            let sink: Arc<dyn HostedDefaultsSink> = Arc::new(Fixed(settles));
+            assert_eq!(
+                settle_hosted_defaults(&sink, &hosted_defaults(3)).await,
+                expected
+            );
+        }
     }
 }
