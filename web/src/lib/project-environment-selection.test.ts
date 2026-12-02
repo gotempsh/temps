@@ -273,4 +273,42 @@ describe('worker health in the environment bar', () => {
       })
     ).toMatchObject({ tone: 'idle', label: 'Health unknown' })
   })
+
+  test('a background worker is read from its runtime health, never from its retired HTTP monitor', () => {
+    const live = { sleeping: false, current_deployment_id: 1 }
+    expect(
+      environmentLiveStatus(live, {
+        monitorStatus: 'not_applicable',
+        runtimeStatus: 'healthy',
+      })
+    ).toMatchObject({ tone: 'ok', label: 'Healthy', healthSource: 'worker' })
+    expect(
+      environmentLiveStatus(live, {
+        monitorStatus: 'not_applicable',
+        runtimeStatus: 'unhealthy',
+        runtimeReason: 'The container is not running.',
+      })
+    ).toMatchObject({ tone: 'error', detail: 'The container is not running.' })
+  })
+
+  test('a background worker nothing observes is live unless its containers say otherwise', () => {
+    const live = { sleeping: false, current_deployment_id: 1 }
+    expect(
+      environmentLiveStatus(live, {
+        monitorStatus: 'not_applicable',
+        runtimeStatus: null,
+      })
+    ).toMatchObject({
+      tone: 'ok',
+      label: 'Live',
+      detail: 'Serving its current deployment.',
+    })
+    expect(
+      environmentLiveStatus(live, {
+        monitorStatus: 'not_applicable',
+        runtimeStatus: null,
+        unhealthyContainers: 1,
+      })
+    ).toMatchObject({ tone: 'warn', label: 'Degraded' })
+  })
 })

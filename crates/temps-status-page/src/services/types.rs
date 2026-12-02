@@ -532,9 +532,12 @@ pub struct ProjectMonitorHealth {
     pub project_id: i32,
     /// Overall status: "operational", "degraded", "down", "not_deployed"
     /// (monitors exist but the environment has no deployment to check yet),
-    /// or "no_monitors"
+    /// "no_address" (nobody can reach the environment yet), "not_applicable"
+    /// (it runs a background worker with no port, so there is no uptime check
+    /// to run), or "no_monitors"
     pub status: String,
-    /// Worker runtime health when external uptime has no address to check.
+    /// Runtime health of the containers when no uptime check runs
+    /// ("no_address" or "not_applicable") and something observes them.
     pub runtime_status: Option<String>,
     /// Short, credential-free explanation of the worker observation.
     pub runtime_reason: Option<String>,

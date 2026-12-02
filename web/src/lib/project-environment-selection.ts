@@ -1,7 +1,10 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { projectHealthIndicator } from '@/components/dashboard/project-card-health'
+import {
+  projectHealthIndicator,
+  usesRuntimeHealth,
+} from '@/components/dashboard/project-card-health'
 import { defaultDeployEnvironment } from '@/lib/project-deploy-action'
 import { isActiveDeploymentStatus } from '@/lib/recent-deployments'
 import type { ReachabilityHeadline } from '@/lib/reachability'
@@ -182,10 +185,14 @@ export function environmentLiveStatus(
       label: 'Sleeping',
       detail: 'Stopped while idle; the next request wakes it up.',
     }
-  if (signals.runtimeStatus != null && signals.monitorStatus === 'no_address') {
+  if (
+    signals.runtimeStatus != null &&
+    signals.monitorStatus != null &&
+    usesRuntimeHealth(signals.monitorStatus)
+  ) {
     const health = projectHealthIndicator({
       monitor: {
-        status: 'no_address',
+        status: signals.monitorStatus,
         runtime_status: signals.runtimeStatus,
         runtime_reason: signals.runtimeReason,
       },

@@ -47,7 +47,7 @@ export interface ProjectHealthInput {
 
 /** The slice of `ProjectMonitorHealth` this indicator reads. */
 export interface ProjectMonitorHealthInput {
-  /** `operational` | `degraded` | `down` | `not_deployed` | `no_address` | `no_monitors` */
+  /** `operational` | `degraded` | `down` | `not_deployed` | `no_address` | `not_applicable` | `no_monitors` */
   status: string
   runtime_status?: string | null
   runtime_reason?: string | null
@@ -84,6 +84,17 @@ function measuredDetail(
 }
 
 /**
+ * Statuses where no uptime check runs, so the runtime health reported for the
+ * containers answers instead: nobody can reach the environment yet, or it is a
+ * background worker with no port to check.
+ */
+export function usesRuntimeHealth(
+  monitorStatus: string | null | undefined
+): boolean {
+  return monitorStatus === 'no_address' || monitorStatus === 'not_applicable'
+}
+
+/**
  * A configured production monitor is the direct answer to "is this up",
  * so it outranks traffic — including when traffic is silent. Monitor-derived
  * labels are explicitly qualified as uptime signals so they cannot be read as
@@ -94,13 +105,15 @@ function measuredDetail(
 function monitorIndicator(
   monitor: ProjectMonitorHealthInput
 ): ProjectHealthIndicator | null {
-  if (monitor.status === 'no_address' && monitor.runtime_status != null) {
+  if (usesRuntimeHealth(monitor.status) && monitor.runtime_status != null) {
+    const portless = monitor.status === 'not_applicable'
     if (monitor.runtime_status === 'healthy')
       return {
         tone: 'healthy',
         label: 'Healthy',
-        detail:
-          'The worker reports fresh, passing container health checks. Public reachability is separate.',
+        detail: portless
+          ? 'This background worker reports fresh, passing container health checks.'
+          : 'The worker reports fresh, passing container health checks. Public reachability is separate.',
       }
     if (monitor.runtime_status === 'unhealthy')
       return {
@@ -113,8 +126,9 @@ function monitorIndicator(
     return {
       tone: 'idle',
       label: 'Health unknown',
-      detail:
-        'No fresh supported worker health observation is available. Check the worker connection and runtime monitoring in Monitors.',
+      detail: portless
+        ? 'No fresh container health observation of this background worker is available. Check runtime monitoring in Monitors.'
+        : 'No fresh supported worker health observation is available. Check the worker connection and runtime monitoring in Monitors.',
     }
   }
   switch (monitor.status) {
@@ -156,6 +170,15 @@ function monitorIndicator(
         label: 'Nothing to check',
         detail:
           'Nothing to check: nobody can reach this environment yet. Uptime checks start once it has an address.',
+      }
+    case 'not_applicable':
+      // A background worker exposes no port, so there is no uptime check to
+      // run, and nothing to add one to.
+      return {
+        tone: 'idle',
+        label: 'Background worker',
+        detail:
+          'Production runs a background worker with no port, so there is no uptime check to run.',
       }
     default:
       // 'no_monitors', or a status this build does not know about.
