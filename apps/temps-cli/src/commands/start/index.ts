@@ -434,37 +434,49 @@ async function startLocked(options: StartOptions, paths: LocalPaths): Promise<vo
     const urls = localUrls(current.proxyPort)
     const elapsed = Date.now() - started
     if (options.json) {
-      console.log(
-        JSON.stringify(
-          {
-            status: 'running',
-            version: current.version,
-            console_url: urls.console,
-            api_url: consoleApiUrl(current.consolePort),
-            app_url_pattern: urls.app('<project>'),
-            context: LOCAL_CONTEXT,
-            context_active: cli.active,
-            api_key_created: cli.minted,
-            admin_email: current.adminEmail,
-            credentials_file: paths.state,
-            binary: {
-              path: binary.path,
-              downloaded: binary.downloaded,
-              sha256: binary.sha256 ?? null,
-              origin: binary.origin ?? null,
-            },
-            skill: skills ? { scope, name: BUNDLED_SKILL, directories: skills } : { scope, name: null, directories: [] },
-            elapsed_ms: elapsed,
-          },
-          null,
-          2,
-        ),
-      )
+      console.log(JSON.stringify(startResult({ state: current, paths, cli, binary, skills, scope, elapsed }), null, 2))
       return
     }
     printSummary({ state: current, paths, urls, cli, skills, scope, bundled: Boolean(bundled), elapsed, firstRun: setupRan })
   } finally {
     steps.stop()
+  }
+}
+
+/**
+ * What `--json` prints. Agents run it and their transcripts keep it, so it
+ * names the file that holds the admin password and never the password itself.
+ */
+export function startResult(input: {
+  state: LocalState
+  paths: LocalPaths
+  cli: { active: boolean; minted: boolean }
+  binary: { path: string; downloaded: boolean; sha256?: string | null; origin?: unknown }
+  skills: string[] | null
+  scope: SkillsScope
+  elapsed: number
+}) {
+  const { state, paths, cli, binary, skills, scope } = input
+  const urls = localUrls(state.proxyPort)
+  return {
+    status: 'running',
+    version: state.version,
+    console_url: urls.console,
+    api_url: consoleApiUrl(state.consolePort),
+    app_url_pattern: urls.app('<project>'),
+    context: LOCAL_CONTEXT,
+    context_active: cli.active,
+    api_key_created: cli.minted,
+    admin_email: state.adminEmail,
+    credentials_file: paths.state,
+    binary: {
+      path: binary.path,
+      downloaded: binary.downloaded,
+      sha256: binary.sha256 ?? null,
+      origin: binary.origin ?? null,
+    },
+    skill: skills ? { scope, name: BUNDLED_SKILL, directories: skills } : { scope, name: null, directories: [] },
+    elapsed_ms: input.elapsed,
   }
 }
 

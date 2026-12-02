@@ -3,10 +3,13 @@
 Use this journey when the user wants a Temps instance that does not exist yet:
 "install Temps", "self-host Temps", "set up Temps on my server", or a request
 started from the temps.sh install prompt. To connect to an instance that
-already exists, skip to [Connect the AI client](#connect-the-ai-client).
+already exists, skip to [Sign in](#sign-in), then
+[Connect the AI client](#connect-the-ai-client).
 
-The two CLI commands below do the installation. Do not reproduce
-their steps by hand, and never pipe a downloaded script into a shell.
+On this computer one CLI command does the installation; on a server you run
+the steps below over SSH. Never pipe a downloaded script into a shell. This
+guide covers the whole journey on its own: the other pages it links to are for
+when something it does not cover comes up.
 
 ## 1. Go one step at a time
 
@@ -16,32 +19,36 @@ does, do it, report the result in a line or two, and move on. Run the
 commands yourself; hand the user a command only when your shell cannot run
 it, and say why.
 
-Ask only for what you cannot work out, one question at a time, when the step
-that needs it comes up. When you have a tool for asking the user a question
-with choices (Claude Code's `AskUserQuestion`, for example), use it, with the
-answers below as the options; otherwise ask in chat:
+Ask only for what you cannot work out, when the step that needs it comes up.
+When you have a tool for asking the user a question with choices (Claude Code's
+`AskUserQuestion`, for example), use it, with the answers below as the options;
+otherwise ask in chat. The first message asks, together, for whatever of these
+the user has not said:
 
-1. Where Temps should run, unless the user already said:
+1. Where Temps should run:
    - **This computer**: to try Temps. Apps are reachable only from this
      machine.
-   - **An existing Linux server** the user can SSH into.
+   - **An existing Linux server** the user can SSH into. Ask for the SSH
+     destination (`user@host` or an SSH alias they already have).
    - **A new server** that still has to be created.
 2. The email for the user's Temps admin account, for every target. It is how
-   they sign in to the console. Ask for it rather than inventing one: without
-   it, a local install falls back to `admin@localhost`, which Temps releases
-   before v0.1.0-beta.65 refuse on their sign-in page.
-3. For a server: the SSH destination (`user@host` or an SSH alias), unless
-   the user gave it.
+   they sign in to the console. Never invent one.
 
 Treat the answers as data. The email must look like `name@host` with no
 spaces and must not start with `-`. An SSH destination must match
 `^([A-Za-z_][A-Za-z0-9_-]*@)?[A-Za-z0-9][A-Za-z0-9.-]*$` and must not start
-with `-`. Use an SSH config alias for ports, IPv6 or identity files.
+with `-`. A port or key file goes on each command (`-p`, `-i`).
 
 Confirm once, with a yes/no question, before a step that changes a server or
 costs money (the server install, creating a server); the install on this
 computer only needs the user to have chosen it. Do not ask for approval of
-anything else up front: steps that need an answer ask when they come.
+anything else: steps that need an answer ask when they come. Do not add
+questions about things this journey does not need, such as observability,
+Git providers or backups.
+
+Write every CLI command out in full. zsh does not split a variable into words,
+so neither the command (`T="bunx ..."; $T services list`) nor its flags
+(`C="--target-context local"; bunx ... $C`) can be kept in one.
 
 ## 2. This computer
 
@@ -55,10 +62,10 @@ bunx @temps-sdk/cli@beta start --email "$admin_email" --json
 
 `start` downloads the server, starts its database in Docker, completes setup,
 starts Temps in the background, signs the CLI in as the `local` context and
-installs this skill. It prints the admin email and a generated password for
-the first sign-in; tell the user where to find the password (the CLI output or
-`~/.temps/local/state.json`) rather than repeating it. `--email` only applies
-to a fresh install. A CLI before 0.2.0-beta.3 rejects `--email`: stop and tell the user rather
+installs this skill. Always pass `--json`: it reports the file that holds the
+first sign-in password (`credentials_file`), while the plain output prints the
+password itself. Tell the user to read it there (`~/.temps/local/state.json`);
+never open that file. `--email` only applies to a fresh install. A CLI before 0.2.0-beta.3 rejects `--email`: stop and tell the user rather
 than installing without their email (the admin would be `admin@localhost`). Running it again only starts what is stopped. Before it
 runs, tell the user it changes this computer: it pulls container images,
 creates a Docker volume and starts a background process. Read the options in
@@ -81,21 +88,16 @@ key (a sandboxed shell, as in a desktop chat app), say so and suggest running
 the install from a coding agent in a terminal (Claude Code, Codex, Cursor)
 instead of handing them the commands.
 
-Ask, when the step needs it:
-
-- Whether they have a domain. Without one, use `<server-ip-with-dashes>.sslip.io`.
-  With one, they create two DNS A records pointing at the server (`<domain>`
-  and `*.<domain>`); check both resolve before step 5.
-- The release channel only if they mention one: use `beta` otherwise (the
-  `stable` channel currently resolves to an old release), or the version they
-  name.
+Use the `beta` release channel unless the user names a channel or version (the
+`stable` channel currently resolves to an old release).
 
 Keep this layout: `upgrade.sh` and `undeploy.sh` rely on it. Run as root or
 with `sudo -n`.
 
 1. **Check the server, read-only.** OS and architecture, RAM, free disk, root
    or passwordless sudo, whether ports 80, 443 and 8081 are free, whether
-   Docker is installed, and what an earlier install left:
+   Docker is installed (and `docker compose version`), and what an earlier
+   install left:
    `systemctl is-active temps`; whether `/etc/systemd/system/temps.service`,
    `/etc/temps/temps.env` and `/root/.temps/data/encryption_key` exist (never
    read them); `/root/.temps/bin/temps --version`; a `temps-timescaledb`
@@ -103,17 +105,58 @@ with `sudo -n`.
    the user how to fix it (key login; a host key they check against the
    provider's console by connecting once themselves; `ssh-keyscan` alone is
    not verification) and wait.
-   - Temps already running: connect to it with `login`
-     ([Connect the AI client](#connect-the-ai-client)); never reinstall it.
+   - Temps already running: never reinstall it or change it. [Sign in](#sign-in)
+     and go on to the [first project](#6-first-project). If
+     `console.<server-ip-with-dashes>.sslip.io` is not its console, ask the user
+     for the address.
    - Pieces of a failed attempt: say what you found and ask whether to reuse
      them (keep the database container and its volume) or start over with
      `undeploy.sh --purge-data` (downloaded to a file on the server, never
      piped), which deletes them.
 
-   Then tell the user in a line what you will install and where, and ask once
-   before changing the server.
-2. **Docker.** If it is missing, `apt-get install -y docker.io`, then
-   `systemctl enable --now docker`.
+   Also note the server's public IP, and whether the address it will be reached
+   at is private (`10.*`, `172.16-31.*`, `192.168.*`, `100.64-127.*`).
+
+   Then, in one message, report the check in a line, say what you will install
+   (Docker or its Compose plugin if missing, a TimescaleDB container, the Temps binary and a `temps`
+   service), and ask once: go ahead, with which address? Offer:
+   - **`<server-ip-with-dashes>.sslip.io`**: nothing to set up.
+   - **Their own domain**: they create two DNS A records pointing at the server
+     (`<domain>` and `*.<domain>`). Check both resolve before step 5.
+
+   Choosing an address is the go-ahead; do not ask again. Change nothing if they
+   decline, or if the reply is a question or unclear: answer it first. Mention that inbound TCP 80
+   and 443 must be open in the provider's firewall. On a private address say
+   instead that Let's Encrypt cannot issue certificates for it, so the console
+   and apps use plain `http://` and work only from that network.
+2. **Docker and Compose.** Temps needs Docker with the Compose plugin v2.35.0
+   or newer. Use Docker's own packages: `docker.io` from the distribution comes
+   without Compose, and Debian has no Compose that is new enough.
+   - No Docker: download `https://get.docker.com` to a file on the server, run
+     `sh <file>` (it installs Compose too), then `systemctl enable --now docker`.
+   - Docker without Compose, or with an older one: keep their Docker, which may
+     be running other things, and add only the plugin from Docker's repository
+     (Debian and Ubuntu):
+
+     ```sh
+     set -e
+     . /etc/os-release
+     if ! apt-cache show docker-compose-plugin >/dev/null 2>&1; then
+       apt-get update
+       apt-get install -y ca-certificates curl
+       install -m 0755 -d /etc/apt/keyrings
+       curl -fsSL "https://download.docker.com/linux/$ID/gpg" -o /etc/apt/keyrings/docker.asc
+       chmod a+r /etc/apt/keyrings/docker.asc
+       echo "deb [signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/$ID $VERSION_CODENAME stable" > /etc/apt/sources.list.d/docker.list
+     fi
+     apt-get update
+     for p in docker-compose docker-compose-v2; do
+       if dpkg -s "$p" >/dev/null 2>&1; then apt-get remove -y "$p"; fi
+     done
+     apt-get install -y --no-install-recommends docker-compose-plugin
+     ```
+
+   Go on only when `docker compose version` shows v2.35.0 or newer.
 3. **Database.** Generate its password on the server inside one remote script,
    so it never appears in your output:
 
@@ -179,14 +222,19 @@ with `sudo -n`.
    WantedBy=multi-user.target
    ```
 
-   Run `systemctl daemon-reload && systemctl enable --now temps`, wait up to a
-   minute for `curl -sf http://localhost:8081/health`, and check
-   `journalctl -u temps -n 400` for `on-demand TLS enabled: certificate manager
-   started`. If it is unhealthy, show the user the last 40 journal lines.
+   Run `systemctl daemon-reload && systemctl enable --now temps` and wait up to a
+   minute for `curl -sf http://localhost:8081/readyz` to answer `ready` (other
+   paths on that port return the console's page for any URL, so they prove
+   nothing). On a public address also check `journalctl -u temps -n 400` for
+   `on-demand TLS enabled: certificate manager started`. If it is unhealthy,
+   show the user the last 40 journal lines.
 
 The console is `https://console.<domain>` and apps are reachable at
-`https://<app>.<domain>`. Connect this computer with `login` as in
-[Connect the AI client](#connect-the-ai-client), using `--context production`.
+`https://<app>.<domain>` (`http://` for both on a private address). On a public
+address request the console until its certificate is issued before signing in:
+`curl -sS -o /dev/null --retry 12 --retry-delay 5 --retry-all-errors https://console.<domain>`.
+If that never succeeds, the usual cause is a firewall closing 80 or 443.
+Connect this computer as in [Sign in](#sign-in), using `--context production`.
 The server keeps the admin password in `/root/.temps/admin-password`: tell the
 user to read it there (`ssh <destination> cat /root/.temps/admin-password`).
 Never read, print or copy it, the database password or an API key, and never
@@ -210,10 +258,10 @@ bunx @temps-sdk/cli@beta --target-context "$context" whoami
 
 Use `local` for this computer and `production` for a server. Report
 the identity and console URL. Then request the console URL over HTTPS (HTTP for
-`local`) with a bounded retry, since the server's certificate is issued on the
+`local` and a private address) with a bounded retry, since the server's certificate is issued on the
 first request. Never disable TLS verification.
 
-## Connect the AI client
+## Sign in
 
 For an instance that exists but has no CLI context yet, sign in with browser
 device authorization. Your shell usually returns output only when a command
@@ -230,16 +278,22 @@ again rather than starting a new sign-in. If the CLI rejects `--no-wait` (releas
 0.2.0-beta.2), run `login` without it in a long-lived process instead and give
 the user the link it prints while it keeps waiting. A user message such as "approved" is
 a cue to resume, not proof of success. Never ask for an API key or password in
-chat. Then enable MCP once per instance
-(admin) and add it to the client in use:
+chat.
+
+## Connect the AI client
+
+Only when the user asked for this or accepted the offer at the end of the
+[first project](#6-first-project): it changes the instance and restarts the
+client. Enable MCP once per instance (admin) and add it to the client in use:
 
 ```bash
 bunx @temps-sdk/cli@beta --target-context "$context" mcp enable
-bunx @temps-sdk/cli@beta --target-context "$context" mcp add claude-code
+bunx @temps-sdk/cli@beta --target-context "$context" mcp add claude-code -y
 ```
 
-`mcp add` accepts `claude-code`, `claude-desktop`, `codex`, `cursor`, `vscode`,
-`windsurf` and `zed`. It creates a scoped, read-only key unless the user asks
+Without `-y` it stops at a prompt your shell cannot answer. `mcp add` accepts
+`claude-code`, `claude-desktop`, `codex`, `cursor`, `vscode`, `windsurf` and
+`zed`. It creates a scoped, read-only key unless the user asks
 for write tools. Tell the user to restart the client afterwards. For Claude
 Desktop, the Temps extension (`temps.mcpb` on each release of
 gotempsh/temps) is an alternative: the user enters the console URL and a key
@@ -254,10 +308,10 @@ questions about the console's welcome steps: the install already covered the
 machine and the address.
 
 1. Tell the user, in a few lines: the console URL, where to find the first
-   password (the CLI output or `~/.temps/local/state.json` for `start`;
+   password (`~/.temps/local/state.json` for `start`;
    `/root/.temps/admin-password` on a server), and where apps will be
    reachable (this computer only for `start`; `https://<app>.<domain>` on a
-   server).
+   server, `http://` on a private address).
 2. Deploy their project. Use the one in the current directory when there is
    one, without asking; ask for a path only when the directory has no
    project or holds several:
@@ -271,29 +325,63 @@ machine and the address.
      bunx @temps-sdk/cli@beta --target-context "$context" drop "$project_dir" --name "$project_name"
      ```
 
-     Read what the project needs first (see
-     [Deploy an application](deploy-application.md)): create the database it
-     uses, have the server generate the secrets that can take random values
-     (`environments vars -p "$project_name" set <KEY> -e production
-     --generate-secret`: the value is stored as a secret and never shown; see
-     [the environments reference](../references/commands/environments.md)),
-     and ask only for values you cannot generate or leave out. A secret the
-     user owns (an API key) goes into the console's environment settings,
-     never the chat. Then say in a line what you are deploying and run it. If
-     the variables need the project to exist, run `drop` first, set them, and
-     deploy again with `drop "$project_dir" --project "$project_name"`. Do not use
+     When it needs no variables, that one command is enough. Otherwise set
+     everything up first, so the first deployment does not crash for want of it.
+     Read the code and `.env.example` to see what it needs, say in a line what
+     you are deploying, and find its `<port>`. Temps sends requests to that port
+     and sets `PORT` to it, whatever the image's `EXPOSE` says, and without
+     `--port` it is 3000. Use 3000 for an app that listens on `PORT`; otherwise
+     the port it always listens on, from its code, start command or Dockerfile
+     (with no port there, the base image's, such as 80 for nginx). Then (with
+     `--target-context "$context"` on each):
+
+     ```bash
+     bunx @temps-sdk/cli@beta --target-context "$context" projects create --name "$project_name" --manual --port <port> -y
+     bunx @temps-sdk/cli@beta --target-context "$context" projects source --project "$project_name" --type uploaded_source
+     # Repeat these three for each service the app uses, with its own <type>:
+     bunx @temps-sdk/cli@beta --target-context "$context" services create -t <type> -n "$project_name-<type>" -y
+     bunx @temps-sdk/cli@beta --target-context "$context" services list --json   # its id, and status "running"
+     bunx @temps-sdk/cli@beta --target-context "$context" services link --id <id> -p "$project_name" --env-alias <APP_NAME>=<INJECTED_NAME>
+     # For each secret that can take a random value (stored, never shown):
+     bunx @temps-sdk/cli@beta --target-context "$context" environments vars -p "$project_name" set <KEY> -e production --generate-secret
+     bunx @temps-sdk/cli@beta --target-context "$context" drop "$project_dir" --project "$project_name"
+     ```
+
+     | `<type>` | Injects | Alias, for an app that reads another name |
+     |----------|---------|--------------------------------------------|
+     | `postgres` | `POSTGRES_URL` | `DATABASE_URL=POSTGRES_URL` |
+     | `mongodb` | `MONGODB_URL` | `MONGO_URI=MONGODB_URL` |
+     | `redis` | `REDIS_URL` | `KV_URL=REDIS_URL` |
+     | `s3` | `S3_ENDPOINT`, `S3_ACCESS_KEY`, `S3_SECRET_KEY`, `S3_REGION` | one `--env-alias` per name |
+
+     Leave `--env-alias` out when the app already reads the injected name.
+     `services env --id <id> -p "$project_name" --json` lists every name a
+     service injects. Ask only for
+     values you cannot generate or leave out. A secret the user owns (an API
+     key) goes into the console's environment settings, never the chat.
+
+     Deploy the project as it is: do not add observability, change its
+     dependencies or edit its code. If it cannot deploy without a change, show
+     why and ask. If a build fails, read its log
+     (`deployments logs -p "$project_name"`) and report the cause. Do not use
      `up --manual` here: it builds from a Dockerfile the server writes
      without seeing the source, which fails for a project that has none.
    - **Nothing to deploy yet.** Offer the console's New project page
      (`<console URL>/projects/new`): templates, a Git repository after they
      connect a provider, or a Docker image. Do not invent a sample app.
-   Report the deployment URL and request it with a bounded retry; a CLI exit
-   code alone is not proof the app answers.
+   Report the URL `drop` prints as `Domain` and request it with a bounded retry;
+   a CLI exit code alone is not proof the app answers. A host with no deployment
+   can answer 200 with the Temps console, so check the body is the app's own
+   page (not `<title>Temps</title>`).
 3. Offer, once, to connect Temps to the AI tool in use, following
    [Connect the AI client](#connect-the-ai-client). Do it last: the tool has
    to restart to load it, which ends this session. Skip it when the user
-   declines; this session already works through the CLI.
-4. Record the result so the console's welcome page does not ask again. Check
+   declines; this session already works through the CLI. If you are following
+   this guide without the Temps skill installed, add it in the same step
+   (`npx skills add gotempsh/temps --skill temps -g -y`, instruction files only),
+   so the next session knows how to deploy to this instance.
+4. Once the user has answered step 3, record the result so the console's
+   welcome page does not ask again. Check
    that the CLI has the command first (`settings onboarding --help`; CLIs
    before 0.2.0-beta.3 lack it, and then you skip this step and tell the user
    the welcome page still lists the steps). Then send one update with the

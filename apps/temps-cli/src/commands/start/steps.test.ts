@@ -18,11 +18,13 @@ import {
   installSkill,
   isLocalServer,
   isPortFree,
+  mintApiKey,
   originWarning,
   pickPort,
   processAlive,
   readState,
   removeWorkloads,
+  runSetup,
   stopServer,
   tailFile,
   verifyArchiveOrigin,
@@ -53,6 +55,42 @@ const STATE: LocalState = {
   adminPassword: 'Tl-secret-9a',
   setupComplete: true,
 }
+
+describe('a server command that fails after printing its secret', () => {
+  /** A stand-in `temps` that prints `output` on stdout and fails. */
+  async function failingBinary(dir: string, output: string): Promise<string> {
+    const bin = join(dir, 'temps')
+    await writeFile(bin, `#!/bin/sh\ncat <<'EOF'\n${output}\nEOF\nexit 3\n`, { mode: 0o755 })
+    return bin
+  }
+
+  async function failure(promise: Promise<unknown>): Promise<string> {
+    const error = await promise.then(() => null, (e: unknown) => e)
+    expect(error).toBeInstanceOf(StartErrorClass)
+    return (error as Error).message
+  }
+
+  test('setup reports the failure without the admin or database password', async () => {
+    const dir = tempDir()
+    const bin = await failingBinary(
+      dir,
+      `{"admin_password": "${STATE.adminPassword}"}\npostgresql://temps:${STATE.dbPassword}@127.0.0.1\nmigration 12 failed`,
+    )
+    const message = await failure(runSetup(bin, STATE, localPaths(dir)))
+    expect(message).toContain('exited with 3')
+    expect(message).toContain('migration 12 failed')
+    expect(message).not.toContain(STATE.adminPassword)
+    expect(message).not.toContain(STATE.dbPassword)
+  })
+
+  test('api-key reports the failure without the key', async () => {
+    const dir = tempDir()
+    const bin = await failingBinary(dir, '{"api_key": "tk_abc123DEF456"}\nconnection closed')
+    const message = await failure(mintApiKey(bin, STATE, localPaths(dir), 'cli'))
+    expect(message).toContain('connection closed')
+    expect(message).not.toContain('abc123DEF456')
+  })
+})
 
 describe('state file', () => {
   test('round-trips and is readable only by its owner', async () => {

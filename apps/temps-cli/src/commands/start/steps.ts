@@ -102,6 +102,19 @@ function lastLines(text: string, count = 8): string {
   return text.trim().split('\n').slice(-count).join('\n')
 }
 
+/**
+ * The end of a failed server command's output, safe to show. `temps setup` and
+ * `temps api-key` print the password or key they were given or made, and an
+ * error here reaches the terminal, or the transcript of the agent that ran us.
+ */
+function failureOutput(result: RunResult, state: LocalState): string {
+  let text = result.stderr.trim() ? result.stderr : result.stdout
+  for (const secret of [state.adminPassword, state.dbPassword]) {
+    if (secret) text = text.replaceAll(secret, '***').replaceAll(encodeURIComponent(secret), '***')
+  }
+  return lastLines(text.replace(/\b(tk|dt)_[A-Za-z0-9_-]+/g, '$1_***'))
+}
+
 // ── State ────────────────────────────────────────────────────────────────
 
 export async function readState(paths: LocalPaths): Promise<LocalState | null> {
@@ -751,7 +764,7 @@ export async function runSetup(bin: string, state: LocalState, paths: LocalPaths
     throw new StartError(
       'setup',
       'setup_failed',
-      `\`temps setup\` exited with ${result.code}:\n${lastLines(result.stderr || result.stdout)}`,
+      `\`temps setup\` exited with ${result.code}:\n${failureOutput(result, state)}`,
     )
   }
   const output = parseJsonOutput<{ success?: boolean; message?: string }>(result.stdout, 'setup')
@@ -777,7 +790,7 @@ export async function mintApiKey(bin: string, state: LocalState, paths: LocalPat
     { env: serverEnv(state, paths), timeoutMs: 60_000 },
   )
   if (result.code !== 0) {
-    throw new StartError('api_key', 'mint_failed', `\`temps api-key\` exited with ${result.code}:\n${lastLines(result.stderr || result.stdout)}`)
+    throw new StartError('api_key', 'mint_failed', `\`temps api-key\` exited with ${result.code}:\n${failureOutput(result, state)}`)
   }
   const output = parseJsonOutput<{ api_key?: string; key_prefix?: string }>(result.stdout, 'api-key')
   if (!output.api_key) {
