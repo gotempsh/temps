@@ -62,8 +62,8 @@ bunx @temps-sdk/cli@beta start --email "$admin_email" --json
 
 `start` downloads the server, starts its database in Docker, completes setup,
 starts Temps in the background, signs the CLI in as the `local` context and
-installs this skill. Always pass `--json`: it reports where the generated
-admin password is kept (`credentials_file`), while the plain output prints the
+installs this skill. Always pass `--json`: it reports the file that holds the
+first sign-in password (`credentials_file`), while the plain output prints the
 password itself. Tell the user to read it there (`~/.temps/local/state.json`);
 never open that file. `--email` only applies to a fresh install. A CLI before 0.2.0-beta.3 rejects `--email`: stop and tell the user rather
 than installing without their email (the admin would be `admin@localhost`). Running it again only starts what is stopped. Before it
