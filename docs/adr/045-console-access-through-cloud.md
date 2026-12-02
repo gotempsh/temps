@@ -815,6 +815,49 @@ instance, and quota behaviour (head-sampling, never silent drops) applies.
 
 ---
 
+## Amendment 3: the bootstrap file also names the plane's address
+
+**Date:** 2026-12-02 · **Amends:** Amendment 1 §1 (what the file changes)
+
+### What was wrong
+
+Temps Cloud serves a hosted plane's console at `https://<plane id>.<console
+domain>`, but the plane does not know that. `external_url` starts unset, so
+links in emails, OAuth redirects, webhook URLs and the API address given to
+deployed apps are all `http://localho.st`. Nobody who signs up for a hosted
+plane can be expected to find that setting.
+
+### Decision
+
+1. The file gains an optional `"external_url": "https://<console host>"`. A
+   file without it, or with a `null`, names no address.
+2. **The operator's value stands.** `external_url` is written only while it is
+   unset, or still what Cloud supplied last (`cloud.supplied_external_url`,
+   which no settings request can set). Another value is kept for good. Clearing
+   it hands it back to the next file: on the next upgrade, or on the next start of
+   a plane whose host delivers the file on every start.
+3. Only a bare `https` origin with a host name is stored, and only when nothing
+   on the instance claims that hostname: project and environment domains, custom
+   routes and status pages are checked under the lock their claims take.
+4. It is applied **after** the console-access part and never fails it. A refused
+   or failed address is logged with the remedy (set one in Settings), and the
+   write is audited as `CLOUD_EXTERNAL_URL_SUPPLIED` (actor: unattended
+   bootstrap). Settings says when the saved value is Cloud's.
+5. **`public_ingress_url` is left unset.** It falls back to `external_url`, so
+   callbacks already go to the console host. Set to the console host, it would
+   become a callback-only hostname the day the operator changed `external_url`,
+   and lock them out of the console at the address Temps Cloud opens.
+6. **Self-hosted is unchanged.** No file, no change.
+
+### Alternative not chosen
+
+Asking for the address over the management channel also lets Cloud change it
+between upgrades. It needs a protocol message, a revision in heartbeat
+acknowledgements and an answer in Cloud's hub, and the address arrives after the
+console is already serving. The file needs none of that.
+
+---
+
 ## References
 
 - `crates/temps-cloud-protocol/src/lib.rs`, `messages.rs` — `Capability`, `Hello`, `Envelope`, `Heartbeat`, `StatusRequest`, `EnrollResponse`

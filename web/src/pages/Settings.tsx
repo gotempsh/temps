@@ -6,6 +6,7 @@ import { isForbiddenRead } from '@/lib/read-failure'
 import { Button, Disclosure, Field, FormErrors, SaveRow } from '@temps-sdk/ds'
 
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
+import { CloudSuppliedUrlNote } from '@/components/settings/CloudSuppliedUrlNote'
 import { ControlPlaneReachSummary } from '@/components/settings/ControlPlaneReachSummary'
 import { SettingsSection } from '@/components/ui/settings-section'
 import { Input } from '@/components/ui/input'
@@ -309,6 +310,10 @@ export function Settings() {
                   />
                 )}
               </Field>
+              <CloudSuppliedUrlNote
+                current={settings?.external_url}
+                supplied={settings?.cloud?.supplied_external_url}
+              />
               <ControlPlaneReachSummary />
             </div>
 

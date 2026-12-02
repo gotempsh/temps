@@ -6292,6 +6292,14 @@ export type CloudSettings = {
      */
     notifications_enabled?: boolean;
     /**
+     * The `external_url` Temps Cloud last supplied to a control plane it
+     * hosts (ADR-045). While `external_url` still holds it, Cloud may replace
+     * it; a value the operator chose is never touched. Written only by
+     * `ConfigService::apply_cloud_external_url`. `None` on a self-hosted
+     * instance.
+     */
+    supplied_external_url?: string | null;
+    /**
      * ADR-042 §6.3: how far a project's shipped bytes may exceed its pre-send
      * estimate before the bulk activation stops that project.
      *

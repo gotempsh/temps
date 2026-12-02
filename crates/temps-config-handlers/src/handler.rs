@@ -2814,6 +2814,10 @@ fn preserve_cloud_settings_not_sent_by_every_client(
     // back to `false` would let the next upgrade re-grant telemetry export
     // the operator has since turned off.
     incoming.cloud.telemetry_consent_bootstrapped = current.cloud.telemetry_consent_bootstrapped;
+    // ADR-045 Amendment 3: what Temps Cloud supplied is recorded only by
+    // `apply_cloud_external_url`. A request that could set it could pass the
+    // operator's own address off as Cloud's, for Cloud to replace.
+    incoming.cloud.supplied_external_url = current.cloud.supplied_external_url.clone();
 
     if !sent.backend_url {
         incoming.cloud.backend_url = current.cloud.backend_url.clone();
@@ -6019,6 +6023,7 @@ mod tests {
         // save.
         incoming.cloud.console_access_enabled = true;
         incoming.cloud.telemetry_consent_bootstrapped = true;
+        incoming.cloud.supplied_external_url = Some("https://temps.example.org".to_string());
 
         preserve_cloud_settings_not_sent_by_every_client(
             &mut incoming,
@@ -6031,6 +6036,7 @@ mod tests {
         assert!(!incoming.cloud.notifications_enabled);
         assert!(!incoming.cloud.console_access_enabled);
         assert!(!incoming.cloud.telemetry_consent_bootstrapped);
+        assert_eq!(incoming.cloud.supplied_external_url, None);
     }
 
     #[test]
@@ -6041,6 +6047,7 @@ mod tests {
         current.cloud.notifications_enabled = true;
         current.cloud.console_access_enabled = true;
         current.cloud.telemetry_consent_bootstrapped = true;
+        current.cloud.supplied_external_url = Some("https://plane.console.example.com".into());
         let mut incoming = AppSettings::default();
 
         preserve_cloud_settings_not_sent_by_every_client(
@@ -6054,6 +6061,10 @@ mod tests {
         assert!(incoming.cloud.notifications_enabled);
         assert!(incoming.cloud.console_access_enabled);
         assert!(incoming.cloud.telemetry_consent_bootstrapped);
+        assert_eq!(
+            incoming.cloud.supplied_external_url,
+            current.cloud.supplied_external_url
+        );
     }
 
     /// A settings row whose operator-tuned Cloud fields have all been moved off

@@ -358,11 +358,17 @@ impl CloudService {
             .await?;
         if let crate::console_oidc_bootstrap::ConsoleOidcBootstrapOutcome::Applied {
             telemetry,
+            external_url,
             ..
         } = &mut outcome
         {
             if *telemetry == crate::console_oidc_bootstrap::TelemetryConsent::Requested {
                 *telemetry = self.apply_bootstrap_telemetry_consent().await;
+            }
+            if let crate::SuppliedExternalUrl::Requested { url } = external_url {
+                *external_url =
+                    crate::bootstrap_external_url::apply_supplied_external_url(&self.config, url)
+                        .await;
             }
         }
         Ok(outcome)
@@ -2748,6 +2754,108 @@ mod tests {
             }
         ));
         assert!(!service.feature_switches().telemetry);
+    }
+
+    /// The address in the file becomes `external_url`, after console access.
+    #[tokio::test]
+    async fn bootstrap_file_naming_an_address_sets_the_external_url() {
+        let row = bootstrap_settings_row();
+        let none = Vec::<temps_entities::project_custom_domains::Model>::new;
+        // Console access is already on, so only the address is written: the
+        // row, the hostname-claim lock and its four checks, the row written,
+        // and the cache reload.
+        let settings_db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results([vec![row.clone()]])
+                .append_query_results([none(), none(), none(), none()])
+                .append_query_results([vec![row.clone()], vec![row]])
+                .append_exec_results(vec![
+                    sea_orm::MockExecResult {
+                        last_insert_id: 1,
+                        rows_affected: 1,
+                    };
+                    2
+                ])
+                .into_connection(),
+        );
+        let service = test_cloud_service(settings_db.clone());
+        attach_oidc(&service, oidc_db_accepting_a_first_upsert());
+        service.console_access_tx.send_replace(true);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(crate::CONSOLE_OIDC_BOOTSTRAP_FILENAME);
+        std::fs::write(
+            &path,
+            r#"{"issuer":"https://cloud.example.com","client_id":"bootstrap-client","client_secret":"shh","external_url":"https://plane.console.example.com"}"#,
+        )
+        .expect("fixture");
+
+        let outcome = service
+            .apply_console_oidc_bootstrap_file(&path)
+            .await
+            .expect("the bootstrap must succeed");
+
+        let crate::console_oidc_bootstrap::ConsoleOidcBootstrapOutcome::Applied {
+            external_url,
+            ..
+        } = outcome
+        else {
+            panic!("expected Applied");
+        };
+        assert_eq!(
+            external_url,
+            crate::SuppliedExternalUrl::Applied {
+                previous: None,
+                url: "https://plane.console.example.com".to_string()
+            }
+        );
+        assert!(!path.exists(), "the file is consumed");
+    }
+
+    /// An address that cannot be used, or saved, never costs the sign-in.
+    #[tokio::test]
+    async fn bootstrap_file_with_an_unusable_address_still_provisions_sign_in() {
+        for (url, saved) in [
+            ("http://plane.console.example.com", false),
+            ("https://plane.console.example.com", true),
+        ] {
+            // No settings query is queued: reaching the row fails.
+            let service = test_cloud_service(settings_db_accepting_consent_writes(0));
+            attach_oidc(&service, oidc_db_accepting_a_first_upsert());
+            service.console_access_tx.send_replace(true);
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join(crate::CONSOLE_OIDC_BOOTSTRAP_FILENAME);
+            std::fs::write(
+                &path,
+                format!(
+                    r#"{{"issuer":"https://cloud.example.com","client_id":"bootstrap-client","client_secret":"shh","external_url":"{url}"}}"#
+                ),
+            )
+            .expect("fixture");
+
+            let outcome = service
+                .apply_console_oidc_bootstrap_file(&path)
+                .await
+                .expect("the bootstrap must succeed");
+
+            let crate::console_oidc_bootstrap::ConsoleOidcBootstrapOutcome::Applied {
+                external_url,
+                ..
+            } = outcome
+            else {
+                panic!("expected Applied");
+            };
+            assert_eq!(
+                matches!(external_url, crate::SuppliedExternalUrl::Failed { .. }),
+                saved,
+                "{external_url:?}"
+            );
+            assert_eq!(
+                matches!(external_url, crate::SuppliedExternalUrl::Refused { .. }),
+                !saved,
+                "{external_url:?}"
+            );
+            assert!(!path.exists(), "the file is consumed");
+        }
     }
 
     #[tokio::test]
