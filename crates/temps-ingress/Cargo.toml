@@ -24,6 +24,7 @@ async-trait.workspace = true
 axum.workspace = true
 base64.workspace = true
 chrono.workspace = true
+futures.workspace = true
 uuid.workspace = true
 hex.workspace = true
 rand.workspace = true

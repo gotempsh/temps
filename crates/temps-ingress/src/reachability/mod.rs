@@ -42,6 +42,7 @@ pub mod http_check;
 pub mod model;
 pub mod plan;
 pub mod principals;
+pub mod probe_cache;
 pub mod run;
 pub mod serve_entries;
 pub mod service;
