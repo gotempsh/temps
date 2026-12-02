@@ -124,6 +124,106 @@ impl Drop for NameRaceResources {
     }
 }
 
+/// Containers and volumes on the test's Docker whose name carries `name`,
+/// removed before returning so a failing assertion leaves nothing behind.
+/// The names are unique to one test, so nothing else is touched.
+#[cfg(feature = "docker-tests")]
+async fn take_resources_named(docker: &Docker, name: &str) -> (Vec<String>, Vec<String>) {
+    let filters = HashMap::from([("name".to_string(), vec![name.to_string()])]);
+    let containers: Vec<String> = docker
+        .list_containers(Some(
+            bollard::query_parameters::ListContainersOptionsBuilder::new()
+                .all(true)
+                .filters(&filters)
+                .build(),
+        ))
+        .await
+        .expect("listing containers")
+        .into_iter()
+        .flat_map(|container| container.names.unwrap_or_default())
+        .collect();
+    let volumes: Vec<String> = docker
+        .list_volumes(Some(
+            bollard::query_parameters::ListVolumesOptionsBuilder::new()
+                .filters(&filters)
+                .build(),
+        ))
+        .await
+        .expect("listing volumes")
+        .volumes
+        .unwrap_or_default()
+        .into_iter()
+        .map(|volume| volume.name)
+        .collect();
+    for container in &containers {
+        let _ = docker
+            .remove_container(
+                container.trim_start_matches('/'),
+                Some(bollard::query_parameters::RemoveContainerOptions {
+                    force: true,
+                    v: true,
+                    ..Default::default()
+                }),
+            )
+            .await;
+    }
+    for volume in &volumes {
+        let _ = docker
+            .remove_volume(
+                volume,
+                None::<bollard::query_parameters::RemoveVolumeOptions>,
+            )
+            .await;
+    }
+    (containers, volumes)
+}
+
+/// A new service whose container is created but cannot start (an image
+/// without the engine's server binary) leaves no container or volume behind
+/// and no row, so the same name can be created again.
+#[cfg(feature = "docker-tests")]
+#[tokio::test]
+async fn a_service_whose_container_cannot_start_leaves_nothing_behind() {
+    let (manager, _test_db) = setup_test_manager_or_skip!();
+    let name = format!("start-fail-{}", uuid::Uuid::new_v4().simple());
+    let docker = manager.require_docker().unwrap();
+
+    let error = manager
+        .create_service(CreateExternalServiceRequest {
+            name: name.clone(),
+            service_type: ServiceType::Redis,
+            version: None,
+            parameters: HashMap::from([(
+                "docker_image".to_string(),
+                serde_json::json!("busybox:1.36"),
+            )]),
+            node_id: None,
+            topology: "standalone".to_string(),
+            members: vec![],
+        })
+        .await
+        .expect_err("an image without redis-server cannot start");
+
+    let (containers, volumes) = take_resources_named(docker.as_ref(), &name).await;
+    assert!(
+        matches!(error, ExternalServiceError::InitializationFailed { .. }),
+        "{error:?}"
+    );
+    assert!(
+        containers.is_empty() && volumes.is_empty(),
+        "the failed service left {containers:?} and {volumes:?}"
+    );
+    assert_eq!(
+        external_services::Entity::find()
+            .filter(external_services::Column::Name.eq(&name))
+            .count(manager.db.as_ref())
+            .await
+            .unwrap(),
+        0,
+        "the row is gone"
+    );
+}
+
 #[cfg(feature = "docker-tests")]
 #[tokio::test]
 async fn concurrent_duplicate_service_names_preserve_original_database() {
