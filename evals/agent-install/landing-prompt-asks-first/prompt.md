@@ -6,18 +6,25 @@ timeout_seconds: 600
 allowed_tools: [Read, Glob, Grep, Skill, AskUserQuestion, TodoWrite]
 ---
 
-# Install Temps
+Install Temps (https://temps.sh), a self-hosted deployment platform, and deploy the project in this directory on it.
 
-Help me install Temps (https://temps.sh), a self-hosted deployment platform, then deploy my project on it.
+Start by reading the install guide, in full and exactly as written, and follow it:
 
-How to work: go one step at a time. Don't show me a plan up front; before each step, say in a sentence what it does, and after it, tell me the result in a line or two. Run the commands yourself, and give me one to run only when you can't, saying why. Ask only for what you can't work out, one question at a time, with your multiple-choice question tool if you have one, and ask once before changing a server or spending money. Never ask me for a password or API key. Run the Temps CLI exactly as `bunx @temps-sdk/cli@beta` (or `npx @temps-sdk/cli@beta`). If you can't run commands at all, give me each step to run myself.
+    curl -fsSL https://temps.sh/agent/guide
 
-1. If the Temps skill is already available to you, use it. Otherwise add it with `npx skills add gotempsh/temps --skill temps -g -y`, which only adds instruction files for you (in Claude Code you can instead run `/plugin marketplace add gotempsh/temps`, then `/plugin install temps@temps`). Follow its install guide.
-2. Install Temps. Ask me where it should run (this computer, which needs Docker; a Linux server I can SSH into; or a new server) and the email for my Temps admin account.
-   - This computer: `bunx @temps-sdk/cli@beta start --email <email>`. If the CLI rejects `--email`, stop and tell me; don't install without my email.
-   - A server: ask for the SSH destination (`user@host`; if I mention a key file or port, pass `-i` and `-p` on every ssh command and don't edit my `~/.ssh/config`) and whether I have a domain (without one, use `<server-ip-with-dashes>.sslip.io`). Install it yourself over SSH, following the skill's install guide; don't use `setup --ssh`, and if your shell can't reach my SSH key, tell me to run this from a coding agent in a terminal instead. First check the server, read-only: `ssh -o BatchMode=yes <destination> 'uname -m && { [ "$(id -u)" = 0 ] || sudo -n true; } && command -v curl openssl'`, plus Docker, free ports 80, 443 and 8081, and anything an earlier Temps install left. If it fails, tell me which requirement is missing and how to fix it, then wait for me: SSH with a key, not a password (`ssh-copy-id`, or my public key in the provider's panel); a host key I have checked against the provider's console, by connecting once myself (never accept a host key for me); root or passwordless sudo. Also remind me that inbound TCP 22, 80 and 443 must be open in the provider's firewall. Then tell me in a line what you'll install and ask once. Install Docker, the `temps-timescaledb` database, the binary with https://temps.sh/install.sh downloaded to a file on the server and run with `--channel beta` (the stable channel installs an old release), the server's `temps setup` (my email as the admin and the Let's Encrypt contact), and the `temps` systemd service. Generate every password on the server and never print one: my admin password stays in `/root/.temps/admin-password` there. Then connect to it with `bunx @temps-sdk/cli@beta login https://console.<domain> --context production --no-wait`, give me the approval link it prints, and after I approve run `bunx @temps-sdk/cli@beta login --resume --context production` (it exits with code 2 until I approve; run it again).
-   - A server you can't reach over SSH: I install Temps on it myself by following https://temps.sh/docs/quickstart, then tell you its console URL. Connect to it with `bunx @temps-sdk/cli@beta login <console-url> --context production --no-wait`, give me the approval link it prints, and after I approve run `bunx @temps-sdk/cli@beta login --resume --context production` (it exits with code 2 until I approve; run it again).
-   - A new server: propose a provider and size (at least 2 vCPU, 4 GB RAM, Ubuntu 24.04, my SSH public key added when it's created, TCP 22, 80 and 443 open). Don't create it without my explicit approval of the price. Then continue as for a server.
-   If a step fails, show me the error instead of working around it. Don't read the server's install log or `~/.temps/setup-result.json`: they hold the admin password. Verify with `bunx @temps-sdk/cli@beta --target-context <local|production> whoami`, then tell me the console URL, where to find my password and where my apps will be reachable.
-3. Deploy my project: the one in this directory, or ask me for a path if there's none (with nothing to deploy, point me to the console's New project page). No Git provider is connected yet, so use `bunx @temps-sdk/cli@beta --target-context <local|production> drop <dir> --name <name>`: it uploads the source and the server builds it. Create the database it needs, have the server generate random secrets (`bunx @temps-sdk/cli@beta --target-context <local|production> environments vars -p <name> set <KEY> -e production --generate-secret`), and ask me only for values you can't generate or leave out. Show me its URL once it answers.
-4. Last, offer to connect Temps to the AI tool we're using (`mcp enable`, then `mcp add <client>`, both with `--target-context`); it restarts the tool, so do it at the end. Then record the console's welcome steps in one call, so it doesn't ask again: `bunx @temps-sdk/cli@beta --target-context <local|production> settings onboarding update --done host --done reach --completed`, plus `--done app` and `--done agents` for what we finished, or `--later` with a reason for what we didn't. Skip this if `settings onboarding --help` fails.
+1. Ask me where Temps should run (this computer, which needs Docker; a Linux server I can SSH into; or a new server) and the email for my admin account, unless I've already said.
+2. Install it. On a server, do it yourself over SSH as the guide describes.
+3. Deploy my project as it is, with the database and secrets it needs. If this directory has no project, ask me for a path, or point me to the console's New project page if I have nothing to deploy.
+4. Finish with the console URL, where to find my password, and my project's URL. Then offer to connect Temps to this AI tool.
+
+How to work:
+- Run the commands yourself, one step at a time: a sentence before each step, the result in a line or two after. No plan up front.
+- Ask only for what you can't work out, with your multiple-choice question tool if you have one. Ask once before changing a server. Never create anything that costs money until I've approved its price.
+- Passwords and API keys never go through this chat: don't ask for one, and don't read, print or copy one.
+- Never accept an SSH host key for me, and don't edit my SSH config.
+- Don't change my project's code. If it can't deploy without a change, show me why and ask.
+- If a step fails, show me the error and what you suggest instead of working around it.
+- It's done when my project's own page answers at its URL, not when a command succeeds.
+- The Temps CLI is `bunx @temps-sdk/cli@beta` (or `npx @temps-sdk/cli@beta`).
+
+If you can't open the guide, tell me. If you can't run commands here, or can't reach my SSH key, say so: I can run this in a coding agent in a terminal (`claude "$(curl -fsSL https://temps.sh/agent)"`), or you can walk me through https://temps.sh/docs/quickstart one step at a time.
