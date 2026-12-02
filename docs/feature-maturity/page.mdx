@@ -87,7 +87,7 @@ A badge does not turn a feature off. These are the actual defaults:
 
 | Capability | Default | How to change it |
 | --- | --- | --- |
-| Workspace preview gateway | Off on a new install and on an upgrade from a release that never ran it; an install that already ran it keeps its setting | AI runtime settings &rarr; Preview Gateway |
+| Workspace preview gateway | On: two containers named `temps-preview-gateway`, listening on `127.0.0.1` only, serve sandbox previews on this host | Turn it off under AI runtime settings &rarr; Preview Gateway |
 | Agent sandbox creation | `AgentSandboxSettings::default()` has `allowed_node_ids: None` (all nodes eligible); the legacy `enabled` field is always true and ignored at runtime | Sandbox settings placement controls; the legacy field is not an off switch |
 
 On a single-admin installation, Temps adopts the Git credential of the account
