@@ -11,6 +11,9 @@
       "CapDrop": [
         "ALL"
       ],
+      "ExtraHosts": [
+        "host.docker.internal:host-gateway"
+      ],
       "Init": true,
       "LogConfig": {
         "Config": {
