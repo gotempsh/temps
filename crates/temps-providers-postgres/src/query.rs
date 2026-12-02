@@ -446,12 +446,16 @@ fn describe_statement_error(error: &tokio_postgres::Error) -> String {
 /// Columns [`database_container`] reads from `pg_database`.
 ///
 /// `pg_database_size` raises an error, failing the whole query, unless the role
-/// has CONNECT on that database or the privileges of `pg_read_all_stats`. The
-/// condition mirrors that check, so an unreadable size is NULL instead.
+/// has CONNECT on that database or `pg_read_all_stats`. The condition mirrors
+/// that check, so an unreadable size is NULL instead. Since PostgreSQL 15 the
+/// server requires the role to inherit the privileges of `pg_read_all_stats`
+/// (USAGE); before, being a member was enough, even with NOINHERIT (MEMBER).
 const DATABASE_CONTAINER_COLUMNS: &str = "\
     datname, \
     CASE WHEN has_database_privilege(oid, 'CONNECT') \
-              OR pg_has_role('pg_read_all_stats', 'USAGE') \
+              OR pg_has_role('pg_read_all_stats', \
+                             CASE WHEN current_setting('server_version_num')::integer >= 150000 \
+                                  THEN 'USAGE' ELSE 'MEMBER' END) \
          THEN pg_database_size(oid) \
     END AS size_bytes, \
     pg_get_userbyid(datdba) AS owner, \
@@ -3683,7 +3687,11 @@ mod tests {
     impl BrowserFixture {
         /// `None` when no container runtime is available; the caller skips.
         async fn start(test: &str) -> Option<Self> {
-            let container = match GenericImage::new("postgres", "18-alpine")
+            Self::start_image(test, "18-alpine").await
+        }
+
+        async fn start_image(test: &str, tag: &str) -> Option<Self> {
+            let container = match GenericImage::new("postgres", tag)
                 .with_exposed_port(ContainerPort::Tcp(5432))
                 .with_wait_for(WaitFor::message_on_stderr(
                     "database system is ready to accept connections",
@@ -3837,6 +3845,53 @@ mod tests {
             .await
             .expect("database info must be read");
         assert!(info.metadata.contains_key("size_bytes"));
+    }
+
+    #[tokio::test]
+    async fn size_permission_follows_the_server_version_for_noinherit_members() {
+        // PostgreSQL 14 lets any member of pg_read_all_stats read the size; 15
+        // and later require the member to inherit its privileges.
+        for (tag, size_is_readable) in [("14-alpine", true), ("18-alpine", false)] {
+            let Some(fixture) =
+                BrowserFixture::start_image("NOINHERIT database size test", tag).await
+            else {
+                return;
+            };
+            fixture
+                .admin_execute("ALTER ROLE browser NOINHERIT; GRANT pg_read_all_stats TO browser")
+                .await;
+
+            // The premise: what this server version itself allows.
+            let allowed = fixture
+                .browser
+                .client
+                .query("SELECT pg_database_size('restricted')", &[])
+                .await
+                .is_ok();
+            assert_eq!(allowed, size_is_readable, "PostgreSQL {tag}");
+
+            let databases = fixture
+                .browser
+                .list_containers(&ContainerPath::from_slice(&[]))
+                .await
+                .expect("databases must be listed");
+            let listed = databases
+                .iter()
+                .find(|db| db.name == "restricted")
+                .expect("the restricted database must be listed");
+            let info = fixture
+                .browser
+                .get_container_info(&ContainerPath::from_slice(&["restricted"]))
+                .await
+                .expect("database info must be read");
+            for container in [listed, &info] {
+                assert_eq!(
+                    container.metadata.contains_key("size_bytes"),
+                    size_is_readable,
+                    "PostgreSQL {tag}"
+                );
+            }
+        }
     }
 
     #[tokio::test]
