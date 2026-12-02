@@ -5,6 +5,7 @@
 //! services' containers.
 
 use super::*;
+use temps_sandbox_providers::docker::SANDBOX_NO_PROXY;
 
 impl SandboxService {
     /// Put the workspace and only the databases linked to its application
@@ -67,13 +68,19 @@ impl SandboxService {
             .len())
     }
 
-    pub(super) async fn rebuild_network(&self, row: &sandboxes::Model) -> Result<(), SandboxError> {
+    /// Rebuild the private network from the sandbox's links and return the
+    /// containers now on it.
+    pub(super) async fn rebuild_network(
+        &self,
+        row: &sandboxes::Model,
+    ) -> Result<Vec<String>, SandboxError> {
         let containers = self.scoped_service_containers(row).await?;
         let network_name = sandbox_data_network_name(&row.public_id)?;
         self.registry
             .configure_application_network(row.id, &row.public_id, &network_name, &containers)
             .await
-            .map_err(|error| from_agent_error(&row.public_id, error))
+            .map_err(|error| from_agent_error(&row.public_id, error))?;
+        Ok(containers)
     }
 
     /// The containers of the services the sandbox is linked to, as each
@@ -84,6 +91,15 @@ impl SandboxService {
         row: &sandboxes::Model,
     ) -> Result<Vec<String>, SandboxError> {
         let links = self.linked_services_of(row.id).await?;
+        self.containers_of_links(row, &links).await
+    }
+
+    /// [`Self::scoped_service_containers`] for links already read.
+    pub(super) async fn containers_of_links(
+        &self,
+        row: &sandboxes::Model,
+        links: &[LinkedService],
+    ) -> Result<Vec<String>, SandboxError> {
         if links.is_empty() {
             return Ok(Vec::new());
         }
@@ -274,6 +290,61 @@ pub(super) fn sandbox_data_network_name(sandbox_public_id: &str) -> Result<Strin
         });
     }
     Ok(format!("temps-sandbox-data-{opaque_id}"))
+}
+
+/// Let the sandbox's HTTP clients dial the data services it was joined to
+/// directly, over its data network, instead of through its egress proxy.
+///
+/// A client that honours `HTTP_PROXY` (S3 SDKs, `curl`, Bun's `fetch`) sends
+/// plain-HTTP requests to the proxy, which refuses a private destination such
+/// as `rustfs-<name>:9000` whatever the sandbox's egress policy. Listing the
+/// joined containers in `NO_PROXY`/`no_proxy` makes those clients connect to
+/// them directly, which the data network already allows. Nothing else is
+/// added, so every other destination still goes through the proxy and its
+/// policy. The defaults ([`SANDBOX_NO_PROXY`]) and any value a service issued
+/// are kept; both spellings get the same list.
+pub(super) fn bypass_proxy_for_data_services(
+    variables: &mut HashMap<String, String>,
+    containers: &[String],
+) {
+    let hosts = containers
+        .iter()
+        .map(String::as_str)
+        .filter(|name| is_container_host_name(name))
+        .collect::<Vec<_>>();
+    if hosts.is_empty() {
+        return;
+    }
+    let issued = ["NO_PROXY", "no_proxy"]
+        .into_iter()
+        .filter_map(|key| variables.get(key).cloned())
+        .collect::<Vec<_>>();
+    let mut entries: Vec<&str> = Vec::new();
+    let candidates = SANDBOX_NO_PROXY
+        .split(',')
+        .chain(issued.iter().flat_map(|value| value.split(',')))
+        .chain(hosts.iter().copied());
+    for entry in candidates {
+        let entry = entry.trim();
+        if !entry.is_empty() && !entries.contains(&entry) {
+            entries.push(entry);
+        }
+    }
+    let value = entries.join(",");
+    variables.insert("NO_PROXY".to_string(), value.clone());
+    variables.insert("no_proxy".to_string(), value);
+}
+
+/// A Docker container name (`[a-zA-Z0-9][a-zA-Z0-9_.-]*`), which is also a
+/// host name the sandbox resolves on its data network. Anything else (a
+/// comma, a wildcard) would change what `NO_PROXY` means, so it is left out.
+fn is_container_host_name(name: &str) -> bool {
+    name.bytes()
+        .next()
+        .is_some_and(|first| first.is_ascii_alphanumeric())
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'))
 }
 
 #[cfg(test)]

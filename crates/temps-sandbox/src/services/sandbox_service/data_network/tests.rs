@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! The sandbox data network: which containers join it.
+//! The sandbox data network: which containers join it, and the `NO_PROXY`
+//! that lets a sandbox's clients dial them directly.
 
 use super::*;
 use crate::services::sandbox_service::tests::preview_test_service_with_db;
@@ -346,7 +347,7 @@ async fn a_service_whose_containers_cannot_be_resolved_fails_closed_naming_it() 
 }
 
 #[tokio::test]
-async fn runtime_environment_joins_the_s3_container_its_credentials_name() {
+async fn runtime_environment_joins_the_s3_container_and_lets_clients_bypass_the_proxy() {
     let row = sandbox_row();
     let db = Arc::new(
         MockDatabase::new(DatabaseBackend::Postgres)
@@ -381,4 +382,99 @@ async fn runtime_environment_joins_the_s3_container_its_credentials_name() {
         variables.get("S3_ENDPOINT").map(String::as_str),
         Some("http://rustfs-files:9000")
     );
+    let expected = "localhost,127.0.0.1,::1,temps-sandbox-egress-proxy,rustfs-files";
+    assert_eq!(
+        variables.get("NO_PROXY").map(String::as_str),
+        Some(expected)
+    );
+    assert_eq!(
+        variables.get("no_proxy").map(String::as_str),
+        Some(expected)
+    );
+}
+
+#[test]
+fn no_proxy_adds_the_joined_containers_to_the_sandbox_defaults() {
+    let mut variables = HashMap::new();
+    bypass_proxy_for_data_services(
+        &mut variables,
+        &["postgres-main".to_string(), "rustfs-files".to_string()],
+    );
+    let expected = format!("{SANDBOX_NO_PROXY},postgres-main,rustfs-files");
+    assert_eq!(variables.get("NO_PROXY"), Some(&expected));
+    assert_eq!(variables.get("no_proxy"), Some(&expected));
+}
+
+#[test]
+fn no_proxy_is_left_alone_when_nothing_joined_the_network() {
+    let mut variables = HashMap::from([("S3_BUCKET".to_string(), "bucket".to_string())]);
+    bypass_proxy_for_data_services(&mut variables, &[]);
+    assert!(!variables.contains_key("NO_PROXY"));
+    assert!(!variables.contains_key("no_proxy"));
+}
+
+#[test]
+fn no_proxy_keeps_entries_a_service_issued_without_duplicates() {
+    let mut variables = HashMap::from([(
+        "NO_PROXY".to_string(),
+        "internal.example,localhost".to_string(),
+    )]);
+    bypass_proxy_for_data_services(&mut variables, &["rustfs-files".to_string()]);
+    let expected = format!("{SANDBOX_NO_PROXY},internal.example,rustfs-files");
+    assert_eq!(variables.get("NO_PROXY"), Some(&expected));
+    assert_eq!(
+        variables.get("no_proxy"),
+        Some(&expected),
+        "both spellings get the same list"
+    );
+}
+
+#[test]
+fn no_proxy_never_takes_a_name_that_would_widen_it() {
+    let mut variables = HashMap::new();
+    bypass_proxy_for_data_services(
+        &mut variables,
+        &[
+            "*".to_string(),
+            "a,b".to_string(),
+            ".example".to_string(),
+            String::new(),
+        ],
+    );
+    assert!(
+        !variables.contains_key("NO_PROXY"),
+        "a wildcard, a list or a domain suffix would let other destinations skip the proxy"
+    );
+}
+
+#[tokio::test]
+async fn scoped_variables_of_an_s3_linked_sandbox_let_clients_bypass_the_proxy() {
+    let db = Arc::new(
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![sandbox_row()]])
+            .append_query_results([vec![temps_entities::sandbox_services::Model {
+                id: 1,
+                sandbox_id: 7,
+                service_id: S3_SERVICE,
+                project_id: Some(PROJECT),
+                created_by: Some(1),
+                created_at: Utc::now(),
+            }]])
+            .into_connection(),
+    );
+    let (service, networks) = service_with(db);
+
+    let runtime = service
+        .scoped_runtime_variables(1, SANDBOX)
+        .await
+        .expect("the linked S3 service's variables are issued");
+
+    assert_eq!(runtime.connected_service_ids, vec![S3_SERVICE]);
+    assert!(
+        networks.lock().expect("network log").is_empty(),
+        "reading the variables does not touch the network"
+    );
+    let expected = format!("{SANDBOX_NO_PROXY},rustfs-files");
+    assert_eq!(runtime.variables.get("NO_PROXY"), Some(&expected));
+    assert_eq!(runtime.variables.get("no_proxy"), Some(&expected));
 }

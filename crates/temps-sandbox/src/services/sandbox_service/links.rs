@@ -30,7 +30,8 @@ impl SandboxService {
         // sandbox data network at issuance time so API-created sandboxes get
         // the same behavior as application workspaces, including services
         // linked after the sandbox itself was created.
-        self.synchronize_data_network(user_id, sandbox_public_id, &[project_id])
+        let containers = self
+            .synchronize_data_network(user_id, sandbox_public_id, &[project_id])
             .await?;
         let environments = environments::Entity::find()
             .filter(environments::Column::ProjectId.eq(project_id))
@@ -95,6 +96,9 @@ impl SandboxService {
                 }
             })?;
         }
+        // The credentials name the containers by host; without this a client
+        // that honours the sandbox's HTTP proxy would be refused by it.
+        super::data_network::bypass_proxy_for_data_services(&mut variables, &containers);
         let mut variable_names = variables.keys().cloned().collect::<Vec<_>>();
         variable_names.sort();
         self.record_event(
@@ -284,7 +288,7 @@ impl SandboxService {
         sandbox_public_id: &str,
     ) -> Result<ScopedRuntime, SandboxError> {
         let row = self.find_by_public_id(sandbox_public_id, user_id).await?;
-        self.issue_scoped(&row).await
+        self.issue_scoped(&row, None).await
     }
 
     async fn delete_links(&self, sandbox_id: i32, service_ids: &[i32]) -> Result<(), SandboxError> {
@@ -301,8 +305,8 @@ impl SandboxService {
 
     /// Rebuild the private network from the links, then issue the variables.
     async fn rebuild_scoped(&self, row: &sandboxes::Model) -> Result<ScopedRuntime, SandboxError> {
-        self.rebuild_network(row).await?;
-        self.issue_scoped(row).await
+        let containers = self.rebuild_network(row).await?;
+        self.issue_scoped(row, Some(containers)).await
     }
 
     pub(super) fn credentials_provider(
@@ -315,12 +319,23 @@ impl SandboxService {
             })
     }
 
-    async fn issue_scoped(&self, row: &sandboxes::Model) -> Result<ScopedRuntime, SandboxError> {
+    /// Issue the variables for the sandbox's links. `containers` are the ones
+    /// on its data network, which the variables let clients dial directly;
+    /// `None` resolves them from the links without touching the network.
+    async fn issue_scoped(
+        &self,
+        row: &sandboxes::Model,
+        containers: Option<Vec<String>>,
+    ) -> Result<ScopedRuntime, SandboxError> {
         let mut runtime = ScopedRuntime::default();
         let links = self.linked_services_of(row.id).await?;
         if links.is_empty() {
             return Ok(runtime);
         }
+        let containers = match containers {
+            Some(containers) => containers,
+            None => self.containers_of_links(row, &links).await?,
+        };
         let provider = self.credentials_provider()?;
         for link in &links {
             let scope = temps_core::SandboxScope {
@@ -348,6 +363,12 @@ impl SandboxService {
                 }
             })?;
             runtime.connected_service_ids.push(link.service_id);
+        }
+        if !runtime.connected_service_ids.is_empty() {
+            super::data_network::bypass_proxy_for_data_services(
+                &mut runtime.variables,
+                &containers,
+            );
         }
         let mut variable_names = runtime.variable_names();
         variable_names.sort();
