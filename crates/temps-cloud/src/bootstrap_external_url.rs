@@ -84,10 +84,7 @@ pub(crate) async fn apply_supplied_external_url(
         };
     };
     let host = url.strip_prefix("https://").unwrap_or(&url);
-    let application_use = route_table
-        .application_serving_host(host)
-        .await
-        .map_err(|error| error.to_string());
+    let application_use = route_table.application_serving_host(host).await;
     match config.apply_cloud_external_url(&url, application_use).await {
         Ok(CloudExternalUrl::Applied { previous }) => {
             SuppliedExternalUrl::Applied { previous, url }
