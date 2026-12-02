@@ -296,8 +296,8 @@ in the separate `-wal` file. Stop the app and make a snapshot with
 
 A stateless web service can stay up as a fallback; leave workers and anything
 else that writes stopped. Once Temps has accepted writes, switching DNS back is
-not enough: stop the Temps workers, copy or reconcile the new data, and only
-then restart the old ones.
+not enough: stop everything that writes on Temps (web app included), copy or
+reconcile the new data, and only then move DNS back and restart the old workers.
 
 ## Troubleshooting
 
