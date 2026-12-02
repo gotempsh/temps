@@ -1072,6 +1072,34 @@ fn preview_gateway_is_off_when_settings_have_no_gateway_section() {
 }
 
 #[test]
+fn preview_gateway_choice_survives_a_malformed_sibling_section() {
+    let enabled = AppSettings::from_json(serde_json::json!({
+        "preview_gateway": { "enabled": true, "host_port": 18090 },
+        "trusted_proxy_cidrs": 42
+    }));
+    assert!(enabled.preview_gateway.enabled);
+    assert_eq!(enabled.preview_gateway.host_port, 18090);
+
+    // A section written before the switch existed still reads as on.
+    let legacy = AppSettings::from_json(serde_json::json!({
+        "preview_gateway": { "host_port": 8090 },
+        "trusted_proxy_cidrs": 42
+    }));
+    assert!(legacy.preview_gateway.enabled);
+
+    let absent = AppSettings::from_json(serde_json::json!({ "trusted_proxy_cidrs": 42 }));
+    assert!(!absent.preview_gateway.enabled);
+
+    // A gateway section that does not parse is the default, as the
+    // gateway's own start-up reads it.
+    let unreadable = AppSettings::from_json(serde_json::json!({
+        "preview_gateway": { "enabled": "sometimes" },
+        "trusted_proxy_cidrs": 42
+    }));
+    assert!(!unreadable.preview_gateway.enabled);
+}
+
+#[test]
 fn preview_gateway_keeps_an_explicit_choice() {
     for enabled in [true, false] {
         let stored = serde_json::json!({ "preview_gateway": { "enabled": enabled } });
