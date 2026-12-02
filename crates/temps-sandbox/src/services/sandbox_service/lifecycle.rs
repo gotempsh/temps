@@ -90,32 +90,116 @@ impl SandboxService {
             });
         }
         let _network_guard = self.reconcile_data_network_before_start(&row).await?;
+        let was_down = self.compute_is_down(&row).await;
         self.registry
             .start(row.id, public_id_value)
             .await
             .map_err(|e| from_agent_error(public_id_value, e))?;
-        self.enforce_stored_egress_policy(&row).await?;
-        let now = Utc::now();
-        let new_expires = idle_deadline(now, row.timeout_secs);
-        let sandbox_id = row.id;
-        let changes = sandboxes::ActiveModel {
-            id: Set(row.id),
-            status: Set("running".to_string()),
-            last_activity_at: Set(now),
-            expires_at: Set(new_expires),
-            ..Default::default()
-        };
         let updated = self
-            .update_row_if(
+            .finish_start(
                 &row,
-                changes,
                 Expect::Status("stopped"),
                 Some("running"),
                 "resume",
+                was_down,
             )
             .await?;
-        self.record_event(sandbox_id, "resumed", None).await;
+        self.record_event(row.id, "resumed", None).await;
         Ok(updated)
+    }
+
+    /// Whether the provider proves that the sandbox's compute is down, asked
+    /// before starting it.
+    async fn compute_is_down(&self, row: &sandboxes::Model) -> bool {
+        matches!(
+            self.registry.probe(row.id, &row.public_id).await,
+            VmProbe::Down(_)
+        )
+    }
+
+    /// Re-apply the egress policy of compute that was just started and move its
+    /// row to `running`. If either fails, compute that this start brought up
+    /// (`was_down`) is stopped again.
+    async fn finish_start(
+        &self,
+        row: &sandboxes::Model,
+        expect: Expect<'_>,
+        settled: Option<&str>,
+        operation: &str,
+        was_down: bool,
+    ) -> Result<sandboxes::Model, SandboxError> {
+        let finished = async {
+            self.enforce_stored_egress_policy(row).await?;
+            let now = Utc::now();
+            let changes = sandboxes::ActiveModel {
+                id: Set(row.id),
+                status: Set("running".to_string()),
+                last_activity_at: Set(now),
+                expires_at: Set(idle_deadline(now, row.timeout_secs)),
+                ..Default::default()
+            };
+            self.update_row_if(row, changes, expect, settled, operation)
+                .await
+        }
+        .await;
+        if let Err(error) = &finished {
+            if was_down {
+                self.stop_after_failed_start(row, operation, error).await;
+            }
+        }
+        finished
+    }
+
+    /// Stop compute whose start could not be completed, so that a row that is
+    /// not `running` never hides live compute from idle suspension and from
+    /// revoking its services. A row that does say `running` is left alone:
+    /// another request started it too, or the write reached the database and
+    /// only its answer was lost.
+    async fn stop_after_failed_start(
+        &self,
+        row: &sandboxes::Model,
+        operation: &str,
+        error: &SandboxError,
+    ) {
+        match sandboxes::Entity::find_by_id(row.id)
+            .one(self.db.as_ref())
+            .await
+        {
+            Ok(Some(current)) if current.status == "running" => return,
+            Ok(_) => {}
+            Err(read_error) => tracing::warn!(
+                sandbox_id = %row.public_id,
+                internal_id = row.id,
+                operation,
+                error = %read_error,
+                "could not re-read a sandbox whose start failed partway; stopping its compute"
+            ),
+        }
+        tracing::error!(
+            sandbox_id = %row.public_id,
+            internal_id = row.id,
+            operation,
+            error = %error,
+            "could not finish starting a sandbox; stopping its compute again"
+        );
+        let stop = self.registry.stop(row.id, &row.public_id);
+        match tokio::time::timeout(WAKE_TIMEOUT, stop).await {
+            Ok(Ok(()) | Err(temps_agent_core::error::AgentError::SandboxNotFound { .. })) => {}
+            Ok(Err(stop_error)) => tracing::error!(
+                sandbox_id = %row.public_id,
+                internal_id = row.id,
+                operation,
+                error = %stop_error,
+                "failed to stop the compute of a sandbox whose start failed partway"
+            ),
+            Err(_) => tracing::error!(
+                sandbox_id = %row.public_id,
+                internal_id = row.id,
+                operation,
+                timeout_secs = WAKE_TIMEOUT.as_secs(),
+                "timed out stopping the compute of a sandbox whose start failed partway"
+            ),
+        }
     }
 
     /// Restart a running sandbox in-place (stop + start). Filesystem and
@@ -453,14 +537,15 @@ impl SandboxService {
         let starting = std::sync::atomic::AtomicBool::new(false);
         let start = async {
             let guard = self.reconcile_data_network_before_start(&row).await?;
+            let was_down = self.compute_is_down(&row).await;
             starting.store(true, std::sync::atomic::Ordering::Relaxed);
             self.registry
                 .start(sandbox_id, &public_id_value)
                 .await
                 .map_err(|e| from_agent_error(&public_id_value, e))?;
-            Ok::<_, SandboxError>(guard)
+            Ok::<_, SandboxError>((guard, was_down))
         };
-        let _network_guard = match tokio::time::timeout(WAKE_TIMEOUT, start).await {
+        let (_network_guard, was_down) = match tokio::time::timeout(WAKE_TIMEOUT, start).await {
             Ok(result) => result?,
             Err(_) => {
                 return Err(SandboxError::InvalidState {
@@ -472,19 +557,8 @@ impl SandboxService {
                 });
             }
         };
-        self.enforce_stored_egress_policy(&row).await?;
-
-        let now = Utc::now();
-        let new_expires = idle_deadline(now, row.timeout_secs);
-        let changes = sandboxes::ActiveModel {
-            id: Set(row.id),
-            status: Set("running".to_string()),
-            last_activity_at: Set(now),
-            expires_at: Set(new_expires),
-            ..Default::default()
-        };
         let updated = self
-            .update_row_if(&row, changes, Expect::Live, None, "wake")
+            .finish_start(&row, Expect::Live, None, "wake", was_down)
             .await?;
         self.record_event(sandbox_id, "woken", None).await;
         Ok((updated, sandbox_id))

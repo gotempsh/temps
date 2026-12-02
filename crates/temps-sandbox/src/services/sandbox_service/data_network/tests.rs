@@ -178,6 +178,10 @@ impl SandboxProvider for RecordingProvider {
         Ok(!self.down)
     }
 
+    async fn start(&self, _handle: &SandboxHandle) -> Result<(), AgentError> {
+        Ok(())
+    }
+
     async fn stop(&self, _handle: &SandboxHandle) -> Result<(), AgentError> {
         self.stops.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(())
@@ -1173,6 +1177,65 @@ async fn a_sandbox_destroyed_while_waiting_for_the_lock_is_not_touched() {
     .await;
     assert!(!started);
     assert!(applied.is_empty());
+}
+
+/// How often compute is stopped when its start succeeds but writing `running`
+/// does not, and the row read afterwards is `current` (an error for `None`).
+async fn stops_after_a_failed_start(
+    lifecycle: &str,
+    down: bool,
+    current: Option<sandboxes::Model>,
+) -> usize {
+    let row = sandboxes::Model {
+        lifecycle: lifecycle.to_string(),
+        ..stopped_row()
+    };
+    let db = MockDatabase::new(DatabaseBackend::Postgres)
+        .append_query_results([vec![row]])
+        .append_query_errors([database_error()]);
+    let db = match current {
+        Some(current) => db.append_query_results([vec![current]]),
+        None => db.append_query_errors([database_error()]),
+    };
+    let provider = RecordingProvider {
+        no_network: true,
+        down,
+        ..Default::default()
+    };
+    let stops = provider.stops.clone();
+    let (service, _) = service_with_provider(Arc::new(db.into_connection()), provider);
+    let error = if lifecycle == "workspace" {
+        service.resolve_id(SANDBOX, 1).await.err()
+    } else {
+        service.resume_sandbox(SANDBOX, 1).await.err()
+    };
+    let error = error.expect("the failed write is reported");
+    assert!(error.to_string().contains("connection lost"), "{error}");
+    stops.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[tokio::test]
+async fn compute_whose_start_cannot_be_recorded_is_stopped_again() {
+    for lifecycle in ["ephemeral", "workspace"] {
+        for (current, expected) in [
+            (Some(stopped_row()), 1),
+            // The database is still unreachable.
+            (None, 1),
+            // Started by another request, or only the answer was lost.
+            (Some(sandbox_row()), 0),
+        ] {
+            assert_eq!(
+                stops_after_a_failed_start(lifecycle, true, current.clone()).await,
+                expected,
+                "{lifecycle}: {current:?}"
+            );
+        }
+        assert_eq!(
+            stops_after_a_failed_start(lifecycle, false, Some(stopped_row())).await,
+            0,
+            "{lifecycle}: compute that was already up is not this start's to stop"
+        );
+    }
 }
 
 #[tokio::test]
