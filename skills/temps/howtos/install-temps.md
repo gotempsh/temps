@@ -328,10 +328,15 @@ machine and the address.
      When it needs no variables, that one command is enough. Otherwise set
      everything up first, so the first deployment does not crash for want of it.
      Read the code and `.env.example` to see what it needs, say in a line what
-     you are deploying, then (with `--target-context "$context"` on each):
+     you are deploying, and find its `<port>`. Temps sends requests to that port
+     and sets `PORT` to it, whatever the image's `EXPOSE` says, and without
+     `--port` it is 3000. Use 3000 for an app that listens on `PORT`; otherwise
+     the port it always listens on, from its code, start command or Dockerfile
+     (with no port there, the base image's, such as 80 for nginx). Then (with
+     `--target-context "$context"` on each):
 
      ```bash
-     bunx @temps-sdk/cli@beta --target-context "$context" projects create --name "$project_name" --manual -y
+     bunx @temps-sdk/cli@beta --target-context "$context" projects create --name "$project_name" --manual --port <port> -y
      bunx @temps-sdk/cli@beta --target-context "$context" projects source --project "$project_name" --type uploaded_source
      # Repeat these three for each service the app uses, with its own <type>:
      bunx @temps-sdk/cli@beta --target-context "$context" services create -t <type> -n "$project_name-<type>" -y
