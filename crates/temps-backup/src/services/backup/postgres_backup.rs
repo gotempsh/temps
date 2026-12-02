@@ -701,10 +701,19 @@ impl DumpSidecar {
         })
     }
 
-    /// Remove the container now; the files stay until this is dropped.
+    /// Remove the container now; the files stay until this is dropped. A
+    /// removal that fails is retried in the background once this is dropped.
     async fn remove(&mut self) {
-        remove_dump_container(&self.docker, &self.name).await;
-        self.removed = true;
+        match remove_dump_container(&self.docker, &self.name).await {
+            Ok(()) => self.removed = true,
+            Err(error) => {
+                tracing::warn!(
+                    container = %self.name,
+                    %error,
+                    "Failed to remove the backup container; retrying in the background"
+                );
+            }
+        }
     }
 }
 
@@ -720,13 +729,38 @@ impl Drop for DumpSidecar {
         let name = std::mem::take(&mut self.name);
         let files = std::mem::take(&mut self.files);
         runtime.spawn(async move {
-            remove_dump_container(&docker, &name).await;
+            let removed = DUMP_REMOVAL_RETRY
+                .retry(|| remove_dump_container(&docker, &name))
+                .await;
+            if let Err(error) = removed {
+                tracing::error!(
+                    container = %name,
+                    %error,
+                    "Could not remove the backup container; remove it by hand if it is still running"
+                );
+            }
+            // Also when the container could not be removed: the dump opens its
+            // files once, so deleting them frees their space when it ends, and
+            // nothing else would ever delete them.
             drop(files);
         });
     }
 }
 
-async fn remove_dump_container(docker: &bollard::Docker, name: &str) {
+/// How long an abandoned dump's container is tried to be removed while Docker
+/// does not answer: about a minute and a half.
+const DUMP_REMOVAL_RETRY: temps_core::retry::RetryConfig = temps_core::retry::RetryConfig {
+    max_attempts: 8,
+    base_delay: std::time::Duration::from_secs(1),
+    max_delay: std::time::Duration::from_secs(30),
+    backoff_factor: 2,
+};
+
+/// Remove the container, or fail if it may still exist.
+async fn remove_dump_container(
+    docker: &bollard::Docker,
+    name: &str,
+) -> std::result::Result<(), bollard::errors::Error> {
     let removed = docker
         .remove_container(
             name,
@@ -737,15 +771,12 @@ async fn remove_dump_container(docker: &bollard::Docker, name: &str) {
         )
         .await;
     match removed {
-        // Never created, or already removed by Docker when it exited.
-        Ok(())
-        | Err(bollard::errors::Error::DockerResponseServerError {
-            status_code: 404 | 409,
-            ..
-        }) => {}
-        Err(error) => {
-            tracing::warn!(container = %name, %error, "Failed to remove the backup container");
-        }
+        // Never created, or already removed by Docker when it exited. A 409
+        // is a removal still in progress, so it is not gone yet.
+        Err(bollard::errors::Error::DockerResponseServerError {
+            status_code: 404, ..
+        }) => Ok(()),
+        removed => removed,
     }
 }
 
@@ -843,6 +874,74 @@ mod tests {
             inspected.is_err(),
             "the container must be gone before its files are deleted"
         );
+    }
+
+    /// Docker failing to remove the container for a moment does not leave it
+    /// running, and its files are not deleted under it meanwhile.
+    #[tokio::test]
+    async fn a_failed_container_removal_is_retried_before_the_files_go() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("address");
+        let dir = tempfile::tempdir().expect("dir");
+        let dump = dir.path().join("dump.sql.gz");
+        std::fs::write(&dump, b"partial").expect("dump");
+
+        // A daemon that fails, is busy removing, then has removed. It records
+        // whether the file was still there when each answer was sent.
+        let daemon = tokio::spawn({
+            let dump = dump.clone();
+            async move {
+                let mut present = Vec::new();
+                for status in [
+                    "500 Internal Server Error",
+                    "409 Conflict",
+                    "204 No Content",
+                ] {
+                    let (mut stream, _) = listener.accept().await.expect("accept");
+                    let mut request = [0_u8; 4096];
+                    let read = stream.read(&mut request).await.expect("read");
+                    assert!(
+                        request[..read].starts_with(b"DELETE "),
+                        "expected a removal"
+                    );
+                    present.push(dump.exists());
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    stream
+                        .write_all(response.as_bytes())
+                        .await
+                        .expect("respond");
+                }
+                present
+            }
+        });
+        let docker = bollard::Docker::connect_with_http(
+            &format!("http://{address}"),
+            5,
+            bollard::API_DEFAULT_VERSION,
+        )
+        .expect("client");
+        let mut sidecar = DumpSidecar::new(docker, "temps-test-dump".to_string(), [dump.clone()])
+            .expect("sidecar");
+
+        sidecar.remove().await;
+        assert!(dump.exists(), "the files stay until the sidecar is dropped");
+        drop(sidecar);
+
+        let present = tokio::time::timeout(std::time::Duration::from_secs(30), daemon)
+            .await
+            .expect("the removal must be retried until it succeeds")
+            .expect("daemon");
+        assert_eq!(present, [true, true, true]);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while dump.exists() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(!dump.exists(), "the files go once the container is gone");
     }
 
     #[test]
