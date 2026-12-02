@@ -450,7 +450,9 @@ impl BackupService {
             )
         })?;
         let backup_filename = format!("{}.sql.gz", uuid::Uuid::new_v4());
-        let host_backup_path = backup_dir.join(&backup_filename);
+        // Deletes the dump on every path out of here, a partial one included.
+        let host_backup_path =
+            tempfile::TempPath::try_from_path(backup_dir.join(&backup_filename))?;
         let container_backup_path = format!("/backup/{}", backup_filename);
 
         // Create container config with version-matched postgres image (includes pg_dump).
@@ -540,9 +542,13 @@ impl BackupService {
         let stderr_path = format!("/backup/{}", stderr_file_name);
         // pg_dumpall dumps the entire cluster: all databases, roles, and tablespaces.
         // `--database` is only the bootstrap connection target used to enumerate DBs.
-        let pg_dump_shell_cmd = format!(
-            "pg_dumpall --clean --if-exists --no-password --host={} --port={} --username={} --database={} 2>{} | gzip > {}",
-            shell_escape(host), shell_escape(&port_str), shell_escape(username), shell_escape(database), stderr_path, container_backup_path
+        let pg_dump_shell_cmd = temps_docker_util::dump_script::gzip_output_script(
+            &format!(
+                "pg_dumpall --clean --if-exists --no-password --host={} --port={} --username={} --database={} 2>{}",
+                shell_escape(host), shell_escape(&port_str), shell_escape(username), shell_escape(database), stderr_path
+            ),
+            &container_backup_path,
+            "/tmp/temps-dump.status",
         );
 
         let exec = docker
@@ -589,17 +595,9 @@ impl BackupService {
 
         // Check if command was successful
         let exec_inspect = docker.inspect_exec(&exec.id).await?;
-        if let Some(exit_code) = exec_inspect.exit_code {
-            if exit_code != 0 {
-                let stderr = String::from_utf8_lossy(&stderr_data);
-                remove_sidecar(docker.clone(), container_name.clone()).await;
-                let _ = tokio::fs::remove_file(&host_backup_path).await;
-                return Err(anyhow::anyhow!(
-                    "pg_dump failed with exit code {}: {}",
-                    exit_code,
-                    stderr
-                ));
-            }
+        if let Err(reason) = dump_outcome(exec_inspect.exit_code, &stderr_data) {
+            remove_sidecar(docker.clone(), container_name.clone()).await;
+            return Err(anyhow::anyhow!(reason));
         }
 
         // Clean up sidecar container
@@ -616,9 +614,6 @@ impl BackupService {
                     e
                 )
             })?;
-
-        // Clean up the bind-mount backup file
-        let _ = tokio::fs::remove_file(&host_backup_path).await;
 
         info!("PostgreSQL backup completed successfully");
         Ok(())
@@ -660,6 +655,25 @@ impl BackupService {
     }
 }
 
+/// Whether the dump's script succeeded. Docker reporting no exit code is a
+/// failure: nothing says the dump is complete.
+fn dump_outcome(exit_code: Option<i64>, stderr: &[u8]) -> std::result::Result<(), String> {
+    match exit_code {
+        Some(0) => Ok(()),
+        Some(code) => {
+            let stderr = String::from_utf8_lossy(stderr);
+            let hint = temps_docker_util::helper_limits::killed_helper_hint(code)
+                .map(|hint| format!(" ({hint})"))
+                .unwrap_or_default();
+            Err(format!(
+                "pg_dumpall failed with exit code {code}{hint}: {}",
+                stderr.trim()
+            ))
+        }
+        None => Err("pg_dumpall ended without an exit code".to_string()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::deletion::validated_snapshot_prefix;
@@ -667,6 +681,19 @@ mod tests {
     use super::*;
     use sea_orm::{DatabaseBackend, MockDatabase};
     use temps_core::EncryptionService;
+
+    #[test]
+    fn only_a_dump_that_exited_zero_is_a_backup() {
+        assert_eq!(dump_outcome(Some(0), b"a warning"), Ok(()));
+        let killed = dump_outcome(Some(137), b"").expect_err("killed");
+        assert!(killed.contains("memory limit"), "{killed}");
+        let failed = dump_outcome(Some(1), b"connection refused\n").expect_err("failed");
+        assert!(
+            failed.ends_with("exit code 1: connection refused"),
+            "{failed}"
+        );
+        assert!(dump_outcome(None, b"").is_err());
+    }
 
     /// #1355: a whole-instance failure names each failed service with its
     /// own cause, trimmed so one verbose engine error cannot bury the rest.
