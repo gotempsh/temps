@@ -79,7 +79,18 @@ function keyFilePrefix(clientId: string, profile: string): string {
  * replaces the key an existing entry reads and sends to its own address.
  */
 export function bridgeKeyFilePath(clientId: string, url: string, profile = '', home: string = os.homedir()): string {
-  const name = `${keyFilePrefix(clientId, profile)}${shortHash(new URL(url).origin)}.key`
+  return privateFilePath(clientId, profile, url, 'key', home)
+}
+
+/** A file of one app entry for one instance, in the directory `writeBridgeKeyFile` keeps private. */
+export function privateFilePath(
+  clientId: string,
+  profile: string,
+  url: string,
+  extension: string,
+  home: string = os.homedir(),
+): string {
+  const name = `${keyFilePrefix(clientId, profile)}${shortHash(new URL(url).origin)}.${extension}`
   return path.join(home, '.temps', 'mcp', name)
 }
 
@@ -179,6 +190,8 @@ export function bridgeUrlFromText(text: string): string | null {
 export interface CliAdapterOptions {
   /** The app's CLI, instead of finding it on PATH. */
   binary?: string
+  /** The entry this works on, Temps's own by default. */
+  serverName?: string
   /** The user's home directory, where key files are kept. */
   home?: string
   /** The environment the app's CLI runs with, which also picks its profile. */
@@ -274,6 +287,9 @@ export abstract class JsonConfigMcpClientAdapter implements McpClientAdapter {
   abstract readonly id: string
   abstract readonly label: string
 
+  /** `serverName`: the entry this works on, Temps's own by default. */
+  constructor(protected readonly serverName: string = MCP_SERVER_NAME) {}
+
   protected abstract getConfigPath(): string
   protected abstract getServerPropertyName(): string
   protected abstract buildServerConfig(entry: McpServerEntry): Record<string, unknown>
@@ -295,7 +311,7 @@ export abstract class JsonConfigMcpClientAdapter implements McpClientAdapter {
       const content = await fs.promises.readFile(configPath, 'utf8')
       const config = jsonc.parse(content) as Record<string, any> | undefined
       const prop = this.getServerPropertyName()
-      return config?.[prop]?.[MCP_SERVER_NAME] ?? null
+      return config?.[prop]?.[this.serverName] ?? null
     } catch {
       return null
     }
@@ -337,13 +353,13 @@ export abstract class JsonConfigMcpClientAdapter implements McpClientAdapter {
       const newEntry = entry.bridge
         ? this.buildBridgeConfig(localBridgeCommand(entry, entry.bridge))
         : this.buildServerConfig(entry)
-      const currentEntry = existing?.[prop]?.[MCP_SERVER_NAME]
+      const currentEntry = existing?.[prop]?.[this.serverName]
 
       if (currentEntry !== undefined && JSON.stringify(currentEntry) === JSON.stringify(newEntry)) {
         return { success: true, alreadyInstalled: true }
       }
 
-      const edits = jsonc.modify(content, [prop, MCP_SERVER_NAME], newEntry, {
+      const edits = jsonc.modify(content, [prop, this.serverName], newEntry, {
         formattingOptions: { tabSize: 2, insertSpaces: true },
       })
       const updated = jsonc.applyEdits(content, edits)
@@ -373,11 +389,11 @@ export abstract class JsonConfigMcpClientAdapter implements McpClientAdapter {
       const content = await fs.promises.readFile(configPath, 'utf8')
       const prop = this.getServerPropertyName()
       const existing = jsonc.parse(content) as Record<string, any> | undefined
-      if (!existing?.[prop]?.[MCP_SERVER_NAME]) {
+      if (!existing?.[prop]?.[this.serverName]) {
         return { success: true, alreadyInstalled: true }
       }
 
-      const edits = jsonc.modify(content, [prop, MCP_SERVER_NAME], undefined, {
+      const edits = jsonc.modify(content, [prop, this.serverName], undefined, {
         formattingOptions: { tabSize: 2, insertSpaces: true },
       })
       const updated = jsonc.applyEdits(content, edits)
@@ -390,6 +406,6 @@ export abstract class JsonConfigMcpClientAdapter implements McpClientAdapter {
   }
 
   async describeTarget(): Promise<string> {
-    return `${this.getConfigPath()} (${this.getServerPropertyName()}.${MCP_SERVER_NAME})`
+    return `${this.getConfigPath()} (${this.getServerPropertyName()}.${this.serverName})`
   }
 }

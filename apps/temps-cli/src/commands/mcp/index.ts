@@ -13,10 +13,18 @@ import { header, icons, info, keyValue, newline, success, warning } from '../../
 import { promptConfirm, promptSearch, promptSelect, promptText } from '../../ui/prompts.js'
 import { withSpinner } from '../../ui/spinner.js'
 import { printTable, type TableColumn } from '../../ui/table.js'
-import { CLIENT_ADAPTERS, getClientAdapter, listClientIds } from './clients/index.js'
+import { CLIENT_ADAPTERS, getClientAdapter, getPluginClientAdapter, listClientIds } from './clients/index.js'
 import { TOKEN_ENV_VAR as CODEX_TOKEN_ENV_VAR } from './clients/codex.js'
 import { buildMcpUrl, isValidGroupKey, parseMcpUrl, TOOL_GROUPS } from './groups.js'
 import { probeMcpEndpoint } from './probe.js'
+import {
+  isPluginMcpUrl,
+  PLUGIN_CLIENT_IDS,
+  pluginKeyBody,
+  pluginMcpUrl,
+  pluginNameProblem,
+  probePluginMcp,
+} from './plugin.js'
 import { bridgeAction, bridgePackageSpec, checkBridgeAddress, resolveFolder } from './bridge.js'
 import * as fs from 'node:fs'
 import { randomBytes } from 'node:crypto'
@@ -231,6 +239,7 @@ interface AddOptions {
   apiKey?: string
   url?: string
   deployFolder?: string[]
+  plugin?: string
 }
 
 /** Collects a repeatable option's values. */
@@ -282,6 +291,10 @@ export function registerMcpCommands(program: Command): void {
       'Let the agent deploy project folders from this computer, from inside this folder (repeatable). The app then runs the Temps bridge locally (temps mcp bridge) instead of connecting over HTTP. Implies --write',
       collect,
     )
+    .option(
+      '-p, --plugin <name>',
+      `Connect to the MCP endpoint this plugin serves itself instead of to Temps: its tools appear by name and run without Temps confirming them. Creates a 90-day key with projects:read (and projects:write with --write). Clients: ${PLUGIN_CLIENT_IDS.join(', ')}`,
+    )
     .action(addAction)
   addCredentialSources(addCommand, [{ flag: 'api-key', what: 'the API key' }])
 
@@ -294,7 +307,11 @@ export function registerMcpCommands(program: Command): void {
     .option('-f, --folder <dir>', 'A folder the agent may deploy from, with everything inside it (repeatable)', collect)
     .action(bridgeAction)
 
-  mcp.command('remove [client]').description('Remove the Temps MCP server from an AI client').action(removeAction)
+  mcp
+    .command('remove [client]')
+    .description('Remove the Temps MCP server from an AI client')
+    .option('-p, --plugin <name>', "Remove this plugin's own MCP endpoint instead (see mcp add --plugin)")
+    .action(removeAction)
 
   mcp
     .command('status')
@@ -343,7 +360,32 @@ async function disableAction(options: { url?: string }): Promise<void> {
   info('AI clients configured with `mcp add` will stop working until this is enabled again.')
 }
 
+/** Say why nothing was done; a script must not carry on as if it were. */
+function refuse(message: string): void {
+  warning(message)
+  process.exitCode = 1
+}
+
+/** The app's adapter for a plugin's own entry; says why there is none. */
+function pluginAdapter(clientId: string, plugin: string) {
+  const adapter = getPluginClientAdapter(clientId, plugin)
+  if (!adapter) {
+    refuse(
+      `"${clientId}" cannot connect to a plugin's own endpoint. Clients: ${PLUGIN_CLIENT_IDS.join(', ')}. Connect it through Temps instead: run this without --plugin.`,
+    )
+  }
+  return adapter
+}
+
 async function addAction(clientArg: string | undefined, options: AddOptions): Promise<void> {
+  const { plugin } = options
+  if (plugin !== undefined) {
+    const problem = pluginNameProblem(plugin)
+    if (problem) return refuse(problem)
+    if (options.groups || options.deployFolder?.length) {
+      return refuse("--groups and --deploy-folder are Temps's own; they cannot be combined with --plugin.")
+    }
+  }
   const target = await selectMcpTarget({ url: options.url, yes: options.yes })
   // The credential ensureMcpAuth resolves here is guaranteed bound to
   // target.url (or the process exits) -- never an ambient key for a
@@ -358,12 +400,14 @@ async function addAction(clientArg: string | undefined, options: AddOptions): Pr
     clientArg ||
     (await promptSelect({
       message: 'Which AI client do you want to configure?',
-      choices: CLIENT_ADAPTERS.map((c) => ({ name: c.label, value: c.id })),
+      choices: CLIENT_ADAPTERS.filter(
+        (c) => plugin === undefined || getPluginClientAdapter(c.id, plugin) !== undefined,
+      ).map((c) => ({ name: c.label, value: c.id })),
     }))
 
-  const adapter = getClientAdapter(clientId)
+  const adapter = plugin === undefined ? getClientAdapter(clientId) : pluginAdapter(clientId, plugin)
   if (!adapter) {
-    warning(`Unknown client "${clientId}". Available: ${listClientIds().join(', ')}`)
+    if (plugin === undefined) warning(`Unknown client "${clientId}". Available: ${listClientIds().join(', ')}`)
     return
   }
 
@@ -373,7 +417,30 @@ async function addAction(clientArg: string | undefined, options: AddOptions): Pr
   // (and honors the instance chosen above, whether via --url or the picker).
   const mcpBaseUrl = resolveWebUrl(target.url)
 
-  const probe = await withSpinner('Checking for Temps MCP support...', () => probeMcpEndpoint(mcpBaseUrl))
+  const pluginUrl = plugin === undefined ? undefined : pluginMcpUrl(mcpBaseUrl, plugin)
+  if (plugin !== undefined && pluginUrl !== undefined) {
+    const answer = await withSpinner(`Checking for the MCP endpoint of ${plugin}...`, () =>
+      probePluginMcp(pluginUrl, target.apiKey ?? authenticatedApiKey),
+    )
+    if (!answer.supported) {
+      return refuse(`Plugin ${plugin} cannot be connected at ${pluginUrl}: ${answer.reason}.`)
+    }
+    // Another server may have the plugin's name, or the plugin be connected
+    // on another instance: that entry is kept.
+    const installedUrl = (await adapter.isServerInstalled()) ? await adapter.getServerUrl() : pluginUrl
+    if (installedUrl !== pluginUrl) {
+      return refuse(
+        isPluginMcpUrl(installedUrl, plugin)
+          ? `${adapter.label} already has ${plugin} of another instance (${installedUrl}). Run temps mcp remove ${adapter.id} --plugin ${plugin}, then run this again.`
+          : `${adapter.label} already has another server named ${plugin}. Remove or rename it there, then run this again.`,
+      )
+    }
+  }
+
+  const probe =
+    pluginUrl !== undefined
+      ? { supported: true }
+      : await withSpinner('Checking for Temps MCP support...', () => probeMcpEndpoint(mcpBaseUrl))
   if (!probe.supported) {
     warning(`This Temps instance does not expose an MCP endpoint (${probe.reason}).`)
     info('Run `bunx @temps-sdk/cli mcp enable` as an admin to turn it on (or this instance may predate MCP support).')
@@ -450,7 +517,10 @@ async function addAction(clientArg: string | undefined, options: AddOptions): Pr
     (options.yes
       ? false
       : await promptConfirm({
-          message: 'Enable temps_write? Writes are proposed first and require confirm_action before execution.',
+          message:
+            plugin === undefined
+              ? 'Enable temps_write? Writes are proposed first and require confirm_action before execution.'
+              : `Let the agent change things in ${plugin}? Its tools run at once, without Temps confirming them.`,
           default: false,
         }))
 
@@ -479,12 +549,15 @@ async function addAction(clientArg: string | undefined, options: AddOptions): Pr
       const created = await withSpinner('Creating a scoped API key...', async () => {
         const { data, error } = await createApiKey({
           client,
-          body: {
-            name: mintedKeyName(adapter.id),
-            role_type: write ? 'user' : 'reader',
-            expires_at: null,
-            permissions: null,
-          },
+          body:
+            plugin === undefined
+              ? {
+                  name: mintedKeyName(adapter.id),
+                  role_type: write ? 'user' : 'reader',
+                  expires_at: null,
+                  permissions: null,
+                }
+              : pluginKeyBody(plugin, adapter.id, write),
         })
         if (error) throw new Error(getErrorMessage(error))
         if (!data) throw new Error('No response data from create API key')
@@ -506,7 +579,7 @@ async function addAction(clientArg: string | undefined, options: AddOptions): Pr
     }
   }
 
-  const url = buildMcpUrl(mcpBaseUrl, groups, write)
+  const url = pluginUrl ?? buildMcpUrl(mcpBaseUrl, groups, write)
   const bridge =
     deployFolders.length > 0 ? { folders: deployFolders, packageSpec: bridgePackageSpec(cliVersion) } : undefined
 
@@ -521,14 +594,16 @@ async function addAction(clientArg: string | undefined, options: AddOptions): Pr
   }
   keyValue(
     'Primary tools',
-    bridge
-      ? 'temps, temps_write, confirm_action, temps_deploy_folder'
-      : write
-        ? 'temps, temps_write, confirm_action'
-        : 'temps (read-only)',
+    plugin !== undefined
+      ? `${plugin}'s own (${write ? 'read and write' : 'read-only'})`
+      : bridge
+        ? 'temps, temps_write, confirm_action, temps_deploy_folder'
+        : write
+          ? 'temps, temps_write, confirm_action'
+          : 'temps (read-only)',
   )
   if (options.groups) keyValue('Legacy groups', groups.join(', '))
-  info('Start with temps --help. Available operations follow the API key permissions.')
+  if (plugin === undefined) info('Start with temps --help. Available operations follow the API key permissions.')
   newline()
 
   if (!options.yes) {
@@ -623,7 +698,7 @@ async function addAction(clientArg: string | undefined, options: AddOptions): Pr
     if (entry === 'sent' && earlier) await retireReplaced(adapter, scope, earlier, current)
   }
   info(`Restart ${adapter.label} to pick up the change.`)
-  if (!bridge) {
+  if (!bridge && plugin === undefined) {
     // Claude Code refuses a second entry under the same name, so its entry
     // is removed first; the other apps replace theirs.
     const first = adapter.id === 'claude-code' ? `run temps mcp remove ${adapter.id}, then ` : ''
@@ -817,7 +892,12 @@ async function deleteMintedKey(id: number): Promise<void> {
   }
 }
 
-async function removeAction(clientArg: string | undefined): Promise<void> {
+async function removeAction(clientArg: string | undefined, options: { plugin?: string } = {}): Promise<void> {
+  const { plugin } = options
+  if (plugin !== undefined) {
+    const problem = pluginNameProblem(plugin)
+    if (problem) return refuse(problem)
+  }
   const clientId =
     clientArg ||
     (await promptSelect({
@@ -825,10 +905,19 @@ async function removeAction(clientArg: string | undefined): Promise<void> {
       choices: CLIENT_ADAPTERS.map((c) => ({ name: c.label, value: c.id })),
     }))
 
-  const adapter = getClientAdapter(clientId)
+  const adapter = plugin === undefined ? getClientAdapter(clientId) : pluginAdapter(clientId, plugin)
   if (!adapter) {
-    warning(`Unknown client "${clientId}". Available: ${listClientIds().join(', ')}`)
+    if (plugin === undefined) warning(`Unknown client "${clientId}". Available: ${listClientIds().join(', ')}`)
     return
+  }
+  const what = plugin === undefined ? 'Temps MCP server' : `MCP server of ${plugin}`
+  // Another server may have the plugin's name: it is the user's, and kept.
+  if (
+    plugin !== undefined &&
+    (await adapter.isServerInstalled()) &&
+    !isPluginMcpUrl(await adapter.getServerUrl(), plugin)
+  ) {
+    return refuse(`The server named ${plugin} in ${adapter.label} is not a Temps plugin, so it was kept.`)
   }
 
   // Read before the entry goes: the key it sends, and the one `mcp add`
@@ -845,10 +934,10 @@ async function removeAction(clientArg: string | undefined): Promise<void> {
   }
 
   if (result.alreadyInstalled) {
-    info(`${adapter.label} had no Temps MCP server configured.`)
+    info(`${adapter.label} had no ${what} configured.`)
     return
   }
-  success(`Removed the Temps MCP server from ${adapter.label}.`)
+  success(`Removed the ${what} from ${adapter.label}.`)
   if (recorded && isRecordedKey(recorded, before, recorded.origin)) {
     // The key was minted for this entry alone and nothing sends it now: it
     // is deleted with the login saved for its instance.

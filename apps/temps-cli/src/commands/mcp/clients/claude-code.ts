@@ -11,6 +11,8 @@ import {
   entryApiKey,
   localBridgeCommand,
   MCP_SERVER_NAME,
+  privateFilePath,
+  readKeyFile,
   redactSecrets,
   removeBridgeKeyFiles,
   restoreBridgeKeyFile,
@@ -34,6 +36,11 @@ export function parseClaudeCodeMcpGetOutput(output: string): string | null {
 }
 
 const CLAUDE_CODE_ID = 'claude-code'
+
+/** The command that prints a plugin entry's headers from their private file. */
+export function claudeCodeHeadersHelper(file: string, platform: NodeJS.Platform = process.platform): string {
+  return platform === 'win32' ? `type "${file}"` : `cat '${file.replace(/'/g, `'\\''`)}'`
+}
 
 /**
  * A printed bridge command from the package it runs on: the package (`@temps-sdk/cli@1.2.3`),
@@ -130,6 +137,15 @@ export class ClaudeCodeAdapter implements McpClientAdapter {
 
   constructor(private readonly options: CliAdapterOptions = {}) {}
 
+  private get serverName(): string {
+    return this.options.serverName ?? MCP_SERVER_NAME
+  }
+
+  /** Whether this is Temps's own entry, the only one a bridge is installed under. */
+  private get isTemps(): boolean {
+    return this.serverName === MCP_SERVER_NAME
+  }
+
   private get home(): string {
     return this.options.home ?? os.homedir()
   }
@@ -154,7 +170,7 @@ export class ClaudeCodeAdapter implements McpClientAdapter {
       const config = JSON.parse(fs.readFileSync(path.join(dir, '.claude.json'), 'utf8')) as {
         mcpServers?: Record<string, { args?: unknown }>
       }
-      const args = config.mcpServers?.[MCP_SERVER_NAME]?.args
+      const args = config.mcpServers?.[this.serverName]?.args
       return Array.isArray(args) && args.every((arg) => typeof arg === 'string') ? args : null
     } catch {
       return null
@@ -168,14 +184,22 @@ export class ClaudeCodeAdapter implements McpClientAdapter {
       const config = JSON.parse(fs.readFileSync(path.join(dir, '.claude.json'), 'utf8')) as {
         mcpServers?: Record<string, Record<string, unknown>>
       }
-      return config.mcpServers?.[MCP_SERVER_NAME] ?? null
+      return config.mcpServers?.[this.serverName] ?? null
     } catch {
       return null
     }
   }
 
   async installedApiKey(): Promise<string | undefined> {
-    return entryApiKey(this.installedEntry())
+    const entry = this.installedEntry()
+    if (this.isTemps || typeof entry?.url !== 'string') return entryApiKey(entry)
+    const file = this.headersFile(entry.url)
+    if (entry.headersHelper !== claudeCodeHeadersHelper(file)) return entryApiKey(entry)
+    try {
+      return entryApiKey({ headers: JSON.parse(readKeyFile(file) ?? '') as Record<string, unknown> })
+    } catch {
+      return undefined
+    }
   }
 
   private keyFile(entry: McpServerEntry): string {
@@ -205,12 +229,12 @@ export class ClaudeCodeAdapter implements McpClientAdapter {
   }
 
   // `mcp get <name>` exits non-zero when the name isn't configured, unlike
-  // grepping `mcp list` output for MCP_SERVER_NAME -- a substring match
+  // grepping `mcp list` output for this.serverName -- a substring match
   // there false-positives on any unrelated server whose URL merely contains
   // "temps" (e.g. a server hosted at some-app.temps.example.com).
   private getServerEntry(binary: string): string | null {
     try {
-      return execFileSync(binary, ['mcp', 'get', MCP_SERVER_NAME], {
+      return execFileSync(binary, ['mcp', 'get', this.serverName], {
         stdio: ['ignore', 'pipe', 'pipe'],
         env: this.env,
       }).toString()
@@ -236,6 +260,7 @@ export class ClaudeCodeAdapter implements McpClientAdapter {
   async addServer(entry: McpServerEntry): Promise<InstallResult> {
     const binary = this.findBinary()
     if (!binary) return { success: false, reason: 'The claude CLI was not found on PATH.' }
+    if (!this.isTemps) return this.addPlugin(binary, entry)
     const keyFile = entry.bridge ? this.keyFile(entry) : undefined
     let previousKey: string | null = null
     if (keyFile) {
@@ -273,27 +298,75 @@ export class ClaudeCodeAdapter implements McpClientAdapter {
         const how = sameOrigin(installed, entry.url) ? ', set up differently' : ''
         return {
           success: false,
-          reason: `Claude Code already has a ${MCP_SERVER_NAME} server${where}${how}. Run temps mcp remove claude-code, then add it again.`,
+          reason: `Claude Code already has a ${this.serverName} server${where}${how}. Run temps mcp remove claude-code, then add it again.`,
         }
       }
       return { success: false, reason }
     }
   }
 
-  async removeServer(): Promise<InstallResult> {
-    const binary = this.findBinary()
-    if (!binary) return { success: false, reason: 'The claude CLI was not found on PATH.' }
+  /** Where a plugin entry's `Authorization` header is kept, one file per entry, profile and instance. */
+  private headersFile(url: string): string {
+    return privateFilePath(CLAUDE_CODE_ID, `${this.profile()}\n${this.serverName}`, url, 'json', this.home)
+  }
+
+  /**
+   * Add a plugin's endpoint. Its key is never an argument: `claude` takes a
+   * header only as one, and reads no JSON from stdin inside a session of its
+   * own, so the entry names the command that prints the header from a private
+   * file, which Claude Code runs each time it connects.
+   */
+  private async addPlugin(binary: string, entry: McpServerEntry): Promise<InstallResult> {
+    const file = this.headersFile(entry.url)
+    const helper = claudeCodeHeadersHelper(file)
+    const content = JSON.stringify({ Authorization: `Bearer ${entry.apiKey}` })
+    let previous: string | null
     try {
-      execFileSync(binary, ['mcp', 'remove', '--scope', 'user', MCP_SERVER_NAME], {
+      previous = await writeBridgeKeyFile(file, content)
+    } catch (error) {
+      return { success: false, reason: `Could not save the API key to ${file} (${execErrorMessage(error)}).` }
+    }
+    try {
+      const json = JSON.stringify({ type: 'http', url: entry.url, headersHelper: helper })
+      execFileSync(binary, ['mcp', 'add-json', '--scope', 'user', this.serverName, json], {
         stdio: ['ignore', 'pipe', 'pipe'],
         env: this.env,
       })
-      await removeBridgeKeyFiles(CLAUDE_CODE_ID, this.profile(), this.home)
+      if (this.installedEntry()?.headersHelper === helper) return { success: true }
+      // One that drops what it does not know would connect without the key.
+      execFileSync(binary, ['mcp', 'remove', '--scope', 'user', this.serverName], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: this.env,
+      })
+      throw new Error('This Claude Code is too old for it. Update it (claude update), then try again.')
+    } catch (error) {
+      await restoreBridgeKeyFile(file, previous, content).catch(() => undefined)
+      const reason = redactSecrets(execErrorMessage(error)).trim()
+      return {
+        success: false,
+        reason: /already exists/i.test(reason)
+          ? `Claude Code already has a server named ${this.serverName}. Run temps mcp remove claude-code --plugin ${this.serverName}, then add it again.`
+          : reason,
+      }
+    }
+  }
+
+  async removeServer(): Promise<InstallResult> {
+    const binary = this.findBinary()
+    if (!binary) return { success: false, reason: 'The claude CLI was not found on PATH.' }
+    const url = this.installedEntry()?.url
+    try {
+      execFileSync(binary, ['mcp', 'remove', '--scope', 'user', this.serverName], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: this.env,
+      })
+      if (this.isTemps) await removeBridgeKeyFiles(CLAUDE_CODE_ID, this.profile(), this.home)
+      else if (typeof url === 'string') await fs.promises.rm(this.headersFile(url), { force: true })
       return { success: true }
     } catch (error) {
       const reason = redactSecrets(execErrorMessage(error))
       if (/no such|not found/i.test(reason)) {
-        await removeBridgeKeyFiles(CLAUDE_CODE_ID, this.profile(), this.home).catch(() => undefined)
+        if (this.isTemps) await removeBridgeKeyFiles(CLAUDE_CODE_ID, this.profile(), this.home).catch(() => undefined)
         return { success: true, alreadyInstalled: true }
       }
       return { success: false, reason }
@@ -304,6 +377,6 @@ export class ClaudeCodeAdapter implements McpClientAdapter {
     // The profile's own settings file: each CLAUDE_CONFIG_DIR is another
     // install, with its own key.
     const settings = path.join(this.profile() || this.home, '.claude.json')
-    return `claude mcp add --scope user ${MCP_SERVER_NAME} (Claude Code's user settings in ${settings})`
+    return `claude mcp add --scope user ${this.serverName} (Claude Code's user settings in ${settings})`
   }
 }
