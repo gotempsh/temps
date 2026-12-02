@@ -9,10 +9,12 @@ import json
 from datetime import datetime
 from pathlib import Path
 
+# An external penetration test is not a v0.1.0 gate (#1216): the maintainers
+# deferred it past v0.1.0, and the release notes say none has been done.
 RC_GATES = (
     'integration-ci', 'fresh-install', 'upgrade-v0.0.8', 'rollback-v0.0.8',
-    'workload-soak', 'security-review', 'external-penetration-test',
-    'release-packaging', 'maturity-and-defaults',
+    'workload-soak', 'security-review', 'release-packaging',
+    'maturity-and-defaults',
 )
 STABLE_GATES = RC_GATES + (
     'tester-feedback', 'published-assets', 'stable-installer', 'release-notes',

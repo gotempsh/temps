@@ -38,6 +38,12 @@ class QualificationTests(unittest.TestCase):
         self.ledger = qualification.template()
         self.assertGreaterEqual(len(self.check()), len(qualification.STABLE_GATES))
 
+    def test_external_penetration_test_is_not_a_v010_gate(self):
+        self.assertNotIn('external-penetration-test', qualification.STABLE_GATES)
+        self.ledger['gates'].pop('external-penetration-test', None)
+        self.assertEqual(self.check('rc'), [])
+        self.assertEqual(self.check(), [])
+
     def test_rc_does_not_require_post_publication_gates(self):
         self.ledger['gates']['tester-feedback']['status'] = 'untested'
         self.assertEqual(self.check('rc'), [])
