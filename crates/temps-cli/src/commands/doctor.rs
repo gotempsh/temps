@@ -351,11 +351,11 @@ impl DoctorCommand {
         // against stable -- the same inference the server's update notifier
         // uses when no channel is pinned in Settings.
         let channel = upgrade::UpgradeChannel::for_installed_version(&current);
-        match upgrade::fetch_latest_release_in_channel(channel).await {
-            Ok(release) => {
+        match upgrade::check_release_channel(channel, &current).await {
+            Ok(check) => {
                 report.add(
                     "Update",
-                    update_check_result(&current, channel, &release.tag_name),
+                    update_check_result(&current, channel, &check.release.tag_name, check.verdict),
                 );
             }
             Err(e) => {
@@ -2135,9 +2135,10 @@ fn update_check_result(
     current: &str,
     channel: upgrade::UpgradeChannel,
     latest: &str,
+    verdict: upgrade::UpdateVerdict,
 ) -> CheckResult {
     let channel_name = channel.as_str();
-    match upgrade::update_verdict(current, latest) {
+    match verdict {
         upgrade::UpdateVerdict::UpToDate => {
             CheckResult::Pass(format!("Up to date on the {channel_name} channel"))
         }
@@ -2146,12 +2147,16 @@ fn update_check_result(
              `temps upgrade --channel {channel_name}` to update"
         )),
         upgrade::UpdateVerdict::AheadOfChannel => CheckResult::Pass(format!(
-            "Up to date on the {channel_name} channel ({current} is newer than the newest \
-             published {channel_name} release, {latest})"
+            "Running a newer build than the newest {channel_name} release ({current} is newer \
+             than {latest}); nothing on the {channel_name} channel to install"
+        )),
+        upgrade::UpdateVerdict::Undetermined => CheckResult::Info(format!(
+            "Newest {channel_name} release is {latest}; could not establish whether it is newer \
+             than this build ({current})"
         )),
         upgrade::UpdateVerdict::Incomparable => CheckResult::Info(format!(
-            "Newest {channel_name} release is {latest}; this build ({current}) is not a \
-             release tag, so it cannot be compared"
+            "Newest {channel_name} release is {latest}; this build ({current}) is not a release \
+             tag, so the two cannot be compared"
         )),
     }
 }

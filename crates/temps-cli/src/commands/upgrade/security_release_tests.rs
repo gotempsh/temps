@@ -59,3 +59,40 @@ fn malformed_or_future_fixed_bounds_cannot_claim_an_available_fix() {
     let release = release("v1.2.0", Some("<!-- temps-security-release -->\n<!-- temps-security-affects: invalid..v1.2.0, v1.1.0..v1.3.0 -->"));
     assert!(!release.is_security_update_for("v1.1.1"));
 }
+
+#[test]
+fn security_ranges_still_apply_to_a_nightly() {
+    // Bounds on the other release line: semver is all there is to place them.
+    let stable = release(
+        "v0.1.0",
+        Some("<!-- temps-security-affects: v0.1.0-beta.60..v0.1.0 -->"),
+    );
+    assert!(stable.is_security_update_when_newer("v0.1.0-nightly.20261128.4e35ef2b2"));
+    assert!(stable.is_security_update_for("v0.1.0-beta.65"));
+
+    // Fixed in the release on offer, whose label sorts below the nightly's.
+    let beta = release(
+        "v0.1.0-beta.67",
+        Some("<!-- temps-security-affects: v0.1.0-beta.60..v0.1.0-beta.67 -->"),
+    );
+    assert!(beta.is_security_update_when_newer("v0.1.0-nightly.20261128.4e35ef2b2"));
+
+    // A nightly built after v0.1.0, and the patch that fixes v0.1.0.
+    let patch = release(
+        "v0.1.1",
+        Some("<!-- temps-security-affects: v0.1.0..v0.1.1 -->"),
+    );
+    assert!(patch.is_security_update_when_newer("v0.1.0-nightly.20261220.aaaa1111"));
+    assert!(!patch.is_security_update_for("v0.0.9"));
+}
+
+#[test]
+fn a_security_range_may_start_at_a_nightly() {
+    let stable = release(
+        "v0.1.0",
+        Some("<!-- temps-security-affects: v0.1.0-nightly.20261101.aaaa1111..v0.1.0 -->"),
+    );
+    assert!(stable.is_security_release());
+    assert!(stable.is_security_update_when_newer("v0.1.0-nightly.20261128.4e35ef2b2"));
+    assert!(!stable.is_security_update_when_newer("v0.1.0-nightly.20261031.bbbb2222"));
+}
