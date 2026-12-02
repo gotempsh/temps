@@ -44,6 +44,7 @@
 use bollard::query_parameters::{CreateContainerOptionsBuilder, RemoveContainerOptions};
 use bollard::Docker;
 use std::collections::HashMap;
+use temps_docker_util::helper_limits::with_helper_memory_limit;
 use tracing::{debug, warn};
 
 /// Spec for a sidecar container. Engines pass this to [`SidecarGuard::start`].
@@ -124,7 +125,7 @@ impl SidecarGuard {
             chrono::Utc::now().timestamp().to_string(),
         );
 
-        let host_config = bollard::models::HostConfig {
+        let host_config = with_helper_memory_limit(bollard::models::HostConfig {
             auto_remove: Some(true),
             // -500 makes us less likely to be the OOM victim than other
             // workloads but still kills us before the OS reaper.
@@ -136,7 +137,7 @@ impl SidecarGuard {
                 Some(spec.binds.clone())
             },
             ..Default::default()
-        };
+        });
 
         let config = bollard::models::ContainerCreateBody {
             image: Some(spec.image.to_string()),

@@ -9,6 +9,10 @@
 //!   wait.
 //! - [`network`]: create a named bridge network, tolerating a concurrent
 //!   creator.
+//! - [`dump_script`]: the shell script that compresses a dump without losing
+//!   the dump's exit status.
+//! - [`helper_limits`]: bound the memory of the containers Temps runs its own
+//!   work in.
 //! - [`image_removal`]: remove images only when no container, running or
 //!   stopped, was created from them.
 //! - [`upload`]: stream a tar archive into a container, bounded by a stall
@@ -27,8 +31,10 @@
 //! default output limit: a caller that keeps unbounded output in memory says
 //! [`exec::OutputLimit::Unbounded`], so those callers can be found with grep.
 
+pub mod dump_script;
 pub mod error;
 pub mod exec;
+pub mod helper_limits;
 pub mod image_removal;
 pub mod image_user;
 pub mod network;
