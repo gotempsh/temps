@@ -96,7 +96,8 @@ with `sudo -n`.
 
 1. **Check the server, read-only.** OS and architecture, RAM, free disk, root
    or passwordless sudo, whether ports 80, 443 and 8081 are free, whether
-   Docker is installed, and what an earlier install left:
+   Docker is installed (and `docker compose version`), and what an earlier
+   install left:
    `systemctl is-active temps`; whether `/etc/systemd/system/temps.service`,
    `/etc/temps/temps.env` and `/root/.temps/data/encryption_key` exist (never
    read them); `/root/.temps/bin/temps --version`; a `temps-timescaledb`
@@ -117,7 +118,7 @@ with `sudo -n`.
    at is private (`10.*`, `172.16-31.*`, `192.168.*`, `100.64-127.*`).
 
    Then, in one message, report the check in a line, say what you will install
-   (Docker if missing, a TimescaleDB container, the Temps binary and a `temps`
+   (Docker or its Compose plugin if missing, a TimescaleDB container, the Temps binary and a `temps`
    service), and ask once: go ahead, with which address? Offer:
    - **`<server-ip-with-dashes>.sslip.io`**: nothing to set up.
    - **Their own domain**: they create two DNS A records pointing at the server
@@ -128,8 +129,34 @@ with `sudo -n`.
    and 443 must be open in the provider's firewall. On a private address say
    instead that Let's Encrypt cannot issue certificates for it, so the console
    and apps use plain `http://` and work only from that network.
-2. **Docker.** If it is missing, `apt-get install -y docker.io`, then
-   `systemctl enable --now docker`.
+2. **Docker and Compose.** Temps needs Docker with the Compose plugin v2.35.0
+   or newer. Use Docker's own packages: `docker.io` from the distribution comes
+   without Compose, and Debian has no Compose that is new enough.
+   - No Docker: download `https://get.docker.com` to a file on the server, run
+     `sh <file>` (it installs Compose too), then `systemctl enable --now docker`.
+   - Docker without Compose, or with an older one: keep their Docker, which may
+     be running other things, and add only the plugin from Docker's repository
+     (Debian and Ubuntu):
+
+     ```sh
+     set -e
+     . /etc/os-release
+     if ! apt-cache show docker-compose-plugin >/dev/null 2>&1; then
+       apt-get update
+       apt-get install -y ca-certificates curl
+       install -m 0755 -d /etc/apt/keyrings
+       curl -fsSL "https://download.docker.com/linux/$ID/gpg" -o /etc/apt/keyrings/docker.asc
+       chmod a+r /etc/apt/keyrings/docker.asc
+       echo "deb [signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/$ID $VERSION_CODENAME stable" > /etc/apt/sources.list.d/docker.list
+     fi
+     apt-get update
+     for p in docker-compose docker-compose-v2; do
+       if dpkg -s "$p" >/dev/null 2>&1; then apt-get remove -y "$p"; fi
+     done
+     apt-get install -y --no-install-recommends docker-compose-plugin
+     ```
+
+   Go on only when `docker compose version` shows v2.35.0 or newer.
 3. **Database.** Generate its password on the server inside one remote script,
    so it never appears in your output:
 
