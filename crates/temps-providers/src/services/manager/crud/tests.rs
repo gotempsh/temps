@@ -1801,11 +1801,13 @@ async fn test_invalid_service_type() {
 
 #[cfg(feature = "docker-tests")]
 #[tokio::test]
-async fn test_validate_parameters_fails_with_missing_required() {
+async fn test_validate_parameters_fails_with_an_invalid_value() {
     let (manager, _test_db) = setup_test_manager_or_skip!();
 
-    // Create a postgres service without required parameters
-    let params = HashMap::new(); // Empty parameters
+    // PostgreSQL needs no parameter (database and username default to
+    // `postgres`), so validation is exercised with a value it refuses: a
+    // username that is not a plain identifier.
+    let params = HashMap::from([("username".to_string(), serde_json::json!("app;drop"))]);
 
     let request = CreateExternalServiceRequest {
         name: "invalid-service".to_string(),
