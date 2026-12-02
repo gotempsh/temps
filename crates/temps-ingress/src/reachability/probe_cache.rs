@@ -28,7 +28,7 @@
 use super::forward_check::ForwardProbe;
 use super::gate_check::GateProbe;
 use super::http_check::PlainHttp;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
@@ -82,33 +82,65 @@ struct Inner<V> {
     refreshing: HashSet<ProbeKey>,
     /// Probes started so far: each probe's place in the order.
     started: u64,
-    /// Per environment, how often its answers were forgotten. An answer
-    /// asked before the last time is not kept: what answers may have
-    /// changed while it was asked.
-    generations: HashMap<i32, u64>,
+    /// The places of the probes still running.
+    in_flight: BTreeSet<u64>,
+    /// Per environment, the place in the order when its answers were last
+    /// forgotten. A probe started at or before it is not kept: what answers
+    /// may have changed while it was asked. Kept only while such a probe is
+    /// still running, so environments no longer probed leave nothing behind.
+    forgotten_at: HashMap<i32, u64>,
 }
 
 impl<V> Inner<V> {
-    fn generation(&self, environment_id: i32) -> u64 {
-        self.generations.get(&environment_id).copied().unwrap_or(0)
+    /// Start a probe: its place in the order.
+    fn start(&mut self) -> u64 {
+        self.started += 1;
+        self.in_flight.insert(self.started);
+        self.started
     }
 
-    /// Start a probe of `key`: its place in the order, and the generation of
-    /// its environment.
-    fn start(&mut self, key: &ProbeKey) -> Ticket {
-        self.started = self.started.wrapping_add(1);
-        Ticket {
-            started: self.started,
-            generation: self.generation(key.environment_id),
+    /// Whether a probe of `environment_id` started at `started` began before
+    /// its environment's answers were last forgotten.
+    fn outdated(&self, environment_id: i32, started: u64) -> bool {
+        self.forgotten_at
+            .get(&environment_id)
+            .is_some_and(|forgotten| started <= *forgotten)
+    }
+
+    /// A probe ended (answered, was cancelled or panicked): drop what only it
+    /// needed.
+    fn finish(&mut self, started: u64, refreshing: Option<&ProbeKey>) {
+        self.in_flight.remove(&started);
+        if let Some(key) = refreshing {
+            self.refreshing.remove(key);
+        }
+        self.prune_forgotten();
+    }
+
+    /// Keep a forget mark only while a probe started before it still runs.
+    fn prune_forgotten(&mut self) {
+        match self.in_flight.first().copied() {
+            Some(oldest) => self.forgotten_at.retain(|_, at| oldest <= *at),
+            None => self.forgotten_at.clear(),
         }
     }
 }
 
-/// What a probe was started with, to decide whether its answer is kept.
-#[derive(Clone, Copy)]
-struct Ticket {
+/// A running probe's place in the order. Dropping it, however the probe
+/// ends (answered, cancelled with its read, or panicked), releases the place
+/// and the key's background-refresh marker.
+struct InFlight<V> {
+    inner: Arc<Mutex<Inner<V>>>,
     started: u64,
-    generation: u64,
+    refreshing: Option<ProbeKey>,
+}
+
+impl<V> Drop for InFlight<V> {
+    fn drop(&mut self) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.finish(self.started, self.refreshing.as_ref());
+        }
+    }
 }
 
 /// The answers of one kind of probe (see the module documentation).
@@ -123,7 +155,8 @@ impl<V> Default for ProbeCache<V> {
                 entries: HashMap::new(),
                 refreshing: HashSet::new(),
                 started: 0,
-                generations: HashMap::new(),
+                in_flight: BTreeSet::new(),
+                forgotten_at: HashMap::new(),
             })),
         }
     }
@@ -150,11 +183,11 @@ where
                 _ => {}
             }
         }
-        let Some(ticket) = self.start(&key) else {
+        let Some(running) = self.start(None) else {
             return probe().await;
         };
         let value = probe().await;
-        self.store(key, value.clone(), ticket);
+        self.store(key, value.clone(), running.started);
         value
     }
 
@@ -165,8 +198,9 @@ where
             inner
                 .entries
                 .retain(|key, _| key.environment_id != environment_id);
-            let generation = inner.generations.entry(environment_id).or_insert(0);
-            *generation = generation.wrapping_add(1);
+            let now = inner.started;
+            inner.forgotten_at.insert(environment_id, now);
+            inner.prune_forgotten();
         }
     }
 
@@ -178,8 +212,13 @@ where
             .map(|entry| (entry.at.elapsed(), entry.value.clone()))
     }
 
-    fn start(&self, key: &ProbeKey) -> Option<Ticket> {
-        self.inner.lock().ok().map(|mut inner| inner.start(key))
+    fn start(&self, refreshing: Option<ProbeKey>) -> Option<InFlight<V>> {
+        let started = self.inner.lock().ok()?.start();
+        Some(InFlight {
+            inner: Arc::clone(&self.inner),
+            started,
+            refreshing,
+        })
     }
 
     /// Replace `key`'s answer in the background, unless that is under way.
@@ -188,39 +227,44 @@ where
         F: FnOnce() -> Fut + Send + 'static,
         Fut: Future<Output = V> + Send + 'static,
     {
-        let ticket = {
+        {
             let Ok(mut inner) = self.inner.lock() else {
                 return;
             };
             if !inner.refreshing.insert(key.clone()) {
                 return;
             }
-            inner.start(&key)
+        }
+        // The guard is the task's: it releases the marker however the task
+        // ends, a panicking probe included.
+        let Some(running) = self.start(Some(key.clone())) else {
+            if let Ok(mut inner) = self.inner.lock() {
+                inner.refreshing.remove(&key);
+            }
+            return;
         };
         let cache = Self {
             inner: Arc::clone(&self.inner),
         };
         tokio::spawn(async move {
             let value = probe().await;
-            cache.store(key.clone(), value, ticket);
-            if let Ok(mut inner) = cache.inner.lock() {
-                inner.refreshing.remove(&key);
-            }
+            cache.store(key, value, running.started);
+            drop(running);
         });
     }
 
     /// Keep `value` as `key`'s answer, unless its environment's answers were
     /// forgotten since the probe started, or a probe started later already
     /// stored one.
-    fn store(&self, key: ProbeKey, value: V, ticket: Ticket) {
+    fn store(&self, key: ProbeKey, value: V, started: u64) {
         let Ok(mut inner) = self.inner.lock() else {
             return;
         };
-        if inner.generation(key.environment_id) != ticket.generation {
+        if inner.outdated(key.environment_id, started) {
             return;
         }
         if let Some(existing) = inner.entries.get(&key) {
-            if existing.started > ticket.started {
+            if existing.started > started {
                 return;
             }
         } else if inner.entries.len() >= MAX_ENTRIES {
@@ -237,7 +281,7 @@ where
             key,
             Entry {
                 at: Instant::now(),
-                started: ticket.started,
+                started,
                 value,
             },
         );
@@ -592,6 +636,98 @@ mod tests {
             .get(key("a.test"), ProbeMode::Cached, || std::future::ready(3))
             .await;
         assert_eq!(answer, 3, "the refresh from before the run was dropped");
+    }
+
+    fn forget_marks(cache: &ProbeCache<u32>) -> usize {
+        cache
+            .inner
+            .lock()
+            .map(|i| i.forgotten_at.len())
+            .unwrap_or(0)
+    }
+
+    /// Forgetting environments nobody is probing leaves nothing behind, and
+    /// a mark kept for a running probe goes once that probe ends.
+    #[tokio::test(start_paused = true)]
+    async fn forget_marks_last_only_while_an_older_probe_runs() {
+        let cache = Arc::new(ProbeCache::<u32>::default());
+        for environment in 0..100 {
+            cache.forget_environment(environment);
+        }
+        assert_eq!(forget_marks(&cache), 0);
+
+        let slow = tokio::spawn({
+            let cache = Arc::clone(&cache);
+            async move {
+                cache
+                    .get(
+                        key("a.test"),
+                        ProbeMode::Fresh,
+                        answering_after(Duration::from_secs(5), 1),
+                    )
+                    .await
+            }
+        });
+        tokio::task::yield_now().await;
+        cache.forget_environment(ENV);
+        assert_eq!(forget_marks(&cache), 1, "the running probe still needs it");
+
+        slow.await.unwrap();
+        assert_eq!(forget_marks(&cache), 0);
+        assert_eq!(cache.len(), 0, "the probe began before the forget");
+    }
+
+    /// A read cancelled while its probe runs releases its place.
+    #[tokio::test(start_paused = true)]
+    async fn a_cancelled_read_releases_its_place() {
+        let cache = ProbeCache::<u32>::default();
+        let cancelled = tokio::time::timeout(
+            Duration::from_millis(1),
+            cache.get(
+                key("a.test"),
+                ProbeMode::Fresh,
+                answering_after(Duration::from_secs(5), 1),
+            ),
+        )
+        .await;
+        assert!(cancelled.is_err());
+        assert!(cache.inner.lock().unwrap().in_flight.is_empty());
+    }
+
+    async fn panicking() -> u32 {
+        panic!("probe failed")
+    }
+
+    /// A background probe that panics releases its key, so a later stale
+    /// read can refresh it again.
+    #[tokio::test(start_paused = true)]
+    async fn a_background_probe_that_panics_releases_its_key() {
+        let cache = ProbeCache::<u32>::default();
+        cache
+            .get(key("a.test"), ProbeMode::Cached, || std::future::ready(1))
+            .await;
+        tokio::time::advance(FRESH_FOR + Duration::from_secs(1)).await;
+        cache.get(key("a.test"), ProbeMode::Cached, panicking).await;
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        {
+            let inner = cache.inner.lock().unwrap();
+            assert!(inner.refreshing.is_empty(), "the marker was released");
+            assert!(inner.in_flight.is_empty());
+        }
+
+        cache
+            .get(key("a.test"), ProbeMode::Cached, || std::future::ready(2))
+            .await;
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert_eq!(
+            cache
+                .get(key("a.test"), ProbeMode::Cached, || std::future::ready(99))
+                .await,
+            2,
+            "a later stale read refreshed the key"
+        );
     }
 
     #[tokio::test(start_paused = true)]

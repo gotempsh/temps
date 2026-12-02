@@ -1003,10 +1003,17 @@ impl ReachabilityService {
         let managed = self.temps_managed(&hosts).await;
         let privates = self.private_facts(addresses).await;
         let key = self.deps.config.get_server_config().encryption_key.clone();
-        let mut verdicts = join_all(addresses.iter().map(|input| {
+        // ADR 065 D10 and ADR 070 D4 settings, read once: each address then
+        // runs all its checks in one future, so no address waits on
+        // another's DNS before its gate or plain-HTTP check.
+        let gates = self.signed_in_gates(&hosts).await;
+        let policies = self.http_policies(&hosts).await;
+        join_all(addresses.iter().map(|input| {
             let tunnel = tunnels.get(&input.address).cloned();
             let temps_managed_dns = managed.contains(&input.address);
             let private = privates.get(&input.address).cloned();
+            let gate = gates.get(&input.address).cloned();
+            let policy = policies.get(&input.address).copied();
             let key = key.clone();
             async move {
                 let resolution = if needs_lookup(&input.address, deployed, tunnel.as_ref()) {
@@ -1031,7 +1038,7 @@ impl ReachabilityService {
                 };
                 let verdict = address_reachability(&facts, directs, deployed, environment_name);
                 // DNS cannot tell for an address behind a CDN or proxy: ask it.
-                if super::forward_check::applies(&verdict, &facts.resolution) {
+                let mut verdict = if super::forward_check::applies(&verdict, &facts.resolution) {
                     let probe = self
                         .probes
                         .forward(environment_id, &verdict.address, &key, mode)
@@ -1039,46 +1046,31 @@ impl ReachabilityService {
                     super::forward_check::judged(verdict, probe)
                 } else {
                     verdict
-                }
-            }
-        }))
-        .await;
-        // ADR 065 D10: a signed-in address is reachable only when what
-        // answers there is its gate.
-        let gates = self.signed_in_gates(&hosts).await;
-        join_all(verdicts.iter_mut().map(|verdict| {
-            let gate = gates.get(&verdict.address).cloned();
-            let key = key.clone();
-            async move {
-                let Some((gate, team_domain)) = gate else {
-                    return;
                 };
-                if verdict.audience == Audience::SignedIn
-                    && verdict.state == super::model::ReachState::Reachable
-                {
-                    let probe = self
-                        .probes
-                        .gate(
-                            environment_id,
-                            &verdict.address,
-                            gate,
-                            team_domain,
-                            &key,
-                            mode,
-                        )
-                        .await;
-                    *verdict = super::gate_check::judged(verdict.clone(), probe);
+                // ADR 065 D10: a signed-in address is reachable only when
+                // what answers there is its gate. Before the plain-HTTP
+                // check, so a failed gate is what the address reports.
+                if let Some((gate, team_domain)) = gate {
+                    if verdict.audience == Audience::SignedIn
+                        && verdict.state == super::model::ReachState::Reachable
+                    {
+                        let probe = self
+                            .probes
+                            .gate(
+                                environment_id,
+                                &verdict.address,
+                                gate,
+                                team_domain,
+                                &key,
+                                mode,
+                            )
+                            .await;
+                        verdict = super::gate_check::judged(verdict, probe);
+                    }
                 }
-            }
-        }))
-        .await;
-        // ADR 070 D4: what a tunnel address answers on plain HTTP, against
-        // what the user chose for it.
-        let policies = self.http_policies(&hosts).await;
-        join_all(verdicts.iter_mut().map(|verdict| {
-            let policy = policies.get(&verdict.address).copied();
-            async move {
-                if super::http_check::applies(verdict) {
+                // ADR 070 D4: what a tunnel address answers on plain HTTP,
+                // against what the user chose for it.
+                if super::http_check::applies(&verdict) {
                     let probe = if super::http_check::wants_probe(policy) {
                         Some(
                             self.probes
@@ -1088,12 +1080,12 @@ impl ReachabilityService {
                     } else {
                         None
                     };
-                    *verdict = super::http_check::judged(verdict.clone(), policy, probe);
+                    verdict = super::http_check::judged(verdict, policy, probe);
                 }
+                verdict
             }
         }))
-        .await;
-        verdicts
+        .await
     }
 
     /// The recorded HTTPS-only choice of each of `hosts` that has one
