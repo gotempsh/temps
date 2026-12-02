@@ -285,11 +285,6 @@ impl From<SandboxError> for Problem {
                     .with_title("Sandbox Runtime Credentials Failed")
                     .with_detail(error.to_string())
             }
-            SandboxError::DataNetworkServiceUnresolved { .. } => {
-                problemdetails::new(StatusCode::BAD_GATEWAY)
-                    .with_title("Sandbox Data Network Service Unresolved")
-                    .with_detail(error.to_string())
-            }
             SandboxError::ServiceNotFound { .. } => problemdetails::new(StatusCode::NOT_FOUND)
                 .with_title("Service Not Found")
                 .with_detail(error.to_string()),

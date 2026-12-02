@@ -10,6 +10,7 @@ use sea_orm::{DatabaseBackend, MockDatabase};
 use std::sync::Mutex;
 use temps_agent_core::error::AgentError;
 use temps_core::{SandboxRuntimeCredentialsError, SandboxScope};
+use temps_entities::{external_services, service_members};
 use temps_sandbox_providers::{
     KillSignal, SandboxBackend, SandboxCreateConfig, SandboxExecResult, SandboxHandle,
     SandboxProvider,
@@ -19,11 +20,15 @@ const SANDBOX: &str = "sbx_deadbeef01234567";
 const PROJECT: i32 = 42;
 const S3_SERVICE: i32 = 11;
 const POSTGRES_SERVICE: i32 = 12;
-/// A service no engine covers: a MinIO-backed S3 service, a `kv`, a service
-/// on another node.
+/// A service no engine covers and nothing stored names: a `kv`, a MinIO-backed
+/// S3 service without a stored container name.
 const UNCOVERED_SERVICE: i32 = 13;
 const DELETED_SERVICE: i32 = 14;
 const BROKEN_SERVICE: i32 = 15;
+/// A legacy MinIO service with its container name stored.
+const MINIO_SERVICE: i32 = 16;
+/// A service on another node.
+const REMOTE_SERVICE: i32 = 17;
 
 /// Answers as `ExternalServiceManager` does for the services above, naming
 /// containers the way each engine does. The values are placeholders, never
@@ -47,7 +52,10 @@ impl temps_core::SandboxRuntimeCredentialsProvider for FakeCredentials {
     ) -> Result<Vec<String>, SandboxRuntimeCredentialsError> {
         match service_id {
             S3_SERVICE => Ok(vec!["rustfs-files".to_string()]),
-            POSTGRES_SERVICE => Ok(vec!["postgres-main".to_string()]),
+            POSTGRES_SERVICE => Err(SandboxRuntimeCredentialsError::Provider {
+                service_id,
+                reason: "a service named from storage must not be asked".to_string(),
+            }),
             UNCOVERED_SERVICE => Ok(Vec::new()),
             BROKEN_SERVICE => Err(SandboxRuntimeCredentialsError::Provider {
                 service_id,
@@ -224,6 +232,47 @@ fn link(id: i32, project_id: i32, service_id: i32) -> project_services::Model {
     }
 }
 
+fn service(id: i32, name: &str, service_type: &str) -> external_services::Model {
+    let now = Utc::now();
+    external_services::Model {
+        id,
+        name: name.to_string(),
+        service_type: service_type.to_string(),
+        version: None,
+        status: "running".to_string(),
+        created_at: now,
+        updated_at: now,
+        slug: None,
+        config: None,
+        node_id: None,
+        topology: "standalone".to_string(),
+        error_message: None,
+        health_status: None,
+        last_health_check_at: None,
+        last_health_error: None,
+        consecutive_health_failures: 0,
+        health_metadata: None,
+        metrics_enabled: false,
+        default_backup_provisioned: false,
+        container_name: None,
+        created_by_user_id: None,
+        continuous_archive_s3_source_id: None,
+        continuous_archive_pinned_at: None,
+        workload_mode: Default::default(),
+        log_ingest_lines_per_sec: None,
+        log_ingest_kib_per_sec: None,
+        healthcheck_interval_secs: None,
+        healthcheck_start_interval_secs: None,
+        healthcheck_start_period_secs: None,
+        healthcheck_timeout_secs: None,
+        healthcheck_retries: None,
+    }
+}
+
+fn s3_service() -> external_services::Model {
+    service(S3_SERVICE, "files", "s3")
+}
+
 fn sandbox_row() -> sandboxes::Model {
     let now = Utc::now();
     sandboxes::Model {
@@ -287,16 +336,29 @@ fn production(project_id: i32) -> environments::Model {
 
 #[tokio::test]
 async fn a_project_s3_service_puts_its_storage_container_on_the_data_network() {
+    let mut minio = service(MINIO_SERVICE, "legacy", "minio");
+    minio.container_name = Some("minio-legacy".to_string());
+    let mut remote = service(REMOTE_SERVICE, "far", "postgres");
+    remote.node_id = Some(3);
     let db = Arc::new(
         MockDatabase::new(DatabaseBackend::Postgres)
             .append_query_results([vec![
                 link(1, PROJECT, S3_SERVICE),
                 link(2, PROJECT, POSTGRES_SERVICE),
                 link(3, PROJECT, UNCOVERED_SERVICE),
-                link(4, PROJECT, DELETED_SERVICE),
+                link(4, PROJECT, MINIO_SERVICE),
+                link(5, PROJECT, REMOTE_SERVICE),
                 // The same service linked through a second project.
-                link(5, PROJECT + 1, S3_SERVICE),
+                link(6, PROJECT + 1, S3_SERVICE),
             ]])
+            .append_query_results([vec![
+                s3_service(),
+                service(POSTGRES_SERVICE, "main", "postgres"),
+                service(UNCOVERED_SERVICE, "cache", "kv"),
+                minio,
+                remote,
+            ]])
+            .append_query_results([Vec::<service_members::Model>::new()])
             .into_connection(),
     );
     let (service, _) = service_with(db);
@@ -308,42 +370,42 @@ async fn a_project_s3_service_puts_its_storage_container_on_the_data_network() {
 
     assert_eq!(
         containers,
-        vec!["postgres-main".to_string(), "rustfs-files".to_string()],
-        "the S3 service's storage container joins next to the database; a service no \
-         engine covers and one deleted since contribute nothing"
+        vec![
+            "minio-legacy".to_string(),
+            "postgres-main".to_string(),
+            "rustfs-files".to_string(),
+        ],
+        "the S3 service's storage container joins next to the database, which is named \
+         from storage without asking its engine; a legacy MinIO container stays; a type \
+         nothing names and a service on another node contribute nothing"
     );
 }
 
 #[tokio::test]
-async fn a_service_whose_containers_cannot_be_resolved_fails_closed_naming_it() {
+async fn a_service_whose_containers_cannot_be_resolved_is_left_off_without_failing() {
     let db = Arc::new(
         MockDatabase::new(DatabaseBackend::Postgres)
             .append_query_results([vec![
                 link(1, PROJECT, S3_SERVICE),
                 link(2, PROJECT, BROKEN_SERVICE),
+                link(3, PROJECT, DELETED_SERVICE),
             ]])
+            .append_query_results([vec![
+                s3_service(),
+                service(BROKEN_SERVICE, "broken", "s3"),
+                service(DELETED_SERVICE, "gone", "s3"),
+            ]])
+            .append_query_results([Vec::<service_members::Model>::new()])
             .into_connection(),
     );
     let (service, _) = service_with(db);
 
-    let error = service
-        .application_data_service_count(&[PROJECT])
+    let containers = service
+        .application_data_service_containers(&[PROJECT])
         .await
-        .expect_err("an unresolved service must not be silently left off");
+        .expect("one unresolvable service must not fail, and so quarantine, the workspace");
 
-    match &error {
-        SandboxError::DataNetworkServiceUnresolved {
-            project_ids,
-            service_id,
-            reason,
-        } => {
-            assert_eq!(project_ids, &vec![PROJECT]);
-            assert_eq!(*service_id, BROKEN_SERVICE);
-            assert!(reason.contains("decrypted"), "{reason}");
-        }
-        other => panic!("expected DataNetworkServiceUnresolved, got {other:?}"),
-    }
-    assert!(error.to_string().contains("service 15"), "{error}");
+    assert_eq!(containers, vec!["rustfs-files".to_string()]);
 }
 
 #[tokio::test]
@@ -358,6 +420,8 @@ async fn runtime_environment_joins_the_s3_container_and_lets_clients_bypass_the_
             .append_query_results([vec![row]])
             // The project's topology for the data network.
             .append_query_results([vec![link(1, PROJECT, S3_SERVICE)]])
+            .append_query_results([vec![s3_service()]])
+            .append_query_results([Vec::<service_members::Model>::new()])
             .append_query_results([vec![production(PROJECT)]])
             // The same links for issuing the variables.
             .append_query_results([vec![link(1, PROJECT, S3_SERVICE)]])
@@ -477,4 +541,12 @@ async fn scoped_variables_of_an_s3_linked_sandbox_let_clients_bypass_the_proxy()
     let expected = format!("{SANDBOX_NO_PROXY},rustfs-files");
     assert_eq!(runtime.variables.get("NO_PROXY"), Some(&expected));
     assert_eq!(runtime.variables.get("no_proxy"), Some(&expected));
+}
+
+#[test]
+fn no_proxy_keeps_a_standalone_wildcard_as_the_whole_value() {
+    let mut variables = HashMap::from([("no_proxy".to_string(), "*".to_string())]);
+    bypass_proxy_for_data_services(&mut variables, &["rustfs-files".to_string()]);
+    assert_eq!(variables.get("NO_PROXY").map(String::as_str), Some("*"));
+    assert_eq!(variables.get("no_proxy").map(String::as_str), Some("*"));
 }

@@ -72,8 +72,7 @@ pub(super) fn application_workspace_failure_detail(
         SandboxError::RuntimeEnvironmentNotFound { .. } => {
             "A linked project has no active environment, so Temps could not prepare workspace services. Activate the environment, then try again."
         }
-        SandboxError::RuntimeCredentialsFailed { .. }
-        | SandboxError::DataNetworkServiceUnresolved { .. } => {
+        SandboxError::RuntimeCredentialsFailed { .. } => {
             "Temps could not prepare credentials for a linked workspace service. Check the service configuration, then try again."
         }
         SandboxError::RuntimeVariableConflict { .. } => {
@@ -106,7 +105,6 @@ pub(super) fn application_workspace_failure_problem(
             | SandboxError::RuntimeVariableConflict { .. }
             | SandboxError::RuntimeEnvironmentNotFound { .. }
             | SandboxError::RuntimeCredentialsFailed { .. }
-            | SandboxError::DataNetworkServiceUnresolved { .. }
             | SandboxError::Validation { .. }
     ) {
         Problem::from(error).status_code
