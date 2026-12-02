@@ -67,12 +67,15 @@ test('the warning opens a guide with the detected version and copyable update an
   ).toBeGreaterThan(command.indexOf('https://download.docker.com/linux/$ID'))
   // The lists are refreshed before the check, and a Docker source that is
   // already there is never added twice: two keys for one repository break apt.
+  // apt says which sources are active: files can be backups or disabled.
   const check = command.indexOf('apt-cache madison docker-compose-plugin')
   expect(check).toBeGreaterThan(command.indexOf('apt-get update'))
   expect(command.indexOf('download[.]docker[.]com')).toBeGreaterThan(check)
   expect(
     command.indexOf('> /etc/apt/sources.list.d/docker.list')
   ).toBeGreaterThan(command.indexOf('download[.]docker[.]com'))
+  expect(command).toContain('apt-get update --print-uris | grep -q')
+  expect(command).not.toContain('grep -r')
   // The old package goes in the transaction that installs the plugin, so a
   // failed download leaves it in place.
   expect(command).not.toContain('apt-get remove')
