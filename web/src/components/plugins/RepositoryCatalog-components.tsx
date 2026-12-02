@@ -24,7 +24,7 @@ import {
   filterRepositoryCatalog,
 } from './RepositoryCatalog-shared'
 import { pluginImageCommand } from '@/lib/plugin-image'
-import type { PluginImageChoice } from './PluginImageForm'
+import type { PluginImageChoice } from '@/lib/add-plugin-navigation'
 
 /**
  * Plugins their authors list. A plugin runs as a Temps service: a listing

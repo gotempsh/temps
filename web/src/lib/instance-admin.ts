@@ -26,6 +26,28 @@ export function canDeleteProjects(role: string | null | undefined): boolean {
   return role === 'admin'
 }
 
+/** Roles that hold `api_keys:create` (the same file). */
+const KEY_CREATOR_ROLES: ReadonlySet<string> = new Set([
+  'admin',
+  'platform_admin',
+  'user',
+])
+
+/** Whether a role may create API keys, which signing in a CLI also does. */
+export function canCreateApiKeys(role: string | null | undefined): boolean {
+  return typeof role === 'string' && KEY_CREATOR_ROLES.has(role)
+}
+
+/**
+ * Whether a role may create a key that changes projects: a key never has a
+ * permission its creator lacks, and `platform_admin` only reads projects.
+ */
+export function canGrantProjectWrites(
+  role: string | null | undefined
+): boolean {
+  return role === 'admin' || role === 'user'
+}
+
 /** Whether a signed-in user's effective role administers the instance. */
 export function isInstanceAdmin(role: string | null | undefined): boolean {
   return typeof role === 'string' && INSTANCE_ADMIN_ROLES.has(role)

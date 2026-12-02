@@ -16,20 +16,11 @@ import { ServiceIcon } from '@/components/project/ServiceIcon'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group'
 import { Skeleton } from '@/components/ui/skeleton'
 import { useDebounce } from '@/hooks/useDebounce'
-import { SegmentedControl } from '@/components/ui/segmented-control'
-import { useAddPluginFromImage, useAddServicePlugin } from '@/hooks/usePlugins'
+import type { useAddServicePlugin } from '@/hooks/usePlugins'
 import {
   addServiceFailure,
   pluginTierSummary,
@@ -39,15 +30,14 @@ import {
   servicePluginsNeedingAttention,
 } from '@/lib/plugin-services'
 import { zodResolver } from '@hookform/resolvers/zod'
-import { Status } from '@temps-sdk/ds'
+import { SettingsGroup, Status } from '@temps-sdk/ds'
 import { useQuery } from '@tanstack/react-query'
-import { AlertCircle, Info, Loader2 } from 'lucide-react'
-import { useEffect, useId, useState } from 'react'
+import { AlertCircle, Loader2 } from 'lucide-react'
+import { useEffect, useId } from 'react'
 import { Controller, useForm, useWatch } from 'react-hook-form'
 import { Link } from 'react-router'
 import { toast } from 'sonner'
 import { z } from 'zod'
-import { PluginImageForm, type PluginImageChoice } from './PluginImageForm'
 
 /** How many services the picker lists at once; search narrows the rest. */
 const SERVICE_CHOICES = 8
@@ -287,115 +277,17 @@ const schema = z.object({
 
 type Values = z.infer<typeof schema>
 
-/** Where the plugin that is added comes from. */
-type PluginSource = 'image' | 'service'
-
-const PLUGIN_SOURCES = [
-  { value: 'image', label: 'From an image' },
-  { value: 'service', label: 'From a service' },
-] as const
-
-/**
- * Add a plugin: from its image, which creates the service, deploys the image
- * and adds it in one go, or from a service that is already deployed. Always
- * reachable: on a server that cannot run plugins as services it says what a
- * plugin service is and what is missing instead of hiding the action.
- */
-export function AddServicePluginDialog({
-  open,
-  onOpenChange,
-  services,
-  image,
-  onSensitiveError,
-  onAdded,
-}: {
-  open: boolean
-  onOpenChange: (open: boolean) => void
-  services: PluginServicesResponse | undefined
-  /** An image to start with, for example the one a catalogue listing offers. */
-  image?: PluginImageChoice
-  onSensitiveError: (error: unknown, retry: () => void) => boolean
-  /** The plugin that was just added, so what it asks for can be shown. */
-  onAdded?: (name: string) => void
-}) {
-  const configured = services?.configured !== false
-  const add = useAddServicePlugin()
-  const fromImage = useAddPluginFromImage()
-  const [source, setSource] = useState<PluginSource>('image')
-  const busy = add.isPending || fromImage.isPending
-  // Closing goes back to the image, so the dialog always opens on it.
-  const change = (next: boolean) => {
-    if (busy) return
-    if (!next) setSource('image')
-    onOpenChange(next)
-  }
-  const close = () => change(false)
-  const added = (name: string) => onAdded?.(name)
-  return (
-    <Dialog open={open} onOpenChange={change}>
-      <DialogContent>
-        <DialogHeader>
-          <DialogTitle>Add a plugin</DialogTitle>
-          <DialogDescription>
-            A plugin is an ordinary service built with the Temps plugin SDK. It
-            starts with no permissions.
-          </DialogDescription>
-        </DialogHeader>
-        <fieldset disabled={busy} className="min-w-0">
-          <SegmentedControl
-            label="Where the plugin comes from"
-            value={source}
-            onValueChange={setSource}
-            options={PLUGIN_SOURCES}
-          />
-        </fieldset>
-        {!configured && (
-          <Alert>
-            <Info className="size-4" />
-            <AlertTitle>This server cannot run plugins as services</AlertTitle>
-            <AlertDescription className="break-words">
-              {services?.reason ??
-                'This Temps process deploys no services, so it has none to run a plugin as.'}
-            </AlertDescription>
-          </Alert>
-        )}
-        {/* Both stay mounted, so switching keeps what was entered. */}
-        <div hidden={source !== 'image'}>
-          <PluginImageForm
-            open={open}
-            configured={configured}
-            initial={image}
-            flow={fromImage}
-            onSensitiveError={onSensitiveError}
-            onAdded={added}
-            onCancel={close}
-          />
-        </div>
-        <div hidden={source !== 'service'}>
-          <DeployedServiceForm
-            open={open}
-            configured={configured}
-            add={add}
-            onSensitiveError={onSensitiveError}
-            onAdded={added}
-            onCancel={close}
-          />
-        </div>
-      </DialogContent>
-    </Dialog>
-  )
-}
-
 /** Make a service that is already deployed a plugin. */
-function DeployedServiceForm({
-  open,
+export function DeployedServiceForm({
+  active,
   configured,
   add,
   onSensitiveError,
   onAdded,
   onCancel,
 }: {
-  open: boolean
+  /** Whether the form is shown: its services are not asked for before. */
+  active: boolean
   configured: boolean
   add: ReturnType<typeof useAddServicePlugin>
   onSensitiveError: (error: unknown, retry: () => void) => boolean
@@ -416,20 +308,14 @@ function DeployedServiceForm({
         ...(term === '' ? {} : { search: term }),
       },
     }),
-    enabled: open && configured,
+    enabled: active && configured,
   })
   const projectId = useWatch({ control: form.control, name: 'projectId' })
   const environments = useQuery({
     ...getEnvironmentsOptions({ path: { project_id: projectId } }),
-    enabled: open && configured && projectId > 0,
+    enabled: active && configured && projectId > 0,
   })
-  const { reset, setValue } = form
-  const resetAdd = add.reset
-  useEffect(() => {
-    if (!open) return
-    reset({ search: '', projectId: 0, environmentId: 0 })
-    resetAdd()
-  }, [open, reset, resetAdd])
+  const { setValue } = form
   // A service with one environment needs no second choice.
   const onlyEnvironment =
     environments.data?.length === 1 ? environments.data[0].id : undefined
@@ -447,7 +333,6 @@ function DeployedServiceForm({
       toast.success(
         `${added.display_name ?? added.name} is now a plugin. It can use Temps only as far as you allow.`
       )
-      onCancel()
       onAdded(added.name)
     } catch (error) {
       // Any other failure is shown by the app-wide mutation error handler
@@ -457,63 +342,70 @@ function DeployedServiceForm({
   }
   const errors = form.formState.errors
   return (
-    <form className="space-y-4" onSubmit={form.handleSubmit(submit)}>
-      <fieldset disabled={!configured || add.isPending} className="space-y-4">
-        <Controller
-          control={form.control}
-          name="projectId"
-          render={({ field }) => (
-            <ServiceChoice
-              search={search}
-              onSearch={(value) => setValue('search', value)}
-              loading={projects.isPending && configured}
-              failed={projects.isError}
-              services={projects.data?.projects ?? []}
-              total={projects.data?.total ?? 0}
-              value={field.value}
-              onChange={(id) => {
-                field.onChange(id)
-                setValue('environmentId', 0)
-              }}
-              error={errors.projectId?.message}
-            />
-          )}
-        />
-        <Controller
-          control={form.control}
-          name="environmentId"
-          render={({ field }) => (
-            <EnvironmentChoice
-              chosen={projectId > 0}
-              loading={environments.isPending}
-              failed={environments.isError}
-              environments={environments.data ?? []}
-              value={field.value}
-              onChange={field.onChange}
-              error={errors.environmentId?.message}
-            />
-          )}
-        />
-      </fieldset>
-      {add.isError && (
-        <p role="alert" className="text-sm text-destructive break-words">
-          {addServiceFailure(add.error)}
-        </p>
-      )}
-      <DialogFooter>
-        <Button
-          type="button"
-          variant="outline"
-          disabled={add.isPending}
-          onClick={onCancel}
+    <form className="space-y-8" onSubmit={form.handleSubmit(submit)}>
+      <SettingsGroup title="Plugin">
+        <fieldset
+          disabled={!configured || add.isPending}
+          className="min-w-0 space-y-4"
         >
-          Cancel
-        </Button>
-        <Button type="submit" disabled={!configured || add.isPending}>
-          {add.isPending && <Loader2 className="mr-2 size-4 animate-spin" />}
-          {add.isPending ? 'Connecting…' : 'Add plugin'}
-        </Button>
-      </DialogFooter>
+          <Controller
+            control={form.control}
+            name="projectId"
+            render={({ field }) => (
+              <ServiceChoice
+                search={search}
+                onSearch={(value) => setValue('search', value)}
+                loading={projects.isPending && configured}
+                failed={projects.isError}
+                services={projects.data?.projects ?? []}
+                total={projects.data?.total ?? 0}
+                value={field.value}
+                onChange={(id) => {
+                  field.onChange(id)
+                  setValue('environmentId', 0)
+                }}
+                error={errors.projectId?.message}
+              />
+            )}
+          />
+          <Controller
+            control={form.control}
+            name="environmentId"
+            render={({ field }) => (
+              <EnvironmentChoice
+                chosen={projectId > 0}
+                loading={environments.isPending}
+                failed={environments.isError}
+                environments={environments.data ?? []}
+                value={field.value}
+                onChange={field.onChange}
+                error={errors.environmentId?.message}
+              />
+            )}
+          />
+        </fieldset>
+      </SettingsGroup>
+      <div className="flex min-w-0 flex-col gap-4 border-t pt-6">
+        {add.isError && (
+          <p role="alert" className="text-sm text-destructive break-words">
+            {addServiceFailure(add.error)}
+          </p>
+        )}
+        <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
+          <Button
+            type="button"
+            variant="outline"
+            disabled={add.isPending}
+            onClick={onCancel}
+          >
+            Cancel
+          </Button>
+          <Button type="submit" disabled={!configured || add.isPending}>
+            {add.isPending && <Loader2 className="mr-2 size-4 animate-spin" />}
+            {add.isPending ? 'Connecting…' : 'Add plugin'}
+          </Button>
+        </div>
+      </div>
     </form>
   )
 }
@@ -559,7 +451,7 @@ export function ServiceChoice({
         </div>
       ) : failed ? (
         <p role="alert" className="text-sm text-destructive">
-          Services could not be loaded. Close this dialog and try again.
+          Services could not be loaded. Reload the page and try again.
         </p>
       ) : services.length === 0 ? (
         <p className="text-sm text-muted-foreground">

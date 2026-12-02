@@ -12,6 +12,7 @@ import { join } from 'node:path'
 // (title-only and title+detail). Failures must be reported in one place.
 const SOURCES = [
   'ServicePlugins.tsx',
+  'PluginImageForm.tsx',
   'PluginPermissionsDialog.tsx',
   '../../pages/settings/PluginsPage.tsx',
 ]
