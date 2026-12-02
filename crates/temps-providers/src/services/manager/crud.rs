@@ -1192,17 +1192,12 @@ impl ExternalServiceManager {
         let mut revoked = Vec::new();
         for link in &linked_projects {
             if let Err(error) = self.revoke_managed_s3_credentials(&service, link).await {
-                let already = if revoked.is_empty() {
-                    "no project's credentials were revoked".to_string()
-                } else {
-                    format!(
-                        "the credentials of projects {revoked:?} were already revoked and come back on their next deployment"
-                    )
-                };
                 return Err(ExternalServiceError::InternalError {
-                    reason: format!(
-                        "Could not revoke the storage credentials of project {} on service {}, so the service and its links were not deleted ({already}); make sure the service is running and reachable, then delete again: {}",
-                        link.project_id, service_id, error
+                    reason: partial_revocation_reason(
+                        service_id,
+                        link.project_id,
+                        &revoked,
+                        &error,
                     ),
                 });
             }
@@ -1713,6 +1708,28 @@ fn same_parameter_value(stored: &serde_json::Value, sent: &serde_json::Value) ->
         }
     }
     stored == sent || scalar_text(stored).is_some_and(|text| Some(text) == scalar_text(sent))
+}
+
+/// Why a service delete stopped while revoking the storage credentials of
+/// `failed_project`. Credentials are revoked one environment at a time, so
+/// the failed project may have lost some of its environments' credentials
+/// already, and every project in `revoked` lost all of them. Each comes back
+/// when that project's environments next resolve their runtime variables.
+fn partial_revocation_reason(
+    service_id: i32,
+    failed_project: i32,
+    revoked: &[i32],
+    error: &ExternalServiceError,
+) -> String {
+    let mut affected = format!(
+        "project {failed_project} may already have lost the credentials of some of its environments"
+    );
+    if !revoked.is_empty() {
+        affected.push_str(&format!(", and projects {revoked:?} lost all of theirs"));
+    }
+    format!(
+        "Could not revoke the storage credentials of project {failed_project} on service {service_id}, so the service and its links were not deleted. {affected}; revoked credentials come back on a project's next deployment. Make sure the service is running and reachable, then delete again: {error}"
+    )
 }
 
 #[cfg(test)]

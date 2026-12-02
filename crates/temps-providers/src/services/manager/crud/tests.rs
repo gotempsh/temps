@@ -2731,6 +2731,36 @@ async fn delete_service_and_links_removes_the_link_the_row_and_the_container() {
     result.expect("delete with links");
 }
 
+/// Revocation runs one environment at a time, so a failure on a project's
+/// second environment leaves its first one revoked: the error never says
+/// nothing was revoked, names the project that failed part-way and every
+/// project revoked before it, and says how their credentials come back.
+#[test]
+fn a_delete_stopped_mid_revocation_names_every_project_it_touched() {
+    let error = ExternalServiceError::InternalError {
+        reason: "storage engine unreachable".to_string(),
+    };
+
+    let first = super::partial_revocation_reason(9, 4, &[], &error);
+    assert!(!first.contains("no project"), "{first}");
+    assert!(
+        first.contains(
+            "project 4 may already have lost the credentials of some of its environments"
+        ),
+        "{first}"
+    );
+    assert!(first.contains("next deployment"), "{first}");
+    assert!(first.contains("storage engine unreachable"), "{first}");
+    assert!(first.contains("service 9"), "{first}");
+
+    let later = super::partial_revocation_reason(9, 6, &[4, 5], &error);
+    assert!(later.contains("project 6 may already have lost"), "{later}");
+    assert!(
+        later.contains("projects [4, 5] lost all of theirs"),
+        "{later}"
+    );
+}
+
 /// A delete a restore still needs is refused before any linked project's
 /// storage credentials are revoked, so a refused delete takes no project's
 /// access; the check is repeated under the row lock for a restore that
