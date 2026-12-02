@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { getPluginAiTools, putPluginAiTools } from '@/api/client/sdk.gen'
+import { putPluginAiTools } from '@/api/client/sdk.gen'
 import { useEffect, useState } from 'react'
 import { useForm, useWatch } from 'react-hook-form'
 import { z } from 'zod'
@@ -22,6 +22,7 @@ import {
 } from '@/components/ui/dialog'
 import { Bot } from 'lucide-react'
 import { toast } from 'sonner'
+import { pluginAiToolsOptions } from '@/hooks/usePluginAiTools'
 import { useIsInstanceAdmin } from '@/hooks/useIsInstanceAdmin'
 import { useSensitiveActionVerification } from '@/hooks/useSensitiveActionVerification'
 import { cn } from '@/lib/utils'
@@ -55,12 +56,12 @@ function accessSummary(
     ? {
         tone: 'ok',
         label: 'On',
-        title: `AI chat can use ${tools} of this plugin`,
+        title: `AI chat and connected agents can use ${tools} of this plugin`,
       }
     : {
         tone: 'idle',
         label: 'Off',
-        title: `AI chat cannot use the ${tools} of this plugin`,
+        title: `AI chat and connected agents cannot use the ${tools} of this plugin`,
       }
 }
 
@@ -73,6 +74,7 @@ export function PluginAiTools({
   name,
   openForLink = null,
   historyStep = null,
+  onConnect,
   className,
 }: {
   name: string
@@ -92,6 +94,8 @@ export function PluginAiTools({
    * dialog is open.
    */
   historyStep?: string | null
+  /** Opens the prompt that connects an agent to these tools. */
+  onConnect?: () => void
   className?: string
 }) {
   const isAdmin = useIsInstanceAdmin()
@@ -113,16 +117,10 @@ export function PluginAiTools({
       setOpen(null)
   }
   const client = useQueryClient()
-  const queryKey = ['plugin-ai-tools', name]
+  const { queryKey } = pluginAiToolsOptions(name)
   const { handleSensitiveActionError, verificationDialog } =
     useSensitiveActionVerification()
-  const tools = useQuery({
-    queryKey,
-    queryFn: async () =>
-      (await getPluginAiTools({ path: { name }, throwOnError: true })).data,
-    retry: false,
-    enabled: isAdmin,
-  })
+  const tools = useQuery({ ...pluginAiToolsOptions(name), enabled: isAdmin })
   const form = useForm({
     defaultValues: { enabled: false, actor_id: '', installation_revision: '' },
     resolver: zodResolver(consentSchema),
@@ -211,7 +209,8 @@ export function PluginAiTools({
           <DialogHeader>
             <DialogTitle>Plugin AI access</DialogTitle>
             <DialogDescription>
-              Choose whether AI chat can use the tools declared by this plugin.
+              Choose whether AI chat and coding agents connected over MCP can
+              use the tools declared by this plugin.
             </DialogDescription>
           </DialogHeader>
           {tools.isPending ? (
@@ -245,13 +244,13 @@ export function PluginAiTools({
                 />
                 <div className="space-y-1">
                   <Label htmlFor={`plugin-ai-${name}`}>
-                    Allow AI chat to use these tools
+                    Allow AI to use these tools
                   </Label>
                   <p className="text-sm text-muted-foreground">
-                    AI chat reads plugin data as the signed-in user. Write tools
-                    use the existing approval flow. Plugin permissions still
-                    apply. Updating the plugin turns access off until you allow
-                    it again.
+                    AI chat reads plugin data as the signed-in user, a connected
+                    agent as its API key’s user. Write tools use the existing
+                    approval flow. Plugin permissions still apply. Updating the
+                    plugin turns access off until you allow it again.
                   </p>
                   {!tools.data.enabled && (
                     <p className="text-sm text-muted-foreground">
@@ -315,6 +314,26 @@ export function PluginAiTools({
                   </ul>
                 )}
               </div>
+              {toolCount > 0 && (
+                <div className="flex flex-col gap-2 text-sm sm:flex-row sm:items-center sm:justify-between">
+                  <p className="text-muted-foreground">
+                    Claude Code, Codex and other agents use these tools over
+                    MCP.
+                  </p>
+                  {onConnect && (
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={() => {
+                        setOpen(null)
+                        onConnect()
+                      }}
+                    >
+                      Connect agent
+                    </Button>
+                  )}
+                </div>
+              )}
             </div>
           ) : null}
           <SaveRow

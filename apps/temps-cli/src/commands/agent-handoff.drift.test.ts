@@ -10,8 +10,8 @@
  *
  * This test parses every command the builder can emit against the commands
  * and flags registered in `createProgram()`. It lives with the CLI because
- * it needs the CLI's definitions; the builder has no imports, so it loads
- * here as it is.
+ * it needs the CLI's definitions; the builders import only each other, so they
+ * load here as they are.
  */
 
 import { describe, expect, test } from 'bun:test'
@@ -24,6 +24,8 @@ import {
   type HandoffCommand,
   type HandoffSubject,
 } from '../../../../web/src/lib/agent-handoff.ts'
+import { MCP_ADD_CLIENTS, planMcpConnect } from '../../../../web/src/lib/agent-mcp-connect.ts'
+import { CLIENT_ADAPTERS } from './mcp/clients/index.js'
 
 interface ResolvedCommand {
   /** `sandbox fs read` */
@@ -205,6 +207,31 @@ describe('the commands are the ones the prompt describes', () => {
         expect(command.flags.includes('--json'), command.path).toBe(!textOnly.has(command.path))
       }
     }
+  })
+})
+
+describe('the prompt that connects an agent over MCP', () => {
+  for (const access of ['read', 'write'] as const) {
+    test(`${access}: every command exists in this CLI`, () => {
+      const plan = planMcpConnect({ origin: ORIGIN, cliVersion: '0.0.0', access })
+      const at = (command: HandoffCommand) => resolveAgainstCli(program, command.args)
+      expect(at(plan.status)).toEqual({ path: 'mcp status', flags: ['--url'], positionals: 0 })
+      expect(at(plan.remove)).toEqual({ path: 'mcp remove', flags: [], positionals: 1 })
+      expect(at(plan.add)).toEqual({
+        path: 'mcp add',
+        flags: access === 'write' ? ['--url', '--write', '--yes'] : ['--url', '--yes'],
+        positionals: 1,
+      })
+      expect(at(plan.createKey)).toEqual({
+        path: 'apikeys create',
+        flags: ['--name', '--role', '--permissions', '--expires-in', '--yes'],
+        positionals: 0,
+      })
+    })
+  }
+
+  test('names exactly the clients this CLI configures', () => {
+    expect<string[]>([...MCP_ADD_CLIENTS].sort()).toEqual(CLIENT_ADAPTERS.map((c) => c.id).sort())
   })
 })
 

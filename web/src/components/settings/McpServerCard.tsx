@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { ConnectAgentPanel } from '@/components/agent-handoff/ConnectAgentPanel'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Card, CardContent } from '@/components/ui/card'
 import { CodeTabs, type CodeExample } from '@/components/ui/code-tabs'
@@ -131,8 +132,9 @@ export function McpServerCard() {
                 />
               </div>
             </div>
+            <ConnectAgentPanel />
             <div className="space-y-1">
-              <Label className="text-sm">Connect a client</Label>
+              <Label className="text-sm">Or run it yourself</Label>
               <CodeTabs
                 value={connectClientId}
                 onValueChange={setConnectClientId}

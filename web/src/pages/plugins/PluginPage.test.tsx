@@ -9,6 +9,7 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from '@testing-library/react'
 import {
   Link,
@@ -259,14 +260,37 @@ test('AI access is a control in the plugin header, not a row of its own', async 
   expect(screen.queryByRole('dialog')).toBeNull()
 })
 
-test('someone who cannot change AI access gets the header without the control', async () => {
+test('someone who cannot change AI access can still connect an agent', async () => {
   const { container } = page()
   await waitFor(() => expect(frameOf(container)).toBeTruthy())
   expect(screen.getByRole('heading', { name: 'reports' })).toBeTruthy()
   expect(screen.queryByRole('button', { name: /AI access/ })).toBeNull()
+  fireEvent.click(screen.getByRole('button', { name: 'Connect agent' }))
+  expect(
+    (await screen.findByTestId('connect-agent-prompt')).textContent
+  ).toContain('plugin.reports --help')
 })
 
-test('a plugin that draws its own header keeps AI access, and only that', async () => {
+test('the prompt leads to AI access while the tools are not allowed', async () => {
+  page(
+    {
+      'GET /x/plugins/reports/ai-tools': () =>
+        jsonResponse({ ...AI_TOOLS, enabled: false }),
+    },
+    '/plugins/reports',
+    { role: 'admin' }
+  )
+  fireEvent.click(await screen.findByRole('button', { name: 'Connect agent' }))
+  const off = await screen.findByText('AI access is off for this plugin')
+  const alert = off.closest('[role="alert"]') as HTMLElement
+  fireEvent.click(within(alert).getByRole('button', { name: 'AI access' }))
+  expect(
+    await screen.findByRole('checkbox', { name: /Allow AI to use these tools/ })
+  ).toBeTruthy()
+  expect(screen.queryByTestId('connect-agent-prompt')).toBeNull()
+})
+
+test('a plugin that draws its own header keeps its controls, and only those', async () => {
   const admin = page(
     { 'GET /x/plugins/reports/ai-tools': () => jsonResponse(AI_TOOLS) },
     '/plugins/reports',
@@ -279,17 +303,12 @@ test('a plugin that draws its own header keeps AI access, and only that', async 
   admin.unmount()
   restoreAllMockApis()
 
-  // Without the control the strip has nothing to show, so it is hidden: no
-  // empty row with a rule under it above the plugin.
+  // Someone who cannot change AI access can connect an agent all the same.
   const { container } = page({}, '/plugins/reports', { hideHeader: true })
   await waitFor(() => expect(frameOf(container)).toBeTruthy())
   expect(screen.queryByRole('heading')).toBeNull()
   expect(screen.queryByRole('button', { name: /AI access/ })).toBeNull()
-  expect(
-    container
-      .querySelector('[data-plugin-header]')
-      ?.classList.contains('hidden')
-  ).toBe(true)
+  expect(screen.getByRole('button', { name: 'Connect agent' })).toBeTruthy()
 })
 
 test('a version as long as a commit id leaves AI access on a narrow screen', async () => {

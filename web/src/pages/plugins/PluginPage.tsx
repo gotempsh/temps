@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { PluginConnectAgent } from '@/components/plugins/PluginConnectAgent'
 import { PluginAiTools } from '@/components/plugins/PluginAiTools'
 import { PluginUnavailable } from '@/components/plugins/PluginUnavailable'
 import { usePluginsContext } from '@/contexts/PluginsContext'
@@ -12,7 +13,6 @@ import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
 import { Loader2, Puzzle } from 'lucide-react'
 import { createElement, useCallback, useEffect, useRef, useState } from 'react'
-import { useIsInstanceAdmin } from '@/hooks/useIsInstanceAdmin'
 import { cn } from '@/lib/utils'
 import {
   useLocation,
@@ -74,10 +74,10 @@ function PluginFrame() {
   const navigate = useNavigate()
   const location = useLocation()
   const navigationType = useNavigationType()
-  const isAdmin = useIsInstanceAdmin()
   const iframeRef = useRef<HTMLIFrameElement>(null)
   const [isLoading, setIsLoading] = useState(true)
   const [hasError, setHasError] = useState(false)
+  const [connecting, setConnecting] = useState(false)
   const plugin = pluginName ? getPlugin(pluginName) : undefined
   // Asked only for a plugin that is listed: anything else is "not loaded".
   const pagePath = usePluginPagePath(plugin?.name)
@@ -233,7 +233,7 @@ function PluginFrame() {
   // page it leads to has loaded.
   const opening = pagePath.isFetching || (Boolean(iframeSrc) && isLoading)
 
-  // The plugin draws its own title, so only the control is shown: see
+  // The plugin draws its own title, so only the controls are shown: see
   // `PluginManifest::hide_header`.
   const ownHeader = plugin.hide_header === true
 
@@ -255,10 +255,7 @@ function PluginFrame() {
         data-plugin-header
         className={cn(
           'flex shrink-0 items-center gap-2 border-b px-4',
-          ownHeader ? 'justify-end py-1' : 'bg-background py-2',
-          // Only an administrator gets the control: without it and without
-          // a title, no empty strip with a rule under it is left behind.
-          ownHeader && !isAdmin && 'hidden'
+          ownHeader ? 'justify-end py-1' : 'bg-background py-2'
         )}
       >
         {!ownHeader && (
@@ -288,8 +285,20 @@ function PluginFrame() {
           {!ownHeader && opening && (
             <Loader2 className="h-3.5 w-3.5 animate-spin text-muted-foreground" />
           )}
+          <PluginConnectAgent
+            name={plugin.name}
+            displayName={displayName}
+            open={connecting}
+            onOpenChange={setConnecting}
+            // The address that opens AI access, followed as a link is.
+            onAiAccess={() => {
+              setConnecting(false)
+              navigate({ hash: PLUGIN_AI_TOOLS_ANCHOR })
+            }}
+          />
           <PluginAiTools
             name={plugin.name}
+            onConnect={() => setConnecting(true)}
             // Each navigation has a key of its own, so following the link
             // again after closing the dialog opens it again.
             openForLink={
