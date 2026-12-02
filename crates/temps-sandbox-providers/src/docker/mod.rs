@@ -55,7 +55,7 @@ pub use egress::{
     egress_network_gateway, egress_proxy_endpoints, egress_proxy_sandbox, handed_off_to,
     publish_egress_recording, publish_internal_proxy_address, EgressProxyEndpoint,
     PublishedEgressRecording, SANDBOX_EGRESS_NETWORK, SANDBOX_EGRESS_RECORDING_LABEL,
-    SANDBOX_MODEL_RELAY_BASE_URL,
+    SANDBOX_MODEL_RELAY_BASE_URL, SANDBOX_NO_PROXY,
 };
 pub use files::{
     directory_upload_files, stage_directory_upload, DirectoryUploadPlan, SkippedUploadEntry,
@@ -471,3 +471,8 @@ fn a_failed_inspection_is_unknown_unless_the_container_is_gone() {
 /// down on the exact network request sandboxes are created with.
 #[cfg(test)]
 mod external_name_forwarding;
+
+/// Adding a service to a sandbox's data network keeps its connections to the
+/// others; taking one off drops them.
+#[cfg(test)]
+mod application_network;

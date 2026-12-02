@@ -15,9 +15,8 @@ pub(super) fn sandbox_container_environment(
         for key in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
             environment.insert(key.to_string(), proxy.clone());
         }
-        let no_proxy = "localhost,127.0.0.1,::1,temps-sandbox-egress-proxy";
-        environment.insert("NO_PROXY".to_string(), no_proxy.to_string());
-        environment.insert("no_proxy".to_string(), no_proxy.to_string());
+        environment.insert("NO_PROXY".to_string(), SANDBOX_NO_PROXY.to_string());
+        environment.insert("no_proxy".to_string(), SANDBOX_NO_PROXY.to_string());
     }
 
     let mut entries = environment
@@ -488,13 +487,9 @@ pub(super) fn recovered_container_matches_egress_policy(
     ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"]
         .into_iter()
         .all(|key| container_has_environment_value(container, key, &proxy))
-        && ["NO_PROXY", "no_proxy"].into_iter().all(|key| {
-            container_has_environment_value(
-                container,
-                key,
-                "localhost,127.0.0.1,::1,temps-sandbox-egress-proxy",
-            )
-        })
+        && ["NO_PROXY", "no_proxy"]
+            .into_iter()
+            .all(|key| container_has_environment_value(container, key, SANDBOX_NO_PROXY))
 }
 
 pub(super) fn sandbox_mcp_relay_url(
@@ -521,6 +516,12 @@ pub const SANDBOX_EGRESS_NETWORK: &str = "temps-sandbox-egress-v1";
 const SANDBOX_EGRESS_PROXY_PREFIX: &str = "temps-sandbox-egress-proxy-v2-";
 pub(super) const SANDBOX_EGRESS_PROXY_ALIAS: &str = "temps-sandbox-egress-proxy";
 pub(super) const SANDBOX_EGRESS_PROXY_PORT: u16 = 3128;
+/// The hosts a sandbox on a managed network dials without its egress proxy:
+/// loopback and the proxy itself. Everything else goes through the proxy,
+/// which applies the sandbox's egress policy. Runtime variables that put a
+/// linked data service on the sandbox's data network extend this list with
+/// that service's containers, never replace it.
+pub const SANDBOX_NO_PROXY: &str = "localhost,127.0.0.1,::1,temps-sandbox-egress-proxy";
 const SANDBOX_CONTROL_PLANE_URL_ENV: &str = "TEMPS_CONTROL_PLANE_URL";
 pub(super) const SANDBOX_HOST_GATEWAY: &str = "host.docker.internal:host-gateway";
 /// A direct, capability-only route exposed by the per-sandbox egress proxy.

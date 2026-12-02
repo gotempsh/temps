@@ -74,7 +74,9 @@ pub use auth_service::{validate_password_complexity, AuthService, VerifiedSessio
 pub use deployment_token_service::{
     DeploymentTokenValidationError, DeploymentTokenValidationService, ValidatedDeploymentToken,
 };
-pub use user_service::{clear_mfa_enrollment, ClearedMfaEnrollment, UserService};
+pub use user_service::{
+    clear_mfa_enrollment, current_session_role, ClearedMfaEnrollment, UserService,
+};
 
 // Export TempsMiddleware implementation
 pub use temps_middleware::AuthMiddleware;

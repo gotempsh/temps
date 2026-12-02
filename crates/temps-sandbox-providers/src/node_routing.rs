@@ -153,6 +153,17 @@ impl SandboxProvider for NodeRoutingSandboxProvider {
             .await
     }
 
+    async fn application_network_containers(
+        &self,
+        handle: &SandboxHandle,
+        network_name: &str,
+    ) -> Result<Option<Vec<String>>, AgentError> {
+        self.owner_of(handle)
+            .await?
+            .application_network_containers(handle, network_name)
+            .await
+    }
+
     async fn configure_application_network(
         &self,
         handle: &SandboxHandle,

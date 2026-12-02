@@ -78,6 +78,18 @@ pub(super) fn application_network_connection_order(
     containers
 }
 
+/// The endpoint settings for attaching `container` to an application network:
+/// an alias when sandboxes dial it under another host name than its own.
+pub(super) fn application_network_endpoint(
+    container: &str,
+) -> Option<bollard::models::EndpointSettings> {
+    let host = temps_core::sandbox_host_name(container);
+    (host != container).then(|| bollard::models::EndpointSettings {
+        aliases: Some(vec![host.into_owned()]),
+        ..Default::default()
+    })
+}
+
 /// Internal-only Docker network for workspace/agent sandboxes, the preview
 /// gateway, and the managed egress proxy. The versioned name is intentional:
 /// Docker cannot change an existing bridge from external to internal, and
@@ -260,6 +272,151 @@ pub(super) fn network_labelled_for_another_gateway<'a>(
 }
 
 impl DockerSandboxProvider {
+    /// The containers attached to an application network, as id and name.
+    /// Docker's own list of a network's endpoints leaves out stopped
+    /// containers, which keep their membership and use it again when they
+    /// start, so those are read from the containers instead.
+    pub(super) async fn application_network_members(
+        &self,
+        network_name: &str,
+        endpoints: HashMap<String, bollard::models::EndpointResource>,
+    ) -> Result<HashMap<String, String>, AgentError> {
+        let mut members = endpoints
+            .into_iter()
+            .map(|(id, endpoint)| (id, endpoint.name.unwrap_or_default()))
+            .collect::<HashMap<_, _>>();
+        let containers = self
+            .docker
+            .list_containers(Some(bollard::query_parameters::ListContainersOptions {
+                all: true,
+                filters: Some(HashMap::from([(
+                    "network".to_string(),
+                    vec![network_name.to_string()],
+                )])),
+                ..Default::default()
+            }))
+            .await
+            .map_err(|error| AgentError::SandboxProviderUnavailable {
+                provider: "docker".to_string(),
+                reason: format!(
+                    "list the containers on application network '{network_name}': {error}"
+                ),
+            })?;
+        for container in containers {
+            let Some(id) = container.id else { continue };
+            let name = container
+                .names
+                .and_then(|names| names.into_iter().next())
+                .unwrap_or_default();
+            members.insert(id, name.trim_start_matches('/').to_string());
+        }
+        Ok(members)
+    }
+
+    /// Whether the endpoint of `container_id` (named `name`) on an application
+    /// network has the alias sandboxes dial it by. Always so for a container
+    /// dialled by its own name, and for one that is gone: it has no endpoint
+    /// to replace.
+    pub(super) async fn has_application_alias(
+        &self,
+        network_name: &str,
+        container_id: &str,
+        name: &str,
+    ) -> Result<bool, AgentError> {
+        let Some(alias) = application_network_endpoint(name)
+            .and_then(|endpoint| endpoint.aliases)
+            .and_then(|aliases| aliases.into_iter().next())
+        else {
+            return Ok(true);
+        };
+        let container = match self
+            .docker
+            .inspect_container(
+                container_id,
+                None::<bollard::query_parameters::InspectContainerOptions>,
+            )
+            .await
+        {
+            Ok(container) => container,
+            Err(error) if docker_error_is_not_found(&error) => return Ok(true),
+            Err(error) => {
+                return Err(AgentError::SandboxProviderUnavailable {
+                    provider: "docker".to_string(),
+                    reason: format!(
+                    "inspect container '{name}' on application network '{network_name}': {error}"
+                ),
+                })
+            }
+        };
+        Ok(container
+            .network_settings
+            .and_then(|settings| settings.networks)
+            .and_then(|mut networks| networks.remove(network_name))
+            .and_then(|endpoint| endpoint.aliases)
+            .is_some_and(|aliases| aliases.contains(&alias)))
+    }
+
+    /// Put `container` on an application network, under the name sandboxes
+    /// dial it by.
+    pub(super) async fn attach_to_application_network(
+        &self,
+        handle: &SandboxHandle,
+        network_name: &str,
+        container: &str,
+    ) -> Result<(), AgentError> {
+        let request = bollard::models::NetworkConnectRequest {
+            endpoint_config: application_network_endpoint(container),
+            container: container.to_string(),
+        };
+        let Err(error) = self.docker.connect_network(network_name, request).await else {
+            return Ok(());
+        };
+        // Docker reports a conflict when the endpoint is already attached.
+        // Treat only that idempotent case as success.
+        let message = error.to_string();
+        if message.contains("already exists") || message.contains("already connected") {
+            return Ok(());
+        }
+        Err(AgentError::SandboxExecFailed {
+            run_id: 0,
+            sandbox_id: handle.sandbox_id.clone(),
+            reason: format!(
+                "attach container '{container}' to application network '{network_name}': {message}"
+            ),
+        })
+    }
+
+    /// Take `container_id` off an application network. One that is gone
+    /// already is off it.
+    pub(super) async fn detach_from_application_network(
+        &self,
+        handle: &SandboxHandle,
+        network_name: &str,
+        container_id: &str,
+    ) -> Result<(), AgentError> {
+        match self
+            .docker
+            .disconnect_network(
+                network_name,
+                bollard::models::NetworkDisconnectRequest {
+                    container: container_id.to_string(),
+                    force: Some(true),
+                },
+            )
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(error) if docker_error_is_not_found(&error) => Ok(()),
+            Err(error) => Err(AgentError::SandboxExecFailed {
+                run_id: 0,
+                sandbox_id: handle.sandbox_id.clone(),
+                reason: format!(
+                    "detach stale container '{container_id}' from application network '{network_name}': {error}"
+                ),
+            }),
+        }
+    }
+
     /// Ensure a platform-independent, fail-closed sandbox network.
     ///
     /// Sandboxes and the preview gateway live on an internal Docker bridge with

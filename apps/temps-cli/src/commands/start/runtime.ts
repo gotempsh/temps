@@ -354,12 +354,10 @@ export function parseJsonOutput<T>(stdout: string, command: string): T {
   }
   try {
     return JSON.parse(stdout.slice(start, end + 1)) as T
-  } catch (error) {
-    throw new StartError(
-      'setup',
-      'bad_json_output',
-      `\`temps ${command}\` printed JSON that could not be parsed: ${(error as Error).message}`,
-    )
+  } catch {
+    // Without the parser's message: Node quotes the text around the error, and
+    // this output carries a password or an API key.
+    throw new StartError('setup', 'bad_json_output', `\`temps ${command}\` printed JSON that could not be parsed.`)
   }
 }
 

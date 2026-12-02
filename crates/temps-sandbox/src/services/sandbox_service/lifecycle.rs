@@ -89,32 +89,197 @@ impl SandboxService {
                 operation: "resume".into(),
             });
         }
-        self.registry
-            .start(row.id, public_id_value)
+        let network_guard = self.reconcile_data_network_before_start(&row).await?;
+        self.start_compute(row, network_guard, StartKind::Resume)
             .await
-            .map_err(|e| from_agent_error(public_id_value, e))?;
-        self.enforce_stored_egress_policy(&row).await?;
+    }
+
+    /// Start the sandbox's compute and move its row to `running`, in a task of
+    /// its own: a start that reached the provider takes effect whether or not
+    /// its caller still waits, so a caller that gives up must not leave the
+    /// compute up under a row that says `stopped`. `network_guard` is held
+    /// until compute and row agree, and so is the sandbox's start lock: an
+    /// application workspace's own lock belongs to the caller, and one that
+    /// gives up must not let a retry start what this start may stop again.
+    async fn start_compute(
+        &self,
+        row: sandboxes::Model,
+        network_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+        kind: StartKind,
+    ) -> Result<sandboxes::Model, SandboxError> {
+        let service = self.clone();
+        let public_id = row.public_id.clone();
+        let key = managed_application_id_from_name(&row.name).unwrap_or(&row.public_id);
+        let start_guard = self.lock_start(key).await;
+        let waiting = Arc::new(());
+        let caller = Arc::downgrade(&waiting);
+        let task = tokio::spawn(async move {
+            let result = service
+                .start_compute_steps(&row, network_guard.is_some(), &caller, kind)
+                .await;
+            if caller.strong_count() == 0 {
+                match &result {
+                    Ok(_) => tracing::info!(
+                        sandbox_id = %row.public_id,
+                        internal_id = row.id,
+                        operation = kind.operation(),
+                        "completed a sandbox start its caller no longer waited for"
+                    ),
+                    Err(error) => tracing::warn!(
+                        sandbox_id = %row.public_id,
+                        internal_id = row.id,
+                        operation = kind.operation(),
+                        error = %error,
+                        "a sandbox start its caller no longer waited for failed"
+                    ),
+                }
+            }
+            drop(start_guard);
+            drop(network_guard);
+            result
+        });
+        let result = task.await.map_err(|error| SandboxError::Unavailable {
+            reason: format!("the start of sandbox {public_id} stopped unexpectedly: {error}"),
+        })?;
+        drop(waiting);
+        result
+    }
+
+    async fn start_compute_steps(
+        &self,
+        row: &sandboxes::Model,
+        network_locked: bool,
+        caller: &std::sync::Weak<()>,
+        kind: StartKind,
+    ) -> Result<sandboxes::Model, SandboxError> {
+        let was_down = self.compute_is_down(row).await;
+        let start = self.registry.start(row.id, &row.public_id);
+        let started = match tokio::time::timeout(START_DEADLINE, start).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(missing @ temps_agent_core::error::AgentError::SandboxNotFound { .. })) => {
+                return Err(from_agent_error(&row.public_id, missing));
+            }
+            Ok(Err(error)) => Err(from_agent_error(&row.public_id, error)),
+            Err(_) => Err(SandboxError::Timeout {
+                sandbox_id: row.public_id.clone(),
+                timeout_secs: START_DEADLINE.as_secs(),
+            }),
+        };
+        // An application workspace's start belongs to a request that prepares
+        // it under the workspace lock. Once that is gone nobody will use it.
+        // Compute that may have been up before is not this start's to stop, so
+        // its row is moved to `running` instead: idle suspension then finds it.
+        let started = started.and_then(|()| {
+            if was_down && !network_locked && caller.strong_count() == 0 {
+                return Err(SandboxError::InvalidState {
+                    sandbox_id: row.public_id.clone(),
+                    state: row.status.clone(),
+                    operation: format!("{} it after its request was abandoned", kind.operation()),
+                });
+            }
+            Ok(())
+        });
+        let finished = match started {
+            Ok(()) => self.finish_start(row, kind).await,
+            Err(error) => Err(error),
+        };
+        match &finished {
+            Ok(_) => self.record_event(row.id, kind.event(), None).await,
+            // Even a start that failed may have brought the compute up.
+            Err(error) if was_down => {
+                self.stop_after_failed_start(row, kind.operation(), error)
+                    .await;
+            }
+            Err(_) => {}
+        }
+        finished
+    }
+
+    /// Whether the provider proves that the sandbox's compute is down, asked
+    /// before starting it.
+    async fn compute_is_down(&self, row: &sandboxes::Model) -> bool {
+        matches!(
+            self.registry.probe(row.id, &row.public_id).await,
+            VmProbe::Down(_)
+        )
+    }
+
+    /// Re-apply the egress policy of compute that was just started and move its
+    /// row to `running`.
+    async fn finish_start(
+        &self,
+        row: &sandboxes::Model,
+        kind: StartKind,
+    ) -> Result<sandboxes::Model, SandboxError> {
+        self.enforce_stored_egress_policy(row).await?;
         let now = Utc::now();
-        let new_expires = idle_deadline(now, row.timeout_secs);
-        let sandbox_id = row.id;
         let changes = sandboxes::ActiveModel {
             id: Set(row.id),
             status: Set("running".to_string()),
             last_activity_at: Set(now),
-            expires_at: Set(new_expires),
+            expires_at: Set(idle_deadline(now, row.timeout_secs)),
             ..Default::default()
         };
-        let updated = self
-            .update_row_if(
-                &row,
-                changes,
-                Expect::Status("stopped"),
-                Some("running"),
-                "resume",
-            )
-            .await?;
-        self.record_event(sandbox_id, "resumed", None).await;
-        Ok(updated)
+        let (expect, settled) = match kind {
+            StartKind::Resume => (Expect::Status("stopped"), Some("running")),
+            StartKind::Wake => (Expect::Live, None),
+        };
+        self.update_row_if(row, changes, expect, settled, kind.operation())
+            .await
+    }
+
+    /// Stop compute whose start could not be completed, so that a row that is
+    /// not `running` never hides live compute from idle suspension and from
+    /// revoking its services. A row that does say `running` is left alone:
+    /// another request started it too, or the write reached the database and
+    /// only its answer was lost. Compute that could not get its egress policy
+    /// back was stopped by [`Self::enforce_stored_egress_policy`], whatever its
+    /// row says.
+    async fn stop_after_failed_start(
+        &self,
+        row: &sandboxes::Model,
+        operation: &str,
+        error: &SandboxError,
+    ) {
+        match sandboxes::Entity::find_by_id(row.id)
+            .one(self.db.as_ref())
+            .await
+        {
+            Ok(Some(current)) if current.status == "running" => return,
+            Ok(_) => {}
+            Err(read_error) => tracing::warn!(
+                sandbox_id = %row.public_id,
+                internal_id = row.id,
+                operation,
+                error = %read_error,
+                "could not re-read a sandbox whose start failed partway; stopping its compute"
+            ),
+        }
+        tracing::error!(
+            sandbox_id = %row.public_id,
+            internal_id = row.id,
+            operation,
+            error = %error,
+            "could not finish starting a sandbox; stopping its compute again"
+        );
+        let stop = self.registry.stop(row.id, &row.public_id);
+        match tokio::time::timeout(WAKE_TIMEOUT, stop).await {
+            Ok(Ok(()) | Err(temps_agent_core::error::AgentError::SandboxNotFound { .. })) => {}
+            Ok(Err(stop_error)) => tracing::error!(
+                sandbox_id = %row.public_id,
+                internal_id = row.id,
+                operation,
+                error = %stop_error,
+                "failed to stop the compute of a sandbox whose start failed partway"
+            ),
+            Err(_) => tracing::error!(
+                sandbox_id = %row.public_id,
+                internal_id = row.id,
+                operation,
+                timeout_secs = WAKE_TIMEOUT.as_secs(),
+                "timed out stopping the compute of a sandbox whose start failed partway"
+            ),
+        }
     }
 
     /// Restart a running sandbox in-place (stop + start). Filesystem and
@@ -449,41 +614,22 @@ impl SandboxService {
         // Bounded: a wake happens inline on a user's request, and a wedged
         // container runtime would otherwise hang that request forever with no
         // way for the caller to tell a slow start from a dead daemon.
-        match tokio::time::timeout(
-            WAKE_TIMEOUT,
-            self.registry.start(sandbox_id, &public_id_value),
-        )
-        .await
-        {
-            Ok(result) => result.map_err(|e| from_agent_error(&public_id_value, e))?,
-            Err(_) => {
-                return Err(SandboxError::InvalidState {
-                    sandbox_id: public_id_value.clone(),
-                    state: "stopped".to_string(),
-                    operation: format!(
-                        "wake timed out after {}s; the container runtime did not \
-                         start the workspace. Check the daemon, then retry",
-                        WAKE_TIMEOUT.as_secs()
-                    ),
-                });
-            }
-        }
-        self.enforce_stored_egress_policy(&row).await?;
-
-        let now = Utc::now();
-        let new_expires = idle_deadline(now, row.timeout_secs);
-        let changes = sandboxes::ActiveModel {
-            id: Set(row.id),
-            status: Set("running".to_string()),
-            last_activity_at: Set(now),
-            expires_at: Set(new_expires),
-            ..Default::default()
+        let starting = std::sync::atomic::AtomicBool::new(false);
+        let start = async {
+            let guard = self.reconcile_data_network_before_start(&row).await?;
+            starting.store(true, std::sync::atomic::Ordering::Relaxed);
+            self.start_compute(row, guard, StartKind::Wake).await
         };
-        let updated = self
-            .update_row_if(&row, changes, Expect::Live, None, "wake")
-            .await?;
-        self.record_event(sandbox_id, "woken", None).await;
-        Ok((updated, sandbox_id))
+        match tokio::time::timeout(WAKE_TIMEOUT, start).await {
+            Ok(result) => Ok((result?, sandbox_id)),
+            Err(_) => Err(SandboxError::InvalidState {
+                sandbox_id: public_id_value,
+                state: "stopped".to_string(),
+                operation: wake_timeout_message(
+                    starting.load(std::sync::atomic::Ordering::Relaxed),
+                ),
+            }),
+        }
     }
 
     /// Build a typed provider error into a `SandboxError` carrying the
@@ -493,5 +639,57 @@ impl SandboxService {
         err: temps_agent_core::error::AgentError,
     ) -> SandboxError {
         from_agent_error(public_id_value, err)
+    }
+}
+
+/// Why stopped compute is started.
+#[derive(Clone, Copy)]
+enum StartKind {
+    /// Asked for by the sandbox's owner.
+    Resume,
+    /// A suspended workspace was accessed.
+    Wake,
+}
+
+impl StartKind {
+    fn operation(self) -> &'static str {
+        match self {
+            Self::Resume => "resume",
+            Self::Wake => "wake",
+        }
+    }
+
+    /// The timeline event of a completed start.
+    fn event(self) -> &'static str {
+        match self {
+            Self::Resume => "resumed",
+            Self::Wake => "woken",
+        }
+    }
+}
+
+/// What a wake that ran out of time was doing: starting the workspace, or
+/// still preparing its data network.
+fn wake_timeout_message(starting: bool) -> String {
+    let cause = if starting {
+        "the container runtime has not started the workspace yet. Retry shortly, and check the \
+         daemon if it keeps failing"
+    } else {
+        "its data network was not ready, so the workspace was not started. Another operation on \
+         it may still be running, or its linked services may be unreachable; retry"
+    };
+    format!("wake timed out after {}s; {cause}", WAKE_TIMEOUT.as_secs())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_wake_timeout_only_blames_the_container_runtime_for_the_start() {
+        assert!(wake_timeout_message(true).contains("container runtime"));
+        let preparing = wake_timeout_message(false);
+        assert!(preparing.contains("data network"), "{preparing}");
+        assert!(!preparing.contains("container runtime"), "{preparing}");
     }
 }

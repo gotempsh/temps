@@ -1065,6 +1065,18 @@ pub trait SandboxProvider: Send + Sync {
         Ok(registered_url.to_string())
     }
 
+    /// The names of the containers on the sandbox's application network, the
+    /// stopped ones too, or `None` when it has no such network. A provider that
+    /// cannot create one has none.
+    async fn application_network_containers(
+        &self,
+        handle: &SandboxHandle,
+        network_name: &str,
+    ) -> Result<Option<Vec<String>>, AgentError> {
+        let _ = (handle, network_name);
+        Ok(None)
+    }
+
     /// Attach a sandbox and a bounded set of application-owned data services
     /// to an isolated per-application network. The default rejects the
     /// operation; only providers capable of enforcing network membership

@@ -1760,7 +1760,34 @@ async fn delete_service(
         .map_err(|e| {
             external_service_problem(&e, format!("Failed to get service details: {}", e))
         })?;
-    let deleted = if query.unlink {
+    let user_id = auth.user_id();
+    run_to_completion(
+        "delete a service",
+        id,
+        delete_and_reconcile(
+            app_state,
+            service_details.service,
+            query.unlink,
+            unlinked_projects,
+            user_id,
+            metadata,
+        ),
+    )
+    .await
+}
+
+/// Delete the service (and its links, if `unlink`), audit it and take it off
+/// the networks of the projects it was linked to.
+async fn delete_and_reconcile(
+    app_state: Arc<AppState>,
+    service: crate::services::ExternalServiceInfo,
+    unlink: bool,
+    unlinked_projects: Vec<i32>,
+    user_id: i32,
+    metadata: RequestMetadata,
+) -> Result<StatusCode, Problem> {
+    let id = service.id;
+    let deleted = if unlink {
         app_state
             .external_service_manager
             .delete_service_and_links(id, &unlinked_projects)
@@ -1771,7 +1798,7 @@ async fn delete_service(
     match deleted {
         Ok(()) => {}
         Err(e @ crate::services::ExternalServiceError::ServiceHasLinkedProjects { .. }) => {
-            let hint = if query.unlink {
+            let hint = if unlink {
                 ""
             } else {
                 "; pass unlink=true to unlink it from them in the same call"
@@ -1787,7 +1814,7 @@ async fn delete_service(
     }
 
     let context = AuditContext {
-        user_id: auth.user_id(),
+        user_id,
         ip_address: Some(metadata.ip_address.clone()),
         user_agent: metadata.user_agent.clone(),
     };
@@ -1795,7 +1822,7 @@ async fn delete_service(
         let audit = ExternalServiceProjectUnlinkedAudit {
             context: context.clone(),
             service_id: id,
-            service_name: service_details.service.name.clone(),
+            service_name: service.name.clone(),
             project_id: *project_id,
         };
         if let Err(error) = app_state.audit_service.create_audit_log(&audit).await {
@@ -1805,8 +1832,8 @@ async fn delete_service(
     let audit = ExternalServiceDeletedAudit {
         context,
         service_id: id,
-        name: service_details.service.name,
-        service_type: service_details.service.service_type.to_string(),
+        name: service.name,
+        service_type: service.service_type.to_string(),
     };
     if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
         error!("Failed to create audit log: {}", e);
@@ -3078,6 +3105,23 @@ async fn unlink_service_from_project(
     );
     project_scope_guard!(auth, project_id);
 
+    let user_id = auth.user_id();
+    run_to_completion(
+        "unlink a service from a project",
+        id,
+        unlink_and_reconcile(app_state, id, project_id, user_id, metadata),
+    )
+    .await
+}
+
+/// Unlink the service, audit it and take it off the project's networks.
+async fn unlink_and_reconcile(
+    app_state: Arc<AppState>,
+    id: i32,
+    project_id: i32,
+    user_id: i32,
+    metadata: RequestMetadata,
+) -> Result<StatusCode, Problem> {
     match app_state
         .external_service_manager
         .unlink_service_from_project(id, project_id)
@@ -3092,7 +3136,7 @@ async fn unlink_service_from_project(
                 .unwrap_or_default();
             let audit = ExternalServiceProjectUnlinkedAudit {
                 context: AuditContext {
-                    user_id: auth.user_id(),
+                    user_id,
                     ip_address: Some(metadata.ip_address.clone()),
                     user_agent: metadata.user_agent,
                 },
@@ -3128,6 +3172,25 @@ async fn unlink_service_from_project(
             )),
         },
     }
+}
+
+/// Run `work` on service `service_id` in a task of its own, so it ends even
+/// when the request does not wait for it. Revoking access follows a committed
+/// change that a retried request could not make again, so a client that
+/// disconnects must not cancel it.
+async fn run_to_completion<T: Send + 'static>(
+    operation: &'static str,
+    service_id: i32,
+    work: impl std::future::Future<Output = Result<T, Problem>> + Send + 'static,
+) -> Result<T, Problem> {
+    tokio::spawn(work).await.map_err(|error| {
+        error!(service_id, operation, error = %error, "service operation stopped unexpectedly");
+        internal_server_error()
+            .detail(format!(
+                "Could not finish to {operation} (service {service_id}): {error}"
+            ))
+            .build()
+    })?
 }
 
 async fn reconcile_application_network(
@@ -4446,6 +4509,44 @@ mod tests {
         let detail = problem.body["detail"].as_str().unwrap_or_default();
         assert!(
             detail.contains("project 99") && detail.contains("project 100"),
+            "{detail}"
+        );
+    }
+
+    /// An unlink revokes network access after its change is committed, and a
+    /// retry answers 404, so a client that disconnects must not cancel it.
+    #[tokio::test]
+    async fn a_revocation_ends_although_its_request_went_away() {
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let (done, finished) = tokio::sync::oneshot::channel::<()>();
+        let request = tokio::time::timeout(
+            std::time::Duration::from_millis(20),
+            super::run_to_completion("unlink a service from a project", 7, async move {
+                let _ = released.await;
+                let _ = done.send(());
+                Ok(())
+            }),
+        )
+        .await;
+        assert!(request.is_err(), "the request gives up first");
+
+        release.send(()).expect("the work still waits");
+        tokio::time::timeout(std::time::Duration::from_secs(5), finished)
+            .await
+            .expect("the work ends without its request")
+            .expect("the work was not cancelled");
+    }
+
+    #[tokio::test]
+    async fn work_that_panics_is_a_500_naming_the_service() {
+        let problem =
+            super::run_to_completion::<()>("delete a service", 7, async { panic!("boom") })
+                .await
+                .expect_err("reported");
+        assert_eq!(problem.status_code, StatusCode::INTERNAL_SERVER_ERROR);
+        let detail = problem.body["detail"].as_str().unwrap_or_default();
+        assert!(
+            detail.contains("delete a service") && detail.contains('7'),
             "{detail}"
         );
     }

@@ -250,7 +250,7 @@ impl From<crate::mfa_guard::MfaGuardError> for UserServiceError {
 /// never grant more than a fresh sign-in by its owner would. Read from the
 /// database on every call; nothing caches it, so a role removal takes effect
 /// on the very next request.
-pub(crate) async fn current_session_role<C: sea_orm::ConnectionTrait>(
+pub async fn current_session_role<C: sea_orm::ConnectionTrait>(
     conn: &C,
     user_id: i32,
 ) -> Result<crate::permissions::Role, sea_orm::DbErr> {
