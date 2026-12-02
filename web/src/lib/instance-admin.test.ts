@@ -5,6 +5,7 @@ import { describe, expect, test } from 'bun:test'
 import {
   canCreateApiKeys,
   canDeleteProjects,
+  canGrantProjectWrites,
   isInstanceAdmin,
 } from './instance-admin'
 
@@ -60,4 +61,11 @@ test('a reader cannot create API keys, so it cannot connect an agent', () => {
     expect(canCreateApiKeys(role)).toBe(true)
   for (const role of ['reader', 'api_reader', 'custom', 'demo', undefined])
     expect(canCreateApiKeys(role)).toBe(false)
+})
+
+test('a platform administrator creates keys, but none that change projects', () => {
+  expect(canGrantProjectWrites('admin')).toBe(true)
+  expect(canGrantProjectWrites('user')).toBe(true)
+  for (const role of ['platform_admin', 'reader', undefined])
+    expect(canGrantProjectWrites(role)).toBe(false)
 })

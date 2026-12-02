@@ -18,6 +18,7 @@ import {
   type HandoffCommand,
   UNKNOWN_ORIGIN,
   cli,
+  handoffContextName,
   parseInstanceOrigin,
   planConnect,
   renderConnect,
@@ -69,32 +70,45 @@ export const MCP_PLUGIN_CLIENTS = MCP_ADD_CLIENTS.filter(
 
 const CLIENT = { placeholder: 'your-client' }
 
-/** The server's own rule for a plugin name, less the ones Temps uses. */
+/** The server's own rule for a plugin name. */
 const PLUGIN_NAME = /^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/
+/** Names an app's entries, and Temps's plugin API, have for Temps itself. */
 const RESERVED_NAMES = new Set(['temps', 'plugins'])
 
-/** Whether a plugin can be named in a command; anything else never is. */
-export function isPluginName(name: string): boolean {
+/** Whether a plugin's own endpoint can be added to an app under its name. */
+export function connectsDirectly(name: string): boolean {
   return PLUGIN_NAME.test(name) && !RESERVED_NAMES.has(name)
+}
+
+/**
+ * How a plugin is reached: an endpoint that cannot be added under the
+ * plugin's name is never swapped for a wider connection unasked, so callers
+ * show this route and not the one that was chosen.
+ */
+export function routeOf(plugin: { name: string; route: McpRoute }): McpRoute {
+  return connectsDirectly(plugin.name) ? plugin.route : 'temps'
 }
 
 /** The plugin the input names, when it can be named in a command. */
 function pluginOf(input: McpConnectInput) {
-  return input.plugin && isPluginName(input.plugin.name)
-    ? input.plugin
+  return input.plugin && PLUGIN_NAME.test(input.plugin.name)
+    ? { name: input.plugin.name, route: routeOf(input.plugin) }
     : undefined
 }
 
 export function planMcpConnect(input: McpConnectInput): McpConnectPlan {
   const parsed = parseInstanceOrigin(input.origin)
   const address = parsed ?? { placeholder: 'address-of-my-temps-instance' }
+  // The account `whoami` answered for, when two are saved for one instance.
+  const as = ['--target-context', parsed ? handoffContextName(parsed) : 'temps']
   const plugin = pluginOf(input)
   const direct = plugin?.route === 'plugin' ? ['--plugin', plugin.name] : []
   return {
     origin: parsed ?? UNKNOWN_ORIGIN,
     connect: planConnect(parsed),
-    status: cli(['mcp', 'status', '--url', address]),
+    status: cli([...as, 'mcp', 'status', '--url', address]),
     add: cli([
+      ...as,
       'mcp',
       'add',
       CLIENT,
@@ -104,7 +118,7 @@ export function planMcpConnect(input: McpConnectInput): McpConnectPlan {
       ...(input.access === 'write' ? ['--write'] : []),
       '--yes',
     ]),
-    remove: cli(['mcp', 'remove', CLIENT, ...direct]),
+    remove: cli([...as, 'mcp', 'remove', CLIENT, ...direct]),
   }
 }
 

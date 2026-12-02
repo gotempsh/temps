@@ -36,7 +36,8 @@ export function pluginMcpUrl(webUrl: string, plugin: string): string {
 export function isPluginMcpUrl(url: string | null, plugin: string): boolean {
   if (!url) return false
   try {
-    return new URL(url).pathname === `/api/x/${plugin}/mcp`
+    // An instance may be served under a path of its own.
+    return new URL(url).pathname.endsWith(`/api/x/${plugin}/mcp`)
   } catch {
     return false
   }
@@ -83,39 +84,65 @@ export async function probePluginMcp(url: string, apiKey: string, timeoutMs = 10
         params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'temps-cli', version: '1' } },
       }),
     })
-    const text = await readBounded(response, MAX_PROBE_BYTES)
     if (!response.ok) {
+      await response.body?.cancel().catch(() => undefined)
       return { supported: false, reason: `the plugin's MCP endpoint answered ${response.status}` }
     }
-    // Plain JSON, or the first event of a stream.
-    const json = text.match(/^data:\s*(\{.*\})\s*$/m)?.[1] ?? text
-    const answer = JSON.parse(json) as { result?: { protocolVersion?: unknown } } | null
-    if (typeof answer?.result?.protocolVersion !== 'string') throw new SyntaxError()
-    return { supported: true }
+    return (await readInitialized(response))
+      ? { supported: true }
+      : { supported: false, reason: 'it does not serve MCP itself' }
   } catch (error) {
-    if (error instanceof SyntaxError) {
-      return { supported: false, reason: 'it does not serve MCP itself' }
-    }
     return { supported: false, reason: error instanceof Error ? error.message : String(error) }
   }
 }
 
-/** The start of a body; a stream that stays open is left after its first event. */
-async function readBounded(response: Response, limit: number): Promise<string> {
+/** Whether `text` is the answer to the probe's `initialize`, and not a notification or another message. */
+function isInitialized(text: string): boolean {
+  try {
+    const answer = JSON.parse(text) as {
+      jsonrpc?: unknown
+      id?: unknown
+      result?: { protocolVersion?: unknown }
+    } | null
+    return (
+      answer?.jsonrpc === '2.0' &&
+      answer.id === 1 &&
+      typeof answer.result?.protocolVersion === 'string' &&
+      /^\d{4}-\d{2}-\d{2}$/.test(answer.result.protocolVersion)
+    )
+  } catch {
+    return false
+  }
+}
+
+/** The data of each complete event in `text`. */
+function eventData(text: string): string[] {
+  const events = text.replace(/\r\n?/g, '\n').split('\n\n')
+  return events.slice(0, -1).map((event) =>
+    event
+      .split('\n')
+      .filter((line) => line.startsWith('data:'))
+      .map((line) => line.slice('data:'.length).trim())
+      .join('\n'),
+  )
+}
+
+/** Reads the body up to the answer, which a stream may send after other events and then stay open. */
+async function readInitialized(response: Response): Promise<boolean> {
   const reader = response.body?.getReader()
-  if (!reader) return ''
+  if (!reader) return false
   const stream = response.headers.get('content-type')?.includes('text/event-stream') ?? false
   const decoder = new TextDecoder()
   let text = ''
   try {
-    while (text.length < limit) {
+    while (text.length < MAX_PROBE_BYTES) {
       const { done, value } = await reader.read()
       if (done) break
       text += decoder.decode(value, { stream: true })
-      if (stream && /^data:.*\r?\n\r?\n/m.test(text)) break
+      if (stream && eventData(text).some(isInitialized)) return true
     }
   } finally {
     await reader.cancel().catch(() => undefined)
   }
-  return text
+  return stream ? eventData(`${text}\n\n`).some(isInitialized) : isInitialized(text)
 }

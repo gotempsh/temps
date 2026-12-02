@@ -11,10 +11,11 @@ import { useIsInstanceAdmin } from '@/hooks/useIsInstanceAdmin'
 import { useSettings, useUpdateSettings } from '@/hooks/useSettings'
 import {
   buildMcpConnectPrompt,
+  connectsDirectly,
   type McpAccess,
   type McpRoute,
 } from '@/lib/agent-mcp-connect'
-import { canCreateApiKeys } from '@/lib/instance-admin'
+import { canCreateApiKeys, canGrantProjectWrites } from '@/lib/instance-admin'
 import { TEMPS_CLI_VERSION } from '@/lib/ai-onboarding'
 import { Info, Loader2 } from 'lucide-react'
 import { useContext, useId, useState, type ReactNode } from 'react'
@@ -59,12 +60,15 @@ export function ConnectAgentPanel({
   const promptId = useId()
   const isAdmin = useIsInstanceAdmin()
   const role = useContext(AuthContext)?.user?.role
-  const allowed = canCreateApiKeys(role)
+  const canCreate = canCreateApiKeys(role)
   const settings = useSettings()
   const updateSettings = useUpdateSettings()
   const [access, setAccess] = useState<McpAccess>('read')
   const [chosenRoute, setRoute] = useState<McpRoute>('temps')
-  const route = plugin ? chosenRoute : 'temps'
+  const direct = plugin !== undefined && connectsDirectly(plugin)
+  const route = direct ? chosenRoute : 'temps'
+  const allowed =
+    canCreate && (access === 'read' || canGrantProjectWrites(role))
 
   const resolved = resolveHandoffOrigin({
     externalUrl: settings.data?.external_url,
@@ -90,7 +94,7 @@ export function ConnectAgentPanel({
     <div className="min-w-0 space-y-4">
       <div className="space-y-2">
         <div className="flex flex-wrap gap-2">
-          {plugin && (
+          {direct && (
             <SegmentedControl
               label="Connection"
               value={route}
@@ -107,10 +111,23 @@ export function ConnectAgentPanel({
         </div>
         <p className="text-sm text-muted-foreground">
           {routeLine(route, access)}
+          {plugin !== undefined &&
+            !direct &&
+            ` A plugin named ${plugin} has no connection of its own: apps use that name for Temps.`}
         </p>
       </div>
 
-      {!allowed && (
+      {canCreate && !allowed && (
+        <Alert>
+          <Info className="size-4" />
+          <AlertTitle>Your role cannot change projects</AlertTitle>
+          <AlertDescription>
+            A key you create cannot either. Choose Read only, or ask an
+            administrator for the User role.
+          </AlertDescription>
+        </Alert>
+      )}
+      {!canCreate && (
         <Alert>
           <Info className="size-4" />
           <AlertTitle>Your role cannot create API keys</AlertTitle>

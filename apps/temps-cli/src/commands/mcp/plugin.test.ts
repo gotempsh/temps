@@ -33,6 +33,8 @@ test('a plugin name is the server\'s own rule, and never a name Temps uses', () 
 test('the endpoint, with a path-safe match that ignores the instance', () => {
   expect(pluginMcpUrl(`${ORIGIN}/`, 'reports')).toBe(URL_OF_REPORTS)
   expect(isPluginMcpUrl('http://[::1]:8080/api/x/reports/mcp', 'reports')).toBe(true)
+  // An instance under a path of its own: what add writes, remove recognises.
+  expect(isPluginMcpUrl(pluginMcpUrl('https://h.example.test/temps', 'reports'), 'reports')).toBe(true)
   for (const url of [null, 'nope', `${ORIGIN}/mcp`, `${ORIGIN}/api/x/other/mcp`]) {
     expect(isPluginMcpUrl(url, 'reports')).toBe(false)
   }
@@ -90,6 +92,39 @@ describe('probePluginMcp', () => {
     expect(stream.result).toEqual({ supported: true })
   })
 
+  test('a notification before the answer is read past, in one chunk or two', async () => {
+    const event = (value: unknown) => new TextEncoder().encode(`event: message\r\ndata: ${JSON.stringify(value)}\r\n\r\n`)
+    const note = event({ jsonrpc: '2.0', method: 'notifications/message', params: {} })
+    for (const together of [true, false]) {
+      const { result } = await probe(
+        () =>
+          new Response(
+            new ReadableStream({
+              async start(c) {
+                if (together) return c.enqueue(Buffer.concat([note, event(initialized)]))
+                c.enqueue(note)
+                await Bun.sleep(20)
+                c.enqueue(event(initialized))
+              },
+            }),
+            { headers: { 'Content-Type': 'text/event-stream' } },
+          ),
+      )
+      expect(result).toEqual({ supported: true })
+    }
+  })
+
+  test('JSON that only looks like the answer is not one', async () => {
+    for (const body of [
+      { result: { protocolVersion: '2025-03-26' } },
+      { ...initialized, id: 2 },
+      { ...initialized, result: { protocolVersion: 'unknown' } },
+      { jsonrpc: '2.0', id: 1, error: { code: -1 } },
+    ]) {
+      expect((await probe(() => Response.json(body))).result.supported).toBe(false)
+    }
+  })
+
   test('a page, an error and a redirect are not', async () => {
     expect((await probe(() => new Response('<html></html>'))).result.reason).toContain('does not serve MCP')
     expect((await probe(() => Response.json(null))).result.reason).toContain('does not serve MCP')
@@ -113,6 +148,10 @@ const die = (why) => { console.error(why); process.exit(1) }
 if (action === 'get') { if (!servers[rest[0]]) die('none'); console.log('  URL: ' + servers[rest[0]].url); process.exit(0) }
 const [, , name, json] = rest
 if (action === 'add-json') {
+  // What another process connecting now would read.
+  for (const s of Object.values(servers)) if (s.headersHelper)
+    appendFileSync(dir + '/seen', Bun.spawnSync(['sh', '-c', s.headersHelper]).stdout.toString())
+  if (existsSync(dir + '/hang')) await Bun.sleep(60000)
   if (existsSync(dir + '/fail')) die('config is read-only')
   if (servers[name]) die('MCP server ' + name + ' already exists in user config')
   servers[name] = JSON.parse(json)
@@ -132,7 +171,11 @@ describe('mcp add --plugin', () => {
   })
   afterEach(() => rmSync(dir, { recursive: true, force: true }))
 
-  async function run(argv: string[], { supported = true, url }: { supported?: boolean; url?: string } = {}) {
+  async function run(
+    argv: string[],
+    { supported = true, url, confirm }: { supported?: boolean; url?: string; confirm?: (message: string) => boolean } = {},
+  ) {
+    const prompts = await import('../../ui/prompts.js')
     const contexts = await import('../../config/contexts.js')
     const api = await import('../../lib/api-client.js')
     const sdk = await import('../../api/sdk.gen.js')
@@ -150,7 +193,7 @@ describe('mcp add --plugin', () => {
       spyOn(plugin, 'probePluginMcp').mockResolvedValue({ supported, reason: 'it does not serve MCP itself' }),
       spyOn(clients, 'getPluginClientAdapter').mockImplementation((id, name) => {
         if (id === 'claude-code') {
-          return new ClaudeCodeAdapter({ serverName: name, binary: fakeClaude(dir), home: dir, env: { PATH: process.env.PATH } })
+          return new ClaudeCodeAdapter({ serverName: name, binary: fakeClaude(dir), home: dir, env: { PATH: process.env.PATH }, timeoutMs: 1500 })
         }
         if (id !== 'cursor') return undefined
         const adapter = new CursorAdapter(name)
@@ -170,6 +213,7 @@ describe('mcp add --plugin', () => {
         deleted.push(path.id)
         return {}
       }) as never),
+      spyOn(prompts, 'promptConfirm').mockImplementation(async ({ message }) => confirm?.(message) ?? true),
       spyOn(console, 'log').mockImplementation(print),
       spyOn(console, 'warn').mockImplementation(print),
     ]
@@ -223,7 +267,7 @@ describe('mcp add --plugin', () => {
     expect(servers().reports.url).toBe(`${url}/api/x/reports/mcp`)
   })
 
-  test.each(['fail', 'old'])('an app that cannot be configured (%s) leaves no key behind', async (why) => {
+  test.each(['fail', 'old', 'hang'])('an app that cannot be configured (%s) leaves no key behind', async (why) => {
     writeFileSync(join(dir, why), '')
     const { created, deleted, exitCode } = await run(add('claude-code'))
     expect(created).toHaveLength(1)
@@ -245,6 +289,10 @@ describe('mcp add --plugin', () => {
     expect(printed).toContain('temps mcp remove claude-code --plugin reports')
     expect(file('.claude.json')).toBe(before)
     expect(file(kept)).toContain('tk_first')
+    // At no point could a reconnecting app have read the refused key.
+    expect(file('seen')).toContain('tk_first')
+    expect(file('seen')).not.toContain('tk_new_secret')
+    expect(keyFiles()).toEqual([only as string])
   })
 
   test('another server with the name, or a plugin without MCP, makes no key and changes nothing', async () => {
@@ -270,9 +318,59 @@ describe('mcp add --plugin', () => {
       ['add', 'cursor', '--plugin', '../x', '--url', ORIGIN, '-y'],
       add('cursor', '--groups', 'platform'),
       add('cursor', '--deploy-folder', dir),
+      // A key of the user's own may do more than the connection is for.
+      add('cursor', '--api-key', 'tk_mine'),
     ]) {
       expect(await run(argv)).toMatchObject({ created: [], exitCode: 1 })
     }
+  })
+
+  test('asked one by one: no write means a read key, and declining leaves no key', async () => {
+    const asked: string[] = []
+    const argv = ['add', 'cursor', '--plugin', 'reports', '--url', ORIGIN]
+    const confirm = (message: string) => {
+      asked.push(message)
+      return message.startsWith('Apply')
+    }
+    const { created } = await run(argv, { confirm })
+    expect(created[0]?.permissions).toEqual(['projects:read'])
+    // Reusing the login, which may write, is not offered.
+    expect(asked).toHaveLength(2)
+    const declined = await run(argv, { confirm: () => false })
+    expect(declined.created).toHaveLength(1)
+    expect(declined.deleted).toEqual([50])
+  })
+
+  test("a project's server of the same name never decides what happens to the user's", async () => {
+    // `claude mcp get` would answer with a project entry; only the user's counts.
+    const foreign = JSON.stringify({
+      projects: { '/p': { mcpServers: { reports: { url: URL_OF_REPORTS } } } },
+      mcpServers: { reports: { command: 'other' } },
+    })
+    writeFileSync(join(dir, '.claude.json'), foreign)
+    expect((await run(['remove', 'claude-code', '--plugin', 'reports'])).exitCode).toBe(1)
+    expect(await run(add('claude-code'))).toMatchObject({ created: [], exitCode: 1 })
+    expect(file('.claude.json')).toBe(foreign)
+  })
+
+  test('a plugin named like something every object has', async () => {
+    writeFileSync(join(dir, 'cursor.json'), '{"mcpServers":{}}')
+    expect((await run(['add', 'cursor', '--plugin', 'constructor', '--url', ORIGIN, '-y'])).exitCode).toBe(0)
+    expect(Object.keys(JSON.parse(file('cursor.json')).mcpServers)).toEqual(['constructor'])
+  })
+
+  test('plugins added to one app at once are all kept, and no lock is left', async () => {
+    const names = ['a', 'b', 'c', 'd', 'e', 'f']
+    const results = await Promise.all(
+      names.map((name) => {
+        const adapter = new CursorAdapter(name)
+        Object.assign(adapter, { getConfigPath: () => join(dir, 'cursor.json') })
+        return adapter.addServer({ url: pluginMcpUrl(ORIGIN, name), apiKey: `tk_${name}` })
+      }),
+    )
+    expect(results.every((result) => result.success)).toBe(true)
+    expect(Object.keys(JSON.parse(file('cursor.json')).mcpServers).sort()).toEqual(names)
+    expect(readdirSync(dir).filter((name) => name.endsWith('-lock'))).toEqual([])
   })
 
   test("another app gets its own entry beside Temps's, with write only when asked, and loses only that one", async () => {

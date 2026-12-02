@@ -4,12 +4,14 @@
 import { describe, expect, test } from 'bun:test'
 import {
   buildMcpConnectPrompt,
-  isPluginName,
+  connectsDirectly,
   type McpConnectInput,
 } from './agent-mcp-connect'
 
 const ORIGIN = 'https://temps.example.com'
 const CLI = 'bunx @temps-sdk/cli@0.1.38'
+/** Every command after the sign-in runs as the account it verified. */
+const AS = `${CLI} --target-context temps-example-com`
 
 function prompt(input: Partial<McpConnectInput> = {}): string {
   return buildMcpConnectPrompt({
@@ -48,7 +50,7 @@ describe('every prompt', () => {
 describe('through Temps', () => {
   test('read only is the plain command', () => {
     const text = prompt()
-    expect(text).toContain(`${CLI} mcp add <your-client> --url ${ORIGIN} --yes`)
+    expect(text).toContain(`${AS} mcp add <your-client> --url ${ORIGIN} --yes`)
     expect(text).not.toContain('--write')
     expect(text).not.toContain('confirm_action')
   })
@@ -85,9 +87,9 @@ describe('straight to the plugin', () => {
   test('the CLI makes the key and configures the client: no key passes the prompt', () => {
     const text = direct()
     expect(text).toContain(
-      `${CLI} mcp add <your-client> --plugin reports --url ${ORIGIN} --yes`
+      `${AS} mcp add <your-client> --plugin reports --url ${ORIGIN} --yes`
     )
-    expect(text).toContain(`${CLI} mcp remove <your-client> --plugin reports`)
+    expect(text).toContain(`${AS} mcp remove <your-client> --plugin reports`)
     expect(text).not.toContain('Bearer')
     expect(text).not.toContain('--write')
     // Codex keeps its key in the shell, so it has no such connection.
@@ -122,7 +124,7 @@ test('a name that is not a plugin name never reaches a command', () => {
     'temps',
     'plugins',
   ])
-    expect(isPluginName(name)).toBe(false)
+    expect(connectsDirectly(name)).toBe(false)
   const text = prompt({ plugin: { name: '$(id)', route: 'plugin' } })
   expect(text).not.toContain('$(id)')
   expect(text).toContain('mcp add <your-client>')
@@ -132,4 +134,13 @@ test('an address that is not one is left for the person to fill in', () => {
   const text = prompt({ origin: 'javascript:alert(1)' })
   expect(text).not.toContain('javascript')
   expect(text).toContain('<address-of-my-temps-instance>')
+})
+
+test('a plugin named temps is reached through Temps, never turned into the whole instance', () => {
+  for (const route of ['temps', 'plugin'] as const) {
+    const text = prompt({ plugin: { name: 'temps', route } })
+    expect(text).toContain('Connect yourself to the plugin temps')
+    expect(text).toContain('plugin.temps --help')
+    expect(text).not.toContain('--plugin')
+  }
 })

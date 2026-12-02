@@ -192,6 +192,8 @@ export interface CliAdapterOptions {
   binary?: string
   /** The entry this works on, Temps's own by default. */
   serverName?: string
+  /** Longest a command of the app may run. */
+  timeoutMs?: number
   /** The user's home directory, where key files are kept. */
   home?: string
   /** The environment the app's CLI runs with, which also picks its profile. */
@@ -276,6 +278,36 @@ export interface McpClientAdapter {
   describeTarget(): Promise<string>
 }
 
+/** A server's entry, never what the object inherits ("constructor" is a plugin name). */
+export function ownEntry(servers: unknown, name: string): Record<string, unknown> | undefined {
+  return servers && typeof servers === 'object' && Object.hasOwn(servers, name)
+    ? (servers as Record<string, Record<string, unknown>>)[name]
+    : undefined
+}
+
+/** Longest a change of a settings file waits for another, and how old a lock left behind may get. */
+const LOCK_WAIT_MS = 10_000
+const LOCK_STALE_MS = 30_000
+
+/** Take the lock beside `file`; the returned function gives it back. */
+async function lockFile(file: string): Promise<() => Promise<void>> {
+  await fs.promises.mkdir(path.dirname(file), { recursive: true })
+  const lock = `${file}.temps-lock`
+  const until = Date.now() + LOCK_WAIT_MS
+  for (;;) {
+    try {
+      await (await fs.promises.open(lock, 'wx', 0o600)).close()
+      return () => fs.promises.rm(lock, { force: true })
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
+    }
+    const held = await fs.promises.stat(lock).catch(() => null)
+    if (held && Date.now() - held.mtimeMs > LOCK_STALE_MS) await fs.promises.rm(lock, { force: true })
+    else if (Date.now() > until) throw new Error(`Another command is changing ${file}. Try again (${lock}).`)
+    else await new Promise((resolve) => setTimeout(resolve, 50))
+  }
+}
+
 /**
  * Default adapter for clients that store MCP servers as a JSON(C) config
  * file with a `<propertyName>.temps` entry. Uses jsonc-parser so an existing
@@ -305,13 +337,14 @@ export abstract class JsonConfigMcpClientAdapter implements McpClientAdapter {
   }
 
   private async readServerConfig(): Promise<Record<string, unknown> | null> {
-    const configPath = this.getConfigPath()
-    if (!fs.existsSync(configPath)) return null
     try {
+      // Throws for an app this system cannot have: none is configured then.
+      const configPath = this.getConfigPath()
+      if (!fs.existsSync(configPath)) return null
       const content = await fs.promises.readFile(configPath, 'utf8')
       const config = jsonc.parse(content) as Record<string, any> | undefined
       const prop = this.getServerPropertyName()
-      return config?.[prop]?.[this.serverName] ?? null
+      return ownEntry(config?.[prop], this.serverName) ?? null
     } catch {
       return null
     }
@@ -332,6 +365,32 @@ export abstract class JsonConfigMcpClientAdapter implements McpClientAdapter {
   }
 
   async addServer(entry: McpServerEntry): Promise<InstallResult> {
+    return this.withConfigLock(() => this.writeEntry(entry))
+  }
+
+  async removeServer(): Promise<InstallResult> {
+    return this.withConfigLock(() => this.deleteEntry())
+  }
+
+  /**
+   * The file is read and written back whole, and holds every server: two
+   * commands at once would drop one another's entry. Each takes its turn.
+   */
+  private async withConfigLock(change: () => Promise<InstallResult>): Promise<InstallResult> {
+    let release: (() => Promise<void>) | undefined
+    try {
+      release = await lockFile(this.getConfigPath())
+    } catch (error) {
+      return { success: false, reason: error instanceof Error ? error.message : String(error) }
+    }
+    try {
+      return await change()
+    } finally {
+      await release()
+    }
+  }
+
+  private async writeEntry(entry: McpServerEntry): Promise<InstallResult> {
     const configPath = this.getConfigPath()
     try {
       await fs.promises.mkdir(path.dirname(configPath), { recursive: true })
@@ -353,7 +412,7 @@ export abstract class JsonConfigMcpClientAdapter implements McpClientAdapter {
       const newEntry = entry.bridge
         ? this.buildBridgeConfig(localBridgeCommand(entry, entry.bridge))
         : this.buildServerConfig(entry)
-      const currentEntry = existing?.[prop]?.[this.serverName]
+      const currentEntry = ownEntry(existing?.[prop], this.serverName)
 
       if (currentEntry !== undefined && JSON.stringify(currentEntry) === JSON.stringify(newEntry)) {
         return { success: true, alreadyInstalled: true }
@@ -376,7 +435,7 @@ export abstract class JsonConfigMcpClientAdapter implements McpClientAdapter {
     }
   }
 
-  async removeServer(): Promise<InstallResult> {
+  private async deleteEntry(): Promise<InstallResult> {
     const configPath = this.getConfigPath()
     try {
       if (!fs.existsSync(configPath)) return { success: true, alreadyInstalled: true }
@@ -389,7 +448,7 @@ export abstract class JsonConfigMcpClientAdapter implements McpClientAdapter {
       const content = await fs.promises.readFile(configPath, 'utf8')
       const prop = this.getServerPropertyName()
       const existing = jsonc.parse(content) as Record<string, any> | undefined
-      if (!existing?.[prop]?.[this.serverName]) {
+      if (!ownEntry(existing?.[prop], this.serverName)) {
         return { success: true, alreadyInstalled: true }
       }
 

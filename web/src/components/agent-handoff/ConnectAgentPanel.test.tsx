@@ -124,3 +124,26 @@ test('a role that cannot create a key is told so, and gets nothing to copy', asy
   await text()
   expect(screen.queryByText('Your role cannot create API keys')).toBeNull()
 })
+
+test('a platform administrator can connect read only, and is told why not more', async () => {
+  mount({ plugin: 'reports' }, { role: 'platform_admin' })
+  await text()
+  const copy = () =>
+    screen.getByRole('button', { name: 'Copy prompt' }) as HTMLButtonElement
+  expect(copy().disabled).toBe(false)
+  for (const route of ['Through Temps', 'Plugin endpoint']) {
+    fireEvent.click(screen.getByRole('radio', { name: route }))
+    fireEvent.click(screen.getByRole('radio', { name: 'Read and write' }))
+    expect(copy().disabled).toBe(true)
+    expect(screen.getByText('Your role cannot change projects')).toBeTruthy()
+    fireEvent.click(screen.getByRole('radio', { name: 'Read only' }))
+    expect(copy().disabled).toBe(false)
+  }
+})
+
+test('a plugin named temps offers no endpoint of its own, and says why', async () => {
+  mount({ plugin: 'temps' })
+  expect(await text()).toContain('plugin.temps --help')
+  expect(screen.queryByRole('radio', { name: 'Plugin endpoint' })).toBeNull()
+  expect(screen.getByText(/has no connection of its own/)).toBeTruthy()
+})

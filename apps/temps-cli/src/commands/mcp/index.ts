@@ -67,6 +67,10 @@ export function originOf(url: string): string | null {
 async function findContextByUrl(url: string): Promise<{ url: string; apiKey: string } | null> {
   const target = originOf(url)
   if (!target) return null
+  // The one in use (or named with --target-context) first: two accounts may
+  // be saved for one instance, and the other is not who this was asked as.
+  const active = await getActiveContext()
+  if (active && originOf(active.url) === target) return active
   const contexts = await listContexts()
   return contexts.find((c) => originOf(c.url) === target) ?? null
 }
@@ -385,6 +389,11 @@ async function addAction(clientArg: string | undefined, options: AddOptions): Pr
     if (options.groups || options.deployFolder?.length) {
       return refuse("--groups and --deploy-folder are Temps's own; they cannot be combined with --plugin.")
     }
+    // Nothing between the app and the plugin holds a key back, so the key's
+    // own permissions are what makes a connection read-only.
+    if (options.apiKey) {
+      return refuse('--plugin creates a key limited to what it is for; it cannot be combined with --api-key.')
+    }
   }
   const target = await selectMcpTarget({ url: options.url, yes: options.yes })
   // The credential ensureMcpAuth resolves here is guaranteed bound to
@@ -538,7 +547,7 @@ async function addAction(clientArg: string | undefined, options: AddOptions): Pr
     // login never lands in an app's settings file, the key can be revoked
     // for that app alone, and its name (mcp-<app>-...) is how the console
     // tells that the app connected.
-    const wantsNewKey = options.yes
+    const wantsNewKey = options.yes || plugin !== undefined
       ? true
       : await promptConfirm({
           message: 'Create a new dedicated API key scoped for MCP access? (recommended over reusing an existing key)',
@@ -612,6 +621,7 @@ async function addAction(clientArg: string | undefined, options: AddOptions): Pr
       default: true,
     })
     if (!proceed) {
+      if (mintedKeyId !== undefined) await deleteMintedKey(mintedKeyId)
       info('Cancelled -- no changes made.')
       return
     }

@@ -22,6 +22,7 @@ import {
   offeredImage,
 } from '@/lib/add-plugin-navigation'
 import { canManageExternalPlugins } from '@/lib/plugin-registry'
+import { ReadFailure } from '@/components/ui/read-failure'
 import { PageHeader, SettingsGroup, useUrlState } from '@temps-sdk/ds'
 import { Info } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
@@ -78,8 +79,10 @@ function AddPluginForms() {
   const [image] = useState(() => offeredImage(location.state))
   const { get } = useUrlState<'from'>()
   const source = get('from') === 'service' ? 'service' : 'image'
-  const services = usePluginServicesCapability().data
-  const configured = services?.configured !== false
+  const capability = usePluginServicesCapability()
+  const services = capability.data
+  // Adding starts by creating a project, so only once the server said it can.
+  const configured = services?.configured === true
   const add = useAddServicePlugin()
   const fromImage = useAddPluginFromImage()
   const { handleSensitiveActionError, verificationDialog } =
@@ -103,7 +106,14 @@ function AddPluginForms() {
   return (
     <div className="space-y-8">
       {verificationDialog}
-      {!configured && (
+      {capability.isError && (
+        <ReadFailure
+          resource="plugin services"
+          error={capability.error}
+          onRetry={() => void capability.refetch()}
+        />
+      )}
+      {services && !configured && (
         <Alert>
           <Info className="size-4" />
           <AlertTitle>This server cannot run plugins as services</AlertTitle>

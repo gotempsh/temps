@@ -22,12 +22,13 @@ afterEach(() => {
 
 const IMAGE = 'registry.example.com/acme/reports:1.2.0'
 
-function api({ configured = true } = {}) {
+function api({ configured = true, failing = false } = {}) {
   let serviceLists = 0
   const pluginReads: string[] = []
   mockApi({
     'GET /x/plugins/services': (request) => {
       pluginReads.push(new URL(request.url).search)
+      if (failing) return jsonResponse({ title: 'Broken' }, 500)
       return jsonResponse({
         configured,
         reason: configured ? undefined : 'This process deploys nothing.',
@@ -183,6 +184,30 @@ test('a server that cannot run plugins says why and keeps the form', async () =>
   const view = mount()
   expect(await view.findByText('This process deploys nothing.')).toBeTruthy()
   expect(view.getByLabelText('Image').closest('fieldset')?.disabled).toBe(true)
+})
+
+test('nothing can be added until the server said that it can', async () => {
+  api({ failing: true })
+  const state = offeredImageState({ image: IMAGE, name: 'audit' })
+  const view = mount({ state })
+  const submit = () =>
+    view.getAllByRole('button', { name: 'Add plugin' })[0] as HTMLButtonElement
+  expect(submit().disabled).toBe(true)
+  // A read that failed says nothing about it, and is tried again from here.
+  expect(await view.findByRole('button', { name: /retry/i })).toBeTruthy()
+  expect(submit().disabled).toBe(true)
+  cleanup()
+  api()
+  const able = mount({ state })
+  await waitFor(() =>
+    expect(
+      (
+        able.getAllByRole('button', {
+          name: 'Add plugin',
+        })[0] as HTMLButtonElement
+      ).disabled
+    ).toBe(false)
+  )
 })
 
 test('anyone else is told who can add one', () => {

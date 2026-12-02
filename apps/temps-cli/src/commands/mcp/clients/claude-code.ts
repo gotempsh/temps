@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { randomBytes } from 'node:crypto'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
@@ -11,6 +12,7 @@ import {
   entryApiKey,
   localBridgeCommand,
   MCP_SERVER_NAME,
+  ownEntry,
   privateFilePath,
   readKeyFile,
   redactSecrets,
@@ -36,6 +38,9 @@ export function parseClaudeCodeMcpGetOutput(output: string): string | null {
 }
 
 const CLAUDE_CODE_ID = 'claude-code'
+
+/** Longest a `claude` command that changes a plugin's entry may run. */
+const CLAUDE_TIMEOUT_MS = 30_000
 
 /** The command that prints a plugin entry's headers from their private file. */
 export function claudeCodeHeadersHelper(file: string, platform: NodeJS.Platform = process.platform): string {
@@ -184,7 +189,7 @@ export class ClaudeCodeAdapter implements McpClientAdapter {
       const config = JSON.parse(fs.readFileSync(path.join(dir, '.claude.json'), 'utf8')) as {
         mcpServers?: Record<string, Record<string, unknown>>
       }
-      return config.mcpServers?.[this.serverName] ?? null
+      return ownEntry(config.mcpServers, this.serverName) ?? null
     } catch {
       return null
     }
@@ -192,9 +197,8 @@ export class ClaudeCodeAdapter implements McpClientAdapter {
 
   async installedApiKey(): Promise<string | undefined> {
     const entry = this.installedEntry()
-    if (this.isTemps || typeof entry?.url !== 'string') return entryApiKey(entry)
-    const file = this.headersFile(entry.url)
-    if (entry.headersHelper !== claudeCodeHeadersHelper(file)) return entryApiKey(entry)
+    const file = this.headersFileOf(entry)
+    if (!file) return entryApiKey(entry)
     try {
       return entryApiKey({ headers: JSON.parse(readKeyFile(file) ?? '') as Record<string, unknown> })
     } catch {
@@ -246,12 +250,19 @@ export class ClaudeCodeAdapter implements McpClientAdapter {
   async isServerInstalled(): Promise<boolean> {
     const binary = this.findBinary()
     if (!binary) return false
+    // The user entry, which is what is added and removed: `claude mcp get`
+    // answers with a project's when there is one of the same name.
+    if (!this.isTemps) return this.installedEntry() !== null
     return this.getServerEntry(binary) !== null
   }
 
   async getServerUrl(): Promise<string | null> {
     const binary = this.findBinary()
     if (!binary) return null
+    if (!this.isTemps) {
+      const url = this.installedEntry()?.url
+      return typeof url === 'string' ? url : null
+    }
     const entry = this.getServerEntry(binary)
     if (!entry) return null
     return parseClaudeCodeMcpGetOutput(entry)
@@ -305,9 +316,31 @@ export class ClaudeCodeAdapter implements McpClientAdapter {
     }
   }
 
-  /** Where a plugin entry's `Authorization` header is kept, one file per entry, profile and instance. */
-  private headersFile(url: string): string {
-    return privateFilePath(CLAUDE_CODE_ID, `${this.profile()}\n${this.serverName}`, url, 'json', this.home)
+  /** A new file for a plugin entry's `Authorization` header: never the one an entry already reads. */
+  private newHeadersFile(url: string): string {
+    const unique = `${randomBytes(6).toString('hex')}.json`
+    return privateFilePath(CLAUDE_CODE_ID, `${this.profile()}\n${this.serverName}`, url, unique, this.home)
+  }
+
+  /** The private file an entry's headers come from, when it is one `addPlugin` wrote. */
+  private headersFileOf(entry: Record<string, unknown> | null): string | undefined {
+    if (typeof entry?.headersHelper !== 'string') return undefined
+    const helper = entry.headersHelper
+    const dir = path.join(this.home, '.temps', 'mcp')
+    try {
+      const name = fs.readdirSync(dir).find((file) => claudeCodeHeadersHelper(path.join(dir, file)) === helper)
+      return name === undefined ? undefined : path.join(dir, name)
+    } catch {
+      return undefined
+    }
+  }
+
+  private claude(binary: string, args: string[]): void {
+    execFileSync(binary, args, {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: this.env,
+      timeout: this.options.timeoutMs ?? CLAUDE_TIMEOUT_MS,
+    })
   }
 
   /**
@@ -317,56 +350,61 @@ export class ClaudeCodeAdapter implements McpClientAdapter {
    * file, which Claude Code runs each time it connects.
    */
   private async addPlugin(binary: string, entry: McpServerEntry): Promise<InstallResult> {
-    const file = this.headersFile(entry.url)
+    const file = this.newHeadersFile(entry.url)
     const helper = claudeCodeHeadersHelper(file)
-    const content = JSON.stringify({ Authorization: `Bearer ${entry.apiKey}` })
-    let previous: string | null
+    const installed = () => this.installedEntry()?.headersHelper === helper
+    let reason: string
     try {
-      previous = await writeBridgeKeyFile(file, content)
-    } catch (error) {
-      return { success: false, reason: `Could not save the API key to ${file} (${execErrorMessage(error)}).` }
-    }
-    try {
+      await writeBridgeKeyFile(file, JSON.stringify({ Authorization: `Bearer ${entry.apiKey}` }))
       const json = JSON.stringify({ type: 'http', url: entry.url, headersHelper: helper })
-      execFileSync(binary, ['mcp', 'add-json', '--scope', 'user', this.serverName, json], {
-        stdio: ['ignore', 'pipe', 'pipe'],
-        env: this.env,
-      })
-      if (this.installedEntry()?.headersHelper === helper) return { success: true }
+      this.claude(binary, ['mcp', 'add-json', '--scope', 'user', this.serverName, json])
+      if (installed()) return { success: true }
       // One that drops what it does not know would connect without the key.
-      execFileSync(binary, ['mcp', 'remove', '--scope', 'user', this.serverName], {
-        stdio: ['ignore', 'pipe', 'pipe'],
-        env: this.env,
-      })
-      throw new Error('This Claude Code is too old for it. Update it (claude update), then try again.')
+      this.claude(binary, ['mcp', 'remove', '--scope', 'user', this.serverName])
+      reason = 'This Claude Code is too old for it. Update it (claude update), then try again.'
     } catch (error) {
-      await restoreBridgeKeyFile(file, previous, content).catch(() => undefined)
-      const reason = redactSecrets(execErrorMessage(error)).trim()
-      return {
-        success: false,
-        reason: /already exists/i.test(reason)
-          ? `Claude Code already has a server named ${this.serverName}. Run temps mcp remove claude-code --plugin ${this.serverName}, then add it again.`
-          : reason,
-      }
+      // Stopped for taking too long, it may have saved the entry all the same.
+      if (installed()) return { success: true }
+      reason = redactSecrets(execErrorMessage(error)).trim()
     }
+    await fs.promises.rm(file, { force: true }).catch(() => undefined)
+    return {
+      success: false,
+      reason: /already exists/i.test(reason)
+        ? `Claude Code already has a server named ${this.serverName}. Run temps mcp remove claude-code --plugin ${this.serverName}, then add it again.`
+        : reason,
+    }
+  }
+
+  /** Remove a plugin's user entry, the one `installedEntry` read, and its key's file. */
+  private async removePlugin(binary: string): Promise<InstallResult> {
+    const entry = this.installedEntry()
+    if (!entry) return { success: true, alreadyInstalled: true }
+    const file = this.headersFileOf(entry)
+    try {
+      this.claude(binary, ['mcp', 'remove', '--scope', 'user', this.serverName])
+    } catch (error) {
+      return { success: false, reason: redactSecrets(execErrorMessage(error)).trim() }
+    }
+    if (file) await fs.promises.rm(file, { force: true })
+    return { success: true }
   }
 
   async removeServer(): Promise<InstallResult> {
     const binary = this.findBinary()
     if (!binary) return { success: false, reason: 'The claude CLI was not found on PATH.' }
-    const url = this.installedEntry()?.url
+    if (!this.isTemps) return this.removePlugin(binary)
     try {
       execFileSync(binary, ['mcp', 'remove', '--scope', 'user', this.serverName], {
         stdio: ['ignore', 'pipe', 'pipe'],
         env: this.env,
       })
-      if (this.isTemps) await removeBridgeKeyFiles(CLAUDE_CODE_ID, this.profile(), this.home)
-      else if (typeof url === 'string') await fs.promises.rm(this.headersFile(url), { force: true })
+      await removeBridgeKeyFiles(CLAUDE_CODE_ID, this.profile(), this.home)
       return { success: true }
     } catch (error) {
       const reason = redactSecrets(execErrorMessage(error))
       if (/no such|not found/i.test(reason)) {
-        if (this.isTemps) await removeBridgeKeyFiles(CLAUDE_CODE_ID, this.profile(), this.home).catch(() => undefined)
+        await removeBridgeKeyFiles(CLAUDE_CODE_ID, this.profile(), this.home).catch(() => undefined)
         return { success: true, alreadyInstalled: true }
       }
       return { success: false, reason }

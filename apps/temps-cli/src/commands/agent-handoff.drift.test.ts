@@ -25,7 +25,7 @@ import {
   type HandoffSubject,
 } from '../../../../web/src/lib/agent-handoff.ts'
 import {
-  isPluginName,
+  connectsDirectly,
   MCP_ADD_CLIENTS,
   MCP_PLUGIN_CLIENTS,
   planMcpConnect,
@@ -239,7 +239,7 @@ describe('the prompt that connects an agent over MCP', () => {
     expect<string[]>([...MCP_ADD_CLIENTS].sort()).toEqual(CLIENT_ADAPTERS.map((c) => c.id).sort())
     expect<string[]>([...MCP_PLUGIN_CLIENTS]).toEqual([...PLUGIN_CLIENT_IDS])
     for (const name of ['reports', 'a', 'a-', '-a', 'A', '', 'a_b', 'temps', 'plugins', 'a'.repeat(64), 'a'.repeat(65)]) {
-      expect(isPluginName(name), name).toBe(pluginNameProblem(name) === undefined)
+      expect(connectsDirectly(name), name).toBe(pluginNameProblem(name) === undefined)
     }
   })
 })

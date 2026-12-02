@@ -65,7 +65,10 @@ export function PluginConnectAgent({
             aiAccessOff={
               off ? (
                 <>
-                  <p>Its tools are not listed to agents until it is allowed.</p>
+                  <p>
+                    Agents see its tools marked disabled, and cannot run them
+                    until it is allowed.
+                  </p>
                   <Button
                     variant="outline"
                     size="sm"
