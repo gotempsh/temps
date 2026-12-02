@@ -432,7 +432,6 @@ impl BackupService {
     async fn backup_postgres_database(&self, temp_file: &mut NamedTempFile) -> Result<()> {
         use bollard::exec::CreateExecOptions;
         use bollard::models::ContainerCreateBody as Config;
-        use bollard::query_parameters::RemoveContainerOptions;
         use bollard::Docker;
 
         info!("Creating PostgreSQL database backup using Docker");
@@ -488,9 +487,16 @@ impl BackupService {
             )
         })?;
         let backup_filename = format!("{}.sql.gz", uuid::Uuid::new_v4());
-        // Deletes the dump on every path out of here, a partial one included.
-        let host_backup_path =
-            tempfile::TempPath::try_from_path(backup_dir.join(&backup_filename))?;
+        let host_backup_path = backup_dir.join(&backup_filename);
+        let stderr_file_name = format!("{}.stderr", uuid::Uuid::new_v4());
+        let host_stderr_path = backup_dir.join(&stderr_file_name);
+        // Removes the sidecar, then the files it writes, on every path out of
+        // here, also when this future is dropped.
+        let mut sidecar = DumpSidecar::new(
+            docker.clone(),
+            container_name.clone(),
+            [host_backup_path.clone(), host_stderr_path.clone()],
+        )?;
         let container_backup_path = format!("/backup/{}", backup_filename);
 
         // Create container config with version-matched postgres image (includes pg_dump).
@@ -532,19 +538,6 @@ impl BackupService {
             .await
             .map_err(|e| anyhow::anyhow!("Failed to create container: {}", e))?;
 
-        // Helper to remove the sidecar on any error path
-        let remove_sidecar = |docker: bollard::Docker, name: String| async move {
-            let _ = docker
-                .remove_container(
-                    &name,
-                    Some(RemoveContainerOptions {
-                        force: true,
-                        ..Default::default()
-                    }),
-                )
-                .await;
-        };
-
         // Start container
         docker
             .start_container(
@@ -552,12 +545,7 @@ impl BackupService {
                 Some(bollard::query_parameters::StartContainerOptionsBuilder::new().build()),
             )
             .await
-            .map_err(|e| {
-                let docker = docker.clone();
-                let name = container_name.clone();
-                tokio::spawn(async move { remove_sidecar(docker, name).await });
-                anyhow::anyhow!("Failed to start container: {}", e)
-            })?;
+            .map_err(|e| anyhow::anyhow!("Failed to start container: {}", e))?;
 
         // Run pg_dump | gzip inside the sidecar, writing directly to the bind-mounted
         // host filesystem. This keeps the Temps process memory flat regardless of DB size.
@@ -576,7 +564,6 @@ impl BackupService {
         // to buffer the chunked transfer encoding internally, leading to unbounded memory
         // growth (19+ GB) even when we weren't reading stdout data.
         // Instead we redirect stderr to a file inside the container and poll for completion.
-        let stderr_file_name = format!("{}.stderr", uuid::Uuid::new_v4());
         let stderr_path = format!("/backup/{}", stderr_file_name);
         // pg_dumpall dumps the entire cluster: all databases, roles, and tablespaces.
         // `--database` is only the bootstrap connection target used to enumerate DBs.
@@ -627,19 +614,12 @@ impl BackupService {
         }
 
         // Read stderr from the file inside the container (via bind mount on host)
-        let host_stderr_path = backup_dir.join(&stderr_file_name);
         let stderr_data = tokio::fs::read(&host_stderr_path).await.unwrap_or_default();
-        let _ = tokio::fs::remove_file(&host_stderr_path).await;
 
         // Check if command was successful
         let exec_inspect = docker.inspect_exec(&exec.id).await?;
-        if let Err(reason) = dump_outcome(exec_inspect.exit_code, &stderr_data) {
-            remove_sidecar(docker.clone(), container_name.clone()).await;
-            return Err(anyhow::anyhow!(reason));
-        }
-
-        // Clean up sidecar container
-        remove_sidecar(docker.clone(), container_name.clone()).await;
+        sidecar.remove().await;
+        dump_outcome(exec_inspect.exit_code, &stderr_data).map_err(|e| anyhow::anyhow!(e))?;
 
         // Copy the backup file from the bind-mount location to the temp_file that the
         // caller uses for S3 upload. This is a local file copy (not through memory).
@@ -693,6 +673,82 @@ impl BackupService {
     }
 }
 
+/// The container a dump runs in, and the host files it writes. Dropping this
+/// removes the container before the files: a dump still running would
+/// otherwise write them again.
+struct DumpSidecar {
+    docker: bollard::Docker,
+    name: String,
+    files: Vec<tempfile::TempPath>,
+    removed: bool,
+}
+
+impl DumpSidecar {
+    /// Own the container `name`, created or not yet, and `files`.
+    fn new(
+        docker: bollard::Docker,
+        name: String,
+        files: impl IntoIterator<Item = std::path::PathBuf>,
+    ) -> std::io::Result<Self> {
+        Ok(Self {
+            docker,
+            name,
+            files: files
+                .into_iter()
+                .map(tempfile::TempPath::try_from_path)
+                .collect::<std::io::Result<_>>()?,
+            removed: false,
+        })
+    }
+
+    /// Remove the container now; the files stay until this is dropped.
+    async fn remove(&mut self) {
+        remove_dump_container(&self.docker, &self.name).await;
+        self.removed = true;
+    }
+}
+
+impl Drop for DumpSidecar {
+    fn drop(&mut self) {
+        if self.removed {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let docker = self.docker.clone();
+        let name = std::mem::take(&mut self.name);
+        let files = std::mem::take(&mut self.files);
+        runtime.spawn(async move {
+            remove_dump_container(&docker, &name).await;
+            drop(files);
+        });
+    }
+}
+
+async fn remove_dump_container(docker: &bollard::Docker, name: &str) {
+    let removed = docker
+        .remove_container(
+            name,
+            Some(bollard::query_parameters::RemoveContainerOptions {
+                force: true,
+                ..Default::default()
+            }),
+        )
+        .await;
+    match removed {
+        // Never created, or already removed by Docker when it exited.
+        Ok(())
+        | Err(bollard::errors::Error::DockerResponseServerError {
+            status_code: 404 | 409,
+            ..
+        }) => {}
+        Err(error) => {
+            tracing::warn!(container = %name, %error, "Failed to remove the backup container");
+        }
+    }
+}
+
 /// Whether the dump's script succeeded. Docker reporting no exit code is a
 /// failure: nothing says the dump is complete.
 fn dump_outcome(exit_code: Option<i64>, stderr: &[u8]) -> std::result::Result<(), String> {
@@ -719,6 +775,75 @@ mod tests {
     use super::*;
     use sea_orm::{DatabaseBackend, MockDatabase};
     use temps_core::EncryptionService;
+
+    /// A dump abandoned while it runs (an error, a cancelled backup) leaves
+    /// neither its container nor its files. Skips without Docker.
+    #[tokio::test]
+    async fn an_abandoned_dump_leaves_no_container_and_no_file() {
+        const IMAGE: &str = "alpine:3.20";
+        let Ok(docker) = bollard::Docker::connect_with_local_defaults() else {
+            eprintln!("Docker is not available; skipping");
+            return;
+        };
+        if docker.ping().await.is_err() {
+            eprintln!("Docker is not available; skipping");
+            return;
+        }
+        let pulled = temps_docker_util::pull_image_with_progress(
+            &docker,
+            temps_docker_util::PullSpec::new("alpine").tag(Some("3.20")),
+            |_| {},
+        )
+        .await;
+        if docker.inspect_image(IMAGE).await.is_err() {
+            eprintln!("{IMAGE} is not available ({:?}); skipping", pulled.err());
+            return;
+        }
+        let name = format!("temps-test-dump-sidecar-{}", uuid::Uuid::new_v4());
+        docker
+            .create_container(
+                Some(
+                    bollard::query_parameters::CreateContainerOptionsBuilder::new()
+                        .name(&name)
+                        .build(),
+                ),
+                bollard::models::ContainerCreateBody {
+                    image: Some(IMAGE.to_string()),
+                    cmd: Some(vec!["sleep".to_string(), "120".to_string()]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("create");
+        docker
+            .start_container(
+                &name,
+                None::<bollard::query_parameters::StartContainerOptions>,
+            )
+            .await
+            .expect("start");
+        let dir = tempfile::tempdir().expect("dir");
+        let dump = dir.path().join("dump.sql.gz");
+        std::fs::write(&dump, b"partial").expect("dump");
+
+        drop(DumpSidecar::new(docker.clone(), name.clone(), [dump.clone()]).expect("sidecar"));
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while dump.exists() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(!dump.exists(), "the partial dump must be deleted");
+        let inspected = docker
+            .inspect_container(
+                &name,
+                None::<bollard::query_parameters::InspectContainerOptions>,
+            )
+            .await;
+        assert!(
+            inspected.is_err(),
+            "the container must be gone before its files are deleted"
+        );
+    }
 
     #[test]
     fn only_a_dump_that_exited_zero_is_a_backup() {
