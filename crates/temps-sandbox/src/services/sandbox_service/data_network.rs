@@ -5,7 +5,16 @@
 //! services' containers.
 
 use super::*;
+use sea_orm::QueryTrait;
 use temps_sandbox_providers::docker::SANDBOX_NO_PROXY;
+
+/// Recorded once, before an ordinary sandbox's first attachment to its data
+/// network, so a topology change or a resume knows to reconcile it.
+const DATA_NETWORK_JOINED: &str = "data_network_joined";
+
+/// The events that show a sandbox may be on its data network. Sandboxes that
+/// joined before [`DATA_NETWORK_JOINED`] existed only have the issuance event.
+const JOIN_EVENTS: [&str; 2] = [DATA_NETWORK_JOINED, "runtime_credentials_issued"];
 
 impl SandboxService {
     /// Put the workspace and only the databases linked to its application
@@ -45,15 +54,109 @@ impl SandboxService {
         row: &sandboxes::Model,
         project_ids: &[i32],
     ) -> Result<Vec<String>, SandboxError> {
-        let containers = self
+        let ordinary = managed_application_id_from_name(&row.name).is_none();
+        if ordinary {
+            // Before the links are read: a concurrent unlink either commits
+            // first and is seen below, or finds this sandbox when it
+            // reconciles the project.
+            self.record_data_network_joined(row).await?;
+        }
+        let mut containers = self
             .application_data_service_containers(project_ids)
             .await?;
+        if ordinary {
+            // Services linked to the sandbox itself (ADR-051) share this
+            // network; the project's topology must not take them off it.
+            containers.extend(self.scoped_service_containers(row).await?);
+            containers.sort();
+            containers.dedup();
+        }
+        self.apply_data_network(row, &containers).await?;
+        Ok(containers)
+    }
+
+    async fn apply_data_network(
+        &self,
+        row: &sandboxes::Model,
+        containers: &[String],
+    ) -> Result<(), SandboxError> {
         let network_name = sandbox_data_network_name(&row.public_id)?;
         self.registry
-            .configure_application_network(row.id, &row.public_id, &network_name, &containers)
+            .configure_application_network(row.id, &row.public_id, &network_name, containers)
+            .await
+            .map_err(|error| from_agent_error(&row.public_id, error))
+    }
+
+    /// Record that `row` may be on its data network. Unlike the rest of the
+    /// timeline this is not best-effort: revocation depends on it, so a sandbox
+    /// that cannot be recorded is not attached. Only a local Docker container
+    /// can be attached, so nothing is recorded for other backends.
+    async fn record_data_network_joined(&self, row: &sandboxes::Model) -> Result<(), SandboxError> {
+        let handle = self
+            .registry
+            .get_or_recover(row.id, &row.public_id)
             .await
             .map_err(|error| from_agent_error(&row.public_id, error))?;
-        Ok(containers)
+        if handle.node_id.is_some()
+            || handle.backend != temps_sandbox_providers::SandboxBackend::Docker
+            || self.has_joined_data_network(row.id).await?
+        {
+            return Ok(());
+        }
+        sandbox_events::ActiveModel {
+            sandbox_id: Set(row.id),
+            event_type: Set(DATA_NETWORK_JOINED.to_string()),
+            detail: Set(None),
+            created_at: Set(Utc::now()),
+            ..Default::default()
+        }
+        .insert(self.db.as_ref())
+        .await?;
+        Ok(())
+    }
+
+    async fn has_joined_data_network(&self, sandbox_id: i32) -> Result<bool, SandboxError> {
+        Ok(sandbox_events::Entity::find()
+            .filter(sandbox_events::Column::SandboxId.eq(sandbox_id))
+            .filter(sandbox_events::Column::EventType.is_in(JOIN_EVENTS))
+            .one(self.db.as_ref())
+            .await?
+            .is_some())
+    }
+
+    /// Bring a stopped sandbox's data network up to date with its links before
+    /// its compute starts: the topology may have changed, or failed to apply,
+    /// while it was stopped. If the links cannot be resolved it starts with no
+    /// data service; if its old memberships cannot be removed either, it does
+    /// not start. Hold the returned guard until the row says `running`, so a
+    /// topology change in between sees running compute.
+    ///
+    /// Application workspaces are reconciled by the workspace path instead.
+    pub(super) async fn reconcile_data_network_before_start(
+        &self,
+        row: &sandboxes::Model,
+    ) -> Result<Option<tokio::sync::OwnedMutexGuard<()>>, SandboxError> {
+        if managed_application_id_from_name(&row.name).is_some() {
+            return Ok(None);
+        }
+        let guard = self.lock_application_workspace(&row.public_id).await;
+        if self.has_joined_data_network(row.id).await? {
+            let project_ids = row.project_id.into_iter().collect::<Vec<_>>();
+            if let Err(error) = self
+                .configure_application_data_network_locked(row, &project_ids)
+                .await
+            {
+                tracing::warn!(
+                    sandbox_id = %row.public_id,
+                    ?project_ids,
+                    error = %error,
+                    "could not reconcile a sandbox's data network before starting it; starting \
+                     it without its data services"
+                );
+                self.apply_data_network(row, &[]).await?;
+            }
+        }
+        Ok(Some(guard))
     }
 
     /// Return the database containers currently implied by the committed
@@ -75,11 +178,7 @@ impl SandboxService {
         row: &sandboxes::Model,
     ) -> Result<Vec<String>, SandboxError> {
         let containers = self.scoped_service_containers(row).await?;
-        let network_name = sandbox_data_network_name(&row.public_id)?;
-        self.registry
-            .configure_application_network(row.id, &row.public_id, &network_name, &containers)
-            .await
-            .map_err(|error| from_agent_error(&row.public_id, error))?;
+        self.apply_data_network(row, &containers).await?;
         Ok(containers)
     }
 
@@ -262,72 +361,84 @@ impl SandboxService {
     }
 
     /// Reconcile the data network of every sandbox attached to `project_id`
-    /// that joined it by asking for its runtime environment, so a service
-    /// unlinked from the project is taken off those networks too, not only
-    /// off application workspaces'. A sandbox that never asked is left alone:
-    /// it has no data network to narrow, and creating one would spend the
-    /// daemon's finite address pool. Application workspaces are reconciled
-    /// across all their projects by the workspace path instead.
+    /// that joined one, so a service unlinked from the project is taken off
+    /// those networks too, not only off application workspaces'. A sandbox
+    /// that never joined is left alone: it has no data network to narrow, and
+    /// creating one would spend the daemon's finite address pool. Application
+    /// workspaces are reconciled across all their projects by the workspace
+    /// path instead.
     ///
-    /// A sandbox whose network cannot be reconciled is stopped, so it cannot
-    /// keep using a connection the topology no longer grants; only a running
-    /// one that could not be stopped either is reported as a failure.
+    /// A sandbox whose network cannot be reconciled loses all its data
+    /// services, and a running one is also stopped and reported. A stopped one
+    /// is not reported, so one whose container is gone cannot block linking
+    /// services: [`Self::reconcile_data_network_before_start`] repeats this
+    /// before its compute can use the network again.
     async fn reconcile_project_sandbox_networks(
         &self,
         project_id: i32,
     ) -> Result<(), SandboxError> {
-        let rows = sandboxes::Entity::find()
-            .filter(sandboxes::Column::ProjectId.eq(project_id))
-            .filter(sandboxes::Column::Status.ne("destroyed"))
-            .all(self.db.as_ref())
-            .await?
-            .into_iter()
-            .filter(|row| managed_application_id_from_name(&row.name).is_none())
-            .collect::<Vec<_>>();
-        if rows.is_empty() {
-            return Ok(());
-        }
         let joined = sandbox_events::Entity::find()
             .select_only()
             .column(sandbox_events::Column::SandboxId)
-            .distinct()
-            .filter(sandbox_events::Column::EventType.eq("runtime_credentials_issued"))
-            .filter(sandbox_events::Column::SandboxId.is_in(rows.iter().map(|row| row.id)))
-            .into_tuple::<i32>()
+            .filter(sandbox_events::Column::EventType.is_in(JOIN_EVENTS))
+            .into_query();
+        let rows = sandboxes::Entity::find()
+            .filter(sandboxes::Column::ProjectId.eq(project_id))
+            .filter(sandboxes::Column::Status.ne("destroyed"))
+            .filter(sandboxes::Column::Id.in_subquery(joined))
             .all(self.db.as_ref())
-            .await?
-            .into_iter()
-            .collect::<std::collections::HashSet<_>>();
+            .await?;
         let mut first_error = None;
-        for row in rows.into_iter().filter(|row| joined.contains(&row.id)) {
+        for row in rows
+            .into_iter()
+            .filter(|row| managed_application_id_from_name(&row.name).is_none())
+        {
             let _sandbox_mutation = self.lock_application_workspace(&row.public_id).await;
-            if let Err(error) = self
+            let Err(error) = self
                 .configure_application_data_network_locked(&row, &[project_id])
                 .await
-            {
+            else {
+                continue;
+            };
+            tracing::error!(
+                sandbox_id = %row.public_id,
+                project_id,
+                error = %error,
+                "could not reconcile a project sandbox's data network after a topology change; \
+                 taking it off its data services and stopping its compute"
+            );
+            if let Err(detach_error) = self.apply_data_network(&row, &[]).await {
                 tracing::error!(
                     sandbox_id = %row.public_id,
-                    project_id,
-                    error = %error,
-                    "could not narrow a project sandbox's data network after a topology change; \
-                     stopping its compute"
+                    error = %detach_error,
+                    "failed to take a sandbox off its data services"
                 );
-                // Stopped compute cannot use the connection. Only a running
-                // sandbox that could not be stopped may still have it: that
-                // is the failure to report, not a stale one whose container
-                // is gone, which would otherwise block linking services.
-                let (Some(user_id), "running") = (row.user_id, row.status.as_str()) else {
-                    continue;
-                };
-                if let Err(stop_error) = self.pause_sandbox(&row.public_id, user_id).await {
-                    tracing::error!(
-                        sandbox_id = %row.public_id,
-                        error = %stop_error,
-                        "failed to stop a sandbox after its data-network reconciliation failed"
-                    );
-                    first_error.get_or_insert(error);
-                }
             }
+            // Under the lock, so a resume that was starting it has finished.
+            let status = sandboxes::Entity::find_by_id(row.id)
+                .one(self.db.as_ref())
+                .await?
+                .map(|current| current.status);
+            if status.as_deref() != Some("running") {
+                continue;
+            }
+            match row.user_id {
+                Some(user_id) => {
+                    if let Err(stop_error) = self.pause_sandbox(&row.public_id, user_id).await {
+                        tracing::error!(
+                            sandbox_id = %row.public_id,
+                            error = %stop_error,
+                            "failed to stop a sandbox after its data-network reconciliation failed"
+                        );
+                    }
+                }
+                None => tracing::error!(
+                    sandbox_id = %row.public_id,
+                    "a sandbox without an owner cannot be stopped after its data-network \
+                     reconciliation failed"
+                ),
+            }
+            first_error.get_or_insert(error);
         }
         match first_error {
             Some(error) => Err(error),
@@ -475,8 +586,8 @@ pub(super) fn bypass_proxy_for_data_services(
 ) {
     let hosts = containers
         .iter()
-        .map(String::as_str)
-        .filter(|name| is_container_host_name(name))
+        .map(|name| temps_core::sandbox_host_name(name))
+        .filter(|name| is_proxy_exempt_host(name))
         .collect::<Vec<_>>();
     if hosts.is_empty() {
         return;
@@ -497,7 +608,7 @@ pub(super) fn bypass_proxy_for_data_services(
     let candidates = SANDBOX_NO_PROXY
         .split(',')
         .chain(issued.iter().flat_map(|value| value.split(',')))
-        .chain(hosts.iter().copied());
+        .chain(hosts.iter().map(AsRef::as_ref));
     for entry in candidates {
         let entry = entry.trim();
         if !entry.is_empty() && seen.insert(entry) {
@@ -509,30 +620,23 @@ pub(super) fn bypass_proxy_for_data_services(
     variables.insert("no_proxy".to_string(), value);
 }
 
-/// Whether `name` may go into `NO_PROXY`. Clients read each entry as a domain
-/// suffix too (`dev` also matches `api.example.dev`), so a name goes in only
-/// when its first label has a hyphen: then it can match itself and its own
-/// subdomains, never a top-level domain or someone else's domain such as
-/// `example.com`. Punycode labels (`xn--…`) do not count as a hyphen. Every
-/// container name Temps gives a data service (`postgres-<name>`,
-/// `rustfs-<name>`, also with a dotted service name such as
-/// `rustfs-files.prod`) qualifies; an imported container named otherwise is
-/// left out, and a client that honours the proxy then cannot reach it, rather
-/// than other hosts skipping the proxy.
-fn is_container_host_name(name: &str) -> bool {
-    let valid_characters = name
-        .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'));
-    let mut labels = name.split('.');
-    let first = labels.next().unwrap_or_default();
-    valid_characters
-        && !name.split('.').any(str::is_empty)
-        && first
+/// Whether `host` may go into `NO_PROXY`. Clients read each entry as a domain
+/// suffix too (`dev` also matches `api.example.dev`), so only a single label
+/// with a hyphen goes in: no top-level domain looks like that, except a
+/// punycode one (`xn--…`), which is refused. Every container name Temps gives a
+/// data service (`postgres-<name>`, `rustfs-<name>`) qualifies, and a dotted
+/// one does through its [`temps_core::sandbox_host_name`]; an imported
+/// container named otherwise is left out, and a client that honours the proxy
+/// then cannot reach it, rather than other hosts skipping the proxy.
+fn is_proxy_exempt_host(host: &str) -> bool {
+    host.bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+        && host
             .bytes()
             .next()
             .is_some_and(|byte| byte.is_ascii_alphanumeric())
-        && first.contains('-')
-        && !first.to_ascii_lowercase().starts_with("xn--")
+        && host.contains('-')
+        && !host.to_ascii_lowercase().starts_with("xn--")
 }
 
 #[cfg(test)]

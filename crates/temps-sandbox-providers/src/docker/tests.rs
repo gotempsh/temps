@@ -510,6 +510,18 @@ fn application_network_reconnects_compute_after_services() {
 }
 
 #[test]
+fn a_dotted_service_container_joins_under_its_sandbox_host_name() {
+    assert!(application_network_endpoint("rustfs-files").is_none());
+    let endpoint = application_network_endpoint("rustfs-files.prod").expect("aliased");
+    assert_eq!(
+        endpoint.aliases,
+        Some(vec![
+            temps_core::sandbox_host_name("rustfs-files.prod").into_owned()
+        ])
+    );
+}
+
+#[test]
 fn turn_scoped_chat_capabilities_are_owned_by_the_runtime_user() {
     assert!(is_turn_secret_path(
         "/run/secrets/temps-chat-mcp-random.json"

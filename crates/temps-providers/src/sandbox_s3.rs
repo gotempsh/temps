@@ -350,7 +350,7 @@ pub fn signing_key(
 /// The variables a sandbox runs with: the names a deployment gets, so an
 /// application reads them unchanged, plus the session token a temporary key
 /// needs. `container` and `port` are where the sandbox dials the service on
-/// its data network.
+/// its data network, under [`temps_core::sandbox_host_name`].
 pub fn environment(
     container: &str,
     port: u16,
@@ -358,11 +358,12 @@ pub fn environment(
     bucket: &str,
     credentials: &TemporaryCredentials,
 ) -> HashMap<String, String> {
-    let endpoint = format!("http://{container}:{port}");
+    let host = temps_core::sandbox_host_name(container);
+    let endpoint = format!("http://{host}:{port}");
     HashMap::from([
         ("S3_BUCKET".to_string(), bucket.to_string()),
         ("S3_ENDPOINT".to_string(), endpoint.clone()),
-        ("S3_HOST".to_string(), container.to_string()),
+        ("S3_HOST".to_string(), host.into_owned()),
         ("S3_PORT".to_string(), port.to_string()),
         ("S3_ACCESS_KEY".to_string(), credentials.access_key.clone()),
         ("S3_SECRET_KEY".to_string(), credentials.secret_key.clone()),
@@ -1037,6 +1038,22 @@ mod tests {
         assert_eq!(env["AWS_SESSION_TOKEN"], "tmp-session-token");
         assert_eq!(env["S3_SESSION_TOKEN"], "tmp-session-token");
         assert_eq!(env["S3_BUCKET"], "shop-api.sandbox");
+    }
+
+    #[test]
+    fn a_dotted_container_is_dialled_by_its_sandbox_host_name() {
+        let env = environment(
+            "rustfs-files.prod",
+            9000,
+            "us-east-1",
+            "shop-api.sandbox",
+            &credentials(),
+        );
+        let host = temps_core::sandbox_host_name("rustfs-files.prod");
+        assert!(!host.contains('.'), "{host}");
+        assert_eq!(env["S3_HOST"], host);
+        assert_eq!(env["S3_ENDPOINT"], format!("http://{host}:9000"));
+        assert_eq!(env["AWS_ENDPOINT_URL"], format!("http://{host}:9000"));
     }
 
     #[test]

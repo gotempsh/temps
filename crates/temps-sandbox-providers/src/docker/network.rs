@@ -78,6 +78,18 @@ pub(super) fn application_network_connection_order(
     containers
 }
 
+/// The endpoint settings for attaching `container` to an application network:
+/// an alias when sandboxes dial it under another host name than its own.
+pub(super) fn application_network_endpoint(
+    container: &str,
+) -> Option<bollard::models::EndpointSettings> {
+    let host = temps_core::sandbox_host_name(container);
+    (host != container).then(|| bollard::models::EndpointSettings {
+        aliases: Some(vec![host.into_owned()]),
+        ..Default::default()
+    })
+}
+
 /// Internal-only Docker network for workspace/agent sandboxes, the preview
 /// gateway, and the managed egress proxy. The versioned name is intentional:
 /// Docker cannot change an existing bridge from external to internal, and
@@ -260,6 +272,42 @@ pub(super) fn network_labelled_for_another_gateway<'a>(
 }
 
 impl DockerSandboxProvider {
+    /// Whether the endpoint of `container_id` (named `name`) on an application
+    /// network has the alias sandboxes dial it by. Always so for a container
+    /// dialled by its own name.
+    pub(super) async fn has_application_alias(
+        &self,
+        network_name: &str,
+        container_id: &str,
+        name: &str,
+    ) -> Result<bool, AgentError> {
+        let Some(alias) = application_network_endpoint(name)
+            .and_then(|endpoint| endpoint.aliases)
+            .and_then(|aliases| aliases.into_iter().next())
+        else {
+            return Ok(true);
+        };
+        let container = self
+            .docker
+            .inspect_container(
+                container_id,
+                None::<bollard::query_parameters::InspectContainerOptions>,
+            )
+            .await
+            .map_err(|error| AgentError::SandboxProviderUnavailable {
+                provider: "docker".to_string(),
+                reason: format!(
+                    "inspect container '{name}' on application network '{network_name}': {error}"
+                ),
+            })?;
+        Ok(container
+            .network_settings
+            .and_then(|settings| settings.networks)
+            .and_then(|mut networks| networks.remove(network_name))
+            .and_then(|endpoint| endpoint.aliases)
+            .is_some_and(|aliases| aliases.contains(&alias)))
+    }
+
     /// Ensure a platform-independent, fail-closed sandbox network.
     ///
     /// Sandboxes and the preview gateway live on an internal Docker bridge with

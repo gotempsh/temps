@@ -222,7 +222,8 @@ pub use runtime::{
     ServiceEndpointScheme, EXECUTION_ENVIRONMENT_VARIABLE, LEGACY_DEPLOYMENT_MODE_VARIABLE,
 };
 pub use sandbox_runtime::{
-    SandboxRuntimeCredentialsError, SandboxRuntimeCredentialsProvider, SandboxScope,
+    sandbox_host_name, SandboxRuntimeCredentialsError, SandboxRuntimeCredentialsProvider,
+    SandboxScope,
 };
 pub use secrets_manager::SecretsManagerResolver;
 pub use sensitive_action::{

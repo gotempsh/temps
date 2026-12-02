@@ -89,6 +89,7 @@ impl SandboxService {
                 operation: "resume".into(),
             });
         }
+        let _network_guard = self.reconcile_data_network_before_start(&row).await?;
         self.registry
             .start(row.id, public_id_value)
             .await
@@ -449,13 +450,16 @@ impl SandboxService {
         // Bounded: a wake happens inline on a user's request, and a wedged
         // container runtime would otherwise hang that request forever with no
         // way for the caller to tell a slow start from a dead daemon.
-        match tokio::time::timeout(
-            WAKE_TIMEOUT,
-            self.registry.start(sandbox_id, &public_id_value),
-        )
-        .await
-        {
-            Ok(result) => result.map_err(|e| from_agent_error(&public_id_value, e))?,
+        let start = async {
+            let guard = self.reconcile_data_network_before_start(&row).await?;
+            self.registry
+                .start(sandbox_id, &public_id_value)
+                .await
+                .map_err(|e| from_agent_error(&public_id_value, e))?;
+            Ok::<_, SandboxError>(guard)
+        };
+        let _network_guard = match tokio::time::timeout(WAKE_TIMEOUT, start).await {
+            Ok(result) => result?,
             Err(_) => {
                 return Err(SandboxError::InvalidState {
                     sandbox_id: public_id_value.clone(),
@@ -467,7 +471,7 @@ impl SandboxService {
                     ),
                 });
             }
-        }
+        };
         self.enforce_stored_egress_policy(&row).await?;
 
         let now = Utc::now();

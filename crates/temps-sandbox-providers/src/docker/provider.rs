@@ -291,11 +291,32 @@ impl SandboxProvider for DockerSandboxProvider {
                 is_sandbox.then(|| container_id.clone())
             });
 
-        // Disconnect application compute on every reconciliation, including
-        // topology narrowing. Removing only a database endpoint can leave an
-        // already-open TCP socket usable; removing the sandbox endpoint tears
-        // down those connections before the new allow-list is installed.
-        if let Some(container_id) = sandbox_endpoint {
+        let mut stale = Vec::new();
+        for (container_id, endpoint) in &network_containers {
+            let is_sandbox = container_id == &handle.sandbox_id
+                || endpoint.name.as_deref() == Some(handle.sandbox_name.as_str());
+            if is_sandbox {
+                continue;
+            }
+            let current = match endpoint.name.as_deref() {
+                Some(name) if allowed_names.contains(name) => {
+                    self.has_application_alias(network_name, container_id, name)
+                        .await?
+                }
+                _ => false,
+            };
+            if !current {
+                stale.push(container_id.clone());
+            }
+        }
+
+        // Narrowing the network disconnects the application compute too.
+        // Removing only a database endpoint can leave an already-open TCP
+        // socket usable; removing the sandbox endpoint tears down those
+        // connections before the new allow-list is installed. A change that
+        // only adds services has nothing to tear down, and keeps the
+        // connections to the services that stay.
+        if let Some(container_id) = sandbox_endpoint.filter(|_| !stale.is_empty()) {
             self.docker
                 .disconnect_network(
                     network_name,
@@ -314,19 +335,7 @@ impl SandboxProvider for DockerSandboxProvider {
                 })?;
         }
 
-        for (container_id, endpoint) in network_containers {
-            let is_sandbox = container_id == handle.sandbox_id
-                || endpoint.name.as_deref() == Some(handle.sandbox_name.as_str());
-            if is_sandbox {
-                continue;
-            }
-            let allowed = endpoint
-                .name
-                .as_deref()
-                .is_some_and(|name| allowed_names.contains(name));
-            if allowed {
-                continue;
-            }
+        for container_id in stale {
             self.docker
                 .disconnect_network(
                     network_name,
@@ -349,8 +358,8 @@ impl SandboxProvider for DockerSandboxProvider {
             application_network_connection_order(&handle.sandbox_id, service_containers)
         {
             let request = bollard::models::NetworkConnectRequest {
+                endpoint_config: application_network_endpoint(&container),
                 container: container.clone(),
-                endpoint_config: None,
             };
             if let Err(error) = self.docker.connect_network(network_name, request).await {
                 // Docker reports a conflict when the endpoint is already
