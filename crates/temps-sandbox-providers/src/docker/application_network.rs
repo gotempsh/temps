@@ -309,21 +309,34 @@ async fn only_a_revocation_drops_a_sandboxs_open_connections() {
     }
 }
 
-/// A Docker daemon whose data network holds the sandbox, a database and a
-/// dotted service, and which answers inspecting the latter with `status`.
-/// Returns its client and the requests it was sent, oldest first.
-async fn daemon_failing_alias_inspection(
-    network: &'static str,
-    dotted: &'static str,
-    status: &'static str,
-) -> (Docker, Arc<std::sync::Mutex<Vec<String>>>) {
+const FAKE_NETWORK: &str = "temps-sandbox-data-fake";
+const DOTTED: &str = "rustfs-files.prod";
+const OTHER_DOTTED: &str = "rustfs-media.prod";
+
+/// What became of the dotted services since the network was read.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Dotted {
+    /// Their containers were replaced by ones of the same names.
+    Replaced,
+    /// Their containers are gone.
+    Absent,
+    /// The daemon cannot inspect them.
+    Uninspectable,
+    /// The first one inspected has no alias, and no other can be inspected.
+    OnlyFirstInspectable,
+}
+
+/// A Docker daemon whose data network holds the sandbox, a database and the
+/// dotted services. Returns its client and the requests it was sent, oldest
+/// first.
+async fn fake_daemon(dotted: Dotted) -> (Docker, Arc<std::sync::Mutex<Vec<String>>>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind a fake daemon");
     let address = listener.local_addr().expect("fake daemon address");
-    let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let requests = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let recorder = requests.clone();
     tokio::spawn(async move {
         while let Ok((mut socket, _)) = listener.accept().await {
@@ -355,28 +368,61 @@ async fn daemon_failing_alias_inspection(
                         break (line, body.to_string());
                     }
                 };
+                let no_container = (
+                    "404 Not Found",
+                    r#"{"message":"No such container"}"#.to_string(),
+                );
                 let (status, answer) = if line.contains("/containers/json") {
                     ("200 OK", "[]".to_string())
-                } else if line.contains(&format!("/containers/{dotted}-id/json")) {
-                    (status, r#"{"message":"inspection failed"}"#.to_string())
-                } else if line.starts_with("GET") && line.contains(&format!("/networks/{network}"))
+                } else if line.starts_with("GET") && line.contains("/containers/") {
+                    let inspected = recorder
+                        .lock()
+                        .expect("requests")
+                        .iter()
+                        .any(|request| request.contains("-id/json"));
+                    match dotted {
+                        Dotted::Replaced | Dotted::Absent => no_container.clone(),
+                        Dotted::OnlyFirstInspectable if !inspected => ("200 OK", "{}".to_string()),
+                        Dotted::Uninspectable | Dotted::OnlyFirstInspectable => (
+                            "500 Internal Server Error",
+                            r#"{"message":"inspection failed"}"#.to_string(),
+                        ),
+                    }
+                } else if line.contains("/connect") {
+                    let request: serde_json::Value =
+                        serde_json::from_str(&body).expect("a connect request");
+                    let container = request["Container"].as_str().unwrap_or_default();
+                    let known = container == "sandbox-id"
+                        || ([DOTTED, OTHER_DOTTED].contains(&container)
+                            && dotted != Dotted::Absent);
+                    if known {
+                        ("200 OK", String::new())
+                    } else {
+                        no_container.clone()
+                    }
+                } else if line.starts_with("GET")
+                    && line.contains(&format!("/networks/{FAKE_NETWORK}"))
                 {
                     (
                         "200 OK",
                         serde_json::json!({
-                            "Name": network, "Driver": "bridge",
+                            "Name": FAKE_NETWORK, "Driver": "bridge",
                             "Internal": true, "EnableIPv6": false,
                             "Labels": {"sh.temps.sandbox-data-network": "true"},
                             "Containers": {
                                 "sandbox-id": {"Name": "sandbox"},
                                 "database-id": {"Name": "database"},
-                                (format!("{dotted}-id")): {"Name": dotted},
+                                (format!("{DOTTED}-id")): {"Name": DOTTED},
+                                (format!("{OTHER_DOTTED}-id")): {"Name": OTHER_DOTTED},
                             },
                         })
                         .to_string(),
                     )
                 } else if line.starts_with("GET") {
-                    ("200 OK", serde_json::json!([{"Name": network}]).to_string())
+                    (
+                        "200 OK",
+                        serde_json::json!([{"Name": FAKE_NETWORK}]).to_string(),
+                    )
                 } else {
                     ("200 OK", String::new())
                 };
@@ -401,42 +447,95 @@ async fn daemon_failing_alias_inspection(
     (docker, requests)
 }
 
+/// The result of reconciling the fake daemon's network to `services`, and the
+/// requests that took.
+async fn reconcile_fake(dotted: Dotted, services: &[&str]) -> (bool, Vec<String>) {
+    let (docker, requests) = fake_daemon(dotted).await;
+    let provider = DockerSandboxProvider::new(Arc::new(docker), DockerSandboxConfig::default());
+    let handle = SandboxHandle {
+        node_id: None,
+        sandbox_id: "sandbox-id".to_string(),
+        sandbox_name: "sandbox".to_string(),
+        work_dir: std::path::PathBuf::from("/workspace"),
+        backend: crate::SandboxBackend::Docker,
+        image: IMAGE.to_string(),
+        conditions: Vec::new(),
+    };
+    let services = services
+        .iter()
+        .map(|name| name.to_string())
+        .collect::<Vec<_>>();
+    let applied = provider
+        .configure_application_network(&handle, FAKE_NETWORK, &services)
+        .await
+        .is_ok();
+    let requests = requests.lock().expect("requests").clone();
+    (applied, requests)
+}
+
+/// Whether `request` connects `service` under the alias sandboxes dial it by.
+fn connects_under_alias(request: &str, service: &str) -> bool {
+    let alias = format!("\"{}\"", temps_core::sandbox_host_name(service));
+    request.contains("/connect ")
+        && request.contains(&format!("\"{service}\""))
+        && request.contains(&alias)
+}
+
 /// A service that stays, but cannot be inspected, must not keep one that was
-/// unlinked on the network.
+/// unlinked on the network. A replacement is attached under its alias; one that
+/// is gone is reported.
 #[tokio::test]
 async fn a_failed_alias_inspection_does_not_delay_a_revocation() {
-    const NETWORK: &str = "temps-sandbox-data-fake";
-    const DOTTED: &str = "rustfs-files.prod";
-    for (status, succeeds) in [
-        // Replaced since the network was read.
-        ("404 Not Found", true),
-        ("500 Internal Server Error", false),
+    for (dotted, applies) in [
+        (Dotted::Replaced, true),
+        (Dotted::Absent, false),
+        (Dotted::Uninspectable, false),
     ] {
-        let (docker, requests) = daemon_failing_alias_inspection(NETWORK, DOTTED, status).await;
-        let provider = DockerSandboxProvider::new(Arc::new(docker), DockerSandboxConfig::default());
-        let handle = SandboxHandle {
-            node_id: None,
-            sandbox_id: "sandbox-id".to_string(),
-            sandbox_name: "sandbox".to_string(),
-            work_dir: std::path::PathBuf::from("/workspace"),
-            backend: crate::SandboxBackend::Docker,
-            image: IMAGE.to_string(),
-            conditions: Vec::new(),
-        };
+        let (applied, requests) = reconcile_fake(dotted, &[DOTTED, OTHER_DOTTED]).await;
 
-        let result = provider
-            .configure_application_network(&handle, NETWORK, &[DOTTED.to_string()])
-            .await;
-
-        assert_eq!(result.is_ok(), succeeds, "{status}: {result:?}");
-        let requests = requests.lock().expect("requests").clone();
+        assert_eq!(applied, applies, "{dotted:?}: {requests:?}");
         for detached in ["sandbox-id", "database-id"] {
             assert!(
                 requests
                     .iter()
                     .any(|request| request.contains("/disconnect") && request.contains(detached)),
-                "{status}: {detached} is detached: {requests:?}"
+                "{dotted:?}: {detached} is detached: {requests:?}"
+            );
+        }
+        for service in [DOTTED, OTHER_DOTTED] {
+            assert_eq!(
+                requests
+                    .iter()
+                    .any(|request| connects_under_alias(request, service)),
+                applies || (dotted == Dotted::Absent && service == DOTTED),
+                "{dotted:?}: {service}: {requests:?}"
             );
         }
     }
+}
+
+/// A service detached to get its alias is back before the next is looked at.
+#[tokio::test]
+async fn a_failed_alias_inspection_does_not_leave_another_service_detached() {
+    let (applied, requests) = reconcile_fake(
+        Dotted::OnlyFirstInspectable,
+        &["database", DOTTED, OTHER_DOTTED],
+    )
+    .await;
+
+    assert!(!applied, "the failed inspection is reported: {requests:?}");
+    let detached = requests
+        .iter()
+        .position(|request| request.contains("/disconnect"))
+        .expect("the one without its alias is detached");
+    let service = [DOTTED, OTHER_DOTTED]
+        .into_iter()
+        .find(|service| requests[detached].contains(&format!("{service}-id")))
+        .expect("a dotted service");
+    assert!(
+        requests[detached..]
+            .iter()
+            .any(|request| connects_under_alias(request, service)),
+        "{service} is attached again: {requests:?}"
+    );
 }

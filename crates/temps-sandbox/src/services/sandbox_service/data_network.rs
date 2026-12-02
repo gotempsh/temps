@@ -723,11 +723,16 @@ impl SandboxService {
     /// Reconcile one application's workspace, whether it runs or not: the row
     /// of one that is being started still says `stopped`, and a wake uses the
     /// memberships it finds. The lock it takes excludes the request preparing
-    /// the workspace, which read the topology before it.
+    /// the workspace, which read the topology before it. The projects are read
+    /// under that lock: a project removed while it was awaited must not be
+    /// given back.
     async fn reconcile_workspace_network(
         &self,
         application: &ai_applications::Model,
     ) -> Result<(), SandboxError> {
+        let _workspace_mutation = self
+            .lock_application_workspace(&application.public_id)
+            .await;
         let project_ids = ai_application_projects::Entity::find()
             .filter(ai_application_projects::Column::ApplicationId.eq(application.id))
             .all(self.db.as_ref())
@@ -741,33 +746,37 @@ impl SandboxService {
         else {
             return Ok(());
         };
+        let row = self
+            .find_by_public_id(&summary.public_id, application.created_by)
+            .await?;
         if !matches!(summary.status.as_str(), "running" | "recovering") {
             return self
-                .reconcile_stopped_workspace_network(application, &summary.public_id, &project_ids)
+                .reconcile_stopped_workspace_network(application, &row, &project_ids)
                 .await;
         }
         let Err(error) = self
-            .synchronize_application_data_network(
-                application.created_by,
-                &application.public_id,
-                &summary.public_id,
-                &project_ids,
-            )
+            .configure_application_data_network_locked(&row, &project_ids)
             .await
         else {
             return Ok(());
         };
-        self.quarantine_workspace(application, &error).await;
-        if let Err(stop_error) = self
-            .pause_sandbox(&summary.public_id, application.created_by)
+        self.quarantine_workspace(application, &error, false).await;
+        match self
+            .pause_sandbox(&row.public_id, application.created_by)
             .await
         {
-            tracing::error!(
+            // A row that already said `stopped` was not confirmed by the
+            // provider.
+            Ok(_) => {
+                self.stop_quarantined_workspace(application, &row, &error)
+                    .await
+            }
+            Err(stop_error) => tracing::error!(
                 application_id = %application.public_id,
-                sandbox_id = %summary.public_id,
+                sandbox_id = %row.public_id,
                 error = %stop_error,
                 "Failed to stop workspace after data-network reconciliation failure"
-            );
+            ),
         }
         Err(error)
     }
@@ -776,19 +785,13 @@ impl SandboxService {
     /// say `running`. One without a data network is left alone. One whose
     /// topology cannot be applied loses all its data services until the next
     /// request prepares it; if that fails too, whatever compute it has is
-    /// stopped and the workspace quarantined.
+    /// stopped and the workspace quarantined. The caller holds its lock.
     async fn reconcile_stopped_workspace_network(
         &self,
         application: &ai_applications::Model,
-        sandbox_public_id: &str,
+        row: &sandboxes::Model,
         project_ids: &[i32],
     ) -> Result<(), SandboxError> {
-        let _workspace_mutation = self
-            .lock_application_workspace(&application.public_id)
-            .await;
-        let row = self
-            .find_by_public_id(sandbox_public_id, application.created_by)
-            .await?;
         let network_name = sandbox_data_network_name(&row.public_id)?;
         let exists = self
             .registry
@@ -798,7 +801,7 @@ impl SandboxService {
         let reconciled = match exists {
             Ok(false) => return Ok(()),
             Ok(true) => self
-                .configure_application_data_network_locked(&row, project_ids)
+                .configure_application_data_network_locked(row, project_ids)
                 .await
                 .map(|_| ()),
             Err(error) => Err(error),
@@ -822,9 +825,24 @@ impl SandboxService {
             error = %detach_error,
             "failed to take a stopped workspace off its data services; stopping any compute it has"
         );
-        self.quarantine_workspace(application, &error).await;
+        self.quarantine_workspace(application, &error, false).await;
+        self.stop_quarantined_workspace(application, row, &error)
+            .await;
+        Err(error)
+    }
+
+    /// Stop whatever compute a quarantined workspace has, and say so once the
+    /// provider confirmed it.
+    async fn stop_quarantined_workspace(
+        &self,
+        application: &ai_applications::Model,
+        row: &sandboxes::Model,
+        error: &SandboxError,
+    ) {
         match self.registry.stop(row.id, &row.public_id).await {
-            Ok(()) | Err(temps_agent_core::error::AgentError::SandboxNotFound { .. }) => {}
+            Ok(()) | Err(temps_agent_core::error::AgentError::SandboxNotFound { .. }) => {
+                self.quarantine_workspace(application, error, true).await;
+            }
             Err(stop_error) => tracing::error!(
                 application_id = %application.public_id,
                 sandbox_id = %row.public_id,
@@ -832,17 +850,22 @@ impl SandboxService {
                 "Failed to stop workspace after data-network reconciliation failure"
             ),
         }
-        Err(error)
     }
 
+    /// Record the quarantine of a workspace. `stopped` says that its compute is
+    /// known to be down.
     async fn quarantine_workspace(
         &self,
         application: &ai_applications::Model,
         error: &SandboxError,
+        stopped: bool,
     ) {
-        let reason = format!(
-            "Application data-network reconciliation failed; workspace compute was stopped: {error}"
-        );
+        let compute = if stopped {
+            "workspace compute was stopped"
+        } else {
+            "the workspace was quarantined, but its compute is not confirmed stopped"
+        };
+        let reason = format!("Application data-network reconciliation failed; {compute}: {error}");
         if let Err(persist_error) = ai_application_workspaces::Entity::update_many()
             .col_expr(
                 ai_application_workspaces::Column::DesiredState,

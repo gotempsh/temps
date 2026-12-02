@@ -113,6 +113,8 @@ struct RecordingProvider {
     slow_start: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
     /// A start that brings the compute up still reports an error.
     fail_start: bool,
+    /// The provider cannot stop the compute.
+    fail_stop: bool,
 }
 
 fn handle_for(name: &str) -> SandboxHandle {
@@ -199,6 +201,11 @@ impl SandboxProvider for RecordingProvider {
 
     async fn stop(&self, _handle: &SandboxHandle) -> Result<(), AgentError> {
         self.stops.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self.fail_stop {
+            return Err(AgentError::Validation {
+                message: "compute could not be stopped".to_string(),
+            });
+        }
         Ok(())
     }
 
@@ -1280,7 +1287,11 @@ async fn compute_is_stopped_when_its_start_reports_an_error() {
 /// A wake whose caller gives up while the provider is starting `row`'s
 /// compute. Returns, once the start has ended, the statements it ran and how
 /// often the compute was stopped.
-async fn abandoned_wake(row: sandboxes::Model, after: Vec<sandboxes::Model>) -> (String, usize) {
+async fn abandoned_wake(
+    row: sandboxes::Model,
+    after: Vec<sandboxes::Model>,
+    unknown: bool,
+) -> (String, usize) {
     let row = sandboxes::Model {
         lifecycle: "workspace".to_string(),
         ..row
@@ -1298,6 +1309,7 @@ async fn abandoned_wake(row: sandboxes::Model, after: Vec<sandboxes::Model>) -> 
     let provider = RecordingProvider {
         no_network: true,
         down: true,
+        unknown,
         slow_start: Some((started.clone(), finish.clone())),
         ..Default::default()
     };
@@ -1335,7 +1347,7 @@ async fn abandoned_wake(row: sandboxes::Model, after: Vec<sandboxes::Model>) -> 
 
 #[tokio::test]
 async fn a_start_outlives_the_wake_that_gave_up_on_it() {
-    let (sql, stops) = abandoned_wake(stopped_row(), vec![sandbox_row()]).await;
+    let (sql, stops) = abandoned_wake(stopped_row(), vec![sandbox_row()], false).await;
     assert!(sql.contains("UPDATE"), "its row says running: {sql}");
     assert!(sql.contains("woken"), "{sql}");
     assert_eq!(stops, 0, "the retry finds it up");
@@ -1348,9 +1360,23 @@ async fn an_application_workspace_whose_wake_was_abandoned_is_stopped_again() {
         ..stopped_row()
     };
     assert!(managed_application_id_from_name(&workspace.name).is_some());
-    let (sql, stops) = abandoned_wake(workspace.clone(), vec![workspace]).await;
+    let (sql, stops) = abandoned_wake(workspace.clone(), vec![workspace], false).await;
     assert!(!sql.contains("UPDATE"), "never marked running: {sql}");
     assert_eq!(stops, 1, "its network may be out of date");
+}
+
+#[tokio::test]
+async fn an_abandoned_wake_of_compute_that_may_have_been_up_is_recorded() {
+    let workspace = sandboxes::Model {
+        name: "ai-application:app_deadbeef01234567".to_string(),
+        ..stopped_row()
+    };
+    let (sql, stops) = abandoned_wake(workspace.clone(), vec![workspace], true).await;
+    assert_eq!(stops, 0, "it may not be this start's to stop");
+    assert!(
+        sql.contains("UPDATE") && sql.contains("running"),
+        "a row that says stopped would hide it: {sql}"
+    );
 }
 
 #[tokio::test]
@@ -1634,6 +1660,14 @@ async fn reconcile_stopped_workspace(
     provider: RecordingProvider,
     service_id: i32,
 ) -> (Result<(), SandboxError>, Vec<(String, Vec<String>)>, String) {
+    reconcile_workspace(provider, service_id, stopped_row()).await
+}
+
+async fn reconcile_workspace(
+    provider: RecordingProvider,
+    service_id: i32,
+    row: sandboxes::Model,
+) -> (Result<(), SandboxError>, Vec<(String, Vec<String>)>, String) {
     let now = Utc::now();
     let application = ai_applications::Model {
         id: 5,
@@ -1654,7 +1688,7 @@ async fn reconcile_stopped_workspace(
     };
     let workspace = sandboxes::Model {
         name: "ai-application:app_example".to_string(),
-        ..stopped_row()
+        ..row
     };
     let mut db = MockDatabase::new(DatabaseBackend::Postgres)
         .append_query_results([Vec::<std::collections::BTreeMap<String, sea_orm::Value>>::new()])
@@ -1662,7 +1696,7 @@ async fn reconcile_stopped_workspace(
         .append_query_results([vec![application]])
         .append_query_results([vec![application_project]])
         .append_query_results([vec![workspace.clone()]])
-        .append_query_results([vec![workspace]])
+        .append_query_results([vec![workspace.clone()]])
         .append_query_results([vec![link(1, PROJECT, service_id)]])
         .append_query_results([vec![service(service_id, "files", "s3")]])
         .append_query_results([Vec::<service_members::Model>::new()]);
@@ -1671,11 +1705,18 @@ async fn reconcile_stopped_workspace(
         db = db.append_query_results([vec![service(service_id, "files", "s3")]]);
     }
     let db = Arc::new(
-        db.append_exec_results([sea_orm::MockExecResult {
-            last_insert_id: 0,
-            rows_affected: 1,
-        }])
-        .into_connection(),
+        // Pausing it: the row before, the row after, and the event.
+        db.append_query_results([vec![workspace.clone()]])
+            .append_query_results([vec![workspace]])
+            .append_query_results([vec![joined_event()]])
+            .append_exec_results(vec![
+                sea_orm::MockExecResult {
+                    last_insert_id: 0,
+                    rows_affected: 1,
+                };
+                2
+            ])
+            .into_connection(),
     );
     let (service, networks) = service_with_provider(db.clone(), provider);
     let result = service
@@ -1734,4 +1775,67 @@ async fn a_stopped_workspace_that_cannot_be_detached_is_stopped_and_quarantined(
     result.expect_err("it may still reach the service");
     assert_eq!(stops.load(std::sync::atomic::Ordering::SeqCst), 1);
     assert!(log.contains("quarantined"), "{log}");
+    assert!(log.contains("workspace compute was stopped"), "{log}");
+}
+
+#[tokio::test]
+async fn a_workspace_is_only_said_to_be_stopped_once_it_is() {
+    for row in [stopped_row(), sandbox_row()] {
+        for (fail_stop, stopped) in [(false, true), (true, false)] {
+            let (result, _, log) = reconcile_workspace(
+                RecordingProvider {
+                    fail_network: true,
+                    fail_stop,
+                    ..Default::default()
+                },
+                S3_SERVICE,
+                row.clone(),
+            )
+            .await;
+            result.expect_err("it may still reach the service");
+            assert!(log.contains("not confirmed stopped"), "{log}");
+            assert_eq!(
+                log.contains("workspace compute was stopped"),
+                stopped,
+                "{}: {log}",
+                row.status
+            );
+        }
+    }
+}
+
+/// A project removed while the workspace was busy must not be given back.
+#[tokio::test]
+async fn a_workspaces_projects_are_read_under_its_lock() {
+    let now = Utc::now();
+    let application = ai_applications::Model {
+        id: 5,
+        public_id: "app_example".to_string(),
+        name: "Example".to_string(),
+        description: None,
+        status: "active".to_string(),
+        created_by: 1,
+        created_at: now,
+        updated_at: now,
+    };
+    let db = Arc::new(MockDatabase::new(DatabaseBackend::Postgres).into_connection());
+    let (service, _) = service_with(db.clone());
+
+    let busy = service.lock_application_workspace("app_example").await;
+    let waiting = tokio::time::timeout(
+        std::time::Duration::from_millis(20),
+        service.reconcile_workspace_network(&application),
+    )
+    .await;
+
+    assert!(waiting.is_err(), "it waits for the workspace");
+    drop(busy);
+    drop(service);
+    assert!(
+        Arc::try_unwrap(db)
+            .expect("only handle")
+            .into_transaction_log()
+            .is_empty(),
+        "nothing is read before the lock is held"
+    );
 }

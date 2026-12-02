@@ -356,6 +356,36 @@ impl DockerSandboxProvider {
             .is_some_and(|aliases| aliases.contains(&alias)))
     }
 
+    /// Put `container` on an application network, under the name sandboxes
+    /// dial it by.
+    pub(super) async fn attach_to_application_network(
+        &self,
+        handle: &SandboxHandle,
+        network_name: &str,
+        container: &str,
+    ) -> Result<(), AgentError> {
+        let request = bollard::models::NetworkConnectRequest {
+            endpoint_config: application_network_endpoint(container),
+            container: container.to_string(),
+        };
+        let Err(error) = self.docker.connect_network(network_name, request).await else {
+            return Ok(());
+        };
+        // Docker reports a conflict when the endpoint is already attached.
+        // Treat only that idempotent case as success.
+        let message = error.to_string();
+        if message.contains("already exists") || message.contains("already connected") {
+            return Ok(());
+        }
+        Err(AgentError::SandboxExecFailed {
+            run_id: 0,
+            sandbox_id: handle.sandbox_id.clone(),
+            reason: format!(
+                "attach container '{container}' to application network '{network_name}': {message}"
+            ),
+        })
+    }
+
     /// Take `container_id` off an application network. One that is gone
     /// already is off it.
     pub(super) async fn detach_from_application_network(

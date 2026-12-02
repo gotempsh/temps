@@ -511,8 +511,8 @@ fn application_network_reconnects_compute_after_services() {
 
 #[test]
 fn a_dotted_service_container_joins_under_its_sandbox_host_name() {
-    assert!(application_network_endpoint("rustfs-files").is_none());
-    let endpoint = application_network_endpoint("rustfs-files.prod").expect("aliased");
+    assert!(network::application_network_endpoint("rustfs-files").is_none());
+    let endpoint = network::application_network_endpoint("rustfs-files.prod").expect("aliased");
     assert_eq!(
         endpoint.aliases,
         Some(vec![

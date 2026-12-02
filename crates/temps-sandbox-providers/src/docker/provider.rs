@@ -359,8 +359,9 @@ impl SandboxProvider for DockerSandboxProvider {
                 .await?;
         }
         // Only now: nothing about a service that stays may delay a revocation.
-        // One attached without the alias it is dialled by is reattached with it
-        // below; only its own connections drop.
+        // One attached without the alias it is dialled by is reattached with
+        // it; only its own connections drop. At once, so that failing on a
+        // later one does not leave it detached.
         for (container_id, name) in retained {
             if !self
                 .has_application_alias(network_name, &container_id, &name)
@@ -368,30 +369,16 @@ impl SandboxProvider for DockerSandboxProvider {
             {
                 self.detach_from_application_network(handle, network_name, &container_id)
                     .await?;
+                self.attach_to_application_network(handle, network_name, &name)
+                    .await?;
             }
         }
 
         for container in
             application_network_connection_order(&handle.sandbox_id, service_containers)
         {
-            let request = bollard::models::NetworkConnectRequest {
-                endpoint_config: application_network_endpoint(&container),
-                container: container.clone(),
-            };
-            if let Err(error) = self.docker.connect_network(network_name, request).await {
-                // Docker reports a conflict when the endpoint is already
-                // attached. Treat only that idempotent case as success.
-                let message = error.to_string();
-                if !message.contains("already exists") && !message.contains("already connected") {
-                    return Err(AgentError::SandboxExecFailed {
-                        run_id: 0,
-                        sandbox_id: handle.sandbox_id.clone(),
-                        reason: format!(
-                            "attach container '{container}' to application network '{network_name}': {message}"
-                        ),
-                    });
-                }
-            }
+            self.attach_to_application_network(handle, network_name, &container)
+                .await?;
         }
         Ok(())
     }

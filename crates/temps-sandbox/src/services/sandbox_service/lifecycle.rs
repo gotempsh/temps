@@ -162,8 +162,10 @@ impl SandboxService {
         };
         // An application workspace's start belongs to a request that prepares
         // it under the workspace lock. Once that is gone nobody will use it.
+        // Compute that may have been up before is not this start's to stop, so
+        // its row is moved to `running` instead: idle suspension then finds it.
         let started = started.and_then(|()| {
-            if !network_locked && caller.strong_count() == 0 {
+            if was_down && !network_locked && caller.strong_count() == 0 {
                 return Err(SandboxError::InvalidState {
                     sandbox_id: row.public_id.clone(),
                     state: row.status.clone(),
@@ -225,7 +227,9 @@ impl SandboxService {
     /// not `running` never hides live compute from idle suspension and from
     /// revoking its services. A row that does say `running` is left alone:
     /// another request started it too, or the write reached the database and
-    /// only its answer was lost.
+    /// only its answer was lost. Compute that could not get its egress policy
+    /// back was stopped by [`Self::enforce_stored_egress_policy`], whatever its
+    /// row says.
     async fn stop_after_failed_start(
         &self,
         row: &sandboxes::Model,

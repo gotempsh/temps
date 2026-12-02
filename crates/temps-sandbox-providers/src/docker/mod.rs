@@ -78,9 +78,9 @@ use exec::{
 use files::{is_turn_secret_path, runtime_user_owns_uploaded_file};
 use image::ensure_mutable_rebuild_target;
 use network::{
-    application_network_connection_order, application_network_endpoint, container_is_parked,
-    docker_network_matches_policy, effective_sandbox_network, is_managed_sandbox_network,
-    network_labelled_for_another_gateway, ORPHANED_NETWORK_MIN_AGE, SANDBOX_NETWORK_OWNER_LABEL,
+    application_network_connection_order, container_is_parked, docker_network_matches_policy,
+    effective_sandbox_network, is_managed_sandbox_network, network_labelled_for_another_gateway,
+    ORPHANED_NETWORK_MIN_AGE, SANDBOX_NETWORK_OWNER_LABEL,
 };
 
 #[cfg(test)]
