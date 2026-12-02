@@ -4,6 +4,7 @@
 //! Control-plane backups (`create_backup`), the pg_dump sidecar and the upload
 //! to S3.
 
+use super::super::backup_alarms::{BackupScope, BackupTarget};
 use super::*;
 
 /// Longest engine error kept per service in an aggregated failure message.
@@ -20,11 +21,20 @@ fn bounded_failure_cause(cause: &str) -> String {
 }
 
 impl BackupService {
-    /// Send a backup failure notification
-    pub async fn send_backup_failure_notification(
+    /// Send a backup failure notification. `scope` is what failed: a later
+    /// success of the same thing closes the alarm.
+    pub(crate) async fn send_backup_failure_notification(
         &self,
         backup_failure_data: BackupFailureData,
+        scope: BackupScope,
     ) -> Result<(), BackupError> {
+        let mut metadata = json!({
+            "schedule_name": backup_failure_data.schedule_name,
+            "backup_type": backup_failure_data.backup_type,
+            "timestamp": Utc::now().to_rfc3339(),
+        });
+        scope.record_in(&mut metadata);
+
         let request = FireAlarmRequest {
             project_id: None,
             environment_id: None,
@@ -40,12 +50,7 @@ impl BackupService {
                 backup_failure_data.backup_type,
                 backup_failure_data.error
             ),
-            metadata: Some(json!({
-                "schedule_id": backup_failure_data.schedule_id,
-                "schedule_name": backup_failure_data.schedule_name,
-                "backup_type": backup_failure_data.backup_type,
-                "timestamp": Utc::now().to_rfc3339(),
-            })),
+            metadata: Some(metadata),
         };
 
         self.alarm_service
@@ -244,8 +249,15 @@ impl BackupService {
                         timestamp: Utc::now(),
                     };
 
-                    if let Err(notify_err) =
-                        self.send_backup_failure_notification(failure_data).await
+                    let scope = BackupScope {
+                        target: BackupTarget::Service(service.id),
+                        schedule_id,
+                        s3_source_id,
+                        started_at: failure_data.timestamp,
+                    };
+                    if let Err(notify_err) = self
+                        .send_backup_failure_notification(failure_data, scope)
+                        .await
                     {
                         error!("Failed to send backup failure notification: {}", notify_err);
                     }
@@ -1161,6 +1173,80 @@ mod tests {
             Arc::new(EncryptionService::new("test_encryption_key_1234567890ab").unwrap()),
             Arc::new(NoopJobQueue),
         )
+    }
+
+    /// Without its scope nothing could tell which later success ends it.
+    #[tokio::test]
+    async fn a_failure_notification_records_what_failed() {
+        let alarm_db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([[std::collections::BTreeMap::from([(
+                    "num_items",
+                    sea_orm::Value::BigInt(Some(0)),
+                )])]])
+                .append_query_errors([sea_orm::DbErr::Custom("connection reset".to_string())])
+                .into_connection(),
+        );
+        let db = Arc::new(MockDatabase::new(DatabaseBackend::Postgres).into_connection());
+        let service = BackupService::new(
+            db.clone(),
+            create_mock_external_service_manager(db),
+            Arc::new(AlarmService::new(
+                alarm_db.clone(),
+                Arc::new(TestNotificationService),
+                Arc::new(NoopJobQueue),
+            )),
+            create_mock_config_service(),
+            Arc::new(EncryptionService::new("test_encryption_key_1234567890ab").unwrap()),
+            Arc::new(NoopJobQueue),
+        );
+        let scope = BackupScope {
+            target: BackupTarget::Service(7),
+            schedule_id: None,
+            s3_source_id: 4,
+            started_at: Utc::now(),
+        };
+
+        // The insert itself fails: an alarm that cannot be raised is an error.
+        let error = service
+            .send_backup_failure_notification(
+                BackupFailureData {
+                    schedule_id: -1,
+                    schedule_name: "External Service: orders-db".to_string(),
+                    backup_type: "full".to_string(),
+                    error: "bucket unreachable".to_string(),
+                    timestamp: scope.started_at,
+                },
+                scope,
+            )
+            .await
+            .expect_err("the alarm row is not written");
+        assert!(error.to_string().contains("connection reset"), "{error}");
+
+        drop(service);
+        let log = Arc::try_unwrap(alarm_db)
+            .expect("the service released its handle")
+            .into_transaction_log();
+        let mut recorded = serde_json::json!({});
+        scope.record_in(&mut recorded);
+        let insert = log
+            .iter()
+            .flat_map(|transaction| transaction.statements())
+            .find(|statement| statement.sql.starts_with("INSERT"))
+            .expect("an alarm was inserted");
+        let metadata = insert
+            .values
+            .as_ref()
+            .and_then(|values| {
+                values.0.iter().find_map(|value| match value {
+                    sea_orm::Value::Json(Some(metadata)) => Some(metadata.as_ref().clone()),
+                    _ => None,
+                })
+            })
+            .expect("the alarm has metadata");
+        for (key, value) in recorded.as_object().expect("a scope is an object") {
+            assert_eq!(&metadata[key], value, "{key}");
+        }
     }
 
     /// The main Temps database always runs on TimescaleDB, so the pg_dump sidecar

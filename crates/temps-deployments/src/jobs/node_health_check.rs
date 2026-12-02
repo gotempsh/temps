@@ -24,7 +24,8 @@ use temps_monitoring::alarm_service::{AlarmService, AlarmSeverity, AlarmType, Fi
 use crate::services::node_service::{FailedOverReplica, NodeService, RetireReason};
 use crate::DeploymentService;
 pub use temps_nodes::services::node_health::{
-    latest_control_plane_metrics, notify_node_recovered, refresh_control_plane_metrics,
+    close_recovered_node_alarms, latest_control_plane_metrics, notify_node_recovered,
+    refresh_control_plane_metrics,
 };
 
 /// Threshold in seconds — nodes with older heartbeats are marked offline.
@@ -1717,6 +1718,13 @@ mod tests {
         }
     }
 
+    /// The rows an `UPDATE ... RETURNING id` closes.
+    fn closed_ids(ids: &[i32]) -> Vec<std::collections::BTreeMap<&'static str, sea_orm::Value>> {
+        ids.iter()
+            .map(|id| std::collections::BTreeMap::from([("id", sea_orm::Value::from(*id))]))
+            .collect()
+    }
+
     /// Evaluates `nodes` once against `open` alarms and returns the SQL.
     async fn evaluated(
         mock: MockDatabase,
@@ -1778,10 +1786,7 @@ mod tests {
         let sql = evaluated(
             MockDatabase::new(DatabaseBackend::Postgres)
                 .append_query_results([vec![cpu_alarm(5, 1), cpu_alarm(6, 1), cpu_alarm(7, 9)]])
-                .append_exec_results([sea_orm::MockExecResult {
-                    last_insert_id: 0,
-                    rows_affected: 3,
-                }]),
+                .append_query_results([closed_ids(&[5, 6, 7])]),
             &mut watch,
             cpu_at(20.0),
             limits(Some(90.0), None, None),
@@ -1795,10 +1800,7 @@ mod tests {
         let sql = evaluated(
             MockDatabase::new(DatabaseBackend::Postgres)
                 .append_query_results([vec![cpu_alarm(5, 2)]])
-                .append_exec_results([sea_orm::MockExecResult {
-                    last_insert_id: 0,
-                    rows_affected: 1,
-                }]),
+                .append_query_results([closed_ids(&[5])]),
             &mut NodeResourceWatch::default(),
             cpu_at(20.0),
             limits(None, Some(90.0), Some(90.0)),

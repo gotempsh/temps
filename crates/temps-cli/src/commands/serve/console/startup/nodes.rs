@@ -153,6 +153,12 @@ pub(super) fn start_node_control(
                     }
                 }
 
+                // Close the offline and failover alarms whose outage is over and
+                // that the recovering heartbeat did not close.
+                if let Some(ref alarm_service) = health_alarm_service {
+                    close_recovered_node_alarms(health_db.as_ref(), alarm_service).await;
+                }
+
                 // Alert on node resource pressure (CPU/mem/disk) against the
                 // operator-configurable thresholds in settings.multi_node.
                 if let (Some(ref alarm_service), Some(ref config_service)) =

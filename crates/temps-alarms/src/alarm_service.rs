@@ -67,7 +67,8 @@ pub enum AlarmType {
     /// A monitored external service (database, cache, object storage) failed
     /// its health check.
     ExternalServiceDown,
-    /// A scheduled or manual backup reached a terminal `failed` state.
+    /// A scheduled or manual backup reached a terminal `failed` state. Closed
+    /// once a later backup of the same thing completes.
     BackupFailed,
     /// Automatic TLS certificate renewal failed and the cert needs manual
     /// attention before it expires.
@@ -1023,7 +1024,8 @@ impl AlarmService {
     }
 
     /// Resolve `alarms`, read with [`Self::open_system_alarms`] for the same
-    /// `alarm_type`.
+    /// `alarm_type`. Returns the ones this call closed: one that was closed
+    /// meanwhile sends no second recovery notification.
     pub async fn resolve_open_alarms(
         &self,
         alarms: Vec<alarms::Model>,
@@ -1073,69 +1075,65 @@ impl AlarmService {
         self.resolve_firing_alarms(open_alarms, alarm_type).await
     }
 
+    /// Resolve `firing_alarms`, returning the ones this call closed. An alarm
+    /// someone else closed since it was read is left out, so two callers that
+    /// find the same recovery send one recovery notification, not two.
     async fn resolve_firing_alarms(
         &self,
         firing_alarms: Vec<alarms::Model>,
         alarm_type: AlarmType,
     ) -> Result<Vec<i32>, AlarmError> {
-        use sea_orm::TransactionTrait;
-
         if firing_alarms.is_empty() {
             return Ok(Vec::new());
         }
 
-        let ids: Vec<i32> = firing_alarms.iter().map(|a| a.id).collect();
         let now = Utc::now();
-
-        let txn = self.db.begin().await.map_err(|e| AlarmError::Database {
-            operation: format!(
-                "begin transaction for resolve_alarms_by_scope type={}",
-                alarm_type.as_str()
-            ),
-            reason: e.to_string(),
-        })?;
-
-        let id_list = ids
+        let id_list = firing_alarms
             .iter()
-            .map(|id| id.to_string())
+            .map(|alarm| alarm.id.to_string())
             .collect::<Vec<_>>()
             .join(", ");
 
         let update_sql = format!(
             "UPDATE alarms SET status = 'resolved', resolved_at = '{now}' \
-             WHERE id IN ({id_list}) AND status IN ('firing', 'acknowledged')",
+             WHERE id IN ({id_list}) AND status IN ('firing', 'acknowledged') \
+             RETURNING id",
             now = now.to_rfc3339(),
             id_list = id_list,
         );
 
-        txn.execute(Statement::from_string(
-            DatabaseBackend::Postgres,
-            update_sql,
-        ))
-        .await
-        .map_err(|e| AlarmError::Database {
+        let database_error = |e: sea_orm::DbErr| AlarmError::Database {
             operation: format!(
-                "batch resolve alarms (by scope) type={}",
+                "batch resolve alarms ({id_list}) type={}",
                 alarm_type.as_str()
             ),
             reason: e.to_string(),
-        })?;
+        };
+        let closed = self
+            .db
+            .query_all(Statement::from_string(
+                DatabaseBackend::Postgres,
+                update_sql,
+            ))
+            .await
+            .map_err(database_error)?
+            .iter()
+            .map(|row| row.try_get::<i32>("", "id"))
+            .collect::<Result<std::collections::HashSet<i32>, _>>()
+            .map_err(database_error)?;
 
-        txn.commit().await.map_err(|e| AlarmError::Database {
-            operation: format!(
-                "commit resolve_alarms_by_scope type={}",
-                alarm_type.as_str()
-            ),
-            reason: e.to_string(),
-        })?;
+        let resolved: Vec<&alarms::Model> = firing_alarms
+            .iter()
+            .filter(|alarm| closed.contains(&alarm.id))
+            .collect();
 
         info!(
-            "Resolved {} alarm(s) of type={} by scope",
-            ids.len(),
+            "Resolved {} alarm(s) of type={}",
+            resolved.len(),
             alarm_type.as_str(),
         );
 
-        for alarm in &firing_alarms {
+        for alarm in &resolved {
             let job = Job::AlarmResolved(AlarmResolvedJob {
                 alarm_id: alarm.id,
                 project_id: alarm.project_id,
@@ -1155,7 +1153,7 @@ impl AlarmService {
             self.send_resolved_notification(alarm, None).await;
         }
 
-        Ok(ids)
+        Ok(resolved.into_iter().map(|alarm| alarm.id).collect())
     }
 
     /// Acknowledge an alarm (mark it as seen but not resolved)
@@ -2556,10 +2554,7 @@ mod tests {
         let db = Arc::new(
             MockDatabase::new(DatabaseBackend::Postgres)
                 .append_query_results(vec![vec![alarm]])
-                .append_exec_results(vec![MockExecResult {
-                    last_insert_id: 0,
-                    rows_affected: 1,
-                }])
+                .append_query_results([closed_ids(&[7])])
                 .into_connection(),
         );
         let notification_service = Arc::new(TrackingNotificationService::new());
@@ -3674,6 +3669,66 @@ mod tests {
         assert!(sql.contains("acknowledged"), "{sql}");
     }
 
+    /// The rows an `UPDATE ... RETURNING id` closes.
+    fn closed_ids(ids: &[i32]) -> Vec<std::collections::BTreeMap<&'static str, sea_orm::Value>> {
+        ids.iter()
+            .map(|id| std::collections::BTreeMap::from([("id", sea_orm::Value::from(*id))]))
+            .collect()
+    }
+
+    /// A recovery two callers find at once is announced once: only the alarms
+    /// this call's update closed are returned and notified.
+    #[tokio::test]
+    async fn an_alarm_closed_meanwhile_is_neither_returned_nor_notified() {
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([closed_ids(&[6])])
+            .into_connection();
+        let notifications = Arc::new(TrackingNotificationService::new());
+        let jobs = Arc::new(TrackingJobQueue::new());
+        let service = AlarmService::new(Arc::new(db), notifications.clone(), jobs.clone());
+
+        let resolved = service
+            .resolve_open_alarms(
+                vec![
+                    sample_alarm(5, "node_offline", "critical", "firing"),
+                    sample_alarm(6, "node_offline", "critical", "firing"),
+                ],
+                AlarmType::NodeOffline,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(resolved, vec![6]);
+        assert_eq!(notifications.send_count(), 1);
+        assert_eq!(jobs.send_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_failed_resolve_names_the_alarms_and_notifies_nobody() {
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_errors([sea_orm::DbErr::Custom("connection reset".to_string())])
+            .into_connection();
+        let notifications = Arc::new(TrackingNotificationService::new());
+        let service = AlarmService::new(
+            Arc::new(db),
+            notifications.clone(),
+            Arc::new(TrackingJobQueue::new()),
+        );
+
+        let error = service
+            .resolve_open_alarms(
+                vec![sample_alarm(5, "node_offline", "critical", "firing")],
+                AlarmType::NodeOffline,
+            )
+            .await
+            .expect_err("the update fails");
+
+        let message = error.to_string();
+        assert!(message.contains("(5)"), "{message}");
+        assert!(message.contains("connection reset"), "{message}");
+        assert_eq!(notifications.send_count(), 0);
+    }
+
     /// An alarm someone acknowledged during the outage still ends with it. Left open,
     /// it would stand in for the node's next outage.
     #[tokio::test]
@@ -3682,10 +3737,7 @@ mod tests {
         let db = Arc::new(
             MockDatabase::new(DatabaseBackend::Postgres)
                 .append_query_results([vec![acknowledged]])
-                .append_exec_results([MockExecResult {
-                    last_insert_id: 0,
-                    rows_affected: 1,
-                }])
+                .append_query_results([closed_ids(&[5])])
                 .into_connection(),
         );
         let service = AlarmService::new(

@@ -31,8 +31,8 @@ use crate::{
     handlers::{self, create_backup_app_state, BackupAppState},
     managed_schedule::ManagedScheduleProvisioner,
     services::{
-        sweep_backup_alerts, BackupNotificationAdapter, BackupService, RestoreService,
-        S3LifecycleService,
+        close_recovered_backup_alarms, sweep_backup_alerts, BackupNotificationAdapter,
+        BackupService, RestoreService, S3LifecycleService,
     },
 };
 use temps_providers::externalsvc::postgres_upgrade::{
@@ -688,13 +688,17 @@ impl TempsPlugin for BackupPlugin {
                 ),
             }
 
-            // Alert watcher: detects overdue schedules and stalled jobs. Fires
+            // Alert watcher: detects overdue schedules and stalled jobs, and
+            // closes the failure alarms a later backup made obsolete. Fires
             // every 5 minutes; `Skip` so a slow DB doesn't accumulate ticks.
             let alert_db = db.clone();
+            let alert_alarm_service =
+                context.require_service::<temps_alarms::alarm_service::AlarmService>();
             tokio::spawn(async move {
                 let mut tick = tokio::time::interval(std::time::Duration::from_secs(5 * 60));
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 let failures = FailureLatch::default();
+                let alarm_failures = FailureLatch::default();
                 loop {
                     tick.tick().await;
                     match sweep_backup_alerts(alert_db.as_ref()).await {
@@ -712,6 +716,25 @@ impl TempsPlugin for BackupPlugin {
                         }
                         Err(e) => {
                             report_periodic_failure(&failures, "backup alert sweep", &e);
+                        }
+                    }
+                    match close_recovered_backup_alarms(
+                        alert_db.as_ref(),
+                        alert_alarm_service.as_ref(),
+                    )
+                    .await
+                    {
+                        Ok(closed) => {
+                            report_periodic_success(&alarm_failures, "backup alarm sweep");
+                            if !closed.is_empty() {
+                                info!(
+                                    alarm_ids = ?closed,
+                                    "backup alarm sweep: closed failures that no longer hold"
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            report_periodic_failure(&alarm_failures, "backup alarm sweep", &e);
                         }
                     }
                 }
