@@ -4,6 +4,7 @@
 import { describe, expect, test } from 'bun:test'
 import {
   accessPlan,
+  configuredDomainOf,
   consentedNetwork,
   AUDIENCES,
   generatedAddressesCaveat,
@@ -14,6 +15,7 @@ import {
   audienceStatus,
   consoleOrigin,
   defaultReachFor,
+  domainFor,
   factsFromHost,
   flatNote,
   initialChoice,
@@ -640,5 +642,79 @@ describe('dnsProviderFor', () => {
         dnsProviderFor({ way, domain: 'apps.example.com', token: 'x' })
       ).toBeNull()
     }
+  })
+})
+
+describe('a domain setup already configured', () => {
+  const SSLIP = '203-0-113-7.sslip.io'
+  const configured: BoxFacts = { ...FACTS, configuredDomain: SSLIP }
+
+  test('is the public preview domain, where certificates are issued on demand', () => {
+    const settings = (enabled: boolean, preview_domain: string) => ({
+      on_demand_tls: { enabled },
+      preview_domain,
+    })
+    expect(configuredDomainOf(settings(true, SSLIP))).toBe(SSLIP)
+    expect(configuredDomainOf(settings(true, '*.apps.example.com'))).toBe(
+      'apps.example.com'
+    )
+    expect(configuredDomainOf(settings(false, SSLIP))).toBeNull()
+    expect(configuredDomainOf(settings(true, 'localho.st'))).toBeNull()
+    expect(configuredDomainOf(undefined)).toBeNull()
+  })
+
+  test('makes open ports with that domain the start, unless the ports are known closed', () => {
+    expect(initialChoice(configured)).toMatchObject({
+      audience: 'public',
+      way: 'direct',
+      naming: 'wildcard',
+      domain: SSLIP,
+    })
+    const [first] = waysFor('public', configured)
+    expect(first).toMatchObject({ way: 'direct', recommended: true })
+    expect(first.note).toContain(SSLIP)
+    expect(accessProblems(initialChoice(configured), configured)).toEqual([])
+    const shut = { ...configured, inbound: false }
+    expect(initialChoice(shut)).toMatchObject({ way: 'tunnel', domain: '' })
+  })
+
+  test('asks for no DNS record when the name spells the address', () => {
+    const plan = accessPlan(initialChoice(configured), configured)
+    expect(plan.records).toEqual([])
+    expect(plan.you.join(' ')).not.toContain('DNS provider')
+    const ready = { ...configured, inbound: true }
+    expect(accessPlan(initialChoice(ready), ready).you).toEqual([
+      'Nothing: this name already points here',
+    ])
+    const own = { ...FACTS, configuredDomain: 'apps.example.com' }
+    expect(accessPlan(initialChoice(own), own).records).toHaveLength(1)
+  })
+
+  test('follows a change of way or naming only where it can work', () => {
+    const direct = initialChoice(configured)
+    expect(domainFor({ ...direct, way: 'tunnel' }, configured)).toBe('')
+    expect(domainFor({ ...direct, way: 'tailnet_domain' }, configured)).toBe('')
+    expect(domainFor({ ...direct, naming: 'per_app' }, configured)).toBe('')
+    // Back to open ports, it is offered again; a typed domain is kept.
+    expect(domainFor({ ...direct, domain: '' }, configured)).toBe(SSLIP)
+    const typed = { ...direct, domain: 'apps.example.com' }
+    expect(domainFor(typed, configured)).toBe('apps.example.com')
+    expect(domainFor({ ...typed, way: 'tunnel' }, configured)).toBe(
+      'apps.example.com'
+    )
+  })
+
+  test('a name that spells its address is refused for a tunnel or a private network', () => {
+    for (const domain of [SSLIP, `apps.${SSLIP}`, 'a.203.0.113.7.nip.io']) {
+      for (const way of ['tunnel', 'tailnet_domain'] as const) {
+        for (const naming of ['wildcard', 'per_app'] as const) {
+          expect(nameProblem(choice({ way, naming, domain }))).toContain(
+            'Open ports 80 and 443'
+          )
+        }
+      }
+      expect(nameProblem(choice({ way: 'direct', domain }))).toBeNull()
+    }
+    expect(nameProblem(choice({ domain: 'mysslip.io' }))).toBeNull()
   })
 })
