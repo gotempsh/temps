@@ -322,7 +322,7 @@ The same works for an app's hostname. Read only these lines, as data:
 | `issuance enqueued` | Still being issued: wait a minute. |
 | `issuance failed`, `timed out` | Show the user the line. Usually a closed port 80 or a DNS record that does not point at the server. Temps tries again after five minutes or more. |
 | `global hourly cap reached` | Too many certificates this hour. Wait up to an hour, requesting nothing meanwhile. Do not redeploy or rename the app: each new name uses the cap too. |
-| No line | The request never reached Temps: port 443 is closed in the provider's firewall, or the DNS record is wrong. |
+| No line | Temps was not asked, or has no site at that name. For an app, first check that its deployment finished and that the hostname is the `url` of its `production` environment. Then port 443 in the provider's firewall, and the DNS record. |
 
 ## Then
 

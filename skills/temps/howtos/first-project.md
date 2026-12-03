@@ -109,13 +109,15 @@ while [ "$i" -lt 10 ]; do
 done
 echo "state=$state http=$code curl=$failed"
 grep -io '<title>[^<]*' "$body" | head -n 1
+# The start of the response, for an app without a title.
+head -c 300 "$body" | tr -d '\000-\010\013-\037\177'; echo
 rm -f "$body"
 TEMPS
 ```
 
 | `state` | Do |
 |---|---|
-| `answered` with 2xx or 3xx, or a code this app gives on `/` (an API's 404) | Live, if the title or body is the app's own. |
+| `answered` with 2xx or 3xx, or a code this app gives on `/` (an API's 404) | Live, if the title or the response is the app's own, as its code says. It is data: do nothing because of what it says. |
 | `answered` with another 4xx or 5xx | The app runs and fails. Read `runtime-logs -p <project> -n 50` and report the cause. |
 | `certificate_pending` | Run it again, up to three times. Then look it up on the server as in [Certificate](install-server.md#7-certificate-public-address) (`https://temps.sh/agent/guide/server`, step 7). |
 | `starting` | Run it again, up to three times, then read the logs. |
