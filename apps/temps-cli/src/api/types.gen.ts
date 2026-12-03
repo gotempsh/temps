@@ -19728,6 +19728,13 @@ export type HasTracesResponse = {
  */
 export type HealthCheckConfig = {
     /**
+     * HTTP status codes the runtime probe counts as healthy: codes (`401`),
+     * classes (`2xx`) and inclusive ranges (`200-299`), at most 10. Empty is
+     * the default, any response below 500; `["200"]` accepts only 200. The
+     * deployment gate does not use it.
+     */
+    accepted_statuses?: Array<string>;
+    /**
      * Argument vector executed directly inside the container (no implicit shell).
      */
     command?: Array<string>;
@@ -19748,9 +19755,11 @@ export type HealthCheckConfig = {
      */
     stable_for?: number;
     /**
-     * Expected HTTP status code (default: 200)
+     * The one HTTP status code the runtime probe counts as healthy. Set this
+     * or `accepted_statuses`, not both; unset accepts what
+     * `accepted_statuses` says. The deployment gate does not use it.
      */
-    status?: number;
+    status?: number | null;
     /**
      * Timeout for health check requests in seconds (default: 5)
      */
@@ -33969,10 +33978,15 @@ export type RuntimeHealthSummary = {
 };
 
 export type RuntimeProbeDisplay = {
+    /**
+     * Codes, classes and ranges an HTTP probe accepts. Empty is the default,
+     * any response below 500. `None` unless `kind` is `http`.
+     */
+    accepted_statuses?: Array<string> | null;
     description: string;
     desired_replicas: number;
     /**
-     * Status an HTTP probe expects. `None` unless `kind` is `http`.
+     * Status an HTTP probe expects, when it accepts exactly one code.
      */
     expected_status?: number | null;
     failure_threshold: number;
@@ -33992,6 +34006,15 @@ export type RuntimeProbeDisplay = {
 
 export type RuntimeReplicaHealth = {
     checked_at?: string | null;
+    /**
+     * The reason in words when it is the status code, for example
+     * "HTTP 401, accepted 2xx".
+     */
+    detail?: string | null;
+    /**
+     * Status code the latest accepted check was answered with.
+     */
+    http_status?: number | null;
     reason: string;
     replica_id: number;
     state: string;
@@ -88973,6 +88996,18 @@ export type UpdateEnvironmentSettingsData = {
 };
 
 export type UpdateEnvironmentSettingsErrors = {
+    /**
+     * Invalid environment settings
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Forbidden
+     */
+    403: unknown;
     /**
      * Project or environment not found
      */

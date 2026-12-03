@@ -41838,6 +41838,19 @@
       "HealthCheckConfig": {
         "description": "Health check configuration",
         "properties": {
+          "accepted_statuses": {
+            "default": [],
+            "description": "HTTP status codes the runtime probe counts as healthy: codes (`401`),\nclasses (`2xx`) and inclusive ranges (`200-299`), at most 10. Empty is\nthe default, any response below 500; `[\"200\"]` accepts only 200. The\ndeployment gate does not use it.",
+            "example": [
+              "2xx",
+              "401"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 10,
+            "type": "array"
+          },
           "command": {
             "default": [],
             "description": "Argument vector executed directly inside the container (no implicit shell).",
@@ -41873,11 +41886,14 @@
             "type": "integer"
           },
           "status": {
-            "default": 200,
-            "description": "Expected HTTP status code (default: 200)",
+            "default": null,
+            "description": "The one HTTP status code the runtime probe counts as healthy. Set this\nor `accepted_statuses`, not both; unset accepts what\n`accepted_statuses` says. The deployment gate does not use it.",
             "format": "int32",
             "minimum": 0,
-            "type": "integer"
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "timeout": {
             "default": 5,
@@ -72377,6 +72393,16 @@
       },
       "RuntimeProbeDisplay": {
         "properties": {
+          "accepted_statuses": {
+            "description": "Codes, classes and ranges an HTTP probe accepts. Empty is the default,\nany response below 500. `None` unless `kind` is `http`.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "description": {
             "type": "string"
           },
@@ -72386,7 +72412,7 @@
             "type": "integer"
           },
           "expected_status": {
-            "description": "Status an HTTP probe expects. `None` unless `kind` is `http`.",
+            "description": "Status an HTTP probe expects, when it accepts exactly one code.",
             "format": "int32",
             "minimum": 0,
             "type": [
@@ -72458,6 +72484,22 @@
             "format": "date-time",
             "type": [
               "string",
+              "null"
+            ]
+          },
+          "detail": {
+            "description": "The reason in words when it is the status code, for example\n\"HTTP 401, accepted 2xx\".",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "http_status": {
+            "description": "Status code the latest accepted check was answered with.",
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
               "null"
             ]
           },
@@ -169310,6 +169352,15 @@
               }
             },
             "description": "Environment settings updated successfully"
+          },
+          "400": {
+            "description": "Invalid environment settings"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden"
           },
           "404": {
             "description": "Project or environment not found"
