@@ -3424,6 +3424,22 @@ export type ApplyServiceHealthcheckResponse = {
     service_id: number;
 };
 
+export type ApproveNodeLabelsRequest = {
+    /**
+     * The node's `reported_labels` as they were shown. The approval is refused
+     * when the node asks for anything else by now.
+     */
+    labels: unknown;
+};
+
+export type ApproveNodeLabelsResponse = {
+    /**
+     * The labels the node has now.
+     */
+    labels: unknown;
+    node_id: number;
+};
+
 /**
  * The update an administrator reviewed and approves.
  */
@@ -20069,7 +20085,8 @@ export type HeartbeatApiRequest = {
         [key: string]: unknown;
     }> | null;
     /**
-     * Updated node labels for scheduling (allows runtime label changes).
+     * The node's scheduling labels. Others than its own are only a request
+     * (ADR-124).
      */
     labels?: unknown;
     /**
@@ -20101,6 +20118,17 @@ export type HeartbeatResponse = {
      * Absent from older servers, which agents read as `false`.
      */
     instances_accepted: boolean;
+    /**
+     * Whether the labels in this heartbeat are not the node's own: they are
+     * used only once an operator approves them (ADR-124). Absent from older
+     * servers, which apply what a heartbeat reports.
+     */
+    labels_pending: boolean;
+    /**
+     * Why the labels in this heartbeat are not kept for approval. Absent when
+     * they are.
+     */
+    labels_refused?: string | null;
     message: string;
     status: string;
 };
@@ -25644,6 +25672,12 @@ export type NodeInfoResponse = {
     public_ingress_running?: boolean | null;
     public_ingress_unsupported_reasons: Array<string>;
     public_ingress_unsupported_route_count?: number | null;
+    /**
+     * Labels the node asks for instead of `labels`, unused until they are
+     * approved (`POST /internal/nodes/{node_id}/labels/approve`). `None` when
+     * it asks for none.
+     */
+    reported_labels?: unknown;
     role: string;
     /**
      * Containers on this node that a deployment still uses: a node with
@@ -71304,6 +71338,50 @@ export type NodeInstanceEnvResponses = {
 };
 
 export type NodeInstanceEnvResponse = NodeInstanceEnvResponses[keyof NodeInstanceEnvResponses];
+
+export type AdminApproveNodeLabelsData = {
+    body: ApproveNodeLabelsRequest;
+    path: {
+        /**
+         * Worker node ID
+         */
+        node_id: number;
+    };
+    query?: never;
+    url: '/internal/nodes/{node_id}/labels/approve';
+};
+
+export type AdminApproveNodeLabelsErrors = {
+    /**
+     * Not signed in
+     */
+    401: unknown;
+    /**
+     * Missing the settings:write permission
+     */
+    403: unknown;
+    /**
+     * Node not found
+     */
+    404: unknown;
+    /**
+     * The node does not ask for these labels any more; nothing was changed
+     */
+    409: unknown;
+    /**
+     * The labels could not be saved
+     */
+    500: unknown;
+};
+
+export type AdminApproveNodeLabelsResponses = {
+    /**
+     * The node has the labels it asked for
+     */
+    200: ApproveNodeLabelsResponse;
+};
+
+export type AdminApproveNodeLabelsResponse = AdminApproveNodeLabelsResponses[keyof AdminApproveNodeLabelsResponses];
 
 export type ListPeersData = {
     body?: never;

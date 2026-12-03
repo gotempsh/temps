@@ -46,6 +46,7 @@ import { NodeSandboxesPanel } from '@/components/nodes/NodeSandboxesPanel'
 import { EdgeCacheCard } from '@/components/nodes/EdgeCacheCard'
 import { NodeRoleBadge } from '@/components/nodes/NodeRoleBadge'
 import { NodeLabelsCard } from '@/components/nodes/NodeLabelsCard'
+import { LabelRequestBadge } from '@/components/nodes/NodeLabelRequest'
 import { NodeRowActions } from '@/components/nodes/NodeRowActions'
 import { useNodeRemoval } from '@/components/nodes/useNodeRemoval'
 import { NODE_ROLE_BADGE, nodeSchedulingRole } from '@/lib/node-role'
@@ -714,6 +715,7 @@ function NodeTable({
                           {node.role}
                         </Badge>
                         <NodeRoleBadge labels={node.labels} />
+                        <LabelRequestBadge node={node} />
                         <MacWorkerBadge capacity={node.capacity} />
                       </div>
                     </div>
@@ -1293,6 +1295,7 @@ function NodeDetail({
             <MacWorkerBadge capacity={node.capacity} />
             <NodeArchitecture architecture={node.architecture} />
             <NodeRoleBadge labels={node.labels} />
+            <LabelRequestBadge node={node} />
             <WorkerIngressBadge node={node} />
           </div>
           <p className="text-sm text-muted-foreground mt-0.5">
@@ -1690,7 +1693,9 @@ function NodeDetail({
             />
           )}
           <NodeLabelsCard
+            nodeId={node.id}
             labels={node.labels}
+            requested={node.reported_labels}
             showChangeHint={node.role === 'worker'}
           />
           {(node.role === 'worker' || node.role === 'control-plane') && (

@@ -7166,6 +7166,33 @@
         ],
         "type": "object"
       },
+      "ApproveNodeLabelsRequest": {
+        "properties": {
+          "labels": {
+            "description": "The node's `reported_labels` as they were shown. The approval is refused\nwhen the node asks for anything else by now."
+          }
+        },
+        "required": [
+          "labels"
+        ],
+        "type": "object"
+      },
+      "ApproveNodeLabelsResponse": {
+        "properties": {
+          "labels": {
+            "description": "The labels the node has now."
+          },
+          "node_id": {
+            "format": "int32",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "node_id",
+          "labels"
+        ],
+        "type": "object"
+      },
       "ApproveSandboxService": {
         "additionalProperties": false,
         "properties": {
@@ -42315,7 +42342,7 @@
             ]
           },
           "labels": {
-            "description": "Updated node labels for scheduling (allows runtime label changes)."
+            "description": "The node's scheduling labels. Others than its own are only a request\n(ADR-124)."
           },
           "occupied_ranges": {
             "description": "The node's occupied IPv4 ranges (ADR 056), sent when they change.",
@@ -42376,6 +42403,17 @@
             "description": "Whether the instance reports in this heartbeat (ADR-055 §7) were\nrecorded. `false` when it carried none, when recording them failed,\nor when this process runs no node state stream: the node must keep\nresending them until a heartbeat answers `true`. The heartbeat itself\nstill succeeds, so a failed ingest never costs the node its liveness.\nAbsent from older servers, which agents read as `false`.",
             "type": "boolean"
           },
+          "labels_pending": {
+            "description": "Whether the labels in this heartbeat are not the node's own: they are\nused only once an operator approves them (ADR-124). Absent from older\nservers, which apply what a heartbeat reports.",
+            "type": "boolean"
+          },
+          "labels_refused": {
+            "description": "Why the labels in this heartbeat are not kept for approval. Absent when\nthey are.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "message": {
             "type": "string"
           },
@@ -42386,7 +42424,8 @@
         "required": [
           "status",
           "message",
-          "instances_accepted"
+          "instances_accepted",
+          "labels_pending"
         ],
         "type": "object"
       },
@@ -54274,6 +54313,9 @@
               "integer",
               "null"
             ]
+          },
+          "reported_labels": {
+            "description": "Labels the node asks for instead of `labels`, unused until they are\napproved (`POST /internal/nodes/{node_id}/labels/approve`). `None` when\nit asks for none."
           },
           "role": {
             "type": "string"
@@ -138643,6 +138685,69 @@
           }
         },
         "summary": "The environment of one of a node's instances, to create it",
+        "tags": [
+          "Nodes"
+        ]
+      }
+    },
+    "/internal/nodes/{node_id}/labels/approve": {
+      "post": {
+        "operationId": "admin_approve_node_labels",
+        "parameters": [
+          {
+            "description": "Worker node ID",
+            "in": "path",
+            "name": "node_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ApproveNodeLabelsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApproveNodeLabelsResponse"
+                }
+              }
+            },
+            "description": "The node has the labels it asked for"
+          },
+          "401": {
+            "description": "Not signed in"
+          },
+          "403": {
+            "description": "Missing the settings:write permission"
+          },
+          "404": {
+            "description": "Node not found"
+          },
+          "409": {
+            "description": "The node does not ask for these labels any more; nothing was changed"
+          },
+          "500": {
+            "description": "The labels could not be saved"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Give a worker the scheduling labels it asks for. A worker that joined keeps\nits labels until then, whatever its heartbeat reports. Workloads already on\nthe node stay there; the labels decide future placements.",
         "tags": [
           "Nodes"
         ]
