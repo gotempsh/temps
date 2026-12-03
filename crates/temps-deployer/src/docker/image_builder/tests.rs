@@ -59,6 +59,55 @@ async fn local_context_stream_filters_ignored_files_and_preserves_exceptions() {
     assert!(!paths.contains(&PathBuf::from(".git/config")));
 }
 
+/// The context is a second copy of the checkout, so it must not land in the
+/// OS temp directory, and a killed process must not leave it behind.
+#[cfg(unix)]
+#[tokio::test]
+async fn local_context_is_an_unnamed_file_in_the_scratch_directory() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let source = tempfile::tempdir().unwrap();
+    std::fs::write(source.path().join("Dockerfile"), "FROM scratch").unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let scratch = data.path().join("nested/deployment-scratch");
+    let rt = runtime_for_diagnosis(true).with_scratch_dir(scratch.clone());
+
+    let file = rt
+        .write_tar_context_file(source.path().to_path_buf(), None)
+        .await
+        .unwrap();
+
+    assert_eq!(file.metadata().unwrap().nlink(), 0);
+    assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 0);
+    let mode = std::fs::metadata(&scratch).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o700);
+    let mut archive = tar::Archive::new(file);
+    let names: Vec<_> = archive
+        .entries()
+        .unwrap()
+        .map(|entry| entry.unwrap().path().unwrap().into_owned())
+        .collect();
+    assert!(names.contains(&PathBuf::from("Dockerfile")), "{names:?}");
+}
+
+#[tokio::test]
+async fn a_scratch_directory_that_cannot_be_used_is_named_in_the_error() {
+    let source = tempfile::tempdir().unwrap();
+    std::fs::write(source.path().join("Dockerfile"), "FROM scratch").unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let scratch = data.path().join("file");
+    std::fs::write(&scratch, "").unwrap();
+    let rt = runtime_for_diagnosis(true).with_scratch_dir(scratch.clone());
+
+    let error = rt
+        .write_tar_context_file(source.path().to_path_buf(), None)
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains(&scratch.display().to_string()),
+        "{error}"
+    );
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn local_context_preserves_symlinks_and_dockerfile_specific_ignore() {
