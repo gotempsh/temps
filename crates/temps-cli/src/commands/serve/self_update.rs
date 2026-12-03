@@ -408,13 +408,12 @@ impl BinarySelfUpdater {
 }
 
 /// Refuse to install a release just because it is the newest on the tracked
-/// channel when it is older than the running release build, or may be -- e.g.
-/// a nightly install whose channel was switched to beta, where the newest beta
-/// predates the running nightly. Rolling back is still possible, but only by
-/// pinning the version explicitly. `verdict` is the channel check's, `None`
-/// when the version was pinned. `Incomparable` is let through on purpose: a
-/// development or fork build has no release version to downgrade from, and
-/// moving it to a release must keep working without a pin.
+/// channel when it is older than the running build, or may be -- e.g. a nightly
+/// install whose channel was switched to beta, where the newest beta predates
+/// the running nightly, or a development or fork build whose tag is not a
+/// version. Installing it is still possible, but only by pinning the version
+/// explicitly. `verdict` is the channel check's, `None` when the version was
+/// pinned.
 fn ensure_not_implicit_downgrade(
     verdict: Option<UpdateVerdict>,
     channel: UpgradeChannel,
@@ -429,11 +428,14 @@ fn ensure_not_implicit_downgrade(
             channel.as_str()
         ));
     }
-    if verdict == Some(UpdateVerdict::Undetermined) {
+    if matches!(
+        verdict,
+        Some(UpdateVerdict::Undetermined | UpdateVerdict::Incomparable)
+    ) {
         return Err(anyhow::anyhow!(
             "Could not establish that {to_version}, the newest release on the '{}' channel, is \
-             newer than the running {from_version}, so installing it could be a downgrade. Try \
-             again later, or pin {to_version} explicitly to install it anyway.",
+             newer than the running {from_version}, so installing it could be a downgrade. To \
+             install it anyway, pin {to_version} explicitly.",
             channel.as_str()
         ));
     }
@@ -1538,16 +1540,27 @@ mod tests {
     }
 
     #[test]
-    fn test_development_build_can_move_to_a_release() {
-        let verdict = update_verdict("local-dev", "v0.1.0");
-        assert_eq!(verdict, UpdateVerdict::Incomparable);
-        assert!(ensure_not_implicit_downgrade(
-            Some(verdict),
-            UpgradeChannel::Stable,
-            "local-dev",
-            "v0.1.0",
-        )
-        .is_ok());
+    fn test_build_without_a_version_tag_needs_a_pinned_release() {
+        // A fork's own tag, or a development build: the release may be older.
+        for current in ["v2026.12-custom", "local-dev"] {
+            let verdict = update_verdict(current, "v0.1.0");
+            assert_eq!(verdict, UpdateVerdict::Incomparable);
+            let err = ensure_not_implicit_downgrade(
+                Some(verdict),
+                UpgradeChannel::Stable,
+                current,
+                "v0.1.0",
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("Could not establish"), "{err}");
+            assert!(err.contains(current), "{err}");
+            assert!(err.contains("pin v0.1.0"), "{err}");
+            assert!(
+                ensure_not_implicit_downgrade(None, UpgradeChannel::Stable, current, "v0.1.0")
+                    .is_ok()
+            );
+        }
     }
 
     #[test]

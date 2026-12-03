@@ -1154,9 +1154,8 @@ fn version_sort_key(tag: &str) -> Option<VersionSortKey> {
 /// Is `candidate` strictly newer than `current`? Conservative by design:
 /// if either tag doesn't parse as a version, the answer is `false` — the
 /// notifier would rather stay silent than nag a dev build or a fork with
-/// exotic tags. This is deliberately stricter than `temps upgrade`, which
-/// treats any tag difference as upgradeable (including downgrades the
-/// operator explicitly pins with `--version`).
+/// exotic tags. `temps upgrade` still installs any release, downgrades
+/// included, that the operator explicitly pins with `--version`.
 pub(crate) fn is_newer_version(candidate: &str, current: &str) -> bool {
     update_verdict(current, candidate) == UpdateVerdict::Available
 }
@@ -1244,12 +1243,11 @@ impl UpdateVerdict {
     }
 }
 
-/// Refuse a channel-selected release that is older than the running release
-/// build, or that may be. `verdict` is [`check_release_channel`]'s, or `None`
-/// when the operator pinned the version with `--version`, the deliberate way
-/// to roll back. `Incomparable` is let through on purpose: a development or
-/// fork build has no release version to downgrade from, and moving it to a
-/// release must keep working without a pin.
+/// Refuse a channel-selected release that is older than the running build, or
+/// that may be: the two could not be ordered, or the running build's tag is
+/// not a version (a development or fork build). `verdict` is
+/// [`check_release_channel`]'s, or `None` when the operator pinned the version
+/// with `--version`, the deliberate way to install any release.
 fn ensure_implicit_upgrade_is_not_downgrade(
     verdict: Option<UpdateVerdict>,
     channel: UpgradeChannel,
@@ -1267,11 +1265,14 @@ fn ensure_implicit_upgrade_is_not_downgrade(
             candidate
         );
     }
-    if verdict == Some(UpdateVerdict::Undetermined) {
+    if matches!(
+        verdict,
+        Some(UpdateVerdict::Undetermined | UpdateVerdict::Incomparable)
+    ) {
         anyhow::bail!(
             "Could not establish that {}, the newest release on the '{}' channel, is newer than \
-             the running {}, so installing it could be a downgrade. Try again later, or install \
-             it explicitly with `--version {}`.",
+             the running {}, so installing it could be a downgrade. To install it anyway, pin it \
+             with `--version {}`.",
             candidate,
             channel.as_str(),
             current,
@@ -5169,14 +5170,32 @@ mod tests {
     }
 
     #[test]
-    fn implicit_upgrade_policy_lets_a_development_build_move_to_a_release() {
-        assert!(ensure_implicit_upgrade_is_not_downgrade(
-            Some(update_verdict("local-dev", "v0.1.0")),
-            UpgradeChannel::Stable,
-            "local-dev",
-            "v0.1.0",
-        )
-        .is_ok());
+    fn implicit_upgrade_policy_refuses_builds_that_cannot_be_ordered() {
+        for (current, candidate) in [
+            ("local-dev", "v0.1.0"),
+            ("v2026.12-custom", "v0.1.0"),
+            ("v0.1.0-beta.67", "v0.1.0-nightly.20261128.4e35ef2b2"),
+        ] {
+            let error = ensure_implicit_upgrade_is_not_downgrade(
+                Some(update_verdict(current, candidate)),
+                UpgradeChannel::Stable,
+                current,
+                candidate,
+            )
+            .expect_err("a release that may be older must not be installed implicitly")
+            .to_string();
+            assert!(error.contains("Could not establish"), "{error}");
+            assert!(error.contains(current), "{error}");
+            assert!(error.contains(&format!("--version {candidate}")), "{error}");
+            // Pinned: no verdict, always the operator's choice.
+            assert!(ensure_implicit_upgrade_is_not_downgrade(
+                None,
+                UpgradeChannel::Stable,
+                current,
+                candidate,
+            )
+            .is_ok());
+        }
     }
 
     #[test]
