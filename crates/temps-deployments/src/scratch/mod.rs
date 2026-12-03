@@ -18,13 +18,13 @@ mod fs_at;
 #[cfg(target_os = "linux")]
 pub mod sweep;
 
-use fs_at::{Dir, Identity, Removal};
+use fs_at::{Dir, Identity, Removal, REMOVE_PASSES, REMOVE_PASS_DELAY};
 use rustix::fs::Mode;
 use serde::Serialize;
 use std::ffi::{OsStr, OsString};
-use std::fs::{DirBuilder, File, OpenOptions, TryLockError};
+use std::fs::{DirBuilder, File, TryLockError};
 use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::SystemTime;
@@ -42,6 +42,9 @@ pub(crate) const LOCK_FILE_NAME: &str = ".temps-scratch.lock";
 pub enum ScratchError {
     #[error("Cannot use '{path}' for deployment scratch space: it is not a directory")]
     RootNotADirectory { path: String },
+
+    #[error("Cannot use '{path}' for deployment scratch space: it belongs to user {owner}, and Temps creates files as user {user}; change its owner or remove it")]
+    RootOfAnotherUser { path: String, owner: u32, user: u32 },
 
     #[error("Failed to prepare deployment scratch space '{path}': {source}")]
     PrepareRoot {
@@ -96,7 +99,7 @@ pub(crate) fn keep_deployment_temp_files() -> bool {
         clippy::disallowed_methods,
         reason = "documented host-level operator policy: TEMPS_DEPLOYMENT_KEEP_TEMP_FILES debug toggle (docs/reference/environment-variables.md)"
     )]
-    let keep = std::env::var("TEMPS_DEPLOYMENT_KEEP_TEMP_FILES").is_ok();
+    let keep = std::env::var_os("TEMPS_DEPLOYMENT_KEEP_TEMP_FILES").is_some();
     if keep {
         WARNED.call_once(|| {
             tracing::warn!(
@@ -194,12 +197,14 @@ fn create_dir(
     root_dir
         .create_dir(&name, Mode::RWXU)
         .map_err(create_error)?;
-    let prepared = root_dir
-        .open(&name)
-        .and_then(|created| Ok((created.identity(), lock_new_dir(&path, deployment_id)?)));
+    let prepared = root_dir.open(&name).map_err(create_error).and_then(|dir| {
+        check_owner(&root, &root_dir, &dir)?;
+        let lock = lock_new_dir(&dir, &path, deployment_id).map_err(create_error)?;
+        Ok((dir.identity(), lock))
+    });
     let (identity, lock) = match prepared {
         Ok(prepared) => prepared,
-        Err(source) => {
+        Err(error) => {
             // Nothing but the lock can be in it.
             let lock = OsStr::new(LOCK_FILE_NAME);
             let _ = root_dir.open(&name).and_then(|dir| dir.remove_file(lock));
@@ -210,7 +215,7 @@ fn create_dir(
                     "Failed to remove a scratch directory that could not be prepared"
                 );
             }
-            return Err(create_error(source));
+            return Err(error);
         }
     };
     Ok(DeploymentScratchDir {
@@ -225,6 +230,21 @@ fn create_dir(
             lock,
         })),
     })
+}
+
+/// Whoever owns the root can replace what is in it. Compared with a directory
+/// just created there, as a network filesystem can give what root creates to
+/// another user.
+fn check_owner(path: &Path, root: &Dir, created: &Dir) -> Result<(), ScratchError> {
+    let (owner, user) = (root.entry().owner, created.entry().owner);
+    if owner != user {
+        return Err(ScratchError::RootOfAnotherUser {
+            path: path.display().to_string(),
+            owner,
+            user,
+        });
+    }
+    Ok(())
 }
 
 /// Create the root if needed, private to the user Temps runs as, and return
@@ -258,12 +278,8 @@ fn prepare_root(root: &Path) -> Result<PathBuf, ScratchError> {
     root.canonicalize().map_err(prepare_error)
 }
 
-fn lock_new_dir(path: &Path, deployment_id: i32) -> std::io::Result<File> {
-    let mut lock = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path.join(LOCK_FILE_NAME))?;
+fn lock_new_dir(dir: &Dir, path: &Path, deployment_id: i32) -> std::io::Result<File> {
+    let mut lock = dir.create_file(OsStr::new(LOCK_FILE_NAME))?;
     if let Err(error) = lock.try_lock() {
         if matches!(error, TryLockError::WouldBlock) {
             return Err(std::io::Error::other(
@@ -333,7 +349,8 @@ impl DeploymentScratchDir {
         let Some(held) = self.take() else {
             return Ok(());
         };
-        tokio::task::spawn_blocking(move || held.remove())
+        let removal = PendingRemoval(Some(held));
+        tokio::task::spawn_blocking(move || removal.run())
             .await
             .map_err(|error| ScratchError::TaskFailed {
                 operation: "removing",
@@ -351,26 +368,40 @@ impl Drop for DeploymentScratchDir {
         let Some(held) = self.take() else {
             return;
         };
-        let remove = move || {
-            let path = held.path.clone();
-            match held.remove() {
-                Ok(()) => tracing::warn!(
-                    path = %path.display(),
-                    "Removed a deployment scratch directory its workflow did not clean up"
-                ),
-                Err(error) => tracing::error!(
-                    path = %path.display(),
-                    error = %error,
-                    "Failed to remove a deployment scratch directory its workflow did not clean up"
-                ),
-            }
-        };
+        let removal = PendingRemoval(Some(held));
         // Removing a large checkout takes a while; never on an async worker.
-        match tokio::runtime::Handle::try_current() {
-            Ok(runtime) => {
-                runtime.spawn_blocking(remove);
-            }
-            Err(_) => remove(),
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn_blocking(move || drop(removal));
+        }
+    }
+}
+
+/// A directory about to be removed. A runtime that shuts down drops what it
+/// has not started yet, and then it is removed by that.
+struct PendingRemoval(Option<Held>);
+
+impl PendingRemoval {
+    fn run(mut self) -> Result<(), ScratchError> {
+        self.0.take().map_or(Ok(()), Held::remove)
+    }
+}
+
+impl Drop for PendingRemoval {
+    fn drop(&mut self) {
+        let Some(held) = self.0.take() else {
+            return;
+        };
+        let path = held.path.clone();
+        match held.remove() {
+            Ok(()) => tracing::warn!(
+                path = %path.display(),
+                "Removed a deployment scratch directory its workflow did not clean up"
+            ),
+            Err(error) => tracing::error!(
+                path = %path.display(),
+                error = %error,
+                "Failed to remove a deployment scratch directory its workflow did not clean up"
+            ),
         }
     }
 }
@@ -409,24 +440,52 @@ impl Held {
             return Err(replaced());
         }
         let mut created = root.open_entry(&self.name, &entry).map_err(failed)?;
-        // The lock file goes last: without it, a directory that could only be
-        // removed in part would no longer be recognised as a scratch one.
-        let lock = OsStr::new(LOCK_FILE_NAME);
-        created
-            .remove_contents(&Removal {
-                best_effort: true,
-                keep: Some(lock),
-                ..Default::default()
-            })
-            .map_err(failed)?;
-        match created.remove_file(lock) {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                return Err(failed(error))
-            }
-            _ => {}
+        #[cfg(target_os = "linux")]
+        if created.identity().mount.is_none() {
+            // What the removal tells mounts apart by is not known here.
+            let mounts = Path::new("/proc/thread-self/mountinfo");
+            sweep::nothing_mounted_below(&self.path, mounts).map_err(failed)?;
         }
-        root.remove_dir(&self.name).map_err(failed)
+        let mut pass = 1;
+        loop {
+            match remove_created(&root, &self.name, &mut created) {
+                // Something still writes to it.
+                Err(error)
+                    if pass < REMOVE_PASSES
+                        && error.kind() == std::io::ErrorKind::DirectoryNotEmpty =>
+                {
+                    pass += 1;
+                    std::thread::sleep(REMOVE_PASS_DELAY);
+                }
+                result => return result.map_err(failed),
+            }
+        }
     }
+}
+
+/// Remove `created`, which is called `name` in `root`. The lock file goes
+/// last, and comes back if the directory stays: without it, that would no
+/// longer be recognised as a scratch one.
+fn remove_created(root: &Dir, name: &OsStr, created: &mut Dir) -> std::io::Result<()> {
+    let lock = OsStr::new(LOCK_FILE_NAME);
+    created.remove_contents(&Removal {
+        best_effort: true,
+        keep: Some(lock),
+        ..Default::default()
+    })?;
+    remove_empty(root, name, created)
+}
+
+fn remove_empty(root: &Dir, name: &OsStr, created: &Dir) -> std::io::Result<()> {
+    let lock = OsStr::new(LOCK_FILE_NAME);
+    match created.remove_file(lock) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    root.remove_dir(name).inspect_err(|_| {
+        // Gone with the directory, or it cannot be written either.
+        let _ = created.create_file(lock);
+    })
 }
 
 /// The scratch directory a job owns, if it has created one.

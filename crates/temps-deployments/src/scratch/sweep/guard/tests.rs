@@ -572,8 +572,12 @@ fn what_takes_the_name_of_a_directory_that_is_removed_stays() {
         assert_eq!(host.checkout().join("mine").exists(), !empty);
         assert_eq!(host.aside().join("repository/README").exists(), doubt);
         match removed {
-            Ok(()) => assert!(!doubt),
+            Ok(()) => {
+                assert!(!doubt);
+                assert!(!host.aside().exists());
+            }
             Err(refusal) => {
+                assert!(doubt, "{refusal}");
                 assert!(matches!(refusal, Refusal::SetAside { .. }), "{refusal}");
                 let text = refusal.to_string();
                 assert!(text.contains("temps-removing-"), "{text}");

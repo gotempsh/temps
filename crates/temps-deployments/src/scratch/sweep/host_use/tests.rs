@@ -71,6 +71,63 @@ fn open_files_and_working_directories_count() {
     }
 }
 
+/// With files, directories, mounts or memory that its process does not show.
+#[test]
+fn what_a_thread_alone_uses_counts() {
+    let inside = format!("{DIRECTORY}/repository/data");
+    for used in ["fd/9", "cwd", "root", "mountinfo", "maps"] {
+        let proc = Proc::new(HOST_MOUNTS);
+        proc.process("41", HOST_MOUNTS);
+        let thread = proc.process("41/task/42", HOST_MOUNTS);
+        assert_eq!((proc.used_by(), proc.unknown()), (None, None));
+        let path = thread.join(used);
+        match used {
+            "mountinfo" => std::fs::write(
+                path,
+                "90 80 0:33 /temps-deployments/deployment-12-1700000000 /x rw - tmpfs x rw\n",
+            )
+            .unwrap(),
+            "maps" => std::fs::write(
+                path,
+                format!("7f0000000000-7f0000001000 r--s 00000000 00:21 9 {inside}\n"),
+            )
+            .unwrap(),
+            _ => {
+                let _ = std::fs::remove_file(&path);
+                symlink(&inside, path).unwrap();
+            }
+        }
+        assert!(proc.used_by().is_some(), "{used}");
+    }
+    let proc = Proc::new(HOST_MOUNTS);
+    let process = proc.process("41", HOST_MOUNTS);
+    std::fs::write(process.join("task"), "").unwrap();
+    assert!(proc.unknown().unwrap().contains("process 41"));
+}
+
+/// The real thing: a thread with files of its own.
+#[test]
+fn the_real_proc_shows_what_a_thread_alone_has_open() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().canonicalize().unwrap();
+    let (opened, wait_opened) = std::sync::mpsc::channel();
+    let (release, wait_release) = std::sync::mpsc::channel::<()>();
+    let file = path.join("file");
+    let thread = std::thread::spawn(move || {
+        // SAFETY: gives this thread, which ends with the test, its own copy
+        // of the table of open files.
+        assert_eq!(unsafe { libc::unshare(libc::CLONE_FILES) }, 0);
+        let _open = std::fs::File::create(file).unwrap();
+        opened.send(()).unwrap();
+        let _ = wait_release.recv();
+    });
+    wait_opened.recv().unwrap();
+    let scan = HostUse::scan(Path::new("/proc"), std::slice::from_ref(&path));
+    drop(release);
+    thread.join().unwrap();
+    assert!(scan.used_by(&path).is_some());
+}
+
 /// Closed, but still read or written through memory.
 #[test]
 fn a_mapped_file_counts() {
@@ -221,6 +278,24 @@ fn a_process_that_cannot_be_read_makes_every_directory_unknown() {
         let why = proc.unknown().expect(unreadable);
         assert!(why.contains("process 41"), "{why}");
     }
+}
+
+/// Where the kernel does not tell mounts apart.
+#[test]
+fn a_mount_in_a_directory_is_found_by_its_path() {
+    let mounts = tempfile::NamedTempFile::new().unwrap();
+    let check = |path: &str| nothing_mounted_below(Path::new(path), mounts.path());
+    let line = format!("{HOST_MOUNTS}44 25 8:1 /srv /data/scratch/d/a\\040b rw - ext4 x rw\n");
+    std::fs::write(mounts.path(), line).unwrap();
+    for path in ["/data/scratch/d", "/data/scratch/d/a b"] {
+        let error = check(path).unwrap_err().to_string();
+        assert!(error.contains("a b"), "{error}");
+    }
+    for path in ["/data/scratch/d2", "/data/scratch/d/a"] {
+        assert!(check(path).is_ok(), "{path}");
+    }
+    let missing = nothing_mounted_below(Path::new("/data"), Path::new("/proc/none"));
+    assert!(missing.is_err());
 }
 
 #[test]

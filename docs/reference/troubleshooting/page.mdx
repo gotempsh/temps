@@ -294,9 +294,17 @@ Do this if you deploy Docker Compose stacks with relative volumes, such as `./da
    sudo bash <<'EOF'
    ids=$(docker ps -aq) || { echo "CANNOT LIST CONTAINERS: stop here"; exit 1; }
    mounts=$([ -z "$ids" ] || docker inspect \
-     --format '{{.Name}}{{range .Mounts}} {{.Source}}{{end}}' $ids) ||
+     --format '{{range .Mounts}}{{$.Name}} {{.Source}}{{"\n"}}{{end}}' $ids) ||
      { echo "CANNOT READ CONTAINERS: stop here"; exit 1; }
-   grep -E 'temps-deployments|uploaded-source' <<<"$mounts" || echo "NO CONTAINER USES THEM"
+   found=0
+   while read -r name source; do
+     [ -n "$source" ] || continue
+     real=$(realpath -m -- "$source") || { echo "CANNOT RESOLVE $source: stop here"; exit 1; }
+     case "$source $real" in
+       *temps-deployments*|*uploaded-source*) echo "$name $source -> $real"; found=1 ;;
+     esac
+   done <<<"$mounts"
+   [ $found = 1 ] || echo "NO CONTAINER USES THEM"
    EOF
    ```
 
@@ -314,14 +322,17 @@ Do this if you deploy Docker Compose stacks with relative volumes, such as `./da
 
    ```bash
    checkout=/tmp/temps-deployments/deployment-12-1700000000   # the one to rescue
-   backup=/var/backups/temps-rescue/${checkout##*/}
-   sudo mkdir -p /var/backups/temps-rescue &&
-     sudo mkdir -- "$backup" &&                              # stops if it is there
-     sudo cp -a -- "$checkout/repository/data" "$backup/" &&
-     echo "COPIED to $backup"
+   backup=/var/backups/temps-rescue/${checkout##*/}-$(date +%s)
+   data=$(sudo realpath -e -- "$checkout/repository/data") &&   # where a link leads
+     sudo test -d "$data" &&
+     sudo mkdir -p /var/backups/temps-rescue &&
+     sudo mkdir -- "$backup" &&
+     sudo cp -a -- "$data/." "$backup/" &&
+     sudo find "$backup" -type l -printf 'LINK, NOT COPIED: %p -> %l\n' &&
+     echo "COPIED $data to $backup"
    ```
 
-   Each checkout gets a backup of its own. If it does not print `COPIED`, nothing was saved: one from an earlier try stays as it is, so choose another name.
+   `data` is the directory that step 1 shows for the container. Each try gets a backup of its own. If it does not print `COPIED`, do not rely on what is in it: fix the cause (a full disk, for example), remove that backup and try again. What a link leads to is not copied with it: copy it, too, if it is outside the directory.
 
 To make Temps remove nothing at all, start it with `TEMPS_DEPLOYMENT_KEEP_TEMP_FILES=1` until you are done.
 

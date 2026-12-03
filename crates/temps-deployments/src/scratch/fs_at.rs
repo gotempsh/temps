@@ -14,8 +14,8 @@ use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 /// How often a directory is gone through while something still writes to it.
-const REMOVE_PASSES: u32 = 3;
-const REMOVE_PASS_DELAY: Duration = Duration::from_millis(200);
+pub(super) const REMOVE_PASSES: u32 = 3;
+pub(super) const REMOVE_PASS_DELAY: Duration = Duration::from_millis(200);
 
 /// Which object of which filesystem, and through which mount it is seen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -195,10 +195,6 @@ impl Dir {
         Ok(opened)
     }
 
-    #[cfg_attr(
-        not(target_os = "linux"),
-        allow(dead_code, reason = "for the sweep, which is for Linux only")
-    )]
     pub fn entry(&self) -> &Entry {
         &self.entry
     }
@@ -232,6 +228,15 @@ impl Dir {
             component(name)?,
             mode,
         )?)
+    }
+
+    /// Create a file in this directory that only its owner can read.
+    pub fn create_file(&self, name: &OsStr) -> io::Result<std::fs::File> {
+        let flags =
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let name = component(name)?;
+        let mode = Mode::RUSR | Mode::WUSR;
+        Ok(rustix::fs::openat(self.stream.fd()?, name, flags, mode)?.into())
     }
 
     /// Rename an entry of this directory, but never over another one.

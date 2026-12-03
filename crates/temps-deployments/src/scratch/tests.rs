@@ -190,15 +190,7 @@ async fn a_link_in_the_tree_is_removed_but_not_followed() {
 async fn the_keep_flag_leaves_directories_on_disk() {
     let data = tempfile::tempdir().unwrap();
     let root = DeploymentScratchRoot::new(data.path());
-    // SAFETY: serialized with every test that reads or writes this variable.
-    unsafe {
-        std::env::set_var("TEMPS_DEPLOYMENT_KEEP_TEMP_FILES", "1");
-    }
-    let dir = root.create(1).await;
-    // SAFETY: see above.
-    unsafe {
-        std::env::remove_var("TEMPS_DEPLOYMENT_KEEP_TEMP_FILES");
-    }
+    let dir = root.create_dir(1, true).await;
     let dir = dir.unwrap();
     assert!(dir.is_kept());
     let path = dir.path().to_path_buf();
@@ -295,6 +287,96 @@ async fn a_directory_that_is_gone_is_removed() {
     let dir = root.create(1).await.unwrap();
     std::fs::remove_dir_all(root.path()).unwrap();
     dir.remove().await.unwrap();
+}
+
+/// The runtime drops what it has not started when it shuts down.
+#[test]
+#[serial_test::serial(deployment_temp_dir_env_var)]
+fn a_removal_that_never_ran_is_done_when_the_runtime_shuts_down() {
+    for explicit in [false, true] {
+        let data = tempfile::tempdir().unwrap();
+        let root = DeploymentScratchRoot::new(data.path());
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let dir = runtime.block_on(root.create(1)).unwrap();
+        let path = dir.path().to_path_buf();
+        std::fs::write(path.join("file"), "x").unwrap();
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        runtime.spawn_blocking(move || wait.recv());
+        if explicit {
+            runtime.spawn(async move { dir.remove().await });
+        } else {
+            let _entered = runtime.enter();
+            drop(dir);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(path.exists(), "it waits for the only thread");
+        runtime.shutdown_background();
+        drop(release);
+        for _ in 0..200 {
+            if !path.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(!path.exists(), "{explicit}");
+    }
+}
+
+/// Something wrote to it after it was emptied.
+#[test]
+fn a_directory_that_stays_keeps_its_lock_file() {
+    let data = tempfile::tempdir().unwrap();
+    let dir = create_dir(data.path(), 1, false).unwrap();
+    let held = dir.take().unwrap();
+    let root = Dir::open_path(data.path()).unwrap();
+    let created = root.open(&held.name).unwrap();
+    std::fs::write(dir.path().join("late"), "x").unwrap();
+    assert!(remove_empty(&root, &held.name, &created).is_err());
+    assert!(dir.path().join(LOCK_FILE_NAME).exists());
+    assert!(dir.path().join("late").exists());
+    held.remove().unwrap();
+    assert!(!dir.path().exists());
+}
+
+/// The lock is made in the directory that was created, whatever is in its
+/// place by then.
+#[test]
+fn the_lock_is_not_made_by_path() {
+    let data = tempfile::tempdir().unwrap();
+    let path = data.path().join("created");
+    std::fs::create_dir(&path).unwrap();
+    let created = Dir::open_path(&path).unwrap();
+    let moved = data.path().join("moved");
+    std::fs::rename(&path, &moved).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    let lock = lock_new_dir(&created, &path, 1).unwrap();
+    drop(lock);
+    assert!(moved.join(LOCK_FILE_NAME).exists());
+    assert!(!path.join(LOCK_FILE_NAME).exists());
+    assert!(lock_new_dir(&created, &path, 1).is_err(), "it is not new");
+}
+
+/// Giving a directory away takes root.
+#[tokio::test]
+#[serial_test::serial(deployment_temp_dir_env_var)]
+async fn a_root_of_another_user_is_refused() {
+    let data = tempfile::tempdir().unwrap();
+    let root = DeploymentScratchRoot::new(data.path());
+    root.create(1).await.unwrap().remove().await.unwrap();
+    if std::os::unix::fs::lchown(root.path(), Some(4242), None).is_err() {
+        println!("not running as root; skipping");
+        return;
+    }
+    let error = root.create(1).await.unwrap_err();
+    assert!(
+        matches!(error, ScratchError::RootOfAnotherUser { owner: 4242, .. }),
+        "{error}"
+    );
+    assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
 }
 
 #[test]

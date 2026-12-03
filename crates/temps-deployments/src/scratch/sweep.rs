@@ -38,6 +38,7 @@ mod inspect;
 mod notice;
 mod records;
 
+pub(super) use host_use::nothing_mounted_below;
 pub use records::{DatabaseRecords, DeploymentRecord, DeploymentRecords, JobEvidence};
 
 use super::fs_at::Dir;
@@ -85,6 +86,9 @@ const REMOVE_PAUSE: Duration = Duration::from_millis(250);
 /// Bounds the memory of a sweep. Hosts have tens of these directories.
 const MAX_CANDIDATES: usize = 20_000;
 
+/// A query can wait for a lock without end.
+const RECORDS_TIMEOUT: Duration = Duration::from_secs(30);
+
 const CONTAINER_LIST_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Error)]
@@ -97,6 +101,9 @@ pub enum SweepError {
 
     #[error("Failed to read deployment records before removing abandoned deployment scratch directories: {0}")]
     Records(#[from] sea_orm::DbErr),
+
+    #[error("Reading deployment records before removing abandoned deployment scratch directories took longer than {seconds}s")]
+    RecordsTimedOut { seconds: u64 },
 
     #[error("Failed to prepare deployment scratch space for its sweep: {0}")]
     Scratch(#[from] super::ScratchError),
@@ -280,6 +287,7 @@ struct Ages {
     grace: Duration,
     recheck: Duration,
     last_look: Duration,
+    records: Duration,
 }
 
 /// Removes or reports abandoned scratch directories. See the
@@ -291,6 +299,8 @@ pub struct ScratchSweeper {
     records: Arc<dyn DeploymentRecords>,
     ages: Ages,
     proc_root: PathBuf,
+    /// How many directories of a place to look at.
+    limit: usize,
     /// Only directories that still exist, so as many as candidates.
     seen: HashMap<PathBuf, Seen>,
 }
@@ -312,7 +322,9 @@ impl ScratchSweeper {
                 grace: LEGACY_GRACE,
                 recheck: RECHECK_KEPT,
                 last_look: MAX_LAST_LOOK,
+                records: RECORDS_TIMEOUT,
             },
+            limit: MAX_CANDIDATES,
             proc_root: PathBuf::from("/proc"),
             seen: HashMap::new(),
         }
@@ -350,8 +362,9 @@ impl ScratchSweeper {
         }
         let guard = self.guard.clone();
         let root = self.scratch_root.clone();
+        let limit = self.limit;
         let (candidates, refused) =
-            tokio::task::spawn_blocking(move || candidates(&guard, &root)).await?;
+            tokio::task::spawn_blocking(move || candidates(&guard, &root, limit)).await?;
         let found: HashSet<&PathBuf> = candidates
             .iter()
             .map(|found| &found.path)
@@ -435,7 +448,7 @@ impl ScratchSweeper {
             .iter()
             .filter(|candidate| candidate.place.is_legacy())
             .collect();
-        let records = records_of(self.records.as_ref(), &legacy).await?;
+        let records = records_of(self.records.as_ref(), &legacy, self.ages.records).await?;
         let paths: Vec<PathBuf> = legacy.iter().map(|found| found.path.clone()).collect();
         let proc_root = self.proc_root.clone();
         let host_use =
@@ -491,7 +504,8 @@ impl ScratchSweeper {
             let mut last_look = |paths: &[PathBuf]| {
                 let asked_at = Instant::now();
                 let asked = runtime.block_on(async {
-                    let record = records_of(records.as_ref(), &[&candidate]).await?;
+                    let within = policy.ages.records;
+                    let record = records_of(records.as_ref(), &[&candidate], within).await?;
                     Ok((record, mounts.inventory().await?))
                 });
                 let (mut record, mounts) =
@@ -620,6 +634,18 @@ struct Found {
 async fn records_of(
     records: &dyn DeploymentRecords,
     candidates: &[&Candidate],
+    within: Duration,
+) -> Result<HashMap<PathBuf, DeploymentRecord>, SweepError> {
+    tokio::time::timeout(within, find_records(records, candidates))
+        .await
+        .map_err(|_| SweepError::RecordsTimedOut {
+            seconds: within.as_secs(),
+        })?
+}
+
+async fn find_records(
+    records: &dyn DeploymentRecords,
+    candidates: &[&Candidate],
 ) -> Result<HashMap<PathBuf, DeploymentRecord>, SweepError> {
     let sources: Vec<PathBuf> = candidates
         .iter()
@@ -680,31 +706,52 @@ impl Place {
 
 /// Directories with one of Temps' names, and the roots of older versions that
 /// could not be looked into.
-fn candidates(guard: &Guard, scratch_root: &Path) -> (Vec<Candidate>, Vec<(PathBuf, KeptReason)>) {
+fn candidates(
+    guard: &Guard,
+    scratch_root: &Path,
+    limit: usize,
+) -> (Vec<Candidate>, Vec<(PathBuf, KeptReason)>) {
+    let too_many = |directory: &Path| {
+        let why = format!(
+            "it holds at least {limit} directories of deployments, so some of them are not listed \
+             until others are gone"
+        );
+        (directory.to_path_buf(), KeptReason::Unproven(why))
+    };
     let mut found = Vec::new();
     let mut refused = Vec::new();
     for root in LegacyRoot::ALL {
         let directory = guard.path(root);
         refused.extend(
             guard
-                .recover(root, MAX_CANDIDATES)
+                .recover(root, limit)
                 .into_iter()
                 .map(|(path, refusal)| (path, refusal.into())),
         );
-        match guard.names(root, MAX_CANDIDATES) {
-            Ok(names) => found.extend(names.into_iter().filter_map(|name| {
-                Some(Candidate {
-                    path: directory.join(&name),
-                    place: Place::Legacy(root),
-                    parsed: root.parse(&name)?,
-                    name,
-                })
-            })),
+        match guard.names(root, limit) {
+            Ok(names) => {
+                if names.len() >= limit {
+                    refused.push(too_many(&directory));
+                }
+                found.extend(names.into_iter().filter_map(|name| {
+                    Some(Candidate {
+                        path: directory.join(&name),
+                        place: Place::Legacy(root),
+                        parsed: root.parse(&name)?,
+                        name,
+                    })
+                }));
+            }
             Err(refusal) => refused.push((directory, refusal.into())),
         }
     }
-    match left_behind(scratch_root) {
-        Ok(candidates) => found.extend(candidates),
+    match left_behind(scratch_root, limit) {
+        Ok(candidates) => {
+            if candidates.len() >= limit {
+                refused.push(too_many(scratch_root));
+            }
+            found.extend(candidates);
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => refused.push((
             scratch_root.to_path_buf(),
@@ -715,10 +762,13 @@ fn candidates(guard: &Guard, scratch_root: &Path) -> (Vec<Candidate>, Vec<(PathB
 }
 
 /// Nothing is removed here, so `scratch_root` may be spelled through a link.
-fn left_behind(scratch_root: &Path) -> std::io::Result<Vec<Candidate>> {
+fn left_behind(scratch_root: &Path, limit: usize) -> std::io::Result<Vec<Candidate>> {
     let mut found = Vec::new();
-    for entry in std::fs::read_dir(scratch_root)?.take(MAX_CANDIDATES) {
+    for entry in std::fs::read_dir(scratch_root)? {
         let entry = entry?;
+        if found.len() >= limit {
+            break;
+        }
         let Ok(name) = entry.file_name().into_string() else {
             continue;
         };
@@ -848,13 +898,14 @@ impl Policy {
             identity,
             fingerprint: contents.fingerprint,
         };
-        found.proof = Some(proof);
         found.bytes = Some(contents.fingerprint.bytes);
         if !is_older_than(contents.fingerprint.latest(), self.ages.unlocked) {
             return Err(KeptReason::Recent);
         }
         holds_nothing_else(&contents)?;
-        // Evidence first, so that what stays is reported right away.
+        // Evidence first, so that what stays is reported right away, and the
+        // time to look begins only when there is something to look at.
+        found.proof = Some(proof);
         let unchanged = self
             .seen
             .is_some_and(|(seen, since)| seen == proof && since >= self.ages.grace);

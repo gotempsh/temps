@@ -6,7 +6,7 @@
 //! processes, and mounts below the directory.
 
 use std::collections::{HashMap, HashSet};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::{BufRead, BufReader};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::MetadataExt;
@@ -95,6 +95,26 @@ fn mapped_file(line: &[u8]) -> Option<PathBuf> {
     Some(unescape(&line[start..]))
 }
 
+/// For kernels that do not tell mounts apart.
+pub(in super::super) fn nothing_mounted_below(
+    path: &Path,
+    mountinfo: &Path,
+) -> std::io::Result<()> {
+    let mut below = None;
+    read_mounts(mountinfo, |mount| {
+        if mount.mount_point.starts_with(path) {
+            below = Some(mount.mount_point);
+        }
+    })?;
+    match below {
+        Some(mount_point) => Err(std::io::Error::other(format!(
+            "'{}' is mounted in it",
+            mount_point.display()
+        ))),
+        None => Ok(()),
+    }
+}
+
 /// The directories to look for, keyed by how they are found.
 #[derive(Default)]
 struct Located {
@@ -104,6 +124,29 @@ struct Located {
     names: HashMap<OsString, PathBuf>,
     /// Device, then path within that filesystem.
     by_device: HashMap<String, HashMap<PathBuf, PathBuf>>,
+}
+
+/// What was seen of the processes so far.
+#[derive(Default)]
+struct Processes {
+    /// Why not everything was seen.
+    blind: Option<String>,
+    /// Mount namespaces all of whose mounts were read. A process lists no
+    /// mounts outside its root directory, so only one whose root is that of
+    /// its namespace speaks for the others in it.
+    namespaces: HashSet<u64>,
+    /// The others, with a process in them.
+    partly: HashMap<u64, String>,
+}
+
+impl Processes {
+    fn blind(&mut self, why: impl FnOnce() -> String) {
+        self.blind.get_or_insert_with(why);
+    }
+}
+
+fn is_number(name: &OsStr) -> bool {
+    name.as_bytes().iter().all(u8::is_ascii_digit)
 }
 
 /// Who uses any of a set of directories.
@@ -198,104 +241,144 @@ impl HostUse {
                 return;
             }
         };
-        // A process lists no mounts outside its root directory, so only one
-        // whose root is that of its namespace speaks for the others in it.
-        let mut namespaces = HashSet::new();
-        let mut partly: HashMap<u64, String> = HashMap::new();
+        let mut seen = Processes {
+            blind,
+            ..Default::default()
+        };
         for process in processes {
             let process = match process {
                 Ok(process) => process,
                 Err(error) => {
-                    blind.get_or_insert_with(|| format!("cannot read /proc: {error}"));
+                    seen.blind(|| format!("cannot read /proc: {error}"));
                     continue;
                 }
             };
             let name = process.file_name();
-            if !name.as_bytes().iter().all(u8::is_ascii_digit) {
+            if !is_number(&name) {
                 continue;
             }
-            let process = process.path();
             let pid = name.to_string_lossy();
-            for link in ["cwd", "root"] {
-                if let Err(error) = self.note_link(&process.join(link), &pid, located) {
-                    blind.get_or_insert_with(|| cannot_read(&pid, link, &error));
-                }
-            }
-            match std::fs::read_dir(process.join("fd")) {
-                Ok(entries) => {
-                    for entry in entries {
-                        let noted =
-                            entry.and_then(|entry| self.note_link(&entry.path(), &pid, located));
-                        if let Err(error) = noted.or_else(unless_gone) {
-                            blind.get_or_insert_with(|| cannot_read(&pid, "fd", &error));
-                        }
+            let process = process.path();
+            self.scan_task(&process, &pid, located, &mut seen);
+            // Threads share memory, but one whose process's first thread ended
+            // is the only one to show it.
+            let mut mapped = self.note_mapped(&process, &pid, located, &mut seen);
+            let tasks = match std::fs::read_dir(process.join("task")) {
+                Ok(tasks) => tasks,
+                Err(error) => {
+                    if !is_gone(&error) {
+                        seen.blind(|| cannot_read(&pid, "task", &error));
                     }
-                }
-                Err(error) if is_gone(&error) => {}
-                Err(error) => {
-                    blind.get_or_insert_with(|| cannot_read(&pid, "fd", &error));
-                }
-            }
-            // A file stays mapped after it was closed.
-            let mapped = read_lines(&process.join("maps"), |line| {
-                if let Some(file) = mapped_file(line) {
-                    self.note_file(&file, &pid, located);
-                }
-            });
-            if let Err(error) = mapped.or_else(unless_gone) {
-                blind.get_or_insert_with(|| cannot_read(&pid, "maps", &error));
-            }
-            let namespace = match namespace_of(&process) {
-                Ok(namespace) => Some(namespace),
-                Err(error) if is_gone(&error) => None,
-                Err(error) => {
-                    blind.get_or_insert_with(|| cannot_read(&pid, "root", &error));
-                    None
+                    continue;
                 }
             };
-            if namespace.is_some_and(|(inode, _)| namespaces.contains(&inode)) {
-                continue;
-            }
-            let read = read_mounts(&process.join("mountinfo"), |mount| {
-                let Some(directory) = located
-                    .by_device
-                    .get(&mount.device)
-                    .and_then(|paths| mount.root.ancestors().find_map(|path| paths.get(path)))
-                else {
-                    return;
-                };
-                self.used.entry(directory.clone()).or_insert_with(|| {
-                    format!(
-                        "process {pid} has it mounted at '{}'",
-                        mount.mount_point.display()
-                    )
-                });
-            });
-            match read {
-                // Only what was read speaks for the other processes in it.
-                Ok(()) => match namespace {
-                    Some((inode, true)) => {
-                        namespaces.insert(inode);
+            // A thread can have files, directories and mounts of its own.
+            for task in tasks {
+                match task {
+                    Ok(task) if task.file_name() == name => {}
+                    Ok(task) => {
+                        let task = task.path();
+                        self.scan_task(&task, &pid, located, &mut seen);
+                        mapped = mapped || self.note_mapped(&task, &pid, located, &mut seen);
                     }
-                    Some((inode, false)) => {
-                        partly.entry(inode).or_insert_with(|| pid.to_string());
-                    }
-                    None => {}
-                },
-                Err(error) if is_gone(&error) => {}
-                Err(error) => {
-                    blind.get_or_insert_with(|| cannot_read(&pid, "mountinfo", &error));
+                    Err(error) if is_gone(&error) => {}
+                    Err(error) => seen.blind(|| cannot_read(&pid, "task", &error)),
                 }
             }
         }
-        partly.retain(|inode, _| !namespaces.contains(inode));
-        if let Some(pid) = partly.values().next() {
-            blind.get_or_insert_with(|| {
+        seen.partly
+            .retain(|inode, _| !seen.namespaces.contains(inode));
+        if let Some(pid) = seen.partly.values().next().cloned() {
+            seen.blind(|| {
                 format!("process {pid} is in a chroot, so it does not show every mount it may use")
             });
         }
-        if let Some(why) = blind {
+        if let Some(why) = seen.blind {
             self.blind_to(located, &why);
+        }
+    }
+
+    /// Whether any memory is mapped, by files or otherwise.
+    fn note_mapped(
+        &mut self,
+        task: &Path,
+        pid: &str,
+        located: &Located,
+        seen: &mut Processes,
+    ) -> bool {
+        let mut any = false;
+        // A file stays mapped after it was closed.
+        let read = read_lines(&task.join("maps"), |line| {
+            any = true;
+            if let Some(file) = mapped_file(line) {
+                self.note_file(&file, pid, located);
+            }
+        });
+        if let Err(error) = read.or_else(unless_gone) {
+            seen.blind(|| cannot_read(pid, "maps", &error));
+        }
+        any
+    }
+
+    /// Look at what one thread uses by itself.
+    fn scan_task(&mut self, task: &Path, pid: &str, located: &Located, seen: &mut Processes) {
+        for link in ["cwd", "root"] {
+            if let Err(error) = self.note_link(&task.join(link), pid, located) {
+                seen.blind(|| cannot_read(pid, link, &error));
+            }
+        }
+        match std::fs::read_dir(task.join("fd")) {
+            Ok(entries) => {
+                for entry in entries {
+                    let noted = entry.and_then(|entry| self.note_link(&entry.path(), pid, located));
+                    if let Err(error) = noted.or_else(unless_gone) {
+                        seen.blind(|| cannot_read(pid, "fd", &error));
+                    }
+                }
+            }
+            Err(error) if is_gone(&error) => {}
+            Err(error) => seen.blind(|| cannot_read(pid, "fd", &error)),
+        }
+        let namespace = match namespace_of(task) {
+            Ok(namespace) => Some(namespace),
+            Err(error) if is_gone(&error) => None,
+            Err(error) => {
+                seen.blind(|| cannot_read(pid, "root", &error));
+                None
+            }
+        };
+        if namespace.is_some_and(|(inode, _)| seen.namespaces.contains(&inode)) {
+            return;
+        }
+        let read = read_mounts(&task.join("mountinfo"), |mount| {
+            let Some(directory) = located
+                .by_device
+                .get(&mount.device)
+                .and_then(|paths| mount.root.ancestors().find_map(|path| paths.get(path)))
+            else {
+                return;
+            };
+            self.used.entry(directory.clone()).or_insert_with(|| {
+                format!(
+                    "process {pid} has it mounted at '{}'",
+                    mount.mount_point.display()
+                )
+            });
+        });
+        match read {
+            // Only what was read speaks for the other processes in it.
+            Ok(()) => match namespace {
+                Some((inode, true)) => {
+                    seen.namespaces.insert(inode);
+                }
+                Some((inode, false)) => {
+                    let pid = || pid.to_string();
+                    seen.partly.entry(inode).or_insert_with(pid);
+                }
+                None => {}
+            },
+            Err(error) if is_gone(&error) => {}
+            Err(error) => seen.blind(|| cannot_read(pid, "mountinfo", &error)),
         }
     }
 

@@ -169,6 +169,7 @@ impl Host {
             grace: Duration::ZERO,
             recheck: Duration::ZERO,
             last_look: Duration::from_secs(3600),
+            records: Duration::from_secs(60),
         };
         sweeper
     }
@@ -557,40 +558,129 @@ async fn keeps_what_is_in_a_root_other_users_can_rename_entries_of() {
     assert!(!path.exists());
 }
 
+const KEPT: &str = "TEMPS_TEST_SWEEP_KEEPS";
+const KEEP_FLAG: &str = "TEMPS_DEPLOYMENT_KEEP_TEMP_FILES";
+
+/// Run one test of this file in a process of its own, for its environment.
+fn run_alone(test: &str, set: impl FnOnce(&mut std::process::Command)) -> String {
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command
+        .args(["--exact", "--nocapture"])
+        .arg(format!("scratch::sweep::tests::{test}"));
+    set(&mut command);
+    let output = command.output().unwrap();
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(output.status.success(), "{text}");
+    text
+}
+
+/// Whatever it is set to.
+#[test]
+fn the_keep_flag_disables_the_sweep() {
+    for value in [&b"1"[..], b"", b"\xff"] {
+        let text = run_alone("sweeps_with_the_keep_flag", |command| {
+            let value = <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(value);
+            command.env(KEPT, "1").env(KEEP_FLAG, value);
+        });
+        assert!(text.contains("swept with the flag"), "{text}");
+    }
+}
+
 #[tokio::test]
 #[serial_test::serial(deployment_temp_dir_env_var)]
-async fn the_keep_flag_disables_the_sweep() {
+async fn sweeps_with_the_keep_flag() {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "set by the test that starts this one as a process of its own"
+    )]
+    if std::env::var_os(KEPT).is_none() {
+        return;
+    }
     let host = Host::new();
     let path = legacy_dir(&host.legacy(), OLD_NAME);
-    /// Also when an assertion fails.
-    struct Unset;
-    impl Drop for Unset {
-        fn drop(&mut self) {
-            // SAFETY: see below.
-            unsafe {
-                std::env::remove_var("TEMPS_DEPLOYMENT_KEEP_TEMP_FILES");
-            }
-        }
-    }
     let listing = host.scratch().path().join(notice::REPORT_FILE);
-    let unset = Unset;
-    // SAFETY: serialized with every test that reads or writes this variable.
-    unsafe {
-        std::env::set_var("TEMPS_DEPLOYMENT_KEEP_TEMP_FILES", "1");
-    }
-    let mut sweeper = host.sweeper(mounting(&[]));
     std::fs::create_dir(host.scratch().path()).unwrap();
-    sweeper.sweep().await.unwrap();
-    let report = sweeper.sweep().await;
-    if let Ok(report) = &report {
-        std::fs::write(&listing, "kept").unwrap();
-        sweeper.report(report).await.unwrap();
-    }
-    drop(unset);
-    let report = report.unwrap();
+    std::fs::write(&listing, "kept").unwrap();
+    let mut sweeper = host.sweeper(mounting(&[]));
+    let report = sweep_twice(&mut sweeper).await;
+    sweeper.report(&report).await.unwrap();
     assert!(report.removed.is_empty() && report.kept.is_empty());
     assert!(path.exists());
     assert_eq!(std::fs::read_to_string(listing).unwrap(), "kept");
+    println!("swept with the flag");
+}
+
+/// Nothing is left out without a word.
+#[tokio::test]
+#[serial_test::serial(deployment_temp_dir_env_var)]
+async fn more_directories_than_are_looked_at_are_reported() {
+    let host = Host::new();
+    for name in ["deployment-13-1700000000", "deployment-14-1700000000"] {
+        legacy_dir(&host.legacy(), name);
+    }
+    host.orphan().await;
+    host.orphan().await;
+    for name in ["notes", "deployment-x"] {
+        std::fs::write(host.scratch().path().join(name), "x").unwrap();
+    }
+    for (limit, truncated) in [(2, true), (3, false)] {
+        let mut sweeper = host.sweeper(mounting(&[]));
+        sweeper.limit = limit;
+        let report = sweeper.sweep().await.unwrap();
+        for root in [host.legacy(), host.scratch().path().to_path_buf()] {
+            let told = report.kept.iter().any(|(path, reason)| {
+                *path == root
+                    && matches!(reason, KeptReason::Unproven(why) if why.contains("not listed"))
+            });
+            assert_eq!(told, truncated, "{}", root.display());
+        }
+        assert!(report.kept.len() >= 4, "{report:?}");
+    }
+}
+
+/// A query that waits for a lock, when the sweep starts and after the
+/// directory was renamed.
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(deployment_temp_dir_env_var)]
+async fn records_that_do_not_answer_keep_the_directory() {
+    struct Stalling {
+        calls: std::sync::atomic::AtomicUsize,
+        stable: usize,
+        records: Records,
+    }
+    #[async_trait]
+    impl DeploymentRecords for Stalling {
+        async fn by_id(&self, ids: &[i32]) -> Result<Vec<DeploymentRecord>, SweepError> {
+            if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= self.stable {
+                std::future::pending::<()>().await;
+            }
+            self.records.by_id(ids).await
+        }
+
+        async fn by_uploaded_source(
+            &self,
+            paths: &[PathBuf],
+        ) -> Result<HashMap<PathBuf, i32>, SweepError> {
+            self.records.by_uploaded_source(paths).await
+        }
+    }
+    for stable in [0, BEFORE, RENAMED] {
+        let host = Host::new();
+        let (path, mut sweeper) = ready_to_remove(&host).await;
+        sweeper.ages.records = Duration::from_millis(200);
+        sweeper.records = Arc::new(Stalling {
+            calls: Default::default(),
+            stable,
+            records: Records(Some(vec![built(12, &path)])),
+        });
+        let report = sweeper.sweep().await.unwrap();
+        match kept(&report, &path) {
+            KeptReason::Waiting(why) => assert!(why.contains("took longer"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+        assert!(path.join("repository/blob").exists());
+        assert!(!aside(&path).exists());
+    }
 }
 
 #[test]
@@ -748,6 +838,24 @@ async fn an_operator_has_time_to_look_at_a_directory_before_it_is_removed() {
     assert!(!path.exists());
 }
 
+/// The time to look begins when there is something to look at, not while it
+/// is kept for another reason.
+#[tokio::test]
+#[serial_test::serial(deployment_temp_dir_env_var)]
+async fn the_time_to_look_begins_when_a_directory_qualifies() {
+    let host = Host::new();
+    let path = legacy_dir(&host.legacy(), OLD_NAME);
+    let mut sweeper = host.sweeper(mounting(&[]));
+    sweeper.ages.unlocked = Duration::from_secs(1);
+    let report = sweeper.sweep().await.unwrap();
+    assert_eq!(kept(&report, &path), KeptReason::Recent);
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let report = sweeper.sweep().await.unwrap();
+    assert_eq!(kept(&report, &path), KeptReason::Grace);
+    sweeper.sweep().await.unwrap();
+    assert!(!path.exists());
+}
+
 #[tokio::test]
 #[serial_test::serial(deployment_temp_dir_env_var)]
 async fn a_legacy_directory_must_be_seen_unchanged_first() {
@@ -861,6 +969,40 @@ async fn an_operator_is_told_what_is_kept_how_large_it_is_and_why() {
     let report = SweepReport::default();
     host.sweeper(mounting(&[])).report(&report).await.unwrap();
     assert!(!host.scratch().path().exists());
+}
+
+/// One path that JSON cannot hold does not take the rest with it.
+#[test]
+fn every_path_can_be_listed() {
+    use std::os::unix::ffi::OsStrExt;
+    let root = tempfile::tempdir().unwrap();
+    let odd = Path::new(std::ffi::OsStr::from_bytes(b"/data/\xff/deployment"));
+    let kept: Vec<_> = [odd, Path::new("/tmp/é")]
+        .map(|path| KeptDirectory {
+            path: path.to_path_buf(),
+            bytes: None,
+            reason: "x".to_string(),
+        })
+        .into();
+    notice::write_report(root.path(), &kept).unwrap();
+    let text = std::fs::read(root.path().join(notice::REPORT_FILE)).unwrap();
+    let list: serde_json::Value = serde_json::from_slice(&text).unwrap();
+    assert_eq!(list["directories"][0]["path"], "/data/\\xff/deployment");
+    assert_eq!(list["directories"][1]["path"], "/tmp/é");
+}
+
+/// Only where there is none is there nothing to update.
+#[test]
+fn a_report_that_cannot_be_looked_at_is_an_error() {
+    let root = tempfile::tempdir().unwrap();
+    assert!(notice::write_report(root.path(), &[]).is_ok());
+    let file = root.path().join("file");
+    std::fs::write(&file, "x").unwrap();
+    let written = notice::write_report(&file, &[]);
+    assert!(
+        matches!(written, Err(SweepError::State { .. })),
+        "{written:?}"
+    );
 }
 
 #[tokio::test]
@@ -1209,16 +1351,12 @@ fn nothing_configurable_leads_the_sweep_anywhere() {
     for path in &paths {
         fill(path);
     }
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "--nocapture"])
-        .arg("scratch::sweep::tests::sweeps_among_decoys")
-        .env(DECOYS, &decoys)
-        .env("TMPDIR", &decoys)
-        .current_dir(&decoys)
-        .output()
-        .unwrap();
-    let text = String::from_utf8_lossy(&output.stdout);
-    assert!(output.status.success(), "{text}");
+    let text = run_alone("sweeps_among_decoys", |command| {
+        command
+            .env(DECOYS, &decoys)
+            .env("TMPDIR", &decoys)
+            .current_dir(&decoys);
+    });
     assert!(text.contains("swept among decoys"), "{text}");
     for path in paths {
         assert!(path.join("repository/blob").exists(), "{}", path.display());

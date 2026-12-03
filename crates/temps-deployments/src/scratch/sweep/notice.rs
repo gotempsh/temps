@@ -7,6 +7,7 @@
 use super::SweepError;
 use serde::Serialize;
 use std::io::Write;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 /// What an operator reads to see what was kept.
@@ -14,10 +15,19 @@ pub(super) const REPORT_FILE: &str = "kept-directories.json";
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub(super) struct KeptDirectory {
+    #[serde(serialize_with = "readable")]
     pub path: PathBuf,
     /// Absent when it could not be measured.
     pub bytes: Option<u64>,
     pub reason: String,
+}
+
+/// As it is, or with what is not UTF-8 escaped, which JSON cannot hold.
+fn readable<S: serde::Serializer>(path: &Path, serializer: S) -> Result<S::Ok, S::Error> {
+    match path.to_str() {
+        Some(text) => serializer.serialize_str(text),
+        None => serializer.collect_str(&path.as_os_str().as_bytes().escape_ascii()),
+    }
 }
 
 #[derive(Serialize)]
@@ -34,8 +44,12 @@ pub(super) fn write_report(root: &Path, kept: &[KeptDirectory]) -> Result<(), Sw
         path: path.display().to_string(),
         source,
     };
-    if kept.is_empty() && std::fs::symlink_metadata(&path).is_err() {
-        return Ok(());
+    if kept.is_empty() {
+        match std::fs::symlink_metadata(&path) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(failed(error)),
+        }
     }
     super::super::prepare_root(root)?;
     let report = KeptReport {
