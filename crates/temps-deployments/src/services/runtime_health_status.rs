@@ -49,10 +49,11 @@ impl StatusPolicy {
         self.accepted.describe()
     }
 
-    /// The code accepted when it is the only one.
+    /// The code accepted when it is the only one, however it is written.
     pub fn only_code(&self) -> Option<u16> {
-        match self.patterns().as_slice() {
-            [pattern] => pattern.parse().ok(),
+        let mut accepted = (100..=599).filter(|code| self.accepted.accepts(*code));
+        match (accepted.next(), accepted.next()) {
+            (Some(code), None) => Some(code),
             _ => None,
         }
     }
@@ -291,6 +292,12 @@ mod tests {
             ),
             (
                 &["204"][..],
+                204,
+                HealthState::Healthy,
+                HealthState::Unhealthy,
+            ),
+            (
+                &["204-204"][..],
                 204,
                 HealthState::Healthy,
                 HealthState::Unhealthy,
