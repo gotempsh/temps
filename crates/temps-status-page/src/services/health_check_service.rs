@@ -4,8 +4,8 @@
 use chrono::Utc;
 use sea_orm::sea_query::Expr;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection, EntityTrait, QueryFilter,
-    QueryOrder, QuerySelect, Select, Set, TransactionTrait,
+    ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DatabaseBackend, DatabaseConnection,
+    EntityTrait, QueryFilter, QueryOrder, QuerySelect, Select, Set, Statement, TransactionTrait,
 };
 use std::net::SocketAddr;
 use std::sync::{Arc, LazyLock};
@@ -15,6 +15,7 @@ use temps_core::environment_address::{
     https_url, AddressKind, EnvironmentAddress, EnvironmentAddressSlot, EnvironmentAddresses,
 };
 use temps_core::log_transitions::{FailureLog, KeyedFailureLatch};
+use temps_core::probe_auth::ResponseSource;
 use temps_core::uptime_monitor_ip_access::{
     local_probe_destination, monitor_source_address, UptimeMonitorIpAccess,
     UptimeMonitorIpAccessSlot,
@@ -28,7 +29,7 @@ use tokio::time::{sleep, timeout};
 use tracing::{debug, error, info, warn};
 
 use super::checks::{MonitorCheckKind, TargetChecks};
-use super::http_verdict::{classify, Answerer};
+use super::http_verdict::{classify, gate_in_front_of_an_outage, judge_gate, Answerer, Gate};
 use super::types::{
     normalize_check_interval_seconds, stored_accepted_statuses, validate_check_path,
     StatusPageError,
@@ -312,21 +313,20 @@ enum ProbeOrigin<'a> {
     Direct { access_team: Option<&'a str> },
 }
 
-/// What a monitor reports when the address it checks is behind sign-in
-/// (ADR 065 D10): the gate answered, so the address is up, but the app's
-/// own health is out of the monitor's sight.
+/// Whether the sign-in of a signed-in address answered (ADR 065 D10): the
+/// address is up, but the app's own health is out of the monitor's sight.
 ///
 /// Through the local proxy, only an answer that is the gate doing its job
 /// counts: the Temps sign-in or a Cloudflare Access refusal at the origin.
 /// `unavailable` means the gate itself cannot run, so the address is down,
 /// and an unknown value is not trusted either.
-fn sign_in_note(
+fn sign_in_answered(
     origin: ProbeOrigin<'_>,
     status: u16,
     gate_header: Option<&str>,
     location: Option<&str>,
-) -> Option<String> {
-    let gated = match origin {
+) -> bool {
+    match origin {
         ProbeOrigin::LocalProxy => gate_header.is_some_and(|value| {
             value.eq_ignore_ascii_case(temps_core::gate::GATE_SIGN_IN)
                 || value.eq_ignore_ascii_case(temps_core::gate::GATE_ACCESS)
@@ -336,21 +336,15 @@ fn sign_in_note(
                 && access_team
                     .is_some_and(|team| temps_core::gate_access::is_team_sign_in(location, team))
         }
-    };
-    gated.then(|| {
-        "Behind sign-in: this address only lets in people who sign in, so the monitor sees \
-         the sign-in, not the app. Temps offers no way past it. Container health checks \
-         (restarts, out-of-memory kills, exits) watch the app itself."
-            .to_string()
-    })
+    }
 }
 
-/// [`sign_in_note`] for an answer that came through this server's own proxy:
+/// [`sign_in_answered`] for an answer that came through this server's own proxy:
 /// the first answer of a local probe, and the answer to its HTTPS follow-up,
 /// where a Cloudflare Access refusal at the origin shows up when the address
 /// forces HTTPS.
-fn local_sign_in_note(response: &reqwest::Response) -> Option<String> {
-    sign_in_note(
+fn local_sign_in_answered(response: &reqwest::Response) -> bool {
+    sign_in_answered(
         ProbeOrigin::LocalProxy,
         response.status().as_u16(),
         response
@@ -436,6 +430,80 @@ fn proxy_supports_probe_markers(response: &reqwest::Response) -> bool {
         .get(PROXY_PROBE_CAPABILITY_HEADER)
         .and_then(|value| value.to_str().ok())
         == Some("1")
+}
+
+/// Whether the proxy says that nothing runs behind the gate that answered.
+fn says_no_backend(response: &reqwest::Response) -> bool {
+    response_source(response).and_then(ResponseSource::parse) == Some(ResponseSource::NoBackend)
+}
+
+/// Whether a direct answer could be Temps' own password page or sign-in. A
+/// guess that only decides whether to ask the proxy: its word is what counts.
+fn may_be_a_gate(environment: &environments::Model, response: &reqwest::Response) -> bool {
+    let has_password_page = environment
+        .deployment_config
+        .as_ref()
+        .and_then(|config| config.security.as_ref())
+        .and_then(|security| security.password_protection.as_ref())
+        .is_some_and(|password| password.enabled);
+    has_password_page
+        || (response.status().is_redirection()
+            && response
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|location| location.contains(SIGN_IN_PAGE_PATH)))
+}
+
+/// The console page the proxy sends a visitor to for an environment that
+/// requires a sign-in (`login_redirect_url` in `temps-proxy`).
+const SIGN_IN_PAGE_PATH: &str = "/ingress/login?";
+
+/// Why the application of `probe`'s deployment is down, when the runtime
+/// probes of every one of its containers say so and say it now. An answer with
+/// an unexpected status is not such a case: that application is alive.
+async fn runtime_outage(
+    db: &DatabaseConnection,
+    probe: &MonitorProbeSnapshot,
+) -> Option<&'static str> {
+    let statement = Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        r#"
+        SELECT MIN(a.reason) AS reason
+        FROM runtime_health_revisions r
+        JOIN runtime_health_environments h ON h.environment_id = r.environment_id
+            AND h.enabled AND NOT h.paused
+        JOIN environments e ON e.id = r.environment_id AND NOT e.sleeping
+        JOIN deployment_containers c ON c.deployment_id = r.deployment_id
+            AND c.deleted_at IS NULL
+        LEFT JOIN runtime_health_assignments a ON a.container_record_id = c.id
+            AND a.revision_id = r.id AND a.retired_at IS NULL
+            AND a.node_id IS NOT DISTINCT FROM c.node_id
+            AND a.valid_until > NOW() AND a.lease_until > NOW()
+        WHERE r.deployment_id = $1
+        HAVING COUNT(*) > 0 AND COUNT(*) = COUNT(*) FILTER (
+            WHERE a.state = 'unhealthy'
+              AND a.reason IN ('not_running', 'connection_failed', 'probe_timeout'))
+        "#,
+        [probe.deployment_id.into()],
+    );
+    match db.query_one(statement).await {
+        Ok(row) => match row?.try_get::<String>("", "reason").ok()?.as_str() {
+            "not_running" => Some("its container is not running"),
+            "connection_failed" => Some("its container refuses connections on its port"),
+            _ => Some("its container does not answer its health check in time"),
+        },
+        Err(error) => {
+            warn!(
+                monitor_id = probe.monitor_id,
+                deployment_id = probe.deployment_id,
+                %error,
+                "Could not read the runtime health of the application behind a sign-in or \
+                 password page"
+            );
+            None
+        }
+    }
 }
 
 /// Who the proxy says answered, on an answer to a signed probe.
@@ -1580,19 +1648,10 @@ impl HealthCheckService {
                             access_team: access_team.as_deref(),
                         }
                     };
-                    if let Some(note) = sign_in_note(origin, status, gate_header, location) {
-                        return Self::record_check(
-                            &db,
-                            probe.clone(),
-                            CheckOutcome::new(
-                                "operational",
-                                Some(total_response_time_ms),
-                                Some(note),
-                            ),
-                            &job_queue,
-                        )
-                        .await;
-                    }
+                    // The proxy's word that nothing runs behind the gate
+                    // outweighs the gate's own answer.
+                    let first_is_sign_in = sign_in_answered(origin, status, gate_header, location)
+                        && !says_no_backend(&response);
                     // The HTTP proxy can emit its force-HTTPS redirect before
                     // resolving or contacting the application. Counting that
                     // response as healthy would let a dead upstream look
@@ -1601,7 +1660,7 @@ impl HealthCheckService {
                     // TLS listener. All application-controlled cross-host
                     // redirects remain unfollowed.
                     let response = if let Some((https_url, legacy_ambiguous_redirect)) =
-                        is_local_probe
+                        (is_local_probe && !first_is_sign_in)
                             .then(|| local_https_follow_up_url(&health_url, &response))
                             .flatten()
                     {
@@ -1678,33 +1737,25 @@ impl HealthCheckService {
                         response
                     };
 
+                    let code = response.status().as_u16();
                     // The follow-up came through the local proxy too, so its
                     // gate answer counts the same way as the first one's.
-                    if is_local_probe {
-                        if let Some(note) = local_sign_in_note(&response) {
-                            return Self::record_check(
-                                &db,
-                                probe.clone(),
-                                CheckOutcome::new(
-                                    "operational",
-                                    Some(total_response_time_ms),
-                                    Some(note),
-                                ),
-                                &job_queue,
-                            )
-                            .await;
-                        }
-                    }
-
-                    let code = response.status().as_u16();
+                    let is_sign_in = first_is_sign_in
+                        || (is_local_probe
+                            && local_sign_in_answered(&response)
+                            && !says_no_backend(&response));
                     let answerer = if is_local_probe {
                         Answerer::of_local_probe(
                             response_source(&response),
                             proxy_supports_probe_markers(&response),
                         )
-                    } else if code >= 400 && accepted.accepts(code) {
-                        // About to be called healthy on an error status, so
-                        // make sure Temps did not answer it.
+                    } else if !is_sign_in
+                        && accepted.accepts(code)
+                        && (code >= 400 || may_be_a_gate(&environment, &response))
+                    {
+                        // About to be called healthy on an error status, or on
+                        // what may be Temps' own sign-in or password page, so
+                        // learn whether Temps answered it.
                         confirm_direct_answer(
                             &probe_client,
                             &health_url,
@@ -1714,11 +1765,25 @@ impl HealthCheckService {
                     } else {
                         Answerer::Unproven
                     };
-                    let verdict = classify(answerer, code, &accepted, attempt + 1);
+                    let verdict = if is_sign_in {
+                        judge_gate(Gate::SignedInAddress, code, &accepted, attempt + 1)
+                    } else {
+                        classify(answerer, code, &accepted, attempt + 1)
+                    };
                     if verdict.retry && attempt < MAX_RETRIES {
                         last_error = verdict.message;
                         continue;
                     }
+                    // A gate answers the same in front of a dead application,
+                    // so what the runtime probes know decides too.
+                    let verdict = if verdict.gate && verdict.status == "operational" {
+                        match runtime_outage(&db, &probe).await {
+                            Some(reason) => gate_in_front_of_an_outage(reason),
+                            None => verdict,
+                        }
+                    } else {
+                        verdict
+                    };
 
                     debug!(
                         "Monitor {} check completed: {} ({}ms, {} attempts)",
@@ -1737,7 +1802,11 @@ impl HealthCheckService {
                     // `local_listener` is set only for a probe that went
                     // through this server's proxy, the one the policy sees.
                     let refusal = match &local_listener {
-                        Some(listener) if code == 403 && answerer != Answerer::Application => {
+                        Some(listener)
+                            if code == 403
+                                && verdict.status == UNVERIFIED_STATUS
+                                && answerer != Answerer::Application =>
+                        {
                             ip_access_refusal(
                                 ip_access.as_ref(),
                                 monitor.id,
@@ -2347,20 +2416,25 @@ mod tests {
 
     #[test]
     fn a_gated_answer_is_reported_behind_sign_in() {
-        let local = |header| sign_in_note(ProbeOrigin::LocalProxy, 302, header, None);
-        assert!(local(Some("sign-in")).is_some_and(|note| note.starts_with("Behind sign-in")));
-        assert!(sign_in_note(ProbeOrigin::LocalProxy, 403, Some("access"), None).is_some());
-        assert!(local(None).is_none());
+        let local = |header| sign_in_answered(ProbeOrigin::LocalProxy, 302, header, None);
+        assert!(local(Some("sign-in")));
+        assert!(sign_in_answered(
+            ProbeOrigin::LocalProxy,
+            403,
+            Some("access"),
+            None
+        ));
+        assert!(!local(None));
     }
 
     /// A gate that cannot run is an outage, not "behind sign-in", and a
     /// value the gate never sends is not taken for it.
     #[test]
     fn an_unavailable_gate_is_not_reported_behind_sign_in() {
-        let local = |header| sign_in_note(ProbeOrigin::LocalProxy, 503, header, None);
-        assert!(local(Some(temps_core::gate::GATE_UNAVAILABLE)).is_none());
-        assert!(local(Some("anything-else")).is_none());
-        assert!(local(Some("")).is_none());
+        let local = |header| sign_in_answered(ProbeOrigin::LocalProxy, 503, header, None);
+        assert!(!local(Some(temps_core::gate::GATE_UNAVAILABLE)));
+        assert!(!local(Some("anything-else")));
+        assert!(!local(Some("")));
     }
 
     /// A direct probe reaches whatever answers at the public address, so a
@@ -2372,8 +2446,8 @@ mod tests {
             access_team: Some("team.cloudflareaccess.com"),
         };
         for header in ["access", "sign-in"] {
-            assert!(sign_in_note(direct, 503, Some(header), None).is_none());
-            assert!(sign_in_note(direct, 403, Some(header), None).is_none());
+            assert!(!sign_in_answered(direct, 503, Some(header), None));
+            assert!(!sign_in_answered(direct, 403, Some(header), None));
         }
         assert_eq!(
             classify(Answerer::Unproven, 503, &AcceptedStatuses::default(), 1).status,
@@ -2390,15 +2464,18 @@ mod tests {
         let direct = ProbeOrigin::Direct {
             access_team: Some("team.cloudflareaccess.com"),
         };
-        assert!(sign_in_note(direct, 302, None, Some(own)).is_some());
-        assert!(sign_in_note(direct, 303, None, Some(own)).is_some());
-        assert!(sign_in_note(direct, 302, None, Some(other)).is_none());
-        assert!(sign_in_note(direct, 200, None, Some(own)).is_none());
-        assert!(
-            sign_in_note(direct, 302, None, Some("http://team.cloudflareaccess.com/")).is_none()
-        );
+        assert!(sign_in_answered(direct, 302, None, Some(own)));
+        assert!(sign_in_answered(direct, 303, None, Some(own)));
+        assert!(!sign_in_answered(direct, 302, None, Some(other)));
+        assert!(!sign_in_answered(direct, 200, None, Some(own)));
+        assert!(!sign_in_answered(
+            direct,
+            302,
+            None,
+            Some("http://team.cloudflareaccess.com/")
+        ));
         let unbound = ProbeOrigin::Direct { access_team: None };
-        assert!(sign_in_note(unbound, 302, Some("access"), Some(own)).is_none());
+        assert!(!sign_in_answered(unbound, 302, Some("access"), Some(own)));
     }
 
     #[test]
@@ -2827,7 +2904,7 @@ mod tests {
                 .await
                 .expect("HTTPS follow-up succeeds");
         assert_eq!(response.status(), reqwest::StatusCode::FORBIDDEN);
-        assert!(local_sign_in_note(&response).is_some());
+        assert!(local_sign_in_answered(&response));
     }
 
     #[tokio::test]
@@ -3613,9 +3690,49 @@ mod tests {
             }
         });
         let outcome =
-            run_local_probe_accepting(proxy_address, None, Vec::new(), blocks, accepted).await;
+            run_local_probe_accepting(proxy_address, None, Vec::new(), blocks, accepted, None)
+                .await;
         proxy.abort();
         outcome
+    }
+
+    /// A managed check answered by a sign-in or password page, in front of an
+    /// application the runtime probes report as `runtime_reason`.
+    async fn gate_answered(
+        status_line: &str,
+        headers: &str,
+        accepted: Option<&[&str]>,
+        runtime_reason: Option<&str>,
+    ) -> StatusCheckCompletedJob {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind local proxy listener");
+        let proxy_address = listener.local_addr().expect("read proxy address");
+        let answer = format!(
+            "HTTP/1.1 {status_line}\r\n{headers}Connection: close\r\nContent-Length: 0\r\n\r\n"
+        );
+        let proxy = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.expect("accept the probe");
+                let mut request = [0_u8; 2048];
+                let _ = stream.read(&mut request).await.expect("read the probe");
+                stream
+                    .write_all(answer.as_bytes())
+                    .await
+                    .expect("answer the probe");
+            }
+        });
+        let (check, _) = run_local_probe_accepting(
+            proxy_address,
+            None,
+            Vec::new(),
+            false,
+            accepted,
+            Some(runtime_reason),
+        )
+        .await;
+        proxy.abort();
+        check
     }
 
     /// Run one managed check of `proj-env-1.localho.st` through local proxy
@@ -3627,7 +3744,7 @@ mod tests {
         tls_roots: Vec<reqwest::Certificate>,
         blocks: bool,
     ) -> (StatusCheckCompletedJob, Vec<std::net::IpAddr>) {
-        run_local_probe_accepting(http_address, tls_address, tls_roots, blocks, None).await
+        run_local_probe_accepting(http_address, tls_address, tls_roots, blocks, None, None).await
     }
 
     async fn run_local_probe_accepting(
@@ -3636,6 +3753,8 @@ mod tests {
         tls_roots: Vec<reqwest::Certificate>,
         blocks: bool,
         accepted: Option<&[&str]>,
+        // What the runtime probes say when a gate answered and they are asked.
+        runtime: Option<Option<&str>>,
     ) -> (StatusCheckCompletedJob, Vec<std::net::IpAddr>) {
         use sea_orm::{DatabaseBackend, MockDatabase};
         let mut monitor = make_monitor(1, Some(1));
@@ -3651,6 +3770,16 @@ mod tests {
                 external_url: None,
                 ..temps_config::AppSettings::default()
             })]]);
+        let db = match runtime {
+            Some(reason) => {
+                let rows: Vec<std::collections::BTreeMap<&str, sea_orm::Value>> = reason
+                    .map(|reason| [("reason", reason.into())].into())
+                    .into_iter()
+                    .collect();
+                db.append_query_results([rows])
+            }
+            None => db,
+        };
         let db = Arc::new(persisted_check(db, &monitor, "degraded").into_connection());
         let config = temps_config::ServerConfig::new(
             http_address.to_string(),
@@ -3885,6 +4014,115 @@ mod tests {
                 check.error_message,
                 Some(format!("HTTP {code}, expected 200"))
             );
+        }
+    }
+
+    const PASSWORD_PAGE: &str = "X-Temps-Proxy-Response-Source: password\r\n";
+    const SIGN_IN_REDIRECT: &str = "X-Temps-Proxy-Response-Source: sign-in\r\n\
+         Location: https://console.example.com/ingress/login?ts=1\r\n";
+    const SIGNED_IN_ADDRESS: &str =
+        "X-Temps-Gate: sign-in\r\nLocation: https://console.example.com/gate\r\n";
+
+    /// The page Temps puts in front of an application is what its owner asked
+    /// for, so it is healthy and says what was not checked.
+    #[tokio::test]
+    async fn temps_own_sign_in_and_password_pages_are_healthy() {
+        for (status_line, headers, note) in [
+            (
+                "200 OK",
+                PASSWORD_PAGE,
+                "Temps' password page answered; the application behind it was not checked",
+            ),
+            (
+                "303 See Other",
+                SIGN_IN_REDIRECT,
+                "Temps' sign-in answered; the application behind it was not checked",
+            ),
+            (
+                "302 Found",
+                SIGNED_IN_ADDRESS,
+                "Behind sign-in: this address only lets in people who sign in",
+            ),
+            (
+                "403 Forbidden",
+                "X-Temps-Gate: access\r\n",
+                "Behind sign-in: this address only lets in people who sign in",
+            ),
+        ] {
+            let check = gate_answered(status_line, headers, None, None).await;
+            assert_eq!(check.status, "operational", "{headers}");
+            let message = check.error_message.expect("the note is recorded");
+            assert!(message.starts_with(note), "{message}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_gate_is_judged_by_the_accepted_list() {
+        let only = Some(&["200"][..]);
+        let check = gate_answered("200 OK", PASSWORD_PAGE, only, None).await;
+        assert_eq!(check.status, "operational");
+        for (status_line, headers, message) in [
+            (
+                "303 See Other",
+                SIGN_IN_REDIRECT,
+                "HTTP 303 from Temps' sign-in, expected 200",
+            ),
+            (
+                "302 Found",
+                SIGNED_IN_ADDRESS,
+                "HTTP 302 from the sign-in in front of this address, expected 200",
+            ),
+        ] {
+            let (check, _) = local_probe_answered(status_line, headers, only, false).await;
+            assert_eq!(check.status, "degraded", "{headers}");
+            assert_eq!(check.error_message.as_deref(), Some(message));
+        }
+    }
+
+    /// The guard: the page in front answers, but Temps knows nothing is alive
+    /// behind it, from the route or from the runtime probes.
+    #[tokio::test]
+    async fn a_gate_in_front_of_a_dead_application_is_an_outage() {
+        for (status_line, headers) in [
+            ("200 OK", "X-Temps-Proxy-Response-Source: no-backend\r\n"),
+            (
+                "303 See Other",
+                "X-Temps-Proxy-Response-Source: no-backend\r\n",
+            ),
+            (
+                "302 Found",
+                "X-Temps-Gate: sign-in\r\nX-Temps-Proxy-Response-Source: no-backend\r\n",
+            ),
+        ] {
+            let (check, _) = local_probe_answered(status_line, headers, None, false).await;
+            assert_eq!(check.status, "major_outage", "{headers}");
+            let message = check.error_message.expect("a reason");
+            assert!(message.contains("no running container"), "{message}");
+        }
+        for (reason, said) in [
+            ("not_running", "its container is not running"),
+            ("connection_failed", "refuses connections"),
+            ("probe_timeout", "does not answer its health check"),
+        ] {
+            for (status_line, headers) in [
+                ("200 OK", PASSWORD_PAGE),
+                ("303 See Other", SIGN_IN_REDIRECT),
+                ("302 Found", SIGNED_IN_ADDRESS),
+            ] {
+                let check = gate_answered(status_line, headers, None, Some(reason)).await;
+                assert_eq!(check.status, "major_outage", "{headers} {reason}");
+                let message = check.error_message.expect("a reason");
+                assert!(message.contains(said), "{message}");
+            }
+        }
+    }
+
+    /// A refusal to show the sign-in or password page is like any refusal.
+    #[tokio::test]
+    async fn a_gate_that_refuses_the_check_is_unverified() {
+        for headers in [PASSWORD_PAGE, SIGN_IN_REDIRECT] {
+            let (check, _) = local_probe_answered("403 Forbidden", headers, None, false).await;
+            assert_eq!(check.status, UNVERIFIED_STATUS, "{headers}");
         }
     }
 
@@ -4717,6 +4955,115 @@ mod tests {
         .unwrap();
 
         (project, environment)
+    }
+
+    /// What the runtime probes know outweighs a gate only when all of them say
+    /// the containers are dead, and say it now.
+    #[tokio::test]
+    async fn only_a_fresh_verdict_on_every_container_is_a_runtime_outage() {
+        let Ok(test_db) = temps_test_utils::TestDatabase::with_migrations().await else {
+            println!("Docker not available, skipping");
+            return;
+        };
+        let db = test_db.connection_arc();
+        let (project, environment) =
+            seed_project_and_environment(&db, "runtime-outage-test", false).await;
+        let deployment = deployments::ActiveModel {
+            project_id: Set(project.id),
+            environment_id: Set(environment.id),
+            slug: Set("runtime-outage".to_string()),
+            state: Set("completed".to_string()),
+            metadata: Set(Some(deployments::DeploymentMetadata::default())),
+            created_at: Set(Utc::now()),
+            updated_at: Set(Utc::now()),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .unwrap();
+        let probe = MonitorProbeSnapshot {
+            monitor_id: 1,
+            deployment_id: deployment.id,
+            monitor_updated_at: Utc::now(),
+        };
+        let sql = |statement: String| {
+            let db = db.clone();
+            async move { db.execute_unprepared(&statement).await.unwrap() }
+        };
+        assert_eq!(runtime_outage(&db, &probe).await, None, "never probed");
+
+        const REVISION: &str = "00000000-0000-4000-8000-000000000001";
+        sql(format!(
+            "INSERT INTO runtime_health_revisions \
+             (id, deployment_id, environment_id, project_id, configuration) \
+             VALUES ('{REVISION}', {}, {}, {}, '{{\"kind\":\"tcp\"}}')",
+            deployment.id, environment.id, project.id
+        ))
+        .await;
+        sql(format!(
+            "INSERT INTO runtime_health_environments (environment_id, revision_id) \
+             VALUES ({}, '{REVISION}')",
+            environment.id
+        ))
+        .await;
+        assert_eq!(runtime_outage(&db, &probe).await, None, "no container");
+        for name in ["web-1", "web-2"] {
+            let container = deployment_containers::ActiveModel {
+                deployment_id: Set(deployment.id),
+                container_id: Set(name.to_string()),
+                container_name: Set(name.to_string()),
+                container_port: Set(Some(3000)),
+                status: Set(Some("running".to_string())),
+                deployed_at: Set(Utc::now()),
+                ..Default::default()
+            }
+            .insert(db.as_ref())
+            .await
+            .unwrap();
+            sql(format!(
+                "INSERT INTO runtime_health_assignments \
+                 (id, revision_id, container_record_id, state, reason, valid_until, lease_until) \
+                 VALUES (gen_random_uuid(), '{REVISION}', {}, 'unhealthy', 'not_running', \
+                         NOW() + INTERVAL '1 hour', NOW() + INTERVAL '1 hour')",
+                container.id
+            ))
+            .await;
+        }
+        let dead = Some("its container is not running");
+        assert_eq!(runtime_outage(&db, &probe).await, dead);
+
+        for (change, back) in [
+            // One replica alive, or not known to be dead.
+            (
+                "UPDATE runtime_health_assignments SET state = 'healthy' WHERE id = \
+                 (SELECT id FROM runtime_health_assignments LIMIT 1)",
+                "UPDATE runtime_health_assignments SET state = 'unhealthy'",
+            ),
+            (
+                "UPDATE runtime_health_assignments SET reason = 'http_status_mismatch' WHERE id = \
+                 (SELECT id FROM runtime_health_assignments LIMIT 1)",
+                "UPDATE runtime_health_assignments SET reason = 'not_running'",
+            ),
+            (
+                "UPDATE runtime_health_assignments SET valid_until = NOW() - INTERVAL '1 second'",
+                "UPDATE runtime_health_assignments SET valid_until = NOW() + INTERVAL '1 hour'",
+            ),
+            (
+                "UPDATE runtime_health_environments SET enabled = FALSE",
+                "UPDATE runtime_health_environments SET enabled = TRUE",
+            ),
+            (
+                "UPDATE runtime_health_environments SET paused = TRUE",
+                "UPDATE runtime_health_environments SET paused = FALSE",
+            ),
+        ] {
+            sql(change.to_string()).await;
+            assert_eq!(runtime_outage(&db, &probe).await, None, "{change}");
+            sql(back.to_string()).await;
+            assert_eq!(runtime_outage(&db, &probe).await, dead, "{back}");
+        }
+        sql("UPDATE environments SET sleeping = TRUE".to_string()).await;
+        assert_eq!(runtime_outage(&db, &probe).await, None, "asleep");
     }
 
     /// The stamp itself: claiming a monitor pushes `next_check_at` out by the

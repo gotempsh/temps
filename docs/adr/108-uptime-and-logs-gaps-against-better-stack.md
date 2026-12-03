@@ -390,8 +390,10 @@ explicit target.
   default and has its own list of accepted statuses
   (`status_monitors.accepted_statuses`, the parser of `expected_status` plus
   ranges). Only the application's own answer is judged: the proxy marks the
-  ones it makes on a signed probe, and those are `unknown`, which counts
-  neither for nor against uptime. Target monitors keep 2xx or 3xx.
+  ones it makes on a signed probe, and its refusals are `unknown`, which counts
+  neither for nor against uptime. Temps' own password page or sign-in is judged
+  by the list too, unless the route or the runtime probes say that nothing runs
+  behind it. Target monitors keep 2xx or 3xx.
 - **Shipped kinds:** HTTP (method, expected codes or classes such as `2xx`,
   keyword present or absent in the first 256 KiB, degraded-after threshold,
   headers and body), TCP connect, TLS certificate (publicly trusted chain for

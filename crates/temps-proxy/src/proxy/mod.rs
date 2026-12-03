@@ -1035,6 +1035,17 @@ impl LoadBalancer {
         Ok(())
     }
 
+    /// What a sign-in or password page in front of `project_ctx` tells a signed
+    /// probe. Such a page answers the same whether or not the application
+    /// behind it is alive, so the monitor is told what the route already knows.
+    fn gate_source(project_ctx: &ProjectContext, gate: ResponseSource) -> ResponseSource {
+        if project_ctx.upstream_unavailable {
+            ResponseSource::NoBackend
+        } else {
+            gate
+        }
+    }
+
     /// What the upstream of this request is: the routed application, or one
     /// of Temps' own listeners. The listeners are fixed addresses, so this
     /// holds however the peer was chosen.

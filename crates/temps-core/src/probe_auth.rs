@@ -81,10 +81,13 @@ pub enum ResponseSource {
     Shield,
     /// An edge rule blocked or redirected it.
     EdgeRule,
+    /// A sign-in or password page answered in front of an application with no
+    /// live backend: whoever gets past it meets a 503.
+    NoBackend,
 }
 
 impl ResponseSource {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Application,
         Self::NoRoute,
         Self::NoStaticFile,
@@ -95,6 +98,7 @@ impl ResponseSource {
         Self::Password,
         Self::Shield,
         Self::EdgeRule,
+        Self::NoBackend,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -109,6 +113,7 @@ impl ResponseSource {
             Self::Password => "password",
             Self::Shield => "shield",
             Self::EdgeRule => "edge-rule",
+            Self::NoBackend => "no-backend",
         }
     }
 

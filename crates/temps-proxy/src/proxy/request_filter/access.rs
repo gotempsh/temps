@@ -288,7 +288,8 @@ impl LoadBalancer {
                 ResponseHeader::build(StatusCode::FORBIDDEN, None)?
             }
         };
-        self.mark_response_source(session, &mut response, ResponseSource::SignIn)?;
+        let source = Self::gate_source(project_ctx, ResponseSource::SignIn);
+        self.mark_response_source(session, &mut response, source)?;
         response.insert_header("Cache-Control", "no-store")?;
         response.insert_header("Referrer-Policy", "no-referrer")?;
         response.insert_header("X-Request-ID", &ctx.request_id)?;

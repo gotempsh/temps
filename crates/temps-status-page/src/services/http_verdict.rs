@@ -5,11 +5,18 @@
 //!
 //! Two questions, in this order: did the application answer, or did Temps
 //! answer in its place? And if it was the application, is its status one the
-//! monitor accepts? A page Temps served itself (an IP rule's 403, the password
-//! page, the 404 of a host with no route) says nothing about the application,
+//! monitor accepts? A refusal Temps answered itself (an IP rule's 403, a rate
+//! limit, the 404 of a host with no route) says nothing about the application,
 //! so it is never healthy; unless it is itself an outage, it is unverified.
+//!
+//! The sign-in and password pages are the exception: they are what the owner
+//! asked visitors to meet, so one that answers is judged by the accepted list
+//! like the application's own answer, and says that nothing behind it was
+//! checked.
 
-use temps_core::environment_address::UNVERIFIED_CHECK_STATUS as UNVERIFIED_STATUS;
+use temps_core::environment_address::{
+    TEMPS_ANSWERED_PREFIX, UNVERIFIED_CHECK_STATUS as UNVERIFIED_STATUS,
+};
 use temps_core::probe_auth::ResponseSource;
 use temps_uptime_probe::spec::AcceptedStatuses;
 
@@ -54,6 +61,83 @@ pub(super) struct Verdict {
     pub http_status: Option<u16>,
     /// Ask again before believing this answer.
     pub retry: bool,
+    /// A sign-in or password page answered, so what else Temps knows about the
+    /// application behind it decides too.
+    pub gate: bool,
+}
+
+/// A page Temps, or the sign-in of the address, puts in front of an
+/// application.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Gate {
+    /// Temps' password page.
+    Password,
+    /// The sign-in an environment requires of its visitors.
+    SignIn,
+    /// The sign-in of a signed-in address (ADR 065): Temps' or Access's.
+    SignedInAddress,
+}
+
+impl Gate {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Password => "Temps' password page",
+            Self::SignIn => "Temps' sign-in",
+            Self::SignedInAddress => "the sign-in in front of this address",
+        }
+    }
+
+    const fn note(self) -> &'static str {
+        match self {
+            Self::Password => {
+                "Temps' password page answered; the application behind it was not checked"
+            }
+            Self::SignIn => "Temps' sign-in answered; the application behind it was not checked",
+            Self::SignedInAddress => {
+                "Behind sign-in: this address only lets in people who sign in, so the monitor \
+                 sees the sign-in, not the app. Temps offers no way past it. Container health \
+                 checks (restarts, out-of-memory kills, exits) watch the app itself."
+            }
+        }
+    }
+}
+
+/// What a gate's own answer says. No code of it is the application's.
+pub(super) fn judge_gate(
+    gate: Gate,
+    code: u16,
+    accepted: &AcceptedStatuses,
+    attempts: u32,
+) -> Verdict {
+    let verdict = judge_application(code, accepted.accepts(code), accepted, attempts);
+    let message = if verdict.status == "operational" {
+        gate.note().to_string()
+    } else {
+        format!(
+            "HTTP {code} from {}, expected {}",
+            gate.name(),
+            accepted.describe()
+        )
+    };
+    Verdict {
+        message: Some(message),
+        http_status: None,
+        gate: true,
+        ..verdict
+    }
+}
+
+/// A gate answered, but Temps knows the application behind it is down.
+pub(super) fn gate_in_front_of_an_outage(reason: &str) -> Verdict {
+    Verdict {
+        status: "major_outage",
+        message: Some(format!(
+            "The page in front of the application answers, but the application does not: {reason}"
+        )),
+        http_status: None,
+        retry: false,
+        gate: true,
+    }
 }
 
 /// Statuses a CDN in front of the application answers with when it could not
@@ -90,6 +174,14 @@ pub(super) fn classify(
             ..judge_application(code, true, accepted, attempts)
         },
         Answerer::Unmarked => judge_temps(code, None, attempts),
+        // Only an answer that does its job counts: a refusal to even show the
+        // sign-in is a refusal like any other.
+        Answerer::Temps(Some(ResponseSource::Password)) if code < 400 => {
+            judge_gate(Gate::Password, code, accepted, attempts)
+        }
+        Answerer::Temps(Some(ResponseSource::SignIn)) if code < 400 => {
+            judge_gate(Gate::SignIn, code, accepted, attempts)
+        }
         Answerer::Temps(source) => judge_temps(code, source, attempts),
     }
 }
@@ -116,6 +208,7 @@ fn judge_application(
             message,
             http_status: Some(code),
             retry: false,
+            gate: false,
         };
     }
     let status = match code {
@@ -131,6 +224,7 @@ fn judge_application(
         )),
         http_status: Some(code),
         retry: status == "major_outage",
+        gate: false,
     }
 }
 
@@ -142,6 +236,7 @@ fn judge_temps(code: u16, source: Option<ResponseSource>, attempts: u32) -> Verd
         )),
         http_status: None,
         retry: true,
+        gate: false,
     };
     match source {
         // Visitors cannot reach the application either.
@@ -152,13 +247,15 @@ fn judge_temps(code: u16, source: Option<ResponseSource>, attempts: u32) -> Verd
             retry: false,
             ..failing("degraded", "the deployment has no file at this path")
         },
+        Some(ResponseSource::NoBackend) => Verdict {
+            retry: true,
+            ..gate_in_front_of_an_outage("it has no running container that can be reached")
+        },
         _ if code >= 500 => failing("major_outage", "the application could not be reached"),
         Some(ResponseSource::AccessRules) => unverified(code, "an access rule refused the check"),
         Some(ResponseSource::RateLimit) => unverified(code, "a rate limit refused the check"),
-        Some(ResponseSource::SignIn) => unverified(code, "the environment requires a sign-in"),
-        Some(ResponseSource::Password) => {
-            unverified(code, "the environment is behind a password page")
-        }
+        Some(ResponseSource::SignIn) => unverified(code, "the sign-in refused the check"),
+        Some(ResponseSource::Password) => unverified(code, "the password page refused the check"),
         Some(ResponseSource::Shield) => unverified(code, "Shield refused or challenged the check"),
         Some(ResponseSource::EdgeRule) => unverified(code, "an edge rule answered the check"),
         Some(ResponseSource::Platform) => unverified(code, "Temps' own API answers this path"),
@@ -174,10 +271,11 @@ fn unverified(code: u16, reason: &str) -> Verdict {
     Verdict {
         status: UNVERIFIED_STATUS,
         message: Some(format!(
-            "Temps answered HTTP {code} itself, so the application was not checked: {reason}"
+            "{TEMPS_ANSWERED_PREFIX}{code} itself, so the application was not checked: {reason}"
         )),
         http_status: None,
         retry: false,
+        gate: false,
     }
 }
 
@@ -271,6 +369,49 @@ mod tests {
         assert!(verdict.retry);
     }
 
+    /// A password or sign-in page that does its job is judged by the list, and
+    /// its status is still not the application's.
+    #[test]
+    fn a_gate_that_answers_is_judged_by_the_accepted_list() {
+        for (source, gate) in [
+            (ResponseSource::Password, "Temps' password page"),
+            (ResponseSource::SignIn, "Temps' sign-in"),
+        ] {
+            let judge = |code, patterns: &[&str]| {
+                classify(Answerer::Temps(Some(source)), code, &accepted(patterns), 1)
+            };
+            for (code, patterns) in [(200, &[][..]), (200, &["200"]), (303, &[]), (302, &["3xx"])] {
+                let verdict = judge(code, patterns);
+                assert_eq!(verdict.status, "operational", "{source:?} {code}");
+                assert_eq!(
+                    verdict.message,
+                    Some(format!(
+                        "{gate} answered; the application behind it was not checked"
+                    ))
+                );
+                assert_eq!(verdict.http_status, None);
+                assert!(verdict.gate);
+            }
+            let verdict = judge(303, &["200"]);
+            assert_eq!(verdict.status, "degraded");
+            assert_eq!(
+                verdict.message,
+                Some(format!("HTTP 303 from {gate}, expected 200"))
+            );
+            assert_eq!(judge(403, &["4xx"]).status, UNVERIFIED_STATUS);
+            assert_eq!(judge(503, &["5xx"]).status, "major_outage");
+        }
+        for code in CODES {
+            let verdict = classify(
+                Answerer::Temps(Some(ResponseSource::NoBackend)),
+                code,
+                &accepted(&["2xx", "3xx", "4xx", "5xx"]),
+                1,
+            );
+            assert_eq!(verdict.status, "major_outage", "HTTP {code}");
+        }
+    }
+
     /// However wide the list, what Temps answered itself is never healthy,
     /// and never read as the application's status.
     #[test]
@@ -280,7 +421,11 @@ mod tests {
             if source == ResponseSource::Application {
                 continue;
             }
+            let is_gate = matches!(source, ResponseSource::Password | ResponseSource::SignIn);
             for code in CODES {
+                if is_gate && code < 400 {
+                    continue;
+                }
                 let verdict = classify(
                     Answerer::Temps(Some(source)),
                     code,

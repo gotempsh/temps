@@ -2777,6 +2777,81 @@ async fn a_signed_probe_is_told_which_answers_are_not_the_applications() {
     .await;
 }
 
+/// A sign-in or password page answers the same in front of a dead
+/// application, so a signed probe is told that nothing runs behind it. The
+/// visitor meets the same page either way.
+#[tokio::test]
+async fn a_signed_probe_is_told_when_nothing_runs_behind_the_gate() {
+    let unavailable = |configure: fn(&mut environments::Model)| {
+        let mut env = environment(ENVIRONMENT, PROJECT);
+        configure(&mut env);
+        temps_routes::UnavailableRoute {
+            project: Arc::new(project(PROJECT)),
+            environment: Arc::new(env),
+            deployment: Arc::new(deployment(1, PROJECT, ENVIRONMENT)),
+            reason: temps_routes::UnavailableReason::NoLiveBackend,
+        }
+    };
+
+    let f = fixture();
+    f.routes
+        .insert_unavailable_route_for_test(HOST, unavailable(password_walled));
+    assert_answered_by(
+        &f,
+        HOST,
+        "/",
+        CLEAN_IP,
+        "password_wall",
+        "200",
+        ResponseSource::NoBackend,
+    )
+    .await;
+
+    let mut f = fixture();
+    let mut env = environment(ENVIRONMENT, PROJECT);
+    env.ingress_mode = IngressMode::Enforce;
+    enforce_endpoint(&mut f, &env, vec![temps_login()]);
+    f.routes.insert_unavailable_route_for_test(
+        HOST,
+        unavailable(|env| env.ingress_mode = IngressMode::Enforce),
+    );
+    assert_answered_by(
+        &f,
+        HOST,
+        "/",
+        CLEAN_IP,
+        "ingress_login_required",
+        "403",
+        ResponseSource::NoBackend,
+    )
+    .await;
+
+    // A signed-in address decides before any route is looked up.
+    for (live, expected) in [(false, Some(ResponseSource::NoBackend)), (true, None)] {
+        let mut f = fixture();
+        f.sign_in_gate(HOST);
+        f.lb.route_table = Some(f.routes.clone());
+        f.routes
+            .insert_unavailable_route_for_test(HOST, unavailable(|_| {}));
+        if live {
+            f.route_host(|_, _| {});
+        }
+        let raw = get_on(HOST, "/");
+        let probe = send(&f.lb, &signed(&f, HOST, &raw), CLEAN_IP).await;
+        assert_eq!(source_in(&probe.head), expected, "{}", probe.head);
+        assert!(
+            probe
+                .head
+                .to_ascii_lowercase()
+                .contains(temps_core::gate::GATE_HEADER),
+            "{}",
+            probe.head
+        );
+        let visitor = send(&f.lb, &raw, CLEAN_IP).await;
+        assert_eq!(source_in(&visitor.head), None, "{}", visitor.head);
+    }
+}
+
 /// A response of the upstream the proxy really selects for `host`, as a
 /// signed or an unsigned client receives it.
 async fn forwarded_response(
