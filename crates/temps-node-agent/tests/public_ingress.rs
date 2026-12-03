@@ -106,7 +106,7 @@ impl IngressHarness {
 }
 
 fn install_rustls_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    temps_core::tls_provider::install_default();
 }
 
 async fn acme_request(ingress_address: std::net::SocketAddr, host: &str, token: &str) -> String {

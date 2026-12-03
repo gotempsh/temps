@@ -418,7 +418,7 @@ mod tests {
 
     fn mtls_server_config(dir: &std::path::Path) -> Arc<rustls::ServerConfig> {
         // The agent binary installs the process provider at startup.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        temps_core::tls_provider::install_default();
         let ca = temps_core::node_pki::generate_cluster_ca().unwrap();
         let csr = temps_core::node_pki::generate_node_keypair_csr("worker", &[]).unwrap();
         let leaf = temps_core::node_pki::sign_node_csr(
