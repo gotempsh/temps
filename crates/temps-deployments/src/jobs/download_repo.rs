@@ -5,6 +5,7 @@
 //!
 //! Downloads repository source code using git provider manager
 
+use crate::scratch::{DeploymentScratchRoot, ScratchSlot};
 use crate::services::deployment_commit::{is_unresolved_commit, record_checked_out_commit};
 use crate::workflow::JobResult;
 use crate::workflow::WorkflowContext;
@@ -17,145 +18,6 @@ use temps_core::url_validation::{redact_url_password, validate_git_url};
 use temps_database::DbConnection;
 use temps_deployment_logs::{LogLevel, LogService};
 use temps_git::GitProviderManagerTrait;
-
-/// Process-wide debug toggle: when set, deployment temp directories under
-/// `/tmp/temps-deployments` are left on disk instead of being removed, so an
-/// operator can inspect a failed or successful download. This is an
-/// operational debug knob (restart-to-change, not per-tenant config), not
-/// business configuration -- see `TEMPS_DEPLOYMENT_KEEP_TEMP_FILES` in the
-/// environment variable reference.
-///
-/// It disables cleanup on every path, including successful deployments, so
-/// leaving it set reintroduces the disk-space leak this file exists to fix.
-/// The first check emits a one-time warning so an operator who set it for a
-/// debug session and forgot to unset it sees it in the server logs, not only
-/// in a single deployment's log.
-fn keep_deployment_temp_files() -> bool {
-    static WARNED: std::sync::Once = std::sync::Once::new();
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "documented host-level operator policy: TEMPS_DEPLOYMENT_KEEP_TEMP_FILES debug toggle (docs/reference/environment-variables.md)"
-    )]
-    let keep = std::env::var("TEMPS_DEPLOYMENT_KEEP_TEMP_FILES").is_ok();
-    if keep {
-        WARNED.call_once(|| {
-            tracing::warn!(
-                "TEMPS_DEPLOYMENT_KEEP_TEMP_FILES is set -- deployment temp directories under \
-                 /tmp/temps-deployments will NOT be cleaned up, including for successful \
-                 deployments. This must not remain set in production."
-            );
-        });
-    }
-    keep
-}
-
-/// The only directory tree `create_temp_dir()` ever hands to a
-/// `TempDirGuard`. Kept as a named constant so the guard's own safety check
-/// (below) and the path construction can't silently drift apart.
-const DEPLOYMENT_TEMP_ROOT: &str = "/tmp/temps-deployments";
-
-/// Returns the directory roots a `TempDirGuard` is allowed to
-/// `remove_dir_all()`. Anything outside these is refused, regardless of how
-/// the guard was constructed -- this is deliberately checked in `Drop`
-/// itself rather than trusted at each call site, so a future caller that
-/// builds a `TempDirGuard` around the wrong path (a bad join, a variable
-/// mix-up, a copy-pasted call elsewhere in the codebase) can't turn into a
-/// silent `rm -rf` of something that isn't a scratch temp directory.
-///
-/// Production only allows `DEPLOYMENT_TEMP_ROOT` itself -- `std::env::temp_dir()`
-/// (`/tmp` on Linux) is NOT included there, since `/tmp/temps-deployments` is
-/// already a subdirectory of it: adding it would make the check accept any
-/// path under `/tmp`, silently defeating the whole point of scoping removal
-/// to the deployments tree. The broader OS-temp-dir root is added only under
-/// `#[cfg(test)]`, because tests intentionally build guards under
-/// `std::env::temp_dir()` (which is `/tmp` on Linux CI but `$TMPDIR`, e.g.
-/// `/var/folders/...`, on macOS) rather than writing into the real
-/// `/tmp/temps-deployments`.
-#[cfg(not(test))]
-fn safe_temp_roots() -> Vec<PathBuf> {
-    vec![PathBuf::from(DEPLOYMENT_TEMP_ROOT)]
-}
-
-#[cfg(test)]
-fn safe_temp_roots() -> Vec<PathBuf> {
-    vec![PathBuf::from(DEPLOYMENT_TEMP_ROOT), std::env::temp_dir()]
-}
-
-/// True if `path` resolves inside one of `safe_temp_roots()`. Canonicalizes
-/// both sides when possible so a symlinked tmp dir (e.g. macOS's
-/// `/tmp` -> `/private/tmp`) doesn't produce a false negative; falls back to
-/// a plain prefix comparison if canonicalization fails (path already
-/// removed, or a root that doesn't exist on this platform).
-fn is_within_safe_temp_root(path: &std::path::Path) -> bool {
-    let candidate = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    safe_temp_roots().iter().any(|root| {
-        let root = root.canonicalize().unwrap_or_else(|_| root.clone());
-        candidate.starts_with(&root)
-    })
-}
-
-/// Removes a deployment's temp directory on drop unless `disarm()` was
-/// called first. Guarantees the directory created in `create_temp_dir()` is
-/// cleaned up on every error path inside `download_repository()` -- without
-/// this, a failure between directory creation and the final `Ok(repo_dir)`
-/// (network error, invalid archive, git clone failure, etc.) leaked the
-/// directory forever, since `context.work_dir` -- the only thing the
-/// existing `cleanup()` trait method looks at -- is never set until the job
-/// fully succeeds.
-struct TempDirGuard {
-    path: PathBuf,
-    keep: bool,
-    armed: bool,
-}
-
-impl TempDirGuard {
-    fn new(path: PathBuf, keep: bool) -> Self {
-        Self {
-            path,
-            keep,
-            armed: true,
-        }
-    }
-
-    /// Call on the success path: the directory is still needed by later
-    /// deployment jobs (build/deploy), so it must not be removed here.
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        if !self.armed || self.keep {
-            return;
-        }
-        if !is_within_safe_temp_root(&self.path) {
-            tracing::error!(
-                path = %self.path.display(),
-                "Refusing to remove deployment temp directory: path is outside the \
-                 expected temp roots. This should never happen -- treat it as a bug in \
-                 whatever constructed this TempDirGuard, not as a directory to delete."
-            );
-            return;
-        }
-        match std::fs::remove_dir_all(&self.path) {
-            Ok(()) => {
-                tracing::warn!(
-                    path = %self.path.display(),
-                    "🧹 Cleaned up deployment temp directory after download error"
-                );
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => {
-                tracing::error!(
-                    path = %self.path.display(),
-                    error = %e,
-                    "Failed to clean up deployment temp directory after download error"
-                );
-            }
-        }
-    }
-}
 
 /// Job for downloading repository source code
 pub struct DownloadRepoJob {
@@ -179,6 +41,10 @@ pub struct DownloadRepoJob {
     log_service: Option<Arc<LogService>>,
     /// Records the checked-out commit on a deployment queued without one.
     db: Option<Arc<DbConnection>>,
+    scratch_root: DeploymentScratchRoot,
+    /// Holds the checkout. Owned here, not found through the context, so it
+    /// is removed whatever the context says by the time the workflow ends.
+    scratch: ScratchSlot,
 }
 
 // Manual Debug implementation since trait objects don't auto-derive Debug
@@ -211,6 +77,7 @@ impl DownloadRepoJob {
         repo_name: String,
         git_provider_connection_id: i32,
         git_provider_manager: Arc<dyn GitProviderManagerTrait>,
+        scratch_root: DeploymentScratchRoot,
     ) -> Self {
         Self {
             job_id,
@@ -228,6 +95,8 @@ impl DownloadRepoJob {
             log_id: None,
             log_service: None,
             db: None,
+            scratch_root,
+            scratch: ScratchSlot::default(),
         }
     }
 
@@ -238,6 +107,7 @@ impl DownloadRepoJob {
         repo_name: String,
         git_url: String,
         git_provider_manager: Arc<dyn GitProviderManagerTrait>,
+        scratch_root: DeploymentScratchRoot,
     ) -> Self {
         Self {
             job_id,
@@ -255,6 +125,8 @@ impl DownloadRepoJob {
             log_id: None,
             log_service: None,
             db: None,
+            scratch_root,
+            scratch: ScratchSlot::default(),
         }
     }
 
@@ -447,31 +319,6 @@ impl DownloadRepoJob {
         "master".to_string()
     }
 
-    /// Create temporary directory for repository
-    /// Uses deployment ID + timestamp + a random suffix. ID + timestamp alone
-    /// is not unique: two processes that share `/tmp` -- a reinstall reusing
-    /// deployment IDs, or parallel test processes that all deploy ID 1 --
-    /// can start a download in the same second and then clone into, and
-    /// remove, each other's directory.
-    fn create_temp_dir(&self, context: &WorkflowContext) -> Result<PathBuf, WorkflowError> {
-        use std::time::SystemTime;
-
-        let unix_epoch = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .map_err(|e| WorkflowError::Other(format!("Failed to get unix timestamp: {}", e)))?
-            .as_secs();
-        let nonce = uuid::Uuid::new_v4().simple().to_string();
-
-        let temp_dir = std::path::PathBuf::from(DEPLOYMENT_TEMP_ROOT).join(format!(
-            "deployment-{}-{}-{}",
-            context.deployment_id,
-            unix_epoch,
-            &nonce[..12]
-        ));
-        std::fs::create_dir_all(&temp_dir).map_err(WorkflowError::IoError)?;
-        Ok(temp_dir)
-    }
-
     /// Clone a public repository using direct git clone (no authentication)
     async fn clone_public_repository(
         &self,
@@ -642,28 +489,22 @@ impl DownloadRepoJob {
         self.log(context, format!("Checking out ref: {}", checkout_ref))
             .await?;
 
-        // Create temp directory
-        let temp_dir = self.create_temp_dir(context)?;
-        let keep_temp_files = keep_deployment_temp_files();
-        let mut temp_dir_guard = TempDirGuard::new(temp_dir.clone(), keep_temp_files);
-        if keep_temp_files {
+        let scratch = self.scratch_root.create(context.deployment_id).await?;
+        let scratch_path = scratch.path().to_path_buf();
+        let kept = scratch.is_kept();
+        self.scratch.set(scratch);
+        if kept {
             self.log(
                 context,
                 format!(
                     "🐛 TEMPS_DEPLOYMENT_KEEP_TEMP_FILES is set — {} will not be cleaned up",
-                    temp_dir.display()
+                    scratch_path.display()
                 ),
             )
             .await?;
         }
-        let repo_dir = temp_dir.join("repository");
+        let repo_dir = scratch_path.join("repository");
         std::fs::create_dir_all(&repo_dir).map_err(WorkflowError::IoError)?;
-
-        self.log(
-            context,
-            format!("Created repository directory at: {}", repo_dir.display()),
-        )
-        .await?;
 
         // Handle public repos differently - use direct git clone
         if self.is_public_repo {
@@ -683,7 +524,6 @@ impl DownloadRepoJob {
                 }
                 self.clone_public_repository(context, git_url, &repo_dir)
                     .await?;
-                temp_dir_guard.disarm();
                 return Ok(repo_dir);
             } else {
                 return Err(WorkflowError::JobExecutionFailed(
@@ -753,7 +593,6 @@ impl DownloadRepoJob {
 
             self.log(context, "Repository validation passed".to_string())
                 .await?;
-            temp_dir_guard.disarm();
             return Ok(repo_dir);
         }
 
@@ -787,14 +626,13 @@ impl DownloadRepoJob {
                     "Repository directory is empty after resolving its commit".to_string(),
                 ));
             }
-            temp_dir_guard.disarm();
             return Ok(repo_dir);
         }
 
         // Try download archive first (faster). Wire a progress channel so the
         // download — which can take minutes on a slow link for a large repo —
         // shows steady movement in the deployment log instead of appearing stuck.
-        let archive_path = temp_dir.join("source.tar.gz");
+        let archive_path = scratch_path.join("source.tar.gz");
         let (progress_tx, mut progress_rx) = tokio::sync::mpsc::channel::<temps_git::ArchiveProgress>(
             temps_git::ARCHIVE_PROGRESS_CHANNEL_CAPACITY,
         );
@@ -938,26 +776,10 @@ impl DownloadRepoJob {
         self.log(context, "Repository validation passed".to_string())
             .await?;
 
-        temp_dir_guard.disarm();
         Ok(repo_dir)
     }
-}
 
-#[async_trait]
-impl WorkflowTask for DownloadRepoJob {
-    fn job_id(&self) -> &str {
-        &self.job_id
-    }
-
-    fn name(&self) -> &str {
-        "Download Repository"
-    }
-
-    fn description(&self) -> &str {
-        "Downloads repository source code from the configured git provider"
-    }
-
-    async fn execute(&self, mut context: WorkflowContext) -> Result<JobResult, WorkflowError> {
+    async fn download(&self, mut context: WorkflowContext) -> Result<JobResult, WorkflowError> {
         // Download repository (logs written in real-time).
         //
         // The error is written into the deploy log before it propagates.
@@ -979,10 +801,6 @@ impl WorkflowTask for DownloadRepoJob {
         // directory". Say here what is missing and what the checkout holds.
         if let Some(directory) = self.project_directory.as_deref() {
             if let Err(reason) = verify_project_directory(&repo_dir, directory) {
-                // No later job receives this checkout; remove it now.
-                let _checkout = repo_dir.parent().map(|temp_dir| {
-                    TempDirGuard::new(temp_dir.to_path_buf(), keep_deployment_temp_files())
-                });
                 let message = format!(
                     "Invalid configuration: the project's root directory {reason}. Checked {}/{} \
                      at {}. Change the root directory in the project's Git settings, or deploy a \
@@ -1026,6 +844,37 @@ impl WorkflowTask for DownloadRepoJob {
 
         Ok(JobResult::success(context))
     }
+}
+
+#[async_trait]
+impl WorkflowTask for DownloadRepoJob {
+    fn job_id(&self) -> &str {
+        &self.job_id
+    }
+
+    fn name(&self) -> &str {
+        "Download Repository"
+    }
+
+    fn description(&self) -> &str {
+        "Downloads repository source code from the configured git provider"
+    }
+
+    async fn execute(&self, context: WorkflowContext) -> Result<JobResult, WorkflowError> {
+        let deployment_id = context.deployment_id;
+        let result = self.download(context).await;
+        if result.is_err() {
+            // No later job receives this checkout; free its space now.
+            if let Err(error) = self.scratch.remove().await {
+                tracing::error!(
+                    deployment_id,
+                    %error,
+                    "Failed to remove the checkout of a failed download"
+                );
+            }
+        }
+        result
+    }
 
     async fn validate_prerequisites(
         &self,
@@ -1060,28 +909,8 @@ impl WorkflowTask for DownloadRepoJob {
         Ok(())
     }
 
-    async fn cleanup(&self, context: &WorkflowContext) -> Result<(), WorkflowError> {
-        if keep_deployment_temp_files() {
-            return Ok(());
-        }
-        // Clean up temporary directory if it exists. Same safety check as
-        // `TempDirGuard::drop()`: `work_dir` is only ever set to a path this
-        // job created under `DEPLOYMENT_TEMP_ROOT`, but this stays defensive
-        // rather than trusting that invariant holds forever.
-        if let Some(ref work_dir) = context.work_dir {
-            if work_dir.exists() {
-                if is_within_safe_temp_root(work_dir) {
-                    std::fs::remove_dir_all(work_dir).map_err(WorkflowError::IoError)?;
-                } else {
-                    tracing::error!(
-                        path = %work_dir.display(),
-                        "Refusing to clean up deployment work dir: path is outside the \
-                         expected temp roots."
-                    );
-                }
-            }
-        }
-        Ok(())
+    async fn cleanup(&self, _context: &WorkflowContext) -> Result<(), WorkflowError> {
+        Ok(self.scratch.remove().await?)
     }
 
     fn cleanup_after_workflow(&self) -> bool {
@@ -1339,6 +1168,7 @@ pub struct DownloadRepoBuilder {
     log_id: Option<String>,
     log_service: Option<Arc<LogService>>,
     db: Option<Arc<DbConnection>>,
+    scratch_root: Option<DeploymentScratchRoot>,
 }
 
 impl DownloadRepoBuilder {
@@ -1358,6 +1188,7 @@ impl DownloadRepoBuilder {
             log_id: None,
             log_service: None,
             db: None,
+            scratch_root: None,
         }
     }
 
@@ -1431,6 +1262,12 @@ impl DownloadRepoBuilder {
         self
     }
 
+    /// Where the checkout is created. Required.
+    pub fn scratch_root(mut self, scratch_root: DeploymentScratchRoot) -> Self {
+        self.scratch_root = Some(scratch_root);
+        self
+    }
+
     pub fn build(
         self,
         git_provider_manager: Arc<dyn GitProviderManagerTrait>,
@@ -1441,6 +1278,9 @@ impl DownloadRepoBuilder {
         })?;
         let repo_name = self.repo_name.ok_or_else(|| {
             WorkflowError::JobValidationFailed("repo_name is required".to_string())
+        })?;
+        let scratch_root = self.scratch_root.ok_or_else(|| {
+            WorkflowError::JobValidationFailed("scratch_root is required".to_string())
         })?;
 
         // Create job based on whether it's a public or private repo
@@ -1457,6 +1297,7 @@ impl DownloadRepoBuilder {
                 repo_name,
                 git_url,
                 git_provider_manager,
+                scratch_root,
             )
         } else {
             // Private repo: requires git_provider_connection_id
@@ -1471,6 +1312,7 @@ impl DownloadRepoBuilder {
                 repo_name,
                 git_provider_connection_id,
                 git_provider_manager,
+                scratch_root,
             )
         };
 
@@ -1598,6 +1440,11 @@ mod tests {
         }
     }
 
+    /// For jobs that never create a checkout.
+    fn test_scratch_root() -> DeploymentScratchRoot {
+        DeploymentScratchRoot::new(Path::new("/nonexistent"))
+    }
+
     #[test]
     fn test_download_repo_builder() {
         let git_manager: Arc<dyn GitProviderManagerTrait> = Arc::new(MockGitProviderManager);
@@ -1608,6 +1455,7 @@ mod tests {
             .repo_name("test_repo".to_string())
             .git_provider_connection_id(1)
             .branch_ref("main".to_string())
+            .scratch_root(test_scratch_root())
             .build(git_manager)
             .unwrap();
 
@@ -1627,6 +1475,7 @@ mod tests {
             "repo".to_string(),
             1,
             git_manager.clone(),
+            test_scratch_root(),
         )
         .with_branch_ref("branch".to_string())
         .with_tag_ref("v1.0.0".to_string())
@@ -1644,6 +1493,7 @@ mod tests {
             "repo".to_string(),
             1,
             git_manager.clone(),
+            test_scratch_root(),
         )
         .with_branch_ref("branch".to_string())
         .with_commit_sha("abc123".to_string());
@@ -1663,6 +1513,7 @@ mod tests {
             "repo".to_string(),
             1,
             git_manager.clone(),
+            test_scratch_root(),
         )
         .with_branch_ref("feature-branch".to_string());
 
@@ -1678,6 +1529,7 @@ mod tests {
             "repo".to_string(),
             1,
             git_manager,
+            test_scratch_root(),
         );
 
         // Should fall back to "master" when nothing is set
@@ -1696,6 +1548,7 @@ mod tests {
             .branch_ref("main".to_string())
             .tag_ref("v2.0.0".to_string())
             .commit_sha("def456".to_string())
+            .scratch_root(test_scratch_root())
             .build(git_manager)
             .unwrap();
 
@@ -1709,260 +1562,303 @@ mod tests {
         assert_eq!(job.get_checkout_ref(&context), "def456");
     }
 
-    #[test]
-    fn test_create_temp_dir_unique_per_deployment() {
-        let git_manager: Arc<dyn GitProviderManagerTrait> = Arc::new(MockGitProviderManager);
-
-        let job = DownloadRepoJob::new(
-            "test".to_string(),
-            "owner".to_string(),
-            "repo".to_string(),
-            1,
-            git_manager,
-        );
-
-        // Two contexts with different deployment IDs
-        let ctx_a = crate::test_utils::create_test_context("wf-a".to_string(), 100, 1, 1);
-        let ctx_b = crate::test_utils::create_test_context("wf-b".to_string(), 200, 1, 1);
-
-        let dir_a = job.create_temp_dir(&ctx_a).unwrap();
-        let dir_b = job.create_temp_dir(&ctx_b).unwrap();
-
-        // Directories must be different even when created in the same second
-        assert_ne!(
-            dir_a, dir_b,
-            "Different deployment IDs must produce different paths"
-        );
-
-        // Both should contain their deployment ID
-        let dir_a_str = dir_a.to_string_lossy();
-        let dir_b_str = dir_b.to_string_lossy();
-        assert!(
-            dir_a_str.contains("deployment-100-"),
-            "Path should contain deployment ID: {}",
-            dir_a_str
-        );
-        assert!(
-            dir_b_str.contains("deployment-200-"),
-            "Path should contain deployment ID: {}",
-            dir_b_str
-        );
-
-        // Cleanup
-        let _ = std::fs::remove_dir_all(&dir_a);
-        let _ = std::fs::remove_dir_all(&dir_b);
-    }
-
-    #[test]
-    fn test_temp_dir_guard_removes_directory_on_drop_by_default() {
-        let dir = std::env::temp_dir().join("temps-guard-test-drop");
-        std::fs::create_dir_all(&dir).unwrap();
-
-        {
-            let _guard = TempDirGuard::new(dir.clone(), false);
-            // Guard stays armed and keep=false: dropping without calling
-            // `disarm()` must remove the directory, exactly what should
-            // happen when download_repository() bails out via `?` partway
-            // through.
-        }
-
-        assert!(
-            !dir.exists(),
-            "TempDirGuard must remove the directory on drop when not disarmed"
-        );
-    }
-
-    #[test]
-    fn test_temp_dir_guard_refuses_to_remove_path_outside_safe_temp_roots() {
-        // A directory that is neither under `/tmp/temps-deployments` nor
-        // under `std::env::temp_dir()` -- e.g. a call site that built the
-        // guard around the wrong path. This must never be deleted, no
-        // matter how the guard was constructed.
-        let dir = std::env::current_dir()
-            .unwrap()
-            .join("temps-guard-unsafe-test-dir");
-        std::fs::create_dir_all(&dir).unwrap();
-
-        {
-            let _guard = TempDirGuard::new(dir.clone(), false);
-        }
-
-        assert!(
-            dir.exists(),
-            "TempDirGuard must refuse to remove a directory outside the safe temp roots"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn test_temp_dir_guard_disarm_keeps_directory() {
-        let dir = std::env::temp_dir().join("temps-guard-test-disarm");
-        std::fs::create_dir_all(&dir).unwrap();
-
-        {
-            let mut guard = TempDirGuard::new(dir.clone(), false);
-            guard.disarm();
-        }
-
-        assert!(
-            dir.exists(),
-            "A disarmed guard must not remove the directory"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn test_temp_dir_guard_keep_true_preserves_directory_even_on_error() {
-        let dir = std::env::temp_dir().join("temps-guard-test-keep");
-        std::fs::create_dir_all(&dir).unwrap();
-
-        {
-            let _guard = TempDirGuard::new(dir.clone(), true);
-            // keep=true simulates TEMPS_DEPLOYMENT_KEEP_TEMP_FILES: even an
-            // armed guard on an error path must leave the directory in place.
-        }
-
-        assert!(
-            dir.exists(),
-            "keep=true must preserve the directory even without disarm()"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// Regression test for the disk-space leak: a deployment temp directory
-    /// created before an error occurs during download (here, an SSRF/scheme
-    /// validation failure on the git URL) must not survive the failed job.
-    /// Before the `TempDirGuard`, `context.work_dir` was only ever set on
-    /// the success path, so `cleanup()`/`cleanup_terminal_resources` had
-    /// nothing to remove and `/tmp/temps-deployments/deployment-*` leaked
-    /// forever on every failed download.
-    // Serialized against `test_download_repository_keeps_temp_dir_on_early_failure_when_debug_flag_set`:
-    // both tests read/write the process-wide `TEMPS_DEPLOYMENT_KEEP_TEMP_FILES`
-    // env var, and cargo's default parallel test execution can interleave them
-    // -- this test's `create_temp_dir()` call can observe the other test's `set_var("1")`
-    // mid-flight, making its guard think cleanup should be skipped and leaking
-    // a directory that then fails the assertion below.
-    #[tokio::test]
-    #[serial_test::serial(deployment_temp_dir_env_var)]
-    async fn test_download_repository_cleans_up_temp_dir_on_early_failure() {
-        let git_manager: Arc<dyn GitProviderManagerTrait> = Arc::new(MockGitProviderManager);
-
-        // A distinctive deployment ID keeps this test's glob isolated from
-        // any other directories that might exist under /tmp/temps-deployments.
-        let deployment_id = 918_273_645;
-
-        // Pre-test cleanup: remove any dirs left by a previous run of this
-        // test that was killed before its `TempDirGuard::drop` could run
-        // (e.g. `cargo test` interrupted mid-suite) — a stale dir would
-        // otherwise fail the assertion below spuriously. This test DOES
-        // create a temp dir itself (`create_temp_dir()` runs before the
-        // `validate_git_url` check that fails it); the `#[serial]` attribute
-        // above is what actually prevents cross-test contamination via the
-        // shared `TEMPS_DEPLOYMENT_KEEP_TEMP_FILES` env var.
-        if let Ok(entries) = std::fs::read_dir("/tmp/temps-deployments") {
-            for entry in entries.flatten() {
-                if entry
-                    .file_name()
-                    .to_string_lossy()
-                    .starts_with(&format!("deployment-{deployment_id}-"))
-                {
-                    let _ = std::fs::remove_dir_all(entry.path());
-                }
-            }
-        }
-
-        let job = DownloadRepoJob::new_public(
-            "test".to_string(),
-            "owner".to_string(),
-            "repo".to_string(),
-            // http (not https) fails validate_git_url before any temp files
-            // are written into the repo dir, isolating the guard's behavior.
-            "http://example.com/owner/repo.git".to_string(),
-            git_manager,
-        );
-
-        let context =
-            crate::test_utils::create_test_context("wf-leak-test".to_string(), deployment_id, 1, 1);
-
-        let result = job.download_repository(&context).await;
-        assert!(result.is_err(), "invalid scheme must fail validation");
-
-        let leaked: Vec<_> = std::fs::read_dir("/tmp/temps-deployments")
+    /// Names left in the scratch space of `data`.
+    fn left_in(data: &Path) -> Vec<String> {
+        std::fs::read_dir(data.join(crate::scratch::SCRATCH_DIR_NAME))
             .into_iter()
             .flatten()
-            .filter_map(|entry| entry.ok())
-            .filter(|entry| {
-                entry
-                    .file_name()
-                    .to_string_lossy()
-                    .starts_with(&format!("deployment-{}-", deployment_id))
-            })
-            .collect();
-
-        assert!(
-            leaked.is_empty(),
-            "temp dir for deployment {} must be cleaned up after a download failure, found: {:?}",
-            deployment_id,
-            leaked
-        );
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect()
     }
 
-    // See the matching `#[serial]` note on
-    // `test_download_repository_cleans_up_temp_dir_on_early_failure` above --
-    // both tests mutate the process-wide `TEMPS_DEPLOYMENT_KEEP_TEMP_FILES`
-    // env var and must not run concurrently with each other.
-    #[tokio::test]
-    #[serial_test::serial(deployment_temp_dir_env_var)]
-    async fn test_download_repository_keeps_temp_dir_on_early_failure_when_debug_flag_set() {
-        let git_manager: Arc<dyn GitProviderManagerTrait> = Arc::new(MockGitProviderManager);
-
-        let deployment_id = 918_273_646;
-        let job = DownloadRepoJob::new_public(
+    fn refused_download(data: &Path) -> DownloadRepoJob {
+        DownloadRepoJob::new_public(
             "test".to_string(),
             "owner".to_string(),
             "repo".to_string(),
+            // http (not https) fails validate_git_url once the directory
+            // exists, before anything is fetched.
             "http://example.com/owner/repo.git".to_string(),
-            git_manager,
-        );
+            Arc::new(MockGitProviderManager),
+            DeploymentScratchRoot::new(data),
+        )
+    }
 
-        let context = crate::test_utils::create_test_context(
-            "wf-leak-test-2".to_string(),
-            deployment_id,
-            1,
-            1,
-        );
+    #[tokio::test]
+    #[serial_test::serial(deployment_temp_dir_env_var)]
+    async fn a_failed_download_frees_its_directory_at_once() {
+        let data = tempfile::tempdir().unwrap();
+        let job = refused_download(data.path());
+        let context = crate::test_utils::create_test_context("wf".to_string(), 1, 1, 1);
 
-        // SAFETY: test-only; no other test in this process reads or asserts
-        // on the absence of this var, and it is always set to the same value.
+        job.execute(context).await.expect_err("http is refused");
+
+        assert_eq!(left_in(data.path()), Vec::<String>::new());
+        assert!(data.path().join(crate::scratch::SCRATCH_DIR_NAME).is_dir());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(deployment_temp_dir_env_var)]
+    async fn the_debug_flag_keeps_the_directory_of_a_failed_download() {
+        let data = tempfile::tempdir().unwrap();
+        let job = refused_download(data.path());
+        let context = crate::test_utils::create_test_context("wf".to_string(), 5, 1, 1);
+
+        // SAFETY: serialized with every test that reads or writes this variable.
         unsafe {
             std::env::set_var("TEMPS_DEPLOYMENT_KEEP_TEMP_FILES", "1");
         }
-        let result = job.download_repository(&context).await;
+        let result = job.execute(context.clone()).await;
+        job.cleanup(&context).await.unwrap();
         // SAFETY: see above.
         unsafe {
             std::env::remove_var("TEMPS_DEPLOYMENT_KEEP_TEMP_FILES");
         }
-        assert!(result.is_err(), "invalid scheme must fail validation");
+        result.expect_err("http is refused");
+        drop(job);
 
-        let kept: Vec<_> = std::fs::read_dir("/tmp/temps-deployments")
-            .into_iter()
-            .flatten()
-            .filter_map(|entry| entry.ok())
-            .filter(|entry| {
-                entry
-                    .file_name()
-                    .to_string_lossy()
-                    .starts_with(&format!("deployment-{}-", deployment_id))
+        let kept = left_in(data.path());
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert!(kept[0].starts_with("deployment-5-"), "{kept:?}");
+    }
+
+    /// Whatever way a workflow ends, its checkout goes with it. Runs the real
+    /// executor with the settings production uses.
+    mod checkout_lifetime {
+        use super::*;
+        use crate::workflow::{LogWriter, WorkflowBuilder, WorkflowCancellationProvider};
+        use crate::workflow_executor::WorkflowExecutor;
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        /// Fails to write lines that start with the prefix, as a full log
+        /// volume would.
+        struct Log(Option<&'static str>);
+
+        #[async_trait]
+        impl LogWriter for Log {
+            async fn write_log(&self, message: String) -> Result<(), WorkflowError> {
+                match self.0 {
+                    Some(prefix) if message.starts_with(prefix) => {
+                        Err(WorkflowError::Other("log volume full".to_string()))
+                    }
+                    _ => Ok(()),
+                }
+            }
+            fn stage_id(&self) -> i32 {
+                1
+            }
+        }
+
+        /// Fails the nth cancellation check.
+        struct Cancellation {
+            calls: AtomicUsize,
+            fails_on: usize,
+        }
+
+        #[async_trait]
+        impl WorkflowCancellationProvider for Cancellation {
+            async fn is_cancelled(&self, _: &str) -> Result<bool, WorkflowError> {
+                if self.calls.fetch_add(1, Ordering::SeqCst) + 1 == self.fails_on {
+                    return Err(WorkflowError::Other("status check failed".to_string()));
+                }
+                Ok(false)
+            }
+        }
+
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        enum Build {
+            Succeeds,
+            Fails,
+            /// Leaves a directory its owner cannot write to, as some package
+            /// managers do with their caches.
+            LeavesReadOnlyDirectory,
+            Hangs,
+        }
+
+        #[derive(Debug)]
+        struct BuildJob {
+            build: Build,
+            /// What the build found in the checkout.
+            started: tokio::sync::mpsc::Sender<PathBuf>,
+        }
+
+        #[async_trait]
+        impl WorkflowTask for BuildJob {
+            fn job_id(&self) -> &str {
+                "build"
+            }
+            fn name(&self) -> &str {
+                "build"
+            }
+            fn description(&self) -> &str {
+                "build"
+            }
+            fn depends_on(&self) -> Vec<String> {
+                vec!["download_repo".to_string()]
+            }
+            async fn execute(&self, context: WorkflowContext) -> Result<JobResult, WorkflowError> {
+                let repo_dir: String = context
+                    .get_output("download_repo", "repo_dir")?
+                    .expect("the download published the checkout");
+                let repo_dir = PathBuf::from(repo_dir);
+                assert!(repo_dir.join("main.go").is_file());
+                self.started.send(repo_dir.clone()).await.unwrap();
+                match self.build {
+                    Build::Succeeds => {}
+                    Build::Fails => {
+                        return Err(WorkflowError::JobExecutionFailed("build".to_string()))
+                    }
+                    Build::LeavesReadOnlyDirectory => {
+                        let cache = repo_dir.join("cache");
+                        std::fs::create_dir(&cache)?;
+                        std::fs::write(cache.join("module"), "x")?;
+                        std::fs::set_permissions(&cache, std::fs::Permissions::from_mode(0o555))?;
+                    }
+                    Build::Hangs => std::future::pending().await,
+                }
+                Ok(JobResult::success(context))
+            }
+        }
+
+        struct Run {
+            data: tempfile::TempDir,
+            _source: tempfile::TempDir,
+            workflow: tokio::task::JoinHandle<Result<(), WorkflowError>>,
+            started: tokio::sync::mpsc::Receiver<PathBuf>,
+        }
+
+        /// `None` without the git CLI.
+        fn start(build: Build, log: Option<&'static str>, cancel_fails_on: usize) -> Option<Run> {
+            let data = tempfile::tempdir().unwrap();
+            let source = tempfile::tempdir().unwrap();
+            local_repository_with_commit(source.path())?;
+            let download = DownloadRepoBuilder::new()
+                .repo_owner("example".to_string())
+                .repo_name("service".to_string())
+                .git_provider_connection_id(1)
+                .branch_ref("main".to_string())
+                .scratch_root(DeploymentScratchRoot::new(data.path()))
+                .build(Arc::new(LocalCloneGitProviderManager {
+                    source: source.path().to_path_buf(),
+                }))
+                .unwrap();
+            let (sender, started) = tokio::sync::mpsc::channel(1);
+            let config = WorkflowBuilder::new()
+                .with_workflow_run_id("run".to_string())
+                .with_deployment_context(1, 1, 1)
+                .with_log_writer(Arc::new(Log(log)))
+                .continue_on_failure(false)
+                .with_job(Arc::new(download))
+                .with_job(Arc::new(BuildJob {
+                    build,
+                    started: sender,
+                }))
+                .build()
+                .unwrap();
+            let cancellation = Arc::new(Cancellation {
+                calls: AtomicUsize::new(0),
+                fails_on: cancel_fails_on,
+            });
+            let workflow = tokio::spawn(async move {
+                WorkflowExecutor::new(None)
+                    .execute_workflow(config, cancellation)
+                    .await
+                    .map(|_| ())
+            });
+            Some(Run {
+                data,
+                _source: source,
+                workflow,
+                started,
             })
-            .collect();
+        }
 
-        assert!(
-            !kept.is_empty(),
-            "temp dir for deployment {} must be preserved when TEMPS_DEPLOYMENT_KEEP_TEMP_FILES is set",
-            deployment_id
-        );
-        for entry in kept {
-            let _ = std::fs::remove_dir_all(entry.path());
+        /// Run to the end; `error` is what the workflow must fail with.
+        async fn leaves_nothing(
+            build: Build,
+            log: Option<&'static str>,
+            cancel_fails_on: usize,
+            error: Option<&str>,
+        ) {
+            let Some(run) = start(build, log, cancel_fails_on) else {
+                println!("git CLI unavailable; skipping");
+                return;
+            };
+            let result = run.workflow.await.unwrap();
+            match error {
+                None => result.unwrap(),
+                Some(expected) => {
+                    let actual = result.unwrap_err().to_string();
+                    assert!(actual.contains(expected), "{actual}");
+                }
+            }
+            assert_eq!(left_in(run.data.path()), Vec::<String>::new());
+            assert!(run
+                .data
+                .path()
+                .join(crate::scratch::SCRATCH_DIR_NAME)
+                .is_dir());
+        }
+
+        #[tokio::test]
+        #[serial_test::serial(deployment_temp_dir_env_var)]
+        async fn ends_with_a_successful_workflow() {
+            leaves_nothing(Build::Succeeds, None, 0, None).await;
+        }
+
+        #[tokio::test]
+        #[serial_test::serial(deployment_temp_dir_env_var)]
+        async fn ends_with_a_failed_build() {
+            leaves_nothing(Build::Fails, None, 0, Some("build")).await;
+        }
+
+        #[tokio::test]
+        #[serial_test::serial(deployment_temp_dir_env_var)]
+        async fn ends_when_a_line_cannot_be_logged_after_the_download() {
+            leaves_nothing(
+                Build::Succeeds,
+                Some("Checked out commit"),
+                0,
+                Some("log volume full"),
+            )
+            .await;
+        }
+
+        /// The third check is the one after the download succeeded.
+        #[tokio::test]
+        #[serial_test::serial(deployment_temp_dir_env_var)]
+        async fn ends_when_the_cancellation_check_fails_after_the_download() {
+            leaves_nothing(Build::Succeeds, None, 3, Some("status check failed")).await;
+        }
+
+        #[tokio::test]
+        #[serial_test::serial(deployment_temp_dir_env_var)]
+        async fn ends_when_the_build_left_a_read_only_directory() {
+            leaves_nothing(Build::LeavesReadOnlyDirectory, None, 0, None).await;
+        }
+
+        #[tokio::test]
+        #[serial_test::serial(deployment_temp_dir_env_var)]
+        async fn ends_when_the_workflow_is_dropped() {
+            let Some(mut run) = start(Build::Hangs, None, 0) else {
+                println!("git CLI unavailable; skipping");
+                return;
+            };
+            let checkout = run.started.recv().await.expect("the build started");
+            assert!(checkout.is_dir());
+
+            run.workflow.abort();
+            assert!(run.workflow.await.unwrap_err().is_cancelled());
+
+            for _ in 0..200 {
+                if left_in(run.data.path()).is_empty() {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            panic!("left {:?}", left_in(run.data.path()));
         }
     }
 
@@ -2251,6 +2147,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(deployment_temp_dir_env_var)]
     async fn clone_keeps_git_metadata_and_records_the_checked_out_commit() {
         use sea_orm::{DatabaseBackend, MockDatabase};
         let source = tempfile::tempdir().unwrap();
@@ -2259,7 +2156,8 @@ mod tests {
             return;
         };
 
-        let deployment_id = 900_000 + (std::process::id() as i32 % 50_000);
+        let data = tempfile::tempdir().unwrap();
+        let deployment_id = 42;
         let db = Arc::new(
             MockDatabase::new(DatabaseBackend::Postgres)
                 .append_query_results([vec![deployment_model(deployment_id, None, None)]])
@@ -2280,6 +2178,7 @@ mod tests {
             .git_provider_connection_id(1)
             .branch_ref("main".to_string())
             .db(db.clone())
+            .scratch_root(DeploymentScratchRoot::new(data.path()))
             .build(Arc::new(LocalCloneGitProviderManager {
                 source: source.path().to_path_buf(),
             }))
@@ -2300,9 +2199,6 @@ mod tests {
         let commit: Option<String> = context.get_output("download_repo", "commit_sha").unwrap();
         let has_git = Path::new(&repo_dir).join(".git").is_dir();
         job.cleanup(&context).await.unwrap();
-        if let Some(work_dir) = &context.work_dir {
-            let _ = std::fs::remove_dir_all(work_dir);
-        }
 
         // The checkout keeps `.git`, so builds that read VCS metadata work.
         assert!(has_git, "cloned checkout must keep .git");
@@ -2411,6 +2307,7 @@ mod tests {
             "service".to_string(),
             "file:///placeholder".to_string(),
             Arc::new(MockGitProviderManager),
+            test_scratch_root(),
         )
     }
 

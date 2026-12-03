@@ -269,7 +269,33 @@ Worker nodes have no database to read the retention settings from, so they apply
 
 You can also run `docker system df` to see what is using space, and remove unused images. Do not remove images or volumes that belong to running deployments or managed services.
 
-When debugging a build, `TEMPS_DEPLOYMENT_KEEP_TEMP_FILES` keeps the working directories under `/tmp/temps-deployments/` after each deployment. Unset it afterwards: with it set, nothing in that directory is ever cleaned up.
+Each deployment works in its own directory under `<data_dir>/deployment-scratch/`: the repository checkout or the uploaded source, the build context sent to Docker, and images on their way to another node. Temps removes it when the deployment ends. A directory that a killed or restarted server left behind is removed at the next start and every hour after that, unless a container still mounts something in it; the server log says what was removed and how large it was.
+
+When debugging a build, `TEMPS_DEPLOYMENT_KEEP_TEMP_FILES` keeps these directories after each deployment. Unset it afterwards and restart Temps: with it set, nothing in there is ever cleaned up, and once it is unset the kept directories are removed.
+
+### `/tmp` fills up, or memory use is high with nothing running {{ anchor: true, id: 'tmp' }}
+
+Older versions of Temps put checkouts in `/tmp/temps-deployments/` and uploaded source in `/tmp/uploaded-source-*`. On distributions where `/tmp` is in memory (Debian 13 and others with systemd's `tmp.mount`), that takes memory away from your workloads. To check:
+
+```bash
+findmnt /tmp                        # FSTYPE tmpfs: /tmp is in memory
+du -sh /tmp/temps-deployments/*
+```
+
+Upgrade Temps first. New deployments no longer use `/tmp`, and Temps removes what is left there once nothing in it has changed for 24 hours. It keeps a directory that a container mounts, or that holds files owned by another user: with versions before 0.1.0-beta.56, a Compose stack kept the data of relative volumes (`./data:/var/lib/...`) inside its checkout.
+
+To remove one by hand sooner, or one that Temps keeps:
+
+1. Make sure no deployment is running.
+2. Check that no container, running or stopped, uses the directory. This must print nothing for it:
+
+   ```bash
+   docker ps -aq | xargs -r docker inspect \
+     --format '{{.Name}}{{range .Mounts}} {{.Source}}{{end}}' | grep -E 'temps-deployments|uploaded-source'
+   ```
+
+3. Look for data you want to keep, such as a database directory inside `repository/`.
+4. Delete that one directory, not all of `/tmp`.
 
 ---
 
