@@ -741,6 +741,16 @@ pub struct ArchitectureChange {
     pub to: String,
 }
 
+/// What a heartbeat changed that decides where work is placed. Reported by the
+/// node itself, so the caller audits it.
+#[derive(Debug, Clone, Default)]
+pub struct HeartbeatChanges {
+    pub architecture: Option<ArchitectureChange>,
+    /// `None` when the labels did not change. Present with no entries when the
+    /// stored or reported labels are not an object.
+    pub labels: Option<super::node_label_changes::NodeLabelChanges>,
+}
+
 /// Most container overlay addresses one heartbeat may carry; matches the
 /// agent's own bound.
 pub const MAX_REPORTED_OVERLAY_ADDRESSES: usize = 4096;
@@ -1859,16 +1869,15 @@ impl NodeService {
     /// Update a node's heartbeat timestamp and capacity metrics.
     /// Record a heartbeat.
     ///
-    /// Returns the architecture transition when the node reported a platform
-    /// different from the stored one (`None` on the left the first time it
-    /// reports at all). The caller audits it: the field decides where images
-    /// are placed and is supplied by the node itself, so a change is a
-    /// security-relevant event, not just a log line.
+    /// Returns what the node changed about itself that decides placement: its
+    /// labels, and its platform (`from` is `None` the first time it reports
+    /// one). The node supplies both, so a change is a security-relevant event,
+    /// not just a log line, and the caller audits it.
     pub async fn heartbeat(
         &self,
         node_id: i32,
         request: HeartbeatRequest,
-    ) -> Result<Option<ArchitectureChange>, NodeError> {
+    ) -> Result<HeartbeatChanges, NodeError> {
         if let Some(ingress) = request.public_ingress.as_ref() {
             ingress.validate()?;
         }
@@ -1931,8 +1940,18 @@ impl NodeService {
         if node.failover_at.is_some() {
             active.failover_at = Set(None);
         }
+        // Written only when they differ from what was read, so every write is
+        // one the caller audits: of two heartbeats that overlap, the one that
+        // reports no change cannot put the old labels back unrecorded.
+        let mut label_changes = None;
         if let Some(labels) = request.labels {
-            active.labels = Set(labels);
+            if labels != node.labels {
+                label_changes = Some(super::node_label_changes::node_label_changes(
+                    &node.labels,
+                    &labels,
+                ));
+                active.labels = Set(labels);
+            }
         }
         // Same rule as registration: absent means "not reported", not "unset".
         let mut architecture_change = None;
@@ -2090,7 +2109,10 @@ impl NodeService {
             self.remediate_overlay_allocation(node_id).await;
         }
 
-        Ok(architecture_change)
+        Ok(HeartbeatChanges {
+            architecture: architecture_change,
+            labels: label_changes,
+        })
     }
 
     /// Store a node's occupied ranges reported at registration (ADR 056).
@@ -8500,6 +8522,55 @@ mod tests {
             service.heartbeat(42, request).await,
             Err(NodeError::Validation { .. })
         ));
+    }
+
+    /// Heartbeats carry the labels every time. One that reports what it read
+    /// writes none, so it cannot undo another's change without a record.
+    #[tokio::test]
+    async fn heartbeat_writes_labels_only_when_it_reports_a_change() {
+        for (reported, written) in [
+            (serde_json::json!({ "region": "eu" }), false),
+            (serde_json::json!({ "region": "us" }), true),
+        ] {
+            let mut node = sample_node();
+            let node_id = node.id;
+            node.labels = serde_json::json!({ "region": "eu" });
+            let db = Arc::new(
+                MockDatabase::new(DatabaseBackend::Postgres)
+                    .append_query_results([vec![node.clone()]])
+                    .append_query_results([vec![node]])
+                    .into_connection(),
+            );
+            let service = NodeService::new(db.clone());
+            let changes = service
+                .heartbeat(
+                    node_id,
+                    HeartbeatRequest {
+                        deployments_without_resolver: None,
+                        capacity: serde_json::json!({}),
+                        labels: Some(reported),
+                        architecture: None,
+                        dns_resolver: None,
+                        docker_socket_projects: None,
+                        overlay: None,
+                        occupied_ranges: None,
+                        overlay_vxlan_vni: None,
+                        public_ingress: None,
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(changes.labels.is_some(), written);
+            drop(service);
+            let log = Arc::try_unwrap(db).unwrap().into_transaction_log();
+            let update = log
+                .iter()
+                .flat_map(|transaction| transaction.statements())
+                .find(|statement| statement.sql.starts_with("UPDATE"))
+                .expect("the heartbeat is written");
+            let set = update.sql.split("RETURNING").next().unwrap_or_default();
+            assert_eq!(set.contains("\"labels\" ="), written, "{set}");
+        }
     }
 
     /// #1384: a failover that leaves replicas elsewhere records the ones it

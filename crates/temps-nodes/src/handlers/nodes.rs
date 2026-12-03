@@ -2610,12 +2610,6 @@ async fn node_heartbeat(
     // Capture previous status before the heartbeat updates it
     let was_offline = node.status == "offline";
 
-    let (label_changes, omitted_label_changes) = request
-        .labels
-        .as_ref()
-        .map(|labels| crate::handlers::audit::node_label_changes(&node.labels, labels))
-        .unwrap_or_default();
-
     let capacity = request.capacity.unwrap_or(serde_json::json!({}));
     // Kept aside for the metrics series: `capacity` is moved into the request
     // below, and the store is optional, so only pay for the clone when set.
@@ -2652,7 +2646,7 @@ async fn node_heartbeat(
         overlay_vxlan_vni: reported_vxlan_vni(node_id, request.overlay_vxlan_vni),
     };
 
-    let architecture_change = app_state
+    let changes = app_state
         .node_service
         .heartbeat(node_id, heartbeat)
         .await
@@ -2704,7 +2698,7 @@ async fn node_heartbeat(
     // later — a repointed daemon, or something impersonating the node. The
     // heartbeat is unauthenticated in the user sense (a node token, not a
     // session), hence no user context.
-    if let Some(change) = architecture_change {
+    if let Some(change) = changes.architecture {
         let audit = NodeArchitectureChangedAudit {
             context: AuditContext {
                 // No user: this is a node authenticating with its own token,
@@ -2730,11 +2724,11 @@ async fn node_heartbeat(
 
     // Labels decide placement and are reported by the node, like the
     // architecture above.
-    if !label_changes.is_empty() {
+    if let Some(labels) = changes.labels {
         info!(
             node_id,
             node_name = %node.name,
-            changes = label_changes.len(),
+            changes = labels.changes.len() + labels.omitted,
             "Node changed its scheduling labels"
         );
         let audit = NodeLabelsChangedAudit {
@@ -2745,8 +2739,8 @@ async fn node_heartbeat(
             },
             node_id,
             node_name: node.name.clone(),
-            changes: label_changes,
-            omitted: omitted_label_changes,
+            changes: labels.changes,
+            omitted: labels.omitted,
         };
         if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
             error!(node_id, "Failed to create audit log: {}", e);

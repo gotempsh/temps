@@ -1,0 +1,161 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! What a heartbeat changed in a node's scheduling labels, for the audit log.
+
+use std::collections::BTreeSet;
+
+use serde::Serialize;
+use serde_json::Value;
+use temps_core::node_labels::{MAX_LABELS, MAX_NAME_LEN, MAX_PREFIX_LEN, MAX_VALUE_LEN};
+
+/// One label a node added, removed or changed.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct NodeLabelChange {
+    pub key: String,
+    /// `None` when the node did not carry the label before.
+    pub from: Option<serde_json::Value>,
+    /// `None` when the node no longer carries the label.
+    pub to: Option<serde_json::Value>,
+}
+
+/// Most label changes in one audit entry: a node carries at most this many
+/// labels, and what a heartbeat reports is not validated.
+pub const MAX_LABEL_CHANGES: usize = MAX_LABELS;
+
+/// Longest key recorded: the longest valid one, so no two valid keys are
+/// recorded as the same.
+const MAX_KEY_LEN: usize = MAX_PREFIX_LEN + 1 + MAX_NAME_LEN;
+
+/// What a node changed in its labels.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct NodeLabelChanges {
+    /// Sorted by key; at most [`MAX_LABEL_CHANGES`].
+    pub changes: Vec<NodeLabelChange>,
+    /// Changed labels left out of `changes`.
+    pub omitted: usize,
+}
+
+fn bounded(text: &str, max: usize) -> String {
+    text.chars().take(max).collect()
+}
+
+/// A label value small enough to record. Its JSON type is kept, so `"true"`
+/// and `true` stay apart; a nested value is recorded as bounded text.
+fn bounded_value(value: &Value) -> Value {
+    match value {
+        Value::String(text) => Value::String(bounded(text, MAX_VALUE_LEN)),
+        Value::Null | Value::Bool(_) | Value::Number(_) => value.clone(),
+        Value::Array(_) | Value::Object(_) => {
+            Value::String(bounded(&value.to_string(), MAX_VALUE_LEN))
+        }
+    }
+}
+
+/// How `after` differs from `before`, bounded in entries and in text.
+pub fn node_label_changes(before: &Value, after: &Value) -> NodeLabelChanges {
+    let keys: BTreeSet<&String> = [before, after]
+        .into_iter()
+        .filter_map(Value::as_object)
+        .flat_map(serde_json::Map::keys)
+        .collect();
+    let mut changed = keys
+        .into_iter()
+        .filter(|key| before.get(key.as_str()) != after.get(key.as_str()));
+    let changes = changed
+        .by_ref()
+        .take(MAX_LABEL_CHANGES)
+        .map(|key| NodeLabelChange {
+            key: bounded(key, MAX_KEY_LEN),
+            from: before.get(key.as_str()).map(bounded_value),
+            to: after.get(key.as_str()).map(bounded_value),
+        })
+        .collect();
+    NodeLabelChanges {
+        changes,
+        omitted: changed.count(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn label_changes_name_what_was_added_removed_and_changed() {
+        let found = node_label_changes(
+            &json!({ "gpu": "true", "region": "eu", "zone": "a" }),
+            &json!({ "region": "us", "temps.sh/role": "dedicated", "zone": "a" }),
+        );
+        let change = |key: &str, from: Option<&str>, to: Option<&str>| NodeLabelChange {
+            key: key.to_string(),
+            from: from.map(Value::from),
+            to: to.map(Value::from),
+        };
+        assert_eq!(
+            found,
+            NodeLabelChanges {
+                changes: vec![
+                    change("gpu", Some("true"), None),
+                    change("region", Some("eu"), Some("us")),
+                    change("temps.sh/role", None, Some("dedicated")),
+                ],
+                omitted: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn unchanged_labels_and_labels_that_are_not_an_object_are_no_change() {
+        let labels = json!({ "region": "eu" });
+        let none = NodeLabelChanges::default();
+        assert_eq!(node_label_changes(&labels, &labels), none);
+        assert_eq!(node_label_changes(&json!({}), &json!("x")), none);
+        assert_eq!(node_label_changes(&json!(null), &json!([1])), none);
+    }
+
+    #[test]
+    fn a_value_that_only_changes_type_is_recorded_as_a_change() {
+        let found = node_label_changes(&json!({ "gpu": "true" }), &json!({ "gpu": true }));
+        assert_eq!(found.changes[0].from, Some(json!("true")));
+        assert_eq!(found.changes[0].to, Some(json!(true)));
+    }
+
+    #[test]
+    fn the_longest_valid_keys_stay_apart() {
+        let prefix = "p".repeat(MAX_PREFIX_LEN);
+        let key = |last: &str| format!("{prefix}/{}{last}", "n".repeat(MAX_NAME_LEN - 1));
+        let (a, b) = (key("a"), key("b"));
+        let found = node_label_changes(&json!({}), &json!({ a.clone(): "1", b.clone(): "2" }));
+        assert_eq!(
+            found.changes.iter().map(|c| &c.key).collect::<Vec<_>>(),
+            [&a, &b]
+        );
+    }
+
+    /// Heartbeat labels are not validated, so what is recorded is bounded.
+    #[test]
+    fn label_changes_are_bounded() {
+        let many: serde_json::Map<String, Value> = (0..1_000)
+            .map(|i| {
+                let value = match i % 2 {
+                    0 => json!("v".repeat(1_000)),
+                    _ => json!(["v".repeat(1_000)]),
+                };
+                (format!("{i:04}{}", "k".repeat(1_000)), value)
+            })
+            .collect();
+        let found = node_label_changes(&json!({}), &many.into());
+        assert_eq!(found.changes.len(), MAX_LABEL_CHANGES);
+        assert_eq!(found.omitted, 1_000 - MAX_LABEL_CHANGES);
+        assert!(found.changes.iter().all(|change| {
+            change.key.chars().count() <= MAX_KEY_LEN
+                && change
+                    .to
+                    .as_ref()
+                    .and_then(Value::as_str)
+                    .is_some_and(|to| to.chars().count() <= MAX_VALUE_LEN)
+        }));
+    }
+}
