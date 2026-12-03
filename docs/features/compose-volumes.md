@@ -50,7 +50,7 @@ A path that has storage keeps it: its containers mount the same files, read-only
 
 ### When a path changes
 
-Storage belongs to the path as it is written in the Compose file, relative to that file. Renaming the path, or moving the Compose file to another directory, starts with new storage; the previous one stays in `binds/`. Copy its files while the stack is stopped.
+Storage is named after the path as it is written in the Compose file. A different path starts with new storage, also when it leads to the same directory (`./data` in `deploy/compose.yml`, then `./deploy/data` in `compose.yml`); the previous one stays in `binds/`. Copy its files while the stack is stopped. Moving the Compose file and leaving the path as it is keeps the storage.
 
 ### Paths inside each other
 
