@@ -690,14 +690,17 @@ impl ComposeExecutor {
                 if repository_source.exists() && !stable_source.exists() {
                     continue;
                 }
-                std::fs::create_dir_all(&stable_source).map_err(|error| {
-                    ComposeError::FileWriteFailed {
-                        path: stable_source.display().to_string(),
-                        reason: format!(
-                            "failed to create persistent directory for relative bind '{source}': {error}"
-                        ),
-                    }
-                })?;
+                // It may be a file that was in the repository.
+                if stable_source.symlink_metadata().is_err() {
+                    std::fs::create_dir_all(&stable_source).map_err(|error| {
+                        ComposeError::FileWriteFailed {
+                            path: stable_source.display().to_string(),
+                            reason: format!(
+                                "failed to create persistent directory for relative bind '{source}': {error}"
+                            ),
+                        }
+                    })?;
+                }
                 set_volume_source(entry, stable_source.to_string_lossy().to_string());
                 changed = true;
             }

@@ -10,10 +10,11 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use bollard::models::MountPoint;
 use tracing::warn;
 
 use super::super::{ComposeError, ComposeExecutor};
-use super::previous::CONTAINER_LIST_TIMEOUT;
+use super::previous::{host_source, CONTAINER_LIST_TIMEOUT};
 use super::{remove_tree_if_present, storage_error, STARTED_MARKER};
 
 /// A copy whose stack never started belongs to a preparation that may still be
@@ -37,11 +38,17 @@ impl MountedPaths {
 
 impl ComposeExecutor {
     async fn mounted_paths(&self) -> Result<MountedPaths, ComposeError> {
-        self.mounted_by(true).await
+        let mounts = self.mounts(true).await?;
+        Ok(MountedPaths(
+            mounts
+                .into_iter()
+                .filter_map(|mount| mount.source)
+                .collect(),
+        ))
     }
 
-    /// `stopped` containers too, or only the others.
-    async fn mounted_by(&self, stopped: bool) -> Result<MountedPaths, ComposeError> {
+    /// What containers mount: `stopped` ones too, or only the others.
+    async fn mounts(&self, stopped: bool) -> Result<Vec<MountPoint>, ComposeError> {
         let docker = self.require_docker()?;
         let options = bollard::query_parameters::ListContainersOptions {
             all: stopped,
@@ -59,19 +66,20 @@ impl ComposeExecutor {
             ))
         })?
         .map_err(|error| ComposeError::Docker(format!("list_containers: {error}")))?;
-        Ok(MountedPaths(
-            containers
-                .into_iter()
-                .flat_map(|container| container.mounts.unwrap_or_default())
-                .filter_map(|mount| mount.source)
-                .collect(),
-        ))
+        Ok(containers
+            .into_iter()
+            .flat_map(|container| container.mounts.unwrap_or_default())
+            .collect())
     }
 
     /// Host paths that containers which are not stopped mount.
     pub(super) async fn paths_in_use(&self) -> Result<Vec<PathBuf>, ComposeError> {
-        let running = self.mounted_by(false).await?;
-        Ok(running.0.iter().map(PathBuf::from).collect())
+        let mounts = self.mounts(false).await?;
+        let devices = self.volume_devices(&mounts).await?;
+        Ok(mounts
+            .iter()
+            .filter_map(|mount| host_source(mount, &devices))
+            .collect())
     }
 
     /// Remove one generation that will not start, unless something mounts it.

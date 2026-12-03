@@ -848,6 +848,30 @@ async fn a_stack_without_a_checkout_recovers_the_volume_first() {
     );
 }
 
+/// Storage that is a file stays one.
+#[tokio::test]
+async fn a_stack_without_a_checkout_mounts_the_stored_file() {
+    let host = Host::new();
+    let compose = volumes(&["./app.conf:/etc/app.conf"]);
+    let (model, _) = host.deploy(&compose, &[("app.conf", "v1")]).await;
+    fs::write(source(&model, 0), "app").unwrap();
+    let request =
+        crate::compose::test_support::secrets_test_request(PROJECT, &compose, HashMap::new());
+    let dir = host.executor.project_dir(PROJECT);
+
+    host.executor
+        .write_compose_files(&dir, &request, "deployment-inline")
+        .await
+        .unwrap();
+
+    assert_eq!(read(source(&model, 0)), "app");
+    let written = read(dir.join("docker-compose.yml"));
+    assert!(
+        written.contains(&source(&model, 0).display().to_string()),
+        "{written}"
+    );
+}
+
 /// Something else in the volume's place: both stay.
 #[tokio::test]
 async fn content_moved_aside_is_never_discarded_for_something_else() {
@@ -1299,6 +1323,7 @@ fn only_paths_in_a_checkout_count_as_previous() {
         "/tmp/temps-deployments/deployment-1-x/repository/data",
         "/srv/temps/deployment-scratch/deployment-1-x/repository/data",
         "/srv/temps/compose-stacks/temps-1-2/deployment-1-a/source/data",
+        "/srv/compose-stacks/temps/compose-stacks/temps-1-2/deployment-1-a/source",
         "/tmp/uploaded-source-web-1234/data",
     ] {
         assert!(is_checkout_path(Path::new(path)), "{path}");
@@ -1307,6 +1332,8 @@ fn only_paths_in_a_checkout_count_as_previous() {
         "/srv/temps/compose/temps-1-2/binds/data-0123",
         "/srv/temps/compose-files/temps-1-2/deployment-1-a/files/config-0123",
         "/srv/data",
+        "/srv/compose-stacks/shared",
+        "/srv/compose-stacks/web/production/data",
         "/var/run/docker.sock",
     ] {
         assert!(!is_checkout_path(Path::new(path)), "{path}");

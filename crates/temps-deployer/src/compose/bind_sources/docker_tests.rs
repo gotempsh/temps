@@ -737,6 +737,30 @@ async fn a_volume_a_running_container_uses_is_not_replaced() {
     run(&format!("docker rm --force {other}"));
     stack.deploy(&compose, &[("data/f", "v2")]).await;
     assert_eq!(stack.exec("app", "cat /data/f"), "v2");
+
+    // Docker does not report the directory of a named volume as its source.
+    let volume = format!("{}-shared", stack.project);
+    run(&format!(
+        "docker volume create --label {label} --opt type=none --opt o=bind --opt device={} {volume}",
+        stack.storage("data").display()
+    ));
+    let name = format!("{}-other", stack.project);
+    run(&format!(
+        "docker run --detach --init --name {name} --label {label} --volume {volume}:/data {IMAGE} sleep 600"
+    ));
+    let candidate = stack.prepare(&compose, &[("data/f", "v3")]).await.unwrap();
+    for container in stack.containers("app") {
+        run(&format!("docker rm --force {container}"));
+    }
+    let warnings = stack.start(candidate).await.unwrap();
+    assert!(
+        warnings
+            .iter()
+            .any(|line| line.contains("running container")),
+        "{warnings:?}"
+    );
+    run(&format!("docker exec {name} test -f /data/f"));
+    assert_eq!(stack.exec("app", "cat /data/f"), "v2");
 }
 
 /// The first deployment after an upgrade, with the previous checkout on disk (a

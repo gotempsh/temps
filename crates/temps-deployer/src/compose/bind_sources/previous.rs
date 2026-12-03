@@ -19,6 +19,7 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
+use bollard::models::MountPoint;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
@@ -33,7 +34,7 @@ pub(super) const CONTAINER_LIST_TIMEOUT: Duration = Duration::from_secs(30);
 /// down` does.
 const STOP_TIMEOUT_SECONDS: i32 = 30;
 
-/// A bind mount of the running stack whose source is in a checkout.
+/// A mount of the running stack whose source is in a checkout.
 #[derive(Debug, Clone)]
 pub(super) struct PreviousMount {
     container: String,
@@ -113,18 +114,28 @@ impl PreviousMount {
 /// The names are recognised wherever they are: checkouts have been under more
 /// than one root, and a root that moved since (another data directory or
 /// temporary directory) must not make a running stack's data look like
-/// something else. A directory that only happens to have such a name costs a
-/// refusal that says what to do, and only when a volume of the deployment takes
-/// its place.
+/// something else. `compose-stacks` is a name others use too, so what a worker
+/// has always had below it counts as well. A directory that only happens to
+/// look the same costs a refusal that says what to do, and only when a volume
+/// of the deployment takes its place.
 fn checkouts_dir_len(path: &Path) -> Option<usize> {
-    path.components()
-        .position(|component| {
+    let components: Vec<_> = path.components().collect();
+    components
+        .iter()
+        .enumerate()
+        .position(|(position, component)| {
             let Component::Normal(name) = component else {
                 return false;
             };
-            name == "temps-deployments"
-                || name == "deployment-scratch"
-                || name == "compose-stacks"
+            // <project>/<generation>/source
+            let source = || {
+                components
+                    .get(position + 3)
+                    .is_some_and(|component| component.as_os_str() == "source")
+            };
+            *name == "temps-deployments"
+                || *name == "deployment-scratch"
+                || (*name == "compose-stacks" && source())
                 || name
                     .to_str()
                     .is_some_and(|name| name.starts_with("uploaded-source-"))
@@ -143,6 +154,22 @@ pub(super) fn host_path(source: &str) -> PathBuf {
     match Path::new(source).strip_prefix("/host_mnt") {
         Ok(path) => Path::new("/").join(path),
         Err(_) => PathBuf::from(source),
+    }
+}
+
+/// The directory or file on this host behind a mount: of a named volume, the
+/// device it was created with.
+pub(super) fn host_source(
+    mount: &MountPoint,
+    devices: &HashMap<String, PathBuf>,
+) -> Option<PathBuf> {
+    match mount.typ.as_deref() {
+        Some("volume") => mount
+            .name
+            .as_ref()
+            .and_then(|name| devices.get(name))
+            .cloned(),
+        _ => mount.source.as_deref().map(host_path),
     }
 }
 
@@ -329,7 +356,43 @@ pub(super) fn refuse_old_places(
 }
 
 impl ComposeExecutor {
-    /// Bind mounts from a checkout in the project's current containers.
+    /// The host directories of the named volumes among `mounts` that were
+    /// created with one. Docker reports its own directory as their source.
+    pub(super) async fn volume_devices(
+        &self,
+        mounts: &[MountPoint],
+    ) -> Result<HashMap<String, PathBuf>, ComposeError> {
+        if !mounts
+            .iter()
+            .any(|mount| mount.typ.as_deref() == Some("volume"))
+        {
+            return Ok(HashMap::new());
+        }
+        let docker = self.require_docker()?;
+        let options = None::<bollard::query_parameters::ListVolumesOptions>;
+        let listed = tokio::time::timeout(CONTAINER_LIST_TIMEOUT, docker.list_volumes(options))
+            .await
+            .map_err(|_| {
+                ComposeError::Docker(format!(
+                    "listing volumes took longer than {}s",
+                    CONTAINER_LIST_TIMEOUT.as_secs()
+                ))
+            })?
+            .map_err(|error| ComposeError::Docker(format!("list_volumes: {error}")))?;
+        Ok(listed
+            .volumes
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|volume| {
+                let device = volume.options.get("device")?;
+                Path::new(device)
+                    .is_absolute()
+                    .then(|| (volume.name.clone(), host_path(device)))
+            })
+            .collect())
+    }
+
+    /// Mounts from a checkout in the project's current containers.
     pub(super) async fn previous_checkout_mounts(
         &self,
         project_name: &str,
@@ -363,6 +426,11 @@ impl ComposeExecutor {
         // In the order Compose created them, which is that of their
         // dependencies.
         containers.sort_by_key(|container| container.created);
+        let all: Vec<MountPoint> = containers
+            .iter()
+            .flat_map(|container| container.mounts.iter().flatten().cloned())
+            .collect();
+        let devices = self.volume_devices(&all).await?;
         let mut mounts = Vec::new();
         for container in containers {
             let label = |name: &str| {
@@ -390,12 +458,11 @@ impl ComposeExecutor {
             let working_dir =
                 label("com.docker.compose.project.working_dir").map(|dir| host_path(&dir));
             for mount in container.mounts.unwrap_or_default() {
-                let bind = mount.typ.as_deref() == Some("bind");
-                let (Some(source), Some(target), true) = (mount.source, mount.destination, bind)
+                let (Some(path), Some(target)) =
+                    (host_source(&mount, &devices), mount.destination.as_deref())
                 else {
                     continue;
                 };
-                let path = host_path(&source);
                 if is_checkout_path(&path) {
                     let relative = working_dir
                         .as_ref()
@@ -407,7 +474,7 @@ impl ComposeExecutor {
                         container: name.clone(),
                         running,
                         service: service.clone(),
-                        target: super::normalize_target(&target),
+                        target: super::normalize_target(target),
                         relative,
                         // Unknown counts as writable.
                         writable: mount.rw != Some(false),
