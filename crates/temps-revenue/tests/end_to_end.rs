@@ -19,13 +19,14 @@ use bytes::Bytes;
 use chrono::Utc;
 use hmac::{Hmac, KeyInit, Mac};
 use http::HeaderMap;
-use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+use sea_orm::{ConnectionTrait, Database, DatabaseBackend, Statement, TransactionTrait};
 use sha2::Sha256;
 
 use temps_core::EncryptionService;
 use temps_revenue::{
-    CreateIntegrationInput, IngestOutcome, ProviderRegistry, RevenueAnalyticsService,
-    RevenueIngestionService, RevenueIntegrationService,
+    CreateIntegrationInput, CreateIntegrationOutcome, IngestOutcome, IntegrationView,
+    ProviderRegistry, RevenueAnalyticsService, RevenueError, RevenueImportService,
+    RevenueIngestionService, RevenueIntegrationService, STATUS_AWAITING_SECRET,
 };
 use temps_test_utils::TestDatabase;
 
@@ -178,10 +179,11 @@ async fn out_of_order_event_does_not_revive_a_canceled_subscription() {
         .create(CreateIntegrationInput {
             project_id: 1004,
             provider: "stripe".into(),
-            signing_secret: signing_secret.into(),
+            signing_secret: Some(signing_secret.into()),
         })
         .await
-        .expect("create integration");
+        .expect("create integration")
+        .into_integration();
 
     let now = Utc::now().timestamp();
     let deliveries = [
@@ -291,10 +293,11 @@ async fn invoice_realized_mrr_is_projected_after_a_later_lifecycle_event() {
         .create(CreateIntegrationInput {
             project_id: 1005,
             provider: "stripe".into(),
-            signing_secret: signing_secret.into(),
+            signing_secret: Some(signing_secret.into()),
         })
         .await
-        .expect("create integration");
+        .expect("create integration")
+        .into_integration();
 
     let now = Utc::now().timestamp();
     let deliveries = [
@@ -350,10 +353,11 @@ async fn ingest_then_summary_projects_correctly() {
         .create(CreateIntegrationInput {
             project_id: 1001,
             provider: "stripe".into(),
-            signing_secret: signing_secret.into(),
+            signing_secret: Some(signing_secret.into()),
         })
         .await
-        .expect("create integration");
+        .expect("create integration")
+        .into_integration();
 
     // Send a subscription.created webhook with a correctly-signed body.
     let payload = stripe_subscription_created_payload("sub_123", "cus_abc", 2000);
@@ -416,10 +420,11 @@ async fn invalid_signature_is_rejected() {
         .create(CreateIntegrationInput {
             project_id: 1002,
             provider: "stripe".into(),
-            signing_secret: "whsec_real_secret".into(),
+            signing_secret: Some("whsec_real_secret".into()),
         })
         .await
-        .unwrap();
+        .unwrap()
+        .into_integration();
 
     // Sign with the WRONG secret.
     let payload = stripe_subscription_created_payload("sub_bad", "cus_bad", 500);
@@ -463,10 +468,11 @@ async fn tenant_isolation_in_summary() {
         .create(CreateIntegrationInput {
             project_id: 2001,
             provider: "stripe".into(),
-            signing_secret: alpha_secret.into(),
+            signing_secret: Some(alpha_secret.into()),
         })
         .await
-        .unwrap();
+        .unwrap()
+        .into_integration();
     let payload_a = stripe_subscription_created_payload("sub_alpha", "cus_alpha", 1000);
     let (headers_a, body_a) = make_stripe_webhook(alpha_secret, &payload_a);
     ingestion
@@ -480,10 +486,11 @@ async fn tenant_isolation_in_summary() {
         .create(CreateIntegrationInput {
             project_id: 2002,
             provider: "stripe".into(),
-            signing_secret: beta_secret.into(),
+            signing_secret: Some(beta_secret.into()),
         })
         .await
-        .unwrap();
+        .unwrap()
+        .into_integration();
     let payload_b = stripe_subscription_created_payload("sub_beta", "cus_beta", 5000);
     let (hb, bb) = make_stripe_webhook(beta_secret, &payload_b);
     ingestion
@@ -528,10 +535,11 @@ async fn provider_mismatch_in_url_path() {
         .create(CreateIntegrationInput {
             project_id: 3001,
             provider: "stripe".into(),
-            signing_secret: "whsec_x".into(),
+            signing_secret: Some("whsec_x".into()),
         })
         .await
-        .unwrap();
+        .unwrap()
+        .into_integration();
 
     // URL claims "paddle" but the integration was created as "stripe".
     let err = ingestion
@@ -548,4 +556,287 @@ async fn provider_mismatch_in_url_path() {
         "expected ProviderMismatch, got {:?}",
         err
     );
+}
+
+async fn count_rows(conn: &impl ConnectionTrait, table: &str, project_id: i32) -> i64 {
+    conn.query_one(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        format!("SELECT COUNT(*) AS n FROM {table} WHERE project_id = $1"),
+        [project_id.into()],
+    ))
+    .await
+    .expect("count")
+    .expect("row")
+    .try_get("", "n")
+    .expect("n")
+}
+
+/// The whole two-step setup: the URL first, the secret later. Nothing sent
+/// before the secret is accepted, whatever it is signed with.
+#[tokio::test]
+async fn an_integration_without_a_secret_refuses_everything_until_it_has_one() {
+    let Some(test_db) = try_test_db().await else {
+        return;
+    };
+    let conn = test_db.connection_arc();
+    insert_project(conn.as_ref(), 4001, "two-step").await;
+
+    let integrations = Arc::new(RevenueIntegrationService::new(
+        conn.clone(),
+        encryption(),
+        ProviderRegistry::default_registry(),
+    ));
+    let ingestion = RevenueIngestionService::new(
+        conn.clone(),
+        integrations.clone(),
+        ProviderRegistry::default_registry(),
+    );
+    let input = |signing_secret: Option<&str>| CreateIntegrationInput {
+        project_id: 4001,
+        provider: "stripe".into(),
+        signing_secret: signing_secret.map(Into::into),
+    };
+
+    let created = integrations.create(input(None)).await.expect("create");
+    assert!(matches!(created, CreateIntegrationOutcome::Created(_)));
+    let integration = created.into_integration();
+
+    // Closing half-way and starting again finds the same integration and URL.
+    let resumed = integrations.create(input(None)).await.expect("resume");
+    assert!(
+        matches!(&resumed, CreateIntegrationOutcome::Resumed(m)
+            if m.id == integration.id && m.webhook_path_token == integration.webhook_path_token),
+        "got {resumed:?}"
+    );
+
+    let signing_secret = "whsec_test_secret_two_step_0123456789";
+    let payload = stripe_subscription_created_payload("sub_two_step", "cus_two_step", 2000);
+    for key in ["", " ", signing_secret] {
+        let (headers, body) = make_stripe_webhook(key, &payload);
+        let err = ingestion
+            .ingest("stripe", &integration.webhook_path_token, headers, body)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, RevenueError::SigningSecretMissing { .. }),
+            "key {key:?}: got {err:?}"
+        );
+    }
+    for table in [
+        "revenue_events",
+        "revenue_customers_state",
+        "revenue_subscriptions_state",
+    ] {
+        assert_eq!(count_rows(conn.as_ref(), table, 4001).await, 0, "{table}");
+    }
+    let still_waiting = integrations.get(4001, integration.id).await.expect("get");
+    assert_eq!(still_waiting.status, "pending");
+    assert!(still_waiting.last_event_at.is_none());
+    assert_eq!(
+        IntegrationView::from(&still_waiting).status,
+        STATUS_AWAITING_SECRET
+    );
+
+    // Rotating the URL and configuring filters while waiting both keep it
+    // waiting, and the old URL stops existing.
+    let rotated = integrations
+        .rotate_path_token(4001, integration.id)
+        .await
+        .expect("rotate");
+    let configured = integrations
+        .update_config(4001, integration.id, None)
+        .await
+        .expect("config");
+    assert!(!IntegrationView::from(&configured).has_secret);
+    let (headers, body) = make_stripe_webhook("", &payload);
+    assert!(matches!(
+        ingestion
+            .ingest("stripe", &integration.webhook_path_token, headers, body)
+            .await
+            .unwrap_err(),
+        RevenueError::IntegrationNotFoundByToken
+    ));
+
+    // Importing history needs no webhook, so it works while waiting, and
+    // does not make the integration look connected.
+    let import = RevenueImportService::new(conn.clone(), integrations.clone());
+    import
+        .import_subscriptions_csv(
+            4001,
+            integration.id,
+            b"id,customer,status,currency,plan.amount,plan.interval\nsub_csv,cus_csv,active,usd,1000,month\n",
+        )
+        .await
+        .expect("import");
+    let after_import = integrations.get(4001, integration.id).await.expect("get");
+    assert_eq!(
+        IntegrationView::from(&after_import).status,
+        STATUS_AWAITING_SECRET
+    );
+
+    // The secret, pasted with a stray newline.
+    let update = integrations
+        .update_signing_secret(4001, integration.id, &format!(" {signing_secret}\n"))
+        .await
+        .expect("set secret");
+    assert!(update.was_awaiting_secret);
+    assert_eq!(IntegrationView::from(&update.integration).status, "pending");
+
+    // The provider retries what was refused: now it is recorded.
+    let (headers, body) = make_stripe_webhook(signing_secret, &payload);
+    let outcome = ingestion
+        .ingest("stripe", &rotated.webhook_path_token, headers, body)
+        .await
+        .expect("ingest");
+    assert_eq!(outcome, IngestOutcome::Ingested(1));
+    assert_eq!(
+        integrations
+            .get(4001, integration.id)
+            .await
+            .expect("get")
+            .status,
+        "active"
+    );
+    // A signature made with the empty key is now simply a wrong one.
+    let (headers, body) = make_stripe_webhook("", &payload);
+    assert!(matches!(
+        ingestion
+            .ingest("stripe", &rotated.webhook_path_token, headers, body)
+            .await
+            .unwrap_err(),
+        RevenueError::Provider { .. }
+    ));
+    // And a create without a secret no longer resumes anything.
+    assert!(matches!(
+        integrations.create(input(None)).await.unwrap_err(),
+        RevenueError::DuplicateIntegration { .. }
+    ));
+}
+
+/// A create that passes its own check and then meets another create's row in
+/// the partial unique index. The rival's insert stays uncommitted until ours is
+/// blocked on it, so the order is fixed instead of left to the scheduler.
+#[tokio::test]
+async fn a_create_that_loses_the_insert_race_answers_like_the_row_was_there() {
+    let Some(test_db) = try_test_db().await else {
+        return;
+    };
+    let conn = test_db.connection_arc();
+    let integrations = Arc::new(RevenueIntegrationService::new(
+        conn.clone(),
+        encryption(),
+        ProviderRegistry::default_registry(),
+    ));
+    // Its own connection: the test pool may hold only one.
+    let rival = Database::connect(test_db.database_url.as_str())
+        .await
+        .expect("rival connection");
+
+    for (project_id, secret) in [(4003, None), (4004, Some("whsec_loser"))] {
+        insert_project(conn.as_ref(), project_id, &format!("race-{project_id}")).await;
+        let txn = rival.begin().await.expect("begin");
+        txn.execute(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO revenue_integrations \
+             (project_id, provider, webhook_path_token, webhook_signing_secret_encrypted, status) \
+             VALUES ($1, 'stripe', $2, '', 'pending')",
+            [project_id.into(), format!("rival-{project_id}").into()],
+        ))
+        .await
+        .expect("rival insert");
+
+        let service = integrations.clone();
+        let create = tokio::spawn(async move {
+            service
+                .create(CreateIntegrationInput {
+                    project_id,
+                    provider: "stripe".into(),
+                    signing_secret: secret.map(Into::into),
+                })
+                .await
+        });
+        let blocked = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            loop {
+                let waiting = txn
+                    .query_one(Statement::from_string(
+                        DatabaseBackend::Postgres,
+                        "SELECT 1 FROM pg_locks WHERE NOT granted \
+                         AND pg_backend_pid() = ANY(pg_blocking_pids(pid))",
+                    ))
+                    .await
+                    .expect("read locks");
+                if waiting.is_some() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        assert!(blocked.is_ok(), "create never reached the unique index");
+        txn.commit().await.expect("commit rival");
+
+        let outcome = create.await.expect("join");
+        match secret {
+            None => assert!(
+                matches!(&outcome, Ok(CreateIntegrationOutcome::Resumed(row))
+                    if row.webhook_path_token == format!("rival-{project_id}")),
+                "{outcome:?}"
+            ),
+            Some(_) => assert!(
+                matches!(outcome, Err(RevenueError::IntegrationAwaitingSecret { .. })),
+                "{outcome:?}"
+            ),
+        }
+        assert_eq!(
+            count_rows(conn.as_ref(), "revenue_integrations", project_id).await,
+            1
+        );
+    }
+}
+
+/// Two creates at once: the partial unique index lets one insert through, and
+/// the other answers with the same integration instead of a database error.
+#[tokio::test]
+async fn concurrent_creates_without_a_secret_end_with_one_integration() {
+    let Some(test_db) = try_test_db().await else {
+        return;
+    };
+    let conn = test_db.connection_arc();
+    insert_project(conn.as_ref(), 4002, "concurrent").await;
+    let integrations = Arc::new(RevenueIntegrationService::new(
+        conn.clone(),
+        encryption(),
+        ProviderRegistry::default_registry(),
+    ));
+    let create = || {
+        integrations.create(CreateIntegrationInput {
+            project_id: 4002,
+            provider: "stripe".into(),
+            signing_secret: None,
+        })
+    };
+    let (a, b, c, d) = tokio::join!(create(), create(), create(), create());
+    let ids: Vec<i32> = [a, b, c, d]
+        .into_iter()
+        .map(|outcome| outcome.expect("create").into_integration().id)
+        .collect();
+    assert!(ids.iter().all(|id| *id == ids[0]), "{ids:?}");
+    assert_eq!(
+        count_rows(conn.as_ref(), "revenue_integrations", 4002).await,
+        1
+    );
+
+    // Deleting while waiting leaves a clean start.
+    integrations.delete(4002, ids[0]).await.expect("delete");
+    assert!(matches!(
+        integrations
+            .update_signing_secret(4002, ids[0], "whsec_late")
+            .await
+            .unwrap_err(),
+        RevenueError::IntegrationNotFound { .. }
+    ));
+    assert!(matches!(
+        create().await.expect("create again"),
+        CreateIntegrationOutcome::Created(_)
+    ));
 }

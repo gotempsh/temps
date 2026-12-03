@@ -16,10 +16,11 @@ use std::sync::Arc;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use chrono::Utc;
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter,
-    QueryOrder,
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, DatabaseConnection, DbErr, EntityTrait,
+    QueryFilter, QueryOrder, SqlErr,
 };
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
+use temps_core::secret_string::SecretString;
 use temps_core::EncryptionService;
 use temps_entities::revenue_integrations::{
     self, ActiveModel as IntegrationActiveModel, Entity as IntegrationEntity,
@@ -36,11 +37,68 @@ const STATUS_PENDING: &str = "pending";
 const STATUS_ACTIVE: &str = "active";
 const STATUS_DISABLED: &str = "disabled";
 
-#[derive(Debug, Deserialize)]
+/// Reported (never stored) for an integration that has no signing secret yet.
+/// Whether a secret is stored is the single source of truth, so this state
+/// cannot drift from it.
+pub const STATUS_AWAITING_SECRET: &str = "awaiting_secret";
+
+#[derive(Debug)]
 pub struct CreateIntegrationInput {
     pub project_id: i32,
     pub provider: String,
-    pub signing_secret: String,
+    /// `None` starts the two-step flow: the webhook URL is issued now and
+    /// the secret is set later with
+    /// [`RevenueIntegrationService::update_signing_secret`]. Until then every
+    /// delivery is refused.
+    pub signing_secret: Option<SecretString>,
+}
+
+/// What [`RevenueIntegrationService::create`] did.
+#[derive(Debug)]
+pub enum CreateIntegrationOutcome {
+    /// A new integration was stored.
+    Created(IntegrationModel),
+    /// The project already had this provider waiting for its signing secret,
+    /// and the caller asked for exactly that again. Nothing was changed.
+    Resumed(IntegrationModel),
+}
+
+impl CreateIntegrationOutcome {
+    pub fn into_integration(self) -> IntegrationModel {
+        match self {
+            Self::Created(model) | Self::Resumed(model) => model,
+        }
+    }
+}
+
+/// What [`RevenueIntegrationService::update_signing_secret`] did.
+#[derive(Debug)]
+pub struct SigningSecretUpdate {
+    pub integration: IntegrationModel,
+    /// `true` when this was the integration's first secret, `false` when it
+    /// replaced one.
+    pub was_awaiting_secret: bool,
+}
+
+/// Whether `integration` has no signing secret yet.
+pub fn is_awaiting_secret(integration: &IntegrationModel) -> bool {
+    integration
+        .webhook_signing_secret_encrypted
+        .trim()
+        .is_empty()
+}
+
+/// A pasted secret without its surrounding whitespace, or a validation error
+/// when nothing is left. Both create and update go through here: an empty
+/// HMAC key is one anybody can sign with.
+fn normalize_signing_secret(secret: &str) -> Result<&str, RevenueError> {
+    let trimmed = secret.trim();
+    if trimmed.is_empty() {
+        return Err(RevenueError::Validation {
+            message: "signing_secret cannot be empty".into(),
+        });
+    }
+    Ok(trimmed)
 }
 
 /// API-safe projection of an integration. Never contains the secret.
@@ -67,8 +125,12 @@ impl From<&IntegrationModel> for IntegrationView {
             project_id: m.project_id,
             provider: m.provider.clone(),
             webhook_path_token: m.webhook_path_token.clone(),
-            status: m.status.clone(),
-            has_secret: !m.webhook_signing_secret_encrypted.is_empty(),
+            status: if is_awaiting_secret(m) && m.status != STATUS_DISABLED {
+                STATUS_AWAITING_SECRET.to_string()
+            } else {
+                m.status.clone()
+            },
+            has_secret: !is_awaiting_secret(m),
             last_event_at: m.last_event_at,
             created_at: m.created_at,
             config: ProviderConfig::from_value(m.config.as_ref()),
@@ -99,16 +161,18 @@ impl RevenueIntegrationService {
         &self.providers
     }
 
-    /// Creates a new pending integration and returns its API-safe view.
+    /// Creates a pending integration, with its signing secret or waiting for
+    /// it. Asking again for an integration that is still waiting returns it
+    /// instead of failing, so an interrupted setup is never a dead end.
     pub async fn create(
         &self,
         input: CreateIntegrationInput,
-    ) -> Result<IntegrationModel, RevenueError> {
-        if input.signing_secret.trim().is_empty() {
-            return Err(RevenueError::Validation {
-                message: "signing_secret cannot be empty".into(),
-            });
-        }
+    ) -> Result<CreateIntegrationOutcome, RevenueError> {
+        let signing_secret = input
+            .signing_secret
+            .as_ref()
+            .map(|secret| normalize_signing_secret(secret.expose()))
+            .transpose()?;
 
         if self.providers.get(&input.provider).is_none() {
             return Err(RevenueError::UnknownProvider {
@@ -122,25 +186,25 @@ impl RevenueIntegrationService {
             .find_active_integration(input.project_id, &input.provider)
             .await?
         {
-            return Err(RevenueError::DuplicateIntegration {
-                project_id: input.project_id,
-                provider: input.provider,
-                existing_integration_id: existing.id,
-            });
+            return resume_or_duplicate(existing, signing_secret.is_some());
         }
 
         let token = generate_path_token()?;
-        let encrypted = self
-            .encryption
-            .encrypt_string(&input.signing_secret)
-            .map_err(|e| RevenueError::EncryptionFailed {
-                project_id: input.project_id,
-                reason: e.to_string(),
-            })?;
+        let encrypted = match signing_secret {
+            Some(secret) => self.encryption.encrypt_string(secret).map_err(|e| {
+                RevenueError::EncryptionFailed {
+                    project_id: input.project_id,
+                    reason: e.to_string(),
+                }
+            })?,
+            // No ciphertext at all: there is nothing to decrypt, so no code
+            // path can obtain a key to verify with.
+            None => String::new(),
+        };
 
         let model = IntegrationActiveModel {
             project_id: Set(input.project_id),
-            provider: Set(input.provider),
+            provider: Set(input.provider.clone()),
             webhook_path_token: Set(token),
             webhook_signing_secret_encrypted: Set(encrypted),
             status: Set(STATUS_PENDING.to_string()),
@@ -148,8 +212,21 @@ impl RevenueIntegrationService {
             ..Default::default()
         };
 
-        let inserted = model.insert(self.db.as_ref()).await?;
-        Ok(inserted)
+        match model.insert(self.db.as_ref()).await {
+            Ok(inserted) => Ok(CreateIntegrationOutcome::Created(inserted)),
+            Err(error) if matches!(error.sql_err(), Some(SqlErr::UniqueConstraintViolation(_))) => {
+                // A concurrent create won the partial unique index between
+                // our check and this insert: answer as if it had been there.
+                match self
+                    .find_active_integration(input.project_id, &input.provider)
+                    .await?
+                {
+                    Some(existing) => resume_or_duplicate(existing, signing_secret.is_some()),
+                    None => Err(error.into()),
+                }
+            }
+            Err(error) => Err(error.into()),
+        }
     }
 
     pub async fn list_for_project(
@@ -189,16 +266,34 @@ impl RevenueIntegrationService {
             .ok_or(RevenueError::IntegrationNotFoundByToken)
     }
 
+    /// The key inbound webhooks are verified with.
+    ///
+    /// Fails closed: an integration without a secret, or whose stored secret
+    /// decrypts to nothing but whitespace, yields
+    /// [`RevenueError::SigningSecretMissing`] and never a key. Verifying
+    /// against an empty key would accept a signature anyone can compute.
     pub async fn decrypt_signing_secret(
         &self,
         integration: &IntegrationModel,
-    ) -> Result<String, RevenueError> {
-        self.encryption
+    ) -> Result<SecretString, RevenueError> {
+        if is_awaiting_secret(integration) {
+            return Err(RevenueError::SigningSecretMissing {
+                integration_id: integration.id,
+            });
+        }
+        let secret = self
+            .encryption
             .decrypt_string(&integration.webhook_signing_secret_encrypted)
             .map_err(|e| RevenueError::DecryptionFailed {
                 integration_id: integration.id,
                 reason: e.to_string(),
-            })
+            })?;
+        if secret.trim().is_empty() {
+            return Err(RevenueError::SigningSecretMissing {
+                integration_id: integration.id,
+            });
+        }
+        Ok(SecretString::new(secret))
     }
 
     /// Flips a pending integration to active on the first successful
@@ -238,23 +333,21 @@ impl RevenueIntegrationService {
         Ok(())
     }
 
-    /// Replaces the stored signing secret with a new one. The path token
-    /// is left untouched so the provider-side webhook URL does not need
-    /// to change. Used when the user rotates their signing secret in the
-    /// provider's dashboard.
+    /// Sets the signing secret: the first one of an integration created
+    /// without it, or a replacement when the user rotates theirs in the
+    /// provider's dashboard. The path token is left untouched so the
+    /// provider-side webhook URL does not need to change. The stored status
+    /// is too: it becomes `active` with the first verified event.
     pub async fn update_signing_secret(
         &self,
         project_id: i32,
         integration_id: i32,
         new_secret: &str,
-    ) -> Result<IntegrationModel, RevenueError> {
-        if new_secret.trim().is_empty() {
-            return Err(RevenueError::Validation {
-                message: "signing_secret cannot be empty".into(),
-            });
-        }
+    ) -> Result<SigningSecretUpdate, RevenueError> {
+        let new_secret = normalize_signing_secret(new_secret)?;
 
         let row = self.get(project_id, integration_id).await?;
+        let was_awaiting_secret = is_awaiting_secret(&row);
         let encrypted = self.encryption.encrypt_string(new_secret).map_err(|e| {
             RevenueError::EncryptionFailed {
                 project_id,
@@ -264,8 +357,11 @@ impl RevenueIntegrationService {
 
         let mut active: IntegrationActiveModel = row.into();
         active.webhook_signing_secret_encrypted = Set(encrypted);
-        let updated = active.update(self.db.as_ref()).await?;
-        Ok(updated)
+        let integration = self.update_row(project_id, integration_id, active).await?;
+        Ok(SigningSecretUpdate {
+            integration,
+            was_awaiting_secret,
+        })
     }
 
     /// Replaces the typed provider config on an integration.
@@ -310,8 +406,7 @@ impl RevenueIntegrationService {
 
         let mut active: IntegrationActiveModel = row.into();
         active.config = Set(value);
-        let updated = active.update(self.db.as_ref()).await?;
-        Ok(updated)
+        self.update_row(project_id, integration_id, active).await
     }
 
     /// Rotates the webhook path token. Users need to paste the new URL
@@ -324,8 +419,27 @@ impl RevenueIntegrationService {
         let row = self.get(project_id, integration_id).await?;
         let mut active: IntegrationActiveModel = row.into();
         active.webhook_path_token = Set(generate_path_token()?);
-        let updated = active.update(self.db.as_ref()).await?;
-        Ok(updated)
+        self.update_row(project_id, integration_id, active).await
+    }
+
+    /// Write the changed columns of a row read earlier in the request. A row
+    /// deleted in between is "not found", not a database failure.
+    async fn update_row(
+        &self,
+        project_id: i32,
+        integration_id: i32,
+        active: IntegrationActiveModel,
+    ) -> Result<IntegrationModel, RevenueError> {
+        active
+            .update(self.db.as_ref())
+            .await
+            .map_err(|error| match error {
+                DbErr::RecordNotUpdated => RevenueError::IntegrationNotFound {
+                    integration_id,
+                    project_id,
+                },
+                other => RevenueError::Database(other),
+            })
     }
 
     async fn find_active_integration(
@@ -341,6 +455,33 @@ impl RevenueIntegrationService {
             .await?;
         Ok(row)
     }
+}
+
+/// Answer a create for a provider the project already has.
+///
+/// Only a create without a secret resumes a waiting integration. One that
+/// brings a secret is refused: the secret belongs to whatever endpoint the
+/// caller registered, which cannot be this integration's URL if they were
+/// expecting a new one.
+fn resume_or_duplicate(
+    existing: IntegrationModel,
+    has_signing_secret: bool,
+) -> Result<CreateIntegrationOutcome, RevenueError> {
+    if is_awaiting_secret(&existing) {
+        if !has_signing_secret {
+            return Ok(CreateIntegrationOutcome::Resumed(existing));
+        }
+        return Err(RevenueError::IntegrationAwaitingSecret {
+            project_id: existing.project_id,
+            provider: existing.provider,
+            existing_integration_id: existing.id,
+        });
+    }
+    Err(RevenueError::DuplicateIntegration {
+        project_id: existing.project_id,
+        provider: existing.provider,
+        existing_integration_id: existing.id,
+    })
 }
 
 fn generate_path_token() -> Result<String, RevenueError> {
@@ -471,7 +612,7 @@ mod tests {
             .create(CreateIntegrationInput {
                 project_id: 1,
                 provider: "stripe".into(),
-                signing_secret: "   ".into(),
+                signing_secret: Some("   ".into()),
             })
             .await
             .unwrap_err();
@@ -490,7 +631,7 @@ mod tests {
             .create(CreateIntegrationInput {
                 project_id: 1,
                 provider: "lemonsqueezy".into(),
-                signing_secret: "whsec_something".into(),
+                signing_secret: Some("whsec_something".into()),
             })
             .await
             .unwrap_err();
@@ -516,7 +657,7 @@ mod tests {
             .create(CreateIntegrationInput {
                 project_id: 42,
                 provider: "stripe".into(),
-                signing_secret: "whsec_something".into(),
+                signing_secret: Some("whsec_something".into()),
             })
             .await
             .unwrap_err();
@@ -630,6 +771,258 @@ mod tests {
         model.webhook_signing_secret_encrypted = ciphertext;
 
         let plain = svc.decrypt_signing_secret(&model).await.unwrap();
-        assert_eq!(plain, "whsec_live_example");
+        assert_eq!(plain.expose(), "whsec_live_example");
+    }
+
+    fn service(db: sea_orm::DatabaseConnection) -> RevenueIntegrationService {
+        RevenueIntegrationService::new(
+            Arc::new(db),
+            make_encryption(),
+            ProviderRegistry::default_registry(),
+        )
+    }
+
+    fn create_input(signing_secret: Option<&str>) -> CreateIntegrationInput {
+        CreateIntegrationInput {
+            project_id: 42,
+            provider: "stripe".into(),
+            signing_secret: signing_secret.map(SecretString::from),
+        }
+    }
+
+    fn awaiting_model(id: i32) -> IntegrationModel {
+        let mut model = sample_model(id, 42, "stripe", STATUS_PENDING);
+        model.webhook_signing_secret_encrypted = String::new();
+        model
+    }
+
+    fn unique_violation() -> sea_orm::DbErr {
+        // The mock backend reports no SQLSTATE, so `sql_err()` cannot see a
+        // unique violation here; the real one is covered end to end.
+        sea_orm::DbErr::Custom("duplicate key".into())
+    }
+
+    /// Values bound by the statements the mock connection ran.
+    fn bound_values(db: sea_orm::DatabaseConnection) -> Vec<String> {
+        db.into_transaction_log()
+            .into_iter()
+            .map(|entry| format!("{entry:?}"))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn create_without_a_secret_stores_no_ciphertext_and_waits() {
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results(vec![Vec::<revenue_integrations::Model>::new()])
+            .append_query_results(vec![vec![awaiting_model(1)]])
+            .into_connection();
+        let svc = service(db);
+
+        let outcome = svc.create(create_input(None)).await.unwrap();
+        let CreateIntegrationOutcome::Created(integration) = outcome else {
+            panic!("expected a new integration, got {outcome:?}");
+        };
+        assert!(is_awaiting_secret(&integration));
+        let view = IntegrationView::from(&integration);
+        assert_eq!(view.status, STATUS_AWAITING_SECRET);
+        assert!(!view.has_secret);
+    }
+
+    #[tokio::test]
+    async fn create_without_a_secret_resumes_the_waiting_integration() {
+        // Only one query is mocked: an insert would fail the test.
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results(vec![vec![awaiting_model(7)]])
+            .into_connection();
+        let outcome = service(db).create(create_input(None)).await.unwrap();
+        assert!(
+            matches!(&outcome, CreateIntegrationOutcome::Resumed(m) if m.id == 7),
+            "got {outcome:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_with_a_secret_names_the_waiting_integration() {
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results(vec![vec![awaiting_model(7)]])
+            .into_connection();
+        let err = service(db)
+            .create(create_input(Some("whsec_x")))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                RevenueError::IntegrationAwaitingSecret {
+                    project_id: 42,
+                    existing_integration_id: 7,
+                    ..
+                }
+            ),
+            "got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_without_a_secret_does_not_take_over_a_connected_integration() {
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results(vec![vec![sample_model(7, 42, "stripe", STATUS_ACTIVE)]])
+            .into_connection();
+        let err = service(db).create(create_input(None)).await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                RevenueError::DuplicateIntegration {
+                    existing_integration_id: 7,
+                    ..
+                }
+            ),
+            "got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_surfaces_a_database_error() {
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results(vec![Vec::<revenue_integrations::Model>::new()])
+            .append_query_errors(vec![unique_violation()])
+            .into_connection();
+        let err = service(db).create(create_input(None)).await.unwrap_err();
+        assert!(matches!(err, RevenueError::Database(_)), "got {err:?}");
+    }
+
+    #[tokio::test]
+    async fn a_present_but_blank_secret_is_rejected_not_treated_as_absent() {
+        for blank in ["", " ", "\n", "\t \r\n"] {
+            let db = MockDatabase::new(DatabaseBackend::Postgres).into_connection();
+            let err = service(db)
+                .create(create_input(Some(blank)))
+                .await
+                .unwrap_err();
+            assert!(matches!(err, RevenueError::Validation { .. }), "{blank:?}");
+
+            let db = MockDatabase::new(DatabaseBackend::Postgres).into_connection();
+            let err = service(db)
+                .update_signing_secret(42, 1, blank)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, RevenueError::Validation { .. }), "{blank:?}");
+        }
+    }
+
+    #[test]
+    fn pasted_whitespace_around_a_secret_is_removed() {
+        assert_eq!(
+            normalize_signing_secret(" whsec_abc\r\n").unwrap(),
+            "whsec_abc"
+        );
+    }
+
+    #[tokio::test]
+    async fn setting_the_first_secret_reports_it_and_changes_only_the_secret() {
+        let enc = make_encryption();
+        let mut saved = awaiting_model(1);
+        saved.webhook_signing_secret_encrypted = enc.encrypt_string("whsec_first").unwrap();
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results(vec![vec![awaiting_model(1)]])
+                .append_query_results(vec![vec![saved]])
+                .into_connection(),
+        );
+        let svc =
+            RevenueIntegrationService::new(db.clone(), enc, ProviderRegistry::default_registry());
+
+        let update = svc
+            .update_signing_secret(42, 1, " whsec_first\n")
+            .await
+            .unwrap();
+        assert!(update.was_awaiting_secret);
+        // "active" is earned by the first verified event, not by the secret.
+        let view = IntegrationView::from(&update.integration);
+        assert_eq!(view.status, STATUS_PENDING);
+        assert!(view.has_secret);
+
+        drop(svc);
+        let log = bound_values(Arc::into_inner(db).unwrap());
+        let update_statement = log.last().unwrap();
+        let assignments = update_statement
+            .split("SET")
+            .nth(1)
+            .and_then(|rest| rest.split("WHERE").next())
+            .unwrap();
+        assert!(assignments.contains("webhook_signing_secret_encrypted"));
+        assert!(!assignments.contains("status"), "{assignments}");
+        assert!(!assignments.contains("webhook_path_token"), "{assignments}");
+    }
+
+    #[tokio::test]
+    async fn replacing_a_secret_is_not_reported_as_the_first() {
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results(vec![vec![sample_model(1, 42, "stripe", STATUS_ACTIVE)]])
+            .append_query_results(vec![vec![sample_model(1, 42, "stripe", STATUS_ACTIVE)]])
+            .into_connection();
+        let update = service(db)
+            .update_signing_secret(42, 1, "whsec_new")
+            .await
+            .unwrap();
+        assert!(!update.was_awaiting_secret);
+    }
+
+    #[tokio::test]
+    async fn setting_the_secret_of_a_concurrently_deleted_integration_is_not_found() {
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results(vec![vec![awaiting_model(9)]])
+            .append_query_errors(vec![sea_orm::DbErr::RecordNotUpdated])
+            .into_connection();
+        let err = service(db)
+            .update_signing_secret(42, 9, "whsec_x")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                RevenueError::IntegrationNotFound {
+                    integration_id: 9,
+                    project_id: 42
+                }
+            ),
+            "got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn no_key_is_ever_handed_out_for_a_missing_or_blank_secret() {
+        let enc = make_encryption();
+        for stored in [
+            String::new(),
+            "  ".to_string(),
+            enc.encrypt_string("").unwrap(),
+            enc.encrypt_string(" \n").unwrap(),
+        ] {
+            let svc = service(MockDatabase::new(DatabaseBackend::Postgres).into_connection());
+            let mut model = sample_model(5, 42, "stripe", STATUS_ACTIVE);
+            model.webhook_signing_secret_encrypted = stored;
+            let err = svc.decrypt_signing_secret(&model).await.unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    RevenueError::SigningSecretMissing { integration_id: 5 }
+                ),
+                "got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_disabled_integration_without_a_secret_stays_disabled() {
+        let mut model = awaiting_model(1);
+        model.status = STATUS_DISABLED.to_string();
+        assert_eq!(IntegrationView::from(&model).status, STATUS_DISABLED);
+    }
+
+    #[test]
+    fn create_input_debug_does_not_print_the_secret() {
+        let printed = format!("{:?}", create_input(Some("whsec_super_secret")));
+        assert!(!printed.contains("whsec_super_secret"), "{printed}");
     }
 }

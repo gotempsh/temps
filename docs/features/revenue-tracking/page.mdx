@@ -96,21 +96,17 @@ Each provider exposes the events Temps needs to track lifecycle transitions: sub
 
 ## Setup & Integration {{ anchor: true, id: 'setup' }}
 
-Connecting a provider takes two steps: point its webhook at your Temps project, then paste the signing secret.
+Providers issue a signing secret only for a webhook endpoint whose URL they already have. So Temps gives you the URL first, you register it with the provider, and then you paste the secret back.
 
-### Step 1: Open the Revenue tab
+### Step 1: Get the webhook URL
 
-Navigate to the project where you want to track revenue:
+Open the **Revenue** tab of the project where you want to track revenue:
 
 ```
 https://<temps_app>/projects/<project_slug>/revenue
 ```
 
-If no providers are connected yet, the dashboard shows an empty state with a **Connect provider** action for each supported provider.
-
-### Step 2: Copy the webhook URL
-
-Temps generates a unique webhook URL when you open the connect dialog. The format is:
+Click **Connect provider**, choose the provider and click **Get webhook URL**. Temps creates the integration and shows its unique URL together with every event to subscribe to, both with a copy button. The format is:
 
 ```
 https://<temps_app>/api/webhooks/revenue/<provider>/<webhook_path_token>
@@ -122,39 +118,73 @@ https://<temps_app>/api/webhooks/revenue/<provider>/<webhook_path_token>
 https://app.temps.example.com/api/webhooks/revenue/stripe/a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6
 ```
 
+The integration is now **Waiting for signing secret**. Closing the dialog loses nothing: the integration stays listed on the Revenue tab, and **Finish setup** opens the same URL and events again and takes the secret.
+
 <Note>
-The `webhook_path_token` is random and unguessable. It is the only authentication on the public endpoint — anyone with this URL can attempt to deliver events, but they still need a valid signing secret to be accepted. Rotate it any time from the integration row.
+The `webhook_path_token` is random and unguessable, but it only routes the request. What authenticates a delivery is its signature. Until a signing secret is saved nothing can be verified, so every delivery is refused with `409` and nothing is recorded. Providers retry failed deliveries, so events sent in between arrive once the secret is saved.
 </Note>
 
-### Step 3: Register the webhook with your provider
+### Step 2: Register the webhook with your provider
 
 <CodeGroup title="Add Webhook Endpoint">
 ```bash {{ title: 'Stripe Dashboard' }}
-# In the Stripe dashboard:
-# 1. Developers → Webhooks → Add endpoint
-# 2. Paste the URL Temps generated
-# 3. Select the recommended events listed in Temps
-# 4. Copy the signing secret (starts with whsec_)
+# In Stripe:
+# 1. Open the Webhooks tab in Workbench
+# 2. Create an event destination, for "Your account"
+# 3. Choose the Snapshot payload format
+#    (Temps reads the object inside the event, which thin payloads leave out)
+# 4. Select the events listed in Temps
+# 5. Continue, choose "Webhook endpoint" and enter the URL Temps shows
+# 6. Reveal secret and copy it (it starts with whsec_)
 ```
 
 ```bash {{ title: 'Stripe CLI' }}
 # Create a webhook endpoint with the Stripe CLI
 stripe webhook_endpoints create \
   --url "https://app.temps.example.com/api/webhooks/revenue/stripe/a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6" \
+  --enabled-events "charge.succeeded" \
+  --enabled-events "charge.refunded" \
+  --enabled-events "customer.created" \
   --enabled-events "customer.subscription.created" \
   --enabled-events "customer.subscription.updated" \
   --enabled-events "customer.subscription.deleted" \
-  --enabled-events "invoice.paid" \
-  --enabled-events "invoice.payment_failed" \
-  --enabled-events "charge.refunded"
+  --enabled-events "invoice.paid"
 ```
 </CodeGroup>
 
-### Step 4: Paste the signing secret
+### Step 3: Save the signing secret
 
-Back in Temps, paste the signing secret into the **Connect provider** dialog and click **Connect**. Temps encrypts the secret with AES-256-GCM before it ever touches the database.
+Back in Temps, paste the signing secret into the same dialog and click **Save secret**. Temps encrypts the secret with AES-256-GCM before it ever touches the database.
 
-Once saved, the integration appears in the list as **Active**. The moment your provider delivers its first event, metrics start flowing into the dashboard.
+The integration is then **pending**, and turns **active** with the first event it verifies. From there metrics start flowing into the dashboard.
+
+### From the CLI or the API
+
+The CLI follows the same order. In a terminal it asks for the secret after printing the URL and the events; leave it empty to finish later.
+
+<CodeGroup title="Connect a Provider">
+```bash {{ title: 'CLI' }}
+# Prints the webhook URL and every event to subscribe to
+temps revenue connect --project <project> --provider stripe
+
+# Later, with the secret the provider issued
+temps revenue update-secret <integration_id> --project <project> --signing-secret-stdin < secret.txt
+```
+
+```bash {{ title: 'API' }}
+# Without signing_secret the integration is created as "awaiting_secret"
+curl -X POST "https://<temps_app>/api/projects/<project_id>/revenue/integrations" \
+  -H "Authorization: Bearer $TEMPS_TOKEN" -H "Content-Type: application/json" \
+  -d '{"provider": "stripe"}'
+
+curl -X POST \
+  "https://<temps_app>/api/projects/<project_id>/revenue/integrations/<integration_id>/update-secret" \
+  -H "Authorization: Bearer $TEMPS_TOKEN" -H "Content-Type: application/json" \
+  -d '{"signing_secret": "whsec_..."}'
+```
+</CodeGroup>
+
+Passing `signing_secret` when creating still connects in one request. Repeating a create without a secret returns the waiting integration (`200`) instead of failing.
 
 ### Recommended Events (Stripe)
 
@@ -171,8 +201,11 @@ Once saved, the integration appears in the list as **Active**. The moment your p
   <Property name="invoice.paid">
     Successful charge — contributes to MRR and charge volume.
   </Property>
-  <Property name="invoice.payment_failed">
-    Failed payment — flagged in the recent events feed.
+  <Property name="customer.created">
+    New customer — starts the customer record other events add to.
+  </Property>
+  <Property name="charge.succeeded">
+    Payment received — added to the charge total for the bucket.
   </Property>
   <Property name="charge.refunded">
     Refund issued — subtracted from the charge total for the bucket.
@@ -243,11 +276,14 @@ All monetary values are stored and returned in the **minor unit** of the currenc
 
 ## Webhook Security {{ anchor: true, id: 'webhook-security' }}
 
-Every webhook delivery goes through three checks before Temps persists anything.
+Every webhook delivery goes through four checks before Temps persists anything.
 
 <Properties>
   <Property name="Path Token">
     The `webhook_path_token` in the URL must match the integration record. Mismatches return `404`.
+  </Property>
+  <Property name="Signing Secret">
+    An integration without a signing secret refuses every delivery with `409` before looking at its signature. Nothing is stored and its status does not change.
   </Property>
   <Property name="Signature Verification">
     Temps verifies the provider signature header (e.g. `Stripe-Signature`) using the encrypted signing secret. Invalid signatures return `401`.
@@ -260,7 +296,7 @@ Every webhook delivery goes through three checks before Temps persists anything.
 ### Secret Storage
 
 - Signing secrets are encrypted at rest with **AES-256-GCM** using the same envelope encryption Temps uses for managed-service credentials.
-- API responses never include the plaintext secret — only a `has_secret: true` flag.
+- API responses never include the plaintext secret — only a `has_secret` flag.
 - Rotating the path token is a single click; rotating the signing secret means generating a new one in your provider dashboard and re-entering it.
 
 ### Rotate the Webhook URL
@@ -279,7 +315,7 @@ Rotation regenerates the `webhook_path_token`, returns the new full URL, and imm
 
 ### Viewing integrations
 
-The Revenue tab lists every connected integration with its provider, status, the last time an event was received, and the full webhook URL (with a copy button).
+The Revenue tab lists every integration with its provider, status, the last time an event was received, and the full webhook URL (with a copy button). One that is still **Waiting for signing secret** comes first, with a **Finish setup** action.
 
 ### Rotating the path token
 

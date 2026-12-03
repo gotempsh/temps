@@ -27,8 +27,8 @@ pub use providers::{
     ProviderError, ProviderRegistry, RevenueProvider, StripeConfig, SubscriptionStatus,
 };
 pub use service::{
-    AnalyticsError, CreateIntegrationInput, CustomerMovement, ImportOutcome, ImportRowError,
-    IngestOutcome, IntegrationView, MetricsSummary, MrrBucket, RecentEvent,
-    RevenueAnalyticsService, RevenueImportService, RevenueIngestionService,
-    RevenueIntegrationService,
+    AnalyticsError, CreateIntegrationInput, CreateIntegrationOutcome, CustomerMovement,
+    ImportOutcome, ImportRowError, IngestOutcome, IntegrationView, MetricsSummary, MrrBucket,
+    RecentEvent, RevenueAnalyticsService, RevenueImportService, RevenueIngestionService,
+    RevenueIntegrationService, SigningSecretUpdate, STATUS_AWAITING_SECRET,
 };

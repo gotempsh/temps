@@ -5,7 +5,6 @@ import { PageHeader } from '@/components/layout/PageContainer'
 import { RefreshButton } from '@/components/ui/refresh-button'
 import { Checkbox } from '@/components/ui/checkbox'
 import {
-  revenueCreateIntegrationMutation,
   revenueDeleteIntegrationMutation,
   revenueListIntegrationsOptions,
   revenueListIntegrationsQueryKey,
@@ -30,7 +29,6 @@ import type {
   MrrBucketResponse,
   ProjectResponse,
   ProviderConfig,
-  ProviderDescriptor,
   RecentEventResponse,
   StripeConfig,
 } from '@/api/client/types.gen'
@@ -97,6 +95,8 @@ import {
 } from 'recharts'
 import { toast } from 'sonner'
 import { PublicCallbackUrl } from '@/components/settings/PublicCallbackUrl'
+import { ProviderSetupDialog } from './revenue/ProviderSetupDialog'
+import { revenueWebhookPath } from './revenue/webhook-path'
 
 interface ProjectRevenueProps {
   project: ProjectResponse
@@ -105,7 +105,10 @@ interface ProjectRevenueProps {
 export function ProjectRevenue({ project }: ProjectRevenueProps) {
   const { setBreadcrumbs } = useBreadcrumbs()
   const [currency] = useState('usd')
-  const [connectOpen, setConnectOpen] = useState(false)
+  const [setupOpen, setSetupOpen] = useState(false)
+  const [setupTarget, setSetupTarget] = useState<IntegrationResponse | null>(
+    null
+  )
   const [importOpen, setImportOpen] = useState(false)
   const [importTarget, setImportTarget] = useState<IntegrationResponse | null>(
     null
@@ -118,6 +121,12 @@ export function ProjectRevenue({ project }: ProjectRevenueProps) {
       { label: 'Revenue' },
     ])
   }, [project.slug, setBreadcrumbs])
+
+  /** Connect a new provider, or finish one waiting for its secret. */
+  const openSetup = (target: IntegrationResponse | null) => {
+    setSetupTarget(target)
+    setSetupOpen(true)
+  }
 
   const projectPath = { project_id: project.id }
   const integrationsQuery = useQuery({
@@ -160,6 +169,16 @@ export function ProjectRevenue({ project }: ProjectRevenueProps) {
     ...revenueRecentEventsOptions({ path: { project_id: project.id } }),
     enabled: hasIntegrations,
   })
+
+  const integrationsSection = (
+    <IntegrationsSection
+      projectId={project.id}
+      integrations={integrations}
+      onFinishSetup={openSetup}
+    />
+  )
+  // Unfinished setup is why there is no data, so it comes before the data.
+  const setupUnfinished = integrations.some(isAwaitingSecret)
 
   return (
     <div className="flex w-full flex-col gap-6">
@@ -207,7 +226,7 @@ export function ProjectRevenue({ project }: ProjectRevenueProps) {
                 </DropdownMenuContent>
               </DropdownMenu>
               {!allProvidersConnected && (
-                <Button size="sm" onClick={() => setConnectOpen(true)}>
+                <Button size="sm" onClick={() => openSetup(null)}>
                   <Plus className="mr-2 h-4 w-4" />
                   Connect provider
                 </Button>
@@ -220,9 +239,10 @@ export function ProjectRevenue({ project }: ProjectRevenueProps) {
       {integrationsQuery.isLoading ? (
         <SummarySkeleton />
       ) : !hasIntegrations ? (
-        <ConnectEmptyState onConnect={() => setConnectOpen(true)} />
+        <ConnectEmptyState onConnect={() => openSetup(null)} />
       ) : (
         <>
+          {setupUnfinished && integrationsSection}
           <SummarySection
             currency={currency}
             isLoading={summaryQuery.isLoading}
@@ -246,23 +266,22 @@ export function ProjectRevenue({ project }: ProjectRevenueProps) {
               />
             )}
           </div>
-          <IntegrationsSection
-            projectId={project.id}
-            integrations={integrationsQuery.data ?? []}
-          />
+          {!setupUnfinished && integrationsSection}
           <RecentEventsSection
             isLoading={eventsQuery.isLoading}
             events={eventsQuery.data ?? []}
+            setupUnfinished={setupUnfinished}
           />
         </>
       )}
 
-      <ConnectProviderDialog
-        key={connectOpen ? 'connect-open' : 'connect-closed'}
+      <ProviderSetupDialog
+        key={setupOpen ? `setup-${setupTarget?.id ?? 'new'}` : 'setup-closed'}
         projectId={project.id}
-        open={connectOpen}
-        onOpenChange={setConnectOpen}
-        connectedProviders={connectedProviders}
+        open={setupOpen}
+        onOpenChange={setSetupOpen}
+        integration={setupTarget}
+        integrations={integrations}
       />
       {importTarget && (
         <ImportDataDialog
@@ -724,31 +743,46 @@ function CustomersChart({
 function IntegrationsSection({
   projectId,
   integrations,
+  onFinishSetup,
 }: {
   projectId: number
   integrations: IntegrationResponse[]
+  onFinishSetup: (integration: IntegrationResponse) => void
 }) {
   return (
     <div className="flex flex-col gap-2">
       <h2 className="text-sm font-medium text-muted-foreground">
-        Connected providers
+        Payment providers
       </h2>
       <div className="flex flex-col divide-y rounded-md border">
         {integrations.map((i) => (
-          <IntegrationRow key={i.id} projectId={projectId} integration={i} />
+          <IntegrationRow
+            key={i.id}
+            projectId={projectId}
+            integration={i}
+            onFinishSetup={() => onFinishSetup(i)}
+          />
         ))}
       </div>
     </div>
   )
 }
 
+/** Created to get its webhook URL; refuses every event until it has a secret. */
+function isAwaitingSecret(integration: IntegrationResponse): boolean {
+  return integration.status === 'awaiting_secret'
+}
+
 function IntegrationRow({
   projectId,
   integration,
+  onFinishSetup,
 }: {
   projectId: number
   integration: IntegrationResponse
+  onFinishSetup: () => void
 }) {
+  const awaitingSecret = isAwaitingSecret(integration)
   const queryClient = useQueryClient()
   const integrationsKey = revenueListIntegrationsQueryKey({
     path: { project_id: projectId },
@@ -801,12 +835,18 @@ function IntegrationRow({
         <CreditCard className="h-4 w-4" />
       </div>
       <div className="min-w-0 flex-1">
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <span className="font-medium capitalize">{integration.provider}</span>
           <Badge
-            variant={integration.status === 'active' ? 'default' : 'secondary'}
+            variant={
+              awaitingSecret
+                ? 'warning-subtle'
+                : integration.status === 'active'
+                  ? 'default'
+                  : 'secondary'
+            }
           >
-            {integration.status}
+            {awaitingSecret ? 'Waiting for signing secret' : integration.status}
           </Badge>
           {integration.last_event_at && (
             <span className="text-xs text-muted-foreground">
@@ -822,6 +862,16 @@ function IntegrationRow({
             codeClassName="bg-transparent p-0"
           />
         </div>
+        {awaitingSecret && (
+          <Button
+            size="sm"
+            variant="outline"
+            className="mt-2"
+            onClick={onFinishSetup}
+          >
+            Finish setup
+          </Button>
+        )}
       </div>
       <DropdownMenu>
         <DropdownMenuTrigger asChild>
@@ -839,10 +889,12 @@ function IntegrationRow({
             <RefreshCw className="mr-2 h-4 w-4" />
             Rotate webhook URL
           </DropdownMenuItem>
-          <DropdownMenuItem onClick={() => setUpdateSecretOpen(true)}>
-            <KeyRound className="mr-2 h-4 w-4" />
-            Update signing secret
-          </DropdownMenuItem>
+          {!awaitingSecret && (
+            <DropdownMenuItem onClick={() => setUpdateSecretOpen(true)}>
+              <KeyRound className="mr-2 h-4 w-4" />
+              Update signing secret
+            </DropdownMenuItem>
+          )}
           <DropdownMenuItem onClick={() => setConfigureOpen(true)}>
             <Settings className="mr-2 h-4 w-4" />
             Configure filters
@@ -1480,9 +1532,11 @@ function ImportResultBlock({
 function RecentEventsSection({
   isLoading,
   events,
+  setupUnfinished,
 }: {
   isLoading: boolean
   events: RecentEventResponse[]
+  setupUnfinished: boolean
 }) {
   return (
     <div className="flex flex-col gap-2">
@@ -1500,8 +1554,9 @@ function RecentEventsSection({
         </div>
       ) : events.length === 0 ? (
         <div className="rounded-md border p-4 text-sm text-muted-foreground">
-          No events yet. Send a test webhook from your provider&apos;s dashboard
-          to confirm the integration.
+          {setupUnfinished
+            ? 'No events yet. They are recorded once the signing secret is saved.'
+            : "No events yet. Send a test webhook from your provider's dashboard to confirm the integration."}
         </div>
       ) : (
         <div className="flex flex-col divide-y rounded-md border">
@@ -1529,225 +1584,6 @@ function RecentEventsSection({
         </div>
       )}
     </div>
-  )
-}
-
-function ConnectProviderDialog({
-  projectId,
-  open,
-  onOpenChange,
-  connectedProviders,
-}: {
-  projectId: number
-  open: boolean
-  onOpenChange: (open: boolean) => void
-  connectedProviders: Set<string>
-}) {
-  const queryClient = useQueryClient()
-  const providersQuery = useQuery({
-    ...revenueListProvidersOptions(),
-    enabled: open,
-  })
-  const availableProviders = useMemo(
-    () =>
-      (providersQuery.data ?? []).filter(
-        (p) => !connectedProviders.has(p.name)
-      ),
-    [providersQuery.data, connectedProviders]
-  )
-  const integrationsKey = revenueListIntegrationsQueryKey({
-    path: { project_id: projectId },
-  })
-  const [provider, setProvider] = useState<string>('')
-  const [signingSecret, setSigningSecret] = useState('')
-  const [created, setCreated] = useState<IntegrationResponse | null>(null)
-
-  const effectiveProvider = provider || availableProviders[0]?.name || ''
-
-  const handleOpenChange = (nextOpen: boolean) => {
-    if (nextOpen) {
-      setProvider('')
-      setSigningSecret('')
-      setCreated(null)
-    }
-    onOpenChange(nextOpen)
-  }
-
-  const selected: ProviderDescriptor | undefined = useMemo(
-    () => availableProviders.find((p) => p.name === effectiveProvider),
-    [availableProviders, effectiveProvider]
-  )
-
-  const create = useMutation({
-    ...revenueCreateIntegrationMutation(),
-    onSuccess: (data) => {
-      setCreated(data ?? null)
-      queryClient.invalidateQueries({ queryKey: integrationsKey })
-      toast.success('Integration created. Copy the webhook URL below.')
-    },
-    onError: (err: Error) =>
-      toast.error(err.message || 'Failed to create integration'),
-  })
-
-  const canSubmit =
-    effectiveProvider.length > 0 && signingSecret.trim().length > 0
-
-  const handleCreate = () =>
-    create.mutate({
-      path: { project_id: projectId },
-      body: { provider: effectiveProvider, signing_secret: signingSecret },
-    })
-
-  return (
-    <Dialog open={open} onOpenChange={handleOpenChange}>
-      <DialogContent className="max-w-lg">
-        {created ? (
-          <SuccessStep
-            integration={created}
-            onClose={() => onOpenChange(false)}
-          />
-        ) : (
-          <>
-            <DialogHeader>
-              <DialogTitle>Connect payment provider</DialogTitle>
-              <DialogDescription>
-                Temps ingests webhooks from your provider. No API key needed —
-                you&apos;ll paste a URL into their dashboard.
-              </DialogDescription>
-            </DialogHeader>
-            <div className="flex flex-col gap-4">
-              <div className="flex flex-col gap-1.5">
-                <Label>Provider</Label>
-                <Select value={effectiveProvider} onValueChange={setProvider}>
-                  <SelectTrigger>
-                    <SelectValue placeholder="Select a provider" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {availableProviders.length === 0 ? (
-                      <div className="px-3 py-2 text-xs text-muted-foreground">
-                        All supported providers are already connected.
-                      </div>
-                    ) : (
-                      availableProviders.map((p) => (
-                        <SelectItem key={p.name} value={p.name}>
-                          {p.display_name}
-                        </SelectItem>
-                      ))
-                    )}
-                  </SelectContent>
-                </Select>
-              </div>
-
-              {effectiveProvider === 'stripe' && (
-                <StripeInstructions
-                  recommendedEvents={selected?.recommended_events ?? []}
-                />
-              )}
-
-              <div className="flex flex-col gap-1.5">
-                <Label htmlFor="signing-secret">Signing secret</Label>
-                <Input
-                  id="signing-secret"
-                  type="password"
-                  autoComplete="off"
-                  placeholder="whsec_..."
-                  value={signingSecret}
-                  onChange={(e) => setSigningSecret(e.target.value)}
-                />
-                <p className="text-xs text-muted-foreground">
-                  Stored encrypted with AES-256-GCM. Used to verify webhook
-                  signatures.
-                </p>
-              </div>
-            </div>
-            <DialogFooter>
-              <Button variant="outline" onClick={() => onOpenChange(false)}>
-                Cancel
-              </Button>
-              <Button
-                onClick={handleCreate}
-                disabled={!canSubmit || create.isPending}
-              >
-                {create.isPending ? 'Creating…' : 'Create integration'}
-              </Button>
-            </DialogFooter>
-          </>
-        )}
-      </DialogContent>
-    </Dialog>
-  )
-}
-
-function StripeInstructions({
-  recommendedEvents,
-}: {
-  recommendedEvents: string[]
-}) {
-  return (
-    <div className="rounded-md border bg-muted/30 p-3 text-sm">
-      <p className="font-medium">How it works</p>
-      <ol className="mt-1 list-decimal space-y-1 pl-5 text-muted-foreground">
-        <li>Create this integration. Temps generates a unique webhook URL.</li>
-        <li>
-          In the Stripe dashboard, go to{' '}
-          <strong>Developers → Webhooks → Add endpoint</strong>.
-        </li>
-        <li>
-          Paste the URL we show you next, and copy Stripe&apos;s signing secret
-          back here.
-        </li>
-        {recommendedEvents.length > 0 && (
-          <li>
-            Subscribe to events:{' '}
-            <code className="text-[11px]">
-              {recommendedEvents.slice(0, 4).join(', ')}
-              {recommendedEvents.length > 4 ? '…' : ''}
-            </code>
-          </li>
-        )}
-      </ol>
-    </div>
-  )
-}
-
-function SuccessStep({
-  integration,
-  onClose,
-}: {
-  integration: IntegrationResponse
-  onClose: () => void
-}) {
-  return (
-    <>
-      <DialogHeader>
-        <DialogTitle>Integration created</DialogTitle>
-        <DialogDescription>
-          Paste this URL into your provider&apos;s webhook endpoint
-          configuration. Keep this URL secret — anyone with it can post signed
-          events.
-        </DialogDescription>
-      </DialogHeader>
-      <div className="flex flex-col gap-3">
-        <div className="flex flex-col gap-1.5">
-          <Label>Webhook URL</Label>
-          <div className="flex w-full min-w-0 items-center gap-2 rounded-md border bg-muted/40 px-2 py-1.5">
-            <PublicCallbackUrl
-              path={revenueWebhookPath(integration.webhook_path)}
-              label="Copy webhook URL"
-              className="flex-1"
-              codeClassName="bg-transparent p-0"
-            />
-          </div>
-        </div>
-        <p className="text-xs text-muted-foreground">
-          Events will start appearing in the Recent events list once your
-          provider delivers the first webhook.
-        </p>
-      </div>
-      <DialogFooter>
-        <Button onClick={onClose}>Done</Button>
-      </DialogFooter>
-    </>
   )
 }
 
@@ -1790,14 +1626,4 @@ function formatBucketLabel(bucket: string): string {
     month: 'short',
     day: 'numeric',
   })
-}
-
-/**
- * Path of a revenue webhook below the public ingress URL. The provider calls
- * from its own servers, so `PublicCallbackUrl` joins this to the ingress URL
- * the API reports rather than to the address being browsed, which may be a
- * console restricted to an allowlist.
- */
-function revenueWebhookPath(relativePath: string): string {
-  return `/api${relativePath}`
 }

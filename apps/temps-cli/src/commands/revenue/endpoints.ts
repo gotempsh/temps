@@ -48,7 +48,10 @@ export function registerRevenueEndpoints(program: Command): void {
     path: { project_id: 'project' },
     body: {
       provider: { kind: 'string!', help: "Registered provider name, e.g. \"stripe\"" },
-      signing_secret: { kind: 'secret!', help: "Signing secret from the provider's dashboard" },
+      signing_secret: {
+        kind: 'secret',
+        help: "Signing secret from the provider's dashboard; leave it out to get the webhook URL first and set it with update-secret",
+      },
     },
   })
 
@@ -88,7 +91,7 @@ export function registerRevenueEndpoints(program: Command): void {
 
   endpoint(group, revenueUpdateSecret, {
     name: "update-secret",
-    description: "Replace the stored signing secret without rotating the webhook URL",
+    description: "Set or replace the signing secret without rotating the webhook URL",
     path: { project_id: 'project', integration_id: 'int' },
     body: {
       signing_secret: { kind: 'secret!', help: "New signing secret from the provider's dashboard" },
