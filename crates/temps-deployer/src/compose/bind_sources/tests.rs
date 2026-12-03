@@ -1046,10 +1046,9 @@ fn an_interrupted_first_write_is_completed() {
     };
     fs::create_dir_all(binds.join("data-0123")).unwrap();
     fs::create_dir_all(&records).unwrap();
-    let digest = digest("v1");
-    let record = serde_json::json!({ "writing": { "a": [digest], "b": [digest] } });
-    fs::write(records.join("data-0123.json"), record.to_string()).unwrap();
     fs::write(binds.join("data-0123/a"), "v1").unwrap();
+    fs::write(records.join("data-0123.json"), "{}").unwrap();
+    intend(&records, "data-0123", "a", &binds.join("data-0123/a"), "v1");
 
     let warnings = apply_seed(
         &binds,
@@ -1185,8 +1184,8 @@ async fn files_follow_the_repository_after_an_interrupted_update() {
         let compose = volumes(&["./data:/data"]);
         let (model, _) = host.deploy(&compose, &[("data/a", "v1")]).await;
         let file = source(&model, 0).join("a");
-        interrupt_record(&host, "v2");
-        fs::write(&file, "v2").unwrap();
+        replace(&file, "v2");
+        intend_data(&host, "a", &file, "v2");
 
         let (_, warnings) = host.deploy(&compose, &[("data/a", next)]).await;
 
@@ -1207,50 +1206,170 @@ fn digest(content: &str) -> String {
     format!("file:{digest}")
 }
 
-/// Put the record back to what it is on disk while `version` is being written.
-fn interrupt_record(host: &Host, version: &str) {
-    let name = ComposeExecutor::stable_bind_name("data");
-    let path = host
-        .executor
-        .bind_records_dir(PROJECT)
-        .join(format!("{name}.json"));
-    let mut record: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    assert_eq!(record["writing"], serde_json::json!({}));
-    record["writing"] = serde_json::json!({ "a": [digest(version)] });
-    fs::write(&path, record.to_string()).unwrap();
+/// Note that `content` was about to be moved to `path` as the file `as_file`
+/// is, as a process does before it moves it.
+fn intend(records: &Path, storage: &str, path: &str, as_file: &Path, content: &str) {
+    use std::io::Write;
+    let intent = serde_json::json!({
+        "path": path,
+        "inode": fs::symlink_metadata(as_file).unwrap().ino(),
+        "written": { "content": digest(content), "mode": 0o644 },
+    });
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(records.join(format!("{storage}.writing.jsonl")))
+        .unwrap();
+    writeln!(file, "{intent}").unwrap();
 }
 
-/// The record that makes that possible is saved before any file is written.
+fn intend_data(host: &Host, path: &str, as_file: &Path, content: &str) {
+    let name = ComposeExecutor::stable_bind_name("data");
+    let records = host.executor.bind_records_dir(PROJECT);
+    intend(&records, &name, path, as_file, content);
+}
+
+/// Move a new file into place, as Temps does.
+fn replace(file: &Path, content: &str) {
+    let temporary = file.with_extension("new");
+    fs::write(&temporary, content).unwrap();
+    fs::rename(temporary, file).unwrap();
+}
+
+/// What makes that possible is saved before any file is put in place.
 #[test]
-fn an_update_is_recorded_before_it_is_written() {
+fn a_file_is_noted_before_it_is_put_in_place() {
     let dir = tempfile::tempdir().unwrap();
-    let staged = Host::checkout(&[("data-0123/a", "v1")]);
+    let staged = Host::checkout(&[("data-0123/a", "v1"), ("data-0123/b", "v1")]);
     let binds = dir.path().join("binds");
     let records = dir.path().join("records");
     let seed = Seed {
-        written: "./data".to_string(),
-        storage: "data-0123".to_string(),
-        read_only: false,
         previous: None,
+        ..seed_from(&dir.path().join("data"), 0)
     };
-    fs::create_dir_all(&binds).unwrap();
-    fs::set_permissions(&binds, fs::Permissions::from_mode(0o500)).unwrap();
-    let result = apply_seed(
-        &binds,
-        &records,
-        staged.path(),
-        &seed,
-        &mut CaptureBudget::for_previous_copy(),
-    );
-    fs::set_permissions(&binds, fs::Permissions::from_mode(0o700)).unwrap();
+    let apply = || {
+        apply_seed(
+            &binds,
+            &records,
+            staged.path(),
+            &seed,
+            &mut CaptureBudget::for_previous_copy(),
+        )
+    };
+    let intents = records.join("data-0123.writing.jsonl");
+    fs::create_dir_all(&intents).unwrap();
+    assert!(apply().is_err());
+    assert!(!binds.join("data-0123/a").exists());
+
+    fs::remove_dir(&intents).unwrap();
+    apply().unwrap();
+    assert_eq!(read(binds.join("data-0123/a")), "v1");
+    // The record says it now.
+    assert!(!intents.exists());
+}
+
+/// Neither a file that was not reached nor one the application wrote is
+/// Temps' own, even with exactly the content that was being written.
+#[tokio::test]
+async fn an_interrupted_update_claims_nothing_it_did_not_write() {
+    let host = Host::new();
+    let compose = volumes(&["./data:/data"]);
+    let (model, _) = host
+        .deploy(&compose, &[("data/a", "v1"), ("data/b", "v1")])
+        .await;
+    let data = source(&model, 0);
+    for file in ["a", "b"] {
+        replace(&data.join(file), "v2");
+    }
+    // Deploying v2 was interrupted before it moved its "a" into place, and
+    // before it got to "b".
+    fs::write(data.join("prepared"), "v2").unwrap();
+    intend_data(&host, "a", &data.join("prepared"), "v2");
+
+    let (_, warnings) = host
+        .deploy(&compose, &[("data/a", "v3"), ("data/b", "v3")])
+        .await;
+
+    assert_eq!(read(data.join("a")), "v2");
+    assert_eq!(read(data.join("b")), "v2");
+    assert!(warnings[0].contains("a, b"), "{warnings:?}");
+}
+
+/// Half a line, from a process that died while writing it, says nothing.
+#[tokio::test]
+async fn a_torn_note_is_ignored() {
+    use std::io::Write;
+    let host = Host::new();
+    let compose = volumes(&["./data:/data"]);
+    let (model, _) = host.deploy(&compose, &[("data/a", "v1")]).await;
+    let file = source(&model, 0).join("a");
+    replace(&file, "v2");
+    intend_data(&host, "a", &file, "v2");
+    let name = ComposeExecutor::stable_bind_name("data");
+    let records = host.executor.bind_records_dir(PROJECT);
+    fs::OpenOptions::new()
+        .append(true)
+        .open(records.join(format!("{name}.writing.jsonl")))
+        .unwrap()
+        .write_all(b"{\"path\":\"a\",\"ino")
+        .unwrap();
+    host.deploy(&compose, &[("data/a", "v3")]).await;
+    assert_eq!(read(file), "v3");
+}
+
+/// A directory closed to Temps for one deployment does not make what an
+/// interrupted one wrote there the application's.
+#[tokio::test]
+async fn an_interrupted_update_is_remembered_while_it_cannot_be_completed() {
     if nix::unistd::Uid::effective().is_root() {
         return;
     }
-    assert!(result.is_err());
-    let record: serde_json::Value =
-        serde_json::from_slice(&fs::read(records.join("data-0123.json")).unwrap()).unwrap();
-    assert_eq!(record["files"], serde_json::json!({}));
-    assert_eq!(record["writing"]["a"].as_array().unwrap().len(), 1);
+    for mode in [0o500, 0o000] {
+        let host = Host::new();
+        let compose = volumes(&["./data:/data"]);
+        let (model, _) = host.deploy(&compose, &[("data/sub/a", "v1")]).await;
+        let sub = source(&model, 0).join("sub");
+        replace(&sub.join("a"), "v2");
+        intend_data(&host, "sub/a", &sub.join("a"), "v2");
+
+        fs::set_permissions(&sub, fs::Permissions::from_mode(mode)).unwrap();
+        let (_, warnings) = host.deploy(&compose, &[("data/sub/a", "v3")]).await;
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(read(sub.join("a")), "v2");
+        assert!(warnings[0].contains("not updated"), "{warnings:?}");
+
+        host.deploy(&compose, &[("data/sub/a", "v4")]).await;
+        assert_eq!(read(sub.join("a")), "v4", "{mode:o}");
+    }
+}
+
+/// The volume became read-only, and the deployment was interrupted after it
+/// stopped the containers that say where the data is.
+#[tokio::test]
+async fn data_still_to_be_copied_is_not_replaced_by_a_read_only_copy() {
+    let host = Host::new();
+    let (_old, old) = previous_checkout(&[("data/database", "rows"), ("data/seed", "v1")]);
+    let created = created_now();
+    let name = ComposeExecutor::stable_bind_name("data");
+    let records = host.executor.bind_records_dir(PROJECT);
+    let pending = seed_from(&old.join("data"), created).previous.unwrap();
+    write_pending(&records, &name, &pending).unwrap();
+    let compose = volumes(&["./data:/data:ro"]);
+
+    for version in ["v2", "v3"] {
+        let (model, _) = host.deploy(&compose, &[("data/seed", version)]).await;
+        assert_eq!(read(source(&model, 0).join("database")), "rows");
+        assert_eq!(read(source(&model, 0).join("seed")), version);
+        assert!(read_pending(&records, &name).unwrap().is_none());
+    }
+
+    // Nothing is left to copy.
+    let host = Host::new();
+    let records = host.executor.bind_records_dir(PROJECT);
+    write_pending(&records, &name, &pending).unwrap();
+    fs::remove_dir_all(&old).unwrap();
+    let (model, _) = host.deploy(&compose, &[("data/seed", "v2")]).await;
+    assert!(source(&model, 0).starts_with(host.data.path().join(COMPOSE_FILES_DIR)));
 }
 
 #[test]

@@ -46,6 +46,8 @@ pub(super) struct Entry {
     /// When the content or any attribute last changed. Unlike `modified`,
     /// nothing in a container can set it.
     pub changed: i64,
+    /// Identifies the file however it is named.
+    pub inode: u64,
 }
 
 impl From<FileStat> for Entry {
@@ -69,6 +71,7 @@ impl From<FileStat> for Entry {
             gid: stat.st_gid,
             modified: stat.st_mtime as i64,
             changed: stat.st_ctime as i64,
+            inode: stat.st_ino as u64,
         }
     }
 }

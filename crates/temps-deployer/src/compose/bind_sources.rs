@@ -299,14 +299,23 @@ impl ComposeExecutor {
                 .iter()
                 .filter(|mount| mount.is_volume(key, &services))
                 .collect();
+            // Left by an attempt that stopped the containers but did not finish
+            // copying their files.
+            let pending = if storage::is_unused(&binds, name)? {
+                storage::read_pending(&records, name)?.filter(PreviousSource::is_on_disk)
+            } else {
+                None
+            };
             if *disposition == Disposition::Generation
                 && !source.is_file_reference()
-                && mounts
-                    .iter()
-                    .any(|mount| mount.is_writable() && mount.still_on_disk().is_some())
+                && (pending.is_some()
+                    || mounts
+                        .iter()
+                        .any(|mount| mount.is_writable() && mount.still_on_disk().is_some()))
             {
                 // Mounted read-only from now on, but the running stack can
-                // still write to it, until it is stopped.
+                // still write to it, until it is stopped, or its data still
+                // has to be copied.
                 *disposition = Disposition::Seeded;
             }
             match (*disposition, &source.in_checkout) {
@@ -331,11 +340,7 @@ impl ComposeExecutor {
                 warnings.extend(mounts.iter().filter_map(|mount| mount.lost_warning()));
                 match mounts.iter().find_map(|mount| mount.still_on_disk()) {
                     Some(previous) => Some(previous.clone()),
-                    // An earlier attempt stopped the containers but did not
-                    // finish copying their files.
-                    None => {
-                        storage::read_pending(&records, name)?.filter(PreviousSource::is_on_disk)
-                    }
+                    None => pending,
                 }
             } else {
                 storage::clear_pending(&records, name)?;

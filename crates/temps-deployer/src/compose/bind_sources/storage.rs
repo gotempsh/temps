@@ -21,7 +21,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -59,11 +59,6 @@ pub(super) struct Record {
     /// reported, so only a later change to it is reported again.
     #[serde(default)]
     seen: BTreeMap<String, Written>,
-    /// Content Temps was about to write when this was saved, by path. Left
-    /// over from a process that died while writing: such a file is Temps' own
-    /// too, although `files` does not say so.
-    #[serde(default)]
-    writing: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl Record {
@@ -72,10 +67,98 @@ impl Record {
         self.files
             .get(path)
             .is_some_and(|written| written.content == content)
-            || self
-                .writing
-                .get(path)
-                .is_some_and(|contents| contents.contains(content))
+    }
+}
+
+/// A file or link Temps wrote under a temporary name and was about to move
+/// into place. The record is only saved once everything is written; until then
+/// these say what was, should the process die. The inode is what tells a file
+/// that was moved into place from one the application wrote there, whatever
+/// their content.
+#[derive(Debug, Serialize, Deserialize)]
+struct Intent {
+    path: String,
+    inode: u64,
+    written: Written,
+}
+
+/// The intents of one storage directory, one JSON object per line.
+struct Intents {
+    path: PathBuf,
+    file: fs::File,
+}
+
+impl Intents {
+    fn open(records: &Path, name: &str) -> io::Result<Self> {
+        let path = intents_path(records, name);
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)?;
+        Ok(Self { path, file })
+    }
+
+    fn add(&mut self, path: &str, inode: u64, written: &Written) -> io::Result<()> {
+        let intent = Intent {
+            path: path.to_string(),
+            inode,
+            written: written.clone(),
+        };
+        let mut line = serde_json::to_vec(&intent).map_err(io::Error::other)?;
+        line.push(b'\n');
+        self.file.write_all(&line)
+    }
+
+    /// Drop what the saved record says as well.
+    fn finish(self) -> io::Result<()> {
+        fs::remove_file(&self.path)
+    }
+}
+
+fn intents_path(records: &Path, name: &str) -> PathBuf {
+    records.join(format!("{name}.writing.jsonl"))
+}
+
+/// What an interrupted process was about to put in place. A line it did not
+/// finish says nothing.
+fn read_intents(records: &Path, name: &str) -> io::Result<Vec<Intent>> {
+    let file = match fs::File::open(intents_path(records, name)) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut intents = Vec::new();
+    for line in io::BufReader::new(file).split(b'\n') {
+        if let Ok(intent) = serde_json::from_slice(&line?) {
+            intents.push(intent);
+        }
+    }
+    Ok(intents)
+}
+
+impl Intent {
+    /// Whether the file was moved into place and still is there.
+    fn is_installed(&self, parent: &Dir, storage: &OsStr) -> io::Result<bool> {
+        let found = || -> io::Result<Option<Entry>> {
+            if self.path.is_empty() {
+                return parent.entry(storage);
+            }
+            let mut dir = parent.open_dir(storage)?;
+            let mut names = self.path.split('/').peekable();
+            while let Some(name) = names.next() {
+                if names.peek().is_none() {
+                    return dir.entry(OsStr::new(name));
+                }
+                dir = dir.open_dir(OsStr::new(name))?;
+            }
+            Ok(None)
+        };
+        match found() {
+            Ok(entry) => Ok(entry.is_some_and(|entry| entry.inode == self.inode)),
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => Err(error),
+            // Something else is there now.
+            Err(_) => Ok(false),
+        }
     }
 }
 
@@ -455,24 +538,33 @@ pub(super) fn apply_seed(
     };
     record.source = seed.written.clone();
     record.read_only = seed.read_only;
-    let interrupted = std::mem::take(&mut record.writing);
-    // Saved before anything is written, so a process that dies part way does
-    // not leave repository files looking like the application's.
-    record.writing = interrupted.clone();
-    for (path, written) in &files {
-        if record.files.get(path) != Some(written) {
-            record
-                .writing
-                .entry(path.clone())
-                .or_default()
-                .insert(written.content.clone());
+    let mut unresolved = Vec::new();
+    for intent in read_intents(records, &seed.storage).map_err(failed)? {
+        match intent.is_installed(&parent, &name) {
+            Ok(true) => {
+                record.files.insert(intent.path, intent.written);
+            }
+            Ok(false) => {}
+            // The application closed the directory to Temps, so whether it
+            // was written is for a later deployment to find out.
+            Err(_) => unresolved.push(intent),
         }
     }
     write_record(records, &seed.storage, &record)?;
+    match fs::remove_file(intents_path(records, &seed.storage)) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(failed(error)),
+        Ok(()) | Err(_) => {}
+    }
+    let mut intents = Intents::open(records, &seed.storage).map_err(failed)?;
+    for intent in &unresolved {
+        intents
+            .add(&intent.path, intent.inode, &intent.written)
+            .map_err(failed)?;
+    }
 
     let mut merge = Merge {
         record,
-        interrupted,
+        intents,
         files,
         kept: Vec::new(),
         denied: Vec::new(),
@@ -482,13 +574,14 @@ pub(super) fn apply_seed(
     } else {
         merge.source_file(&parent, &name, existing, &staged)
     };
-    if result.is_ok() {
-        merge.record.writing.clear();
-    }
+    let warnings = merge.warnings(seed, &storage);
     write_record(records, &seed.storage, &merge.record)?;
+    if unresolved.is_empty() {
+        merge.intents.finish().map_err(failed)?;
+    }
     result.map_err(failed)?;
     clear_pending(records, &seed.storage)?;
-    Ok(merge.warnings(seed, &storage))
+    Ok(warnings)
 }
 
 /// Create the storage with the previous stack's files in it. They are copied
@@ -541,8 +634,8 @@ fn list(paths: &[String], source: &str) -> String {
 
 struct Merge {
     record: Record,
-    /// Content an earlier process may have written before it died.
-    interrupted: BTreeMap<String, BTreeSet<String>>,
+    /// Where what is about to be put in place is noted first.
+    intents: Intents,
     /// The repository's files, by path relative to the source.
     files: BTreeMap<String, Written>,
     /// Files the repository changed but the application owns.
@@ -683,7 +776,7 @@ impl Merge {
         let baseline = recorded
             .clone()
             .or_else(|| self.record.seen.get(relative).cloned());
-        if baseline.as_ref() == Some(&new) && !self.interrupted.contains_key(relative) {
+        if baseline.as_ref() == Some(&new) {
             return Ok(());
         }
         let Some(entry) = dir.entry(name)? else {
@@ -698,7 +791,7 @@ impl Merge {
                 // out; a database from the repository would not match it.
                 None if dir.has_journal(name)? => self.kept.push(relative.to_string()),
                 None => {
-                    write_leaf(dir, name, staged, &new, None)?;
+                    self.write(dir, name, relative, staged, &new, None)?;
                     self.record.files.insert(relative.to_string(), new);
                 }
             }
@@ -717,10 +810,6 @@ impl Merge {
             recorded
                 .as_ref()
                 .is_some_and(|recorded| recorded.content == current)
-                || self
-                    .interrupted
-                    .get(relative)
-                    .is_some_and(|contents| contents.contains(current))
         });
         if current.as_deref() == Some(new.content.as_str()) {
             if !ours {
@@ -740,7 +829,7 @@ impl Merge {
             return Ok(());
         }
         if ours && !dir.has_journal(name)? {
-            write_leaf(dir, name, staged, &new, Some(&entry))?;
+            self.write(dir, name, relative, staged, &new, Some(&entry))?;
             self.record.files.insert(relative.to_string(), new);
             return Ok(());
         }
@@ -752,19 +841,35 @@ impl Merge {
         }
         Ok(())
     }
+
+    fn write(
+        &mut self,
+        dir: &Dir,
+        name: &OsStr,
+        relative: &str,
+        staged: &Path,
+        written: &Written,
+        replaced: Option<&Entry>,
+    ) -> io::Result<()> {
+        write_leaf(dir, name, staged, written, replaced, &mut |inode| {
+            self.intents.add(relative, inode, written)
+        })
+    }
 }
 
 /// Write a file or link under a temporary name and move it into place, so a
-/// container never sees half of it. A replaced file keeps its owner.
+/// container never sees half of it. `before_move` gets its inode first. A
+/// replaced file keeps its owner.
 fn write_leaf(
     dir: &Dir,
     name: &OsStr,
     staged: &Path,
     written: &Written,
     replaced: Option<&Entry>,
+    before_move: &mut dyn FnMut(u64) -> io::Result<()>,
 ) -> io::Result<()> {
     let temporary = OsString::from(format!(".temps-seed-{}", uuid::Uuid::new_v4().simple()));
-    let write = || -> io::Result<()> {
+    let mut write = || -> io::Result<()> {
         if written.content.starts_with("link:") {
             dir.create_link(fs::read_link(staged)?.as_os_str(), &temporary)?;
         } else {
@@ -780,6 +885,10 @@ fn write_leaf(
             file.set_permissions(fs::Permissions::from_mode(written.mode))?;
             file.sync_all()?;
         }
+        let Some(entry) = dir.entry(&temporary)? else {
+            return Err(io::Error::other("it was removed while it was written"));
+        };
+        before_move(entry.inode)?;
         dir.rename(&temporary, name)
     };
     let result = write();
