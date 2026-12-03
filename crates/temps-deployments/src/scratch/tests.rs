@@ -309,5 +309,8 @@ fn a_link_in_place_of_the_directory_is_not_followed() {
     std::os::unix::fs::symlink(outside.path(), &link).unwrap();
     let error = remove_tree(&link).unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::NotADirectory);
+    let error = remove_scratch_dir(data.path(), &link).unwrap_err();
+    assert!(matches!(error, ScratchError::Remove { .. }), "{error}");
     assert!(outside.path().join("keep").exists());
+    assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
 }

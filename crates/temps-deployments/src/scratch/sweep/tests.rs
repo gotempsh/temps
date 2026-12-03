@@ -1171,6 +1171,10 @@ async fn what_is_written_during_a_sweep_keeps_the_directory() {
         let report = sweeper.sweep().await.unwrap();
         assert_eq!(kept(&report, &legacy), KeptReason::Recent, "{what}");
         assert!(legacy.join("repository/blob").exists(), "{what}");
+        // It must be seen unchanged anew.
+        let report = sweeper.sweep().await.unwrap();
+        assert!(report.removed.is_empty(), "{what}: {report:?}");
+        assert!(legacy.join("repository/blob").exists(), "{what}");
 
         // A released lock is no reason to skip it.
         let host = Host::new();
