@@ -30,7 +30,7 @@ A volume is Temps' or the application's as a whole:
 | Is exactly what Temps last put there | Replaces all of it with the repository's version, also when that version has fewer files or is a rollback |
 | Differs in anything | Leaves all of it as it is, and the deployment log names it |
 
-Anything means any file, directory or link added, changed, renamed or deleted, its content, its permissions or its owner; anything that cannot be read or is not a file, directory or link; and a missing or unreadable record of what Temps put there. Content is compared, never times. A volume that a container still uses is left too. If the repository's version has not changed either, there is nothing to report.
+Anything means any file, directory or link (hard links too) added, changed, renamed or deleted, its content, its permissions or its owner; anything that cannot be read or is not a file, directory or link; and a missing or unreadable record of what Temps put there. Content is compared, never times. A volume that a container still uses is left too. If the repository's version has not changed either, there is nothing to report.
 
 Files of one volume are never mixed: a database and its journal (`app.db` and `app.db-wal`) always stay together.
 
@@ -48,19 +48,23 @@ To start a path again from the repository, stop the stack, move its directory un
 
 A path that has storage keeps it: its containers mount the same files, read-only if the Compose file says so. Untouched storage goes on following the repository; storage the application wrote to stays as it is.
 
+### When a path changes
+
+Storage belongs to the path as it is written in the Compose file, relative to that file. Renaming the path, or moving the Compose file to another directory, starts with new storage; the previous one stays in `binds/`. Copy its files while the stack is stopped.
+
 ### Paths inside each other
 
 Different paths have separate storage, even when one is inside the other. With `./public:/public` in one service and `./public/uploads:/uploads` in another, what one writes does not appear in the other; the deployment log warns about it. Mount the same path in both to share files.
 
 ### If a deployment is interrupted
 
-A volume is replaced by renaming the new content into place after the old content was renamed aside, inside `binds/.temps-swap/`. The next deployment completes or undoes whatever was left half done before anything starts. In the unlikely case that something wrote to the old content meanwhile, it is kept there as `*.kept-*` and the deployment log shows its path. Temps never deletes those.
+A volume is replaced by renaming the new content into place after the old content was renamed aside, inside `binds/.temps-swap/`. The next deployment completes or undoes whatever was left half done before anything starts. The old content stays there as `*.old` until the next deployment, which reads it again and removes it only if it is still exactly what Temps once put there. In the unlikely case that something wrote to it meanwhile, it is kept as `*.kept-*` and the deployment log shows its path. Temps never deletes those.
 
 ## Limits and cleanup
 
 - One deployment copies at most 1 GiB and 200,000 files out of the repository. A deployment that needs more, or more disk space than is free, is refused before the running stack is stopped.
 - A read-only copy is removed once another deployment of the project is running and no container, running or stopped, mounts it.
-- Content that Temps replaced is removed after it was read again and found to be exactly what Temps once put there.
+- Content that Temps replaced takes disk space until the next deployment, as above.
 - Nothing else is removed: not by a deployment, a rollback, a failed deployment, removing a service or an upgrade.
 - Deleting an environment or a project removes its containers. Its Compose storage (`<data dir>/compose/<project>/`) stays on the machine, as before; remove it by hand when nothing in it is needed.
 
@@ -84,6 +88,7 @@ Then deploy again, without starting the containers in between. What you copied i
 
 - This also happens to files that were never changed, because Temps does not guess which ones were.
 - If the files appear only after the deployment was prepared, the stack is stopped, checked and started again, and the deployment is refused in the same way.
+- If the files of one volume are in more than one checkout directory, combine them in one and move the others away first. The message has the commands.
 - A symbolic link on the path, or something that cannot be read, is refused too. Temps proposes no copy through a link: look at what is there first.
 - A named volume created with a `device` in a checkout keeps that directory in Docker. The message has the commands to copy the files and remove the volume, which does not delete the directory.
 - Files of a path that is no longer mounted stay where they are; the deployment log says where.

@@ -17,10 +17,12 @@
 //! | 2 | record says what is there, and what comes next | it is removed |
 //! | 3 | `<name>` renamed to `.temps-swap/<name>.old` | `.old` is renamed back |
 //! | 4 | `.new-*` renamed to `<name>` | the rest is completed |
-//! | 5 | record says what is there | the rest is completed |
-//! | 6 | `.old` read again, renamed to `<name>.trash-*` | it is removed |
+//! | 5 | record says what is there | nothing is left to do |
+//! | 6 | in the next deployment, `.old` read again and renamed to `<name>.trash-*` | it is removed |
 //!
-//! What is removed is only ever what no container could reach (`.new-*`), or
+//! The old content waits for the next deployment so that nothing that had it
+//! open, or was started while it was moved, loses a write: content that is not
+//! what Temps put there by then is kept for good. What is removed is only ever what no container could reach (`.new-*`), or
 //! what was read and found to be Temps' own immediately before being given the
 //! name that marks it (`.trash-*`). [`Volumes::recover`] does what the last
 //! column says, before anything else looks at the storage.
@@ -112,7 +114,9 @@ impl Volumes {
         let path = self.path(name);
         let empty = || -> io::Result<bool> {
             match fs::symlink_metadata(&path) {
-                Ok(metadata) if metadata.is_dir() => Ok(fs::read_dir(&path)?.next().is_none()),
+                Ok(metadata) if metadata.is_dir() => {
+                    Ok(fs::read_dir(&path)?.next().transpose()?.is_none())
+                }
                 Ok(_) => Ok(false),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
                 Err(error) => Err(error),
@@ -137,7 +141,8 @@ impl Volumes {
             .map_err(|(_, error)| storage_error(&path, format!("cannot lock it: {error}")))
     }
 
-    /// Finish or undo replacements that were interrupted. Returns what to tell
+    /// Finish or undo replacements that were interrupted, and remove what the
+    /// last ones moved aside. Returns what to tell
     /// the operator.
     pub fn recover(&self) -> Result<Vec<String>, ComposeError> {
         let swap = self.binds.join(SWAP_DIR);
@@ -166,15 +171,24 @@ impl Volumes {
         Ok(warnings)
     }
 
-    /// A replacement was interrupted after the volume was moved aside.
+    /// A volume was moved aside, by a replacement that may not be complete.
     fn recover_old(&self, name: &str) -> Result<Option<String>, ComposeError> {
         let (path, old) = (self.path(name), self.swap(name, "old"));
+        let record = self.read_record(name);
+        if let Ok(Some(Record {
+            next: None,
+            replaced: Some(replaced),
+            ..
+        })) = &record
+        {
+            return self.discard_old(name, replaced);
+        }
         if !self.exists(name)? {
             // The new content never came: what was there comes back.
             rename(&old, &path)?;
             return Ok(None);
         }
-        match self.read_record(name) {
+        match record {
             Ok(Some(Record {
                 placed,
                 next: Some(next),
@@ -189,11 +203,6 @@ impl Volumes {
                 )?;
                 return self.discard_old(name, &placed);
             }
-            Ok(Some(Record {
-                next: None,
-                replaced: Some(replaced),
-                ..
-            })) => return self.discard_old(name, &replaced),
             Ok(_) => {}
             Err(error) => warn!(volume = %name, %error, "The record of a volume is not readable"),
         }
@@ -293,7 +302,7 @@ impl Volumes {
             return untouched(reason);
         }
         match self.swap_in(name, staged, &record.placed)? {
-            Ok(warning) => Ok(warning),
+            Ok(()) => Ok(None),
             Err(Untouched(reason)) => untouched(&reason),
         }
     }
@@ -306,7 +315,7 @@ impl Volumes {
         name: &str,
         staged: &Path,
         current: &Fingerprint,
-    ) -> Result<Result<Option<String>, Untouched>, ComposeError> {
+    ) -> Result<Result<(), Untouched>, ComposeError> {
         let (path, old) = (self.path(name), self.swap(name, "old"));
         let prepared = self.stage(name, staged).and_then(|new| {
             let next = fingerprint::read(&new, Limit::NONE, Sync::Yes)
@@ -356,10 +365,10 @@ impl Volumes {
             // With the previous content still aside, the next deployment
             // recognises what is there and completes this.
             warn!(volume = %name, %error, "Could not complete the record of a volume");
-            return Ok(Ok(None));
+            return Ok(Ok(()));
         }
         crash_point(&self.binds, Step::RecordedNew)?;
-        self.discard_old(name, current).map(Ok)
+        Ok(Ok(()))
     }
 
     /// Remove the content a volume had before it was replaced, if it still is
@@ -385,7 +394,8 @@ impl Volumes {
         let kept = self.swap(name, &format!("kept-{}", uuid::Uuid::new_v4().simple()));
         rename(&self.swap(name, "old"), &kept)?;
         Ok(format!(
-            "files volume '{name}' held before an interrupted deployment were kept in {}",
+            "the files volume '{name}' held before it was replaced are no longer what Temps put \
+             there, and were kept in {}",
             kept.display()
         ))
     }

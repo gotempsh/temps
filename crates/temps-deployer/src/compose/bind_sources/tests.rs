@@ -4,8 +4,8 @@
 //! Tests for [`super`] that need no Docker daemon.
 
 use super::capture::{
-    check_free_space, copy_checkout_content, measure_checkout_content, require_free_space,
-    CaptureBudget,
+    check_free_space, copy_checkout_content, measure_checkout_content, on_one_filesystem,
+    require_free_space, CaptureBudget,
 };
 use super::fingerprint::{self, Limit, Sync};
 use super::previous::is_checkout_path;
@@ -279,7 +279,15 @@ fn snapshot(path: &Path) -> Vec<String> {
     lines
 }
 
+/// What is in the swap directory besides what the last replacement of a volume
+/// moved aside, which stays until the next deployment.
 fn swap_entries(host: &Host) -> Vec<String> {
+    let mut entries = all_swap_entries(host);
+    entries.retain(|name| !name.ends_with(".old"));
+    entries
+}
+
+fn all_swap_entries(host: &Host) -> Vec<String> {
     fs::read_dir(host.binds().join(".temps-swap"))
         .map(|entries| {
             entries
@@ -361,6 +369,10 @@ type Change = (&'static str, fn(&Path));
 const CHANGES: &[Change] = &[
     ("adds a file", |data| {
         fs::write(data.join("database"), "rows").unwrap()
+    }),
+    ("links a file", |data| {
+        let elsewhere = data.parent().unwrap().join("elsewhere");
+        fs::hard_link(data.join("a"), elsewhere).unwrap()
     }),
     ("adds an empty directory", |data| {
         fs::create_dir(data.join("new")).unwrap()
@@ -706,9 +718,12 @@ async fn what_is_written_while_a_volume_is_replaced_is_kept() {
             Ok(open.write_all(b" rows")?)
         });
 
-        let (_, warnings) = host.deploy(&compose, &[("data/a", "v2")]).await;
-
+        host.deploy(&compose, &[("data/a", "v2")]).await;
         assert_eq!(read(data.join("a")), "v2");
+
+        let (_, warnings) = host.deploy(&compose, &[("data/a", "v3")]).await;
+
+        assert_eq!(read(data.join("a")), "v3");
         let kept = swap_entries(&host);
         assert_eq!(kept.len(), 1, "{kept:?}");
         let kept = host.binds().join(".temps-swap").join(&kept[0]);
@@ -718,7 +733,7 @@ async fn what_is_written_while_a_volume_is_replaced_is_kept() {
             "{warnings:?}"
         );
         // For good.
-        host.deploy(&compose, &[("data/a", "v3")]).await;
+        host.deploy(&compose, &[("data/a", "v4")]).await;
         assert_eq!(read(kept.join("a")), "v1 rows");
     }
 }
@@ -734,6 +749,10 @@ const STEPS: [Step; 6] = [
 
 async fn crash_during(host: &Host, compose: &str, files: &[(&str, &str)], step: Step) {
     let checkout = Host::checkout(files);
+    if step == Step::Discarding {
+        // The next deployment does that.
+        host.start(compose, checkout.path()).await.unwrap();
+    }
     crash::at(&host.binds(), step);
     let error = host.start(compose, checkout.path()).await.unwrap_err();
     assert!(error.to_string().contains("injected crash"), "{error}");
@@ -768,6 +787,49 @@ async fn a_replacement_interrupted_at_any_step_is_completed_or_undone() {
             assert_eq!(swap_entries(&host), Vec::<String>::new(), "{step:?}");
         }
     }
+}
+
+/// The content a replacement moved aside is looked at once more, long after
+/// anything could still have it open.
+#[tokio::test]
+async fn replaced_content_waits_for_the_next_deployment() {
+    let host = Host::new();
+    let compose = volumes(&["./data:/data", "./file:/file"]);
+    let at = |version: &'static str| [("data/a", version), ("file", version)];
+    let (model, _) = host.deploy(&compose, &at("v1")).await;
+    let (data, file) = (source(&model, 0), source(&model, 1));
+    let aside = |path: &Path| {
+        let name = path.file_name().unwrap().to_str().unwrap();
+        host.binds().join(".temps-swap").join(format!("{name}.old"))
+    };
+    assert_eq!(all_swap_entries(&host), Vec::<String>::new());
+
+    // Only ever one, of the version before.
+    for (version, before) in [("v2", "v1"), ("v3", "v2")] {
+        host.deploy(&compose, &at(version)).await;
+        assert_eq!(all_swap_entries(&host).len(), 2);
+        assert_eq!(read(aside(&data).join("a")), before);
+        assert_eq!(read(aside(&file)), before);
+    }
+
+    // Moving a volume away to start again from the repository does not bring
+    // it back.
+    let away = host.binds().join("moved-away");
+    fs::rename(&data, &away).unwrap();
+    fs::write(aside(&file), "rows").unwrap();
+    let (_, warnings) = host.deploy(&compose, &at("v4")).await;
+    assert_eq!(read(data.join("a")), "v4");
+    assert_eq!(read(away.join("a")), "v3");
+    assert!(!aside(&data).exists());
+
+    // And what was written late is kept.
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    let kept = swap_entries(&host);
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert_eq!(
+        read(host.binds().join(".temps-swap").join(&kept[0])),
+        "rows"
+    );
 }
 
 /// What the stack that runs after an interrupted deployment writes is kept.
@@ -1550,6 +1612,106 @@ fn files_nobody_needs_can_be_moved_away_instead() {
     assert_eq!(refused(&places, &volumes), None);
     let kept = fs::read_dir(&old).unwrap().count();
     assert_eq!(kept, 2);
+}
+
+/// A second copy would end up inside the first, so none is proposed until one
+/// place is left.
+#[test]
+fn a_volume_in_several_places_is_not_combined() {
+    let dir = tempfile::tempdir().unwrap();
+    let volumes = Volumes::new(dir.path().join("binds"), dir.path().join("records"));
+    fs::create_dir(dir.path().join("binds")).unwrap();
+    let (_old, old) = previous_checkout(&[("web/a", "web"), ("worker/a", "worker")]);
+    let places = [
+        old_place("data", &old.join("web")),
+        old_place("data", &old.join("worker")),
+    ];
+
+    let refusal = refused(&places, &volumes).unwrap();
+    assert!(refusal.contains("in 2 places"), "{refusal}");
+    let printed = commands(&refusal);
+    assert!(
+        !printed.iter().any(|command| command.contains("cp -a")),
+        "{refusal}"
+    );
+    let away = printed
+        .iter()
+        .find(|command| command.starts_with("mv -- ") && command.contains("/worker'"))
+        .unwrap();
+    run(away);
+
+    let refusal = refused(&places, &volumes).unwrap();
+    let copy = commands(&refusal)
+        .into_iter()
+        .find(|command| command.starts_with("cp -a"))
+        .unwrap();
+    run(&copy);
+    assert_eq!(refused(&places, &volumes), None);
+    assert_eq!(
+        read(
+            volumes
+                .path(&ComposeExecutor::stable_bind_name("data"))
+                .join("a")
+        ),
+        "web"
+    );
+}
+
+/// A refusal has to fit into an answer of the worker.
+#[test]
+fn a_refusal_for_many_volumes_says_the_rest_next_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let volumes = Volumes::new(dir.path().join("binds"), dir.path().join("records"));
+    let (_old, old) = previous_checkout(&[]);
+    let places: Vec<_> = (0..500)
+        .map(|index| {
+            let name = format!("{index}-{}", "x".repeat(100));
+            fs::create_dir_all(old.join(&name)).unwrap();
+            fs::write(old.join(&name).join("a"), "x").unwrap();
+            old_place(&name, &old.join(&name))
+        })
+        .collect();
+
+    let refusal = refused(&places, &volumes).unwrap();
+
+    assert!(refusal.len() < 128 * 1024, "{}", refusal.len());
+    assert!(refusal.contains("more volumes"), "{refusal}");
+}
+
+/// The source of an image mount is not a path.
+#[tokio::test]
+async fn image_mounts_are_left_alone() {
+    let host = Host::new();
+    let compose = "services:\n  app:\n    image: alpine\n    volumes:\n      - type: image\n        source: example/assets:1\n        target: /assets\n";
+    let (model, warnings) = host.deploy(compose, &[("README", "x")]).await;
+    let entry = &model["services"]["app"]["volumes"][0];
+    assert_eq!(entry["source"].as_str(), Some("example/assets:1"));
+    assert_eq!(warnings, Vec::<String>::new());
+
+    let request =
+        crate::compose::test_support::secrets_test_request(PROJECT, compose, HashMap::new());
+    let dir = host.executor.project_dir(PROJECT);
+    host.executor
+        .write_compose_files(&dir, &request, "deployment-inline")
+        .await
+        .unwrap();
+    let written = read(dir.join("docker-compose.yml"));
+    assert!(written.contains("example/assets:1"), "{written}");
+    assert!(
+        !written.contains(&host.binds().display().to_string()),
+        "{written}"
+    );
+}
+
+#[test]
+fn copies_on_one_filesystem_need_their_space_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("not/there/yet");
+    assert!(on_one_filesystem(&missing, dir.path()));
+    let other = Path::new("/dev/shm");
+    if other.exists() {
+        assert!(!on_one_filesystem(&missing, other));
+    }
 }
 
 /// A stack that mounted `.` mounted the checkout itself.

@@ -131,6 +131,10 @@ impl Reader {
                 }
                 Ok(())
             }
+            Kind::File if entry.links != 1 => {
+                // Temps never makes one, and replacing it would part them.
+                Err(io::Error::other("it is a hard link"))
+            }
             Kind::File => {
                 self.header(b'f', relative, &entry);
                 self.file(dir, name, &entry)

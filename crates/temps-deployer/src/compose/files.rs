@@ -673,7 +673,8 @@ impl ComposeExecutor {
                 let Some(source) = Self::volume_source(entry) else {
                     continue;
                 };
-                if (Self::is_named_volume_ref(&source) && !Self::is_explicit_bind_mount(entry))
+                if super::bind_sources::is_image_mount(entry)
+                    || (Self::is_named_volume_ref(&source) && !Self::is_explicit_bind_mount(entry))
                     || Self::is_dangerous_host_path(&source)
                 {
                     continue;

@@ -644,7 +644,8 @@ async fn a_deployment_killed_while_it_replaces_a_volume_loses_nothing() {
         crash::at(&binds, step);
         let error = stack.try_deploy(&compose, &files("v2")).await.unwrap_err();
         assert!(error.to_string().contains("injected crash"), "{error}");
-        assert!(stack.containers("app").is_empty());
+        // Except that what was moved aside goes first of all.
+        assert_eq!(stack.containers("app").is_empty(), step != Step::Discarding);
         assert_eq!(
             std::fs::read_to_string(stack.storage("data").join("database")).unwrap(),
             "rows\n"
@@ -659,13 +660,13 @@ async fn a_deployment_killed_while_it_replaces_a_volume_loses_nothing() {
             );
             assert_eq!(warnings.len(), usize::from(version == "v3"), "{warnings:?}");
         }
-        assert_eq!(
-            std::fs::read_dir(binds.join(".temps-swap"))
-                .unwrap()
-                .count(),
-            0,
-            "{step:?}"
-        );
+        // What `settings` was before, until the next deployment.
+        let aside: Vec<_> = std::fs::read_dir(binds.join(".temps-swap"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(aside.len(), 1, "{step:?}: {aside:?}");
+        assert!(aside[0].ends_with(".old"), "{step:?}: {aside:?}");
     }
 }
 
@@ -1031,6 +1032,62 @@ async fn data_written_after_preparation_refuses_and_the_stack_runs_again() {
         stack.try_deploy(&next, &files).await.unwrap();
         assert_eq!(stack.exec("app", "cat /data/database"), "rows");
     }
+}
+
+/// Another service can write there through what is above it.
+#[tokio::test]
+async fn a_service_that_mounts_the_directory_above_is_stopped_too() {
+    let Some(stack) = Stack::new("overlap").await else {
+        return;
+    };
+    let scratch = tempfile::tempdir().unwrap();
+    let old = scratch
+        .path()
+        .join("deployment-scratch/deployment-1/repository");
+    let compose = format!(
+        "services:\n  app:\n{}  other:\n{}",
+        definition("    volumes:\n      - ./data/db:/db\n"),
+        definition("    volumes:\n      - ./data:/data\n")
+    );
+    let next = service("    volumes:\n      - ./data/db:/db\n");
+    write_files(&old, &[("docker-compose.yml", &compose)]);
+    std::fs::create_dir_all(old.join("data/db")).unwrap();
+    stack.start_from_checkout(&old);
+    let containers = [stack.containers("app"), stack.containers("other")].concat();
+    let started = || -> Vec<String> {
+        containers
+            .iter()
+            .map(|container| {
+                let output = std::process::Command::new("docker")
+                    .args(["inspect", "--format", "{{.State.StartedAt}}", container])
+                    .output()
+                    .unwrap();
+                String::from_utf8(output.stdout).unwrap()
+            })
+            .collect()
+    };
+    let before = started();
+
+    let candidate = stack
+        .prepare(&next, &[("data/db/seed", "v2")])
+        .await
+        .unwrap();
+    stack.exec("other", "echo rows > /data/db/database");
+    let error = refusal(stack.stop_for(&candidate).await);
+
+    for container in &containers {
+        assert!(running(container));
+    }
+    // Both were stopped before it was decided.
+    assert!(started().iter().zip(&before).all(|(now, then)| now != then));
+    let stop = error
+        .lines()
+        .find(|line| line.contains("docker stop"))
+        .unwrap();
+    assert!(
+        stop.contains("-app-1") && stop.contains("-other-1"),
+        "{stop}"
+    );
 }
 
 /// Nothing was written: the deployment goes on, and its volumes follow the

@@ -305,19 +305,17 @@ impl ComposeExecutor {
             old_places,
             ..SeedPlan::default()
         };
-        let mut captures: Vec<(PathBuf, PathBuf, String, u64)> = Vec::new();
+        let mut captures: Vec<(PathBuf, PathBuf, String, Disposition)> = Vec::new();
         for (_, source, name, disposition) in &placed {
-            // Content for storage may have to be copied once more, when it is
-            // not on the same filesystem.
-            let (to, copies) = match disposition {
-                Disposition::Generation => ("files", 1),
+            let to = match disposition {
+                Disposition::Generation => "files",
                 Disposition::Storage => {
                     plan.seeds.push(Seed {
                         written: source.written.clone(),
                         storage: name.clone(),
                         staged: source.in_checkout.is_some(),
                     });
-                    (SEEDS_DIR, 2)
+                    SEEDS_DIR
                 }
             };
             if let Some(in_checkout) = &source.in_checkout {
@@ -325,26 +323,34 @@ impl ComposeExecutor {
                     in_checkout.clone(),
                     generation_dir.join(to).join(name),
                     source.describe(),
-                    copies,
+                    *disposition,
                 ));
             }
         }
 
         self.create_private_generation_dir(&request.project_name, &generation_dir)
             .await?;
-        let space_for = binds.clone();
+        let storage = binds.clone();
+        let generation = generation_dir.clone();
         let capture_root = canonical_root.clone();
         let staged = blocking(&generation_dir, move || {
             // Everything is measured before anything is copied, while the
             // previous stack still runs and could run out of space with it.
             let mut budget = CaptureBudget::for_checkout();
-            let mut needed: u64 = 0;
-            for (from, _, label, copies) in &captures {
+            let (mut all, mut for_storage) = (0_u64, 0_u64);
+            for (from, _, label, disposition) in &captures {
                 let bytes =
                     capture::measure_checkout_content(&capture_root, from, label, &mut budget)?;
-                needed = needed.saturating_add(bytes.saturating_mul(*copies));
+                all = all.saturating_add(bytes);
+                if *disposition == Disposition::Storage {
+                    for_storage = for_storage.saturating_add(bytes);
+                }
             }
-            capture::require_free_space(&space_for, needed)?;
+            capture::require_free_space(&generation, all)?;
+            // Where it is not only renamed from there.
+            if !capture::on_one_filesystem(&generation, &storage) {
+                capture::require_free_space(&storage, for_storage)?;
+            }
             let mut budget = CaptureBudget::for_checkout();
             for (from, to, label, _) in &captures {
                 capture::copy_checkout_content(&capture_root, from, to, label, &mut budget)?;
@@ -824,6 +830,11 @@ struct ServiceVolume {
     read_only: bool,
 }
 
+/// Whether the source of a service volume is an image, not a path.
+pub(super) fn is_image_mount(entry: &YamlValue) -> bool {
+    entry.get("type").and_then(YamlValue::as_str) == Some("image")
+}
+
 fn service_volumes(root: &YamlValue) -> Vec<ServiceVolume> {
     let mut volumes = Vec::new();
     let Some(services) = root.get("services").and_then(YamlValue::as_mapping) else {
@@ -837,8 +848,9 @@ fn service_volumes(root: &YamlValue) -> Vec<ServiceVolume> {
             let Some(source) = ComposeExecutor::volume_source(entry) else {
                 continue;
             };
-            if ComposeExecutor::is_named_volume_ref(&source)
-                && !ComposeExecutor::is_explicit_bind_mount(entry)
+            if is_image_mount(entry)
+                || (ComposeExecutor::is_named_volume_ref(&source)
+                    && !ComposeExecutor::is_explicit_bind_mount(entry))
             {
                 continue;
             }

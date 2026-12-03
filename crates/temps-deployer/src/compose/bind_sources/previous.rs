@@ -34,6 +34,10 @@ pub(super) const CONTAINER_LIST_TIMEOUT: Duration = Duration::from_secs(30);
 /// down` does.
 const STOP_TIMEOUT_SECONDS: i32 = 30;
 
+/// How much is said about volumes before only their number is. The rest is
+/// said once these are copied.
+const MAX_DESCRIBED: usize = 64 * 1024;
+
 /// A mount of the running stack whose source is in a checkout.
 #[derive(Debug, Clone)]
 pub(super) struct PreviousMount {
@@ -263,6 +267,10 @@ fn copy_command(from: &Path, to: &Path) -> String {
     )
 }
 
+fn overlap(one: &Path, other: &Path) -> bool {
+    one.starts_with(other) || other.starts_with(one)
+}
+
 fn names(containers: &BTreeSet<String>) -> String {
     containers
         .iter()
@@ -284,7 +292,6 @@ impl OldPlace {
 
     fn describe(&self, found: &Found, volumes: &Volumes) -> String {
         let storage = volumes.path(&self.storage);
-        let from = quoted(&self.path);
         let mut text = format!("Volume '{}' is in {}. ", self.written, self.path.display());
         match found {
             Found::Unusual(reason) => text.push_str(&format!(
@@ -306,11 +313,39 @@ impl OldPlace {
         }
         text.push_str(&format!(
             "\n\nIf nothing in it is needed, move it away instead, and the volume starts from the \
-             repository:\n\n  mv -- {from} {}",
-            quoted(&fresh(&self.path, "unused"))
+             repository:\n\n  {}",
+            self.move_away_command()
         ));
         text
     }
+
+    fn move_away_command(&self) -> String {
+        format!(
+            "mv -- {} {}",
+            quoted(&self.path),
+            quoted(&fresh(&self.path, "unused"))
+        )
+    }
+}
+
+/// Several places for one volume: a second copy would not become part of the
+/// first, so which one it is has to be said first.
+fn describe_several(places: &[&OldPlace], volumes: &Volumes) -> String {
+    let mut text = String::new();
+    for place in places {
+        if text.is_empty() {
+            text = format!(
+                "Volume '{}' is in {} places, and Temps does not combine them. Copy what the \
+                 application needs from them into one of them, and move the others away. The next \
+                 refusal then has the command that copies the one that is left to {}:\n",
+                place.written,
+                places.len(),
+                volumes.path(&place.storage).display()
+            );
+        }
+        text.push_str(&format!("\n  {}", place.move_away_command()));
+    }
+    text
 }
 
 /// Refuse when any place holds files a deployment would start without.
@@ -320,16 +355,42 @@ pub(super) fn refuse_old_places(
     volumes: &Volumes,
     stack: &StackState,
 ) -> Result<(), ComposeError> {
-    let mut described = Vec::new();
-    let mut containers = BTreeSet::new();
+    let mut conflicts: BTreeMap<&str, Vec<(&OldPlace, Found)>> = BTreeMap::new();
     for place in places {
         if let Some(found) = place.conflict(volumes)? {
-            described.push(place.describe(&found, volumes));
-            containers.extend(place.containers.iter().cloned());
+            conflicts
+                .entry(&place.storage)
+                .or_default()
+                .push((place, found));
         }
     }
-    if described.is_empty() {
+    if conflicts.is_empty() {
         return Ok(());
+    }
+    let mut described = String::new();
+    let mut containers = BTreeSet::new();
+    let mut left_out = 0;
+    for found in conflicts.values() {
+        containers.extend(found.iter().flat_map(|(place, _)| place.containers.clone()));
+        if described.len() > MAX_DESCRIBED {
+            left_out += 1;
+            continue;
+        }
+        if !described.is_empty() {
+            described.push_str("\n\n");
+        }
+        match found.as_slice() {
+            [(place, found)] => described.push_str(&place.describe(found, volumes)),
+            several => {
+                let places: Vec<_> = several.iter().map(|(place, _)| *place).collect();
+                described.push_str(&describe_several(&places, volumes));
+            }
+        }
+    }
+    if left_out > 0 {
+        described.push_str(&format!(
+            "\n\nThis is also needed for {left_out} more volumes, which the next refusal names"
+        ));
     }
     let state = match stack {
         StackState::Running => "The running stack was left as it is".to_string(),
@@ -351,7 +412,7 @@ pub(super) fn refuse_old_places(
              containers in between. Temps keeps what is copied as it is and does not put repository \
              content into it; the originals stay where they are",
             names(&containers),
-            described.join("\n\n")
+            described
         ),
     })
 }
@@ -545,6 +606,15 @@ impl ComposeExecutor {
                 ));
             }
         }
+        // Whoever mounts what is above or below it writes there, too.
+        for place in places.values_mut() {
+            place.containers.extend(
+                mounts
+                    .iter()
+                    .filter(|mount| mount.writable && overlap(&mount.path, &place.path))
+                    .map(|mount| mount.container.clone()),
+            );
+        }
         Ok((
             places.into_values().collect(),
             warnings.into_iter().collect(),
@@ -568,7 +638,7 @@ impl ComposeExecutor {
         for mount in self.previous_checkout_mounts(project_name).await? {
             let writes = mount.running
                 && mount.writable
-                && places.iter().any(|place| place.path == mount.path);
+                && places.iter().any(|place| overlap(&place.path, &mount.path));
             if writes && !writers.contains(&mount.container) {
                 writers.push(mount.container);
             }
@@ -698,7 +768,8 @@ impl ComposeExecutor {
                  {}\n\nThen deploy again",
                 device.display(),
                 location.display(),
-                commands.join("\n  ")
+                // Nothing is removed unless everything before it worked.
+                commands.join(" && ")
             ),
         })
     }

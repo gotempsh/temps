@@ -42,6 +42,8 @@ pub(super) struct Entry {
     pub gid: u32,
     /// The filesystem it is on.
     pub device: u64,
+    /// How many names it has.
+    pub links: u64,
 }
 
 impl From<FileStat> for Entry {
@@ -64,6 +66,7 @@ impl From<FileStat> for Entry {
             uid: stat.st_uid,
             gid: stat.st_gid,
             device: stat.st_dev as u64,
+            links: stat.st_nlink as u64,
         }
     }
 }

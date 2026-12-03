@@ -201,18 +201,26 @@ fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
     fs::set_permissions(path, fs::Permissions::from_mode(mode & 0o777))
 }
 
+fn existing_ancestor(path: &Path) -> Option<&Path> {
+    path.ancestors().find(|path| path.exists())
+}
+
+/// Whether what is put at both paths ends up on one filesystem. When that
+/// cannot be told, it is not assumed.
+pub(super) fn on_one_filesystem(one: &Path, other: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let device = |path| Some(existing_ancestor(path)?.metadata().ok()?.dev());
+    device(one).is_some_and(|one| device(other) == Some(one))
+}
+
 /// Refuse to start a copy the filesystem cannot hold.
 pub(super) fn require_free_space(path: &Path, bytes: u64) -> Result<(), ComposeError> {
     if bytes == 0 {
         return Ok(());
     }
-    let mut existing = path;
-    while !existing.exists() {
-        match existing.parent() {
-            Some(parent) => existing = parent,
-            None => return Ok(()),
-        }
-    }
+    let Some(existing) = existing_ancestor(path) else {
+        return Ok(());
+    };
     let stats = nix::sys::statvfs::statvfs(existing)
         .map_err(|error| storage_error(existing, format!("cannot read free space: {error}")))?;
     #[allow(
