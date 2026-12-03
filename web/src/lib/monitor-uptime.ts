@@ -46,9 +46,9 @@ export function formatUptime(percentage: number | null | undefined): string {
 const UNKNOWN_NOTE_MIN_SECONDS = 60
 
 /**
- * The caveat shown under the uptime figure when part of the range has no
- * check data, e.g. "No checks for 3h (12.5% of the range)". `null` when the
- * whole range was monitored.
+ * The caveat shown under the uptime figure when, in part of the range, no
+ * check found the application up or down, e.g. "Not verified for 3h (12.5% of
+ * the range)". `null` when the whole range was monitored.
  */
 export function unknownTimeNote(status: {
   monitored_seconds?: number | null
@@ -60,7 +60,7 @@ export function unknownTimeNote(status: {
   const share = total > 0 ? (unknown / total) * 100 : 100
   const shareText =
     share >= 99.95 ? 'the whole range' : `${share.toFixed(1)}% of the range`
-  return `No checks for ${formatDurationShort(unknown)} (${shareText})`
+  return `Not verified for ${formatDurationShort(unknown)} (${shareText})`
 }
 
 /** What a single check found: a bucket mixes these in proportion. */
@@ -106,11 +106,11 @@ export function bucketParts(bucket: {
 
 /**
  * "5 successful, 36 degraded of 41 checks"; "41 checks, all degraded" when
- * they agree; "No checks" for a bucket nothing checked.
+ * they agree; "Not verified" for a bucket nothing verified.
  */
 export function bucketSummary(parts: readonly BucketPart[]): string {
   const total = parts.reduce((sum, part) => sum + part.count, 0)
-  if (total === 0) return 'No checks'
+  if (total === 0) return 'Not verified'
   const noun = total === 1 ? 'check' : 'checks'
   if (parts.length === 1) {
     const found = CHECK_LABEL[parts[0].tone].toLowerCase()

@@ -12,6 +12,7 @@ import {
   getErrorMessage,
 } from '../../lib/api-client.js'
 import { getProjectBySlug } from '../../api/sdk.gen.js'
+import { registerRevenueConnect } from './connect.js'
 import { requireProjectSlug } from '../../config/resolve-project.js'
 import {
   startSpinner,
@@ -124,7 +125,7 @@ export function selectIntegration(
   if (integrations.length === 0) {
     throw new Error(
       'No revenue integrations configured for this project. ' +
-      'Connect a provider in the web UI first (Project → Revenue → Connect).',
+      'Connect a provider first with `temps revenue connect`, or in the web UI (Project → Revenue).',
     )
   }
 
@@ -293,6 +294,8 @@ export function registerRevenueCommands(program: Command): void {
   const revenue = program
     .command('revenue')
     .description('Manage revenue integrations and import historical data')
+
+  registerRevenueConnect(revenue)
 
   const importCmd = revenue
     .command('import')

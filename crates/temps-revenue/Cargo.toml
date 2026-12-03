@@ -37,6 +37,8 @@ csv = { workspace = true }
 
 [dev-dependencies]
 temps-test-utils = { path = "../temps-test-utils" }
+async-trait = { workspace = true }
+tower = { workspace = true }
 
 [lints]
 workspace = true

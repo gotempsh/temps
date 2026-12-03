@@ -20011,13 +20011,19 @@
             "type": "string"
           },
           "signing_secret": {
-            "$ref": "#/components/schemas/SecretString",
-            "description": "Signing secret from the provider's dashboard."
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SecretString",
+                "description": "Signing secret from the provider's dashboard. Leave it out to get the\nwebhook URL first: the integration is created as `awaiting_secret`\nand refuses every delivery until the secret is set with\n`update-secret`. Surrounding whitespace is removed; an empty value is\nrejected."
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
-          "provider",
-          "signing_secret"
+          "provider"
         ],
         "type": "object"
       },
@@ -20323,6 +20329,20 @@
       },
       "CreateMonitorRequest": {
         "properties": {
+          "accepted_statuses": {
+            "description": "Status codes that count as healthy: codes (`\"401\"`), classes (`\"2xx\"`)\nand inclusive ranges (`\"200-299\"`), at most 10. Omitted or empty means\nthe default, any response below 500.",
+            "example": [
+              "2xx",
+              "401"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "check_interval_seconds": {
             "description": "How often to probe, in seconds. Defaults to 60 when omitted.\n\n**Clamped, not rejected**: values below 30 are stored as 30 and\nnon-positive values as 60, and the created monitor comes back with the\nclamped value — so the response always reports the interval the\nscheduler will actually use.",
             "format": "int32",
@@ -22990,6 +23010,7 @@
             ]
           },
           "current_status": {
+            "description": "Status of the latest check: \"operational\", \"degraded\",\n\"partial_outage\", \"major_outage\" or \"no_address\". \"unknown\" when there\nis no check, or when the latest one could not verify the application;\n`last_check_message` then says why.",
             "type": "string"
           },
           "downtime_seconds": {
@@ -23010,6 +23031,21 @@
           },
           "last_check_at": {
             "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_check_http_status": {
+            "description": "The status code the application answered the latest check with.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "last_check_message": {
+            "description": "Why the latest check has its status, for every status. `null` when\nthere is nothing to say, such as a 200.",
             "type": [
               "string",
               "null"
@@ -45983,6 +46019,7 @@
             "type": "string"
           },
           "has_secret": {
+            "description": "Whether a signing secret is stored. The secret itself is never\nreturned.",
             "type": "boolean"
           },
           "id": {
@@ -46004,6 +46041,7 @@
             "type": "string"
           },
           "status": {
+            "description": "`awaiting_secret` (created without a signing secret; every delivery\nis refused until one is set), `pending` (no event received yet),\n`active` or `disabled`.",
             "type": "string"
           },
           "webhook_path": {
@@ -52711,6 +52749,13 @@
       },
       "MonitorResponse": {
         "properties": {
+          "accepted_statuses": {
+            "description": "Status codes an environment monitor counts as healthy. Empty means the\ndefault, any response below 500; always empty for a monitor of a\ntarget outside Temps, which has `check.expected_status`.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "check": {
             "oneOf": [
               {
@@ -52805,6 +52850,7 @@
           "project_id",
           "name",
           "monitor_type",
+          "accepted_statuses",
           "monitor_url",
           "check_kind",
           "probe_from_nodes",
@@ -63211,7 +63257,7 @@
             ]
           },
           "status": {
-            "description": "Overall status: \"operational\", \"degraded\", \"down\", \"not_deployed\"\n(monitors exist but the environment has no deployment to check yet),\n\"no_address\" (nobody can reach the environment yet), \"not_applicable\"\n(it runs a background worker with no port, so there is no uptime check\nto run), or \"no_monitors\"",
+            "description": "Overall status: \"operational\", \"degraded\", \"down\", \"not_deployed\"\n(monitors exist but the environment has no deployment to check yet),\n\"no_address\" (nobody can reach the environment yet), \"not_applicable\"\n(it runs a background worker with no port, so there is no uptime check\nto run), \"unknown\" (the latest check of every checked monitor could not\nverify the application, so it is neither up nor down), or \"no_monitors\"",
             "type": "string"
           }
         },
@@ -90409,6 +90455,20 @@
       "UpdateMonitorRequest": {
         "description": "Fields to change on a monitor. Every field is optional, a field left out\nkeeps its stored value, and at least one must be present. The monitor's ID\nand uptime history are kept.",
         "properties": {
+          "accepted_statuses": {
+            "description": "Status codes that count as healthy: codes (`\"401\"`), classes (`\"2xx\"`)\nand inclusive ranges (`\"200-299\"`), at most 10. Replaces the stored\nlist; an empty list goes back to the default, any response below 500.\nOnly for an environment monitor: a monitor of a target outside Temps\nsets `check.expected_status`.",
+            "example": [
+              "2xx",
+              "401"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "check_interval_seconds": {
             "description": "How often to probe, in seconds. **Clamped, not rejected**, exactly\nlike on create: values below 30 are stored as 30 and non-positive\nvalues as 60, and the response reports the stored value.",
             "example": 60,
@@ -91478,7 +91538,7 @@
         "properties": {
           "signing_secret": {
             "$ref": "#/components/schemas/SecretString",
-            "description": "New signing secret from the provider's dashboard. Encrypted at\nrest; never returned in any API response."
+            "description": "New signing secret from the provider's dashboard. Encrypted at\nrest; never returned in any API response. Surrounding whitespace is\nremoved; an empty value is rejected."
           }
         },
         "required": [
@@ -92470,6 +92530,14 @@
           "error_message": {
             "type": [
               "string",
+              "null"
+            ]
+          },
+          "http_status": {
+            "description": "The status code the application answered with, when it did.",
+            "format": "int32",
+            "type": [
+              "integer",
               "null"
             ]
           },
@@ -142307,7 +142375,7 @@
         ]
       },
       "patch": {
-        "description": "Fields left out keep their stored value; at least one is required. The\nmonitor keeps its ID and uptime history. `check_interval_seconds` is\nclamped like on create (minimum 30). Changing `check_path` discards probe\nresults still in flight for the old path.",
+        "description": "Fields left out keep their stored value; at least one is required. The\nmonitor keeps its ID and uptime history. `check_interval_seconds` is\nclamped like on create (minimum 30). Changing `check_path` discards probe\nresults still in flight for the old path. `accepted_statuses` takes codes,\nclasses and ranges (`401`, `2xx`, `200-299`); an empty list goes back to\nthe default, any response below 500. A monitor of a target outside Temps\nrefuses it: use `check.expected_status`.",
         "operationId": "update_monitor",
         "parameters": [
           {
@@ -142363,7 +142431,7 @@
             "bearer_auth": []
           }
         ],
-        "summary": "Update a monitor's name, check interval or check path",
+        "summary": "Update a monitor's name, check interval, check path or accepted statuses",
         "tags": [
           "Status Page"
         ]
@@ -185915,6 +185983,7 @@
         "x-maturity": "experimental"
       },
       "post": {
+        "description": "Providers issue the signing secret only once an endpoint with that URL\nexists, so `signing_secret` may be left out and set afterwards with\n`update-secret`. Repeating a create without a secret while the integration\nis still waiting for one returns it (200) instead of failing.",
         "operationId": "revenue_create_integration",
         "parameters": [
           {
@@ -185938,6 +186007,16 @@
           "required": true
         },
         "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IntegrationResponse"
+                }
+              }
+            },
+            "description": "Already waiting for its signing secret; nothing changed"
+          },
           "201": {
             "content": {
               "application/json": {
@@ -185951,7 +186030,7 @@
             "description": "Validation error"
           },
           "409": {
-            "description": "Already connected"
+            "description": "Already connected, or a secret was sent while an integration is waiting for one: finish that one with `update-secret`"
           }
         },
         "security": [
@@ -186277,7 +186356,7 @@
             "bearer_auth": []
           }
         ],
-        "summary": "Replace the stored signing secret without rotating the webhook URL.\nUse this after rotating the secret in the provider's dashboard.",
+        "summary": "Set the signing secret without rotating the webhook URL: the first one of\nan integration created without it, or a replacement after rotating it in\nthe provider's dashboard.",
         "tags": [
           "Revenue"
         ],

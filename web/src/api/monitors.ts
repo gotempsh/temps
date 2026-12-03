@@ -12,3 +12,16 @@ export async function updateMonitorPath(monitorId: number, checkPath: string) {
   })
   return data
 }
+
+/** Set the status codes a monitor counts as healthy; empty for the default. */
+export async function updateMonitorAcceptedStatuses(
+  monitorId: number,
+  acceptedStatuses: string[]
+) {
+  const { data } = await updateMonitor({
+    path: { monitor_id: monitorId },
+    body: { accepted_statuses: acceptedStatuses },
+    throwOnError: true,
+  })
+  return data
+}

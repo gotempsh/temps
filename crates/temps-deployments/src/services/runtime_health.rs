@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use temps_core::{repo_config::HealthCheckConfig, DockerHandle};
 use temps_runtime_health::{
+    exact_http_status,
     host::{HostIdentity, LeaseRequest, ProbeHost, ReportBatch, ReportRequest, TimedObservation},
     Assignment, ExecutionOwner, Probe,
 };
@@ -551,7 +552,7 @@ impl RuntimeHealthService {
             if config.unavailable_reason.is_some() {
                 continue;
             }
-            let Some(probe) = config.probe.clone() else {
+            let Some(probe) = config.probe.clone().map(Probe::for_node) else {
                 continue;
             };
             let needs_renewal = row.session != Some(identity.session)
@@ -815,13 +816,19 @@ impl EffectiveProbeRevision {
                 expected_status,
             }) => (
                 Some(path.split('?').next().unwrap_or("/").to_string()),
-                Some(*expected_status),
+                exact_http_status(*expected_status),
             ),
             _ => (None, None),
         };
         let description = match &self.probe {
             Some(Probe::Process { stable_for_secs }) => format!("Container Running with unchanged restart count for {stable_for_secs}s. This does not check application progress."),
-            Some(Probe::Http { path, expected_status }) => format!("HTTP GET {} → {expected_status}", path.split('?').next().unwrap_or("/")),
+            Some(Probe::Http { path, expected_status }) => {
+                let path = path.split('?').next().unwrap_or("/");
+                match exact_http_status(*expected_status) {
+                    Some(status) => format!("HTTP GET {path} → {status}"),
+                    None => format!("HTTP GET {path} → any answer below 500"),
+                }
+            }
             Some(Probe::Tcp {}) => "Connect to the container's declared TCP port".into(),
             None => "Exec is checked at deployment only. Runtime exec is unavailable until non-destructive cleanup is supported. Command arguments are hidden.".into(),
         };
@@ -1885,10 +1892,24 @@ mod tests {
         .display(1);
         assert_eq!(display.kind, "http");
         assert_eq!(display.path.as_deref(), Some("/api/healthz"));
-        assert_eq!(display.expected_status, Some(http.status));
+        // An unset status names no code, because any answer below 500 passes.
+        assert_eq!(display.expected_status, None);
+        assert_eq!(
+            display.description,
+            "HTTP GET /api/healthz → any answer below 500"
+        );
         let json = serde_json::to_value(&display).unwrap();
         assert_eq!(json["path"], "/api/healthz");
         assert!(!json.to_string().contains("private-value"));
+
+        let chosen = HealthCheckConfig {
+            status: 204,
+            ..http.clone()
+        };
+        let chosen =
+            EffectiveProbeRevision::resolve(&chosen, Some(8080), None, "repository", 1).display(1);
+        assert_eq!(chosen.expected_status, Some(204));
+        assert_eq!(chosen.description, "HTTP GET /from-repository → 204");
 
         let portless =
             EffectiveProbeRevision::resolve(&http, None, None, "automatic", 1).display(1);
@@ -2168,6 +2189,232 @@ mod tests {
             recovered.try_get::<String>("", "event_type")?,
             "resolve_lost"
         );
+        Ok(())
+    }
+
+    /// A container whose declared port is reachable at the given endpoint. It
+    /// keeps every probe the node was authorized to run.
+    struct Running(std::net::SocketAddr, std::sync::Mutex<Vec<Probe>>);
+    #[async_trait::async_trait]
+    impl temps_runtime_health::RuntimeInspector for Running {
+        fn claim(
+            &self,
+            assignment: &Assignment,
+        ) -> Result<Box<dyn temps_runtime_health::ProbePermit>, temps_runtime_health::InspectFailure>
+        {
+            self.1.lock().unwrap().push(assignment.probe.clone());
+            Ok(Box::new(()))
+        }
+        async fn inspect(
+            &self,
+            assignment: &Assignment,
+        ) -> Result<temps_runtime_health::RuntimeSnapshot, temps_runtime_health::InspectFailure>
+        {
+            Ok(temps_runtime_health::RuntimeSnapshot {
+                container_id: assignment.container_id.clone(),
+                running: true,
+                restart_count: 0,
+                started_at: "runtime-start-1".into(),
+                endpoint: Some(self.0),
+            })
+        }
+    }
+
+    /// An HTTP server answering every request with `status`.
+    async fn serve(
+        status: Arc<std::sync::atomic::AtomicU16>,
+    ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let _ = socket.read(&mut [0; 1024]).await;
+                let code = status.load(std::sync::atomic::Ordering::SeqCst);
+                let _ = socket
+                    .write_all(
+                        format!("HTTP/1.1 {code} Test\r\nContent-Length: 0\r\n\r\n").as_bytes(),
+                    )
+                    .await;
+            }
+        });
+        (endpoint, server)
+    }
+
+    async fn save_http(
+        service: &RuntimeHealthService,
+        status: u16,
+    ) -> Result<Placement, Box<dyn std::error::Error>> {
+        service
+            .db
+            .execute_unprepared("UPDATE deployment_containers SET container_port=8080")
+            .await?;
+        let health = HealthCheckConfig {
+            status,
+            ..Default::default()
+        };
+        let http = EffectiveProbeRevision::resolve(&health, Some(8080), None, "repository", 1);
+        save_revision(service.db.as_ref(), 1, 2, 3, http).await?;
+        let row = placement(service).await;
+        assert_eq!(row.configuration["probe"]["expected_status"], status);
+        Ok(row)
+    }
+
+    /// Runs one real probe of `row`'s stored configuration against `endpoint`
+    /// and accepts its result, as a node's scheduler and the collector do.
+    async fn probe_once(
+        service: &RuntimeHealthService,
+        row: &Placement,
+        session: Uuid,
+        term: i64,
+        sequence: u64,
+        endpoint: std::net::SocketAddr,
+    ) -> HealthReason {
+        use temps_runtime_health::{ProbeEngine, MAX_LEASE};
+        let config: EffectiveProbeRevision =
+            serde_json::from_value(row.configuration.clone()).unwrap();
+        let owner = ExecutionOwner::Embedded(Uuid::new_v4());
+        let engine = ProbeEngine::new(owner, Arc::new(Running(endpoint, Default::default())));
+        engine
+            .install(
+                Assignment {
+                    id: row.id,
+                    owner,
+                    project_id: row.project_id as u32,
+                    environment_id: row.environment_id as u32,
+                    deployment_id: row.deployment_id as u32,
+                    replica_id: row.container_record_id as u32,
+                    placement_generation: row.container_record_id as u64,
+                    revision: row.revision_id,
+                    epoch: row.epoch as u64,
+                    container_id: row.container_id.clone(),
+                    container_port: Some(8080),
+                    probe: config.probe.unwrap(),
+                    interval_secs: config.interval_seconds,
+                    timeout_secs: config.timeout_seconds,
+                },
+                tokio::time::Instant::now() + MAX_LEASE,
+            )
+            .unwrap();
+        let mut observation = engine.run_due().await.remove(0);
+        observation.sequence = sequence;
+        let reason = observation.reason;
+        service
+            .accept(
+                row,
+                session,
+                TimedObservation {
+                    observation,
+                    age_ms: 0,
+                },
+                term,
+            )
+            .await
+            .unwrap();
+        service.stage_alarms(vec![row.id], term).await.unwrap();
+        reason
+    }
+
+    async fn last_alarm_event(service: &RuntimeHealthService) -> Option<String> {
+        service
+            .db
+            .query_one(sql("SELECT event_type FROM runtime_health_alarm_outbox ORDER BY created_at DESC LIMIT 1", vec![]))
+            .await
+            .unwrap()
+            .map(|row| row.try_get("", "event_type").unwrap())
+    }
+
+    /// The alarm an older version raised for an app that answers 404 clears by
+    /// itself on the next probes, from the revision that is already stored.
+    #[tokio::test]
+    async fn an_open_alarm_recovers_once_the_stored_probe_is_answered_below_500(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::atomic::{AtomicU16, Ordering};
+        let (_database, service) = setup().await?;
+        // 200 is the stored shape every existing deployment has.
+        let row = save_http(&service, 200).await?;
+        let session = Uuid::new_v4();
+        let term = grant(&service, &row, session).await;
+        service.db.execute_unprepared("UPDATE runtime_health_assignments SET activated_at=clock_timestamp()-interval '5 minutes'").await?;
+
+        let status = Arc::new(AtomicU16::new(503));
+        let (endpoint, server) = serve(status.clone()).await;
+        for sequence in 1..=3 {
+            assert_eq!(
+                probe_once(&service, &row, session, term, sequence, endpoint).await,
+                HealthReason::HttpStatusMismatch
+            );
+        }
+        assert_eq!(
+            last_alarm_event(&service).await.as_deref(),
+            Some("fire_probe")
+        );
+
+        status.store(404, Ordering::SeqCst);
+        for sequence in 4..=5 {
+            assert_eq!(
+                probe_once(&service, &row, session, term, sequence, endpoint).await,
+                HealthReason::Passed
+            );
+        }
+        assert_eq!(
+            last_alarm_event(&service).await.as_deref(),
+            Some("resolve_probe")
+        );
+        server.abort();
+        Ok(())
+    }
+
+    /// Node validation refuses a status outside 2xx, in released agents too
+    /// ([`ProbeHost::authorize`] runs that same, unchanged check). Such a
+    /// revision used to end in `authorization_failed` and a monitoring alarm.
+    #[tokio::test]
+    async fn a_stored_status_nodes_refuse_is_sent_as_one_they_accept(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        for (stored, sent) in [(401, 200), (503, 200), (200, 200), (204, 204)] {
+            let (_database, service) = setup().await?;
+            let row = save_http(&service, stored).await?;
+            let term = grant(&service, &row, Uuid::new_v4()).await;
+            let answered = Arc::new(std::sync::atomic::AtomicU16::new(404));
+            let (endpoint, server) = serve(answered).await;
+            let directory = tempfile::tempdir()?;
+            let inspector = Arc::new(Running(endpoint, Default::default()));
+            let host = Arc::new(ProbeHost::open(
+                ExecutionOwner::Embedded(Uuid::new_v4()),
+                directory.path().join("journal"),
+                inspector.clone(),
+            )?);
+            assert!(service.embedded.set(host.clone()).is_ok());
+            let mut changed = std::collections::BTreeSet::new();
+            service
+                .reconcile_node(None, vec![row.clone()], term, &mut changed)
+                .await?;
+            assert_eq!(
+                *inspector.1.lock().unwrap(),
+                vec![Probe::Http {
+                    path: "/".into(),
+                    expected_status: sent
+                }],
+                "{stored}"
+            );
+            host.run_due().await;
+            service
+                .reconcile_node(None, vec![placement(&service).await], term, &mut changed)
+                .await?;
+            let observed = service
+                .db
+                .query_one(sql("SELECT state FROM runtime_health_assignments", vec![]))
+                .await?
+                .unwrap()
+                .try_get::<String>("", "state")?;
+            let expected = if stored == 204 {
+                "unhealthy"
+            } else {
+                "healthy"
+            };
+            assert_eq!(observed, expected, "{stored}");
+            server.abort();
+        }
         Ok(())
     }
 }
