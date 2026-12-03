@@ -9,9 +9,11 @@ import {
   validateProxyRanges,
   parseProxyRanges,
 } from '@/lib/trusted-proxy-ranges'
+import { parseHostnames, validateHostnames } from '@/lib/hostname-list'
 import { validateLoopbackJa4Header } from '@/lib/loopback-ja4-header'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { SettingsSection } from '@/components/ui/settings-section'
+import { Checkbox } from '@/components/ui/checkbox'
 import { Input } from '@/components/ui/input'
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
@@ -27,7 +29,7 @@ import { useBreadcrumbs } from '@/contexts/BreadcrumbContext'
 import { usePageTitle } from '@/hooks/usePageTitle'
 import { useSettingsPage, useUpdateSettings } from '@/hooks/useSettings'
 import { useFormBaseRevision } from '@/hooks/useFormBaseRevision'
-import { AlertCircle, LockKeyhole, Network, Shield } from 'lucide-react'
+import { AlertCircle, Globe, LockKeyhole, Network, Shield } from 'lucide-react'
 import { useEffect } from 'react'
 import { useForm, useWatch } from 'react-hook-form'
 import { toast } from 'sonner'
@@ -69,6 +71,8 @@ export function SecurityPage() {
       loopback_ja4_header: '',
       trusted_private_networks_text: '',
       trusted_proxy_cidrs_text: '',
+      block_unrouted_hosts: true,
+      unrouted_allowed_hosts_text: '',
     },
   })
 
@@ -95,6 +99,11 @@ export function SecurityPage() {
   const trustLoopbackForwardedIp = useWatch({
     control,
     name: 'trust_loopback_forwarded_ip',
+  })
+
+  const blockUnroutedHosts = useWatch({
+    control,
+    name: 'block_unrouted_hosts',
   })
 
   useEffect(() => {
@@ -133,6 +142,10 @@ export function SecurityPage() {
           trusted_private_networks_text: (
             settings.trusted_private_networks ?? []
           ).join('\n'),
+          block_unrouted_hosts: settings.unrouted_hosts?.block ?? true,
+          unrouted_allowed_hosts_text: (
+            settings.unrouted_hosts?.allowed_hosts ?? []
+          ).join('\n'),
         },
         { keepDirtyValues: true }
       )
@@ -144,6 +157,8 @@ export function SecurityPage() {
       trusted_private_networks_text,
       trusted_proxy_cidrs_text,
       loopback_ja4_header,
+      block_unrouted_hosts,
+      unrouted_allowed_hosts_text,
       ...rest
     } = data
     try {
@@ -153,6 +168,10 @@ export function SecurityPage() {
           ? { trusted_proxy_cidrs: parseProxyRanges(trusted_proxy_cidrs_text) }
           : {}),
         loopback_ja4_header: loopback_ja4_header.trim() || null,
+        unrouted_hosts: {
+          block: block_unrouted_hosts,
+          allowed_hosts: parseHostnames(unrouted_allowed_hosts_text),
+        },
         trusted_private_networks: parseNetworkLines(
           trusted_private_networks_text
         ),
@@ -167,6 +186,9 @@ export function SecurityPage() {
         loopback_ja4_header: saved.loopback_ja4_header ?? '',
         trusted_private_networks_text: (
           saved.trusted_private_networks ?? []
+        ).join('\n'),
+        unrouted_allowed_hosts_text: (
+          saved.unrouted_hosts?.allowed_hosts ?? []
         ).join('\n'),
       })
       toast.success('Security settings saved')
@@ -237,6 +259,74 @@ export function SecurityPage() {
             names and license notices. Existing policies for application headers
             still apply.
           </p>
+        </SettingsSection>
+        <SettingsSection
+          id="unrouted-hosts"
+          title="Unused app hostnames"
+          description="What a hostname under your app domain answers when no app uses it"
+          icon={Globe}
+        >
+          <div className="space-y-3">
+            <div className="flex items-center gap-2">
+              <Checkbox
+                id="block-unrouted-hosts"
+                checked={blockUnroutedHosts}
+                disabled={isSubmitting}
+                onCheckedChange={(checked) =>
+                  setValue('block_unrouted_hosts', checked === true, {
+                    shouldDirty: true,
+                  })
+                }
+              />
+              <Label htmlFor="block-unrouted-hosts">
+                Answer 404 on unused app hostnames
+              </Label>
+            </div>
+            <p className="text-sm text-muted-foreground">
+              When off, every unused hostname under{' '}
+              {settings?.preview_domain ? (
+                <code>{settings.preview_domain.replace(/^\*\./, '')}</code>
+              ) : (
+                'your app domain'
+              )}{' '}
+              shows the Temps console. The 404 starts once the external URL is
+              set. The console, internal and public callback URLs and the admin
+              gate&apos;s allowed hosts always reach Temps.
+            </p>
+            <Label htmlFor="unrouted-allowed-hosts">Allowed hostnames</Label>
+            <Textarea
+              id="unrouted-allowed-hosts"
+              rows={3}
+              className="font-mono text-sm"
+              placeholder="temps-workers.apps.example.com"
+              // Not `disabled`, which would leave the field out of the form.
+              readOnly={isSubmitting}
+              aria-invalid={
+                errors.unrouted_allowed_hosts_text ? true : undefined
+              }
+              aria-describedby={
+                errors.unrouted_allowed_hosts_text
+                  ? 'unrouted-allowed-hosts-error'
+                  : undefined
+              }
+              {...register('unrouted_allowed_hosts_text', {
+                validate: validateHostnames,
+              })}
+            />
+            {errors.unrouted_allowed_hosts_text && (
+              <p
+                id="unrouted-allowed-hosts-error"
+                className="text-xs text-destructive"
+              >
+                {errors.unrouted_allowed_hosts_text.message}
+              </p>
+            )}
+            <p className="text-sm text-muted-foreground">
+              One hostname per line. Add any other name your workers or tools
+              use to reach Temps, or they get a 404. Changes apply within a few
+              seconds.
+            </p>
+          </div>
         </SettingsSection>
         <SettingsSection
           title="Proxy client IP"
