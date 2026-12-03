@@ -44,10 +44,17 @@ export function StartChoice({
           <Checkbox
             id={checkboxId}
             checked={!start}
+            disabled={start && !notice}
             onCheckedChange={(checked) => onStartChange(checked !== true)}
           />
           <Label htmlFor={checkboxId}>Import without starting</Label>
         </div>
+        {!notice && (
+          <p>
+            This server cannot import without starting the application. Update
+            it to use this option.
+          </p>
+        )}
       </AlertDescription>
     </Alert>
   )

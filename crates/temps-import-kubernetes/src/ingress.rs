@@ -29,33 +29,45 @@ pub(crate) fn ingress_routes(
     services: Option<&[Service]>,
     workloads: &[SelectableWorkload],
 ) -> Vec<DomainRoute> {
-    let mut routes = Vec::new();
+    let mut routes: Vec<DomainRoute> = Vec::new();
+    // What an Ingress's default backend would serve of each host.
+    let mut fallbacks: Vec<DomainRoute> = Vec::new();
     for ingress in ingresses {
         let Some(spec) = &ingress.spec else { continue };
         for rule in &spec.rules {
             let Some(host) = rule.host.as_deref().filter(|host| !host.is_empty()) else {
                 continue;
             };
-            let paths = rule.http.as_ref().map(|http| http.paths.as_slice());
-            match paths {
-                Some(paths) if !paths.is_empty() => {
-                    for path in paths {
-                        routes.push(DomainRoute::new(
-                            host,
-                            &route_path(path.path.as_deref(), path.path_type.as_deref()),
-                            backend_target(Some(&path.backend), services, workloads),
-                        ));
-                    }
-                }
-                // Without paths the rule sends everything to the default backend.
-                _ => routes.push(DomainRoute::new(
+            let paths = rule
+                .http
+                .as_ref()
+                .map(|http| http.paths.as_slice())
+                .unwrap_or_default();
+            for path in paths {
+                routes.push(DomainRoute::new(
+                    host,
+                    &route_path(path.path.as_deref(), path.path_type.as_deref()),
+                    backend_target(Some(&path.backend), services, workloads),
+                ));
+            }
+            // The default backend gets whatever no path matches; without paths
+            // that is everything.
+            if paths.is_empty() || spec.default_backend.is_some() {
+                fallbacks.push(DomainRoute::new(
                     host,
                     "/",
                     backend_target(spec.default_backend.as_ref(), services, workloads),
-                )),
+                ));
             }
         }
     }
+    // A rule for `/` in any Ingress leaves nothing of its host to the fallback.
+    fallbacks.retain(|fallback| {
+        !routes
+            .iter()
+            .any(|route| route.host == fallback.host && route.is_root())
+    });
+    routes.extend(fallbacks);
     routes
 }
 
@@ -117,7 +129,18 @@ fn backend_target(
         })
         .collect();
     if selected.iter().any(|workload| workload.picked) {
-        return RouteTarget::Picked;
+        let others: Vec<&str> = selected
+            .iter()
+            .filter(|workload| !workload.picked)
+            .map(|workload| workload.name.as_str())
+            .collect();
+        if others.is_empty() {
+            return RouteTarget::Picked;
+        }
+        return RouteTarget::Unknown(format!(
+            "It routes to Service '{service_name}', which also selects {}, so they share its traffic",
+            others.join(", ")
+        ));
     }
     if selected.is_empty() {
         return RouteTarget::Unknown(format!(
@@ -298,6 +321,70 @@ mod tests {
             Some(&services()),
         );
         assert!(planned.is_empty());
+    }
+
+    #[test]
+    fn a_service_that_also_selects_a_sibling_does_not_decide_the_host() {
+        let shared = vec![service("any-svc", serde_json::json!({ "tier": "any" }))];
+        let (planned, excluded) = split(
+            ingress(&[("shop.example.com", "/", "Prefix", "any-svc")]),
+            Some(&shared),
+        );
+        assert!(planned.is_empty());
+        assert_eq!(excluded.len(), 1);
+        assert_eq!(excluded[0].belongs_to, None);
+        assert!(excluded[0].reason.contains("also selects admin"));
+    }
+
+    /// An Ingress for `host` with one path to `shop-svc` and a default backend.
+    fn with_default_backend(host: &str, path: &str, default_backend: &str) -> Ingress {
+        serde_json::from_value(serde_json::json!({
+            "metadata": { "name": "main" },
+            "spec": {
+                "defaultBackend": { "service": { "name": default_backend, "port": { "number": 80 } } },
+                "rules": [{ "host": host, "http": { "paths": [{
+                    "path": path,
+                    "pathType": "Prefix",
+                    "backend": { "service": { "name": "shop-svc", "port": { "number": 80 } } }
+                }] } }]
+            }
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_default_backend_owns_what_no_path_matches() {
+        let (planned, excluded) = split(
+            with_default_backend("example.com", "/api", "admin-svc"),
+            Some(&services()),
+        );
+        assert!(planned.is_empty());
+        assert!(excluded[0].reason.contains("/api"));
+
+        let (planned, excluded) = split(
+            with_default_backend("example.com", "/api", "shop-svc"),
+            Some(&services()),
+        );
+        assert_eq!(planned, vec!["example.com"]);
+        assert!(excluded.is_empty());
+    }
+
+    #[test]
+    fn a_default_backend_gets_nothing_of_a_host_with_a_root_rule() {
+        let (planned, excluded) = split(
+            with_default_backend("example.com", "/", "admin-svc"),
+            Some(&services()),
+        );
+        assert_eq!(planned, vec!["example.com"]);
+        assert!(excluded.is_empty());
+
+        // Also when the root rule is in another Ingress.
+        let ingresses = [
+            with_default_backend("example.com", "/api", "shop-svc"),
+            ingress(&[("example.com", "/", "Prefix", "admin-svc")]),
+        ];
+        let routes = ingress_routes(&ingresses, Some(&services()), &workloads());
+        assert!(split_domain_routes(&routes).0.is_empty());
     }
 
     #[test]

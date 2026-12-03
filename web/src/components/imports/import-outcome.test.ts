@@ -3,7 +3,7 @@
 
 import { expect, test } from 'bun:test'
 import type { ExecuteImportResponse, StepResult } from '@/api/client/types.gen'
-import { importOutcome, stepsToRead } from './import-outcome'
+import { canImportAsChosen, importOutcome, stepsToRead } from './import-outcome'
 
 test('only a completed import is a running application', () => {
   expect(importOutcome('completed')).toBe('running')
@@ -34,4 +34,12 @@ test('failed steps and how to start the application are kept, the rest is not', 
       step('start-application', true),
     ]).map((s) => s.step_id)
   ).toEqual(['populate-db', 'start-application'])
+})
+
+test('not starting is only possible when the server says it understands it', () => {
+  expect(canImportAsChosen(true, undefined)).toBe(true)
+  expect(canImportAsChosen(true, 'notice')).toBe(true)
+  expect(canImportAsChosen(false, 'notice')).toBe(true)
+  expect(canImportAsChosen(false, undefined)).toBe(false)
+  expect(canImportAsChosen(false, null)).toBe(false)
 })

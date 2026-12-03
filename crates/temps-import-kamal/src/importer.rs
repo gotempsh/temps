@@ -94,7 +94,7 @@ fn role_to_snapshot(config: &KamalConfig, role_name: &str, role: &KamalRole) -> 
     }
 
     let mut ports = HashMap::new();
-    if role.is_web_facing(role_name) {
+    if config.is_web_facing(role_name, role) {
         ports.insert(config.app_port(), None);
     }
 
@@ -108,7 +108,7 @@ fn role_to_snapshot(config: &KamalConfig, role_name: &str, role: &KamalRole) -> 
         "role": role_name,
         "hosts": role.hosts(),
         "cmd": role.cmd(),
-        "web_facing": role.is_web_facing(role_name),
+        "web_facing": config.is_web_facing(role_name, role),
         "secret_names": secret_names,
         "dockerfile": config.builder.as_ref().and_then(|b| b.dockerfile.clone()),
         "registry_server": config.registry.as_ref().and_then(|r| r.server.clone()),
@@ -118,7 +118,7 @@ fn role_to_snapshot(config: &KamalConfig, role_name: &str, role: &KamalRole) -> 
     WorkloadSnapshot {
         id: WorkloadId::new(format!("{}/{}", config.service, role_name)),
         name: Some(role_display_name(config, role_name)),
-        workload_type: if role.cmd().is_some() && !role.is_web_facing(role_name) {
+        workload_type: if role.cmd().is_some() && !config.is_web_facing(role_name, role) {
             WorkloadType::Worker
         } else {
             WorkloadType::Container
@@ -173,7 +173,7 @@ fn proxy_routes(config: &KamalConfig, imported_role: &str) -> Vec<DomainRoute> {
     let proxied: Vec<(&String, &KamalRole)> = config
         .servers
         .iter()
-        .filter(|(name, role)| role.is_web_facing(name))
+        .filter(|(name, role)| config.is_web_facing(name, role))
         .collect();
 
     if proxied.is_empty() {
@@ -1043,6 +1043,7 @@ impl WorkloadImporter for KamalImporter {
                 .clone()
                 .unwrap_or_else(|| project.name.clone()),
             servers: Default::default(),
+            declared_primary_role: None,
             proxy: None,
             registry: None,
             builder: None,
@@ -1066,6 +1067,7 @@ impl WorkloadImporter for KamalImporter {
                 .clone()
                 .unwrap_or_else(|| snapshot.name.clone()),
             servers: Default::default(),
+            declared_primary_role: None,
             proxy: None,
             registry: None,
             builder: None,
@@ -1722,6 +1724,25 @@ proxy:
         );
         assert_eq!(domains, vec!["shop.example.com"]);
         assert!(excluded.is_empty());
+    }
+
+    #[test]
+    fn a_configured_primary_role_receives_the_proxy_traffic() {
+        let config = |proxy: &str| {
+            format!(
+                "service: shop\nimage: acme/shop\nprimary_role: site\nservers:\n  admin:\n    - 192.0.2.1\n  site:\n    hosts:\n      - 192.0.2.2\n{proxy}  web:\n    - 192.0.2.3\nproxy:\n  host: shop.example.com\n"
+            )
+        };
+        let parsed = KamalConfig::parse(&config("")).unwrap();
+        assert_eq!(parsed.primary_role().unwrap().0, "site");
+        let (domains, excluded) = domains_of(&config(""));
+        assert_eq!(domains, vec!["shop.example.com"]);
+        assert!(excluded.is_empty());
+
+        // Turning the proxy off for it is respected.
+        let (domains, excluded) = domains_of(&config("    proxy: false\n"));
+        assert!(domains.is_empty());
+        assert_eq!(excluded.len(), 1);
     }
 
     /// Regression: the orchestrator calls generate_project_plan (not

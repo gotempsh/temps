@@ -149,7 +149,7 @@ impl DomainRoute {
         ))
     }
 
-    fn is_root(&self) -> bool {
+    pub fn is_root(&self) -> bool {
         self.path == "/"
     }
 }

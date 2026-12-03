@@ -48,6 +48,16 @@ test('still warns when the plan carries no notice', () => {
   expect(view.getByText(/runs in both places/)).toBeTruthy()
 })
 
+test('does not offer to import without starting when the server would ignore it', () => {
+  const onStartChange = mock((_start: boolean) => {})
+  const view = render(
+    <StartChoice notice={undefined} start onStartChange={onStartChange} />
+  )
+  fireEvent.click(view.getByRole('checkbox'))
+  expect(onStartChange.mock.calls).toEqual([])
+  expect(view.getByText(/Update it to use this option/)).toBeTruthy()
+})
+
 test('lists every workload and domain left out, with what to do', () => {
   const view = render(
     <LeftOut

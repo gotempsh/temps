@@ -20,6 +20,9 @@ pub struct KamalConfig {
     /// Roles → hosts. Values are either a bare host list or a role object.
     #[serde(default)]
     pub servers: BTreeMap<String, KamalRole>,
+    /// Role Kamal treats as the main one; `web` when not set
+    #[serde(default, rename = "primary_role")]
+    pub declared_primary_role: Option<String>,
     #[serde(default)]
     pub proxy: Option<KamalProxy>,
     #[serde(default)]
@@ -99,15 +102,14 @@ impl KamalRole {
         (!hosts.is_empty()).then_some(hosts)
     }
 
-    /// Kamal's own rule: the `web` role is web-facing by default; other roles
-    /// are only web-facing if they explicitly enable the proxy.
-    pub fn is_web_facing(&self, role_name: &str) -> bool {
+    /// Whether the role asks for the proxy; `None` when it does not say.
+    fn declares_proxy(&self) -> Option<bool> {
         match self {
-            KamalRole::Hosts(_) => role_name == "web",
+            KamalRole::Hosts(_) => None,
             KamalRole::Detailed(detail) => match &detail.proxy {
-                Some(yaml_serde::Value::Bool(enabled)) => *enabled,
-                Some(yaml_serde::Value::Null) | None => role_name == "web",
-                Some(_) => true, // a proxy config object means proxied
+                Some(yaml_serde::Value::Bool(enabled)) => Some(*enabled),
+                Some(yaml_serde::Value::Null) | None => None,
+                Some(_) => Some(true), // a proxy config object means proxied
             },
         }
     }
@@ -301,12 +303,23 @@ impl KamalConfig {
         Ok(config)
     }
 
-    /// The role that represents the app itself: `web` when present,
-    /// otherwise the first declared role.
+    /// The role that represents the app itself: the configured `primary_role`
+    /// or `web` when present, otherwise the first declared role.
     pub fn primary_role(&self) -> Option<(&String, &KamalRole)> {
         self.servers
-            .get_key_value("web")
+            .get_key_value(self.main_role_name())
             .or_else(|| self.servers.iter().next())
+    }
+
+    fn main_role_name(&self) -> &str {
+        self.declared_primary_role.as_deref().unwrap_or("web")
+    }
+
+    /// Kamal's own rule: the main role is web-facing by default; other roles
+    /// are only web-facing if they explicitly enable the proxy.
+    pub fn is_web_facing(&self, role_name: &str, role: &KamalRole) -> bool {
+        role.declares_proxy()
+            .unwrap_or_else(|| role_name == self.main_role_name())
     }
 
     /// Fully-qualified image reference including the registry server
@@ -428,11 +441,14 @@ builder:
         let (name, role) = config.primary_role().unwrap();
         assert_eq!(name, "web");
         assert_eq!(role.hosts(), ["192.168.0.1"]);
-        assert!(role.is_web_facing("web"));
+        assert!(config.is_web_facing("web", role));
 
         let job = &config.servers["job"];
         assert_eq!(job.cmd(), Some("bin/jobs"));
-        assert!(!job.is_web_facing("job"), "non-web roles are not proxied");
+        assert!(
+            !config.is_web_facing("job", job),
+            "non-web roles are not proxied"
+        );
     }
 
     #[test]

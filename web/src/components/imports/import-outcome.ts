@@ -18,6 +18,17 @@ export function importOutcome(
   return 'failed'
 }
 
+/**
+ * Servers that understand `start: false` put the notice on every plan. One
+ * that does not would ignore the field and start the application anyway.
+ */
+export function canImportAsChosen(
+  start: boolean,
+  notice: string | null | undefined
+): boolean {
+  return start || Boolean(notice)
+}
+
 export const OUTCOME_TITLES: Record<ImportOutcome, string> = {
   running: 'Import completed',
   'not-started': 'Imported, not started',

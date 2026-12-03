@@ -18,7 +18,10 @@ import type {
 } from '@/api/client/types.gen'
 import { LeftOut, StartChoice } from '@/components/imports/ImportPlanScope'
 import { ImportResult } from '@/components/imports/ImportResult'
-import { importOutcome } from '@/components/imports/import-outcome'
+import {
+  canImportAsChosen,
+  importOutcome,
+} from '@/components/imports/import-outcome'
 import { SourceLogo } from '@/components/imports/SourceLogo'
 import { BranchSelector } from '@/components/deployments/BranchSelector'
 import { RepositorySelector } from '@/components/repository/RepositorySelector'
@@ -555,7 +558,8 @@ export function ImportWizard({
       !sessionId ||
       !selectedPreset ||
       !selectedBranch ||
-      !projectName
+      !projectName ||
+      !canImportAsChosen(startApplication, importPlan?.plan.start_notice)
     )
       return
 
@@ -1419,6 +1423,11 @@ export function ImportWizard({
               onClick={handleNext}
               disabled={
                 !canGoNext() ||
+                (currentStep === 'review-plan' &&
+                  !canImportAsChosen(
+                    startApplication,
+                    importPlan?.plan.start_notice
+                  )) ||
                 discoverMutation.isPending ||
                 createPlanMut.isPending ||
                 executeImportMut.isPending
