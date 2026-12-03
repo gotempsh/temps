@@ -77,6 +77,13 @@ fn security_ranges_still_apply_to_a_nightly() {
     );
     assert!(beta.is_security_update_when_newer("v0.1.0-nightly.20261128.4e35ef2b2"));
 
+    // The same bound written without its `v`.
+    let bare = release(
+        "v0.1.0-beta.67",
+        Some("<!-- temps-security-affects: v0.1.0-beta.60..0.1.0-beta.67 -->"),
+    );
+    assert!(bare.is_security_update_when_newer("v0.1.0-nightly.20261128.4e35ef2b2"));
+
     // A nightly built after v0.1.0, and the patch that fixes v0.1.0.
     let patch = release(
         "v0.1.1",

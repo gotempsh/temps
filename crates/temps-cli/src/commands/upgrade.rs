@@ -378,12 +378,13 @@ impl GitHubRelease {
     /// alone do not carry (a beta newer than a running nightly).
     pub(crate) fn is_security_update_when_newer(&self, current: &str) -> bool {
         if self.security.ranges_present {
+            let own_key = version_sort_key(&self.tag_name);
             // A lower bound on the other release line cannot always be ordered
             // against `current`, and then does not exclude it. That this
             // release contains the fix is claimed only when semver says so.
             return self.security.affected_ranges.iter().any(|(lower, upper)| {
                 !is_newer_version(lower, current)
-                    && (upper == &self.tag_name || is_semver_newer(upper, current))
+                    && (version_sort_key(upper) == own_key || is_semver_newer(upper, current))
                     && !is_semver_newer(upper, &self.tag_name)
             });
         }
@@ -1447,8 +1448,16 @@ pub(crate) async fn check_release_channel(
         GITHUB_RELEASES_API,
         &target,
         &release_order::GITHUB_ANCESTRY,
+        is_tagged_build(env!("TEMPS_VERSION")),
     )
     .await
+}
+
+/// Was this binary built from the release tag it reports? A build between
+/// tags (`v0.1.0-abc1234 built ...`) reports the older tag.
+fn is_tagged_build(full_version: &str) -> bool {
+    full_version.split_whitespace().next()
+        == Some(temps_core::worker_install::version_tag(full_version).as_str())
 }
 
 async fn check_release_channel_from(
@@ -1457,6 +1466,7 @@ async fn check_release_channel_from(
     releases_api: &str,
     target: &str,
     ancestry_client: &release_order::AncestryClient,
+    tagged_build: bool,
 ) -> anyhow::Result<ChannelCheck> {
     let releases = fetch_all_releases(releases_api).await?;
     let current_published_at = releases
@@ -1465,15 +1475,24 @@ async fn check_release_channel_from(
         .and_then(|release| release.published_at);
     let release = pick_latest_installable(releases, channel, target)?;
 
+    let cross_line = version_sort_key(current_version).is_some()
+        && version_sort_key(&release.tag_name).is_some()
+        && release_order::needs_ancestry(current_version, &release.tag_name);
+    // A build between tags has commits its tag lacks, so what holds for the
+    // tag does not hold for the build.
+    if cross_line && !tagged_build {
+        return Ok(ChannelCheck {
+            release,
+            verdict: UpdateVerdict::Undetermined,
+        });
+    }
+
     let mut evidence = OrderingEvidence {
         ancestry: None,
         current_published_at,
         latest_published_at: release.published_at,
     };
-    // A dev or fork build is incomparable whatever GitHub says: no call.
-    let comparable = version_sort_key(current_version).is_some()
-        && version_sort_key(&release.tag_name).is_some();
-    if comparable && release_order::needs_ancestry(current_version, &release.tag_name) {
+    if cross_line {
         evidence.ancestry = match ancestry_client
             .fetch(releases_api, current_version, &release.tag_name)
             .await
@@ -5662,6 +5681,7 @@ mod tests {
             &releases_api,
             "test-target",
             &ancestry_client(),
+            true,
         )
         .await
         .expect("channel check should succeed");
@@ -5690,6 +5710,7 @@ mod tests {
             &releases_api,
             "test-target",
             &ancestry_client(),
+            true,
         )
         .await
         .expect("channel check should succeed");
@@ -5708,6 +5729,7 @@ mod tests {
             &releases_api,
             "test-target",
             &ancestry_client(),
+            true,
         )
         .await
         .expect("channel check should succeed");
@@ -5728,6 +5750,7 @@ mod tests {
                 &releases_api,
                 "test-target",
                 &client,
+                true,
             )
             .await
             .expect("channel check should succeed");
@@ -5735,6 +5758,52 @@ mod tests {
         }
         server.abort();
         assert_eq!(queries.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn channel_check_does_not_order_a_build_between_tags_across_lines() {
+        // Built from commits after the nightly it names: the beta is ahead of
+        // that nightly, not necessarily of the running commit.
+        let (releases_api, server, queries) = serve_nightly_and_beta(Some("ahead")).await;
+        let check = check_release_channel_from(
+            UpgradeChannel::Beta,
+            "v0.1.0-nightly.20261128.4e35ef2b2",
+            &releases_api,
+            "test-target",
+            &ancestry_client(),
+            false,
+        )
+        .await
+        .expect("channel check should succeed");
+        assert_eq!(check.verdict, UpdateVerdict::Undetermined);
+        assert!(queries.lock().unwrap().is_empty());
+
+        // Within one line nothing changes.
+        let same_line = check_release_channel_from(
+            UpgradeChannel::Beta,
+            "v0.1.0-beta.65",
+            &releases_api,
+            "test-target",
+            &ancestry_client(),
+            false,
+        )
+        .await
+        .expect("channel check should succeed");
+        server.abort();
+        assert_eq!(same_line.verdict, UpdateVerdict::Available);
+    }
+
+    #[test]
+    fn a_build_between_tags_is_not_a_tagged_build() {
+        let built = "built 2026-12-03 10:00:00 UTC";
+        assert!(is_tagged_build(&format!("v0.1.0 (6af2f4949) {built}")));
+        assert!(is_tagged_build(&format!(
+            "v0.1.0-nightly.20261203.df438c157 (df438c157) {built}"
+        )));
+        assert!(!is_tagged_build(&format!("v0.1.0-6af2f4949 {built}")));
+        assert!(!is_tagged_build(&format!(
+            "v0.1.0-nightly.20261203.df438c157-6af2f4949 {built}"
+        )));
     }
 
     /// Answer every request with a raw HTTP response, then, when `hang` is
