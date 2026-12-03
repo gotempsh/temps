@@ -28,9 +28,9 @@ their secrets; or drop `temps.sh/role=dedicated` and receive unpinned work.
 `nodes.labels` is what the scheduler reads, and a heartbeat never writes it. A
 heartbeat that reports other labels stores them in `nodes.reported_labels`,
 which nothing schedules by, and is audited once as `NODE_LABELS_REQUESTED`.
-Reporting the node's own labels again withdraws the request. Labels too large
-for an operator to read (more than 64, or a key or value over the limits of
-ADR-091 D2) are logged and not kept.
+Reporting the node's own labels again withdraws the request. Labels an
+operator could not read (more than 64, a key or value over the limits of ADR-091
+D2, control or invisible characters) are logged and not kept.
 
 This covers removing a label as well as adding one: leaving a role lets work in.
 
@@ -40,7 +40,7 @@ This covers removing a label as well as adding one: leaving a role lets work in.
 labels the operator saw. If the node asks for anything else by then, it is a 409
 and nothing changes. An approval is audited as `NODE_LABELS_CHANGED` with the
 user who gave it. The console offers it where the labels are shown, with what
-would change.
+would change, and the CLI as `temps nodes approve-labels <node-id>`.
 
 There is no "reject": a request does nothing until it is approved, and goes away
 when the worker reports its own labels again.

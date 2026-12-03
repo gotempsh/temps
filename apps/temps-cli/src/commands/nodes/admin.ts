@@ -10,6 +10,7 @@
 import type { Command } from 'commander'
 import { client } from '../../lib/api-client.js'
 import {
+  adminApproveNodeLabels,
   adminCheckNodePublicIngress,
   adminDrainNode,
   adminDrainStatus,
@@ -33,6 +34,7 @@ import type {
   UpdatePublicIngressSettingsRequest,
 } from '../../api/types.gen.js'
 import { call, confirmRisk, connect, output, parseIntegerFlag, type JsonOption } from '../../lib/command-kit.js'
+import { sanitizeTerminalText } from '../../ui/terminal.js'
 import { ValidationError } from '../../utils/errors.js'
 
 const WORKLOAD_MODES: readonly EnvironmentWorkloadMode[] = ['legacy', 'shadow', 'enforce']
@@ -121,6 +123,25 @@ export function leaseSecsFlag(raw: string): number | null {
   return secs
 }
 
+function labelMap(labels: unknown): Map<string, string> {
+  if (!labels || typeof labels !== 'object' || Array.isArray(labels)) return new Map()
+  return new Map(Object.entries(labels).map(([key, value]) => [key, typeof value === 'string' ? value : JSON.stringify(value)]))
+}
+
+/** What approving `requested` changes, one line per label, sorted by key. */
+export function labelChangeLines(current: unknown, requested: unknown): string[] {
+  const before = labelMap(current)
+  const after = labelMap(requested)
+  return [...new Set([...before.keys(), ...after.keys()])].sort().flatMap((key) => {
+    const from = before.get(key)
+    const to = after.get(key)
+    if (from === to) return []
+    if (from === undefined) return [`+ ${key}=${to}`]
+    if (to === undefined) return [`- ${key}=${from}`]
+    return [`${key}: ${from} -> ${to}`]
+  })
+}
+
 export function registerNodesAdminCommands(nodes: Command): void {
   nodes
     .command('show <node-id>')
@@ -130,6 +151,28 @@ export function registerNodesAdminCommands(nodes: Command): void {
       const node = nodeId(id)
       await connect()
       output(await call(`Could not read node ${node}`, () => adminGetNode({ client, path: { node_id: node } })), options, `Node ${node}`)
+    })
+
+  nodes
+    .command('approve-labels <node-id>')
+    .description('Approve the scheduling labels a worker asks for (it asks with `temps agent labels`)')
+    .option('-y, --yes', 'Approve whatever it asks for now, without showing it first')
+    .option('--json', 'Output in JSON format')
+    .action(async (id: string, options: JsonOption & { yes?: boolean }) => {
+      const node = nodeId(id)
+      await connect()
+      const current = await call(`Could not read node ${node}`, () => adminGetNode({ client, path: { node_id: node } }))
+      // `{}` is a request too: to have no labels.
+      const requested = current.reported_labels
+      if (requested === null || requested === undefined) {
+        throw new ValidationError(`Node ${node} asks for no other labels`)
+      }
+      const lines = [`Labels decide what is placed on node ${node}. It asks for:`, ...labelChangeLines(current.labels, requested).map(sanitizeTerminalText)]
+      if (!(await confirmRisk(lines, 'Approve these labels?', options.yes))) return
+      const result = await call(`Could not approve the labels of node ${node}`, () =>
+        adminApproveNodeLabels({ client, path: { node_id: node }, body: { labels: requested } }),
+      )
+      output(result, options, undefined, `Labels of node ${node} approved`)
     })
 
   nodes

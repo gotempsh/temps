@@ -113,6 +113,22 @@ pub(crate) fn label_report(
     LabelReport::Requested(node_label_changes(labels, reported))
 }
 
+/// Characters that make text read as something else: an operator approves
+/// what they see.
+fn is_unreadable(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{00AD}'
+                | '\u{061C}'
+                | '\u{180E}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2060}'..='\u{206F}'
+                | '\u{FEFF}'
+        )
+}
+
 /// Refuse labels an operator could not read and approve: the node is not
 /// trusted to keep them small.
 fn check_reported(reported: &Value) -> Result<(), String> {
@@ -125,6 +141,13 @@ fn check_reported(reported: &Value) -> Result<(), String> {
     for (key, value) in labels {
         if key.chars().count() > MAX_KEY_LEN {
             return Err(format!("a key is longer than {MAX_KEY_LEN} characters"));
+        }
+        if key.chars().any(is_unreadable)
+            || value
+                .as_str()
+                .is_some_and(|text| text.chars().any(is_unreadable))
+        {
+            return Err("a key or value has a control or invisible character".to_string());
         }
         let ok = match value {
             Value::String(text) => text.chars().count() <= MAX_VALUE_LEN,
@@ -144,6 +167,28 @@ fn check_reported(reported: &Value) -> Result<(), String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn labels_that_do_not_read_as_what_they_are_are_refused() {
+        for reported in [
+            json!({ "region": "eu\nrole=edge" }),
+            json!({ "region": "eu\u{1b}[2K" }),
+            json!({ "region": "\u{202e}ue" }),
+            json!({ "tier\u{200b}": "a" }),
+        ] {
+            assert!(
+                matches!(
+                    label_report(&json!({}), None, &reported),
+                    LabelReport::Refused(reason) if reason.contains("invisible")
+                ),
+                "{reported}"
+            );
+        }
+        assert!(matches!(
+            label_report(&json!({}), None, &json!({ "region": "España 東京" })),
+            LabelReport::Requested(_)
+        ));
+    }
 
     #[test]
     fn label_changes_name_what_was_added_removed_and_changed() {

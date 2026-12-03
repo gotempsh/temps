@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { describe, expect, test } from 'bun:test'
-import { buildLimitsRequest, ingressSettingsRequest, leaseSecsFlag } from './admin.js'
+import { buildLimitsRequest, ingressSettingsRequest, labelChangeLines, leaseSecsFlag } from './admin.js'
 import { registerNodesCommands } from './index.js'
 import { runWithApi } from '../../lib/mock-api.js'
 
@@ -55,6 +55,40 @@ describe('--lease', () => {
     expect(() => leaseSecsFlag('31d')).toThrow(/outside 5m to 30d/)
     expect(() => leaseSecsFlag('forever')).toThrow(/not a duration/)
     expect(() => leaseSecsFlag('-5m')).toThrow(/not a duration/)
+  })
+})
+
+describe('nodes approve-labels', () => {
+  const approve = 'POST /internal/nodes/3/labels/approve'
+  const asking = (reported_labels: unknown) => ({
+    'GET /internal/nodes/3': { id: 3, labels: { region: 'eu' }, reported_labels },
+    [approve]: { node_id: 3, labels: reported_labels },
+  })
+
+  test('names each label that is added, removed or changed', () => {
+    expect(labelChangeLines({ region: 'eu', zone: 'a', same: '1' }, { region: 'us', gpu: 'true', same: '1' })).toEqual([
+      '+ gpu=true',
+      'region: eu -> us',
+      '- zone=a',
+    ])
+    expect(labelChangeLines(null, ['x'])).toEqual([])
+  })
+
+  test('sends exactly the labels the node asks for, no labels included', async () => {
+    for (const labels of [{ region: 'us', gpu: 'true' }, {}]) {
+      const run = await runWithApi(registerNodesCommands, ['nodes', 'approve-labels', '3', '--yes', '--json'], asking(labels))
+      expect(run.error).toBeUndefined()
+      expect(run.requests).toEqual(['GET /internal/nodes/3', approve])
+      expect(run.bodies).toEqual([{ request: approve, body: { labels } }])
+    }
+  })
+
+  test('approves nothing without a request or a terminal to confirm on', async () => {
+    const nothing = await runWithApi(registerNodesCommands, ['nodes', 'approve-labels', '3', '--yes'], asking(null))
+    expect(nothing.error?.message).toMatch(/asks for no other labels/)
+    const unattended = await runWithApi(registerNodesCommands, ['nodes', 'approve-labels', '3'], asking({ gpu: 'true' }), { stdin: '' })
+    expect(unattended.error?.message).toMatch(/not an interactive terminal/)
+    expect([...nothing.requests, ...unattended.requests]).not.toContain(approve)
   })
 })
 
