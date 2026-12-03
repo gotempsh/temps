@@ -1041,6 +1041,8 @@ fn a_job_removes_its_directory_but_nothing_mounted_in_it() {
         assert!(dir.take().unwrap().remove().is_err());
         assert!(dir.path().join("filesystem/kept").exists());
         assert!(host.checkout().join("repository/README").exists());
-        assert!(!dir.path().join("removable").exists());
+        // Where the kernel does not tell mounts apart, nothing is entered.
+        let told_apart = Dir::open_path(base).unwrap().identity().mount.is_some();
+        assert_eq!(dir.path().join("removable").exists(), !told_apart);
     });
 }

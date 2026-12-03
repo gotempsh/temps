@@ -227,6 +227,7 @@ fn create_dir(
             name,
             path,
             identity,
+            deployment_id,
             lock,
         })),
     })
@@ -311,6 +312,7 @@ struct Held {
     name: OsString,
     path: PathBuf,
     identity: Identity,
+    deployment_id: i32,
     lock: File,
 }
 
@@ -408,21 +410,20 @@ impl Drop for PendingRemoval {
 
 impl Held {
     /// Remove the directory this process created, and nothing in its place.
-    fn remove(self) -> Result<(), ScratchError> {
+    fn remove(mut self) -> Result<(), ScratchError> {
         let removed = self.remove_created();
         // The lock must outlive the directory: it tells that it is in use.
         drop(self.lock);
         removed
     }
 
-    fn remove_created(&self) -> Result<(), ScratchError> {
+    fn remove_created(&mut self) -> Result<(), ScratchError> {
+        let path = self.path.display().to_string();
         let failed = |source| ScratchError::Remove {
-            path: self.path.display().to_string(),
+            path: path.clone(),
             source,
         };
-        let replaced = || ScratchError::Replaced {
-            path: self.path.display().to_string(),
-        };
+        let replaced = || ScratchError::Replaced { path: path.clone() };
         let root = match Dir::open_path(&self.root) {
             Ok(root) => root,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -448,7 +449,7 @@ impl Held {
         }
         let mut pass = 1;
         loop {
-            match remove_created(&root, &self.name, &mut created) {
+            match self.remove_opened(&root, &mut created) {
                 // Something still writes to it.
                 Err(error)
                     if pass < REMOVE_PASSES
@@ -461,31 +462,31 @@ impl Held {
             }
         }
     }
-}
 
-/// Remove `created`, which is called `name` in `root`. The lock file goes
-/// last, and comes back if the directory stays: without it, that would no
-/// longer be recognised as a scratch one.
-fn remove_created(root: &Dir, name: &OsStr, created: &mut Dir) -> std::io::Result<()> {
-    let lock = OsStr::new(LOCK_FILE_NAME);
-    created.remove_contents(&Removal {
-        best_effort: true,
-        keep: Some(lock),
-        ..Default::default()
-    })?;
-    remove_empty(root, name, created)
-}
-
-fn remove_empty(root: &Dir, name: &OsStr, created: &Dir) -> std::io::Result<()> {
-    let lock = OsStr::new(LOCK_FILE_NAME);
-    match created.remove_file(lock) {
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
-        _ => {}
+    /// The lock file goes last, and comes back locked if the directory stays:
+    /// without it, that would be recognised neither as a scratch one nor as
+    /// one that is in use.
+    fn remove_opened(&mut self, root: &Dir, created: &mut Dir) -> std::io::Result<()> {
+        created.remove_contents(&Removal {
+            best_effort: true,
+            keep: Some(OsStr::new(LOCK_FILE_NAME)),
+            ..Default::default()
+        })?;
+        self.remove_empty(root, created)
     }
-    root.remove_dir(name).inspect_err(|_| {
-        // Gone with the directory, or it cannot be written either.
-        let _ = created.create_file(lock);
-    })
+
+    fn remove_empty(&mut self, root: &Dir, created: &Dir) -> std::io::Result<()> {
+        match created.remove_file(OsStr::new(LOCK_FILE_NAME)) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
+        root.remove_dir(&self.name).inspect_err(|_| {
+            // It fails if the directory is gone, or cannot be written either.
+            if let Ok(lock) = lock_new_dir(created, &self.path, self.deployment_id) {
+                self.lock = lock;
+            }
+        })
+    }
 }
 
 /// The scratch directory a job owns, if it has created one.

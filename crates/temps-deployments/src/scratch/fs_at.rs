@@ -87,8 +87,8 @@ impl Entry {
             mode: u32::from(found.stx_mode) & 0o7777,
             links: u64::from(found.stx_nlink),
             bytes: found.stx_blocks.saturating_mul(512),
-            changed: timestamp(found.stx_ctime.tv_sec, u64::from(found.stx_ctime.tv_nsec)),
-            modified: timestamp(found.stx_mtime.tv_sec, u64::from(found.stx_mtime.tv_nsec)),
+            changed: timestamp(found.stx_ctime.tv_sec, u64::from(found.stx_ctime.tv_nsec))?,
+            modified: timestamp(found.stx_mtime.tv_sec, u64::from(found.stx_mtime.tv_nsec))?,
         })
     }
 
@@ -124,8 +124,8 @@ impl Entry {
             mode: found.st_mode as u32 & 0o7777,
             links: found.st_nlink as u64,
             bytes: (found.st_blocks as u64).saturating_mul(512),
-            changed: timestamp(found.st_ctime as i64, found.st_ctime_nsec as u64),
-            modified: timestamp(found.st_mtime as i64, found.st_mtime_nsec as u64),
+            changed: timestamp(found.st_ctime as i64, found.st_ctime_nsec as u64)?,
+            modified: timestamp(found.st_mtime as i64, found.st_mtime_nsec as u64)?,
         })
     }
 }
@@ -139,14 +139,21 @@ fn kind(mode: u32) -> Kind {
     }
 }
 
-fn timestamp(seconds: i64, nanoseconds: u64) -> SystemTime {
-    let since_epoch = Duration::new(
-        u64::try_from(seconds).unwrap_or(0),
-        u32::try_from(nanoseconds).unwrap_or(0),
-    );
-    SystemTime::UNIX_EPOCH
-        .checked_add(since_epoch)
-        .unwrap_or_else(SystemTime::now)
+/// The fraction counts forward, before 1970 too.
+fn timestamp(seconds: i64, nanoseconds: u64) -> io::Result<SystemTime> {
+    let whole = Duration::from_secs(seconds.unsigned_abs());
+    let second = if seconds < 0 {
+        SystemTime::UNIX_EPOCH.checked_sub(whole)
+    } else {
+        SystemTime::UNIX_EPOCH.checked_add(whole)
+    };
+    second
+        .and_then(|second| second.checked_add(Duration::from_nanos(nanoseconds)))
+        .ok_or_else(|| {
+            io::Error::other(format!(
+                "cannot represent the time {seconds}.{nanoseconds:09}"
+            ))
+        })
 }
 
 /// An open directory.

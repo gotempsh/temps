@@ -23,9 +23,10 @@
 //! - nothing in it changed for [`UNLOCKED_MIN_AGE`], nor since this process
 //!   saw it at least [`LEGACY_GRACE`] ago by a clock that cannot be set, which
 //!   is also the time an operator has to look at it;
-//! - no container of the local Docker daemon, running or stopped, mounts
-//!   anything inside it, and no process has it mounted, open, mapped or as its
-//!   working directory.
+//! - no container of the local Docker daemon, running or stopped, mounts it,
+//!   anything in it or a directory it is in (but `/`), and no process has it
+//!   mounted, open, mapped or as its working directory, or has anything
+//!   mounted in it.
 //!
 //! Right before the removal it is renamed, so that nobody comes to use it any
 //! more. Then the records, Docker and `/proc` are asked again and the tree is
@@ -196,7 +197,7 @@ pub enum KeptReason {
     /// In the scratch root of this version, where nothing is removed but by
     /// the job that created it.
     LeftBehind,
-    /// A container mounts something inside it.
+    /// A container mounts it, something in it or a directory it is in.
     Mounted,
     /// A process uses it.
     Used(String),
@@ -246,7 +247,9 @@ impl std::fmt::Display for KeptReason {
                 "left behind by a Temps process that was killed; Temps removes nothing here by \
                  itself",
             ),
-            Self::Mounted => f.write_str("a container, running or stopped, mounts it"),
+            Self::Mounted => f.write_str(
+                "a container, running or stopped, mounts it, something in it or a directory it is in",
+            ),
             Self::Used(why) => write!(f, "in use: {why}"),
             Self::Recent => f.write_str("changed recently"),
             Self::Waiting(why) => write!(f, "not decided yet: {why}"),
@@ -275,8 +278,8 @@ struct Seen {
     kept_until: Option<(Instant, KeptReason)>,
     legacy: bool,
     bytes: Option<u64>,
-    /// The reason an operator was last told.
-    told: Option<String>,
+    /// The reason an operator was last told, and what it was told about.
+    told: Option<(String, Option<Proof>)>,
 }
 
 /// Minimum ages, replaced in tests.
@@ -573,16 +576,19 @@ impl ScratchSweeper {
             };
             let bytes = seen.bytes;
             let text = reason.to_string();
-            let telling = reason.needs_operator() || *reason == KeptReason::Grace;
+            let grace = *reason == KeptReason::Grace;
+            let telling = reason.needs_operator() || grace;
+            // What will be removed is told again when it is not the same.
+            let tell = (text.clone(), seen.proof.filter(|_| grace));
             if !telling {
                 tracing::debug!(
                     path = %path.display(),
                     reason = %text,
                     "Left a deployment directory alone"
                 );
-            } else if seen.told.as_ref() != Some(&text) {
-                seen.told = Some(text.clone());
-                if *reason == KeptReason::Grace {
+            } else if seen.told.as_ref() != Some(&tell) {
+                seen.told = Some(tell);
+                if grace {
                     tracing::warn!(
                         path = %path.display(),
                         bytes,
@@ -596,8 +602,9 @@ impl ScratchSweeper {
                         path = %path.display(),
                         bytes,
                         reason = %text,
-                        "Keeping an abandoned deployment directory; check it for data, then remove it \
-                         by hand (see kept-directories.json in the deployment scratch directory)"
+                        "Keeping an abandoned deployment directory. Do not remove it while it is in \
+                         use or its data is needed; what to do for this reason is under \
+                         'Directories Temps keeps' in the troubleshooting reference"
                     );
                 }
             }
@@ -924,10 +931,15 @@ impl Policy {
             ));
         };
         // A mount source may be spelled through a link and may no longer
-        // exist, so compare it both ways.
-        if sources.iter().any(|source| {
-            source.starts_with(path) || canonicalize_existing_prefix(source).starts_with(path)
-        }) {
+        // exist, so compare it both ways. Containers that watch the host mount
+        // all of it, which says nothing about this directory.
+        let concerns = |source: &Path| {
+            source.starts_with(path) || (path.starts_with(source) && source != Path::new("/"))
+        };
+        if sources
+            .iter()
+            .any(|source| concerns(source) || concerns(&canonicalize_existing_prefix(source)))
+        {
             return Err(KeptReason::Mounted);
         }
         if let Some(why) = self.host_use.used_by(path) {

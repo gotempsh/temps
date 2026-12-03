@@ -47,7 +47,36 @@ impl Proc {
             .unknown_for(Path::new(DIRECTORY))
             .map(str::to_string)
     }
+
+    /// Put `pids` into the mount namespace of the first.
+    fn share_namespace(&self, pids: &[&str]) {
+        let path = |pid: &str| self.0.path().join(pid).join("ns/mnt");
+        for pid in &pids[1..] {
+            std::fs::remove_file(path(pid)).unwrap();
+            std::fs::hard_link(path(pids[0]), path(pid)).unwrap();
+        }
+    }
+
+    /// What is found when only these are looked at, in this order, and why it
+    /// may not be all.
+    fn scan_in_order(&self, pids: &[&str]) -> (Option<String>, Option<String>) {
+        let mut located = Located::default();
+        located.paths.insert(DIRECTORY.into());
+        let inside = Path::new("/").join(Path::new(DIRECTORY).strip_prefix("/tmp").unwrap());
+        let of_device = located.by_device.entry("0:33".to_string()).or_default();
+        of_device.insert(inside, DIRECTORY.into());
+        let (mut found, mut seen) = (HostUse::default(), Processes::default());
+        for pid in pids {
+            found.scan_task(&self.0.path().join(pid), pid, &located, &mut seen);
+        }
+        let used = found.used_by(Path::new(DIRECTORY)).map(str::to_string);
+        (used, seen.finish())
+    }
 }
+
+/// The checkout, mounted elsewhere.
+const ELSEWHERE: &str =
+    "90 80 0:33 /temps-deployments/deployment-12-1700000000 /x rw - tmpfs x rw\n";
 
 #[test]
 fn an_unused_directory_is_neither_used_nor_unknown() {
@@ -116,12 +145,20 @@ fn the_real_proc_shows_what_a_thread_alone_has_open() {
     let thread = std::thread::spawn(move || {
         // SAFETY: gives this thread, which ends with the test, its own copy
         // of the table of open files.
-        assert_eq!(unsafe { libc::unshare(libc::CLONE_FILES) }, 0);
+        if unsafe { libc::unshare(libc::CLONE_FILES) } != 0 {
+            opened.send(Err(std::io::Error::last_os_error())).unwrap();
+            return;
+        }
         let _open = std::fs::File::create(file).unwrap();
-        opened.send(()).unwrap();
+        opened.send(Ok(())).unwrap();
         let _ = wait_release.recv();
     });
-    wait_opened.recv().unwrap();
+    if let Err(error) = wait_opened.recv().unwrap() {
+        let denied = [libc::EPERM, libc::ENOSYS].map(Some);
+        assert!(denied.contains(&error.raw_os_error()), "{error}");
+        println!("a thread cannot have files of its own here; skipping");
+        return;
+    }
     let scan = HostUse::scan(Path::new("/proc"), std::slice::from_ref(&path));
     drop(release);
     thread.join().unwrap();
@@ -308,47 +345,38 @@ fn processes_hidden_from_this_user_make_every_directory_unknown() {
 /// A namespace is known once the mounts of one of its processes were read.
 #[test]
 fn an_unreadable_process_does_not_hide_the_mounts_of_its_namespace() {
-    let proc = Proc::new(HOST_MOUNTS);
-    let mounts = "90 80 0:33 /temps-deployments/deployment-12-1700000000 /x rw - tmpfs x rw\n";
-    for pid in ["41", "42"] {
-        let namespace = proc.process(pid, mounts).join("ns/mnt");
-        if pid == "42" {
-            std::fs::remove_file(&namespace).unwrap();
-            std::fs::hard_link(proc.0.path().join("41/ns/mnt"), &namespace).unwrap();
+    for order in [["41", "42"], ["42", "41"]] {
+        let proc = Proc::new(HOST_MOUNTS);
+        for pid in order {
+            proc.process(pid, ELSEWHERE);
         }
+        proc.share_namespace(&order);
+        std::fs::remove_file(proc.0.path().join("41/mountinfo")).unwrap();
+        let (used, _) = proc.scan_in_order(&order);
+        assert!(used.unwrap().contains("process 42"));
+        assert!(proc.used_by().is_some());
     }
-    let first = std::fs::read_dir(proc.0.path())
-        .unwrap()
-        .flatten()
-        .find(|entry| ["41", "42"].iter().any(|pid| entry.file_name() == *pid))
-        .unwrap();
-    std::fs::remove_file(first.path().join("mountinfo")).unwrap();
-    assert!(proc.used_by().is_some());
 }
 
-/// One that was read first may list no mounts at all.
+/// It may list no mounts at all.
 #[test]
 fn a_process_with_another_root_does_not_speak_for_its_namespace() {
-    let proc = Proc::new(HOST_MOUNTS);
-    let mounts = "90 80 0:33 /temps-deployments/deployment-12-1700000000 /x rw - tmpfs x rw\n";
-    for pid in ["41", "42"] {
-        let namespace = proc.process(pid, mounts).join("ns/mnt");
-        if pid == "42" {
-            std::fs::remove_file(&namespace).unwrap();
-            std::fs::hard_link(proc.0.path().join("41/ns/mnt"), &namespace).unwrap();
+    let jail = tempfile::tempdir().unwrap();
+    for order in [["41", "42"], ["42", "41"]] {
+        for mounts in [ELSEWHERE, HOST_MOUNTS] {
+            let proc = Proc::new(HOST_MOUNTS);
+            proc.process("41", "");
+            proc.process("42", mounts);
+            proc.share_namespace(&order);
+            std::fs::remove_file(proc.0.path().join("41/root")).unwrap();
+            symlink(jail.path(), proc.0.path().join("41/root")).unwrap();
+            let (used, unknown) = proc.scan_in_order(&order);
+            assert_eq!(used.is_some(), mounts == ELSEWHERE);
+            assert_eq!(unknown, None, "the other one shows it");
+            assert_eq!(proc.used_by().is_some(), mounts == ELSEWHERE);
+            assert_eq!(proc.unknown(), None);
         }
     }
-    let first = std::fs::read_dir(proc.0.path())
-        .unwrap()
-        .flatten()
-        .find(|entry| ["41", "42"].iter().any(|pid| entry.file_name() == *pid))
-        .unwrap()
-        .path();
-    let jail = tempfile::tempdir().unwrap();
-    std::fs::write(first.join("mountinfo"), "").unwrap();
-    std::fs::remove_file(first.join("root")).unwrap();
-    symlink(jail.path(), first.join("root")).unwrap();
-    assert!(proc.used_by().is_some());
 }
 
 /// Nobody there shows what is mounted outside it.
@@ -364,20 +392,25 @@ fn a_namespace_with_nothing_but_a_chroot_is_unknown() {
         why.contains("process 41") && why.contains("chroot"),
         "{why}"
     );
+}
 
-    // Another process there shows it, whichever of them is read first.
-    for pids in [["41", "42"], ["42", "41"]] {
+/// Another filesystem, which a process in another namespace has in the
+/// directory. Removing the directory would take it away from there.
+#[test]
+fn a_mount_on_something_in_the_directory_counts() {
+    let name = Path::new(DIRECTORY).file_name().unwrap().to_str().unwrap();
+    for (path, expected) in [
+        (format!("{DIRECTORY}/repository/data"), true),
+        (DIRECTORY.to_string(), true),
+        (format!("/host/{name}/repository/a\\040b"), true),
+        (format!("{DIRECTORY}0/repository/data"), false),
+        ("/tmp/temps-deployments".to_string(), false),
+    ] {
         let proc = Proc::new(HOST_MOUNTS);
-        for pid in pids {
-            proc.process(pid, HOST_MOUNTS);
-        }
-        let path = |name: &str| proc.0.path().join(name);
-        std::fs::remove_file(path("42/ns/mnt")).unwrap();
-        std::fs::hard_link(path("41/ns/mnt"), path("42/ns/mnt")).unwrap();
-        std::fs::remove_file(path("41/root")).unwrap();
-        symlink(jail.path(), path("41/root")).unwrap();
+        let mounts = format!("{HOST_MOUNTS}95 30 0:77 / {path} rw - tmpfs x rw\n");
+        proc.process("41", &mounts);
+        assert_eq!(proc.used_by().is_some(), expected, "{path}");
         assert_eq!(proc.unknown(), None);
-        assert_eq!(proc.used_by(), None);
     }
 }
 

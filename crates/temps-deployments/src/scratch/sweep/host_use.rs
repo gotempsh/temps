@@ -126,6 +126,13 @@ struct Located {
     by_device: HashMap<String, HashMap<PathBuf, PathBuf>>,
 }
 
+impl Located {
+    fn named_in(&self, path: &Path) -> Option<&PathBuf> {
+        let mut names = path.components().map(|component| component.as_os_str());
+        names.find_map(|name| self.names.get(name))
+    }
+}
+
 /// What was seen of the processes so far.
 #[derive(Default)]
 struct Processes {
@@ -142,6 +149,18 @@ struct Processes {
 impl Processes {
     fn blind(&mut self, why: impl FnOnce() -> String) {
         self.blind.get_or_insert_with(why);
+    }
+
+    /// Why something may have been missed, now that all were looked at.
+    fn finish(mut self) -> Option<String> {
+        self.partly
+            .retain(|inode, _| !self.namespaces.contains(inode));
+        if let Some(pid) = self.partly.values().next().cloned() {
+            self.blind(|| {
+                format!("process {pid} is in a chroot, so it does not show every mount it may use")
+            });
+        }
+        self.blind
     }
 }
 
@@ -286,14 +305,7 @@ impl HostUse {
                 }
             }
         }
-        seen.partly
-            .retain(|inode, _| !seen.namespaces.contains(inode));
-        if let Some(pid) = seen.partly.values().next().cloned() {
-            seen.blind(|| {
-                format!("process {pid} is in a chroot, so it does not show every mount it may use")
-            });
-        }
-        if let Some(why) = seen.blind {
+        if let Some(why) = seen.finish() {
             self.blind_to(located, &why);
         }
     }
@@ -351,16 +363,19 @@ impl HostUse {
             return;
         }
         let read = read_mounts(&task.join("mountinfo"), |mount| {
+            // What is mounted on something in it names the directory where it
+            // is mounted, whatever path leads there.
             let Some(directory) = located
                 .by_device
                 .get(&mount.device)
                 .and_then(|paths| mount.root.ancestors().find_map(|path| paths.get(path)))
+                .or_else(|| located.named_in(&mount.mount_point))
             else {
                 return;
             };
             self.used.entry(directory.clone()).or_insert_with(|| {
                 format!(
-                    "process {pid} has it mounted at '{}'",
+                    "process {pid} has it, or something in it, mounted at '{}'",
                     mount.mount_point.display()
                 )
             });
@@ -402,8 +417,7 @@ impl HostUse {
     }
 
     fn note_file(&mut self, file: &Path, pid: &str, located: &Located) {
-        let mut names = file.components().map(|component| component.as_os_str());
-        if let Some(directory) = names.find_map(|name| located.names.get(name)) {
+        if let Some(directory) = located.named_in(file) {
             self.used
                 .entry(directory.clone())
                 .or_insert_with(|| format!("process {pid} uses '{}'", file.display()));

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use super::*;
+use std::future::Future;
 use std::time::Duration;
 
 fn mode(path: &Path) -> u32 {
@@ -48,7 +49,7 @@ async fn a_loose_root_is_made_private_again() {
     std::fs::create_dir(root.path()).unwrap();
     std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
 
-    let _dir = root.create(1).await.unwrap();
+    let _dir = root.create_dir(1, false).await.unwrap();
     assert_eq!(mode(root.path()), 0o700);
 }
 
@@ -80,8 +81,8 @@ async fn a_root_that_is_a_link_or_a_file_is_refused() {
 async fn the_same_deployment_never_shares_a_directory() {
     let data = tempfile::tempdir().unwrap();
     let root = DeploymentScratchRoot::new(data.path());
-    let first = root.create(100).await.unwrap();
-    let second = root.create(100).await.unwrap();
+    let first = root.create_dir(100, false).await.unwrap();
+    let second = root.create_dir(100, false).await.unwrap();
     assert_ne!(first.path(), second.path());
     first.remove().await.unwrap();
     assert!(second.path().is_dir());
@@ -92,7 +93,7 @@ async fn the_same_deployment_never_shares_a_directory() {
 async fn remove_deletes_the_tree_once() {
     let data = tempfile::tempdir().unwrap();
     let dir = DeploymentScratchRoot::new(data.path())
-        .create(1)
+        .create_dir(1, false)
         .await
         .unwrap();
     std::fs::create_dir_all(dir.path().join("repository/src")).unwrap();
@@ -108,7 +109,7 @@ async fn remove_deletes_the_tree_once() {
 async fn dropping_removes_the_tree() {
     let data = tempfile::tempdir().unwrap();
     let dir = DeploymentScratchRoot::new(data.path())
-        .create(1)
+        .create_dir(1, false)
         .await
         .unwrap();
     let path = dir.path().to_path_buf();
@@ -122,7 +123,7 @@ async fn dropping_removes_the_tree() {
 async fn read_only_directories_are_removed() {
     let data = tempfile::tempdir().unwrap();
     let dir = DeploymentScratchRoot::new(data.path())
-        .create(1)
+        .create_dir(1, false)
         .await
         .unwrap();
     let cache = dir.path().join("repository/cache/module");
@@ -141,7 +142,7 @@ async fn read_only_directories_are_removed() {
 async fn a_failed_removal_keeps_the_lock_file_and_releases_the_lock() {
     let data = tempfile::tempdir().unwrap();
     let dir = DeploymentScratchRoot::new(data.path())
-        .create(1)
+        .create_dir(1, false)
         .await
         .unwrap();
     // Unreadable and so not removable, whoever runs the test but root.
@@ -174,7 +175,7 @@ async fn a_link_in_the_tree_is_removed_but_not_followed() {
     std::fs::write(outside.path().join("keep"), "x").unwrap();
     std::fs::set_permissions(outside.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
     let dir = DeploymentScratchRoot::new(data.path())
-        .create(1)
+        .create_dir(1, false)
         .await
         .unwrap();
     std::os::unix::fs::symlink(outside.path(), dir.path().join("link")).unwrap();
@@ -206,7 +207,7 @@ async fn the_keep_flag_leaves_directories_on_disk() {
 async fn the_lock_is_held_exactly_as_long_as_the_directory_is_in_use() {
     let data = tempfile::tempdir().unwrap();
     let dir = DeploymentScratchRoot::new(data.path())
-        .create(1)
+        .create_dir(1, false)
         .await
         .unwrap();
     let lock = File::open(dir.path().join(LOCK_FILE_NAME)).unwrap();
@@ -228,7 +229,7 @@ async fn only_the_directory_that_was_created_is_removed() {
             let data = tempfile::tempdir().unwrap();
             let outside = tempfile::tempdir().unwrap();
             let root = DeploymentScratchRoot::new(data.path());
-            let dir = root.create(1).await.unwrap();
+            let dir = root.create_dir(1, false).await.unwrap();
             let (created, name) = (dir.path(), dir.path().file_name().unwrap());
             std::fs::create_dir(outside.path().join(name)).unwrap();
             for directory in [outside.path().to_path_buf(), outside.path().join(name)] {
@@ -266,7 +267,7 @@ async fn only_the_directory_that_was_created_is_removed() {
 async fn nothing_is_removed_from_another_root() {
     let data = tempfile::tempdir().unwrap();
     let root = DeploymentScratchRoot::new(data.path());
-    let dir = root.create(1).await.unwrap();
+    let dir = root.create_dir(1, false).await.unwrap();
     let moved = data.path().join("moved");
     std::fs::rename(root.path(), &moved).unwrap();
     std::fs::create_dir(root.path()).unwrap();
@@ -281,10 +282,10 @@ async fn nothing_is_removed_from_another_root() {
 async fn a_directory_that_is_gone_is_removed() {
     let data = tempfile::tempdir().unwrap();
     let root = DeploymentScratchRoot::new(data.path());
-    let dir = root.create(1).await.unwrap();
+    let dir = root.create_dir(1, false).await.unwrap();
     std::fs::remove_dir_all(dir.path()).unwrap();
     dir.remove().await.unwrap();
-    let dir = root.create(1).await.unwrap();
+    let dir = root.create_dir(1, false).await.unwrap();
     std::fs::remove_dir_all(root.path()).unwrap();
     dir.remove().await.unwrap();
 }
@@ -301,18 +302,24 @@ fn a_removal_that_never_ran_is_done_when_the_runtime_shuts_down() {
             .max_blocking_threads(1)
             .build()
             .unwrap();
-        let dir = runtime.block_on(root.create(1)).unwrap();
+        let dir = runtime.block_on(root.create_dir(1, false)).unwrap();
         let path = dir.path().to_path_buf();
         std::fs::write(path.join("file"), "x").unwrap();
         let (release, wait) = std::sync::mpsc::channel::<()>();
         runtime.spawn_blocking(move || wait.recv());
         if explicit {
-            runtime.spawn(async move { dir.remove().await });
+            runtime.block_on(async {
+                let mut removing = std::pin::pin!(dir.remove());
+                let first = std::future::poll_fn(|context| {
+                    std::task::Poll::Ready(removing.as_mut().poll(context))
+                });
+                assert!(first.await.is_pending());
+            });
+            assert!(dir.take().is_none(), "it has begun");
         } else {
             let _entered = runtime.enter();
             drop(dir);
         }
-        std::thread::sleep(Duration::from_millis(100));
         assert!(path.exists(), "it waits for the only thread");
         runtime.shutdown_background();
         drop(release);
@@ -331,13 +338,19 @@ fn a_removal_that_never_ran_is_done_when_the_runtime_shuts_down() {
 fn a_directory_that_stays_keeps_its_lock_file() {
     let data = tempfile::tempdir().unwrap();
     let dir = create_dir(data.path(), 1, false).unwrap();
-    let held = dir.take().unwrap();
+    let mut held = dir.take().unwrap();
     let root = Dir::open_path(data.path()).unwrap();
     let created = root.open(&held.name).unwrap();
     std::fs::write(dir.path().join("late"), "x").unwrap();
-    assert!(remove_empty(&root, &held.name, &created).is_err());
-    assert!(dir.path().join(LOCK_FILE_NAME).exists());
-    assert!(dir.path().join("late").exists());
+    // Every time: it is tried again, and is in use until then.
+    for _ in 0..2 {
+        assert!(held.remove_empty(&root, &created).is_err());
+        let lock = File::open(dir.path().join(LOCK_FILE_NAME)).unwrap();
+        assert!(matches!(lock.try_lock(), Err(TryLockError::WouldBlock)));
+        let info: serde_json::Value = serde_json::from_reader(lock).unwrap();
+        assert_eq!(info["deployment_id"], 1);
+        assert!(dir.path().join("late").exists());
+    }
     held.remove().unwrap();
     assert!(!dir.path().exists());
 }
@@ -366,12 +379,17 @@ fn the_lock_is_not_made_by_path() {
 async fn a_root_of_another_user_is_refused() {
     let data = tempfile::tempdir().unwrap();
     let root = DeploymentScratchRoot::new(data.path());
-    root.create(1).await.unwrap().remove().await.unwrap();
+    root.create_dir(1, false)
+        .await
+        .unwrap()
+        .remove()
+        .await
+        .unwrap();
     if std::os::unix::fs::lchown(root.path(), Some(4242), None).is_err() {
         println!("not running as root; skipping");
         return;
     }
-    let error = root.create(1).await.unwrap_err();
+    let error = root.create_dir(1, false).await.unwrap_err();
     assert!(
         matches!(error, ScratchError::RootOfAnotherUser { owner: 4242, .. }),
         "{error}"
@@ -389,5 +407,19 @@ fn nothing_is_removed_by_path() {
         "remove_tree",
     ] {
         assert!(!here.contains(word), "mod.rs has '{word}'");
+    }
+}
+
+#[test]
+fn times_before_1970_are_kept() {
+    let epoch = SystemTime::UNIX_EPOCH;
+    let data = tempfile::tempdir().unwrap();
+    let file = File::create(data.path().join("file")).unwrap();
+    for (time, sign) in [(1500, false), (2000, false), (1500, true), (2000, true)] {
+        let time = Duration::from_millis(time);
+        let time = if sign { epoch - time } else { epoch + time };
+        file.set_modified(time).unwrap();
+        let dir = Dir::open_path(data.path()).unwrap();
+        assert_eq!(dir.stat(OsStr::new("file")).unwrap().modified, time);
     }
 }
