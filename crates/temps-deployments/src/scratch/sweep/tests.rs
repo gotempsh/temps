@@ -177,6 +177,7 @@ impl Host {
             grace: Duration::ZERO,
             observation: Duration::ZERO,
             recheck: Duration::ZERO,
+            since_read: Duration::from_secs(3600),
         };
         sweeper
     }
@@ -1003,14 +1004,31 @@ struct ChangingRecords {
     stable: usize,
     first: Records,
     then: Records,
+    /// Runs when they are read after that.
+    meanwhile: Box<dyn Fn() + Send + Sync>,
 }
 
 impl ChangingRecords {
     fn now(&self) -> &Records {
         match self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
             call if call < self.stable => &self.first,
-            _ => &self.then,
+            _ => {
+                (self.meanwhile)();
+                &self.then
+            }
         }
+    }
+
+    /// Records that stay the same while `write` changes `path`.
+    fn while_writing(record: DeploymentRecord, path: &Path, write: fn(&Path)) -> Arc<Self> {
+        let path = path.to_path_buf();
+        Arc::new(Self {
+            calls: Default::default(),
+            stable: 1,
+            first: Records(Some(vec![record.clone()])),
+            then: Records(Some(vec![record])),
+            meanwhile: Box::new(move || write(&path)),
+        })
     }
 }
 
@@ -1115,6 +1133,7 @@ async fn records_that_change_during_a_sweep_keep_the_directory() {
             stable: 1,
             first: Records(Some(vec![built(12, &path)])),
             then: Records(Some(then)),
+            meanwhile: Box::new(|| {}),
         });
         let report = sweeper.sweep().await.unwrap();
         let reason = kept(&report, &path);
@@ -1148,13 +1167,7 @@ async fn what_is_written_during_a_sweep_keeps_the_directory() {
         let (legacy, mut sweeper) = ready_to_remove(&host).await;
         // So that a later change has a later time, however coarse the clock.
         tokio::time::sleep(Duration::from_millis(20)).await;
-        let path = legacy.clone();
-        sweeper.mounts = Arc::new(Changing {
-            calls: Default::default(),
-            first: Vec::new(),
-            then: Vec::new(),
-            meanwhile: Box::new(move || write(&path)),
-        });
+        sweeper.records = ChangingRecords::while_writing(built(12, &legacy), &legacy, write);
         let report = sweeper.sweep().await.unwrap();
         assert_eq!(kept(&report, &legacy), KeptReason::Recent, "{what}");
         assert!(legacy.join("repository/blob").exists(), "{what}");
@@ -1163,17 +1176,9 @@ async fn what_is_written_during_a_sweep_keeps_the_directory() {
         let host = Host::new();
         let orphan = host.orphan().await;
         tokio::time::sleep(Duration::from_millis(20)).await;
-        let path = orphan.clone();
-        let mut sweeper = host.sweeper_with(
-            mounting(&[]),
-            Some(vec![composed(1, &orphan, -chrono::Duration::hours(1))]),
-        );
-        sweeper.mounts = Arc::new(Changing {
-            calls: Default::default(),
-            first: Vec::new(),
-            then: Vec::new(),
-            meanwhile: Box::new(move || write(&path)),
-        });
+        let mut sweeper = host.sweeper(mounting(&[]));
+        let record = composed(1, &orphan, -chrono::Duration::hours(1));
+        sweeper.records = ChangingRecords::while_writing(record, &orphan, write);
         let report = sweeper.sweep().await.unwrap();
         assert_eq!(kept(&report, &orphan), KeptReason::Recent, "{what}");
         assert!(orphan.join("repository/blob").exists(), "{what}");
@@ -1194,6 +1199,7 @@ async fn a_project_deleted_during_a_sweep_makes_its_contents_count() {
         stable: 1,
         first: Records(Some(vec![built(1, &orphan)])),
         then: Records(Some(Vec::new())),
+        meanwhile: Box::new(|| {}),
     });
     let report = sweeper.sweep().await.unwrap();
     let reason = kept(&report, &orphan).to_string();
@@ -1261,4 +1267,80 @@ async fn with_the_real_proc_only_what_can_be_told_is_removed() {
         assert!(matches!(kept(&report, &legacy), KeptReason::Unproven(_)));
     }
     assert!(!can_be_told || effective_uid() == 0);
+}
+
+/// What Docker says depends on whether the tree was read for the last time.
+struct AfterReading {
+    read: Arc<std::sync::atomic::AtomicBool>,
+    then: Vec<PathBuf>,
+    delay: Duration,
+}
+
+#[async_trait]
+impl ContainerMounts for AfterReading {
+    async fn inventory(&self) -> Result<MountInventory, SweepError> {
+        if !self.read.load(std::sync::atomic::Ordering::SeqCst) {
+            return Ok(MountInventory::Known(Vec::new()));
+        }
+        tokio::time::sleep(self.delay).await;
+        Ok(MountInventory::Known(self.then.clone()))
+    }
+}
+
+/// With a fake Docker that knows of `then` only after the tree was read.
+fn ask_docker_after_reading(sweeper: &mut ScratchSweeper, then: Vec<PathBuf>, delay: Duration) {
+    let read = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    sweeper.mounts = Arc::new(AfterReading {
+        read: read.clone(),
+        then,
+        delay,
+    });
+    sweeper.after_reading = Some(Arc::new(move || {
+        read.store(true, std::sync::atomic::Ordering::SeqCst);
+    }));
+}
+
+/// Created, or started and stopped again, while a large tree was read: it runs
+/// nothing that `/proc` would show.
+#[tokio::test]
+#[serial_test::serial(deployment_temp_dir_env_var)]
+async fn a_stopped_container_made_while_the_tree_is_read_keeps_its_directory() {
+    let host = Host::new();
+    let (legacy, mut sweeper) = ready_to_remove(&host).await;
+    ask_docker_after_reading(
+        &mut sweeper,
+        vec![legacy.join("repository")],
+        Duration::ZERO,
+    );
+    let report = sweeper.sweep().await.unwrap();
+    assert_eq!(kept(&report, &legacy), KeptReason::Mounted);
+    assert!(legacy.join("repository/blob").exists());
+
+    // Nor is a released lock a reason to skip asking.
+    let host = Host::new();
+    let orphan = host.orphan().await;
+    let mut sweeper = host.sweeper(mounting(&[]));
+    ask_docker_after_reading(&mut sweeper, vec![orphan.clone()], Duration::ZERO);
+    let report = sweeper.sweep().await.unwrap();
+    assert_eq!(kept(&report, &orphan), KeptReason::Mounted);
+    assert!(orphan.join("repository/blob").exists());
+}
+
+/// What is read last is no longer known to be so when Docker answers late.
+#[tokio::test]
+#[serial_test::serial(deployment_temp_dir_env_var)]
+async fn a_slow_answer_after_the_tree_was_read_keeps_the_directory() {
+    let host = Host::new();
+    let (legacy, mut sweeper) = ready_to_remove(&host).await;
+    sweeper.ages.since_read = Duration::from_millis(100);
+    ask_docker_after_reading(&mut sweeper, Vec::new(), Duration::from_millis(300));
+    let report = sweeper.sweep().await.unwrap();
+    assert_eq!(kept(&report, &legacy), KeptReason::Recent);
+    assert!(legacy.join("repository/blob").exists());
+
+    // It is removed by a later sweep that is answered in time.
+    sweeper.ages.since_read = Duration::from_secs(3600);
+    let report = sweeper.sweep().await.unwrap();
+    assert_eq!(report.removed.len(), 1, "{report:?}");
+    assert!(!legacy.exists());
 }

@@ -95,6 +95,10 @@ const MIN_OBSERVATION: Duration = Duration::from_secs(30 * 60);
 /// A directory kept for what it holds is not read again until then.
 const RECHECK_KEPT: Duration = Duration::from_secs(24 * 60 * 60);
 
+/// How long asking Docker and `/proc` who uses a directory may take after its
+/// contents were read for the last time. Both answer within milliseconds.
+const MAX_SINCE_READ: Duration = Duration::from_secs(2);
+
 /// Between two removals, so that a large backlog does not starve the disk.
 const REMOVE_PAUSE: Duration = Duration::from_millis(250);
 
@@ -309,6 +313,7 @@ struct Ages {
     grace: Duration,
     observation: Duration,
     recheck: Duration,
+    since_read: Duration,
 }
 
 /// Removes abandoned scratch directories. See the [module docs](self).
@@ -322,6 +327,9 @@ pub struct ScratchSweeper {
     /// Who must own everything in a directory without a lock.
     file_owner: u32,
     proc_root: PathBuf,
+    /// Runs between reading a tree for the last time and asking who uses it.
+    #[cfg(test)]
+    after_reading: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Only directories that still exist, so as many as candidates.
     seen: HashMap<PathBuf, Seen>,
 }
@@ -355,10 +363,13 @@ impl ScratchSweeper {
                 grace: LEGACY_GRACE,
                 observation: MIN_OBSERVATION,
                 recheck: RECHECK_KEPT,
+                since_read: MAX_SINCE_READ,
             },
             directory_owner: effective_uid(),
             file_owner: effective_uid(),
             proc_root: PathBuf::from("/proc"),
+            #[cfg(test)]
+            after_reading: None,
             seen: HashMap::new(),
         }
     }
@@ -502,18 +513,28 @@ impl ScratchSweeper {
             .records_of(std::slice::from_ref(&candidate))
             .await?
             .remove(&candidate.path);
+        // The tree takes longest, so it is read before asking who uses it.
+        let (candidate, mut policy, cleared, unchanged) = tokio::task::spawn_blocking(move || {
+            let unchanged = policy.contents_unchanged(&candidate, &cleared);
+            (candidate, policy, cleared, unchanged)
+        })
+        .await?;
+        if let Err(reason) = unchanged {
+            return Ok((candidate, Err(reason)));
+        }
+        let read_at = Instant::now();
+        #[cfg(test)]
+        if let Some(after_reading) = &self.after_reading {
+            after_reading();
+        }
         policy.mounts = self.mounts.inventory().await?;
         let proc_root = self.proc_root.clone();
         Ok(tokio::task::spawn_blocking(move || {
-            // Before `/proc`, where whoever is still writing shows up.
-            if let Err(reason) = policy.contents_unchanged(&candidate, &cleared) {
-                return (candidate, Err(reason));
-            }
             policy.host_use = Arc::new(HostUse::scan(
                 &proc_root,
                 std::slice::from_ref(&candidate.path),
             ));
-            let result = policy.remove_if_unchanged(&candidate, cleared);
+            let result = policy.remove_if_unchanged(&candidate, cleared, read_at);
             (candidate, result)
         })
         .await?)
@@ -802,6 +823,7 @@ impl Policy {
         &self,
         candidate: &Candidate,
         cleared: Cleared,
+        read_at: Instant,
     ) -> Result<(), KeptReason> {
         let released = cleared.released();
         self.not_in_use(&candidate.path)?;
@@ -809,6 +831,10 @@ impl Policy {
         let created_at = candidate.created_at_unix.map(unix_time);
         // The contents were checked against the earlier records.
         if self.account_for(candidate, created_at, released)? != cleared.accounted {
+            return Err(KeptReason::Recent);
+        }
+        // Someone may have written to it and be gone since.
+        if read_at.elapsed() > self.ages.since_read {
             return Err(KeptReason::Recent);
         }
         remove_tree(&candidate.path).map_err(|error| KeptReason::RemoveFailed(error.to_string()))
