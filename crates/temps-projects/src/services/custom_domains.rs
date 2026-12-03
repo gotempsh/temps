@@ -278,12 +278,7 @@ impl CustomDomainService {
             .map(|s| AppSettings::from_json(s.data))
             .unwrap_or_default();
 
-        if settings.is_reserved_project_domain(domain) {
-            return Err(CustomDomainError::InvalidDomain(format!(
-                "'{}' is reserved by Temps itself (control-plane hostname, preview apex or preview wildcard) and cannot be assigned to a project",
-                domain
-            )));
-        }
+        Self::ensure_not_reserved_by(&settings, domain)?;
 
         // A hostname attached to a status page (#1412) is reserved for that
         // page; the proxy would never route it to the project anyway.
@@ -297,6 +292,30 @@ impl CustomDomainService {
         }
 
         Ok(settings.preview_domain)
+    }
+
+    fn ensure_not_reserved_by(
+        settings: &AppSettings,
+        domain: &str,
+    ) -> Result<(), CustomDomainError> {
+        if settings.is_reserved_project_domain(domain) {
+            return Err(CustomDomainError::InvalidDomain(format!(
+                "'{}' is reserved by Temps itself (control-plane hostname, preview apex or preview wildcard) and cannot be assigned to a project",
+                domain
+            )));
+        }
+        Ok(())
+    }
+
+    /// Refuse a domain that became the console's, or the ingress's, after
+    /// [`Self::ensure_domain_not_reserved`]. Under the hostname lock, which a
+    /// change of either takes too.
+    async fn ensure_still_not_reserved<C: ConnectionTrait>(
+        conn: &C,
+        domain: &str,
+    ) -> Result<(), CustomDomainError> {
+        let settings = temps_config::ConfigService::settings_on(conn).await?;
+        Self::ensure_not_reserved_by(&settings, domain)
     }
 
     /// Normalizes a redirect URL by adding https:// scheme if missing
@@ -622,6 +641,7 @@ impl CustomDomainService {
         let txn = self.db.begin().await?;
         let inserted = async {
             temps_entities::status_page_domains::lock_hostname_claim(&txn, &domain).await?;
+            Self::ensure_still_not_reserved(&txn, &domain).await?;
             if temps_entities::status_page_domains::attached_hostname_conflict(&txn, &domain)
                 .await?
             {
@@ -1191,6 +1211,7 @@ impl CustomDomainService {
                             new_domain,
                         )
                         .await?;
+                        Self::ensure_still_not_reserved(transaction, new_domain).await?;
                         if temps_entities::status_page_domains::attached_hostname_conflict(
                             transaction,
                             new_domain,
@@ -2024,6 +2045,66 @@ mod tests {
         assert!(
             matches!(result, Err(CustomDomainError::DuplicateDomain(_))),
             "renaming onto a generated name must be refused: {result:?}"
+        );
+    }
+
+    /// The console takes the name after the claim's first check and before it
+    /// holds the hostname lock.
+    #[tokio::test]
+    async fn a_name_the_console_takes_meanwhile_is_refused() {
+        let Some(test_db) = test_database().await else {
+            return;
+        };
+        let service = CustomDomainService::new(test_db.db.clone());
+        let (project_id, env_id) = setup_test_data(&test_db.db).await;
+        let host = "console.create-race.example.com";
+        let create = |host: &str| {
+            service.create_custom_domain(
+                project_id,
+                env_id,
+                host.to_string(),
+                None,
+                None,
+                None,
+                None,
+            )
+        };
+
+        let result =
+            temps_test_utils::claim_while_console_moves_to(test_db.db.as_ref(), host, create(host))
+                .await
+                .expect("drive the race");
+        assert!(
+            matches!(&result, Err(CustomDomainError::InvalidDomain(msg)) if msg.contains("reserved")),
+            "{result:?}"
+        );
+
+        // A rename onto such a name is a claim too.
+        let stored = create("shop.rename-race.example.com")
+            .await
+            .expect("create a domain to rename");
+        let host = "console.rename-race.example.com";
+        let result = temps_test_utils::claim_while_console_moves_to(
+            test_db.db.as_ref(),
+            host,
+            service.update_custom_domain(
+                stored.id,
+                Some(host.to_string()),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            ),
+        )
+        .await
+        .expect("drive the race");
+        assert!(
+            matches!(&result, Err(CustomDomainError::InvalidDomain(msg)) if msg.contains("reserved")),
+            "{result:?}"
         );
     }
 

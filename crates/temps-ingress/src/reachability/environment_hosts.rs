@@ -1150,7 +1150,8 @@ pub async fn set_environment_hosts(
 }
 
 /// What already holds `host`, if anything: a custom domain, an environment
-/// domain (generated or not) or a status page. Compared case-insensitively.
+/// domain (generated or not), a status page, the console or the public ingress.
+/// Compared case-insensitively.
 async fn hostname_holder<C: ConnectionTrait>(
     conn: &C,
     host: &str,
@@ -1183,6 +1184,12 @@ async fn hostname_holder<C: ConnectionTrait>(
     }
     if temps_entities::status_page_domains::attached_hostname_conflict(conn, &host).await? {
         return Ok(Some("a status page"));
+    }
+    if temps_config::ConfigService::settings_on(conn)
+        .await?
+        .is_reserved_hostname(&host)
+    {
+        return Ok(Some("the console or the public ingress"));
     }
     Ok(None)
 }
@@ -1719,10 +1726,33 @@ mod tests {
             .append_query_results([Vec::<project_custom_domains::Model>::new()])
             .append_query_results([Vec::<environment_domains::Model>::new()])
             .append_query_results([Vec::<temps_entities::status_page_domains::Model>::new()])
+            .append_query_results([Vec::<temps_entities::settings::Model>::new()])
             .into_connection();
         assert_eq!(
             hostname_holder(&db, "free.t.example.com").await.unwrap(),
             None
+        );
+    }
+
+    /// The console moved to the name after the pass read it as free.
+    #[tokio::test]
+    async fn the_consoles_name_is_held() {
+        let now = chrono::Utc::now();
+        let settings = temps_entities::settings::Model {
+            id: 1,
+            data: serde_json::json!({"external_url": "https://console.t.example.com"}),
+            created_at: now,
+            updated_at: now,
+        };
+        let db = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+            .append_query_results([Vec::<project_custom_domains::Model>::new()])
+            .append_query_results([Vec::<environment_domains::Model>::new()])
+            .append_query_results([Vec::<temps_entities::status_page_domains::Model>::new()])
+            .append_query_results([vec![settings]])
+            .into_connection();
+        assert_eq!(
+            hostname_holder(&db, "Console.t.example.com").await.unwrap(),
+            Some("the console or the public ingress")
         );
     }
 

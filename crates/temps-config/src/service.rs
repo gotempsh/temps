@@ -17,6 +17,7 @@ use thiserror::Error;
 use tracing::{debug, info, warn};
 
 mod cloud_external_url;
+mod hostname_claim;
 
 pub use cloud_external_url::{rebase_on_cloud_external_url, CloudExternalUrl};
 
@@ -2165,6 +2166,19 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
                         return Err(error.into());
                     }
                 }
+            }
+        }
+        // Claims of a hostname check, under this lock, that it is not the
+        // console's. Taking it here means one cannot pass that check while the
+        // console moves to its name.
+        if self.is_postgres() {
+            if let Err(error) =
+                hostname_claim::lock_new_console_hostname(&txn, &locked_settings, &settings).await
+            {
+                if let Err(rollback) = txn.rollback().await {
+                    warn!(%rollback, "Failed to roll back settings update");
+                }
+                return Err(error.into());
             }
         }
         // The geo section's freshness metadata belongs to the refresh job, and
