@@ -16,7 +16,8 @@ pub struct UnroutedHostSettings {
     /// Answer 404 on such a hostname instead of serving the Temps console
     /// and API on it. Temps' own hostnames (the console, internal and public
     /// ingress URLs, the domain's apex and the admin gate's allowed hosts)
-    /// are never blocked.
+    /// are never blocked. Takes effect once the external URL is set: until
+    /// then any of these names may be the console's.
     pub block: bool,
     /// Further hostnames under the application domain that keep reaching
     /// Temps while `block` is on, e.g. an extra address workers use. Exact
@@ -119,10 +120,15 @@ impl AppSettings {
     /// the console: an application host (see
     /// [`AppSettings::is_application_host`]) the operator did not allow, while
     /// the block is on.
+    ///
+    /// Without an external URL Temps cannot tell which name under the domain
+    /// is the console's, so none is blocked: a fresh install must not lose
+    /// the console on the name its operator opens it with.
     pub fn blocks_unrouted_host(&self, host: &str) -> bool {
         self.unrouted_hosts.block
             && !self.unrouted_hosts.allows(host)
             && self.is_application_host(host)
+            && self.console_hostname().is_some()
     }
 }
 
@@ -174,6 +180,25 @@ mod tests {
         let mut settings = settings();
         settings.unrouted_hosts.block = false;
         assert!(!settings.blocks_unrouted_host("gone.apps.example.com"));
+    }
+
+    /// `temps setup --wildcard-domain` without `--external-url`: the operator
+    /// may open the console on any name under the domain.
+    #[test]
+    fn nothing_is_blocked_until_the_external_url_is_set() {
+        for external_url in [None, Some(String::new()), Some("   ".to_string())] {
+            let mut settings = AppSettings {
+                external_url,
+                ..settings()
+            };
+            assert!(settings.unrouted_hosts.block);
+            assert!(!settings.blocks_unrouted_host("temps.apps.example.com"));
+            assert!(!settings.blocks_unrouted_host("gone.apps.example.com"));
+
+            settings.external_url = Some("https://temps.apps.example.com".to_string());
+            assert!(!settings.blocks_unrouted_host("temps.apps.example.com"));
+            assert!(settings.blocks_unrouted_host("gone.apps.example.com"));
+        }
     }
 
     #[test]

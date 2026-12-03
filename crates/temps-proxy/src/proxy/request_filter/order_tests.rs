@@ -1859,6 +1859,7 @@ async fn a_disabled_block_lets_unrouted_hosts_reach_the_console() {
     let f = fixture_with_settings(
         ProxyConfig::default(),
         temps_config::AppSettings {
+            external_url: Some(format!("https://{CONSOLE_HOST}")),
             preview_domain: format!("*.{APP_DOMAIN}"),
             unrouted_hosts: temps_config::UnroutedHostSettings {
                 block: false,
@@ -1868,6 +1869,22 @@ async fn a_disabled_block_lets_unrouted_hosts_reach_the_console() {
         },
     );
     send(&f.lb, &get_on("gone.apps.example.test", "/"), CLEAN_IP)
+        .await
+        .assert_forwarded("no_project");
+}
+
+/// A fresh install without an external URL answers its console on whatever
+/// name under the application domain the operator opens it with.
+#[tokio::test]
+async fn unrouted_hosts_reach_the_console_until_the_external_url_is_set() {
+    let f = fixture_with_settings(
+        ProxyConfig::default(),
+        temps_config::AppSettings {
+            preview_domain: format!("*.{APP_DOMAIN}"),
+            ..temps_config::AppSettings::default()
+        },
+    );
+    send(&f.lb, &get_on(CONSOLE_HOST, "/"), CLEAN_IP)
         .await
         .assert_forwarded("no_project");
 }

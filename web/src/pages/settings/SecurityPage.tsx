@@ -289,8 +289,9 @@ export function SecurityPage() {
               ) : (
                 'your app domain'
               )}{' '}
-              shows the Temps console. The console, internal and public callback
-              URLs and the admin gate&apos;s allowed hosts always reach Temps.
+              shows the Temps console. The 404 starts once the external URL is
+              set. The console, internal and public callback URLs and the admin
+              gate&apos;s allowed hosts always reach Temps.
             </p>
             <Label htmlFor="unrouted-allowed-hosts">Allowed hostnames</Label>
             <Textarea

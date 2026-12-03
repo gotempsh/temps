@@ -16,7 +16,8 @@ impl LoadBalancer {
     /// ingress hosts, the domain's apex, bare IPs, every other host and the
     /// hosts the operator allows (in the `unrouted_hosts` setting or the
     /// admin gate) keep reaching the console, so first access by IP and the
-    /// setup wizard still work. The operator can turn the check off.
+    /// setup wizard still work. Nothing is refused until the external URL is
+    /// set, and the operator can turn the check off.
     /// Public ingest paths under `/api/_temps` work from any host, as for the
     /// admin gate. Runs only for console fall-throughs: the route lookup is in
     /// memory and the settings read is cached.

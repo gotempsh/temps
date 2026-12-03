@@ -88080,7 +88080,7 @@
           },
           "block": {
             "default": true,
-            "description": "Answer 404 on such a hostname instead of serving the Temps console\nand API on it. Temps' own hostnames (the console, internal and public\ningress URLs, the domain's apex and the admin gate's allowed hosts)\nare never blocked.",
+            "description": "Answer 404 on such a hostname instead of serving the Temps console\nand API on it. Temps' own hostnames (the console, internal and public\ningress URLs, the domain's apex and the admin gate's allowed hosts)\nare never blocked. Takes effect once the external URL is set: until\nthen any of these names may be the console's.",
             "type": "boolean"
           }
         },

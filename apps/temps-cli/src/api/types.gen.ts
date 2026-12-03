@@ -41374,7 +41374,8 @@ export type UnroutedHostSettings = {
      * Answer 404 on such a hostname instead of serving the Temps console
      * and API on it. Temps' own hostnames (the console, internal and public
      * ingress URLs, the domain's apex and the admin gate's allowed hosts)
-     * are never blocked.
+     * are never blocked. Takes effect once the external URL is set: until
+     * then any of these names may be the console's.
      */
     block?: boolean;
 };
