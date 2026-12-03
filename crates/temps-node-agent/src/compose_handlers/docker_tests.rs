@@ -362,6 +362,21 @@ async fn data_written_after_preparation_is_refused_by_the_worker() {
     assert!(source.exists());
     assert!(!worker.generation_dir("deployment-1-a").exists());
 
+    // Nor is it stopped for a generation that is not there any more.
+    let error = worker
+        .client
+        .compose_teardown(&ComposeStackRequest {
+            project_name: worker.project.clone(),
+            generation: Some("deployment-9-gone".to_string()),
+            compose_path: Some("docker-compose.yml".to_string()),
+            remove_secrets: true,
+        })
+        .await
+        .unwrap_err();
+    assert!(!matches!(error, ComposeError::VolumesInCheckout { .. }));
+    assert!(error.to_string().contains("not prepared"), "{error}");
+    assert_eq!(worker.container(), container);
+
     for command in commands(&details) {
         run(&command);
     }

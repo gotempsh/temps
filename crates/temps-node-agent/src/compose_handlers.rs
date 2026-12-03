@@ -101,6 +101,8 @@ enum AgentComposeError {
         operation: &'static str,
         address: std::net::IpAddr,
     },
+    #[error("The stack of project '{project}' was not stopped, because Compose generation '{generation}', which was to replace it, is not prepared on this node; it may have been discarded or the agent restarted since it was prepared. Redeploy to prepare it again")]
+    NothingToMakeWayFor { project: String, generation: String },
     #[error("Worker Compose storage operation failed: {0}")]
     Storage(String),
     /// The control plane reads `details` back into the same error.
@@ -124,6 +126,11 @@ impl From<AgentComposeError> for Problem {
             AgentComposeError::NotPrepared { .. } => {
                 (StatusCode::CONFLICT, "Compose generation not prepared")
             }
+            // Not 409, which says that volumes must be copied.
+            AgentComposeError::NothingToMakeWayFor { .. } => (
+                StatusCode::PRECONDITION_FAILED,
+                "Compose generation not prepared",
+            ),
             AgentComposeError::BindAddressMoved { .. } => (
                 StatusCode::CONFLICT,
                 "Compose generation prepared for another address",
@@ -194,10 +201,22 @@ impl ComposeHostState {
         generation_dir.join("volumes-moved")
     }
 
+    async fn is_prepared(&self, project: &str, generation: &str) -> bool {
+        self.prepared
+            .lock()
+            .await
+            .contains_key(&(project.to_string(), generation.to_string()))
+    }
+
     /// Whether an agent from before the marker prepared the generation.
     fn may_hold_data(generation_dir: &Path) -> bool {
+        // Whatever cannot be told may.
+        let absent = |error: std::io::Error| error.kind() == std::io::ErrorKind::NotFound;
         !Self::volumes_moved_marker(generation_dir).exists()
-            && generation_dir.join("source").symlink_metadata().is_ok()
+            && !generation_dir
+                .join("source")
+                .symlink_metadata()
+                .is_err_and(absent)
     }
 
     fn current_marker(&self, project: &str) -> PathBuf {
@@ -961,6 +980,7 @@ fn ack(project_name: String) -> Json<AgentResponse<ComposeAck>> {
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Deployment-create permission required"),
         (status = 409, description = "The stack stores files in an earlier checkout that the new generation would start without; it was started again"),
+        (status = 412, description = "The generation it makes way for is not prepared; the stack was not stopped"),
         (status = 500, description = "docker compose down failed")
     ),
     security(("bearer_auth" = []))
@@ -978,6 +998,15 @@ pub async fn teardown(
         .await;
     let torn_down = match request.generation.as_deref() {
         Some(generation) => {
+            // Nothing could take the stack's place, and what it must not be
+            // stopped for may be forgotten with the generation.
+            if !state.is_prepared(&request.project_name, generation).await {
+                return Err(AgentComposeError::NothingToMakeWayFor {
+                    project: request.project_name.clone(),
+                    generation: generation.to_string(),
+                }
+                .into());
+            }
             executor
                 .teardown_for_generation(
                     &request.project_name,
