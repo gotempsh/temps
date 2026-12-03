@@ -407,11 +407,14 @@ impl BinarySelfUpdater {
     }
 }
 
-/// Refuse to install a release that is older, or may be, just because it is
-/// the newest on the tracked channel -- e.g. a nightly install whose channel was switched to
-/// beta, where the newest beta predates the running nightly. Rolling back is
-/// still possible, but only by pinning the version explicitly. `verdict` is
-/// the channel check's, `None` when the version was pinned.
+/// Refuse to install a release just because it is the newest on the tracked
+/// channel when it is older than the running release build, or may be -- e.g.
+/// a nightly install whose channel was switched to beta, where the newest beta
+/// predates the running nightly. Rolling back is still possible, but only by
+/// pinning the version explicitly. `verdict` is the channel check's, `None`
+/// when the version was pinned. `Incomparable` is let through on purpose: a
+/// development or fork build has no release version to downgrade from, and
+/// moving it to a release must keep working without a pin.
 fn ensure_not_implicit_downgrade(
     verdict: Option<UpdateVerdict>,
     channel: UpgradeChannel,
@@ -1532,6 +1535,19 @@ mod tests {
             err.contains("pin v0.1.0-nightly.20261128.4e35ef2b2"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn test_development_build_can_move_to_a_release() {
+        let verdict = update_verdict("local-dev", "v0.1.0");
+        assert_eq!(verdict, UpdateVerdict::Incomparable);
+        assert!(ensure_not_implicit_downgrade(
+            Some(verdict),
+            UpgradeChannel::Stable,
+            "local-dev",
+            "v0.1.0",
+        )
+        .is_ok());
     }
 
     #[test]

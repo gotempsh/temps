@@ -1244,9 +1244,12 @@ impl UpdateVerdict {
     }
 }
 
-/// Refuse a channel-selected release that is older than the running build, or
-/// that may be. `verdict` is [`check_release_channel`]'s, or `None` when the operator pinned the
-/// version with `--version`, the deliberate way to roll back.
+/// Refuse a channel-selected release that is older than the running release
+/// build, or that may be. `verdict` is [`check_release_channel`]'s, or `None`
+/// when the operator pinned the version with `--version`, the deliberate way
+/// to roll back. `Incomparable` is let through on purpose: a development or
+/// fork build has no release version to downgrade from, and moving it to a
+/// release must keep working without a pin.
 fn ensure_implicit_upgrade_is_not_downgrade(
     verdict: Option<UpdateVerdict>,
     channel: UpgradeChannel,
@@ -5163,6 +5166,17 @@ mod tests {
         assert!(!ahead("v1.0.0-beta.2", "v1.0.0"));
         assert!(!ahead("v1.0.0", "v1.0.0"));
         assert!(!ahead("local-dev", "stable"));
+    }
+
+    #[test]
+    fn implicit_upgrade_policy_lets_a_development_build_move_to_a_release() {
+        assert!(ensure_implicit_upgrade_is_not_downgrade(
+            Some(update_verdict("local-dev", "v0.1.0")),
+            UpgradeChannel::Stable,
+            "local-dev",
+            "v0.1.0",
+        )
+        .is_ok());
     }
 
     #[test]
