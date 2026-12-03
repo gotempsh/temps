@@ -16,23 +16,21 @@
 //!
 //! - this process is root, and it, `/tmp`, the root and everything in it are
 //!   what the [`guard`] requires;
-//! - the operator had [`LEGACY_GRACE`] since this version first ran here;
 //! - this installation's records tie it to one deployment that has ended, and
 //!   that neither ran nor may have run Compose ([`records`]);
 //! - no file in it changed after that deployment ended, and it holds no
 //!   database file, socket, device, hard link or unknown entry ([`inspect`]);
 //! - nothing in it changed for [`UNLOCKED_MIN_AGE`], nor since this process
-//!   saw it at least [`MIN_OBSERVATION`] ago by a clock that cannot be set;
+//!   saw it at least [`LEGACY_GRACE`] ago by a clock that cannot be set, which
+//!   is also the time an operator has to look at it;
 //! - no container of the local Docker daemon, running or stopped, mounts
-//!   anything inside it, and no process has it mounted, open or as its
+//!   anything inside it, and no process has it mounted, open, mapped or as its
 //!   working directory.
 //!
-//! Right before the removal the tree is read again, then the records, Docker
-//! and `/proc` are asked again.
-//!
-//! Directories are not moved aside first. A rename within `/tmp` frees no
-//! memory and breaks the path a stopped container would mount again, and a
-//! copy to disk can fill it.
+//! Right before the removal it is renamed, so that nobody comes to use it any
+//! more. Then the records, Docker and `/proc` are asked again and the tree is
+//! read again. In doubt it gets its name back; having been renamed makes it
+//! look changed, so it is kept from then on.
 
 mod guard;
 mod host_use;
@@ -69,20 +67,17 @@ const LOCKED_MIN_AGE: Duration = Duration::from_secs(10 * 60);
 /// How long a directory without a lock must have been left untouched.
 const UNLOCKED_MIN_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// How long an operator has, after the first start of a version that removes
-/// them, to look at directories from older versions.
+/// How long this process must have seen a directory without a lock unchanged,
+/// and an operator has to look at it. A restart begins it again. Wall clocks
+/// jump (no battery, first NTP answer); the one this is measured by does not.
 const LEGACY_GRACE: Duration = Duration::from_secs(24 * 60 * 60);
-
-/// How long this process must have seen a directory without a lock unchanged.
-/// Wall clocks jump (no battery, first NTP answer); this one does not.
-const MIN_OBSERVATION: Duration = Duration::from_secs(30 * 60);
 
 /// A directory kept for what it holds is not read again until then.
 const RECHECK_KEPT: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// How long asking the records, Docker and `/proc` about a directory may take
-/// after its contents were read for the last time.
-const MAX_SINCE_READ: Duration = Duration::from_secs(2);
+/// How long asking the records, Docker and `/proc` about a directory, and then
+/// reading it once more, may take before the answers are too old.
+const MAX_LAST_LOOK: Duration = Duration::from_secs(10);
 
 /// Between two removals, so that a large backlog does not starve the disk.
 const REMOVE_PAUSE: Duration = Duration::from_millis(250);
@@ -202,7 +197,8 @@ pub enum KeptReason {
     Recent,
     /// Not decided yet.
     Waiting(String),
-    /// From an older version, and the operator still has time to look.
+    /// Nothing speaks against removing it, but the operator still has time to
+    /// look.
     Grace,
     /// Not a directory of this user's, or it holds files of another user or
     /// reaches into another filesystem.
@@ -247,7 +243,7 @@ impl std::fmt::Display for KeptReason {
             Self::Used(why) => write!(f, "in use: {why}"),
             Self::Recent => f.write_str("changed recently"),
             Self::Waiting(why) => write!(f, "not decided yet: {why}"),
-            Self::Grace => f.write_str("waiting before it is removed"),
+            Self::Grace => f.write_str("waiting until it is checked again"),
             Self::NotOurs(why) => write!(f, "not only Temps' own: {why}"),
             Self::MayHoldData(why) => write!(f, "may hold data: {why}"),
             Self::Unproven(why) => write!(f, "not proven disposable: {why}"),
@@ -282,9 +278,8 @@ struct Ages {
     locked: Duration,
     unlocked: Duration,
     grace: Duration,
-    observation: Duration,
     recheck: Duration,
-    since_read: Duration,
+    last_look: Duration,
 }
 
 /// Removes or reports abandoned scratch directories. See the
@@ -315,9 +310,8 @@ impl ScratchSweeper {
                 locked: LOCKED_MIN_AGE,
                 unlocked: UNLOCKED_MIN_AGE,
                 grace: LEGACY_GRACE,
-                observation: MIN_OBSERVATION,
                 recheck: RECHECK_KEPT,
-                since_read: MAX_SINCE_READ,
+                last_look: MAX_LAST_LOOK,
             },
             proc_root: PathBuf::from("/proc"),
             seen: HashMap::new(),
@@ -371,7 +365,7 @@ impl ScratchSweeper {
             report.kept.push((path, reason));
         }
         let facts = match candidates.iter().any(|found| found.place.is_legacy()) {
-            true => Some(self.facts_about(&candidates).await?),
+            true => Some(self.facts_about(&candidates).await),
             false => None,
         };
         // One directory at a time: this must not compete with deployments for
@@ -384,10 +378,19 @@ impl ScratchSweeper {
                     continue;
                 }
             }
-            let seen = seen.and_then(|seen| Some((seen.proof?, seen.since.elapsed())));
+            let proven = seen.and_then(|seen| Some((seen.proof?, seen.since.elapsed())));
             let (found, result) = match (candidate.place, &facts) {
-                (Place::Legacy(root), Some(facts)) => {
-                    let policy = self.policy(facts, &candidate, seen);
+                // Nothing is known of any, which speaks neither for nor
+                // against what was seen of this one.
+                (Place::Legacy(_), Some(Err(error))) => {
+                    let found = Found {
+                        proof: proven.map(|(proof, _)| proof),
+                        bytes: seen.and_then(|seen| seen.bytes),
+                    };
+                    (found, Err(KeptReason::Waiting(error.to_string())))
+                }
+                (Place::Legacy(root), Some(Ok(facts))) => {
+                    let policy = self.policy(facts, &candidate, proven);
                     self.sweep_legacy(root, &candidate, policy).await?
                 }
                 _ => {
@@ -428,10 +431,6 @@ impl ScratchSweeper {
 
     /// What there is to know before any old directory is looked into.
     async fn facts_about(&self, candidates: &[Candidate]) -> Result<Facts, SweepError> {
-        let root = self.scratch_root.clone();
-        let since =
-            tokio::task::spawn_blocking(move || notice::cleanup_since(&root, SystemTime::now()))
-                .await??;
         let legacy: Vec<&Candidate> = candidates
             .iter()
             .filter(|candidate| candidate.place.is_legacy())
@@ -442,7 +441,6 @@ impl ScratchSweeper {
         let host_use =
             tokio::task::spawn_blocking(move || HostUse::scan(&proc_root, &paths)).await?;
         Ok(Facts {
-            grace: !is_older_than(since, self.ages.grace),
             records,
             host_use: Arc::new(host_use),
             mounts: self.mounts.inventory().await?,
@@ -464,7 +462,6 @@ impl ScratchSweeper {
             host_use: facts.host_use.clone(),
             record: facts.records.get(&candidate.path).cloned(),
             ages: self.ages,
-            grace: facts.grace,
             seen,
         }
     }
@@ -490,9 +487,9 @@ impl ScratchSweeper {
             let guard = policy.guard.clone();
             // Reading it, and removing those before it, may have taken minutes
             // in which a container could start or the records change. Whatever
-            // ran only for a moment left a change that the guard sees.
-            let last_look = || {
-                let read_at = Instant::now();
+            // wrote to it left a change that the guard sees.
+            let mut last_look = |paths: &[PathBuf]| {
+                let asked_at = Instant::now();
                 let asked = runtime.block_on(async {
                     let record = records_of(records.as_ref(), &[&candidate]).await?;
                     Ok((record, mounts.inventory().await?))
@@ -501,21 +498,24 @@ impl ScratchSweeper {
                     asked.map_err(|error: SweepError| KeptReason::Waiting(error.to_string()))?;
                 policy.record = record.remove(&policy.path);
                 policy.mounts = mounts;
-                let paths = std::slice::from_ref(&policy.path);
                 policy.host_use = Arc::new(HostUse::scan(&proc_root, paths));
-                policy.not_in_use()?;
+                for path in paths {
+                    policy.not_in_use(path)?;
+                }
                 // The contents were checked against the earlier records.
                 if policy.account_for()? != accounted {
                     return Err(KeptReason::Recent);
                 }
-                // Someone may have written to it and be gone since.
-                if read_at.elapsed() > policy.ages.since_read {
-                    return Err(KeptReason::Recent);
-                }
-                Ok(())
+                Ok(asked_at + policy.ages.last_look)
             };
-            let removed = guard.delete(root, &candidate.name, &proof, last_look);
-            (found, removed.map_err(KeptReason::from))
+            // Once before it is renamed, so that this is for nothing as seldom
+            // as it can be.
+            let path = candidate.path.clone();
+            let removed = last_look(std::slice::from_ref(&path)).and_then(|_| {
+                let last_look = |aside: &Path| last_look(&[path.clone(), aside.to_path_buf()]);
+                Ok(guard.delete(root, &candidate.name, &proof, last_look)?)
+            });
+            (found, removed)
         })
         .await?)
     }
@@ -574,8 +574,8 @@ impl ScratchSweeper {
                         bytes,
                         grace_hours = self.ages.grace.as_secs() / 3600,
                         "This directory from an older version of Temps will be checked again once \
-                         the grace period after the upgrade is over, and removed if it still \
-                         holds nothing else; copy anything you need out of it before"
+                         Temps has run for the grace period, and removed if it is unchanged and \
+                         still holds nothing else; copy anything you need out of it before"
                     );
                 } else {
                     tracing::warn!(
@@ -605,7 +605,6 @@ impl ScratchSweeper {
 
 /// What was found out about an old directory, to be asked for once per sweep.
 struct Facts {
-    grace: bool,
     records: HashMap<PathBuf, DeploymentRecord>,
     host_use: Arc<HostUse>,
     mounts: MountInventory,
@@ -686,6 +685,12 @@ fn candidates(guard: &Guard, scratch_root: &Path) -> (Vec<Candidate>, Vec<(PathB
     let mut refused = Vec::new();
     for root in LegacyRoot::ALL {
         let directory = guard.path(root);
+        refused.extend(
+            guard
+                .recover(root, MAX_CANDIDATES)
+                .into_iter()
+                .map(|(path, refusal)| (path, refusal.into())),
+        );
         match guard.names(root, MAX_CANDIDATES) {
             Ok(names) => found.extend(names.into_iter().filter_map(|name| {
                 Some(Candidate {
@@ -698,18 +703,36 @@ fn candidates(guard: &Guard, scratch_root: &Path) -> (Vec<Candidate>, Vec<(PathB
             Err(refusal) => refused.push((directory, refusal.into())),
         }
     }
-    // Nothing is removed here, so it may be spelled through a link.
-    let entries = std::fs::read_dir(scratch_root).into_iter().flatten();
-    found.extend(entries.flatten().take(MAX_CANDIDATES).filter_map(|entry| {
-        let name = entry.file_name().into_string().ok()?;
-        Some(Candidate {
+    match left_behind(scratch_root) {
+        Ok(candidates) => found.extend(candidates),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => refused.push((
+            scratch_root.to_path_buf(),
+            KeptReason::Unproven(format!("cannot list what is in it: {error}")),
+        )),
+    }
+    (found, refused)
+}
+
+/// Nothing is removed here, so `scratch_root` may be spelled through a link.
+fn left_behind(scratch_root: &Path) -> std::io::Result<Vec<Candidate>> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(scratch_root)?.take(MAX_CANDIDATES) {
+        let entry = entry?;
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let Some(parsed) = DirName::parse(&name) else {
+            continue;
+        };
+        found.push(Candidate {
             path: entry.path(),
             place: Place::Scratch,
-            parsed: Some(DirName::parse(&name)?),
+            parsed: Some(parsed),
             name,
-        })
-    }));
-    (found, refused)
+        });
+    }
+    Ok(found)
 }
 
 /// Whether a directory of this version is in use; if it is not, how large.
@@ -774,7 +797,6 @@ struct Policy {
     host_use: Arc<HostUse>,
     record: Option<DeploymentRecord>,
     ages: Ages,
-    grace: bool,
     /// What an earlier sweep found, and how long ago it first did.
     seen: Option<(Proof, Duration)>,
 }
@@ -802,7 +824,7 @@ impl Policy {
     ) -> Result<(Proof, SystemTime), KeptReason> {
         let directory = self.guard.open(root, &self.name)?;
         let identity = directory.identity();
-        self.not_in_use()?;
+        self.not_in_use(&self.path)?;
         if self
             .created_at
             .is_some_and(|created| !is_older_than(created, self.ages.unlocked))
@@ -828,25 +850,22 @@ impl Policy {
         };
         found.proof = Some(proof);
         found.bytes = Some(contents.fingerprint.bytes);
-        if !is_older_than(contents.fingerprint.last_change, self.ages.unlocked) {
+        if !is_older_than(contents.fingerprint.latest(), self.ages.unlocked) {
             return Err(KeptReason::Recent);
         }
         holds_nothing_else(&contents)?;
         // Evidence first, so that what stays is reported right away.
-        if self.grace {
-            return Err(KeptReason::Grace);
-        }
         let unchanged = self
             .seen
-            .is_some_and(|(seen, since)| seen == proof && since >= self.ages.observation);
+            .is_some_and(|(seen, since)| seen == proof && since >= self.ages.grace);
         if !unchanged {
-            return Err(KeptReason::Recent);
+            return Err(KeptReason::Grace);
         }
         Ok((proof, accounted))
     }
 
-    /// Whether nothing uses it, and whether that can be told.
-    fn not_in_use(&self) -> Result<(), KeptReason> {
+    /// Whether nothing uses what is at `path`, and whether that can be told.
+    fn not_in_use(&self, path: &Path) -> Result<(), KeptReason> {
         let MountInventory::Known(sources) = &self.mounts else {
             return Err(KeptReason::Unproven(
                 "this process has no Docker daemon to ask whether a container mounts it"
@@ -856,15 +875,14 @@ impl Policy {
         // A mount source may be spelled through a link and may no longer
         // exist, so compare it both ways.
         if sources.iter().any(|source| {
-            source.starts_with(&self.path)
-                || canonicalize_existing_prefix(source).starts_with(&self.path)
+            source.starts_with(path) || canonicalize_existing_prefix(source).starts_with(path)
         }) {
             return Err(KeptReason::Mounted);
         }
-        if let Some(why) = self.host_use.used_by(&self.path) {
+        if let Some(why) = self.host_use.used_by(path) {
             return Err(KeptReason::Used(why.to_string()));
         }
-        match self.host_use.unknown_for(&self.path) {
+        match self.host_use.unknown_for(path) {
             Some(why) => Err(KeptReason::Unproven(why.to_string())),
             None => Ok(()),
         }

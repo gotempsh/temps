@@ -234,6 +234,20 @@ impl Dir {
         )?)
     }
 
+    /// Rename an entry of this directory, but never over another one.
+    #[cfg(target_os = "linux")]
+    pub fn rename_to_new(&self, from: &OsStr, to: &OsStr) -> io::Result<()> {
+        let (from, to) = (component(from)?, component(to)?);
+        let fd = self.stream.fd()?;
+        Ok(rustix::fs::renameat_with(
+            fd,
+            from,
+            fd,
+            to,
+            rustix::fs::RenameFlags::NOREPLACE,
+        )?)
+    }
+
     pub fn remove_dir(&self, name: &OsStr) -> io::Result<()> {
         let name = component(name)?;
         Ok(rustix::fs::unlinkat(
@@ -307,6 +321,15 @@ impl Dir {
                 name.display()
             )));
         }
+        if removal
+            .unchanged_since
+            .is_some_and(|since| entry.changed > since)
+        {
+            return Err(io::Error::other(format!(
+                "'{}' changed after it was checked",
+                name.display()
+            )));
+        }
         if entry.kind != Kind::Directory {
             return self.remove_file(name);
         }
@@ -321,6 +344,8 @@ impl Dir {
 pub(super) struct Removal<'a> {
     /// Who must own everything.
     pub owner: Option<u32>,
+    /// Nothing may have changed later than this.
+    pub unchanged_since: Option<SystemTime>,
     /// Make read-only directories writable, and remove the rest when
     /// something cannot be removed. Otherwise the first failure ends it.
     pub best_effort: bool,

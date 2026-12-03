@@ -1,20 +1,13 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! What the sweep tells the operator: when the cleanup of old directories
-//! begins, and what is kept and why. Both are files in the scratch root,
-//! where they outlive the process.
+//! What the sweep tells the operator: what is kept and why, in a file in the
+//! scratch root, where it outlives the process.
 
 use super::SweepError;
 use serde::Serialize;
-use std::fs::OpenOptions;
-use std::io::{Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
-
-/// When a version that removes old directories first ran here.
-pub(super) const SINCE_FILE: &str = "legacy-cleanup-since";
 
 /// What an operator reads to see what was kept.
 pub(super) const REPORT_FILE: &str = "kept-directories.json";
@@ -32,52 +25,6 @@ struct KeptReport<'a> {
     updated_at: chrono::DateTime<chrono::Utc>,
     note: &'static str,
     directories: &'a [KeptDirectory],
-}
-
-/// No host runs this version before it was written: 2026-01-01.
-const EARLIEST_CLOCK: u64 = 1_767_225_600;
-
-/// When this installation first saw old directories, recorded now if it is
-/// the first time.
-pub(super) fn cleanup_since(root: &Path, now: SystemTime) -> Result<SystemTime, SweepError> {
-    let path = root.join(SINCE_FILE);
-    let failed = |source| SweepError::State {
-        path: path.display().to_string(),
-        source,
-    };
-    super::super::prepare_root(root)?;
-    let opened = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(&path);
-    match opened {
-        Ok(file) => {
-            let mut text = String::new();
-            file.take(32).read_to_string(&mut text).map_err(failed)?;
-            let recorded = text.trim().parse().ok().and_then(|seconds| {
-                SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(seconds))
-            });
-            // Unreadable, or not from a clock that was right: start again,
-            // later rather than sooner.
-            let floor = SystemTime::UNIX_EPOCH + Duration::from_secs(EARLIEST_CLOCK);
-            if let Some(recorded) =
-                recorded.filter(|recorded| *recorded >= floor && *recorded <= now)
-            {
-                return Ok(recorded);
-            }
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(failed(error)),
-    }
-    // A clock that was not set yet would end the grace once it is.
-    let seconds = now
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .ok()
-        .map(|since| since.as_secs())
-        .filter(|seconds| *seconds >= EARLIEST_CLOCK)
-        .ok_or_else(|| failed(std::io::Error::other("the clock of this host is not set")))?;
-    replace(&path, seconds.to_string().as_bytes()).map_err(failed)?;
-    Ok(now)
 }
 
 /// Write what is kept. Nothing, only where something was written before.

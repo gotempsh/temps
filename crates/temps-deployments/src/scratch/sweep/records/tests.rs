@@ -16,7 +16,6 @@ fn created() -> Option<SystemTime> {
 fn job(job_type: &str) -> JobEvidence {
     JobEvidence {
         job_type: job_type.to_string(),
-        succeeded: true,
         source_dir: None,
     }
 }
@@ -65,7 +64,6 @@ fn a_build_accounts_for_everything_until_it_ended() {
 fn a_deployment_that_may_have_run_compose_never_accounts_for_its_directory() {
     for name in ["DeployComposeJob", "DeployFromAPlugin"] {
         let mut failed = download();
-        failed.succeeded = false;
         failed.source_dir = None;
         for jobs in [
             vec![download(), job(name)],
@@ -112,10 +110,7 @@ fn a_deployment_that_has_not_ended_does_not_account_for_anything_yet() {
 /// has deployments with the same IDs.
 #[test]
 fn a_directory_made_at_another_time_belongs_to_another_installation() {
-    let mut failed = download();
-    failed.succeeded = false;
-    failed.source_dir = None;
-    let record = record(vec![failed]);
+    let record = record(vec![download()]);
     assert!(account(&record).is_ok());
     for seconds in [80, 410] {
         let created = Some(at(seconds).into());
@@ -135,19 +130,10 @@ fn a_deployment_that_used_another_directory_does_not_account_for_this_one() {
         "/tmp/temps-deployments/deployment-12-1700000101/repository",
     ));
     never(&record(vec![other]), "did not use it");
-    // It succeeded, so it must have recorded where.
+    // A download that failed or was killed recorded none.
     let mut silent = download();
     silent.source_dir = None;
     never(&record(vec![silent]), "did not use it");
-}
-
-#[test]
-fn a_failed_download_accounts_for_its_directory() {
-    let mut failed = download();
-    failed.succeeded = false;
-    failed.source_dir = None;
-    let record = record(vec![failed, job("BuildImageJob")]);
-    assert_eq!(account(&record), Ok(at(400).into()));
 }
 
 #[test]
@@ -168,7 +154,6 @@ fn uploaded_source_is_accounted_for_by_its_recorded_path_alone() {
     assert_eq!(built.account_for(directory, None), Ok(at(400).into()));
     for recorded in [None, Some(PathBuf::from("/tmp"))] {
         source.source_dir = recorded;
-        source.succeeded = false;
         let record = record(vec![source.clone()]);
         assert!(record.account_for(directory, None).is_err());
     }
@@ -177,6 +162,7 @@ fn uploaded_source_is_accounted_for_by_its_recorded_path_alone() {
 mod database {
     use super::*;
     use sea_orm::{ActiveModelTrait, Set};
+    use temps_entities::types::JobStatus;
     use temps_entities::{environments, preset::Preset, projects, upstream_config::UpstreamList};
     use temps_test_utils::TestDatabase;
 
@@ -272,7 +258,6 @@ mod database {
             .iter()
             .find(|job| job.job_type == SOURCE_JOB)
             .unwrap();
-        assert!(source.succeeded);
         assert_eq!(source.source_dir.as_deref(), Some(Path::new(DIRECTORY)));
         assert_eq!(record.jobs.len(), 2);
 

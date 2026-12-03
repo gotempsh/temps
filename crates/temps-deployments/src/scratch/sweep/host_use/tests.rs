@@ -71,6 +71,28 @@ fn open_files_and_working_directories_count() {
     }
 }
 
+/// Closed, but still read or written through memory.
+#[test]
+fn a_mapped_file_counts() {
+    let proc = Proc::new(HOST_MOUNTS);
+    let process = proc.process("41", HOST_MOUNTS);
+    let maps = |file: &str| {
+        let text = format!(
+            "55d0c0000000-55d0c0001000 r-xp 00000000 08:01 77                 /usr/bin/app\n\
+             7f0000000000-7f0000001000 rw-s 00000000 00:21 1234               {file}\n\
+             7ffc00000000-7ffc00021000 rw-p 00000000 00:00 0                  [stack]\n"
+        );
+        std::fs::write(process.join("maps"), text).unwrap();
+    };
+    maps(&format!("{DIRECTORY}0/blob"));
+    assert_eq!(proc.used_by(), None);
+    for file in ["blob", "repository/a file", "blob (deleted)"] {
+        maps(&format!("{DIRECTORY}/{file}"));
+        let used = proc.used_by().expect(file);
+        assert!(used.contains("41"), "{used}");
+    }
+}
+
 /// A container of another engine or user, which no Docker daemon this process
 /// can ask knows. Its namespace names the mount by its filesystem.
 #[test]
@@ -132,21 +154,47 @@ fn without_proc_nothing_is_known() {
     assert!(found.unknown_for(Path::new(DIRECTORY)).is_some());
 }
 
-/// The real thing: this process holds a file open.
+/// The real thing: this process holds a file open, then maps it.
 #[test]
-fn the_real_proc_shows_an_open_file() {
+fn the_real_proc_shows_open_and_mapped_files() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().canonicalize().unwrap();
     let scan = || HostUse::scan(Path::new("/proc"), std::slice::from_ref(&path));
     assert_eq!(scan().used_by(&path), None);
-    let _open = std::fs::File::create(path.join("file")).unwrap();
+    let open = std::fs::File::create_new(path.join("file")).unwrap();
     assert!(scan().used_by(&path).is_some());
+    drop(open);
+    assert_eq!(scan().used_by(&path), None);
+
+    let file = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open(path.join("file"))
+        .unwrap();
+    file.set_len(1).unwrap();
+    // SAFETY: a new private mapping of one page, which nothing accesses.
+    let mapped = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            1,
+            libc::PROT_READ,
+            libc::MAP_PRIVATE,
+            std::os::fd::AsRawFd::as_raw_fd(&file),
+            0,
+        )
+    };
+    assert_ne!(mapped, libc::MAP_FAILED);
+    drop(file);
+    assert!(scan().used_by(&path).is_some());
+    // SAFETY: the mapping made above, which is not used after this.
+    assert_eq!(unsafe { libc::munmap(mapped, 1) }, 0);
+    assert_eq!(scan().used_by(&path), None);
 }
 
 /// Nothing can be said about any directory while a process cannot be read.
 #[test]
 fn a_process_that_cannot_be_read_makes_every_directory_unknown() {
-    for unreadable in ["fd", "mountinfo", "cwd"] {
+    for unreadable in ["fd", "mountinfo", "maps", "cwd"] {
         let proc = Proc::new(HOST_MOUNTS);
         let process = proc.process("41", HOST_MOUNTS);
         assert_eq!(proc.unknown(), None);
@@ -162,6 +210,7 @@ fn a_process_that_cannot_be_read_makes_every_directory_unknown() {
                 std::fs::remove_file(&path).unwrap();
                 std::fs::create_dir(&path).unwrap();
             }
+            "maps" => std::fs::create_dir(&path).unwrap(),
             // A link that is none reads as EINVAL, like a zombie's.
             _ => {
                 std::fs::write(&path, "").unwrap();
@@ -224,6 +273,39 @@ fn a_process_with_another_root_does_not_speak_for_its_namespace() {
     std::fs::write(first.join("mountinfo"), "").unwrap();
     std::fs::remove_file(first.join("root")).unwrap();
     symlink(jail.path(), first.join("root")).unwrap();
+    assert!(proc.used_by().is_some());
+}
+
+/// Nobody there shows what is mounted outside it.
+#[test]
+fn a_namespace_with_nothing_but_a_chroot_is_unknown() {
+    let proc = Proc::new(HOST_MOUNTS);
+    let process = proc.process("41", "");
+    let jail = tempfile::tempdir().unwrap();
+    std::fs::remove_file(process.join("root")).unwrap();
+    symlink(jail.path(), process.join("root")).unwrap();
+    let why = proc.unknown().unwrap();
+    assert!(
+        why.contains("process 41") && why.contains("chroot"),
+        "{why}"
+    );
+
+    // Another process there shows it.
+    let namespace = proc.process("42", HOST_MOUNTS).join("ns/mnt");
+    std::fs::remove_file(&namespace).unwrap();
+    std::fs::hard_link(process.join("ns/mnt"), &namespace).unwrap();
+    assert_eq!(proc.unknown(), None);
+    assert_eq!(proc.used_by(), None);
+}
+
+/// A container that has all of `/tmp` at another path.
+#[test]
+fn a_file_open_under_another_path_counts() {
+    let proc = Proc::new(HOST_MOUNTS);
+    let process = proc.process("41", HOST_MOUNTS);
+    let name = Path::new(DIRECTORY).file_name().unwrap();
+    let path = Path::new("/host/old").join(name).join("repository/data");
+    symlink(path, process.join("fd/3")).unwrap();
     assert!(proc.used_by().is_some());
 }
 

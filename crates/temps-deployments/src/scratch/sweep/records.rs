@@ -20,7 +20,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use temps_database::DbConnection;
-use temps_entities::types::JobStatus;
 use temps_entities::{deployment_jobs, deployments};
 
 /// IDs per query.
@@ -80,7 +79,6 @@ pub struct DeploymentRecord {
 #[derive(Debug, Clone)]
 pub struct JobEvidence {
     pub job_type: String,
-    pub succeeded: bool,
     /// Where a download or extraction put the source.
     pub source_dir: Option<PathBuf>,
 }
@@ -155,13 +153,13 @@ impl DeploymentRecord {
                 "deployment {id} has no single job that fetched its source"
             ));
         };
-        // A job that failed or was killed recorded no directory, so only the
-        // name and the time tie it to this one. Without a source, no later
-        // job can have used it.
-        let used = match download.source_dir.as_deref() {
-            Some(source) => source == directory || source == directory.join("repository"),
-            None => created_at.is_some() && !download.succeeded,
-        };
+        // A job that failed or was killed recorded no directory. The name and
+        // the time alone do not tie it to this one: another installation that
+        // shares `/tmp` may have created it.
+        let used = download
+            .source_dir
+            .as_deref()
+            .is_some_and(|source| source == directory || source == directory.join("repository"));
         if !used {
             return ever(format!(
                 "deployment {id} of this installation did not use it"
@@ -196,7 +194,6 @@ struct DeploymentRow {
 struct JobRow {
     deployment_id: i32,
     job_type: String,
-    status: JobStatus,
     source_dir: Option<String>,
 }
 
@@ -230,7 +227,6 @@ impl DeploymentRecords for DatabaseRecords {
                 .select_only()
                 .column(deployment_jobs::Column::DeploymentId)
                 .column(deployment_jobs::Column::JobType)
-                .column(deployment_jobs::Column::Status)
                 .column_as(Expr::cust(SOURCE_DIR), "source_dir")
                 .filter(deployment_jobs::Column::DeploymentId.is_in(ids.iter().copied()))
                 .into_model::<JobRow>()
@@ -241,7 +237,6 @@ impl DeploymentRecords for DatabaseRecords {
                     .or_default()
                     .push(JobEvidence {
                         job_type: job.job_type,
-                        succeeded: job.status == JobStatus::Success,
                         source_dir: job.source_dir.map(PathBuf::from),
                     });
             }

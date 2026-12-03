@@ -27,7 +27,16 @@ const PAUSE: Duration = Duration::from_millis(10);
 pub(super) struct Fingerprint {
     pub entries: u64,
     pub bytes: u64,
+    /// The last change of anything in it.
     pub last_change: SystemTime,
+    /// The last change of the directory itself, which renaming it is one of.
+    pub own_change: SystemTime,
+}
+
+impl Fingerprint {
+    pub fn latest(&self) -> SystemTime {
+        self.last_change.max(self.own_change)
+    }
 }
 
 #[derive(Debug)]
@@ -86,6 +95,7 @@ pub(super) fn inspect_bounded(
             entries: 0,
             bytes: 0,
             last_change: SystemTime::UNIX_EPOCH,
+            own_change: root.entry().changed,
         },
         other_owner: None,
         unusual: None,
@@ -95,11 +105,12 @@ pub(super) fn inspect_bounded(
     };
     let mount = root.identity();
     let top = root.entry();
-    visit(path, top, &mount, expected, &mut contents)?;
+    let late = visit(path, top, &mount, expected, &mut contents)?;
+    contents.fingerprint.last_change = top.modified;
     let mut open = vec![Open {
         path: path.to_path_buf(),
         directory: root,
-        late: false,
+        late,
     }];
     while let Some(Open {
         path: directory_path,

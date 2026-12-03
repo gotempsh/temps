@@ -414,9 +414,9 @@ impl Held {
         let lock = OsStr::new(LOCK_FILE_NAME);
         created
             .remove_contents(&Removal {
-                owner: None,
                 best_effort: true,
                 keep: Some(lock),
+                ..Default::default()
             })
             .map_err(failed)?;
         match created.remove_file(lock) {

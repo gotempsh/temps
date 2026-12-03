@@ -6,12 +6,13 @@
 //! processes, and mounts below the directory.
 
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::io::{BufRead, BufReader};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-/// Longer than any line the kernel writes to `mountinfo`.
+/// Longer than any line the kernel writes to `mountinfo` or `maps`.
 const MAX_LINE: u64 = 64 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,6 +65,14 @@ fn unescape(field: &[u8]) -> PathBuf {
 }
 
 pub(super) fn read_mounts(path: &Path, mut each: impl FnMut(Mount)) -> std::io::Result<()> {
+    read_lines(path, |line| {
+        if let Some(mount) = parse_mount(line) {
+            each(mount);
+        }
+    })
+}
+
+fn read_lines(path: &Path, mut each: impl FnMut(&[u8])) -> std::io::Result<()> {
     use std::io::Read;
     let mut reader = BufReader::new(std::fs::File::open(path)?);
     let mut line = Vec::new();
@@ -76,16 +85,23 @@ pub(super) fn read_mounts(path: &Path, mut each: impl FnMut(Mount)) -> std::io::
         if line.last() == Some(&b'\n') {
             line.pop();
         }
-        if let Some(mount) = parse_mount(&line) {
-            each(mount);
-        }
+        each(&line);
     }
+}
+
+/// `<addresses> <permissions> <offset> <device> <inode>      <path>`
+fn mapped_file(line: &[u8]) -> Option<PathBuf> {
+    let start = line.iter().position(|byte| *byte == b'/')?;
+    Some(unescape(&line[start..]))
 }
 
 /// The directories to look for, keyed by how they are found.
 #[derive(Default)]
 struct Located {
     paths: HashSet<PathBuf>,
+    /// By the name alone, as a process in another namespace or with another
+    /// root sees the rest of the path otherwise.
+    names: HashMap<OsString, PathBuf>,
     /// Device, then path within that filesystem.
     by_device: HashMap<String, HashMap<PathBuf, PathBuf>>,
 }
@@ -140,6 +156,8 @@ impl HostUse {
             };
             if let Ok(relative) = directory.strip_prefix(&mount.mount_point) {
                 located.paths.insert(directory.clone());
+                let name = directory.file_name().unwrap_or_default();
+                located.names.insert(name.to_os_string(), directory.clone());
                 located
                     .by_device
                     .entry(mount.device.clone())
@@ -180,7 +198,10 @@ impl HostUse {
                 return;
             }
         };
+        // A process lists no mounts outside its root directory, so only one
+        // whose root is that of its namespace speaks for the others in it.
         let mut namespaces = HashSet::new();
+        let mut partly: HashMap<u64, String> = HashMap::new();
         for process in processes {
             let process = match process {
                 Ok(process) => process,
@@ -215,14 +236,24 @@ impl HostUse {
                     blind.get_or_insert_with(|| cannot_read(&pid, "fd", &error));
                 }
             }
-            // A process lists no mounts outside its root directory.
-            let namespace = std::fs::metadata(process.join("ns/mnt"))
-                .and_then(|namespace| {
-                    let root = std::fs::metadata(process.join("root"))?;
-                    Ok((namespace.ino(), root.dev(), root.ino()))
-                })
-                .ok();
-            if namespace.is_some_and(|namespace| namespaces.contains(&namespace)) {
+            // A file stays mapped after it was closed.
+            let mapped = read_lines(&process.join("maps"), |line| {
+                if let Some(file) = mapped_file(line) {
+                    self.note_file(&file, &pid, located);
+                }
+            });
+            if let Err(error) = mapped.or_else(unless_gone) {
+                blind.get_or_insert_with(|| cannot_read(&pid, "maps", &error));
+            }
+            let namespace = match namespace_of(&process) {
+                Ok(namespace) => Some(namespace),
+                Err(error) if is_gone(&error) => None,
+                Err(error) => {
+                    blind.get_or_insert_with(|| cannot_read(&pid, "root", &error));
+                    None
+                }
+            };
+            if namespace.is_some_and(|(inode, _)| namespaces.contains(&inode)) {
                 continue;
             }
             let read = read_mounts(&process.join("mountinfo"), |mount| {
@@ -242,12 +273,26 @@ impl HostUse {
             });
             match read {
                 // Only what was read speaks for the other processes in it.
-                Ok(()) => namespaces.extend(namespace),
+                Ok(()) => match namespace {
+                    Some((inode, true)) => {
+                        namespaces.insert(inode);
+                    }
+                    Some((inode, false)) => {
+                        partly.entry(inode).or_insert_with(|| pid.to_string());
+                    }
+                    None => {}
+                },
                 Err(error) if is_gone(&error) => {}
                 Err(error) => {
                     blind.get_or_insert_with(|| cannot_read(&pid, "mountinfo", &error));
                 }
             }
+        }
+        partly.retain(|inode, _| !namespaces.contains(inode));
+        if let Some(pid) = partly.values().next() {
+            blind.get_or_insert_with(|| {
+                format!("process {pid} is in a chroot, so it does not show every mount it may use")
+            });
         }
         if let Some(why) = blind {
             self.blind_to(located, &why);
@@ -269,15 +314,17 @@ impl HostUse {
             Err(error) if is_gone(&error) => return Ok(()),
             Err(error) => return Err(error),
         };
-        if let Some(directory) = target
-            .ancestors()
-            .find(|path| located.paths.contains(*path))
-        {
-            self.used
-                .entry(directory.to_path_buf())
-                .or_insert_with(|| format!("process {pid} uses '{}'", target.display()));
-        }
+        self.note_file(&target, pid, located);
         Ok(())
+    }
+
+    fn note_file(&mut self, file: &Path, pid: &str, located: &Located) {
+        let mut names = file.components().map(|component| component.as_os_str());
+        if let Some(directory) = names.find_map(|name| located.names.get(name)) {
+            self.used
+                .entry(directory.clone())
+                .or_insert_with(|| format!("process {pid} uses '{}'", file.display()));
+        }
     }
 
     fn all_unknown(&mut self, directories: &[PathBuf], why: &str) {
@@ -294,6 +341,16 @@ impl HostUse {
     pub(super) fn unknown_for(&self, directory: &Path) -> Option<&str> {
         self.unknown.get(directory).map(String::as_str)
     }
+}
+
+/// The mount namespace of a process, and whether its root is the process's.
+/// Above the root of a namespace there is nothing but itself.
+fn namespace_of(process: &Path) -> std::io::Result<(u64, bool)> {
+    let namespace = std::fs::metadata(process.join("ns/mnt"))?;
+    let root = std::fs::metadata(process.join("root"))?;
+    let above = std::fs::metadata(process.join("root/.."))?;
+    let is_top = (root.dev(), root.ino()) == (above.dev(), above.ino());
+    Ok((namespace.ino(), is_top))
 }
 
 /// The process ended, which makes it a user of nothing. One that nobody waited

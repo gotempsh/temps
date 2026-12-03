@@ -250,6 +250,21 @@ fn what_is_in_a_directory_that_was_moved_in_counts_as_changed() {
     expected.deadline = Some(deadline);
     assert!(inspect(root.path(), &expected).unwrap().changed.is_some());
 
+    // The directory itself, with all it holds.
+    let moved = elsewhere.path().join("deployment");
+    let old = tree();
+    std::fs::create_dir(&moved).unwrap();
+    std::thread::sleep(Duration::from_millis(30));
+    let tree = old.path().join("repository");
+    expected.deadline = Some(SystemTime::now());
+    std::thread::sleep(Duration::from_millis(30));
+    let moved = moved.join("repository");
+    std::fs::rename(&tree, &moved).unwrap();
+    std::fs::set_permissions(&moved, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let changed = inspect(&moved, &expected).unwrap().changed;
+    assert_eq!(changed, Some(moved.join("src/main.go")));
+    expected.deadline = Some(deadline);
+
     // An empty directory, as Docker makes for a mount, holds nothing.
     let root = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(root.path().join("repository/data")).unwrap();

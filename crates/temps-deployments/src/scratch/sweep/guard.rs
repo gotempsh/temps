@@ -17,7 +17,12 @@ use super::inspect::{inspect, Expectation, Fingerprint};
 use super::KeptReason;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+use std::time::{Instant, SystemTime};
 use thiserror::Error;
+
+/// What a directory is called while it is removed: this, then its name. No
+/// version of Temps creates a directory by such a name.
+const SET_ASIDE: &str = "temps-removing-";
 
 /// The directories that older versions created directories in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -117,8 +122,18 @@ pub(super) enum Refusal {
     #[error("'{path}' is no longer what was checked")]
     Changed { path: PathBuf },
 
+    #[error("checking '{path}' took too long to rely on what was found")]
+    TooSlow { path: PathBuf },
+
     #[error("'{path}': {reason}")]
     Kept { path: PathBuf, reason: KeptReason },
+
+    #[error("'{path}' could not get its name back ({source}) after: {why}")]
+    SetAside {
+        path: PathBuf,
+        why: String,
+        source: std::io::Error,
+    },
 
     #[error("removing '{path}' stopped: {source}")]
     Incomplete {
@@ -134,8 +149,9 @@ impl From<Refusal> for KeptReason {
             Refusal::Name { .. } | Refusal::Unsafe { .. } => Self::NotOurs(text),
             Refusal::NotRoot | Refusal::Unchecked { .. } => Self::Unproven(text),
             Refusal::Changed { .. } => Self::Recent,
+            Refusal::TooSlow { .. } => Self::Waiting(text),
             Refusal::Kept { reason, .. } => reason,
-            Refusal::Incomplete { .. } => Self::RemoveFailed(text),
+            Refusal::SetAside { .. } | Refusal::Incomplete { .. } => Self::RemoveFailed(text),
         }
     }
 }
@@ -189,6 +205,15 @@ impl Guard {
 
     /// The directories in `root` that have a name Temps gave.
     pub fn names(&self, root: LegacyRoot, limit: usize) -> Result<Vec<String>, Refusal> {
+        self.list(root, limit, |name| root.parse(name).is_some())
+    }
+
+    fn list(
+        &self,
+        root: LegacyRoot,
+        limit: usize,
+        wanted: impl Fn(&str) -> bool,
+    ) -> Result<Vec<String>, Refusal> {
         let path = self.path(root);
         let mut directory = match self.open_root(root, false) {
             Err(Refusal::Unchecked { source, .. })
@@ -200,67 +225,167 @@ impl Guard {
         };
         let mut names = Vec::new();
         while let Some(name) = directory.next_name() {
-            let name = name.map_err(|source| Refusal::Unchecked {
-                path: path.clone(),
-                source,
-            })?;
+            let name = name.map_err(|source| unchecked(&path, source))?;
             if names.len() >= limit {
                 break;
             }
-            names.extend(
-                name.into_string()
-                    .ok()
-                    .filter(|name| root.parse(name).is_some()),
-            );
+            names.extend(name.into_string().ok().filter(|name| wanted(name)));
         }
         Ok(names)
     }
 
     /// Open a directory that may be removed once its contents were checked.
     pub fn open(&self, root: LegacyRoot, name: &str) -> Result<Dir, Refusal> {
-        Ok(self.open_in(root, name, true)?.1)
+        self.open_in(root, name, true)
     }
 
     /// Open a directory to tell how large it is, wherever `/tmp` leads.
     pub fn open_to_measure(&self, root: LegacyRoot, name: &str) -> Result<Dir, Refusal> {
-        Ok(self.open_in(root, name, false)?.1)
+        self.open_in(root, name, false)
+    }
+
+    /// Give back its name to what a process that was killed had set aside to
+    /// remove it. Having been renamed makes it look changed, so it is kept.
+    pub fn recover(&self, root: LegacyRoot, limit: usize) -> Vec<(PathBuf, Refusal)> {
+        let path = self.path(root);
+        let original = |name: &str| {
+            let name = name.strip_prefix(SET_ASIDE)?;
+            root.parse(name).map(|_| name.to_string())
+        };
+        // What cannot be listed is reported by those who list what may go.
+        let names = self.list(root, limit, |name| original(name).is_some());
+        names
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|aside| {
+                let path = path.join(&aside);
+                let name = original(&aside)?;
+                let recovered = self.open_root(root, true).and_then(|parent| {
+                    self.open_entry(&parent, &aside, &path, true)?;
+                    parent
+                        .rename_to_new(OsStr::new(&aside), OsStr::new(&name))
+                        .map_err(|source| Refusal::SetAside {
+                            path: path.clone(),
+                            why: "an earlier removal of it was interrupted".to_string(),
+                            source,
+                        })
+                });
+                Some((path, recovered.err()?))
+            })
+            .collect()
     }
 
     /// Remove the directory called `name` in `root`, if it is what `proof` is
-    /// about. Everything in it is checked before anything is removed, and
-    /// `last_look` is asked in between, when nothing of it is open here.
+    /// about.
+    ///
+    /// It is renamed first, so that nobody comes to use it by its name any
+    /// more. Then `last_look` tells whether anybody does, and until when that
+    /// may be relied on. Then everything in it is checked again. If there is
+    /// any doubt it gets its name back.
     pub fn delete(
         &self,
         root: LegacyRoot,
         name: &str,
         proof: &Proof,
-        last_look: impl FnOnce() -> Result<(), KeptReason>,
+        last_look: impl FnOnce(&Path) -> Result<Instant, KeptReason>,
     ) -> Result<(), Refusal> {
+        self.delete_after(root, name, proof, last_look, || {})
+    }
+
+    /// `meanwhile` is what tests do between the checks and the removal.
+    fn delete_after(
+        &self,
+        root: LegacyRoot,
+        name: &str,
+        proof: &Proof,
+        last_look: impl FnOnce(&Path) -> Result<Instant, KeptReason>,
+        meanwhile: impl FnOnce(),
+    ) -> Result<(), Refusal> {
+        check_name(root, name)?;
         let path = self.path(root).join(name);
+        let parent = self.open_root(root, true)?;
+        let opened = self.open_entry(&parent, name, &path, true)?;
+        self.check_proof(opened, &path, proof, proof.fingerprint.own_change)?;
+
+        let aside = format!("{SET_ASIDE}{name}");
+        let (from, to) = (OsStr::new(name), OsStr::new(&aside));
+        parent
+            .rename_to_new(from, to)
+            .map_err(|source| unchecked(&path, source))?;
+        let aside_path = self.path(root).join(&aside);
+        let removed = parent
+            .stat(to)
+            .map_err(|source| unchecked(&aside_path, source))
+            .and_then(|entry| {
+                let removed = self
+                    .remove_aside(
+                        root,
+                        &parent,
+                        &aside,
+                        proof,
+                        entry.changed,
+                        last_look,
+                        meanwhile,
+                    )
+                    .map_err(|refusal| (entry.identity, refusal));
+                Ok(removed)
+            });
+        let (identity, refusal) = match removed {
+            Ok(Ok(())) => return Ok(()),
+            Ok(Err((identity, refusal))) => (identity, refusal),
+            Err(refusal) => (proof.identity, refusal),
+        };
+        let restored = parent.stat(to).and_then(|entry| {
+            if entry.identity != identity {
+                return Err(std::io::Error::other("it was replaced"));
+            }
+            parent.rename_to_new(to, from)
+        });
+        match restored {
+            Ok(()) => Err(refusal),
+            Err(source) => Err(Refusal::SetAside {
+                path: aside_path,
+                why: refusal.to_string(),
+                source,
+            }),
+        }
+    }
+
+    /// Remove what was renamed to `aside`, which last changed at `renamed_at`.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one step of the removal, split off so that every failure in it is undone"
+    )]
+    fn remove_aside(
+        &self,
+        root: LegacyRoot,
+        parent: &Dir,
+        aside: &str,
+        proof: &Proof,
+        renamed_at: SystemTime,
+        last_look: impl FnOnce(&Path) -> Result<Instant, KeptReason>,
+        meanwhile: impl FnOnce(),
+    ) -> Result<(), Refusal> {
+        let path = self.path(root).join(aside);
         let changed = || Refusal::Changed { path: path.clone() };
-        let kept = |reason| Refusal::Kept {
+        let deadline = last_look(&path).map_err(|reason| Refusal::Kept {
             path: path.clone(),
             reason,
-        };
-        let opened = self.open(root, name)?;
-        if opened.identity() != proof.identity {
-            return Err(changed());
-        }
-        let contents = inspect(opened, &path, &Expectation::owned_by(self.owner)).map_err(kept)?;
-        if contents.fingerprint != proof.fingerprint {
-            return Err(changed());
-        }
-        if let Some(path) = contents.other_owner {
-            return Err(Refusal::Unsafe {
-                path,
-                why: "belongs to another user",
-            });
-        }
-        last_look().map_err(kept)?;
+        })?;
+        let opened = self.open_entry(parent, aside, &path, true)?;
+        self.check_proof(opened, &path, proof, renamed_at)?;
+        meanwhile();
 
-        let (parent, mut opened) = self.open_in(root, name, true)?;
-        if opened.identity() != proof.identity {
+        // `/tmp` still leads where it did.
+        if self.open_root(root, true)?.identity() != parent.identity() {
             return Err(changed());
+        }
+        let mut opened = self.open_entry(parent, aside, &path, true)?;
+        if opened.identity() != proof.identity || opened.entry().changed != renamed_at {
+            return Err(changed());
+        }
+        if Instant::now() > deadline {
+            return Err(Refusal::TooSlow { path });
         }
         let incomplete = |source| Refusal::Incomplete {
             path: path.clone(),
@@ -269,38 +394,68 @@ impl Guard {
         opened
             .remove_contents(&Removal {
                 owner: Some(self.owner),
+                unchanged_since: Some(proof.fingerprint.last_change),
                 best_effort: false,
                 keep: None,
             })
             .map_err(incomplete)?;
-        let name = OsStr::new(name);
+        let name = OsStr::new(aside);
         if parent.stat(name).map_err(incomplete)?.identity != proof.identity {
             return Err(changed());
         }
         parent.remove_dir(name).map_err(incomplete)
     }
 
-    /// The root, and the directory called `name` in it.
-    fn open_in(
+    /// Whether `opened`, which last changed itself at `own_change`, is what
+    /// was proven, with all it holds.
+    fn check_proof(
         &self,
-        root: LegacyRoot,
-        name: &str,
-        to_remove: bool,
-    ) -> Result<(Dir, Dir), Refusal> {
-        // The names Temps gave hold no separator, but that is not left to them.
-        let is_component = super::super::fs_at::component(OsStr::new(name)).is_ok();
-        if !is_component || root.parse(name).is_none() {
-            return Err(Refusal::Name {
-                name: name.to_string(),
+        opened: Dir,
+        path: &Path,
+        proof: &Proof,
+        own_change: SystemTime,
+    ) -> Result<(), Refusal> {
+        let identity = opened.identity();
+        let expected = Expectation::owned_by(self.owner);
+        let contents = inspect(opened, path, &expected).map_err(|reason| Refusal::Kept {
+            path: path.to_path_buf(),
+            reason,
+        })?;
+        if let Some(path) = contents.other_owner {
+            return Err(Refusal::Unsafe {
+                path,
+                why: "belongs to another user",
             });
         }
-        let parent = self.open_root(root, to_remove)?;
-        let path = self.path(root).join(name);
-        let unchecked = |source| Refusal::Unchecked {
-            path: path.clone(),
-            source,
+        let fingerprint = Fingerprint {
+            own_change,
+            ..proof.fingerprint
         };
-        let entry = parent.stat(OsStr::new(name)).map_err(unchecked)?;
+        if identity != proof.identity || contents.fingerprint != fingerprint {
+            return Err(Refusal::Changed {
+                path: path.to_path_buf(),
+            });
+        }
+        Ok(())
+    }
+
+    fn open_in(&self, root: LegacyRoot, name: &str, to_remove: bool) -> Result<Dir, Refusal> {
+        check_name(root, name)?;
+        let parent = self.open_root(root, to_remove)?;
+        self.open_entry(&parent, name, &self.path(root).join(name), to_remove)
+    }
+
+    fn open_entry(
+        &self,
+        parent: &Dir,
+        name: &str,
+        path: &Path,
+        to_remove: bool,
+    ) -> Result<Dir, Refusal> {
+        let name = OsStr::new(name);
+        let entry = parent
+            .stat(name)
+            .map_err(|source| unchecked(path, source))?;
         let why = if entry.kind != Kind::Directory {
             Some("is not a directory")
         } else if to_remove && !entry.identity.shares_mount_with(&parent.identity()) {
@@ -311,12 +466,14 @@ impl Guard {
             None
         };
         if let Some(why) = why {
-            return Err(Refusal::Unsafe { path, why });
+            return Err(Refusal::Unsafe {
+                path: path.to_path_buf(),
+                why,
+            });
         }
-        let opened = parent
-            .open_entry(OsStr::new(name), &entry)
-            .map_err(unchecked)?;
-        Ok((parent, opened))
+        parent
+            .open_entry(name, &entry)
+            .map_err(|source| unchecked(path, source))
     }
 
     /// Open `root` from `/` down. `to_remove` from it, it must also be where
@@ -362,6 +519,24 @@ impl Guard {
         let sticky = entry.mode & 0o1000 != 0;
         let shared = entry.mode & 0o022 != 0;
         (shared && !sticky).then_some("lets other users rename what is in it")
+    }
+}
+
+/// The names Temps gave hold no separator, but that is not left to them.
+fn check_name(root: LegacyRoot, name: &str) -> Result<(), Refusal> {
+    let is_component = super::super::fs_at::component(OsStr::new(name)).is_ok();
+    if !is_component || root.parse(name).is_none() {
+        return Err(Refusal::Name {
+            name: name.to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn unchecked(path: &Path, source: std::io::Error) -> Refusal {
+    Refusal::Unchecked {
+        path: path.to_path_buf(),
+        source,
     }
 }
 
