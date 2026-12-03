@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 pub mod ai_service;
+pub(crate) mod budget_reservation;
 pub mod coding_agents;
 pub mod gateway_service;
 pub mod limits_service;

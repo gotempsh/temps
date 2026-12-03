@@ -443,11 +443,7 @@ impl AiProvider for OpenAiCompatProvider {
             super::prompt_cache::mark_cache_breakpoints(&mut req.messages);
         }
 
-        // Inject stream_options.include_usage so the final chunk includes token counts
-        let extra = req.extra.get_or_insert_with(Default::default);
-        extra
-            .entry("stream_options")
-            .or_insert_with(|| serde_json::json!({"include_usage": true}));
+        request_stream_usage(&mut req);
 
         let response = with_bearer(self.client.post(&url), api_key)
             .json(&req)
@@ -539,6 +535,20 @@ fn uses_default_sampling(model: &str) -> bool {
         .and_then(|rest| rest.split(['.', '-']).next())
         .and_then(|major| major.parse::<u16>().ok())
         .is_some_and(|major| major >= 5)
+}
+
+/// Ask for token counts in the final chunk, whatever the caller asked for:
+/// they are what the request is accounted with. Other stream options are kept.
+fn request_stream_usage(req: &mut ChatCompletionRequest) {
+    let options = req
+        .extra
+        .get_or_insert_with(Default::default)
+        .entry("stream_options")
+        .or_insert_with(|| serde_json::json!({}));
+    if !options.is_object() {
+        *options = serde_json::json!({});
+    }
+    options["include_usage"] = serde_json::Value::Bool(true);
 }
 
 /// Sanitize a chat completion request for OpenAI API compatibility.
@@ -792,6 +802,39 @@ mod tests {
 
         assert!(req.max_tokens.is_none());
         assert!(req.extra.is_none());
+    }
+
+    /// A caller cannot turn off the token counts its request is accounted with.
+    #[test]
+    fn stream_usage_is_always_requested() {
+        for (sent, expected) in [
+            (None, serde_json::json!({"include_usage": true})),
+            (
+                Some(serde_json::json!({"include_usage": false, "include_obfuscation": false})),
+                serde_json::json!({"include_usage": true, "include_obfuscation": false}),
+            ),
+            (
+                Some(serde_json::Value::Null),
+                serde_json::json!({"include_usage": true}),
+            ),
+            (
+                Some(serde_json::json!("off")),
+                serde_json::json!({"include_usage": true}),
+            ),
+        ] {
+            let mut body = serde_json::json!({
+                "model": "gpt-4o",
+                "stream": true,
+                "messages": [{"role": "user", "content": "hi"}]
+            });
+            if let Some(sent) = sent {
+                body["stream_options"] = sent;
+            }
+            let mut req: ChatCompletionRequest = serde_json::from_value(body).unwrap();
+            request_stream_usage(&mut req);
+            let forwarded = serde_json::to_value(&req).unwrap();
+            assert_eq!(forwarded["stream_options"], expected);
+        }
     }
 
     #[test]
