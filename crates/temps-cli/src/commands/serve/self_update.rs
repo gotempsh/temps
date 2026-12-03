@@ -40,13 +40,12 @@ use temps_core::{
 use tracing::{error, info, warn};
 
 use crate::commands::upgrade::{
-    check_write_permission, create_upgrade_temp_file, current_version_tag, download_asset_to_file,
-    ensure_signature_published, extract_binary_from_tarball_file, fetch_expected_checksum,
-    fetch_latest_release_in_channel, fetch_specific_release, finalize_staged_binary,
-    host_unsigned_remedy, is_newer_version, is_older_version, platform_target,
-    preflight_staged_binary, seal_staged_binary, stage_vm_agent_from_tarball,
-    verify_computed_checksum, verify_release_asset, GitHubRelease, ReleaseTrustSource,
-    UpgradeChannel,
+    check_release_channel, check_write_permission, create_upgrade_temp_file, current_version_tag,
+    download_asset_to_file, ensure_signature_published, extract_binary_from_tarball_file,
+    fetch_expected_checksum, fetch_specific_release, finalize_staged_binary, host_unsigned_remedy,
+    platform_target, preflight_staged_binary, seal_staged_binary, stage_vm_agent_from_tarball,
+    verify_computed_checksum, verify_release_asset, ChannelCheck, GitHubRelease,
+    ReleaseTrustSource, UpdateVerdict, UpgradeChannel,
 };
 
 /// Grace period between accepting the update and exiting the process. Long
@@ -408,21 +407,35 @@ impl BinarySelfUpdater {
     }
 }
 
-/// Refuse to install an older release just because it is the newest on the
-/// tracked channel -- e.g. a nightly install whose channel was switched to
-/// beta, where the newest beta predates the running nightly. Rolling back is
-/// still possible, but only by pinning the version explicitly.
+/// Refuse to install a release just because it is the newest on the tracked
+/// channel when it is older than the running build, or may be -- e.g. a nightly
+/// install whose channel was switched to beta, where the newest beta predates
+/// the running nightly, or a development or fork build whose tag is not a
+/// version. Installing it is still possible, but only by pinning the version
+/// explicitly. `verdict` is the channel check's, `None` when the version was
+/// pinned.
 fn ensure_not_implicit_downgrade(
-    target_version: Option<&str>,
+    verdict: Option<UpdateVerdict>,
     channel: UpgradeChannel,
     from_version: &str,
     to_version: &str,
 ) -> anyhow::Result<()> {
-    if target_version.is_none() && is_older_version(to_version, from_version) {
+    if verdict == Some(UpdateVerdict::AheadOfChannel) {
         return Err(anyhow::anyhow!(
             "Refusing to downgrade from {from_version} to {to_version}: {to_version} is the \
              newest release on the '{}' channel, but it is older than the running build. \
              Pin {to_version} explicitly to roll back on purpose.",
+            channel.as_str()
+        ));
+    }
+    if matches!(
+        verdict,
+        Some(UpdateVerdict::Undetermined | UpdateVerdict::Incomparable)
+    ) {
+        return Err(anyhow::anyhow!(
+            "Could not establish that {to_version}, the newest release on the '{}' channel, is \
+             newer than the running {from_version}, so installing it could be a downgrade. To \
+             install it anyway, pin {to_version} explicitly.",
             channel.as_str()
         ));
     }
@@ -584,22 +597,28 @@ impl SelfUpdater for BinarySelfUpdater {
         let current_version = current_version_tag();
         let (channel, _) = resolve_channel(channel.as_deref(), &current_version);
 
-        let release =
-            tokio::time::timeout(CHECK_NOW_TIMEOUT, fetch_latest_release_in_channel(channel))
-                .await
-                .map_err(|_| {
-                    format!(
-                        "Checking the {} channel timed out after {}s.",
-                        channel.as_str(),
-                        CHECK_NOW_TIMEOUT.as_secs()
-                    )
-                })?
-                .map_err(|e| format!("Could not check the {} channel: {e}", channel.as_str()))?;
+        let ChannelCheck {
+            release,
+            verdict,
+            security_update,
+        } = tokio::time::timeout(
+            CHECK_NOW_TIMEOUT,
+            check_release_channel(channel, &current_version),
+        )
+        .await
+        .map_err(|_| {
+            format!(
+                "Checking the {} channel timed out after {}s.",
+                channel.as_str(),
+                CHECK_NOW_TIMEOUT.as_secs()
+            )
+        })?
+        .map_err(|e| format!("Could not check the {} channel: {e}", channel.as_str()))?;
 
-        let update_available = is_newer_version(&release.tag_name, &current_version);
+        let update_available = verdict == UpdateVerdict::Available;
         if update_available {
             self.update_status.set(AvailableUpdate {
-                security_update: release.is_security_update_for(&current_version),
+                security_update,
                 current_version: current_version.clone(),
                 latest_version: release.tag_name.clone(),
                 channel: channel.as_str().to_string(),
@@ -618,6 +637,7 @@ impl SelfUpdater for BinarySelfUpdater {
             current = %current_version,
             latest = %release.tag_name,
             update_available,
+            ?verdict,
             "Release check requested from the console"
         );
 
@@ -627,6 +647,7 @@ impl SelfUpdater for BinarySelfUpdater {
             latest_version: Some(release.tag_name),
             release_url: Some(release.html_url),
             update_available,
+            comparison: verdict.comparison(),
         })
     }
 
@@ -923,7 +944,7 @@ impl UpdateJob {
     async fn download_verify_swap(&self) -> anyhow::Result<(String, Option<PathBuf>)> {
         let target = platform_target()?;
 
-        let release = self.resolve_release().await?;
+        let (release, verdict) = self.resolve_release().await?;
         let to_version = release.tag_name.clone();
         if to_version == self.from_version {
             return Err(anyhow::anyhow!(
@@ -931,12 +952,13 @@ impl UpdateJob {
                 self.from_version
             ));
         }
-        ensure_not_implicit_downgrade(
-            self.target_version.as_deref(),
-            self.channel,
-            &self.from_version,
-            &to_version,
-        )?;
+        if verdict == Some(UpdateVerdict::UpToDate) {
+            return Err(anyhow::anyhow!(
+                "Already running the same build as {to_version} ({}) — nothing to update",
+                self.from_version
+            ));
+        }
+        ensure_not_implicit_downgrade(verdict, self.channel, &self.from_version, &to_version)?;
 
         let tarball_name = format!("temps-{}.tar.gz", target);
         let asset = release
@@ -1260,11 +1282,15 @@ impl UpdateJob {
 
     /// The release to install: an explicit pin, or the newest one on the channel
     /// this install already tracks (inferred from the running version tag, the
-    /// same rule the startup notifier uses).
-    async fn resolve_release(&self) -> anyhow::Result<GitHubRelease> {
+    /// same rule the startup notifier uses). With it, unless the version was pinned, how the
+    /// channel check ordered it against the running build.
+    async fn resolve_release(&self) -> anyhow::Result<(GitHubRelease, Option<UpdateVerdict>)> {
         match &self.target_version {
-            Some(version) => fetch_specific_release(version).await,
-            None => fetch_latest_release_in_channel(self.channel).await,
+            Some(version) => Ok((fetch_specific_release(version).await?, None)),
+            None => {
+                let check = check_release_channel(self.channel, &self.from_version).await?;
+                Ok((check.release, Some(check.verdict)))
+            }
         }
     }
 }
@@ -1439,12 +1465,33 @@ fn write_journal(path: &Path, attempt: &SelfUpdateAttempt) -> anyhow::Result<()>
 mod tests {
     use super::*;
 
+    use crate::commands::upgrade::{update_verdict, update_verdict_with, OrderingEvidence};
+
+    fn published(rfc3339: &str) -> Option<chrono::DateTime<Utc>> {
+        Some(
+            chrono::DateTime::parse_from_rfc3339(rfc3339)
+                .unwrap()
+                .with_timezone(&Utc),
+        )
+    }
+
     #[test]
     fn test_implicit_downgrade_across_channels_is_refused() {
+        // A nightly host switched to beta, where the newest beta predates it.
+        let nightly = "v0.1.0-nightly.20261004.32a8e9c1";
+        let verdict = update_verdict_with(
+            nightly,
+            "v0.1.0-beta.56",
+            &OrderingEvidence {
+                current_published_at: published("2026-10-04T03:40:00Z"),
+                latest_published_at: published("2026-09-20T12:00:00Z"),
+                ..OrderingEvidence::default()
+            },
+        );
         let err = ensure_not_implicit_downgrade(
-            None,
+            Some(verdict),
             UpgradeChannel::Beta,
-            "v0.1.0-nightly.20261004.32a8e9c1",
+            nightly,
             "v0.1.0-beta.56",
         )
         .unwrap_err()
@@ -1454,16 +1501,86 @@ mod tests {
     }
 
     #[test]
+    fn test_newer_beta_is_installed_over_an_older_nightly() {
+        // Before the fix every `0.1.0-nightly.*` outranked every
+        // `0.1.0-beta.*`, so this was refused as a downgrade.
+        let nightly = "v0.1.0-nightly.20261128.4e35ef2b2";
+        let verdict = update_verdict_with(
+            nightly,
+            "v0.1.0-beta.67",
+            &OrderingEvidence {
+                current_published_at: published("2026-11-28T03:40:00Z"),
+                latest_published_at: published("2026-12-01T10:00:00Z"),
+                ..OrderingEvidence::default()
+            },
+        );
+        assert!(ensure_not_implicit_downgrade(
+            Some(verdict),
+            UpgradeChannel::Beta,
+            nightly,
+            "v0.1.0-beta.67",
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn test_release_that_cannot_be_ordered_is_refused_unless_pinned() {
+        let err = ensure_not_implicit_downgrade(
+            Some(update_verdict(
+                "v0.1.0-beta.67",
+                "v0.1.0-nightly.20261128.4e35ef2b2",
+            )),
+            UpgradeChannel::Nightly,
+            "v0.1.0-beta.67",
+            "v0.1.0-nightly.20261128.4e35ef2b2",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("Could not establish"), "{err}");
+        assert!(
+            err.contains("pin v0.1.0-nightly.20261128.4e35ef2b2"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn test_build_without_a_version_tag_needs_a_pinned_release() {
+        // A fork's own tag, or a development build: the release may be older.
+        for current in ["v2026.12-custom", "local-dev"] {
+            let verdict = update_verdict(current, "v0.1.0");
+            assert_eq!(verdict, UpdateVerdict::Incomparable);
+            let err = ensure_not_implicit_downgrade(
+                Some(verdict),
+                UpgradeChannel::Stable,
+                current,
+                "v0.1.0",
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("Could not establish"), "{err}");
+            assert!(err.contains(current), "{err}");
+            assert!(err.contains("pin v0.1.0"), "{err}");
+            assert!(
+                ensure_not_implicit_downgrade(None, UpgradeChannel::Stable, current, "v0.1.0")
+                    .is_ok()
+            );
+        }
+    }
+
+    #[test]
     fn test_pinned_rollback_and_real_upgrades_are_allowed() {
         assert!(ensure_not_implicit_downgrade(
-            Some("v0.1.0-beta.56"),
+            None,
             UpgradeChannel::Beta,
             "v0.1.0-nightly.20261004.32a8e9c1",
             "v0.1.0-beta.56",
         )
         .is_ok());
         assert!(ensure_not_implicit_downgrade(
-            None,
+            Some(update_verdict(
+                "v0.1.0-nightly.20261003.6f74680e",
+                "v0.1.0-nightly.20261004.32a8e9c1"
+            )),
             UpgradeChannel::Nightly,
             "v0.1.0-nightly.20261003.6f74680e",
             "v0.1.0-nightly.20261004.32a8e9c1",
