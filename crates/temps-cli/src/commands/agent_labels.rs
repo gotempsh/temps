@@ -4,12 +4,12 @@
 //! `temps agent labels`: change a joined worker's scheduling labels
 //! (ADR-091), such as `temps.sh/role=dedicated`.
 //!
-//! Labels live in the `labels` object of `agent.json`. The node asserts
+//! Labels live in the `labels` object of `agent.json`. The node reports
 //! them in every heartbeat; this command edits that object (validated, in
-//! place, owner-only), then confirms the control plane accepted the change:
-//! a current agent reloads it within seconds and records what was accepted
-//! in `labels-status.json`; an older one is restarted through its managed
-//! service.
+//! place, owner-only), then confirms the control plane received the change,
+//! which an administrator approves in the console (ADR-124): a current agent
+//! reloads it within seconds and records what was received in
+//! `labels-status.json`; an older one is restarted through its managed service.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -30,11 +30,12 @@ const LABELS_ENV: &str = "TEMPS_NODE_LABELS";
 #[derive(Subcommand, Debug, Clone)]
 pub enum AgentLabelsCommand {
     /// Show this worker's labels, where they come from, and what the control
-    /// plane last accepted
+    /// plane last received
     List(Target),
-    /// Add or change labels, e.g. `temps.sh/role=dedicated gpu=true`
+    /// Ask for labels to be added or changed (an administrator approves them
+    /// in the console), e.g. `temps.sh/role=dedicated gpu=true`
     Set(SetArgs),
-    /// Remove labels by key, e.g. `temps.sh/role`
+    /// Ask for labels to be removed by key, e.g. `temps.sh/role`
     Unset(UnsetArgs),
 }
 
@@ -273,11 +274,23 @@ fn list(target: &Target) -> anyhow::Result<()> {
     match worker.status() {
         Some(status) if status.origin == LabelsOrigin::Override => println!(
             "The agent that reported at {} was started with --labels or {LABELS_ENV}, which \
-             override agent.json; the control plane has: {}",
+             override agent.json; it reports: {}{}",
             status
                 .accepted_at
                 .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-            status.labels
+            status.labels,
+            if status.awaiting_approval {
+                format!("\n{}.", awaiting_approval(&worker))
+            } else {
+                String::new()
+            }
+        ),
+        Some(status) if status.labels == saved && status.awaiting_approval => println!(
+            "{} (reported at {}).",
+            awaiting_approval(&worker),
+            status
+                .accepted_at
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
         ),
         Some(status) if status.labels == saved => println!(
             "The control plane accepted these labels at {}.",
@@ -286,7 +299,7 @@ fn list(target: &Target) -> anyhow::Result<()> {
                 .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
         ),
         Some(status) => println!(
-            "Not reported yet: the control plane last accepted {} at {}. A running agent \
+            "Not reported yet: the agent last reported {} at {}. A running agent \
              reports agent.json within seconds; an agent older than this release reports it \
              only after a restart.",
             status.labels,
@@ -421,6 +434,9 @@ fn save_labels(
 enum Confirmation {
     /// The control plane accepted exactly these labels at this time.
     Accepted(chrono::DateTime<chrono::Utc>),
+    /// The control plane received exactly these labels and keeps the node's
+    /// own until an operator approves them (ADR-124).
+    AwaitingApproval,
     /// A newer agent reported, but its labels are pinned by an override.
     Overridden(serde_json::Value),
     /// Nothing yet.
@@ -435,6 +451,9 @@ fn confirmation(
     match status {
         Some(status) if status.accepted_at >= since => match status.origin {
             LabelsOrigin::Override => Confirmation::Overridden(status.labels.clone()),
+            LabelsOrigin::AgentJson if status.labels == *wanted && status.awaiting_approval => {
+                Confirmation::AwaitingApproval
+            }
             LabelsOrigin::AgentJson if status.labels == *wanted => {
                 Confirmation::Accepted(status.accepted_at)
             }
@@ -546,6 +565,10 @@ fn settled(worker: &Worker, found: Confirmation) -> anyhow::Result<Option<()>> {
             console_hint(worker, &serde_json::Value::Null);
             Ok(Some(()))
         }
+        Confirmation::AwaitingApproval => {
+            println!("{}.", awaiting_approval(worker));
+            Ok(Some(()))
+        }
         Confirmation::Overridden(labels) => anyhow::bail!(
             "agent.json was saved, but the running agent was started with --labels or \
              {LABELS_ENV}, which override it, and still reports {labels}. Restart it without \
@@ -555,6 +578,16 @@ fn settled(worker: &Worker, found: Confirmation) -> anyhow::Result<Option<()>> {
     }
 }
 
+/// What a change the control plane has received is waiting for.
+fn awaiting_approval(worker: &Worker) -> String {
+    format!(
+        "The control plane received these labels but does not use them yet: an administrator \
+         approves them in the console, Settings > Nodes > {} > Scheduling. Until then the node \
+         keeps the labels it had",
+        worker.display_name()
+    )
+}
+
 /// Where to see the result in the console. With `wanted` (not yet
 /// confirmed), what the node should show there.
 fn console_hint(worker: &Worker, wanted: &serde_json::Value) {
@@ -562,8 +595,9 @@ fn console_hint(worker: &Worker, wanted: &serde_json::Value) {
     match wanted.as_object() {
         Some(labels) => {
             println!(
-                "To check: in the console, Settings > Nodes > {node} > Scheduling should list \
-                 these labels within 30 seconds of the agent running on them:"
+                "To check: in the console, Settings > Nodes > {node} > Scheduling should show \
+                 these labels within 30 seconds of the agent running on them, waiting for an \
+                 administrator to approve them if they changed:"
             );
             for line in render(labels) {
                 println!("  {line}");
@@ -573,7 +607,7 @@ fn console_hint(worker: &Worker, wanted: &serde_json::Value) {
                 .and_then(serde_json::Value::as_str)
                 == Some(node_labels::DEDICATED_NODE_ROLE)
             {
-                println!("and the node should carry a Dedicated badge.");
+                println!("and, once approved, the node carries a Dedicated badge.");
             }
         }
         None => println!(
@@ -1390,6 +1424,7 @@ mod tests {
             labels,
             origin,
             accepted_at: Utc::now() - ChronoDuration::seconds(age_secs),
+            awaiting_approval: false,
         }
     }
 
@@ -1413,6 +1448,14 @@ mod tests {
         assert_eq!(
             confirmation(Some(&fresh), &wanted, since),
             Confirmation::Accepted(fresh.accepted_at)
+        );
+        let waiting = LabelsStatus {
+            awaiting_approval: true,
+            ..fresh
+        };
+        assert_eq!(
+            confirmation(Some(&waiting), &wanted, since),
+            Confirmation::AwaitingApproval
         );
     }
 

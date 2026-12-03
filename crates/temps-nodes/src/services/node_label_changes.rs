@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! What a heartbeat changed in a node's scheduling labels, for the audit log.
+//! The scheduling labels a node's heartbeat asks for (ADR-124): a node keeps the
+//! labels it joined with until an operator approves others.
 
 use std::collections::BTreeSet;
 
@@ -78,6 +79,65 @@ pub fn node_label_changes(before: &Value, after: &Value) -> NodeLabelChanges {
         changes,
         omitted: changed.count(),
     }
+}
+
+/// What a heartbeat's labels mean for the node that reported them.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum LabelReport {
+    /// The node reports the labels it has.
+    Current,
+    /// It asks for labels it was not already waiting for.
+    Requested(NodeLabelChanges),
+    /// It still asks for the labels waiting for an operator.
+    Waiting,
+    /// It reports labels too large to keep, for the reason given.
+    Refused(String),
+}
+
+/// Compare what a node reports with the labels it has (`labels`) and the ones
+/// it is already waiting for (`waiting`).
+pub(crate) fn label_report(
+    labels: &Value,
+    waiting: Option<&Value>,
+    reported: &Value,
+) -> LabelReport {
+    if reported == labels {
+        return LabelReport::Current;
+    }
+    if let Err(reason) = check_reported(reported) {
+        return LabelReport::Refused(reason);
+    }
+    if waiting == Some(reported) {
+        return LabelReport::Waiting;
+    }
+    LabelReport::Requested(node_label_changes(labels, reported))
+}
+
+/// Refuse labels an operator could not read and approve: the node is not
+/// trusted to keep them small.
+fn check_reported(reported: &Value) -> Result<(), String> {
+    let labels = reported
+        .as_object()
+        .ok_or_else(|| "labels are not an object".to_string())?;
+    if labels.len() > MAX_LABELS {
+        return Err(format!("{} labels; the most is {MAX_LABELS}", labels.len()));
+    }
+    for (key, value) in labels {
+        if key.chars().count() > MAX_KEY_LEN {
+            return Err(format!("a key is longer than {MAX_KEY_LEN} characters"));
+        }
+        let ok = match value {
+            Value::String(text) => text.chars().count() <= MAX_VALUE_LEN,
+            Value::Bool(_) | Value::Number(_) => true,
+            Value::Null | Value::Array(_) | Value::Object(_) => false,
+        };
+        if !ok {
+            return Err(format!(
+                "a value is not a string of at most {MAX_VALUE_LEN} characters, a number or a boolean"
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -175,5 +235,56 @@ mod tests {
                     .and_then(Value::as_str)
                     .is_some_and(|to| to.chars().count() <= MAX_VALUE_LEN)
         }));
+    }
+
+    #[test]
+    fn a_node_asks_for_labels_once_and_stops_by_reporting_the_ones_it_has() {
+        let labels = json!({ "region": "eu" });
+        let wanted = json!({ "region": "us" });
+        assert_eq!(label_report(&labels, None, &labels), LabelReport::Current);
+        assert_eq!(
+            label_report(&labels, Some(&wanted), &labels),
+            LabelReport::Current
+        );
+        assert_eq!(
+            label_report(&labels, None, &wanted),
+            LabelReport::Requested(node_label_changes(&labels, &wanted))
+        );
+        assert_eq!(
+            label_report(&labels, Some(&wanted), &wanted),
+            LabelReport::Waiting
+        );
+        let other = json!({ "region": "us", "gpu": true });
+        assert_eq!(
+            label_report(&labels, Some(&wanted), &other),
+            LabelReport::Requested(node_label_changes(&labels, &other))
+        );
+    }
+
+    #[test]
+    fn labels_too_large_to_show_an_operator_are_refused() {
+        let many: serde_json::Map<String, Value> = (0..=MAX_LABELS)
+            .map(|i| (format!("k{i}"), json!("v")))
+            .collect();
+        for reported in [
+            json!("x"),
+            json!(null),
+            Value::Object(many),
+            json!({ "k".repeat(MAX_KEY_LEN + 1): "v" }),
+            json!({ "k": "v".repeat(MAX_VALUE_LEN + 1) }),
+            json!({ "k": ["v"] }),
+            json!({ "k": null }),
+        ] {
+            assert!(
+                matches!(
+                    label_report(&json!({}), None, &reported),
+                    LabelReport::Refused(_)
+                ),
+                "{reported}"
+            );
+        }
+        // A node that already carries such labels is left alone.
+        let legacy = json!({ "k": ["v"] });
+        assert_eq!(label_report(&legacy, None, &legacy), LabelReport::Current);
     }
 }

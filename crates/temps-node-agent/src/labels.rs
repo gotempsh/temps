@@ -8,8 +8,8 @@
 //! `temps agent labels set` takes effect without restarting the agent. Labels
 //! given with `temps agent --labels` / `TEMPS_NODE_LABELS` are pinned and never
 //! reloaded. After a heartbeat carrying a new label set succeeds, the agent
-//! records it in [`STATUS_FILE`], which is how the CLI confirms a change
-//! locally.
+//! records it in [`STATUS_FILE`], and whether an operator still has to approve
+//! it (ADR-124), which is how the CLI confirms a change locally.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -21,7 +21,7 @@ use tracing::{debug, info, warn};
 
 /// How often `agent.json` is re-read for changed labels.
 pub const RELOAD_INTERVAL: Duration = Duration::from_secs(5);
-/// Next to `agent.json`: the labels the control plane last accepted.
+/// Next to `agent.json`: the labels the control plane last received.
 pub const STATUS_FILE: &str = "labels-status.json";
 
 /// Where the labels the agent reports come from.
@@ -124,6 +124,10 @@ pub struct LabelsStatus {
     pub origin: LabelsOrigin,
     /// When the heartbeat carrying `labels` succeeded.
     pub accepted_at: DateTime<Utc>,
+    /// The control plane received `labels` but keeps the node's own until an
+    /// operator approves them (ADR-124).
+    #[serde(default)]
+    pub awaiting_approval: bool,
 }
 
 /// The node and control plane the running agent reports as. `agent.json`
@@ -338,7 +342,7 @@ pub fn read_status_file(data_dir: &Path) -> Option<(LabelsStatus, std::fs::Metad
 pub(crate) struct AcceptedLabels {
     settings: LabelsSettings,
     enrollment: Enrollment,
-    recorded: Option<serde_json::Value>,
+    recorded: Option<(serde_json::Value, bool)>,
     /// The revision the last heartbeat attempt carried, accepted or not.
     sending: Option<u64>,
 }
@@ -368,13 +372,15 @@ impl AcceptedLabels {
     }
 
     /// After a heartbeat carrying `labels` succeeded: write the record if
-    /// these labels have not been recorded by this process yet. A failed
-    /// write is logged and retried after the next heartbeat.
-    pub(crate) async fn accepted(&mut self, labels: &serde_json::Value) {
+    /// these labels, waiting for approval or not, have not been recorded by
+    /// this process yet. A failed write is logged and retried after the next
+    /// heartbeat.
+    pub(crate) async fn accepted(&mut self, labels: &serde_json::Value, awaiting_approval: bool) {
         let Some(dir) = self.settings.data_dir.clone() else {
             return;
         };
-        if self.recorded.as_ref() == Some(labels) {
+        let record = (labels.clone(), awaiting_approval);
+        if self.recorded.as_ref() == Some(&record) {
             return;
         }
         let node_id = self.enrollment.node_id;
@@ -384,11 +390,12 @@ impl AcceptedLabels {
             labels: labels.clone(),
             origin: self.settings.origin,
             accepted_at: Utc::now(),
+            awaiting_approval,
         };
         match tokio::task::spawn_blocking(move || record_accepted(&dir, &status)).await {
             Ok(Ok(())) => {
-                debug!(node_id, labels = %labels, "recorded the labels the control plane accepted");
-                self.recorded = Some(labels.clone());
+                debug!(node_id, labels = %labels, awaiting_approval, "recorded the labels the control plane received");
+                self.recorded = Some(record);
             }
             Ok(Err(error)) => warn!(
                 node_id,
@@ -559,13 +566,13 @@ mod tests {
             revision,
         };
         accepted.sending(&at(0));
-        accepted.accepted(&a).await;
+        accepted.accepted(&a, false).await;
         let first = read_status(dir.path()).unwrap().accepted_at;
         // agent.json is written (B, then back to A, or B never accepted
         // because the control plane is down) and A is accepted again.
         accepted.sending(&at(2));
         tokio::time::sleep(Duration::from_millis(5)).await;
-        accepted.accepted(&a).await;
+        accepted.accepted(&a, false).await;
         let second = read_status(dir.path()).unwrap();
         assert_eq!(second.labels, a);
         assert_eq!(second.control_plane_url.as_deref(), Some(PLANE));
@@ -583,7 +590,7 @@ mod tests {
         // The same revision beat after beat: no rewrite.
         accepted.sending(&at(2));
         std::fs::remove_file(dir.path().join(STATUS_FILE)).unwrap();
-        accepted.accepted(&a).await;
+        accepted.accepted(&a, false).await;
         assert!(read_status(dir.path()).is_none());
     }
 
@@ -641,6 +648,7 @@ mod tests {
             labels: serde_json::Value::Object(labels),
             origin: LabelsOrigin::AgentJson,
             accepted_at: Utc::now(),
+            awaiting_approval: false,
         };
         record_accepted(dir.path(), &status).unwrap();
         let size = std::fs::metadata(dir.path().join(STATUS_FILE))
@@ -664,7 +672,9 @@ mod tests {
                 control_plane_url: PLANE.to_string(),
             },
         );
-        accepted.accepted(&serde_json::json!({"gpu":"true"})).await;
+        accepted
+            .accepted(&serde_json::json!({"gpu":"true"}), false)
+            .await;
         let first = read_status(dir.path()).unwrap();
         assert_eq!(first.node_id, 7);
         assert_eq!(first.origin, LabelsOrigin::Override);
@@ -680,13 +690,39 @@ mod tests {
         }
         // The same labels again: no rewrite.
         std::fs::remove_file(dir.path().join(STATUS_FILE)).unwrap();
-        accepted.accepted(&serde_json::json!({"gpu":"true"})).await;
+        accepted
+            .accepted(&serde_json::json!({"gpu":"true"}), false)
+            .await;
         assert!(read_status(dir.path()).is_none());
-        accepted.accepted(&serde_json::json!({})).await;
+        accepted.accepted(&serde_json::json!({}), false).await;
         assert_eq!(
             read_status(dir.path()).unwrap().labels,
             serde_json::json!({})
         );
         assert!(!dir.path().join(format!("{STATUS_FILE}.tmp")).exists());
+    }
+
+    /// An approval changes nothing the agent sends, only what it is told: the
+    /// record follows, so `temps agent labels list` does too.
+    #[tokio::test]
+    async fn labels_waiting_for_approval_are_recorded_again_once_approved() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut accepted = AcceptedLabels::new(
+            LabelsSettings {
+                origin: LabelsOrigin::AgentJson,
+                data_dir: Some(dir.path().to_path_buf()),
+            },
+            Enrollment {
+                node_id: 7,
+                control_plane_url: PLANE.to_string(),
+            },
+        );
+        let labels = serde_json::json!({"gpu":"true"});
+        accepted.accepted(&labels, true).await;
+        assert!(read_status(dir.path()).unwrap().awaiting_approval);
+        accepted.accepted(&labels, false).await;
+        let status = read_status(dir.path()).unwrap();
+        assert!(!status.awaiting_approval);
+        assert_eq!(status.labels, labels);
     }
 }
