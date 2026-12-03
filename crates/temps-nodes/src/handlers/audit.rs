@@ -21,6 +21,71 @@ pub struct NodeArchitectureChangedAudit {
     pub to: String,
 }
 
+/// A node reported scheduling labels different from the stored ones.
+///
+/// Labels decide which environments may be placed on the node and are reported
+/// by the node itself (ADR-091), so a change is either an operator running
+/// `temps agent labels` on the worker or something else speaking as it.
+#[derive(Debug, Clone, Serialize)]
+pub struct NodeLabelsChangedAudit {
+    pub context: AuditContext,
+    pub node_id: i32,
+    pub node_name: String,
+    /// Sorted by key; at most [`MAX_LABEL_CHANGES`].
+    pub changes: Vec<NodeLabelChange>,
+    /// Changed labels left out of `changes`.
+    pub omitted: usize,
+}
+
+/// One label a node added, removed or changed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct NodeLabelChange {
+    pub key: String,
+    /// `None` when the node did not carry the label before.
+    pub from: Option<String>,
+    /// `None` when the node no longer carries the label.
+    pub to: Option<String>,
+}
+
+/// Most label changes in one audit entry: a node carries at most this many
+/// labels, and what a heartbeat reports is not validated.
+pub const MAX_LABEL_CHANGES: usize = temps_core::node_labels::MAX_LABELS;
+
+/// How `after` differs from `before`, bounded in entries and in text, and how
+/// many changes were left out.
+pub fn node_label_changes(
+    before: &serde_json::Value,
+    after: &serde_json::Value,
+) -> (Vec<NodeLabelChange>, usize) {
+    let bounded = |text: &str| {
+        text.chars()
+            .take(temps_core::node_labels::MAX_VALUE_LEN)
+            .collect::<String>()
+    };
+    let text = |value: &serde_json::Value| match value {
+        serde_json::Value::String(value) => bounded(value),
+        other => bounded(&other.to_string()),
+    };
+    let keys: std::collections::BTreeSet<&String> = [before, after]
+        .into_iter()
+        .filter_map(serde_json::Value::as_object)
+        .flat_map(serde_json::Map::keys)
+        .collect();
+    let mut changed = keys
+        .into_iter()
+        .filter(|key| before.get(key.as_str()) != after.get(key.as_str()));
+    let changes = changed
+        .by_ref()
+        .take(MAX_LABEL_CHANGES)
+        .map(|key| NodeLabelChange {
+            key: bounded(key),
+            from: before.get(key.as_str()).map(text),
+            to: after.get(key.as_str()).map(text),
+        })
+        .collect();
+    (changes, changed.count())
+}
+
 /// Cluster DNS was turned on because a worker joined and no operator had
 /// decided either way. A settings change no user made, so it is recorded with
 /// the node that caused it.
@@ -332,6 +397,7 @@ macro_rules! impl_audit_operation {
 }
 
 impl_audit_operation!(NodeArchitectureChangedAudit, "NODE_ARCHITECTURE_CHANGED");
+impl_audit_operation!(NodeLabelsChangedAudit, "NODE_LABELS_CHANGED");
 impl_audit_operation!(
     ClusterDnsEnabledForWorkerAudit,
     "CLUSTER_DNS_ENABLED_FOR_WORKER"
@@ -537,3 +603,61 @@ pub struct EnvironmentVolumeDeletedAudit {
 }
 
 impl_audit_operation!(EnvironmentVolumeDeletedAudit, "ENVIRONMENT_VOLUME_DELETED");
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn label_changes_name_what_was_added_removed_and_changed() {
+        let (changes, omitted) = node_label_changes(
+            &json!({ "gpu": "true", "region": "eu", "zone": "a" }),
+            &json!({ "region": "us", "temps.sh/role": "dedicated", "zone": "a" }),
+        );
+        let change = |key: &str, from: Option<&str>, to: Option<&str>| NodeLabelChange {
+            key: key.to_string(),
+            from: from.map(str::to_string),
+            to: to.map(str::to_string),
+        };
+        assert_eq!(
+            changes,
+            [
+                change("gpu", Some("true"), None),
+                change("region", Some("eu"), Some("us")),
+                change("temps.sh/role", None, Some("dedicated")),
+            ]
+        );
+        assert_eq!(omitted, 0);
+    }
+
+    #[test]
+    fn unchanged_labels_and_labels_that_are_not_an_object_are_no_change() {
+        let labels = json!({ "region": "eu" });
+        assert!(node_label_changes(&labels, &labels).0.is_empty());
+        assert!(node_label_changes(&json!({}), &json!("x")).0.is_empty());
+        assert!(node_label_changes(&json!(null), &json!([1])).0.is_empty());
+    }
+
+    /// Heartbeat labels are not validated, so the entry is bounded instead.
+    #[test]
+    fn label_changes_are_bounded() {
+        let many: serde_json::Map<String, serde_json::Value> = (0..1_000)
+            .map(|i| {
+                (
+                    format!("{i:04}{}", "k".repeat(1_000)),
+                    json!("v".repeat(1_000)),
+                )
+            })
+            .collect();
+        let (changes, omitted) = node_label_changes(&json!({}), &many.into());
+        assert_eq!(changes.len(), MAX_LABEL_CHANGES);
+        assert_eq!(omitted, 1_000 - MAX_LABEL_CHANGES);
+        assert!(changes.iter().all(|change| change.key.chars().count()
+            <= temps_core::node_labels::MAX_VALUE_LEN
+            && change
+                .to
+                .as_ref()
+                .is_some_and(|to| to.chars().count() <= temps_core::node_labels::MAX_VALUE_LEN)));
+    }
+}

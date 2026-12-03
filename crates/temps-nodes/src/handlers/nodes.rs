@@ -26,7 +26,8 @@ use tracing::{error, info, warn};
 use utoipa::{OpenApi, ToSchema};
 
 use crate::handlers::audit::{
-    NodeArchitectureChangedAudit, NodePublicIngressChangedAudit, NodeRemovalAudit,
+    NodeArchitectureChangedAudit, NodeLabelsChangedAudit, NodePublicIngressChangedAudit,
+    NodeRemovalAudit,
 };
 use crate::handlers::types::NodeAdminState;
 use crate::services::cluster_dns::{
@@ -2609,6 +2610,12 @@ async fn node_heartbeat(
     // Capture previous status before the heartbeat updates it
     let was_offline = node.status == "offline";
 
+    let (label_changes, omitted_label_changes) = request
+        .labels
+        .as_ref()
+        .map(|labels| crate::handlers::audit::node_label_changes(&node.labels, labels))
+        .unwrap_or_default();
+
     let capacity = request.capacity.unwrap_or(serde_json::json!({}));
     // Kept aside for the metrics series: `capacity` is moved into the request
     // below, and the store is optional, so only pay for the clone when set.
@@ -2718,6 +2725,31 @@ async fn node_heartbeat(
         };
         if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
             error!("Failed to create audit log: {}", e);
+        }
+    }
+
+    // Labels decide placement and are reported by the node, like the
+    // architecture above.
+    if !label_changes.is_empty() {
+        info!(
+            node_id,
+            node_name = %node.name,
+            changes = label_changes.len(),
+            "Node changed its scheduling labels"
+        );
+        let audit = NodeLabelsChangedAudit {
+            context: AuditContext {
+                user_id: 0,
+                ip_address: Some(addr.ip().to_string()),
+                user_agent: format!("temps-agent/node-{node_id}"),
+            },
+            node_id,
+            node_name: node.name.clone(),
+            changes: label_changes,
+            omitted: omitted_label_changes,
+        };
+        if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
+            error!(node_id, "Failed to create audit log: {}", e);
         }
     }
 
@@ -5650,6 +5682,22 @@ mod tests {
         encryption_service: Arc<temps_core::EncryptionService>,
         test_db_for_enrollment: Arc<sea_orm::DatabaseConnection>,
     ) -> axum::Router {
+        make_app_with_audit(
+            db,
+            config_service,
+            encryption_service,
+            test_db_for_enrollment,
+            Arc::new(RecordingAuditLogger::default()),
+        )
+    }
+
+    fn make_app_with_audit(
+        db: Arc<sea_orm::DatabaseConnection>,
+        config_service: Arc<temps_config::ConfigService>,
+        encryption_service: Arc<temps_core::EncryptionService>,
+        test_db_for_enrollment: Arc<sea_orm::DatabaseConnection>,
+        audit_service: Arc<RecordingAuditLogger>,
+    ) -> axum::Router {
         let node_service = Arc::new(NodeService::new(db.clone()));
         let app_state = Arc::new(NodeAppState {
             node_service,
@@ -5663,7 +5711,7 @@ mod tests {
                 test_db_for_enrollment,
             )),
             alarm_service: None,
-            audit_service: Arc::new(RecordingAuditLogger::default()),
+            audit_service,
             metrics_store: None,
         });
         // The production router is served with connect info; tests use `oneshot`
@@ -6920,6 +6968,74 @@ mod tests {
             .unwrap();
 
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    /// The audit operations one heartbeat from a node carrying `stored` labels
+    /// and reporting `reported` (`None`: reports no labels) leaves behind.
+    async fn heartbeat_label_audits(
+        stored: serde_json::Value,
+        reported: Option<serde_json::Value>,
+    ) -> Vec<String> {
+        let mut node = sample_node();
+        node.token_hash = sha256_hex("test-token");
+        node.labels = stored;
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![node.clone()]])
+            .append_query_results([vec![node.clone()]])
+            .append_query_results([vec![node]])
+            .into_connection();
+        let audit = Arc::new(RecordingAuditLogger::default());
+        let app = make_app_with_audit(
+            Arc::new(db),
+            config_service_with(AppSettings::default()),
+            Arc::new(
+                temps_core::EncryptionService::new("01234567890123456789012345678901").unwrap(),
+            ),
+            Arc::new(MockDatabase::new(DatabaseBackend::Postgres).into_connection()),
+            audit.clone(),
+        );
+        let mut body = serde_json::json!({ "capacity": {} });
+        if let Some(reported) = reported {
+            body["labels"] = reported;
+        }
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/internal/nodes/1/heartbeat")
+                    .header("content-type", "application/json")
+                    .header("authorization", "Bearer test-token")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let operations = audit.operations.lock().unwrap().clone();
+        operations
+    }
+
+    #[tokio::test]
+    async fn a_heartbeat_that_changes_labels_is_audited() {
+        assert_eq!(
+            heartbeat_label_audits(
+                serde_json::json!({ "region": "eu" }),
+                Some(serde_json::json!({ "region": "eu", "temps.sh/role": "builder" })),
+            )
+            .await,
+            ["NODE_LABELS_CHANGED"]
+        );
+    }
+
+    /// Every heartbeat carries the labels, so only a change may be recorded.
+    #[tokio::test]
+    async fn a_heartbeat_with_the_same_or_no_labels_is_not_audited() {
+        let stored = serde_json::json!({ "region": "eu" });
+        for reported in [Some(stored.clone()), None] {
+            assert!(heartbeat_label_audits(stored.clone(), reported)
+                .await
+                .is_empty());
+        }
     }
 
     fn running_report(instance_id: i64) -> temps_workload::stream::InstanceReport {
