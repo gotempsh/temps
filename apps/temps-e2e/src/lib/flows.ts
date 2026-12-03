@@ -537,13 +537,35 @@ export function resolveLoadTarget(
 }
 
 /**
- * Poll an HTTP target until it returns a non-5xx/non-0 response or times out.
- * Confirms the deployed app is actually serving before we load-test it (the
- * deployment status string alone is not a reliability signal).
+ * Whether `status` says the deployed app answered: a 2xx, or exactly the
+ * status the caller declared with `expectedStatus`.
+ *
+ * Anything else may be the platform talking instead of the app: the proxy
+ * answers 404 for a host that routes to nothing (`temps-proxy`'s
+ * `unrouted_application_host_stage`), 503 for a route with nothing behind it,
+ * and 401/403 for a gate. An app that really answers one of those on the probed
+ * path must be probed with `expectedStatus`.
+ */
+function isAppStatus(status: number, expectedStatus: number | undefined): boolean {
+  if (expectedStatus !== undefined) return status === expectedStatus
+  return status >= 200 && status < 300
+}
+
+/** What answered in place of the app, for an error message. */
+function notTheApp(body: string): string {
+  return looksLikeConsoleFallback(body) ? 'the Temps console fallback' : 'an unexpected response'
+}
+
+/**
+ * Poll an HTTP target until the app answers (see `isAppStatus`) or it times
+ * out. Confirms the deployed app is actually serving before we load-test it
+ * (the deployment status string alone is not a reliability signal).
  */
 export async function waitForHttpReady(opts: {
   url: string
   headers?: Record<string, string>
+  /** The status the app answers on this path, when it is not a 2xx. */
+  expectedStatus?: number
   timeoutMs?: number
   intervalMs?: number
   onPoll?: (status: number, elapsedMs: number) => void
@@ -561,7 +583,7 @@ export async function waitForHttpReady(opts: {
       await res.arrayBuffer().catch(() => undefined)
       last = res.status
       opts.onPoll?.(res.status, performance.now() - start)
-      if (res.status > 0 && res.status < 500) return res.status
+      if (isAppStatus(res.status, opts.expectedStatus)) return res.status
     } catch {
       opts.onPoll?.(0, performance.now() - start)
     }
@@ -598,17 +620,20 @@ export function looksLikeConsoleFallback(body: string): boolean {
 }
 
 /**
- * Poll the target until it serves the deployed app rather than the Temps console
- * SPA fallback, then return. The proxy serves the console shell (HTTP 200,
- * `<title>Temps</title>`) for unknown hosts AND for the brief window
- * before a freshly-started container's route propagates — so a bare status check
- * cannot distinguish "app is serving" from "deploy failed / not routed yet".
- * This is the guard that makes a broken deploy actually fail (after giving the
- * route a fair chance to propagate).
+ * Poll the target until it serves the deployed app rather than the platform,
+ * then return. A host that routes to nothing, as in the brief window before a
+ * freshly-started container's route propagates, is answered by the proxy: a
+ * 404 page under the application domain, the console shell (HTTP 200,
+ * `<title>Temps</title>`) elsewhere. So the response must have an app's status
+ * (see `isAppStatus`) AND not be the console. This is the guard that makes a
+ * broken deploy actually fail (after giving the route a fair chance to
+ * propagate).
  */
 export async function assertNotConsoleFallback(opts: {
   url: string
   headers?: Record<string, string>
+  /** The status the app answers on this path, when it is not a 2xx. */
+  expectedStatus?: number
   timeoutMs?: number
   intervalMs?: number
 }): Promise<void> {
@@ -624,7 +649,7 @@ export async function assertNotConsoleFallback(opts: {
       const res = await fetch(opts.url, { headers: opts.headers, signal: ctrl.signal })
       status = res.status
       body = await res.text()
-      if (!looksLikeConsoleFallback(body)) return // real app response
+      if (isAppStatus(status, opts.expectedStatus) && !looksLikeConsoleFallback(body)) return
     } catch {
       // transient — retry
     } finally {
@@ -633,7 +658,7 @@ export async function assertNotConsoleFallback(opts: {
     await sleep(intervalMs)
   }
   throw new Error(
-    `served the Temps console fallback (HTTP ${status}) instead of the app after ` +
+    `served ${notTheApp(body)} (HTTP ${status}) instead of the app after ` +
       `${Math.round(timeoutMs / 1000)}s — the deployment is not actually serving ` +
       `(body starts: ${JSON.stringify(body.slice(0, 80))})`,
   )
@@ -1097,15 +1122,22 @@ export function fetchOverTls(opts: {
 }
 
 /**
- * Poll `fetchOverTls` until the target serves the real app rather than the
- * Temps console SPA fallback. Route-table changes (a freshly created custom
+ * Poll `fetchOverTls` until the target serves the real app (see `isAppStatus`)
+ * rather than the proxy's 404 or the Temps console. Route-table changes (a freshly created custom
  * domain) propagate via async PG NOTIFY (`temps-routes`), so the very next
- * request after creating one can still land on the fallback for a short
+ * request after creating one can still land on either for a short
  * window — the same reason `assertNotConsoleFallback` (plain-HTTP scenarios)
  * retries instead of checking once.
  */
 export async function waitForTlsAppReady(
-  opts: { host: string; port: number; sni: string; path?: string },
+  opts: {
+    host: string
+    port: number
+    sni: string
+    path?: string
+    /** The status the app answers on this path, when it is not a 2xx. */
+    expectedStatus?: number
+  },
   pollOpts: { timeoutMs?: number; intervalMs?: number } = {},
 ): Promise<TlsFetchResult> {
   const timeoutMs = pollOpts.timeoutMs ?? 30_000
@@ -1114,13 +1146,13 @@ export async function waitForTlsAppReady(
   let last: TlsFetchResult = { status: 0, body: '', issuer: {} }
   while (performance.now() - start < timeoutMs) {
     last = await fetchOverTls(opts)
-    if (last.status > 0 && last.status < 500 && !looksLikeConsoleFallback(last.body)) {
+    if (isAppStatus(last.status, opts.expectedStatus) && !looksLikeConsoleFallback(last.body)) {
       return last
     }
     await sleep(intervalMs)
   }
   throw new Error(
-    `served the Temps console fallback (HTTP ${last.status}) instead of the app after ` +
+    `served ${notTheApp(last.body)} (HTTP ${last.status}) instead of the app after ` +
       `${Math.round(timeoutMs / 1000)}s (body starts: ${JSON.stringify(last.body.slice(0, 80))})`,
   )
 }
