@@ -625,17 +625,6 @@ impl TempsPlugin for DeploymentsPlugin {
                 .with_config_service(config_service.clone())
                 .with_orphan_sweeper(orphan_sweeper),
             );
-            // Checkouts that older versions left in /tmp. In the background:
-            // the first sweep may delete gigabytes and must not delay startup.
-            #[cfg(target_os = "linux")]
-            crate::scratch::sweep::ScratchSweeper::new(
-                &crate::scratch::DeploymentScratchRoot::new(&config_service.data_dir()),
-                Arc::new(crate::scratch::sweep::DockerContainerMounts::new(
-                    docker_handle.clone(),
-                )),
-                Arc::new(crate::scratch::sweep::DatabaseRecords::new(db.clone())),
-            )
-            .spawn();
             // The cleanup scheduler prunes images, containers and build cache
             // on THIS host's Docker daemon. With no local workloads there is
             // nothing of ours on it to prune, so the nightly sweep would only
