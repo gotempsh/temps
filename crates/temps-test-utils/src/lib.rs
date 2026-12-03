@@ -62,6 +62,9 @@
     )
 )]
 
+mod hostname_claim;
+pub use hostname_claim::claim_while_console_moves_to;
+
 use sea_orm::*;
 use sea_orm_migration::MigratorTrait;
 use std::sync::Arc;

@@ -1132,11 +1132,7 @@ impl StatusPageDomainService {
         // the settings cache: the public-ingress hostname is claimed under
         // the same hostname lock, and a cached copy could predate a claim
         // that committed while this request waited for the lock.
-        let settings = temps_entities::settings::Entity::find_by_id(1)
-            .one(conn)
-            .await?
-            .map(|row| temps_config::AppSettings::from_json(row.data))
-            .unwrap_or_default();
+        let settings = ConfigService::settings_on(conn).await?;
         if settings.is_reserved_hostname(hostname) {
             return Err(in_use(
                 "this Temps instance (console, public ingress or preview domain)",

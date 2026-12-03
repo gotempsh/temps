@@ -1613,10 +1613,13 @@ impl EnvironmentService {
             .get_settings()
             .await
             .map_err(|e| EnvironmentError::DatabaseConnectionError(e.to_string()))?;
-        if settings.is_reserved_hostname(&normalized) {
-            return Err(EnvironmentError::InvalidInput(format!(
+        let reserved = || {
+            EnvironmentError::InvalidInput(format!(
                 "'{normalized}' is reserved by this Temps instance and cannot be attached to an environment"
-            )));
+            ))
+        };
+        if settings.is_reserved_hostname(&normalized) {
+            return Err(reserved());
         }
         for zone in [
             Some(settings.preview_domain.as_str()),
@@ -1671,6 +1674,14 @@ impl EnvironmentService {
         let txn = self.db.begin().await?;
         let inserted = async {
             temps_entities::status_page_domains::lock_hostname_claim(&txn, &normalized).await?;
+            // Again now the lock is held: the console or the ingress may have
+            // taken the name since the check above, which reads a cache.
+            if temps_config::ConfigService::settings_on(&txn)
+                .await?
+                .is_reserved_hostname(&normalized)
+            {
+                return Err(reserved());
+            }
             if temps_entities::status_page_domains::attached_hostname_conflict(&txn, &normalized)
                 .await?
             {
@@ -3940,6 +3951,78 @@ mod tests {
             max_concurrent_connections: None,
             password: None,
         }
+    }
+
+    /// The console takes the name after the claim's first check and before it
+    /// holds the hostname lock.
+    #[tokio::test]
+    async fn a_domain_the_console_takes_meanwhile_is_refused() {
+        use temps_entities::{preset::Preset, upstream_config::UpstreamList};
+        use temps_test_utils::{is_container_runtime_unavailable, TestDatabase};
+
+        let test_db = match TestDatabase::with_migrations().await {
+            Ok(database) => database,
+            Err(error) if is_container_runtime_unavailable(&error.to_string()) => {
+                eprintln!("Docker unavailable, skipping domain claim race test: {error:#}");
+                return;
+            }
+            Err(error) => panic!("domain claim race test database setup failed: {error:#}"),
+        };
+        let db = test_db.connection_arc();
+        let project = projects::ActiveModel {
+            name: Set("Claim race".to_string()),
+            slug: Set("claim-race".to_string()),
+            repo_owner: Set("owner".to_string()),
+            repo_name: Set("repo".to_string()),
+            main_branch: Set("main".to_string()),
+            preset: Set(Preset::NextJs),
+            directory: Set("/".to_string()),
+            created_at: Set(chrono::Utc::now()),
+            updated_at: Set(chrono::Utc::now()),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("insert project");
+        let staging = environments::ActiveModel {
+            project_id: Set(project.id),
+            name: Set("staging".to_string()),
+            slug: Set("staging".to_string()),
+            host: Set("staging.race.example.test".to_string()),
+            subdomain: Set("staging-race".to_string()),
+            upstreams: Set(UpstreamList::default()),
+            created_at: Set(chrono::Utc::now()),
+            updated_at: Set(chrono::Utc::now()),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("insert environment");
+        let server_config = temps_config::ServerConfig::new(
+            "127.0.0.1:3000".to_string(),
+            "postgres://localhost/test".to_string(),
+            None,
+            None,
+        )
+        .unwrap();
+        let config_service = Arc::new(temps_config::ConfigService::new(
+            Arc::new(server_config),
+            db.clone(),
+        ));
+        let service = EnvironmentService::new(db.clone(), config_service);
+
+        let host = "console.environment-race.example.com";
+        let result = temps_test_utils::claim_while_console_moves_to(
+            db.as_ref(),
+            host,
+            service.add_environment_domain(project.id, staging.id, host.to_string()),
+        )
+        .await
+        .expect("drive the race");
+        assert!(
+            matches!(&result, Err(EnvironmentError::InvalidInput(msg)) if msg.contains("reserved")),
+            "{result:?}"
+        );
     }
 
     /// #2097: a deleted project takes no new environment, neither a fresh one

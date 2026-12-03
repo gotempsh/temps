@@ -674,6 +674,34 @@ mod tests {
         assert_eq!(audit.entries().len(), 2);
     }
 
+    /// The console takes the name after the claim's first check and before it
+    /// holds the hostname lock.
+    #[tokio::test]
+    async fn a_route_for_a_name_the_console_takes_meanwhile_is_refused() {
+        use temps_test_utils::{is_container_runtime_unavailable, TestDatabase};
+        let test_db = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error) if is_container_runtime_unavailable(&error.to_string()) => {
+                eprintln!("Docker not available, skipping route claim race test");
+                return;
+            }
+            Err(error) => panic!("test database: {error}"),
+        };
+        let service = LbService::new(test_db.connection_arc());
+        let host = "console.route-race.example.com";
+        let result = temps_test_utils::claim_while_console_moves_to(
+            test_db.connection(),
+            host,
+            service.create_route(host.to_string(), "8.8.8.8".to_string(), 8080, None, true),
+        )
+        .await
+        .expect("drive the race");
+        assert!(
+            matches!(&result, Err(LbServiceError::PlatformHostname { .. })),
+            "{result:?}"
+        );
+    }
+
     #[test]
     fn a_missing_route_is_a_404_naming_the_domain() {
         for error in [
