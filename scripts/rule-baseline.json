@@ -120,7 +120,7 @@
       "lazy_error_variants": 31,
       "anyhow_in_library": 30,
       "files_over_3000_lines": 2,
-      "functions_over_300_lines": 20
+      "functions_over_300_lines": 19
     },
     "temps-dns": {
       "handler_db_access": 2,

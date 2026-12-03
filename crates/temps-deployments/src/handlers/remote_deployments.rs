@@ -16,7 +16,7 @@ use super::audit::{
 };
 use super::image_upload::stage_image_tarball;
 use super::types::AppState;
-use crate::services::remote_deployment_service::RemoteDeploymentError;
+use crate::services::remote_deployment_service::{RemoteDeploymentError, RemoteDeploymentService};
 use axum::{
     extract::{Extension, Multipart, Path, Query, State},
     http::StatusCode,
@@ -246,6 +246,70 @@ async fn load_deployment_project(
         .deployment_project(project_id)
         .await
         .map_err(deployment_target_problem)
+}
+
+/// The image a deploy request runs, and the registered image it records on the
+/// deployment. A registered image must be the project's own, even when the
+/// request also names the image to run.
+async fn resolve_deploy_image(
+    service: &RemoteDeploymentService,
+    project_id: i32,
+    req: &DeployFromImageRequest,
+    saved_image_ref: Option<&str>,
+) -> Result<(String, Option<i32>), Problem> {
+    let registered_image_ref = match req.external_image_id {
+        Some(ext_id) => {
+            let image = service
+                .get_external_image(project_id, ext_id)
+                .await
+                .map_err(|e| {
+                    error!("Failed to get external image {}: {}", ext_id, e);
+                    match e {
+                        RemoteDeploymentError::ImageNotFound { .. } => {
+                            problemdetails::new(StatusCode::NOT_FOUND)
+                                .with_title("External Image Not Found")
+                                .with_detail(format!("External image with ID {} not found", ext_id))
+                        }
+                        _ => problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
+                            .with_title("Database Error")
+                            .with_detail(e.to_string()),
+                    }
+                })?;
+            Some(image.image_ref)
+        }
+        None => None,
+    };
+
+    match (&req.image_ref, registered_image_ref) {
+        // An explicit image_ref is used as given.
+        (Some(image_ref), _) => {
+            if image_ref.is_empty() {
+                return Err(problemdetails::new(StatusCode::BAD_REQUEST)
+                    .with_title("Invalid Image Reference")
+                    .with_detail("Image reference cannot be empty"));
+            }
+            Ok((image_ref.clone(), req.external_image_id))
+        }
+        (None, Some(registered)) => Ok((registered, req.external_image_id)),
+        // Neither provided: use the durable service-template image when this
+        // is an ordinary registry deployment. A local-image claim must always
+        // identify the image it is claiming explicitly.
+        (None, None) => {
+            if req.claim_local {
+                return Err(problemdetails::new(StatusCode::BAD_REQUEST)
+                    .with_title("Missing Image Reference")
+                    .with_detail("A local image claim requires image_ref"));
+            }
+            let image_ref = saved_image_ref
+                .filter(|image| !image.is_empty())
+                .ok_or_else(|| {
+                    problemdetails::new(StatusCode::BAD_REQUEST)
+                        .with_title("Missing Image Reference")
+                        .with_detail("Either image_ref, external_image_id, or a saved service runtime is required")
+                })?;
+            Ok((image_ref.to_string(), None))
+        }
+    }
 }
 
 async fn load_deployment_environment(
@@ -1110,60 +1174,15 @@ pub async fn deploy_from_image(
         validate_container_command(command)?;
     }
 
-    // Resolve image_ref: either use provided value or fetch from external_image_id
-    let (image_ref, external_image_id) = match (&req.image_ref, req.external_image_id) {
-        // Both provided: use image_ref directly
-        (Some(ref img_ref), ext_id) => {
-            if img_ref.is_empty() {
-                return Err(problemdetails::new(StatusCode::BAD_REQUEST)
-                    .with_title("Invalid Image Reference")
-                    .with_detail("Image reference cannot be empty"));
-            }
-            (img_ref.clone(), ext_id)
-        }
-        // Only external_image_id provided: fetch image_ref from database
-        (None, Some(ext_id)) => {
-            let external_image = state
-                .remote_deployment_service
-                .get_external_image(project_id, ext_id)
-                .await
-                .map_err(|e| {
-                    error!("Failed to get external image {}: {}", ext_id, e);
-                    match e {
-                        RemoteDeploymentError::ImageNotFound { .. } => {
-                            problemdetails::new(StatusCode::NOT_FOUND)
-                                .with_title("External Image Not Found")
-                                .with_detail(format!("External image with ID {} not found", ext_id))
-                        }
-                        _ => problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
-                            .with_title("Database Error")
-                            .with_detail(e.to_string()),
-                    }
-                })?;
-
-            (external_image.image_ref, Some(ext_id))
-        }
-        // Neither provided: use the durable service-template image when this
-        // is an ordinary registry deployment. A local-image claim must always
-        // identify the image it is claiming explicitly.
-        (None, None) => {
-            if req.claim_local {
-                return Err(problemdetails::new(StatusCode::BAD_REQUEST)
-                    .with_title("Missing Image Reference")
-                    .with_detail("A local image claim requires image_ref"));
-            }
-            let image_ref = saved_runtime
-                .as_ref()
-                .map(|runtime| runtime.image_ref.clone())
-                .filter(|image| !image.is_empty())
-                .ok_or_else(|| {
-                    problemdetails::new(StatusCode::BAD_REQUEST)
-                        .with_title("Missing Image Reference")
-                        .with_detail("Either image_ref, external_image_id, or a saved service runtime is required")
-                })?;
-            (image_ref, None)
-        }
-    };
+    let (image_ref, external_image_id) = resolve_deploy_image(
+        &state.remote_deployment_service,
+        project_id,
+        &req,
+        saved_runtime
+            .as_ref()
+            .map(|runtime| runtime.image_ref.as_str()),
+    )
+    .await?;
 
     temps_presets::validate_image_runtime_config(&temps_entities::preset::ImageRuntimeConfig {
         image_ref: image_ref.clone(),
@@ -3139,6 +3158,107 @@ mod tests {
                 "handler {handler_name} must reject stateless mode before database, file, or multipart work"
             );
         }
+    }
+
+    fn image_request(
+        image_ref: Option<&str>,
+        external_image_id: Option<i32>,
+    ) -> DeployFromImageRequest {
+        serde_json::from_value(serde_json::json!({
+            "image_ref": image_ref,
+            "external_image_id": external_image_id,
+        }))
+        .expect("valid request")
+    }
+
+    fn images_found(found: Vec<temps_entities::external_images::Model>) -> RemoteDeploymentService {
+        RemoteDeploymentService::new(Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results([found])
+                .into_connection(),
+        ))
+    }
+
+    #[tokio::test]
+    async fn a_registered_image_of_another_project_is_a_404_even_with_an_image_ref() {
+        for image_ref in [None, Some("registry.example.com/app:v1")] {
+            let problem = resolve_deploy_image(
+                &images_found(vec![]),
+                3,
+                &image_request(image_ref, Some(7)),
+                None,
+            )
+            .await
+            .expect_err("the image is not the project's");
+            let (status, body) = problem_parts(problem);
+            assert_eq!(status, StatusCode::NOT_FOUND);
+            assert!(body.to_string().contains("ID 7"), "{body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_deployed_image_prefers_the_request_then_the_registered_then_the_saved_one() {
+        let now = Utc::now();
+        let registered = temps_entities::external_images::Model {
+            id: 7,
+            project_id: 3,
+            image_ref: "registry.example.com/app:registered".to_string(),
+            digest: None,
+            size_bytes: None,
+            tag: None,
+            metadata: None,
+            pushed_at: now,
+            created_at: now,
+        };
+        let explicit = "registry.example.com/app:explicit";
+        for (request, found, expected) in [
+            (
+                image_request(Some(explicit), Some(7)),
+                vec![registered.clone()],
+                (explicit, Some(7)),
+            ),
+            (
+                image_request(None, Some(7)),
+                vec![registered.clone()],
+                (registered.image_ref.as_str(), Some(7)),
+            ),
+            (
+                image_request(Some(explicit), None),
+                vec![],
+                (explicit, None),
+            ),
+            (image_request(None, None), vec![], ("saved:latest", None)),
+        ] {
+            let (image_ref, id) =
+                resolve_deploy_image(&images_found(found), 3, &request, Some("saved:latest"))
+                    .await
+                    .expect("resolves");
+            assert_eq!((image_ref.as_str(), id), expected);
+        }
+
+        for (request, saved) in [
+            (image_request(Some(""), None), Some("saved:latest")),
+            (image_request(None, None), None),
+            (image_request(None, None), Some("")),
+        ] {
+            let problem = resolve_deploy_image(&images_found(vec![]), 3, &request, saved)
+                .await
+                .expect_err("no image to deploy");
+            assert_eq!(problem.status_code, StatusCode::BAD_REQUEST);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_image_lookup_is_a_500() {
+        let service = RemoteDeploymentService::new(Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_errors([sea_orm::DbErr::Custom("connection lost".to_string())])
+                .into_connection(),
+        ));
+        let problem = resolve_deploy_image(&service, 3, &image_request(None, Some(7)), None)
+            .await
+            .expect_err("the lookup failed");
+        assert_eq!(problem.status_code, StatusCode::INTERNAL_SERVER_ERROR);
     }
 
     #[test]
