@@ -2,24 +2,29 @@
 # SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 # SPDX-License-Identifier: MIT OR Apache-2.0
 
-"""Tests for the Actions cache pruner and the musl cache keys it relies on.
+"""Tests for what keeps the musl build cache in the Actions cache pool.
 
 Deleting the wrong entry costs a musl build from scratch on `main`, hours
 after the change that caused it, so what is deleted is pinned here. So is the
 part of rust-tests.yml that keeps such a build from repeating: it must fail
 rather than be cancelled, and what it compiled must be saved where the next
-run looks for it.
+run looks for it. And so is what keeps the pool from filling up: one test
+build entry, and no image layers.
 """
 
 from __future__ import annotations
 
 import importlib.util
+import json
 import re
+import shutil
+import subprocess
 import unittest
 from pathlib import Path
 
 SCRIPTS = Path(__file__).resolve().parent
-RUST_TESTS = SCRIPTS.parent / "workflows" / "rust-tests.yml"
+WORKFLOWS = SCRIPTS.parent / "workflows"
+RUST_TESTS = WORKFLOWS / "rust-tests.yml"
 
 spec = importlib.util.spec_from_file_location(
     "prune_superseded_caches", SCRIPTS / "prune-superseded-caches.py"
@@ -121,6 +126,59 @@ class MuslJobTests(unittest.TestCase):
         # The container has to be the one the build started.
         self.assertIn("--name temps-musl-build", self.step("Build temps binary in toolchain container"))
         self.assertIn("docker rm --force temps-musl-build", stop)
+
+
+class SavedTestBuildTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("jq"), "jq is not installed")
+    def test_only_the_newest_test_build_entry_survives(self) -> None:
+        text = (WORKFLOWS / "prune-test-build-cache.yml").read_text()
+        selection = re.search(r"--key test-target-v1-.*?--jq '([^']+)'", text, re.DOTALL).group(1)
+        listed = [
+            {"id": identifier, "createdAt": f"2026-12-03T{hour:02}:00:00Z"}
+            for identifier, hour in ((11, 9), (13, 18), (12, 15))
+        ]
+        for entries, expected in ((listed, ["12", "11"]), (listed[:1], []), ([], [])):
+            result = subprocess.run(
+                ["jq", "-r", selection], input=json.dumps(entries),
+                check=True, capture_output=True, text=True,
+            )
+            self.assertEqual(result.stdout.split(), expected)
+
+
+class ImageLayerCacheTests(unittest.TestCase):
+    """The beta workflow writes the layer caches; the release reads them."""
+
+    WRITERS = "github.ref == 'refs/heads/main' && (github.event_name != 'workflow_dispatch' || inputs.dry_run != true)"
+    OWNER = "ghcr.io/${{ github.repository_owner }}/"
+    REFS = (
+        OWNER + "temps-sandbox-${{ matrix.runtime }}:beta-buildcache",
+        OWNER + "temps-preview-gateway:beta-buildcache",
+    )
+
+    def values(self, workflow: str, key: str) -> list[str]:
+        text = (WORKFLOWS / workflow).read_text()
+        return re.findall(rf"^ +{key}: (.+)$", text, re.MULTILINE)
+
+    def test_writers_and_readers_name_the_same_caches(self) -> None:
+        sources = [f"type=registry,ref={ref}" for ref in self.REFS]
+        self.assertEqual(self.values("sandbox-images-beta.yml", "cache-from"), sources)
+        self.assertEqual(self.values("release.yml", "cache-from"), sources)
+
+    def test_only_publishing_runs_on_main_write_them(self) -> None:
+        self.assertEqual(self.values("release.yml", "cache-to"), [])
+        written = self.values("sandbox-images-beta.yml", "cache-to")
+        self.assertEqual(len(written), len(self.REFS))
+        for value, ref in zip(written, self.REFS):
+            match = re.fullmatch(
+                r"\$\{\{ (?P<when>.+) && format\('(?P<target>[^']+)', (?P<args>[^)]+)\) \|\| '' \}\}", value
+            )
+            self.assertIsNotNone(match, value)
+            self.assertEqual(match["when"], self.WRITERS)
+            target = match["target"]
+            for position, argument in enumerate(match["args"].split(", ")):
+                target = target.replace(f"{{{position}}}", f"${{{{ {argument} }}}}")
+            # A failed export must not fail the publication.
+            self.assertEqual(target, f"type=registry,ref={ref},mode=max,ignore-error=true")
 
 
 if __name__ == "__main__":
