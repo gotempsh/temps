@@ -19,6 +19,7 @@ import {
   factsFromHost,
   flatNote,
   initialChoice,
+  ipNameTarget,
   nameProblem,
   NOT_YET_SERVED,
   SERVED_WAYS,
@@ -688,6 +689,48 @@ describe('a domain setup already configured', () => {
     ])
     const own = { ...FACTS, configuredDomain: 'apps.example.com' }
     expect(accessPlan(initialChoice(own), own).records).toHaveLength(1)
+  })
+
+  test('says where a name that spells an address points, and claims only this box’s own', () => {
+    const at = (domain: string, ip: string | null = '203.0.113.7') =>
+      ipNameTarget(domain, ip)
+    for (const domain of [
+      SSLIP,
+      'apps.203.0.113.7.sslip.io',
+      'apps-203-0-113-7.nip.io',
+    ]) {
+      expect(at(domain)).toEqual({ at: 'here' })
+    }
+    expect(at('198-51-100-9.sslip.io')).toEqual({
+      at: 'elsewhere',
+      ip: '198.51.100.9',
+    })
+    for (const domain of [
+      'sslip.io',
+      'apps.sslip.io',
+      '999-0-113-7.sslip.io',
+      '203-0-113-7.198-51-100-9.sslip.io',
+    ]) {
+      expect(at(domain)).toEqual({ at: 'unknown' })
+    }
+    expect(at(SSLIP, null)).toEqual({ at: 'unknown' })
+    expect(at('2001-db8--7.sslip.io', '2001:db8::7')).toEqual({ at: 'here' })
+    expect(at('apps.example.com')).toBeNull()
+
+    const planFor = (domain: string) => {
+      const ready = { ...open, configuredDomain: domain }
+      return accessPlan(initialChoice(ready), ready)
+    }
+    const elsewhere = planFor('198-51-100-9.sslip.io')
+    expect(elsewhere.records).toEqual([])
+    expect(elsewhere.you.join(' ')).toContain('points at 198.51.100.9')
+    expect(elsewhere.you.join(' ')).not.toContain('already points here')
+    expect(planFor('apps.sslip.io').you.join(' ')).toContain('Check that')
+    const direct = waysFor('public', {
+      ...open,
+      configuredDomain: '198-51-100-9.sslip.io',
+    })[0]
+    expect(direct.detail).not.toContain('already points here')
   })
 
   test('follows a change of way or naming only where it can work', () => {

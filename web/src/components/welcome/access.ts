@@ -325,9 +325,11 @@ export function waysFor(audience: Audience, facts: BoxFacts): WayOption[] {
         audience,
         label: 'Open ports 80 and 443',
         detail:
-          configured && ipNameService(configured)
+          configured && ipNameTarget(configured, facts.publicIp)?.at === 'here'
             ? `Apps under ${configured}, which already points here. Certificates from Let’s Encrypt.`
-            : `A wildcard record to ${ip}. Any DNS provider; certificates from Let’s Encrypt.`,
+            : configured && ipNameService(configured)
+              ? `Apps under ${configured}, at the address written in it. Certificates from Let’s Encrypt.`
+              : `A wildcard record to ${ip}. Any DNS provider; certificates from Let’s Encrypt.`,
         available: true,
         recommended: directFits,
         note: directNote,
@@ -633,6 +635,44 @@ export function ipNameService(domain: string): string | null {
   )
 }
 
+/**
+ * Where such a name points, next to this box's public address: `here`, at
+ * another address, or `unknown` when either address is not known or the name
+ * spells none this can read. `null` for a name of any other kind.
+ */
+export function ipNameTarget(
+  domain: string,
+  publicIp: string | null
+): { at: 'here' | 'unknown' } | { at: 'elsewhere'; ip: string } | null {
+  const service = ipNameService(domain)
+  if (!service) return null
+  const name = domain
+    .trim()
+    .toLowerCase()
+    .slice(0, -service.length)
+    .replace(/\.$/, '')
+  if (!publicIp) return { at: 'unknown' }
+  // IPv6 is written with dashes for its colons, in the last part.
+  if (publicIp.includes(':')) {
+    const spelled = publicIp.toLowerCase().replace(/:/g, '-')
+    if (name.split('.').pop() === spelled) return { at: 'here' }
+  }
+  const ips = new Set(
+    [
+      ...name.matchAll(
+        /(?:^|[.-])(\d{1,3})([.-])(\d{1,3})\2(\d{1,3})\2(\d{1,3})(?=$|[.-])/g
+      ),
+    ]
+      .map((m) => [m[1], m[3], m[4], m[5]].map(Number))
+      .filter((octets) => octets.every((n) => n <= 255))
+      .map((octets) => octets.join('.'))
+  )
+  const [ip] = ips
+  // None, or more than one: which the service answers is its own rule.
+  if (ips.size !== 1 || !ip) return { at: 'unknown' }
+  return ip === publicIp ? { at: 'here' } : { at: 'elsewhere', ip }
+}
+
 /** Whether Temps adds the records, so the domain has to be in a zone you control. */
 const needsOwnZone = (way: WayIn) =>
   way === 'tunnel' || way === 'tailnet_domain'
@@ -807,10 +847,17 @@ export function accessPlan(choice: AccessChoice, facts: BoxFacts): AccessPlan {
     : []
   if (choice.way === 'direct') {
     // A name that spells its address needs no record.
-    const selfResolving = ipNameService(choice.domain) !== null
+    const target = ipNameTarget(choice.domain, facts.publicIp)
+    const here = facts.publicIp ?? 'this box’s public address'
     const you = [
-      ...(selfResolving
-        ? []
+      ...(target
+        ? target.at === 'here'
+          ? []
+          : [
+              target.at === 'elsewhere'
+                ? `${choice.domain} points at ${target.ip}, but this box’s public address is ${here}. Use a name with ${here} in it, unless ${target.ip} also reaches this box`
+                : `Check that ${choice.domain} points at ${here}: its address is the one written in the name, and no record changes it`,
+            ]
         : [
             perApp
               ? 'Add the record below at your DNS provider, and one like it for each new app'
@@ -826,7 +873,7 @@ export function accessPlan(choice: AccessChoice, facts: BoxFacts): AccessPlan {
     ]
     return {
       ...base,
-      records: selfResolving
+      records: target
         ? []
         : [
             {
