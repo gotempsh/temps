@@ -405,6 +405,7 @@ impl WorkloadImporter for DockerImporter {
 
         // Capture count before env_vars is moved into deployment
         let env_var_count = env_vars.len();
+        let copied_count = env_vars.iter().filter(|e| !e.is_secret).count();
 
         // Build deployment configuration
         let deployment = DeploymentConfiguration {
@@ -499,10 +500,11 @@ impl WorkloadImporter for DockerImporter {
             temps_import_types::MigrationStep {
                 order: 2,
                 id: "set-env-vars".to_string(),
-                title: format!("Set {} environment variables", env_var_count),
+                title: format!("Set {} environment variables", copied_count),
                 description: format!(
-                    "Copies {} environment variables to the production environment. Secrets are imported as encrypted values.",
-                    env_var_count
+                    "Copies {} environment variables to the production environment. {} value(s) that look like secrets are NOT copied and their variables are not created: add them in temps.",
+                    copied_count,
+                    env_var_count - copied_count
                 ),
                 resource_type: temps_import_types::StepResourceType::EnvironmentVariable,
                 risk: temps_import_types::RiskLevel::Low,
@@ -517,17 +519,17 @@ impl WorkloadImporter for DockerImporter {
             temps_import_types::MigrationStep {
                 order: 3,
                 id: "create-deployment".to_string(),
-                title: format!("Create deployment from image '{}'", deployment.image),
-                description: "Records a deployment entry pointing to the existing Docker image. No new container is started.".to_string(),
+                title: format!("Start the application from image '{}'", deployment.image),
+                description: "Starts a new container from the image behind the temps proxy, or builds the repository if one is linked to the project. The original container keeps running.".to_string(),
                 resource_type: temps_import_types::StepResourceType::Deployment,
-                risk: temps_import_types::RiskLevel::None,
+                risk: temps_import_types::RiskLevel::Medium,
                 data_implications: vec![],
-                pre_conditions: vec![],
-                post_conditions: vec!["Verify deployment shows as 'completed' in dashboard".to_string()],
+                pre_conditions: vec!["The temps host can pull the image".to_string()],
+                post_conditions: vec!["Application responds on its temps domain".to_string()],
                 skippable: false,
                 skipped: false,
                 reversible: true,
-                estimated_duration: Some("< 1 second".to_string()),
+                estimated_duration: Some("image pull: seconds to minutes".to_string()),
             },
         ];
 
@@ -547,19 +549,21 @@ impl WorkloadImporter for DockerImporter {
                 projects: 1,
                 environments: 1,
                 deployments: 1,
-                environment_variables: env_var_count,
+                environment_variables: copied_count,
                 services: 0,
                 domains: 0,
             },
             critical_warnings: vec![],
-            // Docker's API exposes no repository metadata for a container, so
-            // the imported project is never linked to a git repo and the
-            // first deployment cannot start automatically.
+            // Docker's API exposes no repository metadata for a container.
             manual_actions_required: vec![temps_import_types::ManualAction {
                 timing: temps_import_types::ManualActionTiming::AfterMigration,
-                description: "Link a git repository or trigger the first deployment manually"
-                    .to_string(),
-                reason: "Docker has no repository metadata for this container — the import records configuration only, so temps has nothing to build from yet".to_string(),
+                description:
+                    "Link a git repository to the project if temps should build the application"
+                        .to_string(),
+                reason: format!(
+                    "Docker has no repository metadata for this container. Without one, temps runs the image '{}'",
+                    deployment.image
+                ),
             }],
             unsupported_features: vec![],
         };
@@ -574,11 +578,19 @@ impl WorkloadImporter for DockerImporter {
             services: vec![],
             domains: vec![],
             additional_deployments: vec![],
+            not_imported: vec![],
+            excluded_domains: vec![],
+            start_notice: None,
             steps,
             summary,
             metadata,
             cost_analysis: None, // Docker imports are container-level, no cluster to price
         })
+    }
+
+    fn copies_secret_values(&self) -> bool {
+        // Redacted when the container is inspected.
+        false
     }
 
     fn validation_rules(&self) -> Vec<Box<dyn ImportValidationRule>> {
@@ -676,7 +688,7 @@ impl WorkloadImporter for DockerImporter {
                     })
                     .collect(),
             ),
-            automatic_deploy: true,
+            automatic_deploy: context.start_application,
             storage_service_ids: vec![],
             storage_service_env_aliases: Default::default(),
             storage_service_claim_ids: vec![],
@@ -695,7 +707,7 @@ impl WorkloadImporter for DockerImporter {
         };
 
         let project = project_service
-            .create_project(create_project_request)
+            .create_imported_project(create_project_request, context.start_application)
             .await
             .map_err(|e| {
                 temps_import_types::ImportError::ExecutionFailed(format!(
@@ -744,6 +756,20 @@ impl WorkloadImporter for DockerImporter {
             "✓ Found environment '{}' (id: {}) for project {}",
             environment.name, environment.id, project.id
         );
+
+        // Importing without starting ends here: there is no deployment to record,
+        // and a placeholder row would show up as one that is about to run.
+        if !context.start_application {
+            return Ok(ImportOutcome::not_started(
+                &context,
+                project.id,
+                environment.id,
+                warnings,
+                created_resources,
+                vec![],
+                start_time.elapsed().as_secs_f64(),
+            ));
+        }
 
         let deployment_slug =
             temps_entities::project_deployment_counters::allocate_deployment_slug(
@@ -1268,19 +1294,42 @@ mod tests {
     }
 
     #[test]
-    fn plan_warns_the_first_deployment_needs_a_manual_trigger() {
+    fn plan_says_the_image_runs_unless_a_repository_is_linked() {
         let importer = DockerImporter {
             docker: Arc::new(Docker::connect_with_local_defaults().unwrap()),
             version: "1.0.0".to_string(),
         };
         let plan = importer.generate_plan(create_test_snapshot()).unwrap();
-        assert!(
-            plan.summary
-                .manual_actions_required
-                .iter()
-                .any(|a| a.description.contains("trigger the first deployment")),
-            "Docker has no repository metadata, so the plan must tell the user \
-             the first deployment won't start automatically"
+        let action = &plan.summary.manual_actions_required[0];
+        assert!(action.description.contains("Link a git repository"));
+        assert!(action.reason.contains(&plan.deployment.image));
+        // Executing does start a container: the step must not deny it.
+        let step = plan
+            .steps
+            .iter()
+            .find(|step| step.id == "create-deployment")
+            .unwrap();
+        assert!(step.description.starts_with("Starts a new container"));
+    }
+
+    #[test]
+    fn plan_counts_only_the_variables_it_copies() {
+        let importer = DockerImporter {
+            docker: Arc::new(Docker::connect_with_local_defaults().unwrap()),
+            version: "1.0.0".to_string(),
+        };
+        let plan = importer.generate_plan(create_test_snapshot()).unwrap();
+        let secrets = plan
+            .deployment
+            .env_vars
+            .iter()
+            .filter(|variable| variable.is_secret)
+            .count();
+        assert!(secrets > 0);
+        assert!(!importer.copies_secret_values());
+        assert_eq!(
+            plan.summary.resource_counts.environment_variables,
+            plan.deployment.env_vars.len() - secrets
         );
     }
 
@@ -1373,6 +1422,7 @@ mod tests {
             session_id: "test-session".to_string(),
             user_id: 1,
             dry_run: true,
+            start_application: true,
             project_name: "test-project".to_string(),
             preset: "nodejs".to_string(),
             directory: ".".to_string(),
@@ -1427,6 +1477,7 @@ mod tests {
             session_id: "test-session-2".to_string(),
             user_id: 1,
             dry_run: false,
+            start_application: true,
             project_name: "nginx-import".to_string(),
             preset: "docker".to_string(),
             directory: ".".to_string(),
@@ -1468,6 +1519,7 @@ mod tests {
             session_id: "test-session-3".to_string(),
             user_id: 1,
             dry_run: false,
+            start_application: true,
             project_name: "tracked-project".to_string(),
             preset: "docker".to_string(),
             directory: ".".to_string(),
@@ -1538,6 +1590,7 @@ mod tests {
             session_id: "test-session-4".to_string(),
             user_id: 1,
             dry_run: false,
+            start_application: true,
             project_name: "multi-port-project".to_string(),
             preset: "docker".to_string(),
             directory: ".".to_string(),
@@ -1573,6 +1626,7 @@ mod tests {
             session_id: "test-session-5".to_string(),
             user_id: 1,
             dry_run: false,
+            start_application: true,
             project_name: "unknown-preset-project".to_string(),
             preset: "nonexistent-preset-xyz".to_string(), // Unknown preset
             directory: ".".to_string(),
@@ -1666,6 +1720,9 @@ mod tests {
             services: vec![],
             domains: vec![],
             additional_deployments: vec![],
+            not_imported: vec![],
+            excluded_domains: vec![],
+            start_notice: None,
             steps: vec![],
             summary: MigrationSummary {
                 headline: "Test Docker import".to_string(),

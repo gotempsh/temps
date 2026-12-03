@@ -100,6 +100,9 @@ pub(crate) mod fixtures {
             services: vec![],
             domains: vec![],
             additional_deployments: vec![],
+            not_imported: vec![],
+            excluded_domains: vec![],
+            start_notice: None,
             steps: vec![],
             summary: MigrationSummary {
                 headline: "test".to_string(),
@@ -179,8 +182,8 @@ impl ImportValidationRule for ImagePresentRule {
     }
 }
 
-/// Secrets arrive as empty placeholders — the app will not boot until the
-/// operator fills them in, so surface it before execution rather than after.
+/// Secret variables are not created — the app may not boot until the operator
+/// adds them, so surface it before execution rather than after.
 struct SecretPlaceholderRule;
 
 impl ImportValidationRule for SecretPlaceholderRule {
@@ -211,13 +214,13 @@ impl ImportValidationRule for SecretPlaceholderRule {
                 "No secret references in deploy.yml".to_string()
             } else {
                 format!(
-                    "{} secret(s) are referenced by name only and import empty: {}",
+                    "{} secret(s) are referenced by name only and are not created: {}",
                     secrets.len(),
                     secrets.join(", ")
                 )
             },
             remediation: (!passed).then(|| {
-                "Kamal resolves these from .kamal/secrets at deploy time. Copy each value into the temps environment before deploying.".to_string()
+                "Kamal resolves these from .kamal/secrets at deploy time. Add each one to the temps environment before relying on the application.".to_string()
             }),
             affected_resources: secrets.iter().map(|s| s.to_string()).collect(),
         }

@@ -18,6 +18,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use utoipa::ToSchema;
 
+use crate::left_out::ExcludedDomain;
+
 // ---------------------------------------------------------------------------
 // Workload identification
 // ---------------------------------------------------------------------------
@@ -65,9 +67,13 @@ pub struct ProjectSnapshot {
     /// Attached services (databases, caches, blob stores)
     #[serde(default)]
     pub services: Vec<ServiceSnapshot>,
-    /// Custom domains configured on the source platform
+    /// Custom domains that route to the primary workload
     #[serde(default)]
     pub domains: Vec<DomainSnapshot>,
+    /// Domains found next to them that route somewhere else, or whose target
+    /// could not be determined
+    #[serde(default)]
+    pub excluded_domains: Vec<ExcludedDomain>,
     /// Git repository information (if linked)
     pub git_info: Option<GitInfo>,
     /// Source platform framework detection (e.g., "nextjs", "remix")

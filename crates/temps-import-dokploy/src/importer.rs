@@ -20,13 +20,14 @@ use temps_import_types::plan::{
 };
 use temps_import_types::sanitize_slug;
 use temps_import_types::{
-    BuildConfiguration, CredentialValidation, DataImplication, DataImplicationSeverity,
-    DeploymentStrategy, DomainAction, DomainPlan, DomainSnapshot, EnvironmentVariable, GitInfo,
-    ImportContext, ImportCredentials, ImportError, ImportOutcome, ImportPlan, ImportResult,
-    ImportSelector, ImportServiceProvider, ImportSource, ImporterCapabilities, ManualAction,
-    ManualActionTiming, MigrationStep, MigrationSummary, NetworkConfiguration, NetworkInfo,
-    NetworkMode, PortMapping, ProjectSnapshot, ResourceCounts, ResourceInfo, ResourceLimits,
-    RiskLevel, ServiceAction, ServicePlan, ServiceSnapshot, SnapshotServiceType, StepResourceType,
+    split_domain_routes, BuildConfiguration, CredentialValidation, DataImplication,
+    DataImplicationSeverity, DeploymentStrategy, DomainAction, DomainPlan, DomainRoute,
+    DomainSnapshot, EnvironmentVariable, ExcludedDomain, GitInfo, ImportContext, ImportCredentials,
+    ImportError, ImportOutcome, ImportPlan, ImportResult, ImportSelector, ImportServiceProvider,
+    ImportSource, ImporterCapabilities, ManualAction, ManualActionTiming, MigrationStep,
+    MigrationSummary, NetworkConfiguration, NetworkInfo, NetworkMode, PortMapping, ProjectSnapshot,
+    ResourceCounts, ResourceInfo, ResourceLimits, RiskLevel, RouteTarget, ServiceAction,
+    ServicePlan, ServiceSnapshot, SiblingWorkload, SnapshotServiceType, StepResourceType,
     StepResult, UnsupportedFeature, WorkloadDescriptor, WorkloadId, WorkloadImporter,
     WorkloadSnapshot, WorkloadStatus, WorkloadType,
 };
@@ -360,6 +361,49 @@ fn deployment_config(snapshot: &WorkloadSnapshot) -> DeploymentConfiguration {
     }
 }
 
+/// Domains of the picked application, and the ones its siblings serve.
+///
+/// Only the first kind may be planned: a custom domain registered on the
+/// project routes to the imported application, so a sibling's domain there
+/// would serve the wrong app.
+fn split_domains(
+    anchor: &DokployApplication,
+    siblings: &[DokployApplication],
+    environment_name: &str,
+) -> (Vec<DomainSnapshot>, Vec<ExcludedDomain>) {
+    let routes_of = |app: &DokployApplication, target: RouteTarget| -> Vec<DomainRoute> {
+        app.domains
+            .iter()
+            .filter_map(|domain| {
+                domain.host.as_ref().map(|host| {
+                    DomainRoute::new(
+                        host.as_str(),
+                        domain.path.as_deref().unwrap_or("/"),
+                        target.clone(),
+                    )
+                })
+            })
+            .collect()
+    };
+    let mut routes = routes_of(anchor, RouteTarget::Picked);
+    for sibling in siblings {
+        routes.extend(routes_of(sibling, RouteTarget::Other(sibling.name.clone())));
+    }
+    let (own, excluded) = split_domain_routes(&routes);
+    let domains = own
+        .into_iter()
+        .map(|host| DomainSnapshot {
+            is_apex: host.chars().filter(|c| *c == '.').count() <= 1,
+            domain: host,
+            redirect_to: None,
+            redirect_status_code: None,
+            environment: Some(environment_name.to_string()),
+            verified: true,
+        })
+        .collect();
+    (domains, excluded)
+}
+
 // ---------------------------------------------------------------------------
 // Plan generation
 // ---------------------------------------------------------------------------
@@ -368,6 +412,7 @@ fn deployment_config(snapshot: &WorkloadSnapshot) -> DeploymentConfiguration {
 struct PlanExtras {
     services: Vec<ServiceSnapshot>,
     domains: Vec<DomainSnapshot>,
+    excluded_domains: Vec<ExcludedDomain>,
     additional_workloads: Vec<WorkloadSnapshot>,
     environment_name: String,
 }
@@ -672,12 +717,10 @@ impl DokployImporter {
             RiskLevel::Low
         };
 
-        let workload_count = 1 + additional_deployments.len();
         let summary = MigrationSummary {
             headline: format!(
-                "Migrate '{}' from Dokploy: {} application(s), {} database(s), {} custom domain(s)",
+                "Migrate '{}' from Dokploy: 1 application, {} database(s), {} custom domain(s)",
                 project_name,
-                workload_count,
                 service_plans.len(),
                 custom_domain_count
             ),
@@ -685,7 +728,7 @@ impl DokployImporter {
             resource_counts: ResourceCounts {
                 projects: 1,
                 environments: 1,
-                deployments: workload_count,
+                deployments: 1,
                 environment_variables: deployment.env_vars.len(),
                 services: service_plans.len(),
                 domains: custom_domain_count,
@@ -710,7 +753,7 @@ impl DokployImporter {
             PlanComplexity::High
         };
 
-        Ok(ImportPlan {
+        let mut plan = ImportPlan {
             version: "1.0".to_string(),
             source: ImportSource::Dokploy.to_string(),
             source_id: source_id.to_string(),
@@ -738,6 +781,9 @@ impl DokployImporter {
             services: service_plans,
             domains: domain_plans,
             additional_deployments,
+            not_imported: vec![],
+            excluded_domains: vec![],
+            start_notice: None,
             steps,
             summary,
             metadata: PlanMetadata {
@@ -747,7 +793,18 @@ impl DokployImporter {
                 warnings: vec![],
             },
             cost_analysis: None,
-        })
+        };
+        plan.leave_out_workloads(extras.additional_workloads.iter().map(|workload| {
+            SiblingWorkload::import_again(
+                workload
+                    .name
+                    .clone()
+                    .unwrap_or_else(|| workload.id.as_str().to_string()),
+                workload.id.as_str(),
+            )
+        }));
+        plan.leave_out_domains(extras.excluded_domains);
+        Ok(plan)
     }
 }
 
@@ -968,7 +1025,7 @@ impl WorkloadImporter for DokployImporter {
             .await
             .map_err(ImportError::from)?;
 
-        let mut additional_workloads = Vec::new();
+        let mut siblings = Vec::new();
         for stub in environment
             .applications
             .iter()
@@ -978,8 +1035,9 @@ impl WorkloadImporter for DokployImporter {
                 .application(&stub.application_id)
                 .await
                 .map_err(ImportError::from)?;
-            additional_workloads.push(app_to_snapshot(&app));
+            siblings.push(app);
         }
+        let additional_workloads = siblings.iter().map(app_to_snapshot).collect();
 
         let instance_host = client.host();
         let mut services = Vec::new();
@@ -997,40 +1055,7 @@ impl WorkloadImporter for DokployImporter {
             }
         }
 
-        let mut domains = Vec::new();
-        let mut collect_domains = |app: &DokployApplication| {
-            for domain in &app.domains {
-                if let Some(host) = &domain.host {
-                    domains.push(DomainSnapshot {
-                        is_apex: host.chars().filter(|c| *c == '.').count() <= 1,
-                        domain: host.clone(),
-                        redirect_to: None,
-                        redirect_status_code: None,
-                        environment: Some(environment.name.clone()),
-                        verified: true,
-                    });
-                }
-            }
-        };
-        collect_domains(&anchor);
-        for workload in &additional_workloads {
-            if let Some(hosts) = workload
-                .source_metadata
-                .get("domains")
-                .and_then(|v| v.as_array())
-            {
-                for host in hosts.iter().filter_map(|h| h.as_str()) {
-                    domains.push(DomainSnapshot {
-                        is_apex: host.chars().filter(|c| *c == '.').count() <= 1,
-                        domain: host.to_string(),
-                        redirect_to: None,
-                        redirect_status_code: None,
-                        environment: Some(environment.name.clone()),
-                        verified: true,
-                    });
-                }
-            }
-        }
+        let (domains, excluded_domains) = split_domains(&anchor, &siblings, &environment.name);
 
         let git_info = git_info_for(&anchor);
         let primary_workload = app_to_snapshot(&anchor);
@@ -1042,6 +1067,7 @@ impl WorkloadImporter for DokployImporter {
             additional_workloads,
             services,
             domains,
+            excluded_domains,
             git_info,
             detected_framework: anchor.build_type.clone(),
             source_metadata: serde_json::json!({
@@ -1071,6 +1097,7 @@ impl WorkloadImporter for DokployImporter {
         let extras = PlanExtras {
             services: snapshot.services.clone(),
             domains: snapshot.domains.clone(),
+            excluded_domains: snapshot.excluded_domains.clone(),
             additional_workloads: snapshot.additional_workloads.clone(),
             environment_name,
         };
@@ -1226,7 +1253,7 @@ async fn execute_plan(
                 })
                 .collect(),
         ),
-        automatic_deploy: true,
+        automatic_deploy: context.start_application,
         storage_service_ids: vec![],
         storage_service_env_aliases: Default::default(),
         storage_service_claim_ids: vec![],
@@ -1245,7 +1272,7 @@ async fn execute_plan(
     };
 
     let project = project_service
-        .create_project(create_project_request)
+        .create_imported_project(create_project_request, context.start_application)
         .await
         .map_err(|e| ImportError::ExecutionFailed(format!("Failed to create project: {}", e)))?;
 
@@ -1273,6 +1300,20 @@ async fn execute_plan(
         resource_id: environment.id,
         resource_name: environment.name.clone(),
     });
+
+    // Importing without starting ends here: there is no deployment to record,
+    // and a placeholder row would show up as one that is about to run.
+    if !context.start_application {
+        return Ok(ImportOutcome::not_started(
+            &context,
+            project.id,
+            environment.id,
+            warnings,
+            created_resources,
+            step_results,
+            start_time.elapsed().as_secs_f64(),
+        ));
+    }
 
     let deployment_slug =
         project_deployment_counters::allocate_deployment_slug(db, project.id, &project.slug)
@@ -1408,7 +1449,7 @@ mod tests {
             "buildType": "nixpacks",
             "env": "LAB_SECRET=s3cret\nPLAN=pro",
             "applicationStatus": "running",
-            "domains": [{"host": "shop.example.com"}]
+            "domains": [{"host": "shop.example.com", "path": "/"}, {"host": "shop.10.0.0.1.traefik.me"}]
         }))
         .unwrap()
     }
@@ -1420,7 +1461,7 @@ mod tests {
             "sourceType": "docker",
             "dockerImage": "traefik/whoami:latest",
             "applicationStatus": "idle",
-            "domains": [{"host": "whoami.10.0.0.1.traefik.me"}]
+            "domains": [{"host": "whoami.example.com"}]
         }))
         .unwrap()
     }
@@ -1448,24 +1489,7 @@ mod tests {
             &lab_db(db_external_port),
             Some("1.2.3.4"),
         );
-        let domains = vec![
-            DomainSnapshot {
-                domain: "shop.example.com".to_string(),
-                is_apex: false,
-                redirect_to: None,
-                redirect_status_code: None,
-                environment: Some("production".to_string()),
-                verified: true,
-            },
-            DomainSnapshot {
-                domain: "whoami.10.0.0.1.traefik.me".to_string(),
-                is_apex: false,
-                redirect_to: None,
-                redirect_status_code: None,
-                environment: Some("production".to_string()),
-                verified: true,
-            },
-        ];
+        let (domains, excluded_domains) = split_domains(&anchor, &[docker_app()], "production");
         ProjectSnapshot {
             id: WorkloadId::new("app-git"),
             name: "lab".to_string(),
@@ -1473,6 +1497,7 @@ mod tests {
             additional_workloads: vec![additional],
             services: vec![service],
             domains,
+            excluded_domains,
             git_info: git_info_for(&anchor),
             detected_framework: Some("nixpacks".to_string()),
             source_metadata: serde_json::json!({ ENVIRONMENT_NAME_KEY: "production" }),
@@ -1549,7 +1574,12 @@ mod tests {
             .unwrap();
 
         assert_eq!(plan.source, "dokploy");
-        assert_eq!(plan.summary.resource_counts.deployments, 2);
+        // The sibling app is not deployed, so it is not counted.
+        assert_eq!(plan.summary.resource_counts.deployments, 1);
+        assert_eq!(
+            plan.summary.headline,
+            "Migrate 'lab' from Dokploy: 1 application, 1 database(s), 1 custom domain(s)"
+        );
         assert_eq!(plan.summary.resource_counts.services, 1);
         assert_eq!(plan.summary.resource_counts.domains, 1); // traefik.me skipped
         assert_eq!(plan.project.project_type, ProjectType::Git);
@@ -1563,6 +1593,61 @@ mod tests {
             .recommended_action
             .as_deref()
             .is_some_and(|a| a.contains("pg_dump"))));
+    }
+
+    #[test]
+    fn sibling_apps_are_listed_as_not_imported() {
+        let plan = DokployImporter::new()
+            .generate_project_plan(project_snapshot(None))
+            .unwrap();
+        assert_eq!(plan.not_imported.len(), 1);
+        let sibling = &plan.not_imported[0];
+        assert_eq!(sibling.name, "lab-whoami");
+        assert_eq!(sibling.workload_id.as_deref(), Some("app-docker"));
+        assert!(sibling.how_to_move.contains("Run the import again"));
+        assert!(plan.summary.manual_actions_required.iter().any(|action| {
+            action.description
+                == "Import sibling workload 'lab-whoami' as its own temps project: it is NOT imported by this plan"
+        }));
+    }
+
+    #[test]
+    fn a_sibling_apps_domains_are_left_out_and_reported() {
+        let plan = DokployImporter::new()
+            .generate_project_plan(project_snapshot(None))
+            .unwrap();
+        let planned: Vec<&str> = plan.domains.iter().map(|d| d.domain.as_str()).collect();
+        assert_eq!(
+            planned,
+            vec!["shop.example.com", "shop.10.0.0.1.traefik.me"]
+        );
+        assert_eq!(plan.excluded_domains.len(), 1);
+        assert_eq!(plan.excluded_domains[0].domain, "whoami.example.com");
+        assert_eq!(
+            plan.excluded_domains[0].belongs_to.as_deref(),
+            Some("lab-whoami")
+        );
+    }
+
+    #[test]
+    fn a_host_shared_by_path_goes_to_the_app_serving_its_root() {
+        let app = |id: &str, path: &str| -> DokployApplication {
+            serde_json::from_value(serde_json::json!({
+                "applicationId": id,
+                "name": id,
+                "domains": [{ "host": "example.com", "path": path }]
+            }))
+            .unwrap()
+        };
+        let (domains, excluded) =
+            split_domains(&app("web", "/"), &[app("api", "/api")], "production");
+        assert_eq!(domains.len(), 1);
+        assert_eq!(excluded[0].belongs_to.as_deref(), Some("api"));
+
+        let (domains, excluded) =
+            split_domains(&app("api", "/api"), &[app("web", "/")], "production");
+        assert!(domains.is_empty());
+        assert!(excluded[0].reason.contains("/api"));
     }
 
     #[test]

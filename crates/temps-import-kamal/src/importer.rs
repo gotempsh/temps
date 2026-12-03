@@ -18,15 +18,15 @@ use temps_import_types::plan::{
 };
 use temps_import_types::sanitize_slug;
 use temps_import_types::{
-    CredentialValidation, DataImplication, DataImplicationSeverity, DeploymentStrategy,
-    DomainAction, DomainPlan, DomainSnapshot, EnvironmentVariable, ImportContext,
-    ImportCredentials, ImportError, ImportOutcome, ImportPlan, ImportResult, ImportSelector,
-    ImportServiceProvider, ImportSource, ImporterCapabilities, ManualAction, ManualActionTiming,
-    MigrationStep, MigrationSummary, NetworkConfiguration, NetworkInfo, NetworkMode, PortMapping,
-    ProjectSnapshot, ResourceCounts, ResourceInfo, ResourceLimits, RiskLevel, ServiceAction,
-    ServicePlan, ServiceSnapshot, SnapshotServiceType, StepResourceType, StepResult,
-    UnsupportedFeature, WorkloadDescriptor, WorkloadId, WorkloadImporter, WorkloadSnapshot,
-    WorkloadStatus, WorkloadType,
+    split_domain_routes, CredentialValidation, DataImplication, DataImplicationSeverity,
+    DeploymentStrategy, DomainAction, DomainPlan, DomainRoute, DomainSnapshot, EnvironmentVariable,
+    ImportContext, ImportCredentials, ImportError, ImportOutcome, ImportPlan, ImportResult,
+    ImportSelector, ImportServiceProvider, ImportSource, ImporterCapabilities, ManualAction,
+    ManualActionTiming, MigrationStep, MigrationSummary, NetworkConfiguration, NetworkInfo,
+    NetworkMode, PortMapping, ProjectSnapshot, ResourceCounts, ResourceInfo, ResourceLimits,
+    RiskLevel, RouteTarget, ServiceAction, ServicePlan, ServiceSnapshot, SiblingWorkload,
+    SnapshotServiceType, StepResourceType, StepResult, UnsupportedFeature, WorkloadDescriptor,
+    WorkloadId, WorkloadImporter, WorkloadSnapshot, WorkloadStatus, WorkloadType,
 };
 use tracing::info;
 
@@ -94,7 +94,7 @@ fn role_to_snapshot(config: &KamalConfig, role_name: &str, role: &KamalRole) -> 
     }
 
     let mut ports = HashMap::new();
-    if role.is_web_facing(role_name) {
+    if config.is_web_facing(role_name, role) {
         ports.insert(config.app_port(), None);
     }
 
@@ -108,7 +108,7 @@ fn role_to_snapshot(config: &KamalConfig, role_name: &str, role: &KamalRole) -> 
         "role": role_name,
         "hosts": role.hosts(),
         "cmd": role.cmd(),
-        "web_facing": role.is_web_facing(role_name),
+        "web_facing": config.is_web_facing(role_name, role),
         "secret_names": secret_names,
         "dockerfile": config.builder.as_ref().and_then(|b| b.dockerfile.clone()),
         "registry_server": config.registry.as_ref().and_then(|r| r.server.clone()),
@@ -117,12 +117,8 @@ fn role_to_snapshot(config: &KamalConfig, role_name: &str, role: &KamalRole) -> 
 
     WorkloadSnapshot {
         id: WorkloadId::new(format!("{}/{}", config.service, role_name)),
-        name: Some(if role_name == "web" {
-            config.service.clone()
-        } else {
-            format!("{}-{}", config.service, role_name)
-        }),
-        workload_type: if role.cmd().is_some() && !role.is_web_facing(role_name) {
+        name: Some(role_display_name(config, role_name)),
+        workload_type: if role.cmd().is_some() && !config.is_web_facing(role_name, role) {
             WorkloadType::Worker
         } else {
             WorkloadType::Container
@@ -154,6 +150,61 @@ fn role_to_snapshot(config: &KamalConfig, role_name: &str, role: &KamalRole) -> 
         created_at: chrono::Utc::now(),
         source_metadata,
     }
+}
+
+/// Name a role is imported under: the service for `web`, `service-role` for
+/// the others.
+fn role_display_name(config: &KamalConfig, role_name: &str) -> String {
+    if role_name == "web" {
+        config.service.clone()
+    } else {
+        format!("{}-{}", config.service, role_name)
+    }
+}
+
+/// Which role each kamal-proxy host routes to, seen from the imported role.
+///
+/// The top-level `proxy.host` serves the roles behind the proxy; a role's own
+/// `proxy.host` replaces it for that role. When no role is declared to be
+/// behind the proxy, Kamal routes to its primary role, which is certain only
+/// if there is one role.
+fn proxy_routes(config: &KamalConfig, imported_role: &str) -> Vec<DomainRoute> {
+    let root_hosts = config.proxy.as_ref().map(|p| p.hosts()).unwrap_or_default();
+    let proxied: Vec<(&String, &KamalRole)> = config
+        .servers
+        .iter()
+        .filter(|(name, role)| config.is_web_facing(name, role))
+        .collect();
+
+    if proxied.is_empty() {
+        let target = if config.servers.len() <= 1 {
+            RouteTarget::Picked
+        } else {
+            RouteTarget::Unknown(
+                "No role in deploy.yml is declared to receive kamal-proxy traffic, so it is unclear which role this domain serves".to_string(),
+            )
+        };
+        return root_hosts
+            .into_iter()
+            .map(|host| DomainRoute::new(host, "/", target.clone()))
+            .collect();
+    }
+
+    let mut routes = Vec::new();
+    for (name, role) in proxied {
+        let target = if name == imported_role {
+            RouteTarget::Picked
+        } else {
+            RouteTarget::Other(role_display_name(config, name))
+        };
+        let hosts = role.proxy_hosts().unwrap_or_else(|| root_hosts.clone());
+        routes.extend(
+            hosts
+                .into_iter()
+                .map(|host| DomainRoute::new(host, "/", target.clone())),
+        );
+    }
+    routes
 }
 
 /// Build a service snapshot for one accessory
@@ -468,6 +519,7 @@ impl KamalImporter {
         });
 
         let secret_count = deployment.env_vars.iter().filter(|v| v.is_secret).count();
+        let copied_count = deployment.env_vars.len() - secret_count;
         if !deployment.env_vars.is_empty() {
             order += 1;
             steps.push(MigrationStep {
@@ -475,16 +527,16 @@ impl KamalImporter {
                 id: "configure-env-vars".to_string(),
                 title: format!(
                     "Copy {} environment variable(s){}",
-                    deployment.env_vars.len(),
+                    copied_count,
                     if secret_count > 0 {
-                        format!(" ({} secret placeholders)", secret_count)
+                        format!(" ({} secret(s) not copied)", secret_count)
                     } else {
                         String::new()
                     }
                 ),
                 description: if secret_count > 0 {
                     format!(
-                        "Set env.clear values on the temps environment. {} secret(s) are created as empty placeholders — Kamal stores their values in .kamal/secrets, which is not part of deploy.yml, so you must paste them in.",
+                        "Set env.clear values on the temps environment. {} secret(s) are NOT created — Kamal stores their values in .kamal/secrets, which is not part of deploy.yml, so you must add them yourself.",
                         secret_count
                     )
                 } else {
@@ -499,7 +551,7 @@ impl KamalImporter {
                 data_implications: vec![],
                 pre_conditions: vec![],
                 post_conditions: if secret_count > 0 {
-                    vec!["Fill in every secret placeholder before deploying — the app will not boot without them".to_string()]
+                    vec!["Add every secret on the temps environment — the app may not boot without them".to_string()]
                 } else {
                     vec![]
                 },
@@ -563,17 +615,20 @@ impl KamalImporter {
             id: "deploy-application".to_string(),
             title: format!("Deploy '{}'", project_name),
             description: format!(
-                "Build from the repository's {} and deploy — the same Dockerfile Kamal builds",
+                "Start the application: build {} from the repository if one is linked to the project, otherwise pull and run '{}'",
                 deployment
                     .build
                     .as_ref()
                     .and_then(|b| b.dockerfile.clone())
-                    .unwrap_or_else(|| "Dockerfile".to_string())
+                    .unwrap_or_else(|| "Dockerfile".to_string()),
+                deployment.image
             ),
             resource_type: StepResourceType::Deployment,
             risk: RiskLevel::Low,
             data_implications: vec![],
-            pre_conditions: vec!["Repository linked in temps".to_string()],
+            pre_conditions: vec![
+                "A linked repository, or an image the temps host can pull".to_string(),
+            ],
             post_conditions: vec!["Application responds on its temps domain".to_string()],
             skippable: false,
             skipped: false,
@@ -583,19 +638,22 @@ impl KamalImporter {
 
         // -- Summary ---------------------------------------------------------
         let mut critical_warnings = Vec::new();
-        // deploy.yml never carries a repository reference (Kamal builds from
-        // the checkout it's run in), so the imported project is never linked
-        // to a git repo and the first deployment cannot start automatically.
+        // deploy.yml never carries a repository reference: Kamal builds from
+        // the checkout it's run in.
         let mut manual_actions = vec![ManualAction {
             timing: ManualActionTiming::AfterMigration,
-            description: "Link a git repository or trigger the first deployment manually"
-                .to_string(),
-            reason: "deploy.yml has no repository field — the import records configuration only, so temps has nothing to build from yet".to_string(),
+            description:
+                "Link a git repository to the project if temps should build the application"
+                    .to_string(),
+            reason: format!(
+                "deploy.yml has no repository field. Without one, temps runs the image '{}'",
+                deployment.image
+            ),
         }];
 
         if secret_count > 0 {
             critical_warnings.push(format!(
-                "{} environment secret(s) are referenced by name only — Kamal keeps their values in .kamal/secrets, so temps imports empty placeholders you must fill in",
+                "{} environment secret(s) are referenced by name only — Kamal keeps their values in .kamal/secrets, so temps does not create them and you must add them",
                 secret_count
             ));
             manual_actions.push(ManualAction {
@@ -664,12 +722,10 @@ impl KamalImporter {
             RiskLevel::Low
         };
 
-        let workload_count = 1 + additional_deployments.len();
         let summary = MigrationSummary {
             headline: format!(
-                "Migrate '{}' from Kamal: {} role(s), {} accessory service(s), {} domain(s)",
+                "Migrate '{}' from Kamal: 1 application, {} accessory service(s), {} domain(s)",
                 project_name,
-                workload_count,
                 service_plans.len(),
                 domain_plans.len()
             ),
@@ -677,8 +733,8 @@ impl KamalImporter {
             resource_counts: ResourceCounts {
                 projects: 1,
                 environments: 1,
-                deployments: workload_count,
-                environment_variables: deployment.env_vars.len(),
+                deployments: 1,
+                environment_variables: copied_count,
                 services: service_plans.len(),
                 domains: domain_plans.len(),
             },
@@ -687,7 +743,7 @@ impl KamalImporter {
             unsupported_features: unsupported,
         };
 
-        let complexity = if service_plans.is_empty() && additional_deployments.is_empty() {
+        let complexity = if service_plans.is_empty() {
             PlanComplexity::Low
         } else if service_plans.len() <= 1 {
             PlanComplexity::Medium
@@ -695,7 +751,7 @@ impl KamalImporter {
             PlanComplexity::High
         };
 
-        Ok(ImportPlan {
+        let mut plan = ImportPlan {
             version: "1.0".to_string(),
             source: ImportSource::Kamal.to_string(),
             source_id: config.service.clone(),
@@ -720,6 +776,9 @@ impl KamalImporter {
             services: service_plans,
             domains: domain_plans,
             additional_deployments,
+            not_imported: vec![],
+            excluded_domains: vec![],
+            start_notice: None,
             steps,
             summary,
             metadata: PlanMetadata {
@@ -729,7 +788,34 @@ impl KamalImporter {
                 warnings: vec![],
             },
             cost_analysis: None,
-        })
+        };
+        let roles = snapshot.additional_workloads.iter().map(|role| {
+            SiblingWorkload::not_selectable(
+                role.name
+                    .clone()
+                    .unwrap_or_else(|| role.id.as_str().to_string()),
+                "A Kamal role cannot be picked on its own",
+            )
+        });
+        let accessories = snapshot
+            .source_metadata
+            .get("accessories_skipped")
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|accessory| {
+                let name = accessory.get("name")?.as_str()?;
+                let image = accessory.get("image")?.as_str()?;
+                Some(SiblingWorkload::not_selectable(
+                    name,
+                    format!(
+                        "The accessory's image '{image}' is not a database or cache temps manages"
+                    ),
+                ))
+            });
+        plan.leave_out_workloads(roles.chain(accessories));
+        plan.leave_out_domains(snapshot.excluded_domains.iter().cloned());
+        Ok(plan)
     }
 
     /// Build the project snapshot from a parsed config
@@ -759,11 +845,8 @@ impl KamalImporter {
             })
             .collect();
 
-        let domains: Vec<DomainSnapshot> = config
-            .proxy
-            .as_ref()
-            .map(|p| p.hosts())
-            .unwrap_or_default()
+        let (hosts, excluded_domains) = split_domain_routes(&proxy_routes(config, &primary_name));
+        let domains: Vec<DomainSnapshot> = hosts
             .into_iter()
             .map(|host| DomainSnapshot {
                 is_apex: host.chars().filter(|c| *c == '.').count() <= 1,
@@ -782,6 +865,7 @@ impl KamalImporter {
             additional_workloads,
             services,
             domains,
+            excluded_domains,
             // deploy.yml has no repository field — Kamal builds the repo it
             // lives in, so the user links it in the wizard.
             git_info: None,
@@ -946,6 +1030,7 @@ impl WorkloadImporter for KamalImporter {
             additional_workloads: vec![],
             services: vec![],
             domains: vec![],
+            excluded_domains: vec![],
             git_info: None,
             detected_framework: None,
             source_metadata: serde_json::Value::Null,
@@ -958,6 +1043,7 @@ impl WorkloadImporter for KamalImporter {
                 .clone()
                 .unwrap_or_else(|| project.name.clone()),
             servers: Default::default(),
+            declared_primary_role: None,
             proxy: None,
             registry: None,
             builder: None,
@@ -981,6 +1067,7 @@ impl WorkloadImporter for KamalImporter {
                 .clone()
                 .unwrap_or_else(|| snapshot.name.clone()),
             servers: Default::default(),
+            declared_primary_role: None,
             proxy: None,
             registry: None,
             builder: None,
@@ -1001,6 +1088,11 @@ impl WorkloadImporter for KamalImporter {
             ssh: None,
         };
         self.build_plan(&config, &snapshot)
+    }
+
+    fn copies_secret_values(&self) -> bool {
+        // Their values live in .kamal/secrets, never in deploy.yml.
+        false
     }
 
     fn validation_rules(&self) -> Vec<Box<dyn temps_import_types::ImportValidationRule>> {
@@ -1057,7 +1149,7 @@ async fn execute_plan(
     let step_results: Vec<StepResult> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
 
-    // Secrets are imported as empty placeholders — say so in the outcome.
+    // Secret values are not in deploy.yml, so the variables are not created.
     let secret_count = plan
         .deployment
         .env_vars
@@ -1066,7 +1158,7 @@ async fn execute_plan(
         .count();
     if secret_count > 0 {
         warnings.push(format!(
-            "{} secret environment variable(s) were created empty — set their values from your .kamal/secrets source before deploying",
+            "{} secret environment variable(s) were NOT created — add them from your .kamal/secrets source",
             secret_count
         ));
     }
@@ -1125,7 +1217,7 @@ async fn execute_plan(
                 })
                 .collect(),
         ),
-        automatic_deploy: true,
+        automatic_deploy: context.start_application,
         storage_service_ids: vec![],
         storage_service_env_aliases: Default::default(),
         storage_service_claim_ids: vec![],
@@ -1148,7 +1240,7 @@ async fn execute_plan(
     };
 
     let project = project_service
-        .create_project(create_project_request)
+        .create_imported_project(create_project_request, context.start_application)
         .await
         .map_err(|e| ImportError::ExecutionFailed(format!("Failed to create project: {}", e)))?;
 
@@ -1176,6 +1268,20 @@ async fn execute_plan(
         resource_id: environment.id,
         resource_name: environment.name.clone(),
     });
+
+    // Importing without starting ends here: there is no deployment to record,
+    // and a placeholder row would show up as one that is about to run.
+    if !context.start_application {
+        return Ok(ImportOutcome::not_started(
+            &context,
+            project.id,
+            environment.id,
+            warnings,
+            created_resources,
+            step_results,
+            start_time.elapsed().as_secs_f64(),
+        ));
+    }
 
     let deployment_slug =
         project_deployment_counters::allocate_deployment_slug(db, project.id, &project.slug)
@@ -1481,16 +1587,162 @@ accessories:
     }
 
     #[test]
-    fn plan_warns_the_first_deployment_needs_a_manual_trigger() {
+    fn plan_says_the_image_runs_unless_a_repository_is_linked() {
         let plan = plan();
-        assert!(
-            plan.summary
-                .manual_actions_required
-                .iter()
-                .any(|a| a.description.contains("trigger the first deployment")),
-            "deploy.yml never carries a repository, so the plan must tell the user \
-             the first deployment won't start automatically"
+        assert!(plan
+            .summary
+            .manual_actions_required
+            .iter()
+            .any(|a| a.description.contains("Link a git repository")
+                && a.reason.contains("ghcr.io/acme/lab-shop:latest")));
+        let step = plan
+            .steps
+            .iter()
+            .find(|step| step.id == "deploy-application")
+            .unwrap();
+        assert!(step.description.contains("otherwise pull and run"));
+    }
+
+    #[test]
+    fn plan_says_secrets_are_not_created() {
+        let mut plan = plan();
+        let text = serde_json::to_string(&plan).unwrap();
+        assert!(!text.contains("placeholder"), "{text}");
+        let copied = plan
+            .deployment
+            .env_vars
+            .iter()
+            .filter(|variable| !variable.is_secret)
+            .count();
+        assert_eq!(plan.summary.resource_counts.environment_variables, copied);
+
+        plan.announce_start(KamalImporter::new().copies_secret_values());
+        assert!(plan
+            .start_notice
+            .unwrap()
+            .contains("2 secret value(s) are NOT copied"));
+    }
+
+    #[test]
+    fn other_roles_and_unmanaged_accessories_are_listed_as_not_imported() {
+        let yaml =
+            format!("{FULL_CONFIG}  search:\n    image: opensearch:2\n    host: 192.168.0.2\n");
+        let config = KamalConfig::parse(&yaml).unwrap();
+        let importer = KamalImporter::new();
+        let plan = importer
+            .generate_project_plan(importer.snapshot_from_config(&config))
+            .unwrap();
+
+        assert!(plan.summary.headline.contains("1 application,"));
+        assert_eq!(plan.summary.resource_counts.deployments, 1);
+        let names: Vec<&str> = plan.not_imported.iter().map(|w| w.name.as_str()).collect();
+        assert_eq!(names, vec!["lab-shop-job", "search"]);
+        // Roles cannot be picked, so the plan must not say to run the import again.
+        for workload in &plan.not_imported {
+            assert_eq!(workload.workload_id, None);
+            assert!(!workload.how_to_move.contains("Run the import again"));
+        }
+        assert!(plan.not_imported[1].how_to_move.contains("opensearch:2"));
+    }
+
+    fn domains_of(yaml: &str) -> (Vec<String>, Vec<temps_import_types::ExcludedDomain>) {
+        let config = KamalConfig::parse(yaml).unwrap();
+        let snapshot = KamalImporter::new().snapshot_from_config(&config);
+        (
+            snapshot.domains.into_iter().map(|d| d.domain).collect(),
+            snapshot.excluded_domains,
+        )
+    }
+
+    #[test]
+    fn a_role_with_its_own_proxy_host_keeps_its_domain() {
+        let (domains, excluded) = domains_of(
+            r#"
+service: shop
+image: acme/shop
+servers:
+  web:
+    - 192.0.2.1
+  admin:
+    hosts: [192.0.2.2]
+    proxy:
+      host: admin.example.com
+proxy:
+  host: shop.example.com
+"#,
         );
+        assert_eq!(domains, vec!["shop.example.com"]);
+        assert_eq!(excluded.len(), 1);
+        assert_eq!(excluded[0].domain, "admin.example.com");
+        assert_eq!(excluded[0].belongs_to.as_deref(), Some("shop-admin"));
+    }
+
+    #[test]
+    fn a_domain_served_by_another_role_is_not_given_to_the_imported_one() {
+        // No `web` role: `admin` sorts first and is imported, but only `site`
+        // is behind the proxy.
+        let (domains, excluded) = domains_of(
+            r#"
+service: shop
+image: acme/shop
+servers:
+  admin:
+    - 192.0.2.1
+  site:
+    hosts: [192.0.2.2]
+    proxy: true
+proxy:
+  host: shop.example.com
+"#,
+        );
+        assert!(domains.is_empty());
+        assert_eq!(excluded[0].belongs_to.as_deref(), Some("shop-site"));
+    }
+
+    #[test]
+    fn a_domain_is_left_out_when_no_role_is_known_to_serve_it() {
+        let (domains, excluded) = domains_of(
+            r#"
+service: shop
+image: acme/shop
+servers:
+  admin:
+    - 192.0.2.1
+  site:
+    - 192.0.2.2
+proxy:
+  host: shop.example.com
+"#,
+        );
+        assert!(domains.is_empty());
+        assert_eq!(excluded[0].belongs_to, None);
+        assert!(excluded[0].reason.contains("unclear which role"));
+
+        // With a single role it is certain.
+        let (domains, excluded) = domains_of(
+            "service: shop\nimage: acme/shop\nservers:\n  app:\n    - 192.0.2.1\nproxy:\n  host: shop.example.com\n",
+        );
+        assert_eq!(domains, vec!["shop.example.com"]);
+        assert!(excluded.is_empty());
+    }
+
+    #[test]
+    fn a_configured_primary_role_receives_the_proxy_traffic() {
+        let config = |proxy: &str| {
+            format!(
+                "service: shop\nimage: acme/shop\nprimary_role: site\nservers:\n  admin:\n    - 192.0.2.1\n  site:\n    hosts:\n      - 192.0.2.2\n{proxy}  web:\n    - 192.0.2.3\nproxy:\n  host: shop.example.com\n"
+            )
+        };
+        let parsed = KamalConfig::parse(&config("")).unwrap();
+        assert_eq!(parsed.primary_role().unwrap().0, "site");
+        let (domains, excluded) = domains_of(&config(""));
+        assert_eq!(domains, vec!["shop.example.com"]);
+        assert!(excluded.is_empty());
+
+        // Turning the proxy off for it is respected.
+        let (domains, excluded) = domains_of(&config("    proxy: false\n"));
+        assert!(domains.is_empty());
+        assert_eq!(excluded.len(), 1);
     }
 
     /// Regression: the orchestrator calls generate_project_plan (not

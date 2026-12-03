@@ -859,41 +859,32 @@ pub fn annotate_skipped_domains(plan: &mut ImportPlan, preview_host: &str) -> us
 pub fn apply_env_rewrites(
     plan: &mut ImportPlan,
     rewrites: &[(String, String)],
-    skip: &HashSet<EnvVarRef>,
+    skip: &HashSet<usize>,
 ) -> usize {
     let mut ordered: Vec<&(String, String)> = rewrites.iter().collect();
     ordered.sort_by_key(|(from, _)| std::cmp::Reverse(from.len()));
 
     let mut changed = 0;
-    let deployments =
-        std::iter::once(&mut plan.deployment).chain(plan.additional_deployments.iter_mut());
-    for (deployment_index, deployment) in deployments.enumerate() {
-        for (var_index, env_var) in deployment.env_vars.iter_mut().enumerate() {
-            if skip.contains(&(deployment_index, var_index)) {
-                continue;
+    for (index, env_var) in plan.deployment.env_vars.iter_mut().enumerate() {
+        if skip.contains(&index) {
+            continue;
+        }
+        let original = env_var.value.clone();
+        for (from, to) in &ordered {
+            if env_var.value.contains(from.as_str()) {
+                env_var.value = env_var.value.replace(from.as_str(), to);
             }
-            let original = env_var.value.clone();
-            for (from, to) in &ordered {
-                if env_var.value.contains(from.as_str()) {
-                    env_var.value = env_var.value.replace(from.as_str(), to);
-                }
-            }
-            if env_var.value != original {
-                env_var.source_description = Some(format!(
-                    "{} (rewritten for temps during import)",
-                    env_var.source_description.as_deref().unwrap_or("imported")
-                ));
-                changed += 1;
-            }
+        }
+        if env_var.value != original {
+            env_var.source_description = Some(format!(
+                "{} (rewritten for temps during import)",
+                env_var.source_description.as_deref().unwrap_or("imported")
+            ));
+            changed += 1;
         }
     }
     changed
 }
-
-/// An env var's position in a plan: `(deployment, variable)`, where
-/// deployment 0 is `plan.deployment` and `n + 1` is
-/// `plan.additional_deployments[n]`.
-pub type EnvVarRef = (usize, usize);
 
 /// Env vars the connection-URL pass could not repoint, with the reason.
 #[derive(Debug, Default)]
@@ -903,9 +894,10 @@ pub struct DatabaseUrlRewrites {
     /// `(key, reason)` for variables that still point at a source database
     /// server because what they name was not migrated.
     pub left_on_source: Vec<(String, String)>,
-    /// Every variable this pass decided, rewritten or deliberately left on
-    /// the source. Later substring rewrites must not touch them.
-    pub handled: HashSet<EnvVarRef>,
+    /// Index in `plan.deployment.env_vars` of every variable this pass
+    /// decided, rewritten or deliberately left on the source. Later substring
+    /// rewrites must not touch them.
+    pub handled: HashSet<usize>,
 }
 
 /// Repoint env vars that connect to a migrated source database.
@@ -945,98 +937,96 @@ pub fn rewrite_database_urls(
         return outcome;
     }
 
-    let deployments =
-        std::iter::once(&mut plan.deployment).chain(plan.additional_deployments.iter_mut());
-    for (deployment_index, deployment) in deployments.enumerate() {
-        for (var_index, env_var) in deployment.env_vars.iter_mut().enumerate() {
-            let Ok(current) = Url::parse(env_var.value.trim()) else {
-                continue;
-            };
-            let Some(current_endpoint) = db_endpoint(&current) else {
-                continue;
-            };
-            // Several databases can be migrated off one source server: every
-            // service on this endpoint is a candidate, and the database name
-            // picks between them.
-            let on_server: Vec<&(Url, Url)> = targets
+    // Only the imported application: its siblings' variables are never applied,
+    // so they are neither rewritten nor reported as left behind.
+    for (index, env_var) in plan.deployment.env_vars.iter_mut().enumerate() {
+        let Ok(current) = Url::parse(env_var.value.trim()) else {
+            continue;
+        };
+        let Some(current_endpoint) = db_endpoint(&current) else {
+            continue;
+        };
+        // Several databases can be migrated off one source server: every
+        // service on this endpoint is a candidate, and the database name
+        // picks between them.
+        let on_server: Vec<&(Url, Url)> = targets
+            .iter()
+            .filter(|(source, _)| db_endpoint(source).as_ref() == Some(&current_endpoint))
+            .collect();
+        if on_server.is_empty() {
+            continue;
+        }
+        outcome.handled.insert(index);
+
+        let named = effective_db_name(&current);
+        let matched = named.as_ref().and_then(|named| {
+            on_server
                 .iter()
-                .filter(|(source, _)| db_endpoint(source).as_ref() == Some(&current_endpoint))
-                .collect();
-            if on_server.is_empty() {
-                continue;
-            }
-            outcome.handled.insert((deployment_index, var_index));
-
-            let named = effective_db_name(&current);
-            let matched = named.as_ref().and_then(|named| {
-                on_server
-                    .iter()
-                    .find(|(source, _)| effective_db_name(source).as_ref() == Some(named))
-            });
-            let Some((_, local)) = matched else {
-                let migrated = on_server
-                    .iter()
-                    .filter_map(|(source, _)| effective_db_name(source))
-                    .map(|name| format!("'{name}'"))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let names = match &named {
-                    Some(name) => format!("names database '{name}'"),
-                    None => "does not name a database".to_string(),
-                };
-                let reason = format!(
-                    "connects to the source database server but {names}, which was not migrated (only {migrated} was) — point it at a temps service by hand"
-                );
-                env_var.source_description = Some(format!(
-                    "{} ({reason})",
-                    env_var.source_description.as_deref().unwrap_or("imported")
-                ));
-                outcome.left_on_source.push((env_var.key.clone(), reason));
-                continue;
+                .find(|(source, _)| effective_db_name(source).as_ref() == Some(named))
+        });
+        let Some((_, local)) = matched else {
+            let migrated = on_server
+                .iter()
+                .filter_map(|(source, _)| effective_db_name(source))
+                .map(|name| format!("'{name}'"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let names = match &named {
+                Some(name) => format!("names database '{name}'"),
+                None => "does not name a database".to_string(),
             };
-
-            let mut replacement = local.clone();
-            // Keep the app's own driver scheme (`postgresql+asyncpg`), minus
-            // TLS-only variants the managed service does not listen on.
-            if replacement.set_scheme(&plain_scheme(&current)).is_err() {
-                replacement = local.clone();
-            }
-            // Options naming the connection target (`dbname`, `user`,
-            // `password`) would override the new service's database and
-            // credentials, which the rewritten URL already carries.
-            let (kept, dropped): (Vec<_>, Vec<_>) = current
-                .query_pairs()
-                .filter(|(key, _)| !matches!(key.as_ref(), "dbname" | "user" | "password"))
-                .map(|(key, value)| (key.into_owned(), value.into_owned()))
-                .partition(|(key, _)| !is_tls_option(key));
-            if kept.is_empty() {
-                replacement.set_query(None);
-            } else {
-                replacement.query_pairs_mut().clear().extend_pairs(kept);
-            }
-            let mut dropped: Vec<String> = dropped
-                .into_iter()
-                .map(|(key, value)| format!("{key}={value}"))
-                .collect();
-            if plain_scheme(&current) != current.scheme() {
-                dropped.push(format!("scheme {}://", current.scheme()));
-            }
-
-            env_var.value = replacement.to_string();
-            let note = if dropped.is_empty() {
-                "rewritten for temps during import".to_string()
-            } else {
-                format!(
-                    "rewritten for temps during import; dropped {} because the temps service is reached on the private network without TLS",
-                    dropped.join(", ")
-                )
-            };
+            let reason = format!(
+                "connects to the source database server but {names}, which was not migrated (only {migrated} was) — point it at a temps service by hand"
+            );
             env_var.source_description = Some(format!(
-                "{} ({note})",
+                "{} ({reason})",
                 env_var.source_description.as_deref().unwrap_or("imported")
             ));
-            outcome.rewritten += 1;
+            outcome.left_on_source.push((env_var.key.clone(), reason));
+            continue;
+        };
+
+        let mut replacement = local.clone();
+        // Keep the app's own driver scheme (`postgresql+asyncpg`), minus
+        // TLS-only variants the managed service does not listen on.
+        if replacement.set_scheme(&plain_scheme(&current)).is_err() {
+            replacement = local.clone();
         }
+        // Options naming the connection target (`dbname`, `user`,
+        // `password`) would override the new service's database and
+        // credentials, which the rewritten URL already carries.
+        let (kept, dropped): (Vec<_>, Vec<_>) = current
+            .query_pairs()
+            .filter(|(key, _)| !matches!(key.as_ref(), "dbname" | "user" | "password"))
+            .map(|(key, value)| (key.into_owned(), value.into_owned()))
+            .partition(|(key, _)| !is_tls_option(key));
+        if kept.is_empty() {
+            replacement.set_query(None);
+        } else {
+            replacement.query_pairs_mut().clear().extend_pairs(kept);
+        }
+        let mut dropped: Vec<String> = dropped
+            .into_iter()
+            .map(|(key, value)| format!("{key}={value}"))
+            .collect();
+        if plain_scheme(&current) != current.scheme() {
+            dropped.push(format!("scheme {}://", current.scheme()));
+        }
+
+        env_var.value = replacement.to_string();
+        let note = if dropped.is_empty() {
+            "rewritten for temps during import".to_string()
+        } else {
+            format!(
+                "rewritten for temps during import; dropped {} because the temps service is reached on the private network without TLS",
+                dropped.join(", ")
+            )
+        };
+        env_var.source_description = Some(format!(
+            "{} ({note})",
+            env_var.source_description.as_deref().unwrap_or("imported")
+        ));
+        outcome.rewritten += 1;
     }
     outcome
 }
@@ -1247,6 +1237,9 @@ mod tests {
                 replacement: None,
             }],
             additional_deployments: vec![],
+            not_imported: vec![],
+            excluded_domains: vec![],
+            start_notice: None,
             steps: vec![],
             summary: MigrationSummary {
                 headline: String::new(),
@@ -1348,6 +1341,48 @@ mod tests {
             .as_deref()
             .unwrap()
             .contains("rewritten"));
+    }
+
+    #[test]
+    fn variables_of_siblings_are_neither_rewritten_nor_reported() {
+        // Siblings are not imported, so counting or failing on their variables
+        // would describe something that does not happen.
+        let source_dsn = "postgres://postgres:pw@db-old:5432/shop";
+        let mut plan = plan_with(vec![("DATABASE_URL", source_dsn)], "shop.1.2.3.4.sslip.io");
+        let mut sibling = plan.deployment.clone();
+        for (key, value) in [
+            (
+                "ANALYTICS_URL",
+                "postgres://analytics:pw@db-old:5432/analytics",
+            ),
+            ("APP_URL", "http://shop.1.2.3.4.sslip.io"),
+        ] {
+            sibling.env_vars.push(EnvironmentVariable {
+                key: key.to_string(),
+                value: value.to_string(),
+                is_secret: false,
+                source_description: None,
+            });
+        }
+        let before: Vec<String> = sibling.env_vars.iter().map(|v| v.value.clone()).collect();
+        plan.additional_deployments = vec![sibling];
+        let created = vec![record(
+            source_dsn,
+            "postgres://shop:new@localhost:15001/shop",
+        )];
+
+        let outcome = rewrite_database_urls(&mut plan, &created);
+        let rewrites = build_env_rewrites(&plan, &created, "preview.temps.dev");
+        let changed = apply_env_rewrites(&mut plan, &rewrites, &outcome.handled);
+
+        assert_eq!((outcome.rewritten, changed), (1, 0));
+        assert!(outcome.left_on_source.is_empty());
+        let after: Vec<String> = plan.additional_deployments[0]
+            .env_vars
+            .iter()
+            .map(|v| v.value.clone())
+            .collect();
+        assert_eq!(after, before);
     }
 
     #[test]

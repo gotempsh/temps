@@ -35411,6 +35411,38 @@
         ],
         "type": "object"
       },
+      "ExcludedDomain": {
+        "description": "A domain found next to the imported workload that is **not** planned for\nits project, because it serves a different workload or because what it\nserves could not be determined. Also lists the paths of a planned domain\nthat another workload serves.",
+        "properties": {
+          "belongs_to": {
+            "description": "The workload it routes to on the source platform, when known",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "domain": {
+            "description": "Full domain name",
+            "type": "string"
+          },
+          "reason": {
+            "description": "Why it is not planned for this project",
+            "type": "string"
+          },
+          "what_to_do": {
+            "description": "What to do about it, unless it simply moves with the workload it\nbelongs to",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "domain",
+          "reason"
+        ],
+        "type": "object"
+      },
       "ExecBody": {
         "additionalProperties": false,
         "properties": {
@@ -35504,6 +35536,14 @@
           "session_id": {
             "description": "Session ID from plan creation",
             "type": "string"
+          },
+          "start": {
+            "default": true,
+            "description": "Whether to start the application once it is imported. Defaults to\n`true`. With `false` everything else in the plan still happens\n(project, environment, variables, services, domains, and the data that\ncan be copied), but no application container starts, and automatic\ndeploys are off until someone turns them on.",
+            "type": [
+              "boolean",
+              "null"
+            ]
           }
         },
         "required": [
@@ -43868,6 +43908,7 @@
           "pending",
           "inprogress",
           "completed",
+          "imported-not-started",
           "failed"
         ],
         "type": "string"
@@ -44072,7 +44113,7 @@
         "description": "Complete import plan describing all operations to onboard a workload.\n\nThe plan is generated from a snapshot and presented to the user for review\nbefore any resources are created. Users can modify individual items\n(skip services, change actions) before approving execution.",
         "properties": {
           "additional_deployments": {
-            "description": "Additional deployments (workers, cron jobs, etc.)",
+            "description": "Configuration of the sibling workloads found next to the imported one.\n\nInformational only: executing the plan deploys `deployment` (unless it\nis executed with `start: false`) and nothing from this list. [`Self::not_imported`] names each sibling and says how\nto move it. Kept for clients that already read it.",
             "items": {
               "$ref": "#/components/schemas/DeploymentConfiguration"
             },
@@ -44091,7 +44132,7 @@
           },
           "deployment": {
             "$ref": "#/components/schemas/DeploymentConfiguration",
-            "description": "Primary deployment configuration"
+            "description": "Primary deployment configuration. Its variables are copied either way;\nit is deployed unless the plan is executed with `start: false`"
           },
           "domains": {
             "description": "Custom domains to migrate",
@@ -44104,9 +44145,23 @@
             "$ref": "#/components/schemas/EnvironmentConfiguration",
             "description": "Environment configuration"
           },
+          "excluded_domains": {
+            "description": "Domains found on the source that are not planned for this project",
+            "items": {
+              "$ref": "#/components/schemas/ExcludedDomain"
+            },
+            "type": "array"
+          },
           "metadata": {
             "$ref": "#/components/schemas/PlanMetadata",
             "description": "Plan metadata"
+          },
+          "not_imported": {
+            "description": "Sibling workloads that are not imported, by name",
+            "items": {
+              "$ref": "#/components/schemas/NotImportedWorkload"
+            },
+            "type": "array"
           },
           "project": {
             "$ref": "#/components/schemas/ProjectConfiguration",
@@ -44126,6 +44181,13 @@
           "source_id": {
             "description": "Source workload / project ID in the source system",
             "type": "string"
+          },
+          "start_notice": {
+            "description": "What starting the application means, shown before execution. Executing\nwithout starting it (`start: false`) avoids it.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "steps": {
             "description": "Ordered list of migration steps that will be executed.\n\nThis is the human-readable execution plan. Each step describes what\nwill happen, what risks are involved, and what the user should verify.\nSteps are executed in order. If a step fails, execution stops and\nalready-created resources are reported for manual cleanup.",
@@ -55025,6 +55087,36 @@
           "reads",
           "full_snapshots",
           "markers_swept"
+        ],
+        "type": "object"
+      },
+      "NotImportedWorkload": {
+        "description": "A workload next to the imported one on the source platform that executing\nthe plan does **not** create.",
+        "properties": {
+          "how_to_move": {
+            "description": "What to do to move it",
+            "type": "string"
+          },
+          "name": {
+            "description": "Name on the source platform",
+            "type": "string"
+          },
+          "reason": {
+            "description": "Why it is not imported",
+            "type": "string"
+          },
+          "workload_id": {
+            "description": "Workload ID to pick in a second import, when the source lists this\nworkload on its own",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "name",
+          "reason",
+          "how_to_move"
         ],
         "type": "object"
       },
@@ -170984,7 +171076,7 @@
         "tags": [
           "Deployments"
         ],
-        "x-maturity": "experimental"
+        "x-maturity": "beta"
       }
     },
     "/projects/{project_id}/environments/{environment_id}/egress-recording": {
@@ -188687,7 +188779,7 @@
         "tags": [
           "Static Bundles"
         ],
-        "x-maturity": "experimental"
+        "x-maturity": "beta"
       }
     },
     "/projects/{project_id}/static-bundles/{bundle_id}": {
@@ -188739,7 +188831,7 @@
         "tags": [
           "Static Bundles"
         ],
-        "x-maturity": "experimental"
+        "x-maturity": "beta"
       },
       "get": {
         "operationId": "get_static_bundle",
@@ -188796,7 +188888,7 @@
         "tags": [
           "Static Bundles"
         ],
-        "x-maturity": "experimental"
+        "x-maturity": "beta"
       }
     },
     "/projects/{project_id}/status": {

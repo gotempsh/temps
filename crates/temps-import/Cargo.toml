@@ -49,6 +49,12 @@ percent-encoding = { workspace = true }
 futures-util = { workspace = true }
 
 [dev-dependencies]
+temps-database = { path = "../temps-database" }
+temps-deployer = { path = "../temps-deployer" }
+temps-deployment-logs = { path = "../temps-deployment-logs" }
+temps-environments = { path = "../temps-environments" }
+temps-test-utils = { path = "../temps-test-utils" }
+tempfile = { workspace = true }
 sea-orm = { workspace = true, features = ["mock"] }
 
 [lints]
