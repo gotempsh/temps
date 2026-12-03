@@ -2,10 +2,11 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 
 import argparse
+import http.client
 import os
 import unittest
 import urllib.error
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import io
 from contextlib import redirect_stderr, redirect_stdout
@@ -57,6 +58,28 @@ class FakeClock:
 
     def sleep(self, seconds):
         self.now += seconds
+
+
+# Every way a query can fail: while connecting, while reading the body, and
+# with a body that is not JSON.
+API_ERRORS = (
+    urllib.error.URLError("boom"),
+    TimeoutError("timed out"),
+    ConnectionResetError("reset by peer"),
+    http.client.IncompleteRead(b'{"workflow_runs": ['),
+    ValueError("not JSON"),
+)
+
+
+class CutOffResponse(io.BytesIO):
+    """A response whose headers arrived and whose body did not."""
+
+    def __init__(self, error):
+        super().__init__()
+        self.error = error
+
+    def read(self, *_):
+        raise self.error
 
 
 class FetchTests(unittest.TestCase):
@@ -195,10 +218,12 @@ class WaitTests(unittest.TestCase):
         self.assertEqual(clock.now, 600)
 
     def test_api_errors_are_retried_not_treated_as_success(self):
-        code, _, _ = self.drive([urllib.error.URLError("boom"), [run()]])
-        self.assertEqual(code, 0)
-        code, _, _ = self.drive([urllib.error.URLError("boom")])
-        self.assertEqual(code, 1)
+        for error in API_ERRORS:
+            with self.subTest(error=repr(error)):
+                code, _, _ = self.drive([error, [run()]])
+                self.assertEqual(code, 0)
+                code, _, _ = self.drive([error])
+                self.assertEqual(code, 1)
 
     def test_missing_token_is_an_error(self):
         with patch.dict(os.environ, {"GH_TOKEN": "", "GITHUB_TOKEN": ""}), patch(
@@ -224,10 +249,11 @@ class PrintStateTests(unittest.TestCase):
         )
 
     def test_api_error_is_unknown_not_failed(self):
-        def fetch(*_):
-            raise urllib.error.URLError("boom")
-
-        self.assertEqual(self.query(fetch), (0, "tests_state=unknown"))
+        for error in API_ERRORS:
+            with self.subTest(error=repr(error)):
+                self.assertEqual(
+                    self.query(Mock(side_effect=error)), (0, "tests_state=unknown")
+                )
 
 
 class NewestPassingTests(unittest.TestCase):
@@ -251,10 +277,16 @@ class NewestPassingTests(unittest.TestCase):
         self.assertEqual(self.pick(["c"], lambda *a: {"b"}), (0, ""))
 
     def test_api_error_prints_nothing(self):
-        def fetch(*_):
-            raise urllib.error.URLError("boom")
+        for error in API_ERRORS:
+            with self.subTest(error=repr(error)):
+                self.assertEqual(self.pick(["c"], Mock(side_effect=error)), (0, ""))
 
-        self.assertEqual(self.pick(["c"], fetch), (0, ""))
+    def test_a_response_cut_off_while_it_is_read_prints_nothing(self):
+        for error in API_ERRORS:
+            with self.subTest(error=repr(error)), patch(
+                "urllib.request.urlopen", side_effect=[CutOffResponse(error)]
+            ):
+                self.assertEqual(self.pick(["c"], fetch_passing_shas), (0, ""))
 
     def test_missing_token_is_an_error(self):
         with patch.dict(os.environ, {}, clear=True), redirect_stderr(

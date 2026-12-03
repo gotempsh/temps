@@ -22,11 +22,11 @@ States (see `classify`):
 """
 
 import argparse
+import http.client
 import json
 import os
 import sys
 import time
-import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -36,6 +36,12 @@ QUALIFYING_EVENTS = frozenset({"push", "workflow_dispatch"})
 UNFINISHED_STATUSES = frozenset(
     {"queued", "in_progress", "waiting", "requested", "pending"}
 )
+
+# What querying the GitHub API can raise. `urllib` wraps only failures to
+# connect in `URLError`: one while the body is being read stays a plain
+# `OSError` (a reset, a timeout) or an `HTTPException` (a body cut short), and
+# a body that is not JSON is a `ValueError`.
+QUERY_ERRORS = (OSError, http.client.HTTPException, ValueError)
 
 
 def classify(runs):
@@ -183,7 +189,7 @@ def wait(args, fetch=fetch_runs, sleep=time.sleep, clock=time.monotonic):
             else:
                 runs = fetched
                 state = fetched_state
-        except (urllib.error.URLError, TimeoutError, ValueError) as error:
+        except QUERY_ERRORS as error:
             # Transient API trouble must not publish, but should not fail the
             # gate on the first hiccup either: keep polling until the deadline.
             print(f"::warning::Could not query {args.workflow} runs: {error}")
@@ -223,7 +229,7 @@ def print_state(args, fetch=fetch_runs):
         return 2
     try:
         state = classify(fetch(args.repository, args.workflow, args.sha, token))
-    except (urllib.error.URLError, TimeoutError, ValueError) as error:
+    except QUERY_ERRORS as error:
         print(f"::warning::Could not query {args.workflow} runs: {error}", file=sys.stderr)
         state = "unknown"
     print(f"tests_state={state}")
@@ -240,7 +246,7 @@ def print_newest_passing(args, shas, fetch=fetch_passing_shas):
         return 2
     try:
         passed = fetch(args.repository, args.workflow, args.newest_passing_on, token)
-    except (urllib.error.URLError, TimeoutError, ValueError) as error:
+    except QUERY_ERRORS as error:
         print(f"::warning::Could not query {args.workflow} runs: {error}", file=sys.stderr)
         return 0
     sha = newest_passing(shas, passed)
