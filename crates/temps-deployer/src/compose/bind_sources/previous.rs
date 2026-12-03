@@ -180,7 +180,8 @@ fn open_parent(path: &Path) -> io::Result<(Dir, &OsStr)> {
     let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
         return Err(io::Error::other("it has no parent directory"));
     };
-    let trusted = checkouts_dir_len(parent)
+    // Of the whole path: `parent` may end above what makes it one.
+    let trusted = checkouts_dir_len(path)
         .ok_or_else(|| io::Error::other("it is not in a deployment checkout"))?;
     let trusted_path: PathBuf = parent.components().take(trusted).collect();
     let mut dir = Dir::open(&trusted_path)?;

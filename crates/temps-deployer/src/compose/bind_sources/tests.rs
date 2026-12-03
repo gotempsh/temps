@@ -1552,6 +1552,39 @@ fn files_nobody_needs_can_be_moved_away_instead() {
     assert_eq!(kept, 2);
 }
 
+/// A stack that mounted `.` mounted the checkout itself.
+#[test]
+fn a_whole_checkout_can_be_copied_or_moved_away() {
+    for checkout in [
+        "compose-stacks/temps-1-2/deployment-1-a/source",
+        "deployment-scratch/deployment-1/repository",
+        "temps-deployments/deployment-1-x",
+        "uploaded-source-web-1234",
+    ] {
+        for command in ["cp -a ", "mv -- "] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = fs::canonicalize(dir.path()).unwrap();
+            let volumes = Volumes::new(root.join("binds"), root.join("records"));
+            fs::create_dir(root.join("binds")).unwrap();
+            let old = root.join(checkout);
+            fs::create_dir_all(&old).unwrap();
+            let places = [old_place(".", &old)];
+            assert_eq!(refused(&places, &volumes), None);
+            fs::write(old.join("database"), "rows").unwrap();
+
+            let refusal = refused(&places, &volumes).unwrap();
+            assert!(!refusal.contains("cannot read"), "{refusal}");
+            let command = commands(&refusal)
+                .into_iter()
+                .find(|printed| printed.starts_with(command))
+                .unwrap();
+            run(&command);
+
+            assert_eq!(refused(&places, &volumes), None, "{command}");
+        }
+    }
+}
+
 /// The second look, after building and pulling.
 #[tokio::test]
 async fn files_that_appear_while_preparing_refuse_before_the_stack_stops() {
