@@ -20011,13 +20011,19 @@
             "type": "string"
           },
           "signing_secret": {
-            "$ref": "#/components/schemas/SecretString",
-            "description": "Signing secret from the provider's dashboard."
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SecretString",
+                "description": "Signing secret from the provider's dashboard. Leave it out to get the\nwebhook URL first: the integration is created as `awaiting_secret`\nand refuses every delivery until the secret is set with\n`update-secret`. Surrounding whitespace is removed; an empty value is\nrejected."
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
-          "provider",
-          "signing_secret"
+          "provider"
         ],
         "type": "object"
       },
@@ -46012,6 +46018,7 @@
             "type": "string"
           },
           "has_secret": {
+            "description": "Whether a signing secret is stored. The secret itself is never\nreturned.",
             "type": "boolean"
           },
           "id": {
@@ -46033,6 +46040,7 @@
             "type": "string"
           },
           "status": {
+            "description": "`awaiting_secret` (created without a signing secret; every delivery\nis refused until one is set), `pending` (no event received yet),\n`active` or `disabled`.",
             "type": "string"
           },
           "webhook_path": {
@@ -91529,7 +91537,7 @@
         "properties": {
           "signing_secret": {
             "$ref": "#/components/schemas/SecretString",
-            "description": "New signing secret from the provider's dashboard. Encrypted at\nrest; never returned in any API response."
+            "description": "New signing secret from the provider's dashboard. Encrypted at\nrest; never returned in any API response. Surrounding whitespace is\nremoved; an empty value is rejected."
           }
         },
         "required": [
@@ -185974,6 +185982,7 @@
         "x-maturity": "experimental"
       },
       "post": {
+        "description": "Providers issue the signing secret only once an endpoint with that URL\nexists, so `signing_secret` may be left out and set afterwards with\n`update-secret`. Repeating a create without a secret while the integration\nis still waiting for one returns it (200) instead of failing.",
         "operationId": "revenue_create_integration",
         "parameters": [
           {
@@ -185997,6 +186006,16 @@
           "required": true
         },
         "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IntegrationResponse"
+                }
+              }
+            },
+            "description": "Already waiting for its signing secret; nothing changed"
+          },
           "201": {
             "content": {
               "application/json": {
@@ -186010,7 +186029,7 @@
             "description": "Validation error"
           },
           "409": {
-            "description": "Already connected"
+            "description": "Already connected, or a secret was sent while an integration is waiting for one: finish that one with `update-secret`"
           }
         },
         "security": [
@@ -186336,7 +186355,7 @@
             "bearer_auth": []
           }
         ],
-        "summary": "Replace the stored signing secret without rotating the webhook URL.\nUse this after rotating the secret in the provider's dashboard.",
+        "summary": "Set the signing secret without rotating the webhook URL: the first one of\nan integration created without it, or a replacement after rotating it in\nthe provider's dashboard.",
         "tags": [
           "Revenue"
         ],

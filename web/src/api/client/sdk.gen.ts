@@ -13565,6 +13565,11 @@ export const revenueListIntegrations = <ThrowOnError extends boolean = false>(op
 /**
  * Create a new revenue integration. Response contains the generated
  * webhook path that the user must paste into their provider's dashboard.
+ *
+ * Providers issue the signing secret only once an endpoint with that URL
+ * exists, so `signing_secret` may be left out and set afterwards with
+ * `update-secret`. Repeating a create without a secret while the integration
+ * is still waiting for one returns it (200) instead of failing.
  */
 export const revenueCreateIntegration = <ThrowOnError extends boolean = false>(options: Options<RevenueCreateIntegrationData, ThrowOnError>): RequestResult<RevenueCreateIntegrationResponses, RevenueCreateIntegrationErrors, ThrowOnError> => (options.client ?? client).post<RevenueCreateIntegrationResponses, RevenueCreateIntegrationErrors, ThrowOnError>({
     security: [{ scheme: 'bearer', type: 'http' }],
@@ -13636,8 +13641,9 @@ export const revenueRotateToken = <ThrowOnError extends boolean = false>(options
 });
 
 /**
- * Replace the stored signing secret without rotating the webhook URL.
- * Use this after rotating the secret in the provider's dashboard.
+ * Set the signing secret without rotating the webhook URL: the first one of
+ * an integration created without it, or a replacement after rotating it in
+ * the provider's dashboard.
  */
 export const revenueUpdateSecret = <ThrowOnError extends boolean = false>(options: Options<RevenueUpdateSecretData, ThrowOnError>): RequestResult<RevenueUpdateSecretResponses, RevenueUpdateSecretErrors, ThrowOnError> => (options.client ?? client).post<RevenueUpdateSecretResponses, RevenueUpdateSecretErrors, ThrowOnError>({
     security: [{ scheme: 'bearer', type: 'http' }],

@@ -15771,6 +15771,7 @@ dependencies = [
 name = "temps-revenue"
 version = "0.1.0-beta.67"
 dependencies = [
+ "async-trait",
  "axum",
  "base64 0.23.1",
  "bytes",
@@ -15791,6 +15792,7 @@ dependencies = [
  "temps-test-utils",
  "thiserror 2.0.21",
  "tokio",
+ "tower",
  "tracing",
  "utoipa",
 ]

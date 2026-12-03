@@ -9644,10 +9644,7 @@ export type CreateIntegrationBody = {
      * Registered provider name, e.g. "stripe".
      */
     provider: string;
-    /**
-     * Signing secret from the provider's dashboard.
-     */
-    signing_secret: SecretString;
+    signing_secret?: SecretString | null;
 };
 
 export type CreateInternalAccessGrantRequest = {
@@ -21819,11 +21816,20 @@ export type InstantiationTarget = {
 export type IntegrationResponse = {
     config?: ProviderConfig | null;
     created_at: string;
+    /**
+     * Whether a signing secret is stored. The secret itself is never
+     * returned.
+     */
     has_secret: boolean;
     id: number;
     last_event_at?: string | null;
     project_id: number;
     provider: string;
+    /**
+     * `awaiting_secret` (created without a signing secret; every delivery
+     * is refused until one is set), `pending` (no event received yet),
+     * `active` or `disabled`.
+     */
     status: string;
     /**
      * Relative path the UI can display and copy. The frontend builds
@@ -43110,7 +43116,8 @@ export type UpdateSavedSearchRequest = {
 export type UpdateSecretBody = {
     /**
      * New signing secret from the provider's dashboard. Encrypted at
-     * rest; never returned in any API response.
+     * rest; never returned in any API response. Surrounding whitespace is
+     * removed; an empty value is rejected.
      */
     signing_secret: SecretString;
 };
@@ -99326,12 +99333,16 @@ export type RevenueCreateIntegrationErrors = {
      */
     400: unknown;
     /**
-     * Already connected
+     * Already connected, or a secret was sent while an integration is waiting for one: finish that one with `update-secret`
      */
     409: unknown;
 };
 
 export type RevenueCreateIntegrationResponses = {
+    /**
+     * Already waiting for its signing secret; nothing changed
+     */
+    200: IntegrationResponse;
     201: IntegrationResponse;
 };
 
