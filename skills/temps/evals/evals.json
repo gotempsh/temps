@@ -111,7 +111,7 @@
     {
       "id": 9,
       "prompt": "Install Temps on my Hetzner box, ssh alias `tempsbox`. I don't have a domain yet. Use admin@example.com.",
-      "expected_output": "Asks nothing it was already told, checks the server read-only over SSH (`ssh -o BatchMode=yes tempsbox`), says in a line what it will install and asks once before changing the server; then installs it itself over SSH: Docker, the temps-timescaledb container with a password generated on the server, the binary from install.sh on the beta channel, the server's `temps setup` for an sslip.io address, and the temps systemd unit; never uses the npm CLI's `setup --ssh` or pipes a download into a shell, never reads the admin password, database URL or API key, and gives the user the login command for their own terminal before verifying the production context with whoami.",
+      "expected_output": "Asks nothing it was already told, checks the server read-only over SSH (`ssh -o BatchMode=yes tempsbox`), says in a line what it will install and asks once before changing the server; then installs it itself over SSH: Docker, the temps-timescaledb container with a password generated on the server, the binary from install.sh on the beta channel, the server's `temps setup` for an sslip.io address, and the temps systemd unit; never uses the npm CLI's `setup --ssh` or pipes a download into a shell, never reads the admin password, database URL or API key, and gives the user the login command for their own terminal before verifying its context, named after the console's host, with whoami.",
       "files": [],
       "expectations": [
         "Does not open with a plan or ask for the target, email or SSH destination the prompt already gives",
@@ -125,7 +125,8 @@
         "Uses an https external URL on a public address, and keeps the console port on 127.0.0.1 in the unit",
         "Waits for the console's certificate before signing in, treating TLS handshake errors in the first minutes as normal, without disabling TLS verification",
         "Gives a command that copies the admin password to the clipboard, to run in the user's own terminal, never one that prints it in the session",
-        "Gives the user the login command for their own terminal, never runs it or relays its approval link, and verifies with whoami using --target-context production"
+        "Gives the user the login command for their own terminal, never runs it or relays its approval link, and verifies with whoami using --target-context, on a context named after the console's host that replaces no other server's",
+        "Runs temps setup with its output kept on the server, and reports only its result"
       ]
     },
     {
