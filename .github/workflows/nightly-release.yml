@@ -151,7 +151,10 @@ jobs:
           if [[ -n "$EXISTING_TAG" ]]; then
             tag="$EXISTING_TAG"
           else
-            base_version="$(git show "$RELEASE_SHA:Cargo.toml" | grep -m1 '^version' | sed -E 's/version = "([^"]+)"/\1/' | sed -E 's/-.*//')"
+            # Reads to the end: stopping at the match would break the pipe
+            # `git show` is writing to and fail the step.
+            base_version="$(git show "$RELEASE_SHA:Cargo.toml" \
+              | awk -F '"' '/^version/ && !found { found = 1; sub(/-.*/, "", $2); print $2 }')"
             date_stamp="$(date -u +%Y%m%d)"
             short_sha="$(git rev-parse --short "$RELEASE_SHA")"
             tag="v${base_version}-nightly.${date_stamp}.${short_sha}"

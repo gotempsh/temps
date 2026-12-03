@@ -197,6 +197,29 @@ nightly_tag = nightly_steps.find { |step| step["name"] == "Create and push night
 abort "nightlies tag a commit other than the one that was checked" unless
   nightly_tag.dig("env", "RELEASE_SHA") == "${{ steps.check.outputs.sha }}" &&
   nightly_tag.fetch("run").include?('git tag -a "$TAG" -m "Nightly build $TAG" "$RELEASE_SHA"')
+# Run the step that names the tag against a manifest larger than a pipe holds:
+# a reader that stops at the first match kills `git show` and fails the step.
+nightly_name = nightly_steps.find { |step| step["id"] == "tag" }
+Dir.mktmpdir("nightly-tag-test-") do |directory|
+  output = File.join(directory, "outputs")
+  manifest = File.join(directory, "manifest")
+  File.write(manifest, "[workspace.package]\nversion = \"1.2.3-beta.4\"\n" + "# padding\n" * 100_000 + "version = \"9.9.9\"\n")
+  File.write(File.join(directory, "git"), <<~SH)
+    #!/bin/sh
+    case "$1 $2" in
+      "show abc123:Cargo.toml") exec cat "$MANIFEST" ;;
+      "rev-parse --short") echo abc ;;
+      *) echo "unexpected git $*" >&2; exit 2 ;;
+    esac
+  SH
+  File.chmod(0700, File.join(directory, "git"))
+  environment = {"PATH" => directory + File::PATH_SEPARATOR + ENV.fetch("PATH"), "GITHUB_OUTPUT" => output,
+    "MANIFEST" => manifest, "RELEASE_SHA" => "abc123", "EXISTING_TAG" => ""}
+  _, error, status = Open3.capture3(environment, "bash", "-euo", "pipefail", "-c", nightly_name.fetch("run"), chdir: directory)
+  abort "naming a nightly tag failed: #{error}" unless status.success?
+  tag = File.read(output)
+  abort "wrong nightly tag: #{tag}" unless tag.match?(/\Atag=v1\.2\.3-nightly\.\d{8}\.abc\n\z/)
+end
 abort "the server image can be pushed before the test gate passes" unless
   Array(release.dig("jobs", "build-and-push-docker", "needs")).include?("create-release")
 
