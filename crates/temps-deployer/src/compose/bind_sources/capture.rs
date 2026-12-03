@@ -41,6 +41,15 @@ impl CaptureBudget {
         Self::new(MAX_PREVIOUS_BYTES, MAX_PREVIOUS_ENTRIES)
     }
 
+    /// For the copy itself. The running stack may still have written a little
+    /// after it was measured for the last time.
+    pub fn for_previous_copy() -> Self {
+        Self::new(
+            MAX_PREVIOUS_BYTES + MAX_PREVIOUS_BYTES / 10,
+            MAX_PREVIOUS_ENTRIES + MAX_PREVIOUS_ENTRIES / 10,
+        )
+    }
+
     pub fn new(max_bytes: u64, max_entries: u64) -> Self {
         Self {
             bytes: 0,
@@ -87,6 +96,50 @@ pub(super) fn excluded_at_root(name: &str) -> bool {
     name == ".git" || is_temps_file(name)
 }
 
+/// Add up what [`copy_checkout_content`] would copy, refusing what it would.
+/// Returns the bytes.
+pub(super) fn measure_checkout_content(
+    checkout: &Path,
+    from: &Path,
+    label: &str,
+    budget: &mut CaptureBudget,
+) -> Result<u64, ComposeError> {
+    let before = budget.bytes();
+    measure_entry(checkout, from, budget).map_err(|error| capture_error(from, label, error))?;
+    Ok(budget.bytes() - before)
+}
+
+fn capture_error(from: &Path, label: &str, error: io::Error) -> ComposeError {
+    storage_error(
+        from,
+        format!(
+            "cannot copy {label} out of the deployment checkout: {error}. Temps copies what a \
+             stack mounts from its repository because the checkout is deleted after the \
+             deployment. Mount a smaller path, or use a named volume for data"
+        ),
+    )
+}
+
+fn measure_entry(checkout: &Path, from: &Path, budget: &mut CaptureBudget) -> io::Result<()> {
+    let metadata = fs::symlink_metadata(from)?;
+    if !metadata.is_dir() {
+        return budget.add(if metadata.is_file() {
+            metadata.len()
+        } else {
+            0
+        });
+    }
+    budget.add(0)?;
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let excluded = from == checkout && entry.file_name().to_str().is_some_and(excluded_at_root);
+        if !excluded {
+            measure_entry(checkout, &entry.path(), budget)?;
+        }
+    }
+    Ok(())
+}
+
 /// Copy one file or directory of the checkout, keeping permission bits.
 ///
 /// Links inside a directory are copied as links, never followed: what they
@@ -102,16 +155,7 @@ pub(super) fn copy_checkout_content(
     if let Some(parent) = to.parent() {
         fs::create_dir_all(parent).map_err(|error| storage_error(parent, error))?;
     }
-    copy_entry(checkout, from, to, budget).map_err(|error| {
-        storage_error(
-            from,
-            format!(
-                "cannot copy {label} out of the deployment checkout: {error}. Temps copies what a \
-                 stack mounts from its repository because the checkout is deleted after the \
-                 deployment. Mount a smaller path, or use a named volume for data"
-            ),
-        )
-    })
+    copy_entry(checkout, from, to, budget).map_err(|error| capture_error(from, label, error))
 }
 
 fn copy_entry(
@@ -162,8 +206,7 @@ fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
     fs::set_permissions(path, fs::Permissions::from_mode(mode & 0o777))
 }
 
-/// Refuse to start a copy the filesystem cannot hold, while the previous stack
-/// is still running.
+/// Refuse to start a copy the filesystem cannot hold.
 pub(super) fn require_free_space(path: &Path, bytes: u64) -> Result<(), ComposeError> {
     if bytes == 0 {
         return Ok(());
@@ -187,8 +230,7 @@ pub(super) fn require_free_space(path: &Path, bytes: u64) -> Result<(), ComposeE
         return Err(storage_error(
             path,
             format!(
-                "the volumes of this stack need {} MiB of disk space and {} MiB are free; the \
-                 running stack was left as it is",
+                "the volumes of this stack need {} MiB of disk space and {} MiB are free",
                 needed.div_ceil(1024 * 1024),
                 available / (1024 * 1024)
             ),

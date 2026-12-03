@@ -31,6 +31,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::super::ComposeError;
+use super::capture::CaptureBudget;
 use super::nofollow::{Dir, Entry, Kind};
 use super::previous::PreviousSource;
 use super::{storage_error, Disposition, Seed};
@@ -50,6 +51,24 @@ pub(super) struct Record {
     /// Files and links written. A source that is itself a file is keyed `""`.
     #[serde(default)]
     files: BTreeMap<String, Written>,
+    /// Content Temps was about to write when this was saved, by path. Left
+    /// over from a process that died while writing: such a file is Temps' own
+    /// too, although `files` does not say so.
+    #[serde(default)]
+    writing: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl Record {
+    /// Whether `content` at `path` is what Temps put there.
+    fn wrote(&self, path: &str, content: &str) -> bool {
+        self.files
+            .get(path)
+            .is_some_and(|written| written.content == content)
+            || self
+                .writing
+                .get(path)
+                .is_some_and(|contents| contents.contains(content))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -145,6 +164,16 @@ pub(super) fn lock(records: &Path) -> Result<Flock<fs::File>, ComposeError> {
     let file = open().map_err(|error| storage_error(&path, error))?;
     Flock::lock(file, FlockArg::LockExclusive)
         .map_err(|(_, error)| storage_error(&path, format!("cannot lock it: {error}")))
+}
+
+/// Whether nothing is stored yet.
+pub(super) fn is_unused(binds: &Path, name: &str) -> Result<bool, ComposeError> {
+    let path = binds.join(name);
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) => Ok(metadata.is_dir() && is_empty_dir(&path)?),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(storage_error(&path, error)),
+    }
 }
 
 /// Decide where one source lives. `in_checkout` is whether this deployment's
@@ -271,9 +300,7 @@ fn dir_holds_application_data(dir: &Dir, relative: &str, record: &Record) -> boo
 
 /// Whether an entry still is exactly what Temps last wrote.
 fn unchanged(dir: &Dir, name: &OsStr, relative: &str, entry: &Entry, record: &Record) -> bool {
-    record.files.get(relative).is_some_and(|written| {
-        stored_content(dir, name, entry).is_ok_and(|content| content == written.content)
-    })
+    stored_content(dir, name, entry).is_ok_and(|content| record.wrote(relative, &content))
 }
 
 fn join(relative: &str, name: &OsStr) -> Option<String> {
@@ -325,61 +352,158 @@ fn staged_content(path: &Path, metadata: &fs::Metadata) -> io::Result<Written> {
     Ok(Written { content, mode })
 }
 
-/// Put one source's repository content into its storage. Returns warnings for
-/// the deployment log.
+/// What the repository has for one source, by path relative to it.
+fn staged_files(
+    staged: &Path,
+    metadata: &fs::Metadata,
+    relative: &str,
+    files: &mut BTreeMap<String, Written>,
+) -> io::Result<()> {
+    if !metadata.is_dir() {
+        files.insert(relative.to_string(), staged_content(staged, metadata)?);
+        return Ok(());
+    }
+    for entry in fs::read_dir(staged)? {
+        let entry = entry?;
+        let Some(path) = join(relative, &entry.file_name()) else {
+            return Err(io::Error::other("a file name is not valid UTF-8"));
+        };
+        staged_files(&entry.path(), &entry.metadata()?, &path, files)?;
+    }
+    Ok(())
+}
+
+/// Put one source's repository content into its storage, after the files an
+/// earlier version left elsewhere. Returns warnings for the deployment log.
 pub(super) fn apply_seed(
     binds: &Path,
     records: &Path,
     staged_root: &Path,
     seed: &Seed,
+    budget: &mut CaptureBudget,
 ) -> Result<Vec<String>, ComposeError> {
     let storage = binds.join(&seed.storage);
-    let staged = staged_root.join(&seed.storage);
-    let staged_metadata =
-        fs::symlink_metadata(&staged).map_err(|error| storage_error(&staged, error))?;
+    let failed = |error: io::Error| {
+        storage_error(
+            &storage,
+            format!(
+                "failed to store the content of volume '{}': {error}",
+                seed.written
+            ),
+        )
+    };
     fs::create_dir_all(binds).map_err(|error| storage_error(binds, error))?;
     let parent = Dir::open(binds).map_err(|error| storage_error(binds, error))?;
     let name = OsString::from(&seed.storage);
+    let staged = staged_root.join(&seed.storage);
+    let staged_metadata = match fs::symlink_metadata(&staged) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            // The repository no longer has the path: only what the previous
+            // stack stored there is put in place, and no record claims it.
+            if is_unused(binds, &seed.storage)? {
+                adopt(&parent, &name, &staged, seed, binds, budget).map_err(failed)?;
+            }
+            fs::create_dir_all(&storage)
+                .or_else(|error| match fs::symlink_metadata(&storage) {
+                    Ok(_) => Ok(()),
+                    Err(_) => Err(error),
+                })
+                .map_err(failed)?;
+            clear_pending(records, &seed.storage)?;
+            return Ok(Vec::new());
+        }
+        Err(error) => return Err(storage_error(&staged, error)),
+    };
+    let mut files = BTreeMap::new();
+    staged_files(&staged, &staged_metadata, "", &mut files)
+        .map_err(|error| storage_error(&staged, error))?;
+
+    if seed.previous.is_some() && is_unused(binds, &seed.storage)? {
+        // What is adopted is the application's until the rule below finds
+        // otherwise.
+        write_record(records, &seed.storage, &Record::default())?;
+        adopt(&parent, &name, &staged, seed, binds, budget).map_err(failed)?;
+    }
     let existing = parent
         .entry(&name)
         .map_err(|error| storage_error(&storage, error))?;
-
     // Storage that is gone was removed by the operator (or never existed), so
-    // an old record says nothing about the new one. Recorded before anything
-    // is created, so an interrupted first write is recognized as ours.
+    // an old record says nothing about the new one.
     let mut record = match existing {
         Some(_) => read_record(records, &seed.storage)?.unwrap_or_default(),
         None => Record::default(),
     };
     record.source = seed.written.clone();
+    let interrupted = std::mem::take(&mut record.writing);
+    // Saved before anything is written, so a process that dies part way does
+    // not leave repository files looking like the application's.
+    record.writing = interrupted.clone();
+    for (path, written) in &files {
+        if record.files.get(path) != Some(written) {
+            record
+                .writing
+                .entry(path.clone())
+                .or_default()
+                .insert(written.content.clone());
+        }
+    }
     write_record(records, &seed.storage, &record)?;
 
     let mut merge = Merge {
         record,
+        interrupted,
+        files,
         kept: Vec::new(),
         denied: Vec::new(),
-        staged_is_root: seed.storage == super::ComposeExecutor::stable_bind_name("."),
-        binds: binds.to_path_buf(),
     };
     let result = if staged_metadata.is_dir() {
-        merge.source_dir(&parent, &name, existing, &staged, &staged_metadata, seed)
+        merge.source_dir(&parent, &name, existing, &staged, &staged_metadata)
     } else {
-        merge.source_file(&parent, &name, existing, &staged, &staged_metadata, seed)
+        merge.source_file(&parent, &name, existing, &staged)
     };
-    // Whatever was applied is recorded even when a later file failed, so a
-    // retry does not mistake it for application data.
+    if result.is_ok() {
+        merge.record.writing.clear();
+    }
     write_record(records, &seed.storage, &merge.record)?;
-    result.map_err(|error| {
-        storage_error(
-            &storage,
-            format!(
-                "failed to store the repository content of volume '{}': {error}",
-                seed.written
-            ),
-        )
-    })?;
+    result.map_err(failed)?;
     clear_pending(records, &seed.storage)?;
     Ok(merge.warnings(seed, &storage))
+}
+
+/// Create the storage with the previous stack's files in it. They are copied
+/// under another name first, so storage that exists is complete.
+fn adopt(
+    parent: &Dir,
+    name: &OsStr,
+    staged: &Path,
+    seed: &Seed,
+    binds: &Path,
+    budget: &mut CaptureBudget,
+) -> io::Result<()> {
+    let Some(previous) = &seed.previous else {
+        return Ok(());
+    };
+    if !previous.is_dir() {
+        // Only an empty directory is in the way; see `is_unused`.
+        if parent.entry(name)?.is_some() {
+            parent.remove_empty_dir(name)?;
+        }
+        return previous.copy_file_into(parent, name, staged, budget);
+    }
+    let mut partial = name.to_os_string();
+    partial.push(".incomplete");
+    // An interrupted copy. Nothing ever mounts it, and the original is where
+    // it was.
+    match fs::remove_dir_all(binds.join(&partial)) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        Ok(()) | Err(_) => {}
+    }
+    let dir = parent.create_dir(&partial, 0o755)?;
+    let is_root = seed.storage == super::ComposeExecutor::stable_bind_name(".");
+    previous.copy_dir_into(&dir, staged, is_root, budget)?;
+    // Replaces an empty directory, and nothing else.
+    parent.rename(&partial, name)
 }
 
 /// The first few of `paths`; `""` is the source itself.
@@ -398,12 +522,14 @@ fn list(paths: &[String], source: &str) -> String {
 
 struct Merge {
     record: Record,
+    /// Content an earlier process may have written before it died.
+    interrupted: BTreeMap<String, BTreeSet<String>>,
+    /// The repository's files, by path relative to the source.
+    files: BTreeMap<String, Written>,
     /// Files the repository changed but the application owns.
     kept: Vec<String>,
     /// Files and directories the application closed to Temps.
     denied: Vec<String>,
-    staged_is_root: bool,
-    binds: PathBuf,
 }
 
 impl Merge {
@@ -449,8 +575,6 @@ impl Merge {
         name: &OsStr,
         existing: Option<Entry>,
         staged: &Path,
-        staged_metadata: &fs::Metadata,
-        seed: &Seed,
     ) -> io::Result<()> {
         if existing.is_some_and(|entry| entry.kind == Kind::Directory) {
             // A directory holds this name because the path was not in the
@@ -462,12 +586,8 @@ impl Merge {
                 return Ok(());
             }
             parent.remove_empty_dir(name)?;
-        } else if existing.is_none() {
-            if let Some(previous) = &seed.previous {
-                previous.copy_file_into(parent, name)?;
-            }
         }
-        let result = self.leaf(parent, name, "", staged, staged_metadata);
+        let result = self.leaf(parent, name, "", staged);
         self.tolerate_denied("", result)
     }
 
@@ -478,7 +598,6 @@ impl Merge {
         existing: Option<Entry>,
         staged: &Path,
         staged_metadata: &fs::Metadata,
-        seed: &Seed,
     ) -> io::Result<()> {
         let mode = staged_metadata.permissions().mode() & 0o777;
         let dir = match existing {
@@ -490,37 +609,10 @@ impl Merge {
                 self.kept.push(String::new());
                 return Ok(());
             }
-            None => match &seed.previous {
-                Some(previous) => self.adopt_dir(parent, name, mode, staged, previous)?,
-                None => parent.create_dir(name, mode)?,
-            },
+            None => parent.create_dir(name, mode)?,
         };
         let result = self.dir(&dir, "", staged);
         self.tolerate_denied("", result)
-    }
-
-    /// Create the storage with the previous stack's files in it. They are
-    /// copied under another name first, so storage that exists is complete.
-    fn adopt_dir(
-        &self,
-        parent: &Dir,
-        name: &OsStr,
-        mode: u32,
-        staged: &Path,
-        previous: &PreviousSource,
-    ) -> io::Result<Dir> {
-        let mut partial = name.to_os_string();
-        partial.push(".incomplete");
-        // An interrupted copy. Nothing ever mounts it, and the original is
-        // where it was.
-        match fs::remove_dir_all(self.binds.join(&partial)) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-            Ok(()) | Err(_) => {}
-        }
-        let dir = parent.create_dir(&partial, mode)?;
-        previous.copy_dir_into(&dir, staged, self.staged_is_root)?;
-        parent.rename(&partial, name)?;
-        Ok(dir)
     }
 
     fn dir(&mut self, dir: &Dir, relative: &str, staged: &Path) -> io::Result<()> {
@@ -535,7 +627,7 @@ impl Merge {
             let staged = staged.join(&name);
             let metadata = fs::symlink_metadata(&staged)?;
             if !metadata.is_dir() {
-                let result = self.leaf(dir, &name, &path, &staged, &metadata);
+                let result = self.leaf(dir, &name, &path, &staged);
                 self.tolerate_denied(&path, result)?;
                 continue;
             }
@@ -561,24 +653,29 @@ impl Merge {
     }
 
     /// Apply the rule in the module documentation to one file or link.
-    fn leaf(
-        &mut self,
-        dir: &Dir,
-        name: &OsStr,
-        relative: &str,
-        staged: &Path,
-        staged_metadata: &fs::Metadata,
-    ) -> io::Result<()> {
-        let new = staged_content(staged, staged_metadata)?;
+    fn leaf(&mut self, dir: &Dir, name: &OsStr, relative: &str, staged: &Path) -> io::Result<()> {
+        let Some(new) = self.files.get(relative).cloned() else {
+            return Err(io::Error::other(
+                "the staged copy changed while it was read",
+            ));
+        };
         let recorded = self.record.files.get(relative).cloned();
-        if recorded.as_ref() == Some(&new) {
+        let interrupted = self.interrupted.contains_key(relative);
+        if recorded.as_ref() == Some(&new) && !interrupted {
             // The repository has nothing new to say about it.
             return Ok(());
         }
         let Some(entry) = dir.entry(name)? else {
             match recorded {
                 // The application deleted it.
-                Some(_) => self.kept.push(relative.to_string()),
+                Some(recorded) => {
+                    if recorded != new {
+                        self.kept.push(relative.to_string());
+                    }
+                }
+                // A journal without its database is the application's to sort
+                // out; a database from the repository would not match it.
+                None if dir.has_journal(name)? => self.kept.push(relative.to_string()),
                 None => {
                     write_leaf(dir, name, staged, &new, None)?;
                     self.record.files.insert(relative.to_string(), new);
@@ -606,10 +703,16 @@ impl Merge {
             self.record.files.insert(relative.to_string(), new);
             return Ok(());
         }
-        let untouched = recorded
-            .as_ref()
-            .is_some_and(|recorded| current.as_deref() == Some(recorded.content.as_str()));
-        if untouched && !has_journal(dir, name)? {
+        let untouched = current.as_deref().is_some_and(|current| {
+            recorded
+                .as_ref()
+                .is_some_and(|recorded| recorded.content == current)
+                || self
+                    .interrupted
+                    .get(relative)
+                    .is_some_and(|contents| contents.contains(current))
+        });
+        if untouched && !dir.has_journal(name)? {
             write_leaf(dir, name, staged, &new, Some(&entry))?;
             self.record.files.insert(relative.to_string(), new);
             return Ok(());
@@ -627,22 +730,6 @@ impl Merge {
         }
         Ok(())
     }
-}
-
-/// Whether a database may hold changes to this file in a journal next to it.
-/// Replacing the file under its journal would corrupt it.
-fn has_journal(dir: &Dir, name: &OsStr) -> io::Result<bool> {
-    for suffix in ["-wal", "-journal"] {
-        let mut journal = name.to_os_string();
-        journal.push(suffix);
-        if dir
-            .entry(&journal)?
-            .is_some_and(|entry| entry.size > 0 || entry.kind != Kind::File)
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 /// Write a file or link under a temporary name and move it into place, so a

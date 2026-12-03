@@ -271,6 +271,8 @@ impl ComposeExecutor {
         self.write_security_override(&effective_dir, request, &image_owned_init_services)
             .await?;
 
+        self.recheck_bind_seeds(&project_name, generation).await?;
+
         Ok(PreparedComposeDeploy {
             effective_dir,
             project_name,

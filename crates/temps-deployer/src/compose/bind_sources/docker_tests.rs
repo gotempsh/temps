@@ -525,17 +525,25 @@ async fn data_in_a_previous_checkout_is_carried_over() {
     let old = scratch
         .path()
         .join("deployment-scratch/deployment-1/repository");
-    let compose = service("    volumes:\n      - ./data:/data\n      - ./app.db:/app.db\n");
+    let compose = |uploads: &str, left: &str| {
+        service(&format!(
+            "    volumes:\n      - ./data:/data\n      - ./app.db:/app.db\n      - ./uploads:/uploads{uploads}\n      - ./left:{left}\n      - ./config:/config:ro\n"
+        ))
+    };
+    let before = compose("", "/left");
     write_files(
         &old,
         &[
-            ("docker-compose.yml", &compose),
+            ("docker-compose.yml", &before),
             ("data/seed", "v1"),
             ("app.db", "v1"),
+            ("uploads/.gitkeep", ""),
+            ("left/.gitkeep", ""),
+            ("config/f", "v1"),
         ],
     );
     // As a checkout: written before the container is created.
-    for file in ["data/seed", "app.db"] {
+    for file in ["data/seed", "app.db", "uploads/.gitkeep", "left/.gitkeep"] {
         std::fs::File::options()
             .write(true)
             .open(old.join(file))
@@ -544,29 +552,48 @@ async fn data_in_a_previous_checkout_is_carried_over() {
             .unwrap();
     }
     stack.start_from_checkout(&old);
-    stack.exec("app", "echo rows > /data/database; echo app > /app.db");
+    stack.exec(
+        "app",
+        "echo rows > /data/database; echo app > /app.db; echo file > /uploads/f; echo left > /left/f",
+    );
 
+    // The same commit makes one volume read-only, and moves another that is no
+    // longer in the repository.
     let warnings = stack
-        .deploy(&compose, &[("data/seed", "v2"), ("app.db", "v2")])
+        .deploy(
+            &compose(":ro", "/moved"),
+            &[
+                ("data/seed", "v2"),
+                ("app.db", "v2"),
+                ("uploads/.gitkeep", ""),
+                ("config/f", "v2"),
+            ],
+        )
         .await;
 
     for _ in 0..2 {
         assert_eq!(
-            stack.exec("app", "cat /data/database /app.db /data/seed"),
-            "rows\napp\nv2"
+            stack.exec(
+                "app",
+                "cat /data/database /app.db /data/seed; echo; cat /uploads/f /moved/f /config/f"
+            ),
+            "rows\napp\nv2\nfile\nleft\nv2"
         );
         stack.restart("app").unwrap();
     }
-    assert!(
-        warnings
-            .iter()
-            .any(|warning| warning.contains("'./data'") && warning.contains("original")),
-        "{warnings:?}"
-    );
+    for volume in ["'./data'", "'./uploads'", "'./left'"] {
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains(volume) && warning.contains("original")),
+            "{warnings:?}"
+        );
+    }
     // The original is untouched.
     let read = |path: &str| std::fs::read_to_string(old.join(path)).unwrap();
     assert_eq!(read("data/database"), "rows\n");
     assert_eq!(read("app.db"), "app\n");
+    assert_eq!(read("left/f"), "left\n");
 }
 
 /// The first deployment after an upgrade, when the previous checkout is gone.

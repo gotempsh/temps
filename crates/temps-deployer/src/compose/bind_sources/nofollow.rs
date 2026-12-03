@@ -176,6 +176,22 @@ impl Dir {
         Ok(())
     }
 
+    /// Whether a database may hold changes to this file in a journal next to
+    /// it. One without the other is corrupt or out of date.
+    pub fn has_journal(&self, name: &OsStr) -> io::Result<bool> {
+        for suffix in ["-wal", "-journal"] {
+            let mut journal = name.to_os_string();
+            journal.push(suffix);
+            if self
+                .entry(&journal)?
+                .is_some_and(|entry| entry.size > 0 || entry.kind != Kind::File)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Names in this directory, sorted.
     pub fn names(&self) -> io::Result<Vec<OsString>> {
         let mut dir = NixDir::openat(

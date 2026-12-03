@@ -3,11 +3,14 @@
 
 //! Tests for [`super`] that need no Docker daemon.
 
-use super::capture::{copy_checkout_content, require_free_space, CaptureBudget};
+use super::capture::{
+    copy_checkout_content, measure_checkout_content, require_free_space, CaptureBudget,
+};
 use super::previous::is_checkout_path;
 use super::storage::{apply_seed, disposition, read_pending, write_pending};
 use super::*;
 use crate::compose::test_support::{disabled_executor, executor_with_checks_disabled};
+use sha2::Digest;
 use std::collections::HashMap;
 use std::fs;
 use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
@@ -670,6 +673,19 @@ fn copies_are_bounded() {
         assert!(error.contains(expected), "{error}");
         assert!(error.contains("./data"), "{error}");
     }
+    let mut budget = CaptureBudget::new(1000, 100);
+    let data = checkout.path().join("data");
+    assert_eq!(
+        measure_checkout_content(checkout.path(), &data, "label", &mut budget).unwrap(),
+        20
+    );
+    assert!(measure_checkout_content(
+        checkout.path(),
+        &data,
+        "label",
+        &mut CaptureBudget::new(15, 100)
+    )
+    .is_err());
     assert!(require_free_space(to.path(), 1).is_ok());
     let error = require_free_space(&to.path().join("absent/dir"), u64::MAX / 2)
         .unwrap_err()
@@ -773,6 +789,7 @@ fn data_left_in_a_previous_checkout_is_copied_and_never_removed() {
         &records,
         staged.path(),
         &seed_from(&old.path().join("data"), 2_000),
+        &mut CaptureBudget::for_previous_copy(),
     )
     .unwrap();
 
@@ -855,7 +872,14 @@ fn an_interrupted_first_write_is_completed() {
     fs::write(records.join("data-0123.json"), "{}").unwrap();
     fs::write(binds.join("data-0123/a"), "v1").unwrap();
 
-    let warnings = apply_seed(&binds, &records, staged.path(), &seed).unwrap();
+    let warnings = apply_seed(
+        &binds,
+        &records,
+        staged.path(),
+        &seed,
+        &mut CaptureBudget::for_previous_copy(),
+    )
+    .unwrap();
 
     assert!(warnings.is_empty(), "{warnings:?}");
     assert_eq!(read(binds.join("data-0123/b")), "v1");
@@ -896,4 +920,223 @@ async fn an_interrupted_copy_of_previous_data_starts_over() {
         .await;
     assert!(!data.join("b").exists());
     assert_eq!(read(old.path().join("data/b")), "app");
+}
+
+/// SQLite keeps recent writes in the journal, so the database file itself can
+/// look unchanged since the container started.
+#[tokio::test]
+async fn a_previous_database_is_copied_together_with_its_journal() {
+    let host = Host::new();
+    let old = Host::checkout(&[("data/app.db", "old"), ("data/app.db-wal", "pending")]);
+    set_modified(old.path().join("data/app.db"), 1_000);
+    let name = ComposeExecutor::stable_bind_name("data");
+    let records = host.executor.bind_records_dir(PROJECT);
+    let seed = seed_from(&old.path().join("data"), 2_000);
+    write_pending(&records, &name, &seed.previous.unwrap()).unwrap();
+
+    let (model, _) = host
+        .deploy(
+            &volumes(&["./data:/data"]),
+            &[("data/app.db", "repository")],
+        )
+        .await;
+
+    let data = source(&model, 0);
+    assert_eq!(read(data.join("app.db")), "old");
+    assert_eq!(read(data.join("app.db-wal")), "pending");
+}
+
+#[tokio::test]
+async fn previous_data_of_a_path_that_left_the_repository_is_copied() {
+    let host = Host::new();
+    let old = Host::checkout(&[("data/database", "rows"), ("app.db", "rows")]);
+    let records = host.executor.bind_records_dir(PROJECT);
+    for source in ["data", "app.db"] {
+        // Nothing here is newer than the container.
+        let seed = seed_from(&old.path().join(source), i64::MAX);
+        let name = ComposeExecutor::stable_bind_name(source);
+        write_pending(&records, &name, &seed.previous.unwrap()).unwrap();
+    }
+    let compose = volumes(&["./data:/data", "./app.db:/app.db"]);
+
+    for _ in 0..2 {
+        let (model, _) = host.deploy(&compose, &[("README", "x")]).await;
+        assert_eq!(read(source(&model, 0).join("database")), "rows");
+        assert_eq!(read(source(&model, 1)), "rows");
+    }
+    assert_eq!(read(old.path().join("data/database")), "rows");
+
+    // Like any storage from before the path was in the repository.
+    let (model, warnings) = host.deploy(&compose, &[("data/database", "v1")]).await;
+    assert_eq!(read(source(&model, 0).join("database")), "rows");
+    assert!(warnings[0].contains("./data"), "{warnings:?}");
+}
+
+/// Files are replaced before the record says so. A process that dies in
+/// between must not turn repository files into the application's.
+#[tokio::test]
+async fn files_follow_the_repository_after_an_interrupted_update() {
+    for (next, expected) in [("v3", "v3"), ("v2", "v2"), ("v1", "v1")] {
+        let host = Host::new();
+        let compose = volumes(&["./data:/data"]);
+        let (model, _) = host.deploy(&compose, &[("data/a", "v1")]).await;
+        let file = source(&model, 0).join("a");
+        interrupt_record(&host, "v2");
+        fs::write(&file, "v2").unwrap();
+
+        let (_, warnings) = host.deploy(&compose, &[("data/a", next)]).await;
+
+        assert_eq!(read(file.clone()), expected);
+        assert_eq!(warnings, Vec::<String>::new());
+        // What the application changes afterwards is its own again.
+        fs::write(&file, "app").unwrap();
+        host.deploy(&compose, &[("data/a", "v4")]).await;
+        assert_eq!(read(file), "app");
+    }
+}
+
+/// Put the record back to what it is on disk while `version` is being written.
+fn interrupt_record(host: &Host, version: &str) {
+    let name = ComposeExecutor::stable_bind_name("data");
+    let path = host
+        .executor
+        .bind_records_dir(PROJECT)
+        .join(format!("{name}.json"));
+    let mut record: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(record["writing"], serde_json::json!({}));
+    let digest: String = sha2::Sha256::digest(version.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    record["writing"] = serde_json::json!({ "a": [format!("file:{digest}")] });
+    fs::write(&path, record.to_string()).unwrap();
+}
+
+/// The record that makes that possible is saved before any file is written.
+#[test]
+fn an_update_is_recorded_before_it_is_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let staged = Host::checkout(&[("data-0123/a", "v1")]);
+    let binds = dir.path().join("binds");
+    let records = dir.path().join("records");
+    let seed = Seed {
+        written: "./data".to_string(),
+        storage: "data-0123".to_string(),
+        previous: None,
+    };
+    fs::create_dir_all(&binds).unwrap();
+    fs::set_permissions(&binds, fs::Permissions::from_mode(0o500)).unwrap();
+    let result = apply_seed(
+        &binds,
+        &records,
+        staged.path(),
+        &seed,
+        &mut CaptureBudget::for_previous_copy(),
+    );
+    fs::set_permissions(&binds, fs::Permissions::from_mode(0o700)).unwrap();
+    if nix::unistd::Uid::effective().is_root() {
+        return;
+    }
+    assert!(result.is_err());
+    let record: serde_json::Value =
+        serde_json::from_slice(&fs::read(records.join("data-0123.json")).unwrap()).unwrap();
+    assert_eq!(record["files"], serde_json::json!({}));
+    assert_eq!(record["writing"]["a"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn a_previous_copy_that_grew_too_large_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = Host::checkout(&[("data/a", "0123456789"), ("data/b", "0123456789")]);
+    let staged = Host::checkout(&[("data-0123/c", "v1")]);
+    let binds = dir.path().join("binds");
+
+    let error = apply_seed(
+        &binds,
+        &dir.path().join("records"),
+        staged.path(),
+        &seed_from(&old.path().join("data"), 0),
+        &mut CaptureBudget::new(15, 100),
+    )
+    .unwrap_err()
+    .to_string();
+
+    assert!(error.contains("MiB"), "{error}");
+    assert!(!binds.join("data-0123").exists());
+    assert_eq!(read(old.path().join("data/b")), "0123456789");
+}
+
+/// Space is measured before anything is copied, so a deployment that does not
+/// fit leaves no partial copy behind.
+#[tokio::test]
+async fn too_much_content_is_refused_before_anything_is_copied() {
+    let host = Host::new();
+    for mount in ["./data:/data", "./data:/data:ro"] {
+        let checkout = Host::checkout(&[("data/a", "v1")]);
+        let large = fs::File::create(checkout.path().join("data/large")).unwrap();
+        large.set_len(2 * 1024 * 1024 * 1024).unwrap();
+        let error = host
+            .prepare(&volumes(&[mount]), checkout.path())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("1024 MiB"), "{error}");
+        assert_eq!(
+            fs::read_dir(host.executor.compose_files_dir(PROJECT))
+                .unwrap()
+                .count(),
+            0
+        );
+        assert!(!host.binds().exists());
+    }
+}
+
+/// The application keeps writing while images are built and pulled.
+#[tokio::test]
+async fn the_limits_are_checked_again_before_the_previous_stack_stops() {
+    let host = Host::new();
+    let old = Host::checkout(&[("data/a", "app")]);
+    let name = ComposeExecutor::stable_bind_name("data");
+    let seed = seed_from(&old.path().join("data"), 0);
+    let records = host.executor.bind_records_dir(PROJECT);
+    write_pending(&records, &name, &seed.previous.unwrap()).unwrap();
+    let compose = volumes(&["./data:/data"]);
+    let checkout = Host::checkout(&[("data/b", "12345678")]);
+    let (_, _, generation) = host.prepare(&compose, checkout.path()).await.unwrap();
+    let recheck = || host.executor.recheck_bind_seeds(PROJECT, &generation);
+    recheck().await.unwrap();
+
+    let grown = fs::File::create(old.path().join("data/grown")).unwrap();
+    // Sparse: past every limit without using the space.
+    grown.set_len(12 * 1024 * 1024 * 1024).unwrap();
+
+    let error = recheck().await.unwrap_err().to_string();
+    assert!(error.contains("MiB"), "{error}");
+    // Nor is it copied when the application grew it after that.
+    let error = host
+        .executor
+        .apply_bind_seeds(PROJECT, &generation)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("MiB"), "{error}");
+    assert!(!host.binds().join(&name).exists());
+
+    // What the retry needs is still there.
+    fs::remove_file(old.path().join("data/grown")).unwrap();
+    assert!(read_pending(&records, &name).unwrap().is_some());
+    assert_eq!(
+        measure_seeds(
+            &host.binds(),
+            &host
+                .executor
+                .file_generation_dir(PROJECT, &generation)
+                .join("seeds"),
+            &[seed_from(&old.path().join("data"), 0)],
+            &mut CaptureBudget::for_previous_stack(),
+        )
+        .unwrap(),
+        // "app" and the staged "12345678".
+        11
+    );
 }

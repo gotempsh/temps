@@ -32,8 +32,12 @@ pub(super) const CONTAINER_LIST_TIMEOUT: Duration = Duration::from_secs(30);
 /// A bind mount of the running stack whose source is in a checkout.
 #[derive(Debug, Clone)]
 pub(super) struct PreviousMount {
-    pub service: String,
-    pub target: String,
+    service: String,
+    target: String,
+    /// The source as written in the Compose file it came from, when the
+    /// container says where that was.
+    relative: Option<String>,
+    writable: bool,
     source: PreviousSource,
 }
 
@@ -46,6 +50,21 @@ pub(super) struct PreviousSource {
 }
 
 impl PreviousMount {
+    /// Whether this is the volume now read from `key`, mounted by `services`
+    /// as `(service, target)`. The same source is the same volume wherever it
+    /// is mounted.
+    pub fn is_volume(&self, key: &str, services: &[(&str, &str)]) -> bool {
+        match &self.relative {
+            Some(relative) => relative == key,
+            None => services.contains(&(self.service.as_str(), self.target.as_str())),
+        }
+    }
+
+    /// Whether its container wrote files that are not repository content.
+    pub fn holds_application_data(&self, repository: &Path, is_root: bool) -> bool {
+        self.writable && self.source.holds_application_data(repository, is_root)
+    }
+
     /// Set when the source is gone, so whatever was in it is too.
     pub fn lost_warning(&self) -> Option<String> {
         (!self.source.path.exists()).then(|| {
@@ -129,6 +148,11 @@ impl ComposeExecutor {
             let Some(service) = service else {
                 continue;
             };
+            let working_dir = container
+                .labels
+                .as_ref()
+                .and_then(|labels| labels.get("com.docker.compose.project.working_dir"))
+                .map(|dir| host_path(dir));
             for mount in container.mounts.unwrap_or_default() {
                 let bind = mount.typ.as_deref() == Some("bind");
                 let (Some(source), Some(target), true) = (mount.source, mount.destination, bind)
@@ -137,9 +161,18 @@ impl ComposeExecutor {
                 };
                 let path = host_path(&source);
                 if is_checkout_path(&path) {
+                    let relative = working_dir
+                        .as_ref()
+                        .and_then(|dir| path.strip_prefix(dir).ok())
+                        .map(|relative| {
+                            ComposeExecutor::lexically_normalize(&relative.to_string_lossy())
+                        });
                     mounts.push(PreviousMount {
                         service: service.clone(),
                         target: super::normalize_target(&target),
+                        relative,
+                        // Unknown counts as writable.
+                        writable: mount.rw != Some(false),
                         source: PreviousSource {
                             path,
                             created: container.created.unwrap_or_default(),
@@ -148,6 +181,9 @@ impl ComposeExecutor {
                 }
             }
         }
+        // Containers of several deployments may be left; the newest is what
+        // the application wrote last.
+        mounts.sort_by_key(|mount| std::cmp::Reverse(mount.source.created));
         Ok(mounts)
     }
 
@@ -279,20 +315,80 @@ impl PreviousSource {
                 format!(
                     "volume '{written}' of the running stack is stored there, in the checkout of \
                      an earlier deployment, and Temps cannot copy it to its permanent place: \
-                     {error}. The running stack was left as it is. Copy that directory to {} and \
-                     deploy again",
+                     {error}. Copy that directory to {} and deploy again",
                     storage.display()
                 ),
             )
         })
     }
 
+    /// Whether the source is a directory.
+    pub fn is_dir(&self) -> bool {
+        fs::symlink_metadata(&self.path).is_ok_and(|metadata| metadata.is_dir())
+    }
+
+    fn holds_application_data(&self, repository: &Path, is_root: bool) -> bool {
+        let check = || -> io::Result<bool> {
+            let (parent, name) = self.open_parent()?;
+            match parent.entry(name)? {
+                Some(entry) if entry.kind == Kind::Directory => {
+                    self.dir_holds_application_data(&parent.open_dir(name)?, repository, is_root)
+                }
+                Some(entry) => Ok(entry.kind == Kind::File && self.written_since(&entry)),
+                None => Ok(false),
+            }
+        };
+        // What cannot be read counts as application data.
+        check().unwrap_or(true)
+    }
+
+    fn dir_holds_application_data(
+        &self,
+        dir: &Dir,
+        repository: &Path,
+        is_root: bool,
+    ) -> io::Result<bool> {
+        for name in dir.names()? {
+            if is_root && name.to_str().is_some_and(excluded_at_root) {
+                continue;
+            }
+            let Some(entry) = dir.entry(&name)? else {
+                continue;
+            };
+            let repository = repository.join(&name);
+            let found = match entry.kind {
+                Kind::Directory => {
+                    self.dir_holds_application_data(&dir.open_dir(&name)?, &repository, false)?
+                }
+                Kind::File => {
+                    fs::symlink_metadata(&repository).is_err() || self.written_since(&entry)
+                }
+                Kind::Link => fs::symlink_metadata(&repository).is_err(),
+                Kind::Other => false,
+            };
+            if found {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Copy the previous file into `parent` as `name`. It wins over the
     /// repository's when the application wrote it.
-    pub fn copy_file_into(&self, parent: &Dir, name: &OsStr) -> io::Result<()> {
+    pub fn copy_file_into(
+        &self,
+        parent: &Dir,
+        name: &OsStr,
+        staged: &Path,
+        budget: &mut CaptureBudget,
+    ) -> io::Result<()> {
         let (source, source_name) = self.open_parent()?;
         match source.entry(source_name)? {
-            Some(entry) if entry.kind == Kind::File && self.written_since(&entry) => {
+            Some(entry)
+                if entry.kind == Kind::File
+                    && (fs::symlink_metadata(staged).is_err() || self.written_since(&entry)) =>
+            {
+                budget.add(entry.size)?;
                 copy_file(&source, source_name, &entry, parent, name)
             }
             Some(_) | None => Ok(()),
@@ -301,20 +397,33 @@ impl PreviousSource {
 
     /// Copy the previous directory into `target`: every file the repository
     /// does not have, and its own version of those the application wrote.
-    pub fn copy_dir_into(&self, target: &Dir, staged: &Path, is_root: bool) -> io::Result<()> {
+    pub fn copy_dir_into(
+        &self,
+        target: &Dir,
+        staged: &Path,
+        is_root: bool,
+        budget: &mut CaptureBudget,
+    ) -> io::Result<()> {
         let (parent, name) = self.open_parent()?;
         match parent.entry(name)? {
             Some(entry) if entry.kind == Kind::Directory => {
                 let source = parent.open_dir(name)?;
                 target.set_owner(entry.uid, entry.gid);
                 target.set_mode(entry.mode | 0o700)?;
-                self.copy_dir(&source, target, staged, is_root)
+                self.copy_dir(&source, target, staged, is_root, budget)
             }
             Some(_) | None => Ok(()),
         }
     }
 
-    fn copy_dir(&self, source: &Dir, target: &Dir, staged: &Path, is_root: bool) -> io::Result<()> {
+    fn copy_dir(
+        &self,
+        source: &Dir,
+        target: &Dir,
+        staged: &Path,
+        is_root: bool,
+        budget: &mut CaptureBudget,
+    ) -> io::Result<()> {
         for name in source.names()? {
             if is_root && name.to_str().is_some_and(excluded_at_root) {
                 continue;
@@ -326,14 +435,22 @@ impl PreviousSource {
             let in_repository = fs::symlink_metadata(&staged).ok();
             match entry.kind {
                 Kind::Directory => {
+                    budget.add(0)?;
                     let child = target.create_dir(&name, entry.mode | 0o700)?;
                     child.set_owner(entry.uid, entry.gid);
-                    self.copy_dir(&source.open_dir(&name)?, &child, &staged, false)?;
+                    self.copy_dir(&source.open_dir(&name)?, &child, &staged, false, budget)?;
                 }
-                Kind::File if in_repository.is_none() || self.written_since(&entry) => {
+                // A database whose changes are in its journal goes with it.
+                Kind::File
+                    if in_repository.is_none()
+                        || self.written_since(&entry)
+                        || source.has_journal(&name)? =>
+                {
+                    budget.add(entry.size)?;
                     copy_file(source, &name, &entry, target, &name)?;
                 }
                 Kind::Link if in_repository.is_none() => {
+                    budget.add(0)?;
                     target.create_link(&source.read_link(&name)?, &name)?;
                 }
                 // The repository's version replaces an unchanged file, and

@@ -259,56 +259,75 @@ impl ComposeExecutor {
         let previous = self.previous_checkout_mounts(&request.project_name).await?;
         let mut plan = SeedPlan::default();
         let mut captures: Vec<(PathBuf, PathBuf, String)> = Vec::new();
-        for (source, name, disposition) in &placed {
-            let Some(in_checkout) = source.in_checkout.clone() else {
-                continue;
-            };
-            let mounts: Vec<&PreviousMount> = previous
+        for ((key, source), (_, name, disposition)) in sources.iter().zip(placed.iter_mut()) {
+            let services: Vec<(&str, &str)> = source
+                .uses
                 .iter()
-                .filter(|mount| {
-                    source.uses.iter().any(|usage| {
-                        matches!(&usage.reference, Reference::Volume { service, .. }
-                            if *service == mount.service)
-                            && usage.target.as_deref() == Some(mount.target.as_str())
-                    })
+                .filter_map(|usage| match &usage.reference {
+                    Reference::Volume { service, .. } => {
+                        Some((service.as_str(), usage.target.as_deref()?))
+                    }
+                    Reference::File { .. } | Reference::Device { .. } => None,
                 })
                 .collect();
-            match disposition {
-                Disposition::Generation => {
+            let mounts: Vec<&PreviousMount> = previous
+                .iter()
+                .filter(|mount| mount.is_volume(key, &services))
+                .collect();
+            if let (Disposition::Generation, Some(repository)) = (*disposition, &source.in_checkout)
+            {
+                if mounts
+                    .iter()
+                    .any(|mount| mount.holds_application_data(repository, key == "."))
+                {
+                    // Mounted read-only from now on, but it holds data that
+                    // exists nowhere else.
+                    *disposition = Disposition::Seeded;
+                    warnings.push(format!(
+                        "{} is now mounted read-only, but the running stack wrote data to it, so \
+                         that data stays mounted",
+                        source.describe()
+                    ));
+                }
+            }
+            match (*disposition, &source.in_checkout) {
+                (Disposition::Generation, Some(in_checkout)) => {
                     captures.push((
-                        in_checkout,
-                        generation_dir.join("files").join(name),
+                        in_checkout.clone(),
+                        generation_dir.join("files").join(&*name),
                         source.describe(),
                     ));
                     warnings.extend(mounts.iter().filter_map(|mount| mount.lost_warning()));
+                    continue;
                 }
-                Disposition::Seeded => {
-                    captures.push((
-                        in_checkout,
-                        generation_dir.join("seeds").join(name),
-                        source.describe(),
-                    ));
-                    let fresh = !binds.join(name).exists();
-                    let adopted = if fresh {
-                        warnings.extend(mounts.iter().filter_map(|mount| mount.lost_warning()));
-                        match mounts.iter().find_map(|mount| mount.still_on_disk()) {
-                            Some(previous) => Some(previous.clone()),
-                            // An earlier attempt stopped the containers but
-                            // did not finish copying their files.
-                            None => storage::read_pending(&records, name)?
-                                .filter(PreviousSource::is_on_disk),
-                        }
-                    } else {
-                        storage::clear_pending(&records, name)?;
-                        None
-                    };
-                    plan.seeds.push(Seed {
-                        written: source.written.clone(),
-                        storage: name.clone(),
-                        previous: adopted,
-                    });
+                (Disposition::Seeded, Some(in_checkout)) => captures.push((
+                    in_checkout.clone(),
+                    generation_dir.join("seeds").join(&*name),
+                    source.describe(),
+                )),
+                (Disposition::Generation | Disposition::Seeded, None)
+                | (Disposition::Persistent, _) => {}
+            }
+            let adopted = if storage::is_unused(&binds, name)? {
+                warnings.extend(mounts.iter().filter_map(|mount| mount.lost_warning()));
+                match mounts.iter().find_map(|mount| mount.still_on_disk()) {
+                    Some(previous) => Some(previous.clone()),
+                    // An earlier attempt stopped the containers but did not
+                    // finish copying their files.
+                    None => {
+                        storage::read_pending(&records, name)?.filter(PreviousSource::is_on_disk)
+                    }
                 }
-                Disposition::Persistent => {}
+            } else {
+                storage::clear_pending(&records, name)?;
+                None
+            };
+            if *disposition == Disposition::Seeded || adopted.is_some() {
+                plan.seeds.push(Seed {
+                    written: source.written.clone(),
+                    storage: name.clone(),
+                    previous: adopted,
+                });
             }
         }
 
@@ -318,24 +337,29 @@ impl ComposeExecutor {
         let space_for = binds.clone();
         let capture_root = canonical_root.clone();
         let staged = blocking(&generation_dir, move || {
+            // Everything is measured before anything is copied, while the
+            // previous stack still runs and could run out of space with it.
+            let mut budget = CaptureBudget::for_checkout();
+            let mut needed: u64 = 0;
+            for (from, to, label) in &captures {
+                let bytes =
+                    capture::measure_checkout_content(&capture_root, from, label, &mut budget)?;
+                // Staged content is copied once more, into its storage.
+                let copies = if to.components().any(|part| part.as_os_str() == "seeds") {
+                    2
+                } else {
+                    1
+                };
+                needed = needed.saturating_add(bytes.saturating_mul(copies));
+            }
+            let adopted =
+                measure_previous(&space_for, &seeds, &mut CaptureBudget::for_previous_stack())?;
+            capture::require_free_space(&space_for, needed.saturating_add(adopted))?;
             let mut budget = CaptureBudget::for_checkout();
             for (from, to, label) in &captures {
                 capture::copy_checkout_content(&capture_root, from, to, label, &mut budget)?;
             }
-            // The previous stack's files are copied while it is stopped, so a
-            // copy that cannot work has to be refused before it is.
-            let mut adopted = CaptureBudget::for_previous_stack();
-            for seed in &seeds {
-                if let Some(previous) = &seed.previous {
-                    previous.check_readable(
-                        &seed.written,
-                        &space_for.join(&seed.storage),
-                        &mut adopted,
-                    )?;
-                }
-            }
-            capture::require_free_space(&space_for, budget.bytes() + adopted.bytes())?;
-            Ok(adopted.bytes())
+            Ok(adopted)
         })
         .await;
         let adopted_bytes = match staged {
@@ -372,7 +396,8 @@ impl ComposeExecutor {
                 Disposition::Seeded => binds.join(name),
                 Disposition::Persistent => {
                     let location = binds.join(name);
-                    if !location.exists() {
+                    let seeded = plan.seeds.iter().any(|seed| seed.storage == *name);
+                    if !seeded && !location.exists() {
                         std::fs::create_dir_all(&location).map_err(|error| {
                             storage_error(
                                 &location,
@@ -409,13 +434,9 @@ impl ComposeExecutor {
     ) -> Result<Vec<String>, ComposeError> {
         Self::validate_service_dir_name(generation)?;
         let generation_dir = self.file_generation_dir(project_name, generation);
-        let plan_path = generation_dir.join(SEED_PLAN);
-        let plan: SeedPlan = match tokio::fs::read(&plan_path).await {
-            Ok(encoded) => serde_json::from_slice(&encoded)
-                .map_err(|error| storage_error(&plan_path, error))?,
-            // The stack mounts nothing from its checkout.
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => return Err(storage_error(&plan_path, error)),
+        // The stack may mount nothing from its checkout.
+        let Some(plan) = read_plan(&generation_dir).await? else {
+            return Ok(Vec::new());
         };
         let marker = generation_dir.join(STARTED_MARKER);
         tokio::fs::write(&marker, b"")
@@ -431,9 +452,20 @@ impl ComposeExecutor {
                     return Ok(Vec::new());
                 }
                 let _lock = storage::lock(&records)?;
+                // The previous stack has stopped, so this is what it left.
+                let mut budget = CaptureBudget::for_previous_copy();
+                let needed = measure_seeds(&binds, &staged_root, &plan.seeds, &mut budget)?;
+                capture::require_free_space(&binds, needed)?;
+                let mut budget = CaptureBudget::for_previous_copy();
                 let mut warnings = Vec::new();
                 for seed in &plan.seeds {
-                    warnings.extend(storage::apply_seed(&binds, &records, &staged_root, seed)?);
+                    warnings.extend(storage::apply_seed(
+                        &binds,
+                        &records,
+                        &staged_root,
+                        seed,
+                        &mut budget,
+                    )?);
                 }
                 Ok(warnings)
             }
@@ -460,6 +492,28 @@ impl ComposeExecutor {
         if let Some(sink) = &request.output_sink {
             (sink.0)(lines.iter().map(|line| format!("WARN {line}")).collect()).await;
         }
+    }
+
+    /// Measure once more what the running stack left in an earlier checkout,
+    /// after building and pulling and right before it is stopped: it kept
+    /// writing in the meantime.
+    pub(super) async fn recheck_bind_seeds(
+        &self,
+        project_name: &str,
+        generation: &str,
+    ) -> Result<(), ComposeError> {
+        let generation_dir = self.file_generation_dir(project_name, generation);
+        let Some(plan) = read_plan(&generation_dir).await? else {
+            return Ok(());
+        };
+        let binds = self.binds_dir(project_name);
+        let staged_root = generation_dir.join("seeds");
+        blocking(&generation_dir, move || {
+            let mut budget = CaptureBudget::for_previous_stack();
+            let needed = measure_seeds(&binds, &staged_root, &plan.seeds, &mut budget)?;
+            capture::require_free_space(&binds, needed)
+        })
+        .await
     }
 
     async fn create_private_generation_dir(
@@ -780,6 +834,55 @@ fn overlap_warnings(
         }
     }
     warnings
+}
+
+/// Bytes to copy from where the previous stack kept its volumes, refusing what
+/// cannot be copied. Storage that has something in it takes nothing.
+fn measure_previous(
+    binds: &Path,
+    seeds: &[Seed],
+    budget: &mut CaptureBudget,
+) -> Result<u64, ComposeError> {
+    for seed in seeds {
+        if let Some(previous) = &seed.previous {
+            if storage::is_unused(binds, &seed.storage)? {
+                previous.check_readable(&seed.written, &binds.join(&seed.storage), budget)?;
+            }
+        }
+    }
+    Ok(budget.bytes())
+}
+
+/// Bytes applying the seeds may still write: the previous stack's files and the
+/// staged repository content.
+fn measure_seeds(
+    binds: &Path,
+    staged_root: &Path,
+    seeds: &[Seed],
+    budget: &mut CaptureBudget,
+) -> Result<u64, ComposeError> {
+    let previous = measure_previous(binds, seeds, budget)?;
+    if !staged_root.exists() {
+        return Ok(previous);
+    }
+    let staged = capture::measure_checkout_content(
+        staged_root,
+        staged_root,
+        "the staged volume content",
+        &mut CaptureBudget::for_checkout(),
+    )?;
+    Ok(previous.saturating_add(staged))
+}
+
+async fn read_plan(generation_dir: &Path) -> Result<Option<SeedPlan>, ComposeError> {
+    let path = generation_dir.join(SEED_PLAN);
+    match tokio::fs::read(&path).await {
+        Ok(encoded) => serde_json::from_slice(&encoded)
+            .map(Some)
+            .map_err(|error| storage_error(&path, error)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(storage_error(&path, error)),
+    }
 }
 
 async fn remove_tree_if_present(path: &Path) -> Result<(), ComposeError> {
