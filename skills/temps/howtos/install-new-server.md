@@ -204,9 +204,26 @@ gcloud compute instances create <name> --project <project> --zone <zone> --machi
 gcloud compute instances describe <name> --project <project> --zone <zone> --format 'value(networkInterfaces[0].accessConfigs[0].natIP)'
 ```
 
-If it asks to enable the Compute Engine API or billing, the user does that. Where
-the organization enforces OS Login, the key is ignored: the user adds it there. The
+If it asks to enable the Compute Engine API or billing, the user does that. The
 address can change when the instance is stopped: say so.
+
+Where the project or organization uses OS Login, the server ignores that key and
+`<user>` does not exist. Never turn OS Login off. The user decides whether to add the
+key to their OS Login profile, which lets it into every server they may log in to;
+if so, they run this in their own terminal, and need the role
+`roles/compute.osAdminLogin` for `sudo`.
+
+**The user runs:**
+
+```bash person-runs
+gcloud compute os-login ssh-keys add --key-file <key.pub>
+```
+
+Then `<user>` is the name this prints, here and in every later step:
+
+```sh
+gcloud compute os-login describe-profile --format 'value(posixAccounts[0].username)'
+```
 
 ### Azure
 
@@ -264,16 +281,18 @@ the web console.
 ### Scaleway
 
 Check: `scw account project list`, and name the project. Plans and prices:
-`scw instance server-type list zone=<zone>`. The key belongs to the project, so it
-reaches every new server there: say so in the offer.
+`scw instance server-type list zone=<zone>`; the disk is block storage, billed apart.
+A key added to a Scaleway project would also reach the servers already there when they
+restart, so the key goes on this server alone, as a tag. `<key tag>` is what
+`awk '{print "AUTHORIZED_KEY=" $1 "_" $2}' <key.pub>` prints. Keys already in the project can
+log in to the new server: say so in the offer.
 
 ```sh
-scw iam ssh-key create name=<name> public-key="$(cat <key.pub>)" project-id=<project>
 scw instance security-group create name=<name> zone=<zone> project-id=<project> inbound-default-action=drop outbound-default-action=accept
 scw instance security-group create-rule security-group-id=<group> zone=<zone> protocol=TCP direction=inbound action=accept ip-range=0.0.0.0/0 dest-port-from=22
 scw instance security-group create-rule security-group-id=<group> zone=<zone> protocol=TCP direction=inbound action=accept ip-range=0.0.0.0/0 dest-port-from=80
 scw instance security-group create-rule security-group-id=<group> zone=<zone> protocol=TCP direction=inbound action=accept ip-range=0.0.0.0/0 dest-port-from=443
-scw instance server create type=<plan> image=ubuntu_noble name=<name> zone=<zone> project-id=<project> security-group-id=<group> ip=ipv4
+scw instance server create type=<plan> image=ubuntu_noble name=<name> zone=<zone> project-id=<project> security-group-id=<group> ip=ipv4 root-volume=sbs:40GB:5000 tags.0=<key tag>
 scw instance server get <server id> zone=<zone>
 ```
 
