@@ -417,7 +417,8 @@ impl GitHubRelease {
     /// other release line is ordered by `dates`. One that cannot be ordered
     /// does not exclude `current`: a needless security notice is better than
     /// a missing one. That this release contains the fix is claimed only when
-    /// it is known to be at or past the range's end.
+    /// it is known to be at or past the range's end (a bound with no date is
+    /// not published yet, or cannot be placed).
     fn is_security_update_when_newer(&self, current: &str, dates: &ReleaseDates) -> bool {
         use std::cmp::Ordering;
 
@@ -430,11 +431,8 @@ impl GitHubRelease {
             let started = dates.order(lower, current) != Some(Ordering::Greater);
             let not_fixed_yet =
                 fixed_here || !matches!(dates.order(upper, current), Some(o) if o.is_le());
-            let contains_fix = fixed_here
-                || match dates.order(upper, &self.tag_name) {
-                    Some(order) => order.is_le(),
-                    None => !is_semver_newer(upper, &self.tag_name),
-                };
+            let contains_fix =
+                fixed_here || matches!(dates.order(upper, &self.tag_name), Some(o) if o.is_le());
             started && not_fixed_yet && contains_fix
         })
     }
@@ -1204,17 +1202,9 @@ fn version_sort_key(tag: &str) -> Option<VersionSortKey> {
 /// notifier would rather stay silent than nag a dev build or a fork with
 /// exotic tags. `temps upgrade` still installs any release, downgrades
 /// included, that the operator explicitly pins with `--version`.
-pub(crate) fn is_newer_version(candidate: &str, current: &str) -> bool {
+#[cfg(test)]
+fn is_newer_version(candidate: &str, current: &str) -> bool {
     update_verdict(current, candidate) == UpdateVerdict::Available
-}
-
-/// Plain semver precedence, also across release lines. Only for a security
-/// range bound that nothing else can order against the release carrying it.
-fn is_semver_newer(candidate: &str, current: &str) -> bool {
-    match (version_sort_key(candidate), version_sort_key(current)) {
-        (Some(candidate), Some(current)) => candidate > current,
-        _ => false,
-    }
 }
 
 /// How the newest release on a channel relates to the running build.
@@ -1241,6 +1231,7 @@ pub(crate) enum UpdateVerdict {
 /// nightlies) that is plain semver. A nightly against a beta or stable cut
 /// needs [`update_verdict_with`] and the evidence [`check_release_channel`]
 /// gathers; from tags alone such a pair is ordered only by core version.
+#[cfg(test)]
 pub(crate) fn update_verdict(current: &str, latest: &str) -> UpdateVerdict {
     update_verdict_with(current, latest, &OrderingEvidence::default())
 }

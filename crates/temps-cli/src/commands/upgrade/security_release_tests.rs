@@ -197,3 +197,19 @@ fn a_range_from_a_nightly_to_a_beta_is_kept() {
     );
     assert!(!inverted.is_security_release());
 }
+
+#[test]
+fn a_nightly_does_not_claim_a_fix_from_an_unpublished_beta() {
+    let nightly = published(
+        "v0.1.0-nightly.20261205.aaaa1111",
+        "2026-12-05T05:00:00Z",
+        Some("<!-- temps-security-affects: v0.1.0-beta.60..v0.1.0-beta.68 -->"),
+    );
+    let current = "v0.1.0-nightly.20261128.4e35ef2b2";
+    let before = ReleaseDates::of(std::slice::from_ref(&nightly));
+    assert!(!nightly.is_security_update_when_newer(current, &before));
+    // Once beta.68 is out, a nightly built after it does contain the fix.
+    let fixed = published("v0.1.0-beta.68", "2026-12-04T10:00:00Z", None);
+    let after = ReleaseDates::of(&[nightly.clone(), fixed]);
+    assert!(nightly.is_security_update_when_newer(current, &after));
+}
