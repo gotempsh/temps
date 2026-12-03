@@ -1819,6 +1819,90 @@ async fn hosts_that_are_not_application_hosts_still_reach_the_console() {
     }
 }
 
+/// The internal URL's host and the hosts the operator allows reach the
+/// console under the application domain; an unlisted name does not.
+#[tokio::test]
+async fn the_internal_host_and_allowed_hosts_reach_the_console() {
+    let f = fixture_with_settings(
+        ProxyConfig::default(),
+        temps_config::AppSettings {
+            external_url: Some(format!("https://{CONSOLE_HOST}")),
+            internal_url: Some(format!("https://temps-internal.{APP_DOMAIN}")),
+            preview_domain: format!("*.{APP_DOMAIN}"),
+            unrouted_hosts: temps_config::UnroutedHostSettings {
+                block: true,
+                allowed_hosts: vec![format!("workers.{APP_DOMAIN}")],
+            },
+            ..temps_config::AppSettings::default()
+        },
+    );
+    for host in [
+        "temps-internal.apps.example.test",
+        "workers.apps.example.test",
+    ] {
+        send(
+            &f.lb,
+            &get_on(host, "/api/internal/nodes/1/heartbeat"),
+            CLEAN_IP,
+        )
+        .await
+        .assert_forwarded("no_project");
+    }
+    send(&f.lb, &get_on("gone.apps.example.test", "/"), CLEAN_IP)
+        .await
+        .assert_answered("unrouted_application_host", "404");
+}
+
+/// With the block turned off every unrouted name reaches the console.
+#[tokio::test]
+async fn a_disabled_block_lets_unrouted_hosts_reach_the_console() {
+    let f = fixture_with_settings(
+        ProxyConfig::default(),
+        temps_config::AppSettings {
+            preview_domain: format!("*.{APP_DOMAIN}"),
+            unrouted_hosts: temps_config::UnroutedHostSettings {
+                block: false,
+                allowed_hosts: Vec::new(),
+            },
+            ..temps_config::AppSettings::default()
+        },
+    );
+    send(&f.lb, &get_on("gone.apps.example.test", "/"), CLEAN_IP)
+        .await
+        .assert_forwarded("no_project");
+}
+
+/// A host the admin gate lists is not an application's, even under the
+/// application domain; the gate still applies to it.
+#[tokio::test]
+async fn a_host_the_admin_gate_lists_reaches_the_console() {
+    let f = app_domain_fixture();
+    let admin_host = format!("admin.{APP_DOMAIN}");
+    let gate = |networks: &[String]| {
+        AdminGateHandle::new(
+            AdminGateConfig::from_parts(
+                networks,
+                std::slice::from_ref(&admin_host),
+                false,
+                AdminGateSource::Db,
+            )
+            .expect("admin gate config"),
+        )
+    };
+    let lb = f.lb.with_admin_gate(gate(&[]));
+    send(&lb, &get_on(&admin_host, "/"), CLEAN_IP)
+        .await
+        .assert_forwarded("no_project");
+    send(&lb, &get_on("gone.apps.example.test", "/"), CLEAN_IP)
+        .await
+        .assert_answered("unrouted_application_host", "404");
+
+    let lb = lb.with_admin_gate(gate(&["192.0.2.99/32".to_string()]));
+    send(&lb, &get_on(&admin_host, "/"), CLEAN_IP)
+        .await
+        .assert_answered("admin_gate_denied", "404");
+}
+
 /// Public ingest under `/api/_temps` works from any host, as it does through
 /// the admin gate.
 #[tokio::test]

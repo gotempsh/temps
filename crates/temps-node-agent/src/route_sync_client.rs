@@ -17,8 +17,8 @@
 //! CP's view of `applied_generation` can lag during outages — that's
 //! correct: it lets ops detect drift. ACK on success.
 //!
-//! A refusal (401/403/404: the CP reached us and does not accept this node
-//! right now, e.g. while it is draining) is not an outage. It is retried
+//! A refusal (401/403, or a 404 from the CP's API: it was reached and does not
+//! accept this node right now, e.g. while it is draining) is not an outage. It is retried
 //! every [`REFUSED_RETRY`] instead, so a node that becomes active again
 //! (undrained, back from offline) resyncs within seconds, well inside the
 //! deployment completion gate, instead of sleeping out a 30s backoff.
@@ -230,10 +230,6 @@ impl std::fmt::Display for TickError {
     }
 }
 
-fn is_refusal(status: reqwest::StatusCode) -> bool {
-    matches!(status.as_u16(), 401 | 403 | 404)
-}
-
 /// How long to wait after a failed round, and the backoff for the next
 /// failure. Refusals retry on a short fixed interval and reset the backoff;
 /// everything else backs off exponentially up to [`MAX_BACKOFF`].
@@ -389,7 +385,7 @@ impl RouteSyncClient {
             .map_err(|e| format!("GET {url}: {e}"))?;
 
         if !resp.status().is_success() {
-            let refused = is_refusal(resp.status());
+            let refused = crate::control_plane_answer::is_rejection(resp.status(), resp.headers());
             if refused {
                 self.store
                     .apply_public_snapshot(PublicIngressSnapshot::default());
@@ -1429,6 +1425,45 @@ mod tests {
             );
             server_shutdown.notify_waiters();
         }
+    }
+
+    /// A 404 page from whatever stands in front of the control plane is an
+    /// outage: the node keeps serving its routes and certificates.
+    #[tokio::test]
+    async fn a_404_page_that_is_not_the_control_planes_keeps_routes_and_certificates() {
+        let _health_guard = health_test_lock().lock().await;
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind front proxy fixture");
+        let address = listener.local_addr().expect("read fixture address");
+        let app = axum::Router::new().fallback(|| async {
+            (
+                StatusCode::NOT_FOUND,
+                axum::response::Html("<!doctype html><title>404</title>"),
+            )
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let snapshot_dir = TempDir::new().expect("create route snapshot directory");
+        let path = snapshot_dir.path().join("routes.json");
+        let store = Arc::new(RouteStore::new(path.clone()));
+        store.configure_public_tls(PRIVATE_KEY_B64.to_string());
+        store.apply_public_snapshot(valid_tls_snapshot("app.example.test"));
+        let client = RouteSyncClient::new(
+            format!("http://{address}"),
+            7,
+            "test-token".to_string(),
+            Arc::clone(&store),
+            Arc::new(Notify::new()),
+        )
+        .expect("create route sync client");
+
+        let error = client.tick_once().await.expect_err("a 404 fails the round");
+
+        assert!(!error.refused, "{error}");
+        assert!(store.lookup_public("app.example.test").is_some());
+        assert!(store.lookup_public_tls_key("app.example.test").is_some());
+        server.abort();
     }
 
     /// A 401/403/404 from the control plane is reported as a refusal; a 5xx

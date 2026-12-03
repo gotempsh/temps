@@ -43,4 +43,5 @@ export const SECTION_FIELDS: Readonly<Record<string, readonly string[]>> = {
   self_update: ['channel', 'enabled'],
   shield: ['share_observations'],
   tenant_resource_ceilings: ['allow_unlimited_request_timeouts', 'max_concurrent_connections', 'max_memory_limit_mb'],
+  unrouted_hosts: ['allowed_hosts', 'block'],
 }

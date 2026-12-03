@@ -68,6 +68,7 @@ export const SETTING_FIELDS = {
   trust_loopback_forwarded_ip: 'Trust forwarded client-IP headers from a loopback peer',
   trusted_private_networks: 'Private networks user-configured outbound requests may reach',
   trusted_proxy_cidrs: 'Reverse proxies trusted to set forwarded client-IP headers',
+  unrouted_hosts: 'What a hostname under the preview domain that no app uses answers',
 } as const satisfies Record<keyof AppSettingsWritable, string>
 
 /**
@@ -81,4 +82,5 @@ export const SENSITIVE_SETTINGS: ReadonlySet<string> = new Set([
   'insecure_tls',
   'trusted_proxy_cidrs',
   'trust_loopback_forwarded_ip',
+  'unrouted_hosts',
 ])

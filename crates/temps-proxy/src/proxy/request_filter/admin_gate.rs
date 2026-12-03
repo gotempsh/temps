@@ -12,9 +12,11 @@ impl LoadBalancer {
     /// 404 instead of falling through to the console.
     ///
     /// Only names an application could own are refused (see
-    /// `AppSettings::is_application_host`): the console and public ingress
-    /// hosts, the domain's apex, bare IPs and every other host keep reaching
-    /// the console, so first access by IP and the setup wizard still work.
+    /// `AppSettings::blocks_unrouted_host`): the console, internal and public
+    /// ingress hosts, the domain's apex, bare IPs, every other host and the
+    /// hosts the operator allows (in the `unrouted_hosts` setting or the
+    /// admin gate) keep reaching the console, so first access by IP and the
+    /// setup wizard still work. The operator can turn the check off.
     /// Public ingest paths under `/api/_temps` work from any host, as for the
     /// admin gate. Runs only for console fall-throughs: the route lookup is in
     /// memory and the settings read is cached.
@@ -44,7 +46,14 @@ impl LoadBalancer {
                 return Ok(Flow::Continue);
             }
         };
-        if !settings.is_application_host(&ctx.host) {
+        // A host the admin gate lists is the operator's own name for the
+        // console; the gate still decides who may reach it there.
+        if !settings.blocks_unrouted_host(&ctx.host)
+            || self
+                .admin_gate
+                .as_ref()
+                .is_some_and(|gate| gate.current().names_host(&ctx.host))
+        {
             return Ok(Flow::Continue);
         }
         debug!(

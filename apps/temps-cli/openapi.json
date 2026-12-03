@@ -6133,6 +6133,14 @@
               "type": "string"
             },
             "type": "array"
+          },
+          "unrouted_hosts": {
+            "$ref": "#/components/schemas/UnroutedHostSettings",
+            "default": {
+              "allowed_hosts": [],
+              "block": true
+            },
+            "description": "What a hostname under `preview_domain` that no application uses\nanswers: a 404, or the console for the hosts listed here."
           }
         },
         "type": "object"
@@ -6376,11 +6384,16 @@
               "type": "string"
             },
             "type": "array"
+          },
+          "unrouted_hosts": {
+            "$ref": "#/components/schemas/UnroutedHostSettings",
+            "description": "What a hostname under `preview_domain` that no application uses\nanswers, and the hostnames that still reach Temps."
           }
         },
         "required": [
           "plugin_installation_reporting_enabled",
           "preview_domain",
+          "unrouted_hosts",
           "cloudflare_new_projects",
           "bunny_new_projects",
           "proxy_port",
@@ -88049,6 +88062,28 @@
           "models",
           "total"
         ],
+        "type": "object"
+      },
+      "UnroutedHostSettings": {
+        "description": "What the proxy does with a hostname under the application (preview) domain\nthat routes to nothing.",
+        "properties": {
+          "allowed_hosts": {
+            "default": [],
+            "description": "Further hostnames under the application domain that keep reaching\nTemps while `block` is on, e.g. an extra address workers use. Exact\nnames, without scheme or port.",
+            "example": [
+              "temps-workers.apps.example.com"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "block": {
+            "default": true,
+            "description": "Answer 404 on such a hostname instead of serving the Temps console\nand API on it. Temps' own hostnames (the console, internal and public\ningress URLs, the domain's apex and the admin gate's allowed hosts)\nare never blocked.",
+            "type": "boolean"
+          }
+        },
         "type": "object"
       },
       "UnsupportedFeature": {
