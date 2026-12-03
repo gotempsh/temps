@@ -1605,9 +1605,11 @@ mod tests {
         let job = refused_download(data.path());
         let context = crate::test_utils::create_test_context("wf".to_string(), 5, 1, 1);
 
+        // Not even text.
+        let any_value: &std::ffi::OsStr = std::os::unix::ffi::OsStrExt::from_bytes(b"\xff");
         // SAFETY: serialized with every test that reads or writes this variable.
         unsafe {
-            std::env::set_var("TEMPS_DEPLOYMENT_KEEP_TEMP_FILES", "1");
+            std::env::set_var("TEMPS_DEPLOYMENT_KEEP_TEMP_FILES", any_value);
         }
         let result = job.execute(context.clone()).await;
         job.cleanup(&context).await.unwrap();
