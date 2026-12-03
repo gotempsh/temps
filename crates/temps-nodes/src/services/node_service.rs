@@ -1866,36 +1866,6 @@ impl NodeService {
         Ok(node)
     }
 
-    /// Store the labels a node reports and return what that changed (`None` when
-    /// they are the stored ones after all). Compared under the row's lock, so
-    /// what overlapping heartbeats return adds up to what is stored.
-    async fn change_labels(
-        &self,
-        node_id: i32,
-        labels: serde_json::Value,
-    ) -> Result<Option<super::node_label_changes::NodeLabelChanges>, NodeError> {
-        let txn = self.db.begin().await?;
-        let node = nodes::Entity::find_by_id(node_id)
-            .lock_exclusive()
-            .one(&txn)
-            .await?
-            .ok_or(NodeError::NotFoundById { node_id })?;
-        if node.labels == labels {
-            return Ok(None);
-        }
-        let changes = super::node_label_changes::node_label_changes(&node.labels, &labels);
-        nodes::Entity::update_many()
-            .col_expr(
-                nodes::Column::Labels,
-                sea_orm::sea_query::Expr::value(labels),
-            )
-            .filter(nodes::Column::Id.eq(node_id))
-            .exec(&txn)
-            .await?;
-        txn.commit().await?;
-        Ok(Some(changes))
-    }
-
     /// Update a node's heartbeat timestamp and capacity metrics.
     /// Record a heartbeat.
     ///
@@ -2093,20 +2063,44 @@ impl NodeService {
             occupied_changed = node.occupied_ranges.as_ref() != Some(&value);
             active.occupied_ranges = Set(Some(value));
         }
-        match ready_cidr {
-            // The ready status and the subnet it was reported on commit
-            // together: a pool change that saw "ready" without the applied
-            // subnet would treat a running overlay as never applied and move
-            // it.
-            Some(cidr) => {
-                let txn = self.db.begin().await?;
-                write_heartbeat(&txn, node_id, active, recovering).await?;
-                // Only while it is still this node's allocation: a pool
-                // change or a remediation may have re-assigned it after this
-                // agent applied it. Recording the old subnet as ready then
-                // would let the next pool change treat the new one as free.
-                // The update above holds this row locked until commit, and
-                // the pool change locks it too, so the two cannot interleave.
+        let mut label_changes = None;
+        if request.labels.is_none() && ready_cidr.is_none() {
+            write_heartbeat(self.db.as_ref(), node_id, active, recovering).await?;
+        } else {
+            // One transaction: a change the caller audits is never stored by a
+            // heartbeat that then fails, and placement never sees a recovered
+            // node without the labels it recovered with.
+            let txn = self.db.begin().await?;
+            if let Some(labels) = request.labels {
+                // Every heartbeat carries the labels; only a change is written.
+                // Compared under the row's lock, so what overlapping heartbeats
+                // report as changed adds up to what is stored.
+                let stored = nodes::Entity::find_by_id(node_id)
+                    .lock_exclusive()
+                    .one(&txn)
+                    .await?
+                    .ok_or(NodeError::NotFoundById { node_id })?;
+                if stored.labels != labels {
+                    label_changes = Some(super::node_label_changes::node_label_changes(
+                        &stored.labels,
+                        &labels,
+                    ));
+                    active.labels = Set(labels);
+                }
+            }
+            write_heartbeat(&txn, node_id, active, recovering).await?;
+            if let Some(cidr) = ready_cidr {
+                // The ready status and the subnet it was reported on commit
+                // together: a pool change that saw "ready" without the applied
+                // subnet would treat a running overlay as never applied and move
+                // it.
+                //
+                // Only while it is still this node's allocation: a pool change or
+                // a remediation may have re-assigned it after this agent applied
+                // it. Recording the old subnet as ready then would let the next
+                // pool change treat the new one as free. The update above holds
+                // this row locked until commit, and the pool change locks it too,
+                // so the two cannot interleave.
                 nodes::Entity::update_many()
                     .col_expr(
                         nodes::Column::OverlayReadyCidr,
@@ -2116,23 +2110,12 @@ impl NodeService {
                     .filter(nodes::Column::ComputeCidr.eq(cidr))
                     .exec(&txn)
                     .await?;
-                txn.commit().await?;
             }
-            None => {
-                write_heartbeat(self.db.as_ref(), node_id, active, recovering).await?;
-            }
+            txn.commit().await?;
         }
         if occupied_changed {
             self.remediate_overlay_allocation(node_id).await;
         }
-        // Every heartbeat carries the labels; only a change is written. Last,
-        // so nothing can fail after it: a stored change the caller never heard
-        // of would go unaudited, since a retry finds the labels unchanged.
-        let label_changes = match request.labels {
-            Some(labels) if labels != node.labels => self.change_labels(node_id, labels).await?,
-            _ => None,
-        };
-
         Ok(HeartbeatChanges {
             architecture: architecture_change,
             labels: label_changes,
@@ -8554,7 +8537,7 @@ mod tests {
     async fn heartbeat_reporting(
         reported: serde_json::Value,
         seen: serde_json::Value,
-        locked: Option<serde_json::Value>,
+        locked: serde_json::Value,
     ) -> (
         Option<crate::services::node_label_changes::NodeLabelChanges>,
         Vec<String>,
@@ -8562,20 +8545,14 @@ mod tests {
         let mut node = sample_node();
         node.labels = seen;
         let node_id = node.id;
-        // Read when the heartbeat starts, then returned by its write.
-        let mut mock = MockDatabase::new(DatabaseBackend::Postgres)
-            .append_query_results([vec![node.clone()], vec![node.clone()]]);
-        if let Some(labels) = locked {
-            let mut locked = node.clone();
-            locked.labels = labels;
-            mock = mock
-                .append_query_results([vec![locked]])
-                .append_exec_results([sea_orm::MockExecResult {
-                    last_insert_id: 0,
-                    rows_affected: 1,
-                }]);
-        }
-        let db = Arc::new(mock.into_connection());
+        let mut locked_node = node.clone();
+        locked_node.labels = locked;
+        // Read when the heartbeat starts, locked, then returned by its write.
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![node.clone()], vec![locked_node], vec![node]])
+                .into_connection(),
+        );
         let service = NodeService::new(db.clone());
         let changes = service
             .heartbeat(
@@ -8619,7 +8596,8 @@ mod tests {
     #[tokio::test]
     async fn heartbeat_with_the_stored_labels_writes_none() {
         let labels = serde_json::json!({ "region": "eu" });
-        let (changes, statements) = heartbeat_reporting(labels.clone(), labels, None).await;
+        let (changes, statements) =
+            heartbeat_reporting(labels.clone(), labels.clone(), labels).await;
         assert_eq!(changes, None);
         assert!(!writes_labels(&statements), "{statements:?}");
     }
@@ -8631,7 +8609,7 @@ mod tests {
         let (changes, statements) = heartbeat_reporting(
             serde_json::json!({ "region": "us", "zone": "a" }),
             serde_json::json!({ "region": "eu", "zone": "a" }),
-            Some(serde_json::json!({ "region": "eu", "zone": "b" })),
+            serde_json::json!({ "region": "eu", "zone": "b" }),
         )
         .await;
         let keys: Vec<_> = changes
@@ -8646,15 +8624,62 @@ mod tests {
             statements.iter().any(|sql| sql.contains("FOR UPDATE")),
             "{statements:?}"
         );
-        // Nothing after it can fail and lose the change for the audit log.
-        let last_update = statements
-            .iter()
-            .rfind(|sql| sql.starts_with("UPDATE"))
-            .cloned();
-        assert!(
-            writes_labels(&last_update.into_iter().collect::<Vec<_>>()),
-            "{statements:?}"
+    }
+
+    /// Another heartbeat stored different labels since this one read them: what
+    /// this one reports is still applied, and recorded as the change it is.
+    #[tokio::test]
+    async fn heartbeat_reporting_what_it_read_replaces_labels_stored_since() {
+        let reported = serde_json::json!({ "region": "eu" });
+        let (changes, statements) = heartbeat_reporting(
+            reported.clone(),
+            reported,
+            serde_json::json!({ "region": "us" }),
+        )
+        .await;
+        assert_eq!(
+            changes.unwrap().changes[0].from,
+            Some(serde_json::json!("us"))
         );
+        assert!(writes_labels(&statements), "{statements:?}");
+    }
+
+    /// A heartbeat that fails leaves no label change behind: it would never be
+    /// audited, since a retry finds the labels unchanged.
+    #[tokio::test]
+    async fn a_failed_heartbeat_commits_no_labels() {
+        let mut node = sample_node();
+        node.labels = serde_json::json!({ "region": "eu" });
+        let node_id = node.id;
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![node.clone()], vec![node]])
+                .append_query_errors([sea_orm::DbErr::Custom("down".to_string())])
+                .into_connection(),
+        );
+        let service = NodeService::new(db.clone());
+        let result = service
+            .heartbeat(
+                node_id,
+                HeartbeatRequest {
+                    deployments_without_resolver: None,
+                    capacity: serde_json::json!({}),
+                    labels: Some(serde_json::json!({ "region": "us" })),
+                    architecture: None,
+                    dns_resolver: None,
+                    docker_socket_projects: None,
+                    overlay: None,
+                    occupied_ranges: None,
+                    overlay_vxlan_vni: None,
+                    public_ingress: None,
+                },
+            )
+            .await;
+        assert!(matches!(result, Err(NodeError::Database(_))));
+        drop(service);
+        let log = format!("{:?}", Arc::try_unwrap(db).unwrap().into_transaction_log());
+        assert!(log.contains("ROLLBACK"), "{log}");
+        assert!(!log.contains("COMMIT"), "{log}");
     }
 
     #[tokio::test]
@@ -8663,7 +8688,7 @@ mod tests {
         let (changes, statements) = heartbeat_reporting(
             reported.clone(),
             serde_json::json!({ "region": "eu" }),
-            Some(reported),
+            reported,
         )
         .await;
         assert_eq!(changes, None);
