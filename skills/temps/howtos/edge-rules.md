@@ -103,10 +103,15 @@ with or without the `AS` prefix (`AS64496`, `64496`).
 ## Manage rules as a file
 
 ```bash
-edge-rules export --project-id <id> --output edge-rules.json
-# edit, review, commit
-edge-rules apply --project-id <id> --file edge-rules.json --dry-run
-edge-rules apply --project-id <id> --file edge-rules.json
+bunx @temps-sdk/cli@beta --target-context production edge-rules export --project-id 12 --output edge-rules.json
+# edit, review, commit; then preview, which changes nothing
+bunx @temps-sdk/cli@beta --target-context production edge-rules apply --project-id 12 --file edge-rules.json --dry-run
+```
+
+**The person runs:**
+
+```bash person-runs
+bunx @temps-sdk/cli@beta --target-context production edge-rules apply --project-id 12 --file edge-rules.json
 ```
 
 `apply` matches rules by name: changed rules are updated in place (keeping
@@ -115,7 +120,7 @@ deleted, then everything is ordered as in the file. A rule without `mode`
 is log-only, and the plan marks each created or updated rule `[enforce]` or
 `[log only]`. Always show the
 `--dry-run` plan to the user before applying; a deletion or an enforced rule
-takes effect within seconds. When the plan deletes rules, keep the export from
+takes effect within seconds. Keep the export from
 before the change and let the user run `apply`, as in
 [Destructive operations](../references/cli-runtime.md#destructive-operations); to
 leave other rules alone, add one with `edge-rules create` instead. Before any change (and in `--dry-run`), `apply`

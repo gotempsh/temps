@@ -209,7 +209,7 @@ Print the rules as a file apply accepts
 
 Make the project rules match a file: rules are matched by name, changed ones updated, missing ones created, others deleted, then ordered as in the file
 
-**With `--file`, run by the person, not the agent.** It then removes or overwrites what is there. Follow the rules for destructive operations, and never add a flag that skips a confirmation.
+**Without `--dry-run`, run by the person, not the agent.** It then removes or overwrites what is there now. Follow the rules for destructive operations, and never add a flag that skips a confirmation.
 
 **Options:**
 

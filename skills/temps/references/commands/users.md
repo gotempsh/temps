@@ -106,6 +106,8 @@ Reset another user's password to a generated temporary one. The user is signed o
 
 **Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
 
+**Run by the person, not the agent.** It prints a credential, or a link that leads to one, which belongs in their own terminal and never in an agent session.
+
 **Options:**
 
 | Flag | Description | Default | Required |

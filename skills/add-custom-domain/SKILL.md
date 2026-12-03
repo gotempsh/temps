@@ -17,11 +17,21 @@ with an SSL certificate, instead of the auto-assigned subdomain.
 
 ## Prerequisites
 
-- The Temps CLI is authenticated. Verify, and log in to the user's instance if needed
-  (`login` is a top-level command; the instance URL is the positional argument):
+- The Temps CLI is authenticated. Check it:
   ```bash
-  bunx @temps-sdk/cli whoami || bunx @temps-sdk/cli login "<instance_url>"
+  bunx @temps-sdk/cli whoami
   ```
+  If it is not, the user signs in from their own terminal, outside the agent session:
+  `login` prints an approval link that grants their access, so do not run it or ask
+  for what it prints. The name must not be one `context list` already shows.
+
+  **The user runs:**
+
+  ```bash person-runs
+  bunx @temps-sdk/cli login "<instance_url>" --context "<new-name>"
+  ```
+
+  Then check `whoami` again.
 - The user knows the **domain** to add and which **project** it belongs to.
 - The user can edit DNS for the domain (or has a DNS provider connected in Temps
   for DNS-01 / wildcard).

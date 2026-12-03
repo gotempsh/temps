@@ -315,7 +315,7 @@ Permanently delete one terminal backup
 
 Delete backups expired by their schedule retention policy
 
-**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
+**Without `--dry-run`, run by the person, not the agent.** It then removes or overwrites what is there now. Follow the rules for destructive operations, and never add a flag that skips a confirmation.
 
 **Options:**
 

@@ -32,12 +32,12 @@ describe('command safety notes', () => {
 
   test('commands that destroy are run by the person', () => {
     for (const name of [
-      'backups cleanup',
       'backups delete',
       'cluster rotate-ca',
       'deployments rollback',
       'deployments teardown',
       'environments volumes rm',
+      'plugin grants set',
       'projects delete',
       'rollback',
       'services remove',
@@ -73,11 +73,27 @@ describe('command safety notes', () => {
     ])
   })
 
-  test('a restore is the agent’s to run only into a new service', () => {
-    expect(commands.get('services restore')?.options.map((option) => option.long)).toContain('--new-service')
-    expect(safetyNotes('services restore')).toEqual([
-      expect.stringContaining('**Without `--new-service`, run by the person, not the agent.**'),
+  test('a preview, or a restore into a new service, is the agent’s to run', () => {
+    for (const [name, flag] of [
+      ['backups cleanup', '--dry-run'],
+      ['edge-rules apply', '--dry-run'],
+      ['services restore', '--new-service'],
+    ] as const) {
+      expect(commands.get(name)?.options.map((option) => option.long), name).toContain(flag)
+      expect(safetyNotes(name), name).toEqual([
+        expect.stringContaining(`**Without \`${flag}\`, run by the person, not the agent.**`),
+      ])
+    }
+  })
+
+  test('replacing a plugin’s grants revokes the ones left out, whatever the flag', () => {
+    expect(personRunFlag('plugin grants set')).toBeUndefined()
+    expect(safetyNotes('plugin grants set')).toEqual([
+      expect.stringContaining('**Run by the person, not the agent.** It removes, overwrites, revokes'),
     ])
+    // The simulator's own grants, on this machine.
+    expect(commands.has('plugin dev grants set')).toBe(true)
+    expect(safetyNotes('plugin dev grants set')).toEqual([])
   })
 
   test('what outsiders can write is marked where it is read', () => {
@@ -90,7 +106,16 @@ describe('command safety notes', () => {
   })
 
   test('signing in and minting a credential are run by the person', () => {
-    for (const name of ['login', 'apikeys create', 'tokens create', 'services reveal-parameter']) {
+    for (const name of [
+      'login',
+      'apikeys create',
+      'logs keys create',
+      'nodes pair create',
+      'sandbox password',
+      'services reveal-parameter',
+      'tokens create',
+      'users reset-password',
+    ]) {
       expect(safetyNotes(name).join(), name).toContain('It prints a credential')
     }
   })

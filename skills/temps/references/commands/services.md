@@ -618,7 +618,7 @@ List backups stored on an S3 source
 
 Restore a service from a backup (in-place, new service, or PITR)
 
-**Without `--new-service`, run by the person, not the agent.** It then overwrites what is there now. Follow the rules for destructive operations, and never add a flag that skips a confirmation.
+**Without `--new-service`, run by the person, not the agent.** It then removes or overwrites what is there now. Follow the rules for destructive operations, and never add a flag that skips a confirmation.
 
 **Options:**
 

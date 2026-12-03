@@ -399,6 +399,8 @@ Resolve the preview URL for a port inside a sandbox
 
 Generate, rotate, or clear the preview-URL password for a sandbox
 
+**Run by the person, not the agent.** It prints a credential, or a link that leads to one, which belongs in their own terminal and never in an agent session.
+
 **Usage:** `sandbox password <id> [options]`
 
 **Options:**

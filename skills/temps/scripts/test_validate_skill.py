@@ -5,7 +5,14 @@
 import tempfile
 import unittest
 from pathlib import Path
-from validate_skill import CLI_SKILLS, check_agent_commands, check_cli_references, check_guides
+from validate_skill import (
+    CLI_SKILLS,
+    Reference,
+    check_agent_commands,
+    check_cli_references,
+    check_guides,
+    cli_invocations,
+)
 
 
 class CliReferenceTests(unittest.TestCase):
@@ -57,6 +64,33 @@ class AgentCommandTests(unittest.TestCase):
             f'{CLI} --target-context prod deployments teardown -p shop',
             f'{CLI} --target-context prod cluster rotate-ca',
             'temps rollback --to 456',
+            # Options before the command, and between its words.
+            'temps --target-context=prod projects delete --id 3',
+            'temps --debug login https://temps.example.com',
+            'temps --no-color --target-context prod projects --debug delete --id 3',
+            # Not the first command of its line.
+            'temps whoami && temps login https://temps.example.com',
+            f'{CLI} whoami || {CLI} login https://temps.example.com',
+            'temps whoami; temps projects delete --id 3',
+            'temps projects list --json | xargs -n1 temps projects delete --id',
+            'link="$(temps login https://temps.example.com --no-wait)"',
+            'echo `temps login https://temps.example.com`',
+            "bash -lc 'temps projects delete --id 3'",
+            # Other ways to start the CLI.
+            'bunx --bun @temps-sdk/cli projects delete --id 3',
+            '~/.local/bin/temps projects delete --id 3',
+            # An alias, and commands only the reference marks.
+            'temps project rm --id 3',
+            'temps blob disable',
+            'temps kv disable --yes',
+            'temps logs keys create --name collector',
+            'temps plugin grants set sample --grant events_read',
+            'temps edge-rules apply --project-id 12 --file rules.json',
+            'temps errors comment 3 --delete',
+            # A command the reference does not have.
+            'temps widgets delete --id 3',
+            # An apostrophe in prose hides nothing after it.
+            "Don't run this:\ntemps projects delete --id 3",
         ):
             with self.subTest(command):
                 self.assertEqual(len(check_agent_commands('x.md', block(command))), 1)
@@ -90,9 +124,34 @@ class AgentCommandTests(unittest.TestCase):
             f'{CLI} --target-context prod projects create --name delete-me -y',
             f'{CLI} mcp remove claude-code',
             f'{CLI} --target-context prod drop "$dir"',
+            f'{CLI} --target-context prod edge-rules apply --project-id 12 --file rules.json --dry-run',
+            f'{CLI} --target-context prod backups cleanup --dry-run --json',
+            f'{CLI} --target-context prod plugin grants get sample',
+            'temps plugin dev grants set --session authoring --clear',
+            'temps projects list # then temps projects delete',
+            'temps projects show delete',
+            "echo 'temps login is for the person'",
+            'bunx skills add gotempsh/temps --skill temps && cd temps && rm -rf dist',
         ):
             with self.subTest(command):
                 self.assertEqual(check_agent_commands('x.md', block(command)), [])
+
+    def test_a_script_is_split_into_its_commands(self):
+        self.assertEqual(
+            cli_invocations('A=1 temps whoami --json \\\n  --debug | jq . && temps "a b" \'c;d\' # temps x\n'),
+            [['whoami', '--json', '--debug'], ['a b', 'c;d']],
+        )
+
+    def test_the_reference_says_which_commands_are_the_persons(self):
+        reference = Reference([
+            '## `kv` (alias: `k`)\n\n### `kv disable` (alias: `off`, `stop`)\n\n'
+            '**Run by the person, not the agent.** It removes.\n\n### `kv apply`\n\n'
+            '**Without `--dry-run`, run by the person, not the agent.** It then removes.\n\n### `kv get`\n'
+        ])
+        self.assertEqual(reference.resolve(['k', 'off', 'x']), ('kv disable', ['x']))
+        self.assertEqual(reference.notes['kv disable'], [('', '')])
+        self.assertEqual(reference.notes['kv apply'], [('Without', '--dry-run')])
+        self.assertEqual(reference.notes['kv get'], [])
 
     def test_checked_in_guides(self):
         self.assertEqual(check_guides(Path(__file__).resolve().parents[2]), [])

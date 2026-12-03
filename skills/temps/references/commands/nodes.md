@@ -162,6 +162,8 @@ Pair nodes this control plane dials: for a control plane nodes cannot reach (a l
 
 Start pairing the node at --address. Prints the one command to run on it; the control plane then dials it on the mesh port until it answers (30 minutes)
 
+**Run by the person, not the agent.** It prints a credential, or a link that leads to one, which belongs in their own terminal and never in an agent session.
+
 **Options:**
 
 | Flag | Description | Default | Required |

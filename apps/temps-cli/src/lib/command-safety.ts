@@ -50,24 +50,25 @@ const ALSO_DESTRUCTIVE = new Set([
   'blob disable',
   'errors autofix stop-incident',
   'kv disable',
+  // Every call replaces the whole list, so it revokes what it does not repeat.
+  'plugin grants set',
   'services recreate-from-workload-spec',
 ])
 
 /** Safe as they are; destructive with the flag. */
 const DESTRUCTIVE_FLAGS: Record<string, string> = {
-  'edge-rules apply': '--file',
   'environments vars import': '--overwrite',
   'env:push': '--overwrite',
   'errors comment': '--delete',
   'flags archive': '--purge',
-  'plugin dev grants set': '--clear',
-  'plugin grants set': '--clear',
   'services import-data': '--replace',
   stop: '--delete-data',
 }
 
-/** Destructive unless given the flag. */
+/** Destructive unless given the flag: a preview, or a copy beside what is there. */
 const SAFE_WITH_FLAG: Record<string, string> = {
+  'backups cleanup': '--dry-run',
+  'edge-rules apply': '--dry-run',
   'services restore': '--new-service',
 }
 
@@ -130,8 +131,11 @@ const PRINTS_SECRET = new Set([
   'cluster enrollment-tokens create',
   'cluster join-token generate',
   'login',
+  'logs keys create',
+  'nodes pair create',
   'notifications reveal-provider-config',
   'projects get-resolved-environment-variable-value',
+  'sandbox password',
   'services issue-runtime-credentials',
   'services reveal-environment-variables',
   'services reveal-parameter',
@@ -139,6 +143,7 @@ const PRINTS_SECRET = new Set([
   'status-pages webhooks add',
   'tokens create',
   'tokens deployment create',
+  'users reset-password',
   'workflows issue-credential',
 ])
 
@@ -177,7 +182,7 @@ export function safetyNotes(name: string): string[] {
   const safeWith = SAFE_WITH_FLAG[name]
   if (safeWith) {
     notes.push(
-      `**Without \`${safeWith}\`, run by the person, not the agent.** It then overwrites what is there now. ` +
+      `**Without \`${safeWith}\`, run by the person, not the agent.** It then removes or overwrites what is there now. ` +
         'Follow the rules for destructive operations, and never add a flag that skips a confirmation.',
     )
   } else if (isPersonRun(name)) {

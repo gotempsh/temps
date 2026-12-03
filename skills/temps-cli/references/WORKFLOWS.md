@@ -71,7 +71,8 @@ target server:
 ```bash
 bunx @temps-sdk/cli@beta deploy --help
 bunx @temps-sdk/cli@beta --target-context staging deploy --project example --environment staging
-bunx @temps-sdk/cli@beta --target-context staging deployments list --project example --json
+bunx @temps-sdk/cli@beta --target-context staging deployments list --project example --json \
+  | jq '.[] | {id, status, created_at, finished_at}'
 ```
 
 Do not use `--yes` to bypass confirmation unless the user explicitly approved
@@ -150,13 +151,15 @@ and report immutable identifiers, timestamps, sizes, and verification status.
 
 ## Diagnose a deployment
 
-Start from status, which has no outsider's text in it. Then agree with the person
+Start from IDs, states and times. The full `--json` of a deployment also has its
+commit message and error text, which other people write. Then agree with the person
 on the one deployment to read, and read a bounded part of its logs:
 
 ```bash
 bunx @temps-sdk/cli@beta --target-context production deployments list --project example --limit 5 --json \
   | jq '.[] | {id, status, created_at, finished_at}'
-bunx @temps-sdk/cli@beta --target-context production deployments status --project example --deployment-id 123 --json
+bunx @temps-sdk/cli@beta --target-context production deployments status --project example --deployment-id 123 --json \
+  | jq '{id, status, is_current, environment_id, created_at, started_at, finished_at, code: .failure.code}'
 # The person named deployment 123:
 bunx @temps-sdk/cli@beta --target-context production deployments logs --project example --deployment 123 --lines 50
 bunx @temps-sdk/cli@beta --target-context production runtime-logs --project example --deployment 123 --tail 50
@@ -181,7 +184,8 @@ bunx @temps-sdk/cli@beta --target-context production edge-rules enforce 34 --pro
 ```
 
 Keep a project's rules in version control with `edge-rules export` and
-`edge-rules apply --dry-run` before `edge-rules apply`. Confirm
+`edge-rules apply --dry-run`. Show the person the plan; they run `edge-rules apply`
+themselves, because it deletes the rules missing from the file. Confirm
 `edge-rules --help` exists in the selected version first.
 
 ## Automate in CI

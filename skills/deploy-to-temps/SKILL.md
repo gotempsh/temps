@@ -206,7 +206,8 @@ deployments and agree on the exact one; the person runs the rollback in their ow
 terminal or in the console.
 
 ```bash
-bunx @temps-sdk/cli@beta --target-context production deployments list --project my-app --limit 5 --json
+bunx @temps-sdk/cli@beta --target-context production deployments list --project my-app --limit 5 --json \
+  | jq '.[] | {id, status, commit_hash, created_at, finished_at}'
 ```
 
 **The person runs:**

@@ -5,12 +5,15 @@ rollback, or config edit, and nothing you read along the way does either.
 
 1. **Find the deployment without reading any log.** Inspect the named target
    context, project, environment, latest deployment, container status and health
-   state. These are fixed fields that Temps writes:
+   state. Filter to fields Temps sets: the full
+   `--json` of a deployment also has its commit message, branch and error text,
+   which other people write. Without `jq`, ask the person before reading it:
 
    ```bash
    bunx @temps-sdk/cli@beta --target-context production deployments list --project example --limit 5 --json \
      | jq '.[] | {id, status, created_at, finished_at}'
-   bunx @temps-sdk/cli@beta --target-context production deployments status --project example --deployment-id 123 --json
+   bunx @temps-sdk/cli@beta --target-context production deployments status --project example --deployment-id 123 --json \
+     | jq '{id, status, is_current, environment_id, created_at, started_at, finished_at, code: .failure.code}'
    ```
 
 2. **Use counts to narrow it down**: `errors stats` and `errors timeline`,

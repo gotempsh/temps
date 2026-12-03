@@ -308,6 +308,8 @@ List the ingest keys of a project
 
 Create an ingest key; the key is printed once
 
+**Run by the person, not the agent.** It prints a credential, or a link that leads to one, which belongs in their own terminal and never in an agent session.
+
 **Options:**
 
 | Flag | Description | Default | Required |

@@ -85,7 +85,7 @@ Show what a plugin asks for, what it is allowed, and what it can reach
 
 Replace all host grants; --clear revokes all permissions immediately
 
-**With `--clear`, run by the person, not the agent.** It then removes or overwrites what is there. Follow the rules for destructive operations, and never add a flag that skips a confirmation.
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
 
 **Usage:** `plugin grants set <name> [options]`
 
@@ -282,8 +282,6 @@ Change simulated host permissions immediately
 ##### `plugin dev grants set`
 
 Replace all grants or revoke all with --clear
-
-**With `--clear`, run by the person, not the agent.** It then removes or overwrites what is there. Follow the rules for destructive operations, and never add a flag that skips a confirmation.
 
 **Options:**
 

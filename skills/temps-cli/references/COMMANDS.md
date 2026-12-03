@@ -4193,7 +4193,7 @@ Permanently delete one terminal backup
 
 Delete backups expired by their schedule retention policy
 
-**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
+**Without `--dry-run`, run by the person, not the agent.** It then removes or overwrites what is there now. Follow the rules for destructive operations, and never add a flag that skips a confirmation.
 
 **Options:**
 
@@ -5558,7 +5558,7 @@ List backups stored on an S3 source
 
 Restore a service from a backup (in-place, new service, or PITR)
 
-**Without `--new-service`, run by the person, not the agent.** It then overwrites what is there now. Follow the rules for destructive operations, and never add a flag that skips a confirmation.
+**Without `--new-service`, run by the person, not the agent.** It then removes or overwrites what is there now. Follow the rules for destructive operations, and never add a flag that skips a confirmation.
 
 **Options:**
 
@@ -6984,6 +6984,8 @@ Restore a deleted user
 Reset another user's password to a generated temporary one. The user is signed out of every browser session and must choose a new password at next sign-in
 
 **Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
+
+**Run by the person, not the agent.** It prints a credential, or a link that leads to one, which belongs in their own terminal and never in an agent session.
 
 **Options:**
 
@@ -9126,6 +9128,8 @@ Pair nodes this control plane dials: for a control plane nodes cannot reach (a l
 #### `nodes pair create`
 
 Start pairing the node at --address. Prints the one command to run on it; the control plane then dials it on the mesh port until it answers (30 minutes)
+
+**Run by the person, not the agent.** It prints a credential, or a link that leads to one, which belongs in their own terminal and never in an agent session.
 
 **Options:**
 
@@ -14469,7 +14473,7 @@ Print the rules as a file apply accepts
 
 Make the project rules match a file: rules are matched by name, changed ones updated, missing ones created, others deleted, then ordered as in the file
 
-**With `--file`, run by the person, not the agent.** It then removes or overwrites what is there. Follow the rules for destructive operations, and never add a flag that skips a confirmation.
+**Without `--dry-run`, run by the person, not the agent.** It then removes or overwrites what is there now. Follow the rules for destructive operations, and never add a flag that skips a confirmation.
 
 **Options:**
 
@@ -15138,6 +15142,8 @@ List the ingest keys of a project
 #### `logs keys create`
 
 Create an ingest key; the key is printed once
+
+**Run by the person, not the agent.** It prints a credential, or a link that leads to one, which belongs in their own terminal and never in an agent session.
 
 **Options:**
 
@@ -19657,6 +19663,8 @@ Resolve the preview URL for a port inside a sandbox
 ### `sandbox password`
 
 Generate, rotate, or clear the preview-URL password for a sandbox
+
+**Run by the person, not the agent.** It prints a credential, or a link that leads to one, which belongs in their own terminal and never in an agent session.
 
 **Usage:** `sandbox password <id> [options]`
 
@@ -24903,7 +24911,7 @@ Show what a plugin asks for, what it is allowed, and what it can reach
 
 Replace all host grants; --clear revokes all permissions immediately
 
-**With `--clear`, run by the person, not the agent.** It then removes or overwrites what is there. Follow the rules for destructive operations, and never add a flag that skips a confirmation.
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
 
 **Usage:** `plugin grants set <name> [options]`
 
@@ -25100,8 +25108,6 @@ Change simulated host permissions immediately
 ##### `plugin dev grants set`
 
 Replace all grants or revoke all with --clear
-
-**With `--clear`, run by the person, not the agent.** It then removes or overwrites what is there. Follow the rules for destructive operations, and never add a flag that skips a confirmation.
 
 **Options:**
 
