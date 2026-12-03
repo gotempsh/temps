@@ -309,9 +309,11 @@ readable at the hub, as today.
 
 #### What this does not cover
 
-- **`temps join --relay`** builds a userspace tunnel through an external
-  rendezvous that ADR-020 treats as untrusted. An exchange through it needs
-  authentication the rendezvous cannot forge, which is a design of its own.
+- **`temps join --relay`.** The flag still builds a userspace WireGuard
+  tunnel to the control plane, with no pair key, but relay joining is not in
+  use. D2 does not extend it. The code that builds that tunnel is removed
+  with D2, so that no path is left that brings a tunnel up outside these
+  rules.
 - **An actively malicious control plane.** One that interferes from a pair's
   first exchange can run the exchange with each end separately and know the
   key, which leaves that pair where every pair is today. It cannot do so
