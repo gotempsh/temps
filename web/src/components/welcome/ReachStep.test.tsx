@@ -81,3 +81,35 @@ test('Do this later waits while the plan is being saved', async () => {
     api.restore()
   }
 })
+
+test('a domain setup configured starts the step, and never follows to a tunnel', async () => {
+  const domain = '203-0-113-7.sslip.io'
+  const view = render(
+    <QueryClientProvider client={new QueryClient()}>
+      <MemoryRouter>
+        <ReachStep
+          facts={{ ...FACTS, configuredDomain: domain }}
+          onContinue={() => {}}
+        />
+      </MemoryRouter>
+    </QueryClientProvider>
+  )
+  const next = () =>
+    fireEvent.click(view.getByRole('button', { name: 'Continue' }))
+  const back = () => fireEvent.click(view.getByRole('button', { name: 'Back' }))
+  next()
+  next()
+  next()
+  expect((view.getByRole('textbox') as HTMLInputElement).value).toBe(domain)
+  back()
+  back()
+  fireEvent.click(view.getByRole('radio', { name: /Cloudflare Tunnel/ }))
+  next()
+  next()
+  const input = view.getByRole('textbox') as HTMLInputElement
+  expect(input.value).toBe('')
+  fireEvent.change(input, { target: { value: domain } })
+  next()
+  expect(view.getByText(/No record can be added under sslip.io/)).toBeTruthy()
+  expect(view.queryByText('Here is the plan')).toBeNull()
+})

@@ -1142,7 +1142,7 @@ fn every_build_maps_the_container_host_name_to_the_host_gateway() {
     assert!(builds > 0, "the builder constructs build options");
     assert_eq!(
         source
-            .matches("extrahosts: Some(BUILD_EXTRA_HOSTS.to_string()),")
+            .matches("extrahosts: build_extra_hosts(&docker, &request.image_name).await,")
             .count(),
         builds,
         "each build sets the extra host"
@@ -1151,4 +1151,84 @@ fn every_build_maps_the_container_host_name_to_the_host_gateway() {
         super::BUILD_EXTRA_HOSTS,
         "host.docker.internal:host-gateway"
     );
+}
+
+/// Runs an image build (with or without a log callback) against a daemon
+/// answering the default bridge network inspect as given, and returns the
+/// build requests' query strings. The build itself is refused: only the
+/// request matters.
+async fn build_queries(
+    bridge: Option<(u16, serde_json::Value)>,
+    with_log_callback: bool,
+) -> Vec<String> {
+    use temps_docker_capture::{FakeDocker, Method};
+
+    let fake = FakeDocker::start().await.expect("start the fake daemon");
+    if let Some((status, body)) = bridge {
+        fake.respond(Method::GET, "/networks/bridge", status, body);
+    }
+    let context = TempDir::new().expect("create a build context");
+    fs::write(context.path().join("Dockerfile"), "FROM scratch\n")
+        .await
+        .expect("write the Dockerfile");
+    let request = BuildRequest {
+        labels: Default::default(),
+        build_secrets: Default::default(),
+        cache_from: Vec::new(),
+        image_name: "app:latest".to_string(),
+        context_path: context.path().to_path_buf(),
+        dockerfile_path: None,
+        build_args: HashMap::new(),
+        build_args_buildkit: HashMap::new(),
+        platform: None,
+        log_path: context.path().join("build.log"),
+    };
+    let runtime = DockerRuntime::new(
+        Arc::new(fake.docker()),
+        false,
+        "temps-test-network".to_string(),
+    );
+    let result = if with_log_callback {
+        runtime
+            .build_image_with_callback(crate::BuildRequestWithCallback {
+                request,
+                log_callback: None,
+            })
+            .await
+    } else {
+        runtime.build_image(request).await
+    };
+    assert!(result.is_err(), "the fake daemon refuses every build");
+    fake.calls()
+        .into_iter()
+        .filter(|call| call.path == "/build")
+        .map(|call| call.query)
+        .collect()
+}
+
+/// With `"bridge": "none"` Docker cannot resolve the host gateway and fails
+/// the whole build, so the entry is left out; it stays when the network is
+/// there, and when the daemon does not say.
+#[tokio::test]
+async fn builds_map_the_host_gateway_only_where_docker_can_resolve_it() {
+    let absent = (
+        404,
+        serde_json::json!({ "message": "network bridge not found" }),
+    );
+    let busy = (500, serde_json::json!({ "message": "daemon is busy" }));
+    for with_log_callback in [false, true] {
+        for (bridge, mapped) in [
+            (None, true),
+            (Some(busy.clone()), true),
+            (Some(absent.clone()), false),
+        ] {
+            let queries = build_queries(bridge.clone(), with_log_callback).await;
+            assert_eq!(queries.len(), 1, "{bridge:?}: {queries:?}");
+            assert_eq!(
+                queries[0].contains("host-gateway"),
+                mapped,
+                "{bridge:?}: {queries:?}"
+            );
+        }
+    }
 }

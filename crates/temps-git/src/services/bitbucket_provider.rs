@@ -292,7 +292,21 @@ impl BitbucketRepo {
             .as_ref()
             .and_then(|l| l.clone.as_ref())
             .and_then(|links| links.iter().find(|c| c.name == "https"))
-            .map(|c| c.href.clone())
+            .map(|c| {
+                // Bitbucket's HTTPS links include a non-secret account name.
+                // Remove it at the provider boundary; the manager still rejects
+                // passwords and all other provider-returned userinfo.
+                if let Ok(mut url) = reqwest::Url::parse(&c.href) {
+                    if url.scheme() == "https"
+                        && url.host_str() == Some("bitbucket.org")
+                        && url.password().is_none()
+                        && url.set_username("").is_ok()
+                    {
+                        return url.to_string();
+                    }
+                }
+                c.href.clone()
+            })
             .unwrap_or_else(|| {
                 // Fallback: construct from full_name
                 format!("{}/{}.git", BASE_URL, self.full_name)
@@ -1834,6 +1848,36 @@ mod branch_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clone_links_remove_only_the_known_https_account_username() {
+        for (href, expected) in [
+            (
+                "https://account@bitbucket.org/owner/repository.git",
+                "https://bitbucket.org/owner/repository.git",
+            ),
+            (
+                "https://account:secret@bitbucket.org/owner/repository.git",
+                "https://account:secret@bitbucket.org/owner/repository.git",
+            ),
+            (
+                "https://account@example.com/owner/repository.git",
+                "https://account@example.com/owner/repository.git",
+            ),
+            (
+                "http://account@bitbucket.org/owner/repository.git",
+                "http://account@bitbucket.org/owner/repository.git",
+            ),
+        ] {
+            let repo: BitbucketRepo = serde_json::from_value(serde_json::json!({
+                "uuid": "synthetic-id", "name": "repository",
+                "full_name": "owner/repository", "is_private": true,
+                "links": {"clone": [{"name": "https", "href": href}]}
+            }))
+            .unwrap();
+            assert_eq!(repo.into_repository().clone_url, expected);
+        }
+    }
 
     fn make_pat_provider() -> BitbucketProvider {
         BitbucketProvider::new(AuthMethod::PersonalAccessToken {

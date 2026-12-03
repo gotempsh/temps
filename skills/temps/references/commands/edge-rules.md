@@ -92,6 +92,8 @@ Change a rule; only the given parts change
 
 Delete a rule
 
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
+
 **Usage:** `edge-rules delete <rule-id> [options]`
 
 **Options:**
@@ -206,6 +208,8 @@ Print the rules as a file apply accepts
 ### `edge-rules apply`
 
 Make the project rules match a file: rules are matched by name, changed ones updated, missing ones created, others deleted, then ordered as in the file
+
+**Without `--dry-run`, run by the person, not the agent.** It then removes or overwrites what is there now. Follow the rules for destructive operations, and never add a flag that skips a confirmation.
 
 **Options:**
 

@@ -7,6 +7,7 @@ pub mod compose_placement;
 pub mod edge_routes;
 pub mod internal_access_check;
 pub mod node_health;
+pub mod node_label_changes;
 pub mod node_pairing;
 pub mod node_pairing_admin;
 pub mod node_plugin_builder;

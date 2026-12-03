@@ -58,10 +58,10 @@ Add a new Git provider
 |------|-------------|---------|----------|
 | `-p, --provider <provider>` | Provider type (github, gitlab, bitbucket, gitea, generic) | - | No |
 | `-n, --name <name>` | Provider name | - | No |
-| `-t, --token <token>` | Personal access token (or Bitbucket access token / app password) | - | No |
+| `-t, --token <token>` | Personal access token (or Bitbucket access token / app password) (a secret: agents use `--token-file` or `--token-stdin`, never this flag) | - | No |
 | `--base-url <url>` | Instance base URL (GitLab/Gitea self-hosted; required for gitea) | - | No |
 | `--username <username>` | Bitbucket username (selects app-password auth) | - | No |
-| `--password <password>` | Bitbucket app password (used with --username) | - | No |
+| `--password <password>` | Bitbucket app password (used with --username) (a secret: agents use `--password-file` or `--password-stdin`, never this flag) | - | No |
 | `--clone-url <url>` | HTTPS clone URL (generic provider) | - | No |
 | `--token-username <username>` | HTTP Basic username for the token (generic; default x-access-token) | - | No |
 | `-y, --yes` | Skip confirmation prompts (for automation) | - | No |
@@ -74,6 +74,8 @@ Add a new Git provider
 ### `providers remove` (alias: `rm`)
 
 Remove a Git provider
+
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
 
 **Options:**
 
@@ -117,6 +119,8 @@ Deactivate a Git provider
 ### `providers safe-delete`
 
 Safely delete a Git provider (checks dependencies first)
+
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
 
 **Options:**
 
@@ -169,10 +173,10 @@ Connect a Git provider (github, gitlab, bitbucket, gitea, generic)
 |------|-------------|---------|----------|
 | `-p, --provider <provider>` | Provider type (github, gitlab, bitbucket, gitea, generic) | - | Yes |
 | `-n, --name <name>` | Provider name | - | No |
-| `-t, --token <token>` | Personal access token (or Bitbucket access token / app password) | - | No |
+| `-t, --token <token>` | Personal access token (or Bitbucket access token / app password) (a secret: agents use `--token-file` or `--token-stdin`, never this flag) | - | No |
 | `--base-url <url>` | Instance base URL (GitLab/Gitea self-hosted; required for gitea) | - | No |
 | `--username <username>` | Bitbucket username (selects app-password auth) | - | No |
-| `--password <password>` | Bitbucket app password (used with --username) | - | No |
+| `--password <password>` | Bitbucket app password (used with --username) (a secret: agents use `--password-file` or `--password-stdin`, never this flag) | - | No |
 | `--clone-url <url>` | HTTPS clone URL (generic provider) | - | No |
 | `--token-username <username>` | HTTP Basic username for the token (generic; default x-access-token) | - | No |
 | `-y, --yes` | Skip confirmation prompts (for automation) | - | No |
@@ -474,6 +478,8 @@ Show connection details for a provider
 
 Delete a Git connection
 
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
+
 **Options:**
 
 | Flag | Description | Default | Required |
@@ -521,8 +527,8 @@ Update access token for a Git connection
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `--id <id>` | Connection ID | - | Yes |
-| `-t, --token <token>` | New access token (prefer --token-file or --token-stdin, which keep it out of shell history) | - | No |
-| `--refresh-token <token>` | New refresh token, for providers whose access tokens expire (prefer --refresh-token-file or --refresh-token-stdin) | - | No |
+| `-t, --token <token>` | New access token (prefer --token-file or --token-stdin, which keep it out of shell history) (a secret: agents use `--token-file` or `--token-stdin`, never this flag) | - | No |
+| `--refresh-token <token>` | New refresh token, for providers whose access tokens expire (prefer --refresh-token-file or --refresh-token-stdin) (a secret: agents use `--refresh-token-file` or `--refresh-token-stdin`, never this flag) | - | No |
 | `--token-file <path>` | Read the new access token from a file (- reads stdin) instead of --token | - | No |
 | `--token-stdin` | Read the new access token from stdin instead of --token | - | No |
 | `--refresh-token-file <path>` | Read the new refresh token from a file (- reads stdin) instead of --refresh-token | - | No |

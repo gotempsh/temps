@@ -249,6 +249,21 @@ impl From<GitProviderManagerError> for Problem {
                 ))
                 .with_value("connection_id", connection_id)
                 .with_value("repository", repository),
+            // The provider, not the caller, chose the URL, so this is the
+            // upstream misbehaving rather than a bad request.
+            GitProviderManagerError::UnsafeCloneUrl {
+                connection_id,
+                ref repository,
+                ref source,
+                ..
+            } => problem_new(StatusCode::BAD_GATEWAY)
+                .with_title("Unsafe Clone URL")
+                .with_detail(format!(
+                    "Unsafe clone URL for '{}' through connection {}: {}",
+                    repository, connection_id, source
+                ))
+                .with_value("connection_id", connection_id)
+                .with_value("repository", repository.clone()),
             GitProviderManagerError::QueueError(msg) => problem_new(StatusCode::INTERNAL_SERVER_ERROR)
                 .with_title("Queue Error")
                 .with_detail(msg),
@@ -5269,5 +5284,27 @@ mod compose_preview_tests {
         );
         assert_eq!(compose_directory("compose.yaml"), ".");
         assert_eq!(compose_directory("./ops/compose.yaml"), "ops");
+    }
+}
+
+#[cfg(test)]
+mod unsafe_clone_url_tests {
+    use super::*;
+
+    #[test]
+    fn unsafe_clone_url_is_bad_gateway_without_url_credentials() {
+        let problem = Problem::from(GitProviderManagerError::UnsafeCloneUrl {
+            connection_id: 17,
+            repository: "owner/repository".to_string(),
+            url: "https://user:synthetic-password@example.com/repository.git".to_string(),
+            source: crate::services::git_provider_manager_trait::CloneUrlValidationError::EmbeddedCredentials,
+        });
+        assert_eq!(problem.status_code, StatusCode::BAD_GATEWAY);
+        assert_eq!(problem.body["connection_id"], 17);
+        assert_eq!(problem.body["repository"], "owner/repository");
+        assert_eq!(problem.body["title"], "Unsafe Clone URL");
+        let detail = problem.body["detail"].as_str().unwrap();
+        assert!(detail.contains("17") && detail.contains("owner/repository"));
+        assert!(!detail.contains("synthetic-password"));
     }
 }

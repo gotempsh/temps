@@ -22,8 +22,23 @@ use super::*;
 /// because it installs to `$HOME/.local/bin`. We `su - temps` after creating
 /// the user (see the trailing block) instead of running as root.
 pub fn dockerfile_for_runtime(runtime: &str) -> String {
+    dockerfile_with_builder_stages(PTY_AGENT_BUILDER_STAGES, runtime)
+}
+
+/// The Dockerfile the published multi-architecture images are built from.
+///
+/// The same image as [`dockerfile_for_runtime`], except that the helper
+/// binaries are cross-compiled on the build machine's own architecture.
+/// Under emulation, compiling them for the other architecture took over half
+/// an hour per image. Needs BuildKit (`--platform=$BUILDPLATFORM`), which the
+/// Docker API build of a local image does not use.
+pub fn published_dockerfile_for_runtime(runtime: &str) -> String {
+    dockerfile_with_builder_stages(CROSS_BUILDER_STAGES, runtime)
+}
+
+fn dockerfile_with_builder_stages(builder_stages: &str, runtime: &str) -> String {
     let (base, extra_packages, extra_run) = runtime_base_layer(runtime);
-    let mut dockerfile = String::from(PTY_AGENT_BUILDER_STAGES);
+    let mut dockerfile = String::from(builder_stages);
     dockerfile.push_str(&base_tools_section(
         base,
         extra_packages,
@@ -159,6 +174,50 @@ RUN apt-get update && apt-get install -y --no-install-recommends pkg-config libs
 RUN cargo build --release --bin temps-git-credential-helper --bin temps-git-credential-daemon \
     && strip target/release/temps-git-credential-helper \
     && strip target/release/temps-git-credential-daemon
+"#;
+
+/// [`PTY_AGENT_BUILDER_STAGES`] for a multi-architecture BuildKit build: the
+/// stages run natively and leave the target's binaries at the same paths.
+///
+/// Both crates are Rust plus ring's C and assembly, so a cross C compiler and
+/// the target's standard library are all they need; the release profile in
+/// their manifests already strips them.
+const CROSS_BUILDER_STAGES: &str = r#"FROM --platform=$BUILDPLATFORM rust:1-slim AS cross-toolchain
+ARG BUILDARCH
+ARG TARGETARCH
+RUN set -eu; \
+    case "$TARGETARCH" in \
+        amd64) triple=x86_64-unknown-linux-gnu; gnu=x86-64-linux-gnu; gcc=x86_64-linux-gnu-gcc ;; \
+        arm64) triple=aarch64-unknown-linux-gnu; gnu=aarch64-linux-gnu; gcc=aarch64-linux-gnu-gcc ;; \
+        *) echo "unsupported target architecture: $TARGETARCH" >&2; exit 1 ;; \
+    esac; \
+    echo "export CARGO_BUILD_TARGET=$triple" > /etc/cross.env; \
+    if [ "$TARGETARCH" != "$BUILDARCH" ]; then \
+        apt-get update; \
+        apt-get install -y --no-install-recommends "gcc-$gnu" "libc6-dev-$TARGETARCH-cross"; \
+        rm -rf /var/lib/apt/lists/*; \
+        rustup target add "$triple"; \
+        triple_env=$(echo "$triple" | tr '-' '_'); \
+        echo "export CC_$triple_env=$gcc" >> /etc/cross.env; \
+        echo "export CARGO_TARGET_$(echo "$triple_env" | tr '[:lower:]' '[:upper:]')_LINKER=$gcc" >> /etc/cross.env; \
+    fi
+
+FROM --platform=$BUILDPLATFORM cross-toolchain AS pty-agent-builder
+WORKDIR /build
+COPY pty-agent/ ./
+RUN . /etc/cross.env \
+    && cargo build --release --bin temps-pty-agent \
+    && mkdir -p target/release \
+    && cp "target/$CARGO_BUILD_TARGET/release/temps-pty-agent" target/release/
+
+FROM --platform=$BUILDPLATFORM cross-toolchain AS git-credential-builder
+WORKDIR /build
+COPY git-credential/ ./
+RUN . /etc/cross.env \
+    && cargo build --release --bin temps-git-credential-helper --bin temps-git-credential-daemon \
+    && mkdir -p target/release \
+    && cp "target/$CARGO_BUILD_TARGET/release/temps-git-credential-helper" \
+        "target/$CARGO_BUILD_TARGET/release/temps-git-credential-daemon" target/release/
 "#;
 
 /// The base image with the system packages every sandbox needs: apt
@@ -838,10 +897,10 @@ mod golden_tests {
     //! generates. The sandbox image is built from this text, so any change
     //! to it, intended or not, must show up as a fixture diff. Regenerate a
     //! fixture with
-    //! `cargo run -p temps-sandbox-providers --example print_dockerfile -- <runtime>`
+    //! `cargo run -p temps-sandbox-providers --example print_dockerfile -- <runtime> --local`
     //! redirected into `tests/fixtures/golden/sandbox-dockerfile-<runtime>.txt`.
 
-    use super::dockerfile_for_runtime;
+    use super::{dockerfile_for_runtime, published_dockerfile_for_runtime};
 
     const GOLDEN: &[(&str, &str)] = &[
         (
@@ -906,6 +965,52 @@ mod golden_tests {
         let (_, node) = GOLDEN[0];
         for runtime in ["", "unknown", "NODE", "node20"] {
             assert_matches_golden(runtime, node, &dockerfile_for_runtime(runtime));
+        }
+    }
+
+    /// A published image differs from a locally built one only in how the
+    /// helper binaries are compiled: natively, whatever the target.
+    #[test]
+    fn a_published_dockerfile_compiles_natively_and_is_otherwise_the_local_one() {
+        for (runtime, _) in GOLDEN {
+            let published = published_dockerfile_for_runtime(runtime);
+            let builders = published
+                .strip_suffix(
+                    dockerfile_for_runtime(runtime)
+                        .strip_prefix(super::PTY_AGENT_BUILDER_STAGES)
+                        .expect("the local builder stages come first"),
+                )
+                .expect("the image itself is the same");
+
+            let stages: Vec<&str> = builders
+                .lines()
+                .filter(|line| line.starts_with("FROM "))
+                .collect();
+            assert_eq!(stages.len(), 3, "{stages:?}");
+            for stage in stages {
+                assert!(
+                    stage.starts_with("FROM --platform=$BUILDPLATFORM "),
+                    "{stage} would run under emulation"
+                );
+            }
+            // The image copies the binaries from these stages and paths.
+            for copied in published
+                .lines()
+                .filter(|line| line.starts_with("COPY --from="))
+            {
+                let mut parts = copied.split_whitespace().skip(1);
+                let stage = parts.next().and_then(|from| from.strip_prefix("--from="));
+                let source = parts.next().expect("a source path");
+                let stage = stage.expect("a stage");
+                assert!(builders.contains(&format!(" AS {stage}\n")), "{copied}");
+                let binary = source
+                    .strip_prefix("/build/target/release/")
+                    .expect("a path the stages write");
+                assert!(
+                    builders.contains(&format!("$CARGO_BUILD_TARGET/release/{binary}\"")),
+                    "{copied}"
+                );
+            }
         }
     }
 

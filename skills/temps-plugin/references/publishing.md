@@ -178,6 +178,15 @@ repository URL. If the configured CLI supports these commands:
 ```sh
 bunx --bun @temps-sdk/cli plugin add-service --project <service-id> --environment <environment-id>
 bunx --bun @temps-sdk/cli plugin services
+bunx --bun @temps-sdk/cli plugin grants get route-checker
+```
+
+`plugin grants set` replaces the whole list: it revokes every permission it does not
+repeat. Show the administrator what `get` prints and the complete list you propose.
+
+**The person runs:**
+
+```bash person-runs
 bunx --bun @temps-sdk/cli plugin grants set route-checker --grant events_read
 ```
 

@@ -2209,16 +2209,103 @@ mod tests {
         assert!(log.contains(&sha), "{log:?}");
     }
 
-    /// A bare origin built with the git CLI and addressed over `file://`:
-    /// `main` (two commits), a branch `stable` one commit behind `main`, an
+    // Exercise the real Git HTTP transport, including shallow fetches, without
+    // enabling file transport in the production temps-git dependency.
+    async fn public_git_http_fixture(
+        axum::extract::State(root): axum::extract::State<std::path::PathBuf>,
+        request: axum::extract::Request,
+    ) -> axum::response::Response {
+        use std::process::Stdio;
+        use tokio::io::AsyncWriteExt;
+        let (parts, body) = request.into_parts();
+        let body = axum::body::to_bytes(body, 1024 * 1024).await.unwrap();
+        let mut child = tokio::process::Command::new("git")
+            .arg("http-backend")
+            .env("GIT_PROJECT_ROOT", root)
+            .env("GIT_HTTP_EXPORT_ALL", "1")
+            .env("REQUEST_METHOD", parts.method.as_str())
+            .env("PATH_INFO", parts.uri.path())
+            .env("QUERY_STRING", parts.uri.query().unwrap_or(""))
+            .env("CONTENT_LENGTH", body.len().to_string())
+            .env(
+                "CONTENT_TYPE",
+                parts
+                    .headers
+                    .get("content-type")
+                    .and_then(|h| h.to_str().ok())
+                    .unwrap_or(""),
+            )
+            .env(
+                "HTTP_GIT_PROTOCOL",
+                parts
+                    .headers
+                    .get("git-protocol")
+                    .and_then(|h| h.to_str().ok())
+                    .unwrap_or(""),
+            )
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("start fixture Git HTTP backend");
+        let output = tokio::time::timeout(std::time::Duration::from_secs(20), async move {
+            let mut stdin = child.stdin.take().unwrap();
+            stdin.write_all(&body).await.unwrap();
+            drop(stdin);
+            child.wait_with_output().await.unwrap()
+        })
+        .await
+        .expect("fixture Git HTTP backend must finish");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let split = output
+            .stdout
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("CGI response header terminator");
+        let headers = std::str::from_utf8(&output.stdout[..split]).unwrap();
+        let mut response = axum::response::Response::builder();
+        for line in headers.lines() {
+            let (name, value) = line.split_once(':').expect("CGI response header");
+            if name.eq_ignore_ascii_case("status") {
+                response = response.status(
+                    value
+                        .split_whitespace()
+                        .next()
+                        .unwrap()
+                        .parse::<u16>()
+                        .unwrap(),
+                );
+            } else {
+                response = response.header(name, value.trim());
+            }
+        }
+        response
+            .body(axum::body::Body::from(output.stdout[split + 4..].to_vec()))
+            .unwrap()
+    }
+
+    /// A bare origin built with the git CLI and served over smart HTTP:
+    /// `main` (three commits), a branch `stable` at the first commit, an
     /// annotated tag `v1.0.0` and a lightweight tag `v0.9`. Each commit holds
     /// a different `version.txt`, so the checked-out content proves the ref.
     struct PublicOrigin {
+        server: tokio::task::JoinHandle<()>,
         _dir: tempfile::TempDir,
         url: String,
         first: String,
         second: String,
         main_tip: String,
+    }
+
+    impl Drop for PublicOrigin {
+        fn drop(&mut self) {
+            self.server.abort();
+        }
     }
 
     fn public_origin() -> Option<PublicOrigin> {
@@ -2268,8 +2355,20 @@ mod tests {
             &work.display().to_string(),
             &bare.display().to_string(),
         ])?;
+        let listener =
+            std::net::TcpListener::bind("127.0.0.1:0").expect("bind fixture HTTP listener");
+        let address = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+        let app = axum::Router::new()
+            .route("/{*path}", axum::routing::any(public_git_http_fixture))
+            .with_state(dir.path().to_path_buf());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
         Some(PublicOrigin {
-            url: format!("file://{}", bare.display()),
+            server,
+            url: format!("http://{address}/origin.git"),
             _dir: dir,
             first,
             second,
@@ -2305,7 +2404,7 @@ mod tests {
             "download_repo".to_string(),
             "example".to_string(),
             "service".to_string(),
-            "file:///placeholder".to_string(),
+            "https://example.com/placeholder.git".to_string(),
             Arc::new(MockGitProviderManager),
             test_scratch_root(),
         )

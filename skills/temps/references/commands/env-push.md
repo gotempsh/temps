@@ -8,6 +8,8 @@ Apply [the CLI runtime and safety contract](../cli-runtime.md) before executing 
 
 Push environment variables from a .env file
 
+**With `--overwrite`, run by the person, not the agent.** It then removes or overwrites what is there. Follow the rules for destructive operations, and never add a flag that skips a confirmation.
+
 **Usage:** `env:push [file] [options]`
 
 **Options:**

@@ -4,6 +4,7 @@
 import type { Command } from 'commander'
 import { writeFile } from 'node:fs/promises'
 import { createProgram } from '../cli.js'
+import { safeSecretFlags, safetyNotes } from '../lib/command-safety.js'
 import { colors, newline, header } from '../ui/output.js'
 
 interface CommandInfo {
@@ -105,6 +106,11 @@ function generateMarkdown(commands: CommandInfo[], level = 2, format: 'markdown'
       md += `${cmd.description}\n\n`
     }
 
+    // The Markdown reference is the one agents read; the MDX page is for people.
+    if (format === 'markdown') {
+      for (const note of safetyNotes(cmd.name)) md += `${note}\n\n`
+    }
+
     // Headings stay the bare command name (they name the routed reference
     // files and anchors), so positional arguments are shown here.
     if (cmd.arguments) {
@@ -123,6 +129,14 @@ function generateMarkdown(commands: CommandInfo[], level = 2, format: 'markdown'
         let escapedDesc = opt.description.replace(/\|/g, '\\|')
         if (format === 'mdx') {
           escapedDesc = escapeForMdx(escapedDesc)
+        } else {
+          const safer = safeSecretFlags(
+            opt.flags,
+            cmd.options.map((other) => other.flags),
+          )
+          if (safer.length > 0) {
+            escapedDesc += ` (a secret: agents use \`${safer.join('` or `')}\`, never this flag)`
+          }
         }
         md += `| \`${opt.flags.replace(/\|/g, '\\|')}\` | ${escapedDesc} | ${defaultVal} | ${required} |\n`
       }

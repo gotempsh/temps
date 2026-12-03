@@ -135,7 +135,7 @@ Create a project secret (mounted at /run/secrets/<KEY> on the next deployment). 
 |------|-------------|---------|----------|
 | `-p, --project <project>` | Project slug or ID | - | No |
 | `-k, --key <key>` | Secret key — becomes the filename at /run/secrets/<KEY>. Letters, digits, underscore; must start with a letter or underscore. | - | Yes |
-| `-v, --value <value>` | Secret value on the command line (<=1 MiB; visible in shell history and `ps`). `-v @path` reading a file is deprecated: use --value-file | - | No |
+| `-v, --value <value>` | Secret value on the command line (<=1 MiB; visible in shell history and `ps`). `-v @path` reading a file is deprecated: use --value-file (a secret: agents use `--value-file` or `--value-stdin`, never this flag) | - | No |
 | `-e, --environment <name>` | Scope to one environment (repeatable; default: all) | `` | No |
 | `-s, --service <name>` | Docker Compose service allowed to read this secret (repeatable; default: every service). Ignored for non-Compose projects, which deploy a single container. | `` | No |
 | `--include-in-preview` | Also mount this secret in preview environments | - | No |
@@ -154,7 +154,7 @@ Update a project secret (a redeploy is required for running containers to pick i
 |------|-------------|---------|----------|
 | `-p, --project <project>` | Project slug or ID | - | No |
 | `-k, --key <key>` | Key of the secret to update | - | Yes |
-| `-v, --value <value>` | New value on the command line (<=1 MiB; visible in shell history). `-v @path` is deprecated: use --value-file. Give no value source to keep the existing value. | - | No |
+| `-v, --value <value>` | New value on the command line (<=1 MiB; visible in shell history). `-v @path` is deprecated: use --value-file. Give no value source to keep the existing value. (a secret: agents use `--value-file` or `--value-stdin`, never this flag) | - | No |
 | `-e, --environment <name>` | Replace environment scoping (repeatable) | `` | No |
 | `-s, --service <name>` | Replace the Docker Compose service scope (repeatable). Pass none to keep the current scope; use --all-services to widen it back to every service. | `` | No |
 | `--all-services` | Deliver to every Compose service, clearing any per-service scope | - | No |
@@ -168,6 +168,8 @@ Update a project secret (a redeploy is required for running containers to pick i
 #### `projects secrets delete` (alias: `rm`)
 
 Delete a project secret
+
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
 
 **Usage:** `projects secrets delete <key> [options]`
 
@@ -453,6 +455,8 @@ Update deployment configuration (resources, replicas)
 
 Delete a service
 
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
+
 **Options:**
 
 | Flag | Description | Default | Required |
@@ -568,6 +572,8 @@ Resolved env vars for a project (manual + integration-sourced, merged)
 
 Reveal the plaintext value of a resolved environment variable
 
+**Run by the person, not the agent.** It prints a credential, or a link that leads to one, which belongs in their own terminal and never in an agent session.
+
 **Usage:** `projects get-resolved-environment-variable-value <key> [options]`
 
 **Options:**
@@ -655,6 +661,8 @@ Add a new environment domain
 
 Delete an environment domain
 
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
+
 **Usage:** `projects delete-environment-domain <env-id> <domain-id> [options]`
 
 **Options:**
@@ -684,6 +692,8 @@ Rename the auto-managed subdomain for an environment
 ### `projects teardown-environment`
 
 Teardown an environment and all its active deployments
+
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
 
 **Usage:** `projects teardown-environment <env-id> [options]`
 

@@ -119,6 +119,10 @@ TEMPS_API_URL=http://localhost:<8080+slot*10> bunx @temps-sdk/cli mcp add claude
   --api-key <key> --yes
 ```
 
+Use only a throwaway key of a local slot this way. For any other instance, the
+person runs the login and the wizard in a terminal of their own: both print a link
+or a key that an agent must not see.
+
 Then drive the protocol directly with `curl` -- this is the fastest way to verify
 the server side without depending on any particular AI client being installed:
 

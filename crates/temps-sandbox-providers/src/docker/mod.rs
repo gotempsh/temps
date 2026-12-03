@@ -61,7 +61,10 @@ pub use files::{
     directory_upload_files, stage_directory_upload, DirectoryUploadPlan, SkippedUploadEntry,
     UploadSkipReason,
 };
-pub use image::{dockerfile_for_runtime, image_name_for_runtime, SANDBOX_IMAGE_VERSION};
+pub use image::{
+    dockerfile_for_runtime, image_name_for_runtime, published_dockerfile_for_runtime,
+    SANDBOX_IMAGE_VERSION,
+};
 
 pub(crate) use create::{HOME_VOLUME_PREFIX, HOME_VOLUME_SCHEME};
 pub use network::{sandbox_network_name, SANDBOX_PREVIEW_GATEWAY_LABEL};

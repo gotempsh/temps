@@ -530,6 +530,18 @@ class OnRequestTests(unittest.TestCase):
             with self.subTest(label=label):
                 self.assertIn(f'"{label}": ', classifier)
 
+    def test_the_golden_container_create_tests_run_once_and_unasked(self) -> None:
+        # They need no Docker daemon, and as an on-request suite they let a
+        # changed container-create request merge with stale fixtures.
+        groups = [selection for selection in coverage.selections(coverage.REPO_ROOT) if ":" not in selection.name]
+        for package in ("temps-deployer", "temps-node-agent", "temps-providers", "temps-sandbox-providers"):
+            binary = coverage.TestBinary(package, "golden_container_create", "test")
+            with self.subTest(package=package):
+                self.assertEqual(
+                    [selection.name for selection in groups if coverage.may_select(selection, binary)],
+                    ["unit-integration"],
+                )
+
     def test_the_required_groups_of_the_real_workflow_are_the_unit_groups(self) -> None:
         # Everything else rust-tests.yml selects waits for a label on a pull
         # request; test-classify-ci-changes.py pins the jobs to that.

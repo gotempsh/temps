@@ -21,6 +21,22 @@ pub struct NodeArchitectureChangedAudit {
     pub to: String,
 }
 
+/// A node reported scheduling labels different from the stored ones.
+///
+/// Labels decide which environments may be placed on the node and are reported
+/// by the node itself (ADR-091), so a change is either an operator running
+/// `temps agent labels` on the worker or something else speaking as it.
+#[derive(Debug, Clone, Serialize)]
+pub struct NodeLabelsChangedAudit {
+    pub context: AuditContext,
+    pub node_id: i32,
+    pub node_name: String,
+    /// Sorted by key; at most [`crate::services::node_label_changes::MAX_LABEL_CHANGES`].
+    pub changes: Vec<crate::services::node_label_changes::NodeLabelChange>,
+    /// Changed labels left out of `changes`.
+    pub omitted: usize,
+}
+
 /// Cluster DNS was turned on because a worker joined and no operator had
 /// decided either way. A settings change no user made, so it is recorded with
 /// the node that caused it.
@@ -332,6 +348,7 @@ macro_rules! impl_audit_operation {
 }
 
 impl_audit_operation!(NodeArchitectureChangedAudit, "NODE_ARCHITECTURE_CHANGED");
+impl_audit_operation!(NodeLabelsChangedAudit, "NODE_LABELS_CHANGED");
 impl_audit_operation!(
     ClusterDnsEnabledForWorkerAudit,
     "CLUSTER_DNS_ENABLED_FOR_WORKER"

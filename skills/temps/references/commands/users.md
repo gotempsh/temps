@@ -58,7 +58,7 @@ Create a new user
 |------|-------------|---------|----------|
 | `-u, --username <username>` | Username | - | No |
 | `-e, --email <email>` | Email address | - | No |
-| `-p, --password <password>` | Password (if not provided, invite email will be sent) | - | No |
+| `-p, --password <password>` | Password (if not provided, invite email will be sent) (a secret: agents use `--password-file` or `--password-stdin`, never this flag) | - | No |
 | `-r, --roles <roles>` | Comma-separated roles (admin, user) | - | No |
 | `--must-change-password` | Make the user choose a new password at first sign-in | - | No |
 | `-y, --yes` | Skip confirmation prompts (for automation) | - | No |
@@ -79,6 +79,8 @@ Show current user info
 ### `users remove` (alias: `rm`)
 
 Remove a user
+
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
 
 **Options:**
 
@@ -102,6 +104,10 @@ Restore a deleted user
 
 Reset another user's password to a generated temporary one. The user is signed out of every browser session and must choose a new password at next sign-in
 
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
+
+**Run by the person, not the agent.** It prints a credential, or a link that leads to one, which belongs in their own terminal and never in an agent session.
+
 **Options:**
 
 | Flag | Description | Default | Required |
@@ -113,6 +119,8 @@ Reset another user's password to a generated temporary one. The user is signed o
 ### `users reset-mfa`
 
 Remove another user's MFA (authenticator and recovery codes) after they lost both. The user is signed out of every session. Password sign-in is blocked when require_mfa_for_admins applies; arrange SSO access or a temporary policy change before resetting MFA. Otherwise, sign in with a password to enroll again
+
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
 
 **Options:**
 

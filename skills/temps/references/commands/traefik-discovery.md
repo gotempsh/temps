@@ -98,6 +98,8 @@ Authorize Temps to obtain a Let's Encrypt certificate for a discovered route (Pa
 
 Remove TLS authorization for a discovered route. Stops Temps from attempting renewal. Does NOT delete the certificate — use `temps domains delete <host>` to remove the certificate itself.
 
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
+
 **Usage:** `traefik-discovery tls revoke <host> [options]`
 
 **Options:**
