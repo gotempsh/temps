@@ -43,6 +43,9 @@ pub(super) struct Entry {
     pub gid: u32,
     /// Seconds since the epoch.
     pub modified: i64,
+    /// When the content or any attribute last changed. Unlike `modified`,
+    /// nothing in a container can set it.
+    pub changed: i64,
 }
 
 impl From<FileStat> for Entry {
@@ -65,6 +68,7 @@ impl From<FileStat> for Entry {
             uid: stat.st_uid,
             gid: stat.st_gid,
             modified: stat.st_mtime as i64,
+            changed: stat.st_ctime as i64,
         }
     }
 }

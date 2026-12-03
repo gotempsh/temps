@@ -4,7 +4,8 @@
 //! Tests for [`super`] that need no Docker daemon.
 
 use super::capture::{
-    copy_checkout_content, measure_checkout_content, require_free_space, CaptureBudget,
+    check_free_space, copy_checkout_content, measure_checkout_content, require_free_space,
+    CaptureBudget,
 };
 use super::previous::is_checkout_path;
 use super::storage::{apply_seed, disposition, read_pending, write_pending};
@@ -359,26 +360,81 @@ async fn a_path_that_left_the_repository_keeps_its_storage() {
     assert_eq!(read(data.join("database")), "rows");
 }
 
+/// The stack that could write to it runs until the read-only one starts, so
+/// only the deployment after that can know there is nothing to keep.
 #[tokio::test]
 async fn a_volume_made_read_only_is_exact_unless_the_application_wrote_to_it() {
     let host = Host::new();
     let writable = volumes(&["./a:/a", "./b:/b"]);
     let read_only = volumes(&["./a:/a:ro", "./b:/b:ro"]);
-    let (model, _) = host
+    let (before, _) = host
         .deploy(&writable, &[("a/f", "v1"), ("b/f", "v1")])
         .await;
-    fs::write(source(&model, 1).join("database"), "rows").unwrap();
+    let checkout = Host::checkout(&[("a/f", "v2"), ("b/f", "v2")]);
+    let (_, _, generation) = host.prepare(&read_only, checkout.path()).await.unwrap();
+    // After the candidate was prepared, before the old stack stopped.
+    fs::write(source(&before, 1).join("database"), "rows").unwrap();
+    host.executor
+        .apply_bind_seeds(PROJECT, &generation)
+        .await
+        .unwrap();
+    for index in [0, 1] {
+        assert_eq!(read(source(&before, index).join("f")), "v2");
+    }
 
     let (after, warnings) = host
-        .deploy(&read_only, &[("a/f", "v2"), ("b/f", "v2")])
+        .deploy(&read_only, &[("a/f", "v3"), ("b/f", "v3")])
         .await;
 
     assert!(source(&after, 0).starts_with(host.data.path().join(COMPOSE_FILES_DIR)));
-    assert_eq!(read(source(&after, 0).join("f")), "v2");
-    assert_eq!(source(&after, 1), source(&model, 1));
+    assert_eq!(read(source(&after, 0).join("f")), "v3");
+    assert_eq!(source(&after, 1), source(&before, 1));
     assert_eq!(read(source(&after, 1).join("database")), "rows");
+    assert_eq!(read(source(&after, 1).join("f")), "v3");
     assert_eq!(warnings.len(), 1, "{warnings:?}");
     assert!(warnings[0].contains("./b"), "{warnings:?}");
+
+    // Writable again: the same storage.
+    let (model, _) = host
+        .deploy(&writable, &[("a/f", "v4"), ("b/f", "v4")])
+        .await;
+    assert_eq!(source(&model, 1), source(&before, 1));
+    assert_eq!(read(source(&model, 0).join("f")), "v4");
+}
+
+#[tokio::test]
+async fn a_config_is_the_repository_file_even_when_a_volume_writes_to_that_path() {
+    let host = Host::new();
+    let compose = "services:\n  app:\n    image: alpine\n    configs: [c]\n    volumes:\n      - ./app.conf:/app.conf\nconfigs:\n  c:\n    file: ./app.conf\n";
+    let (model, _) = host.deploy(compose, &[("app.conf", "v1")]).await;
+    fs::write(source(&model, 0), "app").unwrap();
+
+    let (model, _) = host.deploy(compose, &[("app.conf", "v2")]).await;
+
+    assert_eq!(read(source(&model, 0)), "app");
+    let config = model["configs"]["c"]["file"].as_str().unwrap();
+    assert_eq!(read(PathBuf::from(config)), "v2");
+}
+
+/// Equal content is not proof that Temps wrote it.
+#[tokio::test]
+async fn a_file_the_application_wrote_first_stays_its_own() {
+    let host = Host::new();
+    let compose = volumes(&["./data:/data"]);
+    let (model, _) = host.deploy(&compose, &[("data/seed", "v1")]).await;
+    let data = source(&model, 0);
+    fs::write(data.join("settings"), "same").unwrap();
+    fs::write(data.join("seed"), "changed").unwrap();
+
+    let same = [("data/settings", "same"), ("data/seed", "changed")];
+    let (_, warnings) = host.deploy(&compose, &same).await;
+    assert_eq!(warnings, Vec::<String>::new());
+    let newer = [("data/settings", "newer"), ("data/seed", "newer")];
+    let (_, warnings) = host.deploy(&compose, &newer).await;
+
+    assert_eq!(read(data.join("settings")), "same");
+    assert_eq!(read(data.join("seed")), "changed");
+    assert!(warnings[0].contains("settings"), "{warnings:?}");
 }
 
 /// A database file that only looks unchanged because its changes are still in
@@ -595,7 +651,17 @@ async fn nested_sources_have_separate_storage_and_say_so() {
         "{warnings:?}"
     );
 
-    // One service mounting both never sees the outer copy of the inner path.
+    // Nor does one service see its own writes at the outer path.
+    let host = Host::new();
+    let (_, warnings) = host
+        .deploy(
+            &volumes(&["./public:/public", "./public/uploads:/uploads"]),
+            &[("public/uploads/a", "v1")],
+        )
+        .await;
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+
+    // Mounting the inner path over its place in the outer one hides that copy.
     let host = Host::new();
     let (_, warnings) = host
         .deploy(
@@ -686,7 +752,10 @@ fn copies_are_bounded() {
         &mut CaptureBudget::new(15, 100)
     )
     .is_err());
-    assert!(require_free_space(to.path(), 1).is_ok());
+    let mib = 1024 * 1024;
+    assert!(check_free_space(to.path(), mib, 65 * mib).is_ok());
+    assert!(check_free_space(to.path(), mib, 65 * mib - 1).is_err());
+    assert!(require_free_space(&to.path().join("absent/dir"), 0).is_ok());
     let error = require_free_space(&to.path().join("absent/dir"), u64::MAX / 2)
         .unwrap_err()
         .to_string();
@@ -737,6 +806,35 @@ fn only_paths_in_a_checkout_count_as_previous() {
     }
 }
 
+/// What an earlier version left in a checkout, below a directory Temps checks
+/// source out to.
+fn previous_checkout(files: &[(&str, &str)]) -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let checkout = dir
+        .path()
+        .join("deployment-scratch/deployment-1/repository");
+    for (path, content) in files {
+        let path = checkout.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+    (dir, checkout)
+}
+
+fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+}
+
+/// A container created after everything written so far, and before anything
+/// written from now on.
+fn created_now() -> i64 {
+    std::thread::sleep(std::time::Duration::from_millis(1_100));
+    now()
+}
+
 fn seed_from(previous: &Path, created: i64) -> Seed {
     let previous = serde_json::from_value(serde_json::json!({
         "path": previous,
@@ -746,6 +844,7 @@ fn seed_from(previous: &Path, created: i64) -> Seed {
     Seed {
         written: "./data".to_string(),
         storage: "data-0123".to_string(),
+        read_only: false,
         previous: Some(previous),
     }
 }
@@ -764,57 +863,133 @@ fn set_modified(path: PathBuf, seconds: u64) {
 #[test]
 fn data_left_in_a_previous_checkout_is_copied_and_never_removed() {
     let dir = tempfile::tempdir().unwrap();
-    let old = Host::checkout(&[
-        ("data/database", "rows"),
+    let (_old, old) = previous_checkout(&[
         ("data/seed", "v1"),
-        ("data/edited", "app"),
-        ("data/sub/upload", "file"),
-        ("data/.env.temps", "the application's own file"),
+        ("data/edited", "v1"),
+        ("data/restored", "v1"),
+        ("data/current", "v1"),
+        ("data/same", "v2"),
     ]);
-    for name in ["database", "seed", "sub/upload", ".env.temps"] {
-        set_modified(old.path().join("data").join(name), 1_000);
+    let created = created_now();
+    for (name, content) in [
+        ("database", "rows"),
+        ("edited", "app"),
+        ("restored", "backup"),
+        (".env.temps", "the application's own file"),
+    ] {
+        fs::write(old.join("data").join(name), content).unwrap();
     }
-    set_modified(old.path().join("data/edited"), 3_000);
-    symlink("database", old.path().join("data/link")).unwrap();
+    fs::create_dir(old.join("data/sub")).unwrap();
+    fs::write(old.join("data/sub/upload"), "file").unwrap();
+    fs::write(old.join("data/same"), "v2").unwrap();
+    // A restored backup keeps its old modification time.
+    set_modified(old.join("data/restored"), 1_000);
+    symlink("database", old.join("data/link")).unwrap();
+    fs::remove_file(old.join("data/current")).unwrap();
+    symlink("database", old.join("data/current")).unwrap();
     let staged = Host::checkout(&[
         ("data-0123/seed", "v2"),
         ("data-0123/edited", "v2"),
+        ("data-0123/restored", "v2"),
+        ("data-0123/current", "v2"),
+        ("data-0123/same", "v2"),
         ("data-0123/new", "v2"),
     ]);
     let binds = dir.path().join("binds");
     let records = dir.path().join("records");
+    let seed = seed_from(&old.join("data"), created);
+    let apply = || {
+        apply_seed(
+            &binds,
+            &records,
+            staged.path(),
+            &seed,
+            &mut CaptureBudget::for_previous_copy(),
+        )
+        .unwrap()
+    };
 
-    let warnings = apply_seed(
-        &binds,
-        &records,
-        staged.path(),
-        &seed_from(&old.path().join("data"), 2_000),
-        &mut CaptureBudget::for_previous_copy(),
-    )
-    .unwrap();
+    let warnings = apply();
 
     let data = binds.join("data-0123");
     assert_eq!(read(data.join("database")), "rows");
     assert_eq!(read(data.join("sub/upload")), "file");
     assert_eq!(read(data.join("edited")), "app");
+    assert_eq!(read(data.join("restored")), "backup");
     assert_eq!(read(data.join("seed")), "v2");
     assert_eq!(read(data.join("new")), "v2");
     assert_eq!(read(data.join(".env.temps")), "the application's own file");
-    assert_eq!(
-        fs::read_link(data.join("link")).unwrap(),
-        Path::new("database")
-    );
-    assert!(warnings[0].contains("edited"), "{warnings:?}");
-    assert_eq!(read(old.path().join("data/database")), "rows");
-    assert_eq!(read(old.path().join("data/seed")), "v1");
+    for link in ["link", "current"] {
+        assert_eq!(
+            fs::read_link(data.join(link)).unwrap(),
+            Path::new("database")
+        );
+    }
+    for name in ["edited", "restored", "current"] {
+        assert!(warnings[0].contains(name), "{warnings:?}");
+    }
+    assert_eq!(read(old.join("data/database")), "rows");
+    assert_eq!(read(old.join("data/seed")), "v1");
+
+    // What is the repository's keeps following it.
+    for name in ["same", "seed"] {
+        fs::write(staged.path().join("data-0123").join(name), "v3").unwrap();
+    }
+    apply();
+    assert_eq!(read(data.join("same")), "v3");
+    assert_eq!(read(data.join("seed")), "v3");
+}
+
+/// A container that mounted the whole checkout can put a link to a host
+/// directory above another service's volume.
+#[test]
+fn links_on_the_way_to_previous_data_are_never_followed() {
+    let outside = tempfile::tempdir().unwrap();
+    fs::create_dir_all(outside.path().join("app/data")).unwrap();
+    fs::write(outside.path().join("app/data/host"), "host").unwrap();
+    for (link, volume) in [("config", "config/app/data"), ("data", "data")] {
+        let (_old, old) = previous_checkout(&[("README", "x")]);
+        symlink(outside.path(), old.join(link)).unwrap();
+        let previous = seed_from(&old.join(volume), 0).previous.unwrap();
+
+        // Not mistaken for lost: the operator decides.
+        assert!(previous.is_on_disk());
+        let error = previous
+            .check_readable(
+                "./volume",
+                Path::new("/srv/binds/data-0123"),
+                &mut CaptureBudget::for_previous_stack(),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("./volume"), "{error}");
+    }
+    // Nor is what cannot be reached.
+    if !nix::unistd::Uid::effective().is_root() {
+        let (_old, old) = previous_checkout(&[("config/app/data/database", "rows")]);
+        let previous = seed_from(&old.join("config/app/data"), 0).previous.unwrap();
+        fs::set_permissions(old.join("config"), fs::Permissions::from_mode(0o000)).unwrap();
+        let on_disk = previous.is_on_disk();
+        let readable = previous.check_readable(
+            "./volume",
+            Path::new("/srv/binds/data-0123"),
+            &mut CaptureBudget::for_previous_stack(),
+        );
+        fs::set_permissions(old.join("config"), fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(on_disk);
+        assert!(readable.is_err());
+    }
+    let (_old, old) = previous_checkout(&[("README", "x")]);
+    let gone = seed_from(&old.join("data"), 0).previous.unwrap();
+    assert!(!gone.is_on_disk());
 }
 
 /// The candidate is refused while the running stack still serves, rather than
 /// started without data that is right there.
 #[test]
 fn previous_data_that_cannot_be_copied_refuses_the_deployment() {
-    let old = Host::checkout(&[("data/database", "0123456789")]);
-    let seed = seed_from(&old.path().join("data"), 0);
+    let (_old, old) = previous_checkout(&[("data/database", "0123456789")]);
+    let seed = seed_from(&old.join("data"), 0);
     let previous = seed.previous.unwrap();
     let error = previous
         .check_readable(
@@ -828,11 +1003,7 @@ fn previous_data_that_cannot_be_copied_refuses_the_deployment() {
     assert!(error.contains("/srv/binds/data-0123"), "{error}");
 
     if !nix::unistd::Uid::effective().is_root() {
-        fs::set_permissions(
-            old.path().join("data/database"),
-            fs::Permissions::from_mode(0o000),
-        )
-        .unwrap();
+        fs::set_permissions(old.join("data/database"), fs::Permissions::from_mode(0o000)).unwrap();
         let error = previous
             .check_readable(
                 "./data",
@@ -865,11 +1036,14 @@ fn an_interrupted_first_write_is_completed() {
     let seed = Seed {
         written: "./data".to_string(),
         storage: "data-0123".to_string(),
+        read_only: false,
         previous: None,
     };
     fs::create_dir_all(binds.join("data-0123")).unwrap();
     fs::create_dir_all(&records).unwrap();
-    fs::write(records.join("data-0123.json"), "{}").unwrap();
+    let digest = digest("v1");
+    let record = serde_json::json!({ "writing": { "a": [digest], "b": [digest] } });
+    fs::write(records.join("data-0123.json"), record.to_string()).unwrap();
     fs::write(binds.join("data-0123/a"), "v1").unwrap();
 
     let warnings = apply_seed(
@@ -883,9 +1057,32 @@ fn an_interrupted_first_write_is_completed() {
 
     assert!(warnings.is_empty(), "{warnings:?}");
     assert_eq!(read(binds.join("data-0123/b")), "v1");
-    let (next, _) =
-        disposition(&binds, &records, "data-0123", true, true, false, "volume").unwrap();
-    assert_eq!(next, Disposition::Generation);
+    let record: serde_json::Value =
+        serde_json::from_slice(&fs::read(records.join("data-0123.json")).unwrap()).unwrap();
+    assert_eq!(record["files"].as_object().unwrap().len(), 2, "{record}");
+    let decide = || {
+        disposition(&binds, &records, "data-0123", true, true, false, "volume")
+            .unwrap()
+            .0
+    };
+    // The running deployment can still write to it.
+    assert_eq!(decide(), Disposition::Seeded);
+    let read_only = Seed {
+        read_only: true,
+        ..seed
+    };
+    apply_seed(
+        &binds,
+        &records,
+        staged.path(),
+        &read_only,
+        &mut CaptureBudget::for_previous_copy(),
+    )
+    .unwrap();
+    assert_eq!(decide(), Disposition::Generation);
+    // The application deleted a file before its volume became read-only.
+    fs::remove_file(binds.join("data-0123/a")).unwrap();
+    assert_eq!(decide(), Disposition::Seeded);
 }
 
 /// The process can die after the previous stack stopped. Its containers are
@@ -894,8 +1091,8 @@ fn an_interrupted_first_write_is_completed() {
 #[tokio::test]
 async fn an_interrupted_copy_of_previous_data_starts_over() {
     let host = Host::new();
-    let old = Host::checkout(&[("data/a", "app"), ("data/b", "app")]);
-    let seed = seed_from(&old.path().join("data"), 0);
+    let (_old, old) = previous_checkout(&[("data/a", "app"), ("data/b", "app")]);
+    let seed = seed_from(&old.join("data"), 0);
     let name = ComposeExecutor::stable_bind_name("data");
     let records = host.executor.bind_records_dir(PROJECT);
     write_pending(&records, &name, &seed.previous.unwrap()).unwrap();
@@ -919,7 +1116,7 @@ async fn an_interrupted_copy_of_previous_data_starts_over() {
     host.deploy(&volumes(&["./data:/data"]), &[("data/a", "v3")])
         .await;
     assert!(!data.join("b").exists());
-    assert_eq!(read(old.path().join("data/b")), "app");
+    assert_eq!(read(old.join("data/b")), "app");
 }
 
 /// SQLite keeps recent writes in the journal, so the database file itself can
@@ -927,33 +1124,35 @@ async fn an_interrupted_copy_of_previous_data_starts_over() {
 #[tokio::test]
 async fn a_previous_database_is_copied_together_with_its_journal() {
     let host = Host::new();
-    let old = Host::checkout(&[("data/app.db", "old"), ("data/app.db-wal", "pending")]);
-    set_modified(old.path().join("data/app.db"), 1_000);
+    let (_old, old) = previous_checkout(&[("data/app.db", "old"), ("data/other", "old")]);
+    let created = created_now();
+    fs::write(old.join("data/app.db-wal"), "pending").unwrap();
     let name = ComposeExecutor::stable_bind_name("data");
     let records = host.executor.bind_records_dir(PROJECT);
-    let seed = seed_from(&old.path().join("data"), 2_000);
+    let seed = seed_from(&old.join("data"), created);
     write_pending(&records, &name, &seed.previous.unwrap()).unwrap();
 
     let (model, _) = host
         .deploy(
             &volumes(&["./data:/data"]),
-            &[("data/app.db", "repository")],
+            &[("data/app.db", "repository"), ("data/other", "repository")],
         )
         .await;
 
     let data = source(&model, 0);
     assert_eq!(read(data.join("app.db")), "old");
     assert_eq!(read(data.join("app.db-wal")), "pending");
+    assert_eq!(read(data.join("other")), "repository");
 }
 
 #[tokio::test]
 async fn previous_data_of_a_path_that_left_the_repository_is_copied() {
     let host = Host::new();
-    let old = Host::checkout(&[("data/database", "rows"), ("app.db", "rows")]);
+    let (_old, old) = previous_checkout(&[("data/database", "rows"), ("app.db", "rows")]);
     let records = host.executor.bind_records_dir(PROJECT);
     for source in ["data", "app.db"] {
         // Nothing here is newer than the container.
-        let seed = seed_from(&old.path().join(source), i64::MAX);
+        let seed = seed_from(&old.join(source), i64::MAX);
         let name = ComposeExecutor::stable_bind_name(source);
         write_pending(&records, &name, &seed.previous.unwrap()).unwrap();
     }
@@ -964,7 +1163,7 @@ async fn previous_data_of_a_path_that_left_the_repository_is_copied() {
         assert_eq!(read(source(&model, 0).join("database")), "rows");
         assert_eq!(read(source(&model, 1)), "rows");
     }
-    assert_eq!(read(old.path().join("data/database")), "rows");
+    assert_eq!(read(old.join("data/database")), "rows");
 
     // Like any storage from before the path was in the repository.
     let (model, warnings) = host.deploy(&compose, &[("data/database", "v1")]).await;
@@ -995,6 +1194,14 @@ async fn files_follow_the_repository_after_an_interrupted_update() {
     }
 }
 
+fn digest(content: &str) -> String {
+    let digest: String = sha2::Sha256::digest(content.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!("file:{digest}")
+}
+
 /// Put the record back to what it is on disk while `version` is being written.
 fn interrupt_record(host: &Host, version: &str) {
     let name = ComposeExecutor::stable_bind_name("data");
@@ -1004,11 +1211,7 @@ fn interrupt_record(host: &Host, version: &str) {
         .join(format!("{name}.json"));
     let mut record: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     assert_eq!(record["writing"], serde_json::json!({}));
-    let digest: String = sha2::Sha256::digest(version.as_bytes())
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-    record["writing"] = serde_json::json!({ "a": [format!("file:{digest}")] });
+    record["writing"] = serde_json::json!({ "a": [digest(version)] });
     fs::write(&path, record.to_string()).unwrap();
 }
 
@@ -1022,6 +1225,7 @@ fn an_update_is_recorded_before_it_is_written() {
     let seed = Seed {
         written: "./data".to_string(),
         storage: "data-0123".to_string(),
+        read_only: false,
         previous: None,
     };
     fs::create_dir_all(&binds).unwrap();
@@ -1047,7 +1251,7 @@ fn an_update_is_recorded_before_it_is_written() {
 #[test]
 fn a_previous_copy_that_grew_too_large_changes_nothing() {
     let dir = tempfile::tempdir().unwrap();
-    let old = Host::checkout(&[("data/a", "0123456789"), ("data/b", "0123456789")]);
+    let (_old, old) = previous_checkout(&[("data/a", "0123456789"), ("data/b", "0123456789")]);
     let staged = Host::checkout(&[("data-0123/c", "v1")]);
     let binds = dir.path().join("binds");
 
@@ -1055,7 +1259,7 @@ fn a_previous_copy_that_grew_too_large_changes_nothing() {
         &binds,
         &dir.path().join("records"),
         staged.path(),
-        &seed_from(&old.path().join("data"), 0),
+        &seed_from(&old.join("data"), 0),
         &mut CaptureBudget::new(15, 100),
     )
     .unwrap_err()
@@ -1063,7 +1267,7 @@ fn a_previous_copy_that_grew_too_large_changes_nothing() {
 
     assert!(error.contains("MiB"), "{error}");
     assert!(!binds.join("data-0123").exists());
-    assert_eq!(read(old.path().join("data/b")), "0123456789");
+    assert_eq!(read(old.join("data/b")), "0123456789");
 }
 
 /// Space is measured before anything is copied, so a deployment that does not
@@ -1095,9 +1299,9 @@ async fn too_much_content_is_refused_before_anything_is_copied() {
 #[tokio::test]
 async fn the_limits_are_checked_again_before_the_previous_stack_stops() {
     let host = Host::new();
-    let old = Host::checkout(&[("data/a", "app")]);
+    let (_old, old) = previous_checkout(&[("data/a", "app")]);
     let name = ComposeExecutor::stable_bind_name("data");
-    let seed = seed_from(&old.path().join("data"), 0);
+    let seed = seed_from(&old.join("data"), 0);
     let records = host.executor.bind_records_dir(PROJECT);
     write_pending(&records, &name, &seed.previous.unwrap()).unwrap();
     let compose = volumes(&["./data:/data"]);
@@ -1106,7 +1310,7 @@ async fn the_limits_are_checked_again_before_the_previous_stack_stops() {
     let recheck = || host.executor.recheck_bind_seeds(PROJECT, &generation);
     recheck().await.unwrap();
 
-    let grown = fs::File::create(old.path().join("data/grown")).unwrap();
+    let grown = fs::File::create(old.join("data/grown")).unwrap();
     // Sparse: past every limit without using the space.
     grown.set_len(12 * 1024 * 1024 * 1024).unwrap();
 
@@ -1123,7 +1327,7 @@ async fn the_limits_are_checked_again_before_the_previous_stack_stops() {
     assert!(!host.binds().join(&name).exists());
 
     // What the retry needs is still there.
-    fs::remove_file(old.path().join("data/grown")).unwrap();
+    fs::remove_file(old.join("data/grown")).unwrap();
     assert!(read_pending(&records, &name).unwrap().is_some());
     assert_eq!(
         measure_seeds(
@@ -1132,7 +1336,7 @@ async fn the_limits_are_checked_again_before_the_previous_stack_stops() {
                 .executor
                 .file_generation_dir(PROJECT, &generation)
                 .join("seeds"),
-            &[seed_from(&old.path().join("data"), 0)],
+            &[seed_from(&old.join("data"), 0)],
             &mut CaptureBudget::for_previous_stack(),
         )
         .unwrap(),

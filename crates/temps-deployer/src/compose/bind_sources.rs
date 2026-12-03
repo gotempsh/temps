@@ -51,6 +51,8 @@ pub(super) const COMPOSE_FILES_DIR: &str = "compose-files";
 
 /// Written into a generation once its stack starts.
 const STARTED_MARKER: &str = "started";
+/// Keys of `configs` and `secrets` files. No path starts like this.
+const FILE_KEY_PREFIX: &str = "\0file:";
 const SEED_PLAN: &str = "seeds.json";
 
 /// How the content of one relative source reaches containers.
@@ -135,6 +137,8 @@ struct Seed {
     written: String,
     /// Name under the project's `binds` directory, and of the staged copy.
     storage: String,
+    /// Whether every service of this deployment mounts it read-only.
+    read_only: bool,
     /// What the running stack mounts instead, when this storage is new.
     previous: Option<PreviousSource>,
 }
@@ -254,6 +258,20 @@ impl ComposeExecutor {
         }
         warnings.extend(overlap_warnings(&sources, &placed));
 
+        for (source, name, _) in &placed {
+            for usage in &source.uses {
+                if let Reference::Device { volume } = &usage.reference {
+                    self.refuse_volume_in_checkout(
+                        &request.project_name,
+                        &root,
+                        volume,
+                        &binds.join(name),
+                    )
+                    .await?;
+                }
+            }
+        }
+
         // What the running stack mounts at the same places, for stacks started
         // by a version that mounted the checkout itself.
         let previous = self.previous_checkout_mounts(&request.project_name).await?;
@@ -274,21 +292,15 @@ impl ComposeExecutor {
                 .iter()
                 .filter(|mount| mount.is_volume(key, &services))
                 .collect();
-            if let (Disposition::Generation, Some(repository)) = (*disposition, &source.in_checkout)
-            {
-                if mounts
+            if *disposition == Disposition::Generation
+                && !source.is_file_reference()
+                && mounts
                     .iter()
-                    .any(|mount| mount.holds_application_data(repository, key == "."))
-                {
-                    // Mounted read-only from now on, but it holds data that
-                    // exists nowhere else.
-                    *disposition = Disposition::Seeded;
-                    warnings.push(format!(
-                        "{} is now mounted read-only, but the running stack wrote data to it, so \
-                         that data stays mounted",
-                        source.describe()
-                    ));
-                }
+                    .any(|mount| mount.is_writable() && mount.still_on_disk().is_some())
+            {
+                // Mounted read-only from now on, but the running stack can
+                // still write to it, until it is stopped.
+                *disposition = Disposition::Seeded;
             }
             match (*disposition, &source.in_checkout) {
                 (Disposition::Generation, Some(in_checkout)) => {
@@ -326,6 +338,7 @@ impl ComposeExecutor {
                 plan.seeds.push(Seed {
                     written: source.written.clone(),
                     storage: name.clone(),
+                    read_only: source.read_only(),
                     previous: adopted,
                 });
             }
@@ -566,6 +579,12 @@ impl ComposeExecutor {
             else {
                 return Ok::<(), ComposeError>(());
             };
+            // A config or secret always is the repository's file, also when a
+            // service mounts the same path as a writable volume.
+            let key = match &usage.reference {
+                Reference::File { .. } => format!("{FILE_KEY_PREFIX}{key}"),
+                Reference::Volume { .. } | Reference::Device { .. } => key,
+            };
             sources
                 .entry(key)
                 .or_insert_with(|| Source {
@@ -800,30 +819,42 @@ fn overlap_warnings(
     for (outer_key, outer) in sources {
         for (inner_key, inner) in sources {
             let nested = inner_key != outer_key
+                && !inner.is_file_reference()
+                && !outer.is_file_reference()
                 && (outer_key == "." || inner_key.starts_with(&format!("{outer_key}/")));
             if !nested {
                 continue;
             }
-            // One service mounting both sees the inner mount over the outer
-            // one, so it never notices. Another service does.
-            let service_of = |source: &Source| -> Vec<String> {
-                source
-                    .uses
-                    .iter()
-                    .filter_map(|usage| match &usage.reference {
-                        Reference::Volume { service, .. } => Some(service.clone()),
-                        Reference::File { .. } | Reference::Device { .. } => None,
-                    })
-                    .collect()
+            let below = if outer_key == "." {
+                inner_key.as_str()
+            } else {
+                inner_key
+                    .strip_prefix(outer_key.as_str())
+                    .unwrap_or(inner_key)
+                    .trim_start_matches('/')
             };
-            let outer_services = service_of(outer);
-            let shared_by_others = service_of(inner)
-                .iter()
-                .any(|service| outer_services.iter().any(|other| other != service))
-                || outer_services.len() > 1;
+            // A service that mounts the inner source over its place in the
+            // outer one never sees the outer copy of it.
+            let overlaid = |usage: &SourceUse| {
+                inner.uses.iter().any(|inner| {
+                    matches!(
+                        (&usage.reference, &inner.reference),
+                        (
+                            Reference::Volume { service: outer, .. },
+                            Reference::Volume { service: inner, .. }
+                        ) if outer == inner
+                    ) && match (&usage.target, &inner.target) {
+                        (Some(outer), Some(inner)) => {
+                            *inner == format!("{}/{below}", outer.trim_end_matches('/'))
+                        }
+                        (_, _) => false,
+                    }
+                })
+            };
+            let visible = !outer.uses.iter().all(overlaid);
             let written = writable.contains(&outer.written.as_str())
                 || writable.contains(&inner.written.as_str());
-            if shared_by_others && written {
+            if visible && written {
                 warnings.push(format!(
                     "volumes '{}' and '{}' are stored separately: what a container writes to one \
                      is not visible through the other. Mount the same path in both services to \

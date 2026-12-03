@@ -225,6 +225,14 @@ pub(super) fn require_free_space(path: &Path, bytes: u64) -> Result<(), ComposeE
         reason = "statvfs field widths differ between platforms"
     )]
     let available = (stats.blocks_available() as u64).saturating_mul(stats.fragment_size() as u64);
+    check_free_space(path, bytes, available)
+}
+
+pub(super) fn check_free_space(
+    path: &Path,
+    bytes: u64,
+    available: u64,
+) -> Result<(), ComposeError> {
     let needed = bytes.saturating_add(FREE_SPACE_MARGIN);
     if available < needed {
         return Err(storage_error(

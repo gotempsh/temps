@@ -24,6 +24,7 @@ use tracing::warn;
 use super::super::{ComposeError, ComposeExecutor, COMPOSE_PROJECT_LABEL};
 use super::capture::{excluded_at_root, CaptureBudget};
 use super::nofollow::{Dir, Entry, Kind};
+use super::storage::{staged_content, stored_content};
 use super::storage_error;
 
 /// How long listing containers may take before it is treated as failed.
@@ -60,14 +61,14 @@ impl PreviousMount {
         }
     }
 
-    /// Whether its container wrote files that are not repository content.
-    pub fn holds_application_data(&self, repository: &Path, is_root: bool) -> bool {
-        self.writable && self.source.holds_application_data(repository, is_root)
+    /// Whether its container could write to it.
+    pub fn is_writable(&self) -> bool {
+        self.writable
     }
 
     /// Set when the source is gone, so whatever was in it is too.
     pub fn lost_warning(&self) -> Option<String> {
-        (!self.source.path.exists()).then(|| {
+        self.source.is_gone().then(|| {
             format!(
                 "service '{}' of the running stack mounts '{}' from the checkout of an earlier \
                  deployment, which was removed when that deployment ended: files there were lost. \
@@ -82,19 +83,28 @@ impl PreviousMount {
     }
 }
 
+/// How many leading components of a host path name a directory Temps checks
+/// source out into. Containers can mount what is below it, never the directory
+/// itself.
+fn checkouts_dir_len(path: &Path) -> Option<usize> {
+    path.components()
+        .position(|component| {
+            let Component::Normal(name) = component else {
+                return false;
+            };
+            name == "temps-deployments"
+                || name == "deployment-scratch"
+                || name == "compose-stacks"
+                || name
+                    .to_str()
+                    .is_some_and(|name| name.starts_with("uploaded-source-"))
+        })
+        .map(|position| position + 1)
+}
+
 /// Whether a host path lies in a directory Temps checks source out to.
 pub(super) fn is_checkout_path(path: &Path) -> bool {
-    path.components().any(|component| {
-        let Component::Normal(name) = component else {
-            return false;
-        };
-        name == "temps-deployments"
-            || name == "deployment-scratch"
-            || name == "compose-stacks"
-            || name
-                .to_str()
-                .is_some_and(|name| name.starts_with("uploaded-source-"))
-    })
+    checkouts_dir_len(path).is_some()
 }
 
 /// A mount source as this process sees it: Docker Desktop reports host paths
@@ -187,6 +197,66 @@ impl ComposeExecutor {
         Ok(mounts)
     }
 
+    /// Docker never changes the device of a named volume that exists, and
+    /// Compose keeps using the volume. Refuse while the previous stack runs
+    /// rather than start one whose volume is in a removed checkout. Temps does
+    /// not remove the volume itself: whether its files were saved is for the
+    /// operator to say.
+    pub(super) async fn refuse_volume_in_checkout(
+        &self,
+        project_name: &str,
+        model: &yaml_serde::Value,
+        volume: &str,
+        location: &Path,
+    ) -> Result<(), ComposeError> {
+        let Ok(docker) = self.require_docker() else {
+            return Ok(());
+        };
+        let name = model
+            .get("volumes")
+            .and_then(|volumes| volumes.get(volume))
+            .and_then(|definition| definition.get("name"))
+            .and_then(yaml_serde::Value::as_str)
+            .map_or_else(|| format!("{project_name}_{volume}"), str::to_string);
+        let existing = match tokio::time::timeout(
+            CONTAINER_LIST_TIMEOUT,
+            docker.inspect_volume(&name),
+        )
+        .await
+        {
+            Ok(Ok(existing)) => existing,
+            Ok(Err(bollard::errors::Error::DockerResponseServerError {
+                status_code: 404, ..
+            })) => return Ok(()),
+            Ok(Err(error)) => {
+                return Err(ComposeError::Docker(format!(
+                    "inspect_volume '{name}' for '{project_name}': {error}"
+                )))
+            }
+            Err(_) => {
+                return Err(ComposeError::Docker(format!(
+                    "inspecting volume '{name}' of '{project_name}' took longer than {}s",
+                    CONTAINER_LIST_TIMEOUT.as_secs()
+                )))
+            }
+        };
+        let device = existing.options.get("device").cloned().unwrap_or_default();
+        if !is_checkout_path(&host_path(&device)) {
+            return Ok(());
+        }
+        Err(storage_error(
+            Path::new(&device),
+            format!(
+                "named volume '{volume}' was created with that directory, in the checkout of an \
+                 earlier deployment, and Docker keeps using it. The running stack was left as it \
+                 is. Stop the environment, copy what is still in that directory to {}, remove the \
+                 volume with 'docker volume rm {name}' (which does not delete the directory) and \
+                 deploy again",
+                location.display()
+            ),
+        ))
+    }
+
     /// Compose services whose containers mount a deployment checkout that no
     /// longer exists, as `(project, service, target)`: stacks started by a
     /// version that mounted the checkout itself. Redeploying moves their
@@ -271,20 +341,58 @@ impl ComposeExecutor {
 }
 
 impl PreviousSource {
-    /// Whether there is something to copy.
+    /// Whether there is something to copy, as far as can be told: what cannot
+    /// be looked at is for [`Self::check_readable`] to refuse.
     pub fn is_on_disk(&self) -> bool {
-        fs::symlink_metadata(&self.path).is_ok_and(|metadata| {
-            metadata.is_file()
-                || (metadata.is_dir()
-                    && fs::read_dir(&self.path).map_or(true, |mut dir| dir.next().is_some()))
-        })
+        match self.inspect() {
+            Ok(Some((parent, name, entry))) => match entry.kind {
+                Kind::Directory => parent
+                    .open_dir(name)
+                    .and_then(|dir| dir.names())
+                    .map_or(true, |names| !names.is_empty()),
+                Kind::File | Kind::Link => true,
+                Kind::Other => false,
+            },
+            Ok(None) => false,
+            Err(_) => true,
+        }
     }
 
+    /// Whether the checkout it was in, or the path in it, no longer exists.
+    fn is_gone(&self) -> bool {
+        matches!(self.inspect(), Ok(None))
+    }
+
+    /// The source, and the directory it is in. `None` when it does not exist.
+    fn inspect(&self) -> io::Result<Option<(Dir, &OsStr, Entry)>> {
+        let found = self.open_parent().and_then(|(parent, name)| {
+            let entry = parent.entry(name)?;
+            Ok(entry.map(|entry| (parent, name, entry)))
+        });
+        match found {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            found => found,
+        }
+    }
+
+    /// Open the directory the source is in. A container may have mounted
+    /// anything below the directory checkouts are in and left links there, so
+    /// from that point on none is followed.
     fn open_parent(&self) -> io::Result<(Dir, &OsStr)> {
         let (Some(parent), Some(name)) = (self.path.parent(), self.path.file_name()) else {
             return Err(io::Error::other("it has no parent directory"));
         };
-        Ok((Dir::open(parent)?, name))
+        let trusted = checkouts_dir_len(parent)
+            .ok_or_else(|| io::Error::other("it is not in a deployment checkout"))?;
+        let trusted_path: PathBuf = parent.components().take(trusted).collect();
+        let mut dir = Dir::open(&trusted_path)?;
+        for component in parent.components().skip(trusted) {
+            let Component::Normal(component) = component else {
+                return Err(io::Error::other("its path is not normalized"));
+            };
+            dir = dir.open_dir(component)?;
+        }
+        Ok((dir, name))
     }
 
     /// Fail while the previous stack still runs when its files cannot all be
@@ -306,6 +414,9 @@ impl PreviousSource {
                     budget.add(entry.size)?;
                     parent.open_file(name).map(|_| ())
                 }
+                Some(entry) if entry.kind == Kind::Link => Err(io::Error::other(
+                    "it is a symbolic link, which Temps does not follow there",
+                )),
                 Some(_) | None => Ok(()),
             }
         };
@@ -324,53 +435,10 @@ impl PreviousSource {
 
     /// Whether the source is a directory.
     pub fn is_dir(&self) -> bool {
-        fs::symlink_metadata(&self.path).is_ok_and(|metadata| metadata.is_dir())
-    }
-
-    fn holds_application_data(&self, repository: &Path, is_root: bool) -> bool {
-        let check = || -> io::Result<bool> {
-            let (parent, name) = self.open_parent()?;
-            match parent.entry(name)? {
-                Some(entry) if entry.kind == Kind::Directory => {
-                    self.dir_holds_application_data(&parent.open_dir(name)?, repository, is_root)
-                }
-                Some(entry) => Ok(entry.kind == Kind::File && self.written_since(&entry)),
-                None => Ok(false),
-            }
-        };
-        // What cannot be read counts as application data.
-        check().unwrap_or(true)
-    }
-
-    fn dir_holds_application_data(
-        &self,
-        dir: &Dir,
-        repository: &Path,
-        is_root: bool,
-    ) -> io::Result<bool> {
-        for name in dir.names()? {
-            if is_root && name.to_str().is_some_and(excluded_at_root) {
-                continue;
-            }
-            let Some(entry) = dir.entry(&name)? else {
-                continue;
-            };
-            let repository = repository.join(&name);
-            let found = match entry.kind {
-                Kind::Directory => {
-                    self.dir_holds_application_data(&dir.open_dir(&name)?, &repository, false)?
-                }
-                Kind::File => {
-                    fs::symlink_metadata(&repository).is_err() || self.written_since(&entry)
-                }
-                Kind::Link => fs::symlink_metadata(&repository).is_err(),
-                Kind::Other => false,
-            };
-            if found {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        matches!(
+            self.inspect(),
+            Ok(Some((_, _, entry))) if entry.kind == Kind::Directory
+        )
     }
 
     /// Copy the previous file into `parent` as `name`. It wins over the
@@ -386,7 +454,7 @@ impl PreviousSource {
         match source.entry(source_name)? {
             Some(entry)
                 if entry.kind == Kind::File
-                    && (fs::symlink_metadata(staged).is_err() || self.written_since(&entry)) =>
+                    && self.is_application_file(&source, source_name, &entry, staged)? =>
             {
                 budget.add(entry.size)?;
                 copy_file(&source, source_name, &entry, parent, name)
@@ -432,7 +500,6 @@ impl PreviousSource {
                 continue;
             };
             let staged = staged.join(&name);
-            let in_repository = fs::symlink_metadata(&staged).ok();
             match entry.kind {
                 Kind::Directory => {
                     budget.add(0)?;
@@ -440,16 +507,11 @@ impl PreviousSource {
                     child.set_owner(entry.uid, entry.gid);
                     self.copy_dir(&source.open_dir(&name)?, &child, &staged, false, budget)?;
                 }
-                // A database whose changes are in its journal goes with it.
-                Kind::File
-                    if in_repository.is_none()
-                        || self.written_since(&entry)
-                        || source.has_journal(&name)? =>
-                {
+                Kind::File if self.is_application_file(source, &name, &entry, &staged)? => {
                     budget.add(entry.size)?;
                     copy_file(source, &name, &entry, target, &name)?;
                 }
-                Kind::Link if in_repository.is_none() => {
+                Kind::Link if self.is_application_file(source, &name, &entry, &staged)? => {
                     budget.add(0)?;
                     target.create_link(&source.read_link(&name)?, &name)?;
                 }
@@ -461,10 +523,36 @@ impl PreviousSource {
         Ok(())
     }
 
-    /// The checkout was written before the container was created, so anything
-    /// newer was written by the application.
-    fn written_since(&self, entry: &Entry) -> bool {
-        entry.modified >= self.created
+    /// Whether a file or link is to be copied rather than taken from the
+    /// repository, which has `staged` in its place. The checkout was written
+    /// before the container was created, so whatever changed later was changed
+    /// by the application. One that is still the same as the repository's is
+    /// taken from there, and keeps following it.
+    fn is_application_file(
+        &self,
+        dir: &Dir,
+        name: &OsStr,
+        entry: &Entry,
+        staged: &Path,
+    ) -> io::Result<bool> {
+        let staged_metadata = match fs::symlink_metadata(staged) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
+            // A parent that is a file in the repository.
+            Err(error) if error.kind() == io::ErrorKind::NotADirectory => return Ok(true),
+            Err(error) => return Err(error),
+        };
+        // A database whose changes are in its journal goes with it.
+        if entry.kind == Kind::File && dir.has_journal(name)? {
+            return Ok(true);
+        }
+        if entry.changed < self.created && entry.modified < self.created {
+            return Ok(false);
+        }
+        if staged_metadata.is_dir() {
+            return Ok(true);
+        }
+        Ok(stored_content(dir, name, entry)? != staged_content(staged, &staged_metadata)?.content)
     }
 }
 

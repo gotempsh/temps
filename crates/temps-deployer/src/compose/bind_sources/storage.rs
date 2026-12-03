@@ -42,6 +42,10 @@ const MAX_LISTED_FILES: usize = 5;
 /// What Temps wrote into one storage directory.
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub(super) struct Record {
+    /// Whether every service of the deployment last started mounted it
+    /// read-only, so nothing writes to it any more.
+    #[serde(default)]
+    read_only: bool,
     /// The source as written in the Compose file, for operators reading this.
     #[serde(default)]
     source: String,
@@ -51,6 +55,10 @@ pub(super) struct Record {
     /// Files and links written. A source that is itself a file is keyed `""`.
     #[serde(default)]
     files: BTreeMap<String, Written>,
+    /// The repository's version of files that are the application's, as last
+    /// reported, so only a later change to it is reported again.
+    #[serde(default)]
+    seen: BTreeMap<String, Written>,
     /// Content Temps was about to write when this was saved, by path. Left
     /// over from a process that died while writing: such a file is Temps' own
     /// too, although `files` does not say so.
@@ -72,9 +80,9 @@ impl Record {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct Written {
+pub(super) struct Written {
     /// `file:<sha-256>` or `link:<target>`.
-    content: String,
+    pub content: String,
     mode: u32,
 }
 
@@ -198,8 +206,8 @@ pub(super) fn disposition(
         return Ok((Disposition::Generation, None));
     }
     let storage = binds.join(name);
-    let metadata = match fs::symlink_metadata(&storage) {
-        Ok(metadata) => metadata,
+    match fs::symlink_metadata(&storage) {
+        Ok(_) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             let disposition = if read_only {
                 Disposition::Generation
@@ -209,18 +217,12 @@ pub(super) fn disposition(
             return Ok((disposition, None));
         }
         Err(error) => return Err(storage_error(&storage, error)),
-    };
-    let empty = metadata.is_dir() && is_empty_dir(&storage)?;
+    }
     let Some(record) = read_record(records, name)? else {
         // Assigned while the path was not in the repository: what is in it
         // came from the application.
-        if empty {
-            let disposition = if read_only {
-                Disposition::Generation
-            } else {
-                Disposition::Seeded
-            };
-            return Ok((disposition, None));
+        if is_unused(binds, name)? {
+            return Ok((Disposition::Seeded, None));
         }
         return Ok((
             Disposition::Persistent,
@@ -235,20 +237,24 @@ pub(super) fn disposition(
     if !read_only {
         return Ok((Disposition::Seeded, None));
     }
-    // Every service mounts it read-only now. A per-deployment copy is exact,
-    // unless the storage holds something the repository does not.
-    if holds_application_data(&storage, &record)? {
-        return Ok((
-            Disposition::Persistent,
-            Some(format!(
-                "{label} is now mounted read-only, but an earlier deployment wrote data to it, so \
-                 that data stays mounted instead of the repository's content. To use the \
-                 repository's content, move the data out of {}",
-                storage.display()
-            )),
-        ));
+    // A per-deployment copy is exact, unless the storage holds something the
+    // repository does not. As long as the running stack can still write to the
+    // storage, that cannot be known.
+    let holds_data = holds_application_data(&storage, &record)?;
+    if record.read_only && !holds_data {
+        return Ok((Disposition::Generation, None));
     }
-    Ok((Disposition::Generation, None))
+    Ok((
+        Disposition::Seeded,
+        holds_data.then(|| {
+            format!(
+                "{label} is now mounted read-only, but an earlier deployment changed its files, \
+                 so they stay mounted. To mount exactly the repository's content, move the data \
+                 out of {}",
+                storage.display()
+            )
+        }),
+    ))
 }
 
 fn is_empty_dir(path: &Path) -> Result<bool, ComposeError> {
@@ -272,10 +278,19 @@ fn holds_application_data(storage: &Path, record: &Record) -> Result<bool, Compo
     let Ok(dir) = parent.open_dir(name) else {
         return Ok(true);
     };
-    Ok(dir_holds_application_data(&dir, "", record))
+    let mut found = 0;
+    let holds = dir_holds_application_data(&dir, "", record, &mut found);
+    // A file Temps wrote that is not there was deleted by the application.
+    Ok(holds || found != record.files.len() + record.directories.len())
 }
 
-fn dir_holds_application_data(dir: &Dir, relative: &str, record: &Record) -> bool {
+/// Also counts what Temps wrote.
+fn dir_holds_application_data(
+    dir: &Dir,
+    relative: &str,
+    record: &Record,
+    found: &mut usize,
+) -> bool {
     let Ok(names) = dir.names() else {
         return true;
     };
@@ -285,13 +300,17 @@ fn dir_holds_application_data(dir: &Dir, relative: &str, record: &Record) -> boo
         };
         match dir.entry(name) {
             Ok(Some(entry)) if entry.kind == Kind::Directory => {
+                *found += usize::from(record.directories.contains(&path));
                 !record.directories.contains(&path)
                     || match dir.open_dir(name) {
-                        Ok(child) => dir_holds_application_data(&child, &path, record),
+                        Ok(child) => dir_holds_application_data(&child, &path, record, found),
                         Err(_) => true,
                     }
             }
-            Ok(Some(entry)) => !unchanged(dir, name, &path, &entry, record),
+            Ok(Some(entry)) => {
+                *found += usize::from(record.files.contains_key(&path));
+                !unchanged(dir, name, &path, &entry, record)
+            }
             Ok(None) => false,
             Err(_) => true,
         }
@@ -334,7 +353,7 @@ fn link_content(target: &OsStr) -> String {
     format!("link:{}", String::from_utf8_lossy(target.as_bytes()))
 }
 
-fn stored_content(dir: &Dir, name: &OsStr, entry: &Entry) -> io::Result<String> {
+pub(super) fn stored_content(dir: &Dir, name: &OsStr, entry: &Entry) -> io::Result<String> {
     match entry.kind {
         Kind::File => hash(dir.open_file(name)?),
         Kind::Link => Ok(link_content(&dir.read_link(name)?)),
@@ -342,7 +361,7 @@ fn stored_content(dir: &Dir, name: &OsStr, entry: &Entry) -> io::Result<String> 
     }
 }
 
-fn staged_content(path: &Path, metadata: &fs::Metadata) -> io::Result<Written> {
+pub(super) fn staged_content(path: &Path, metadata: &fs::Metadata) -> io::Result<Written> {
     let mode = metadata.permissions().mode() & 0o777;
     let content = if metadata.file_type().is_symlink() {
         link_content(fs::read_link(path)?.as_os_str())
@@ -435,6 +454,7 @@ pub(super) fn apply_seed(
         None => Record::default(),
     };
     record.source = seed.written.clone();
+    record.read_only = seed.read_only;
     let interrupted = std::mem::take(&mut record.writing);
     // Saved before anything is written, so a process that dies part way does
     // not leave repository files looking like the application's.
@@ -538,9 +558,9 @@ impl Merge {
         if !self.kept.is_empty() {
             warnings.push(format!(
                 "volume '{}' keeps what the application did to {} (changed or deleted it): the \
-                 repository changed it too, and Temps never overwrites what an application wrote. Mount \
-                 repository-owned files read-only (':ro') to always get the repository's version, \
-                 or delete {} to start again from the repository",
+                 repository changed it too, and Temps never overwrites what an application wrote. \
+                 Mount repository-owned files read-only (':ro') from a path of their own, or back \
+                 up {} and move the files out of it to get the repository's",
                 seed.written,
                 list(&self.kept, &seed.written),
                 storage.display()
@@ -550,7 +570,7 @@ impl Merge {
             warnings.push(format!(
                 "volume '{}' was not updated from the repository at {}: the application changed \
                  the permissions there and Temps may not write to it. Mount repository-owned \
-                 files read-only (':ro') to always get the repository's version",
+                 files read-only (':ro') from a path of their own",
                 seed.written,
                 list(&self.denied, &seed.written),
             ));
@@ -660,16 +680,18 @@ impl Merge {
             ));
         };
         let recorded = self.record.files.get(relative).cloned();
-        let interrupted = self.interrupted.contains_key(relative);
-        if recorded.as_ref() == Some(&new) && !interrupted {
-            // The repository has nothing new to say about it.
+        // The repository's version when it last had something to say here.
+        let baseline = recorded
+            .clone()
+            .or_else(|| self.record.seen.get(relative).cloned());
+        if baseline.as_ref() == Some(&new) && !self.interrupted.contains_key(relative) {
             return Ok(());
         }
         let Some(entry) = dir.entry(name)? else {
-            match recorded {
+            match baseline {
                 // The application deleted it.
-                Some(recorded) => {
-                    if recorded != new {
+                Some(baseline) => {
+                    if baseline.content != new.content {
                         self.kept.push(relative.to_string());
                     }
                 }
@@ -690,7 +712,22 @@ impl Merge {
             Err(_) if matches!(entry.kind, Kind::Directory | Kind::Other) => None,
             Err(error) => return Err(error),
         };
+        // Content alone does not make a file Temps' own: the application may
+        // have written the same.
+        let ours = current.as_deref().is_some_and(|current| {
+            recorded
+                .as_ref()
+                .is_some_and(|recorded| recorded.content == current)
+                || self
+                    .interrupted
+                    .get(relative)
+                    .is_some_and(|contents| contents.contains(current))
+        });
         if current.as_deref() == Some(new.content.as_str()) {
+            if !ours {
+                self.record.seen.insert(relative.to_string(), new);
+                return Ok(());
+            }
             // A mode the repository changed follows it while the application
             // has not changed it either.
             let mode_follows = recorded
@@ -703,30 +740,16 @@ impl Merge {
             self.record.files.insert(relative.to_string(), new);
             return Ok(());
         }
-        let untouched = current.as_deref().is_some_and(|current| {
-            recorded
-                .as_ref()
-                .is_some_and(|recorded| recorded.content == current)
-                || self
-                    .interrupted
-                    .get(relative)
-                    .is_some_and(|contents| contents.contains(current))
-        });
-        if untouched && !dir.has_journal(name)? {
+        if ours && !dir.has_journal(name)? {
             write_leaf(dir, name, staged, &new, Some(&entry))?;
             self.record.files.insert(relative.to_string(), new);
             return Ok(());
         }
-        let repository_changed = recorded
-            .as_ref()
-            .is_none_or(|recorded| recorded.content != new.content);
-        if repository_changed {
+        if baseline.is_none_or(|baseline| baseline.content != new.content) {
             self.kept.push(relative.to_string());
         }
         if recorded.is_none() {
-            // The repository's version as first seen, so only a later change
-            // to it is reported again.
-            self.record.files.insert(relative.to_string(), new);
+            self.record.seen.insert(relative.to_string(), new);
         }
         Ok(())
     }

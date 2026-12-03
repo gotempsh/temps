@@ -6,8 +6,8 @@ A Git or uploaded-source deployment runs Compose from a checkout that Temps dele
 
 | In the Compose file | Where containers read it from | Across deployments |
 |---|---|---|
-| `./config:/etc/app:ro` or `read_only: true`, in the repository (file or directory) | A copy for that deployment, in `<data dir>/compose-files/<project>/<generation>/` | Exactly the repository content of the deployed commit, also after a rollback |
-| `configs:` or `secrets:` with `file:` | Same | Same |
+| `./config:/etc/app:ro` or `read_only: true`, in the repository (file or directory) | A copy for that deployment, in `<data dir>/compose-files/<project>/<generation>/` | Exactly the repository content of the deployed commit, also after a rollback, unless an [earlier writable mount holds data](#making-a-writable-path-read-only) |
+| `configs:` or `secrets:` with `file:` | Same, separate from volumes of the same path | Exactly the repository content of the deployed commit |
 | `./data:/var/lib/app`, in the repository and writable (file or directory) | Storage for that path, in `<data dir>/compose/<project>/binds/` | Data is kept; repository content follows the [rule below](#writable-paths-that-are-in-the-repository) |
 | `./data:/var/lib/app`, not in the repository | The same kind of storage, created empty | Data is kept |
 | Named volumes | Docker | Data is kept |
@@ -36,9 +36,15 @@ A rollback is a deployment of an older commit, so unchanged files go back to tha
 
 Recommendations:
 
-- Mount files that belong to the repository with `:ro`. They then always match the deployed commit.
+- Mount files that belong to the repository with `:ro`. They then match the deployed commit, unless an [earlier writable mount holds data](#making-a-writable-path-read-only).
 - Use a named volume, or a path that is not in the repository, for data.
 - To start a path again from the repository, stop the stack and remove its directory under `binds/`. Temps never removes one.
+
+### Making a writable path read-only
+
+The first deployment after adding `:ro` still mounts the storage, because the previous containers can write to it until they stop. Once a read-only deployment is running, the next one mounts a copy of the repository instead, but only if the application never created, changed or deleted a file there. Otherwise the stored files stay mounted, and the deployment log says so.
+
+### Paths inside each other
 
 Different paths have separate storage, even when one is inside the other. With `./public:/public` in one service and `./public/uploads:/uploads` in another, what one writes does not appear in the other; the deployment log warns about it. Mount the same path in both to share files.
 
@@ -56,6 +62,7 @@ Earlier versions mounted paths that are in the repository from the checkout itse
 
 - At startup, Temps and each worker log a warning naming every service that mounts a checkout that no longer exists. Nothing is changed.
 - **Redeploy the environment.** The new containers use the storage described above.
-- If the previous files still exist (a worker keeps the checkout of the running deployment, and a restarted container may have written to the recreated directory), they are copied to the new storage first: files that are not in the repository, and the application's version of those it changed. A database with a non-empty `-wal` or `-journal` file is copied together with it. The original stays in place. This also covers a path that is no longer in the repository. Up to 10 GiB and 1,000,000 files are copied, which is checked again after building and pulling and while copying; with more, or with files Temps cannot read, the deployment is refused before the running stack is stopped, and says where to copy them.
+- If the previous files still exist (a worker keeps the checkout of the running deployment, and a restarted container may have written to the recreated directory), they are copied to the new storage first: files that are not in the repository, and the application's version of those it changed, replaced with a link, or restored with an older date. A database with a non-empty `-wal` or `-journal` file is copied together with it. The original stays in place. This also covers a path that is no longer in the repository. Up to 10 GiB and 1,000,000 files are copied, which is checked again after building and pulling and while copying; with more, or with files Temps cannot read, the deployment is refused before the running stack is stopped, and says where to copy them. The same applies to a volume Temps can only reach through a symbolic link.
+- A named volume created with a `device` in a checkout keeps that directory in Docker, so the deployment is refused before the running stack is stopped. The message says where to copy the files and which volume to remove; Temps does not remove it.
 - If they are gone, the deployment log names the service and the volume. Restore the data from a backup into the directory under `binds/`.
 - A worker never removes a checkout from an earlier version; it logs its path.

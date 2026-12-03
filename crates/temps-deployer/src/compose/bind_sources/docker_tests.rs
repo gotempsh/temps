@@ -543,14 +543,7 @@ async fn data_in_a_previous_checkout_is_carried_over() {
         ],
     );
     // As a checkout: written before the container is created.
-    for file in ["data/seed", "app.db", "uploads/.gitkeep", "left/.gitkeep"] {
-        std::fs::File::options()
-            .write(true)
-            .open(old.join(file))
-            .unwrap()
-            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(60))
-            .unwrap();
-    }
+    tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
     stack.start_from_checkout(&old);
     stack.exec(
         "app",
@@ -644,4 +637,90 @@ async fn a_lost_checkout_is_reported_with_the_volume_it_took() {
     );
     assert_eq!(stack.exec("app", "cat /data/seed"), "v2");
     assert!(affected().await.is_empty());
+}
+
+/// Docker keeps using the directory a named volume was created with, whatever
+/// the Compose file says later.
+#[tokio::test]
+async fn a_named_volume_in_a_previous_checkout_is_refused_before_the_stack_stops() {
+    let Some(mut stack) = Stack::new("device").await else {
+        return;
+    };
+    stack.disabled_checks = vec![
+        PolicyCheck::VolumeDrivers,
+        PolicyCheck::VolumeOptions,
+        PolicyCheck::VolumeHostPaths,
+        PolicyCheck::BindMounts,
+    ];
+    let scratch = tempfile::tempdir().unwrap();
+    let old = scratch
+        .path()
+        .join("deployment-scratch/deployment-1/repository");
+    let compose = |device: &str| {
+        service(&format!(
+            "    volumes:\n      - data:/data\nvolumes:\n  data:\n    driver: local\n    driver_opts:\n      type: none\n      o: bind\n      device: {device}\n"
+        ))
+    };
+    let before = compose(old.join("data").to_str().unwrap());
+    write_files(
+        &old,
+        &[("docker-compose.yml", &before), ("data/seed", "v1")],
+    );
+    stack.start_from_checkout(&old);
+    stack.exec("app", "echo rows > /data/database");
+    let running = stack.containers("app");
+
+    let checkout = tempfile::tempdir().unwrap();
+    write_files(checkout.path(), &[("data/seed", "v2")]);
+    let after = compose("./data");
+    let (request, _) = stack.request(&after, "docker-compose.yml", checkout.path());
+    let error = stack
+        .executor()
+        .prepare_and_pull_for_generation(&request, "deployment-2-abc")
+        .await
+        .err()
+        .expect("refused")
+        .to_string();
+
+    let volume = format!("{}_data", stack.project);
+    assert!(
+        error.contains(&format!("docker volume rm {volume}")),
+        "{error}"
+    );
+    assert!(stack.generations().is_empty());
+    assert_eq!(stack.containers("app"), running);
+    assert_eq!(stack.exec("app", "cat /data/database"), "rows");
+
+    // What the message says to do.
+    stack
+        .executor()
+        .teardown_at(
+            &stack.project,
+            Some(&old),
+            Some("docker-compose.yml"),
+            &HashMap::new(),
+            false,
+        )
+        .await
+        .unwrap();
+    let removed = std::process::Command::new("docker")
+        .args(["volume", "rm", &volume])
+        .output()
+        .unwrap();
+    assert!(removed.status.success(), "{removed:?}");
+    assert_eq!(
+        std::fs::read_to_string(old.join("data/database")).unwrap(),
+        "rows\n"
+    );
+    let storage = stack
+        .data_dir
+        .path()
+        .join("compose")
+        .join(&stack.project)
+        .join("binds")
+        .join(ComposeExecutor::stable_bind_name("data"));
+    assert!(error.contains(&storage.display().to_string()), "{error}");
+    write_files(&storage, &[("database", "rows"), ("seed", "v1")]);
+    stack.deploy(&after, &[("data/seed", "v2")]).await;
+    assert_eq!(stack.exec("app", "cat /data/database"), "rows");
 }
