@@ -163,6 +163,17 @@ pub(super) struct Proof {
     pub fingerprint: Fingerprint,
 }
 
+/// A directory that was renamed to remove it.
+struct SetAside<'a> {
+    root: LegacyRoot,
+    parent: &'a Dir,
+    /// What it is called now.
+    name: &'a str,
+    /// What it was called, and is again if this fails.
+    path: &'a Path,
+    renamed_at: SystemTime,
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct Guard {
     /// `/`, but for tests.
@@ -312,83 +323,76 @@ impl Guard {
         parent
             .rename_to_new(from, to)
             .map_err(|source| unchecked(&path, source))?;
-        let aside_path = self.path(root).join(&aside);
-        let removed = parent
+        let stranded = |why: &Refusal, source| Refusal::SetAside {
+            path: self.path(root).join(&aside),
+            why: why.to_string(),
+            source,
+        };
+        let moved = parent
             .stat(to)
-            .map_err(|source| unchecked(&aside_path, source))
-            .and_then(|entry| {
-                let removed = self
-                    .remove_aside(
-                        root,
-                        &parent,
-                        &aside,
-                        proof,
-                        entry.changed,
-                        last_look,
-                        meanwhile,
-                    )
-                    .map_err(|refusal| (entry.identity, refusal));
-                Ok(removed)
-            });
-        let (identity, refusal) = match removed {
-            Ok(Ok(())) => return Ok(()),
-            Ok(Err((identity, refusal))) => (identity, refusal),
-            Err(refusal) => (proof.identity, refusal),
+            .map_err(|source| stranded(&Refusal::Changed { path: path.clone() }, source))?;
+        let set_aside = SetAside {
+            root,
+            parent: &parent,
+            name: &aside,
+            path: &path,
+            renamed_at: moved.changed,
+        };
+        let Err(refusal) = self.remove_aside(&set_aside, proof, last_look, meanwhile) else {
+            return Ok(());
         };
         let restored = parent.stat(to).and_then(|entry| {
-            if entry.identity != identity {
+            if entry.identity != moved.identity {
                 return Err(std::io::Error::other("it was replaced"));
             }
             parent.rename_to_new(to, from)
         });
-        match restored {
-            Ok(()) => Err(refusal),
-            Err(source) => Err(Refusal::SetAside {
-                path: aside_path,
-                why: refusal.to_string(),
-                source,
-            }),
-        }
+        Err(match restored {
+            Ok(()) => refusal,
+            Err(source) => stranded(&refusal, source),
+        })
     }
 
-    /// Remove what was renamed to `aside`, which last changed at `renamed_at`.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "one step of the removal, split off so that every failure in it is undone"
-    )]
     fn remove_aside(
         &self,
-        root: LegacyRoot,
-        parent: &Dir,
-        aside: &str,
+        aside: &SetAside<'_>,
         proof: &Proof,
-        renamed_at: SystemTime,
         last_look: impl FnOnce(&Path) -> Result<Instant, KeptReason>,
         meanwhile: impl FnOnce(),
     ) -> Result<(), Refusal> {
-        let path = self.path(root).join(aside);
-        let changed = || Refusal::Changed { path: path.clone() };
-        let deadline = last_look(&path).map_err(|reason| Refusal::Kept {
-            path: path.clone(),
+        let SetAside {
+            root,
+            parent,
+            name,
+            path,
+            renamed_at,
+        } = *aside;
+        let changed = || Refusal::Changed {
+            path: path.to_path_buf(),
+        };
+        let deadline = last_look(&self.path(root).join(name)).map_err(|reason| Refusal::Kept {
+            path: path.to_path_buf(),
             reason,
         })?;
-        let opened = self.open_entry(parent, aside, &path, true)?;
-        self.check_proof(opened, &path, proof, renamed_at)?;
+        let opened = self.open_entry(parent, name, path, true)?;
+        self.check_proof(opened, path, proof, renamed_at)?;
         meanwhile();
 
         // `/tmp` still leads where it did.
         if self.open_root(root, true)?.identity() != parent.identity() {
             return Err(changed());
         }
-        let mut opened = self.open_entry(parent, aside, &path, true)?;
+        let mut opened = self.open_entry(parent, name, path, true)?;
         if opened.identity() != proof.identity || opened.entry().changed != renamed_at {
             return Err(changed());
         }
         if Instant::now() > deadline {
-            return Err(Refusal::TooSlow { path });
+            return Err(Refusal::TooSlow {
+                path: path.to_path_buf(),
+            });
         }
         let incomplete = |source| Refusal::Incomplete {
-            path: path.clone(),
+            path: path.to_path_buf(),
             source,
         };
         opened
@@ -399,7 +403,7 @@ impl Guard {
                 keep: None,
             })
             .map_err(incomplete)?;
-        let name = OsStr::new(aside);
+        let name = OsStr::new(name);
         if parent.stat(name).map_err(incomplete)?.identity != proof.identity {
             return Err(changed());
         }

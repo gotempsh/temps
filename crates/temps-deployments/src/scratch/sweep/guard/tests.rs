@@ -532,6 +532,11 @@ fn a_directory_swapped_for_another_or_a_link_leads_nowhere() {
                 };
                 assert_eq!(after.get(&now), Some(&text), "{what}: {}", now.display());
             }
+            if swapped == host.aside() {
+                // Nor does it get the name of what it took the place of.
+                assert!(std::fs::symlink_metadata(&swapped).is_ok(), "{what}");
+                assert!(!original.exists(), "{what}");
+            }
             if !link {
                 let filled = [&swapped, &original].map(|path| path.join("repository/README"));
                 assert!(filled.iter().any(|path| path.exists()), "{what}");
@@ -544,13 +549,16 @@ fn a_directory_swapped_for_another_or_a_link_leads_nowhere() {
 /// neither removed nor replaced.
 #[test]
 fn what_takes_the_name_of_a_directory_that_is_removed_stays() {
-    for doubt in [false, true] {
+    for (doubt, empty) in [(false, false), (false, true), (true, false), (true, true)] {
         let host = Host::new();
         let proof = host.proof(LegacyRoot::Checkouts, CHECKOUT);
-        let mine = host.checkout().join("mine");
+        let inode = std::cell::Cell::new(0);
         let last_look = |_: &Path| {
             std::fs::create_dir(host.checkout()).unwrap();
-            std::fs::write(&mine, "x").unwrap();
+            if !empty {
+                std::fs::write(host.checkout().join("mine"), "x").unwrap();
+            }
+            inode.set(std::fs::metadata(host.checkout()).unwrap().ino());
             if doubt {
                 return Err(KeptReason::Mounted);
             }
@@ -559,7 +567,9 @@ fn what_takes_the_name_of_a_directory_that_is_removed_stays() {
         let removed = host
             .guard()
             .delete(LegacyRoot::Checkouts, CHECKOUT, &proof, last_look);
-        assert!(mine.exists());
+        let now = std::fs::metadata(host.checkout()).unwrap().ino();
+        assert_eq!(now, inode.get());
+        assert_eq!(host.checkout().join("mine").exists(), !empty);
         assert_eq!(host.aside().join("repository/README").exists(), doubt);
         match removed {
             Ok(()) => assert!(!doubt),
@@ -577,6 +587,9 @@ fn what_takes_the_name_of_a_directory_that_is_removed_stays() {
 fn a_directory_is_never_set_aside_over_another() {
     let host = Host::new();
     let proof = host.proof(LegacyRoot::Checkouts, CHECKOUT);
+    // Renaming replaces an empty directory, if nothing forbids it.
+    std::fs::create_dir(host.aside()).unwrap();
+    host.assert_refused("the name is taken", &host.guard(), &proof);
     fill(&host.aside());
     host.assert_refused("the name is taken", &host.guard(), &proof);
 }
@@ -650,6 +663,8 @@ fn what_was_set_aside_gets_its_name_back() {
     }
     assert!(before_others == host.snapshot());
     assert!(before.len() > before_others.len());
+    let notes = host.at("tmp/temps-deployments/temps-removing-notes");
+    assert!(notes.exists());
     assert_eq!(guard.recover(LegacyRoot::Checkouts, 10).len(), 1);
     assert!(host.checkout().join("only here").exists());
 }
@@ -732,6 +747,25 @@ fn what_is_written_while_it_is_removed_stops_the_removal() {
             }
         }
     }
+}
+
+/// Not in it, but to it.
+#[test]
+fn a_directory_that_changes_itself_after_the_checks_is_not_removed() {
+    let host = Host::new();
+    let proof = host.proof(LegacyRoot::Checkouts, CHECKOUT);
+    let before = host.snapshot();
+    let removed = host.delete_while(&host.guard(), &proof, Stage::Checked, || {
+        // Later than the rename, which is a change too.
+        std::thread::sleep(Duration::from_millis(20));
+        let mode = std::fs::Permissions::from_mode(0o700);
+        std::fs::set_permissions(host.aside(), mode).unwrap();
+    });
+    assert!(
+        matches!(removed, Err(Refusal::Changed { .. })),
+        "{removed:?}"
+    );
+    assert!(before == host.snapshot());
 }
 
 #[test]
@@ -902,11 +936,13 @@ fn a_mount_anywhere_is_refused() {
             // Nor is a proof of what is mounted there of any use.
             let guard = host.guard();
             if let Ok(opened) = guard.open_to_measure(LegacyRoot::Checkouts, CHECKOUT) {
-                let proof = Proof {
-                    identity: opened.identity(),
-                    ..before
-                };
-                host.assert_refused(what, &guard, &proof);
+                let covered = opened.identity() != before.identity;
+                let opened = guard.open(LegacyRoot::Checkouts, CHECKOUT);
+                assert_eq!(opened.is_err(), covered, "{what}");
+                if covered {
+                    let proof = host.proof(LegacyRoot::Checkouts, CHECKOUT);
+                    host.assert_refused(what, &guard, &proof);
+                }
             }
         }
     });

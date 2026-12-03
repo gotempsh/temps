@@ -290,12 +290,20 @@ fn a_namespace_with_nothing_but_a_chroot_is_unknown() {
         "{why}"
     );
 
-    // Another process there shows it.
-    let namespace = proc.process("42", HOST_MOUNTS).join("ns/mnt");
-    std::fs::remove_file(&namespace).unwrap();
-    std::fs::hard_link(process.join("ns/mnt"), &namespace).unwrap();
-    assert_eq!(proc.unknown(), None);
-    assert_eq!(proc.used_by(), None);
+    // Another process there shows it, whichever of them is read first.
+    for pids in [["41", "42"], ["42", "41"]] {
+        let proc = Proc::new(HOST_MOUNTS);
+        for pid in pids {
+            proc.process(pid, HOST_MOUNTS);
+        }
+        let path = |name: &str| proc.0.path().join(name);
+        std::fs::remove_file(path("42/ns/mnt")).unwrap();
+        std::fs::hard_link(path("41/ns/mnt"), path("42/ns/mnt")).unwrap();
+        std::fs::remove_file(path("41/root")).unwrap();
+        symlink(jail.path(), path("41/root")).unwrap();
+        assert_eq!(proc.unknown(), None);
+        assert_eq!(proc.used_by(), None);
+    }
 }
 
 /// A container that has all of `/tmp` at another path.
