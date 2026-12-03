@@ -158,8 +158,9 @@ describe('app readiness', () => {
   }
 
   const checks = {
-    waitForHttpReady: (url: string, expectedStatus?: number) =>
-      waitForHttpReady({ url, expectedStatus, timeoutMs: 200, intervalMs: 5 }),
+    waitForHttpReady: async (url: string, expectedStatus?: number): Promise<void> => {
+      await waitForHttpReady({ url, expectedStatus, timeoutMs: 200, intervalMs: 5 })
+    },
     assertNotConsoleFallback: (url: string, expectedStatus?: number) =>
       assertNotConsoleFallback({ url, expectedStatus, timeoutMs: 200, intervalMs: 5 }),
   }
