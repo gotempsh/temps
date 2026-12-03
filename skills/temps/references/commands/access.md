@@ -72,6 +72,8 @@ Change the role of a team's existing grant on a project
 
 Revoke a team's access to a project
 
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
+
 **Usage:** `access revoke <team> [options]`
 
 **Options:**

@@ -13,7 +13,7 @@ Configure CLI settings (AWS-style wizard)
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `--api-url <url>` | API URL | - | No |
-| `--api-token <token>` | API token for authentication | - | No |
+| `--api-token <token>` | API token for authentication (a secret: agents use `--api-token-file` or `--api-token-stdin`, never this flag) | - | No |
 | `--output-format <format>` | Output format (table, json, minimal) | - | No |
 | `--enable-colors` | Enable colored output in config | - | No |
 | `--disable-colors` | Disable colored output in config | - | No |
@@ -60,3 +60,5 @@ Show current configuration and authentication status
 ### `configure reset`
 
 Reset configuration to defaults
+
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.

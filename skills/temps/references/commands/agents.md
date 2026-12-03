@@ -230,6 +230,8 @@ Run a smoke test to verify the selected AI CLI works in the environment where ag
 
 Delete agent
 
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
+
 **Usage:** `agents delete <slug> [options]`
 
 **Options:**
@@ -353,6 +355,8 @@ Create mcp
 
 Delete mcp
 
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
+
 **Usage:** `agents delete-mcp <slug> [options]`
 
 **Options:**
@@ -397,6 +401,8 @@ Update mcp
 ### `agents reveal-mcp-config`
 
 Reveal mcp config
+
+**Run by the person, not the agent.** It prints a credential, or a link that leads to one, which belongs in their own terminal and never in an agent session.
 
 **Usage:** `agents reveal-mcp-config <slug> <field> [options]`
 
@@ -635,6 +641,8 @@ Create global mcp
 
 Delete global mcp
 
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
+
 **Usage:** `agents delete-global-mcp <slug> [options]`
 
 **Options:**
@@ -676,6 +684,8 @@ Update global mcp
 ### `agents reveal-global-mcp-config`
 
 Reveal global mcp config
+
+**Run by the person, not the agent.** It prints a credential, or a link that leads to one, which belongs in their own terminal and never in an agent session.
 
 **Usage:** `agents reveal-global-mcp-config <slug> <field> [options]`
 

@@ -160,6 +160,8 @@ Show VPS instance details and provisioning logs
 
 Destroy a VPS instance
 
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
+
 **Usage:** `cloud vps destroy <id>`
 
 #### `cloud vps retry`
@@ -171,6 +173,8 @@ Retry failed VPS provisioning
 #### `cloud vps credentials`
 
 Show VPS panel credentials
+
+**Run by the person, not the agent.** It prints a credential, or a link that leads to one, which belongs in their own terminal and never in an agent session.
 
 **Usage:** `cloud vps credentials <id> [options]`
 

@@ -347,6 +347,8 @@ Let a drained node accept new deployments again
 
 Remove a drained node from the cluster and from every placement that targets it
 
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
+
 **Usage:** `nodes remove <node-id> [options]`
 
 **Options:**

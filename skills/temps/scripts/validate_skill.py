@@ -44,9 +44,82 @@ def check_cli_references(skills_root: Path) -> list[str]:
     return errors
 
 
+# What an agent must not run itself. A block for the person is fenced as
+# "bash person-runs" and follows a line that says who runs it.
+FENCE = re.compile(r"^( *)(```+)([^\n]*)\n(.*?)^\1\2[ ]*$", re.MULTILINE | re.DOTALL)
+PERSON_RUNS = "person-runs"
+PERSON_RUNS_LABEL = re.compile(r"\*\*The (?:person|user) runs:\*\*\s*\Z")
+CLI_COMMAND = re.compile(
+    r"(?:(?:bunx|npx) @temps-sdk/cli(?:@[\w.-]+)?|(?<![\w./-])temps)((?: +--target-context +\S+)?)( +[^\n]+)"
+)
+DESTRUCTIVE_WORDS = frozenset(
+    "cleanup del delete destroy purge regenerate remove reset restore revoke rm "
+    "rollback rotate shred teardown".split()
+)
+# Looks destructive, and is not: the client's own entry, a restore beside the
+# running service, or reading about restores.
+ALLOWED_FORMS = re.compile(
+    r"^mcp remove\b|^services restore-(?:cancel|capabilities|runs?)\b|^services restore\b.*--new-service\b"
+)
+DESTRUCTIVE_FLAG = re.compile(r"(?<!\S)--(?:replace|delete-data|purge|overwrite)\b")
+CONFIRMING_FLAG = re.compile(r"(?<!\S)(?:-y|-f|--yes|--force|--confirm[\w-]*)(?!\S)")
+
+
+def command_problem(command: str) -> str | None:
+    """Why an agent must not run this CLI command, or None."""
+    words = []
+    for word in command.split():
+        if word.startswith("-"):
+            break
+        words.append(word)
+    if words[:1] == ["login"]:
+        return "login is run by the person: it prints an approval link"
+    if ALLOWED_FORMS.match(" ".join(command.split())):
+        return None
+    if DESTRUCTIVE_FLAG.search(command):
+        return "a destructive flag"
+    # `projects delete`, `cluster rotate-ca`: the command's own words, not its values.
+    for word in words[:4]:
+        if DESTRUCTIVE_WORDS.intersection(word.split("-")):
+            return f"a destructive command ({word})"
+    return None
+
+
+def check_agent_commands(name: str, text: str) -> list[str]:
+    """Reject sign-ins and destructive commands an agent would run from a guide."""
+    errors = []
+    for fence in FENCE.finditer(text):
+        info, body = fence.group(3).split(), fence.group(4).replace("\\\n", " ")
+        line = text.count("\n", 0, fence.start()) + 1
+        for_person = PERSON_RUNS in info
+        if for_person and not PERSON_RUNS_LABEL.search(text[: fence.start()]):
+            errors.append(f'{name}:{line}: a person-runs block needs "**The person runs:**" before it')
+        for match in CLI_COMMAND.finditer(body):
+            command = match.group(2).split(" #")[0].strip()
+            problem = command_problem(command)
+            if problem is None:
+                continue
+            if not for_person:
+                errors.append(f"{name}:{line}: {problem} in a block an agent runs: {command}")
+            elif CONFIRMING_FLAG.search(command):
+                errors.append(f"{name}:{line}: a destructive command must not confirm itself: {command}")
+    return errors
+
+
+def check_guides(skills_root: Path) -> list[str]:
+    """Check every hand-written guide; the generated references carry their own notes."""
+    errors = []
+    for markdown in sorted(skills_root.rglob("*.md")):
+        relative = markdown.relative_to(skills_root)
+        if relative.name == "COMMANDS.md" or relative.parts[1:3] == ("references", "commands"):
+            continue
+        errors += check_agent_commands(str(relative), markdown.read_text(encoding="utf-8"))
+    return errors
+
+
 def main() -> int:
     root = Path(__file__).resolve().parents[1]
-    errors: list[str] = check_cli_references(root.parent)
+    errors: list[str] = check_cli_references(root.parent) + check_guides(root.parent)
     skill = root / "SKILL.md"
     if len(skill.read_text(encoding="utf-8").splitlines()) > 500:
         errors.append("SKILL.md exceeds 500 lines")

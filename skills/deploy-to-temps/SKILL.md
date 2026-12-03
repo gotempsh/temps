@@ -37,14 +37,21 @@ Deploy applications to Temps with automatic framework detection and optimized bu
 # Install Temps CLI
 npm install -g @temps-sdk/cli
 
-# Login
-temps login
-
 # Deploy current directory
 temps deploy
 
 # Deploy with specific settings
 temps deploy --project my-app --branch main
+```
+
+If `temps whoami` says you are not signed in, the person signs in from a terminal of
+their own: it prints an approval link that belongs to them, so an agent never runs
+it or asks for the link, a code or a key.
+
+**The person runs:**
+
+```bash person-runs
+temps login https://temps.example.com
 ```
 
 ## Dockerfile Generation
@@ -139,17 +146,16 @@ CMD ["./main"]
 
 ## Environment Variables
 
-Configure in Temps dashboard or via CLI:
+Configure in the Temps dashboard or via CLI. Never put a secret value in a command:
+read it from a file or stdin, so it stays out of shell history and the conversation.
 
 ```bash
-# Set environment variable
-temps env set DATABASE_URL="postgres://..."
+# Set a secret variable from a file
+bunx @temps-sdk/cli@beta --target-context production environments vars set \
+  --project my-app DATABASE_URL --secret --value-file ./database-url.txt --environments production
 
-# Set from .env file
-temps env import .env
-
-# List variables
-temps env list
+# List variable names
+bunx @temps-sdk/cli@beta --target-context production environments vars list --project my-app
 ```
 
 ## Build Configuration
@@ -195,15 +201,18 @@ curl -X POST https://your-temps.com/api/projects/123/deploy \
 
 ## Rollbacks
 
+A rollback changes what is live, and does not undo database migrations. List the
+deployments and agree on the exact one; the person runs the rollback in their own
+terminal or in the console.
+
 ```bash
-# List deployments
-temps deployments list
+bunx @temps-sdk/cli@beta --target-context production deployments list --project my-app --limit 5 --json
+```
 
-# Rollback to specific deployment
-temps rollback --deployment-id 456
+**The person runs:**
 
-# Rollback to previous
-temps rollback --previous
+```bash person-runs
+bunx @temps-sdk/cli@beta --target-context production rollback --project my-app --environment production --to 456
 ```
 
 ## Health Checks

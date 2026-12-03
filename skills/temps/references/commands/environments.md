@@ -84,6 +84,8 @@ Create a new environment
 
 Delete an environment
 
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
+
 **Usage:** `environments delete <environment> [options]`
 
 **Options:**
@@ -160,6 +162,8 @@ Set an environment variable. For a secret, read the value from a file or stdin (
 
 Delete an environment variable
 
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
+
 **Usage:** `environments vars delete <key> [options]`
 
 **Options:**
@@ -172,6 +176,8 @@ Delete an environment variable
 #### `environments vars import`
 
 Import environment variables from a .env file
+
+**With `--overwrite`, run by the person, not the agent.** It then removes or overwrites what is there. Follow the rules for destructive operations, and never add a flag that skips a confirmation.
 
 **Usage:** `environments vars import [file] [options]`
 
@@ -417,6 +423,8 @@ Stop mounting a volume (id or name); its data is kept
 
 Delete a volume (id or name), and its data unless it was created with --retain
 
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
+
 **Usage:** `environments volumes rm <environment> <volume> [options]`
 
 **Options:**
@@ -472,6 +480,8 @@ Require visitors to sign in to Temps, or stop requiring it
 #### `environments ingress delete-connector`
 
 Delete a tunnel at the provider and unpublish every hostname it carries
+
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
 
 **Usage:** `environments ingress delete-connector <id> [options]`
 

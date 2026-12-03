@@ -142,6 +142,8 @@ Disable a backup schedule
 
 Delete a backup schedule
 
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
+
 **Options:**
 
 | Flag | Description | Default | Required |
@@ -187,7 +189,7 @@ Create an S3 source
 | `--region <region>` | S3 region | - | No |
 | `--endpoint <endpoint>` | S3 endpoint (for S3-compatible services) | - | No |
 | `--access-key <key>` | Access key ID | - | No |
-| `--secret-key <key>` | Secret access key | - | No |
+| `--secret-key <key>` | Secret access key (a secret: agents use `--secret-key-file` or `--secret-key-stdin`, never this flag) | - | No |
 | `--prefix <prefix>` | Bucket path/prefix | - | No |
 | `-y, --yes` | Skip confirmation prompts (for automation) | - | No |
 | `--use-tls` | Connect to the endpoint over TLS (default true) | - | No |
@@ -225,7 +227,7 @@ Update an S3 source
 | `--region <region>` | New S3 region | - | No |
 | `--endpoint <endpoint>` | New S3 endpoint | - | No |
 | `--access-key <key>` | New access key ID | - | No |
-| `--secret-key <key>` | New secret access key | - | No |
+| `--secret-key <key>` | New secret access key (a secret: agents use `--secret-key-file` or `--secret-key-stdin`, never this flag) | - | No |
 | `--prefix <prefix>` | New bucket path/prefix | - | No |
 | `--use-tls` | Connect to the endpoint over TLS (default true) | - | No |
 | `--no-use-tls` | Set use_tls to false | - | No |
@@ -237,6 +239,8 @@ Update an S3 source
 #### `backups sources remove` (alias: `rm`)
 
 Delete an S3 source
+
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
 
 **Options:**
 
@@ -297,6 +301,8 @@ Show backup details
 
 Permanently delete one terminal backup
 
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
+
 **Options:**
 
 | Flag | Description | Default | Required |
@@ -308,6 +314,8 @@ Permanently delete one terminal backup
 ### `backups cleanup`
 
 Delete backups expired by their schedule retention policy
+
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
 
 **Options:**
 

@@ -61,6 +61,8 @@ Set a key; the value is a string unless --json-value
 
 Delete one or more keys
 
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
+
 **Usage:** `kv del <keys...> [options]`
 
 **Options:**
@@ -163,6 +165,8 @@ Change the Docker image the KV service runs (recreates its container)
 ### `kv disable`
 
 Disable the KV service on this instance (stops its container; every project loses KV access)
+
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
 
 **Options:**
 

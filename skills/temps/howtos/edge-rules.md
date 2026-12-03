@@ -115,7 +115,10 @@ deleted, then everything is ordered as in the file. A rule without `mode`
 is log-only, and the plan marks each created or updated rule `[enforce]` or
 `[log only]`. Always show the
 `--dry-run` plan to the user before applying; a deletion or an enforced rule
-takes effect within seconds. Before any change (and in `--dry-run`), `apply`
+takes effect within seconds. When the plan deletes rules, keep the export from
+before the change and let the user run `apply`, as in
+[Destructive operations](../references/cli-runtime.md#destructive-operations); to
+leave other rules alone, add one with `edge-rules create` instead. Before any change (and in `--dry-run`), `apply`
 has the server validate every rule in the file, check the whole set against the
 pattern budget and confirm each `environment_id` belongs to the project. If any
 rule is refused, nothing is deleted or changed.
