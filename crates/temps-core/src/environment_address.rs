@@ -154,6 +154,14 @@ fn lower_first(text: &str) -> String {
 /// Every reader of `status_checks.status` must skip it.
 pub const NO_ADDRESS_CHECK_STATUS: &str = "no_address";
 
+/// The status a monitor's check records when it says nothing about the
+/// application: Temps answered the probe itself (a refusal, a sign-in page)
+/// or could not run it. Not up and not down, like
+/// [`NO_ADDRESS_CHECK_STATUS`]: every reader of `status_checks.status` must
+/// leave it out of uptime, and it neither opens nor resolves an incident.
+/// The check's message says why.
+pub const UNVERIFIED_CHECK_STATUS: &str = "unknown";
+
 /// What an environment's address is right now.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct EnvironmentAddress {

@@ -28,7 +28,13 @@ use tokio::time::{sleep, timeout};
 use tracing::{debug, error, info, warn};
 
 use super::checks::{MonitorCheckKind, TargetChecks};
-use super::types::{normalize_check_interval_seconds, validate_check_path, StatusPageError};
+use super::http_verdict::{classify, Answerer};
+use super::types::{
+    normalize_check_interval_seconds, stored_accepted_statuses, validate_check_path,
+    StatusPageError,
+};
+use temps_core::environment_address::UNVERIFIED_CHECK_STATUS as UNVERIFIED_STATUS;
+use temps_uptime_probe::spec::AcceptedStatuses;
 
 /// Grace period before the scheduler runs its first health check cycle.
 ///
@@ -432,6 +438,38 @@ fn proxy_supports_probe_markers(response: &reqwest::Response) -> bool {
         == Some("1")
 }
 
+/// Who the proxy says answered, on an answer to a signed probe.
+fn response_source(response: &reqwest::Response) -> Option<&str> {
+    response
+        .headers()
+        .get(temps_core::probe_auth::RESPONSE_SOURCE_HEADER)
+        // Present but unreadable is not "no marker".
+        .map(|value| value.to_str().unwrap_or_default())
+}
+
+/// Ask a public address once more, signed, whether Temps itself answered it.
+///
+/// Anything may be in front of a public address, so only "Temps answered"
+/// can be learned here, never "the application did": an address that does
+/// not lead to this installation's proxy, or a request that fails, leaves
+/// the answer as it was. The credential proves nothing but the right to this
+/// marker, is bound to the host and expires in seconds.
+async fn confirm_direct_answer(client: &reqwest::Client, url: &str, key: &str) -> Answerer {
+    let answer = timeout(
+        Duration::from_secs(10),
+        authenticated_probe_request(client, url, Some(key)).send(),
+    )
+    .await;
+    let source = match &answer {
+        Ok(Ok(response)) => response_source(response),
+        Ok(Err(_)) | Err(_) => None,
+    };
+    match source.map(|source| Answerer::of_local_probe(Some(source), true)) {
+        Some(Answerer::Temps(source)) => Answerer::Temps(source),
+        _ => Answerer::Unproven,
+    }
+}
+
 fn same_host_https_redirect(requested_url: &str, response: &reqwest::Response) -> Option<String> {
     if !response.status().is_redirection() {
         return None;
@@ -478,9 +516,36 @@ fn local_https_follow_up_url(
 
 fn https_follow_up_failure_status(legacy_ambiguous_redirect: bool) -> &'static str {
     if legacy_ambiguous_redirect {
-        "degraded"
+        UNVERIFIED_STATUS
     } else {
         "major_outage"
+    }
+}
+
+/// What one check of an environment monitor found, as it is recorded.
+#[derive(Debug, Clone)]
+struct CheckOutcome {
+    status: String,
+    response_time_ms: Option<i32>,
+    message: Option<String>,
+    /// The application's own status code, when it was the one to answer.
+    http_status: Option<u16>,
+}
+
+impl CheckOutcome {
+    fn new(status: &str, response_time_ms: Option<i32>, message: Option<String>) -> Self {
+        Self {
+            status: status.to_string(),
+            response_time_ms,
+            message,
+            http_status: None,
+        }
+    }
+
+    /// Temps could not check the application, so this is neither up nor down:
+    /// it counts in no uptime figure and opens or closes no incident.
+    fn unverified(reason: String) -> Self {
+        Self::new(UNVERIFIED_STATUS, None, Some(reason))
     }
 }
 
@@ -506,10 +571,15 @@ struct MonitorProbeSnapshot {
 /// the number of monitors.
 pub(super) fn clear_monitor_log_state(monitor_id: i32) {
     MONITOR_DOWN.record_success(&monitor_id);
+    MONITOR_UNVERIFIED.record_success(&monitor_id);
     MONITOR_CHECK_ERRORS.record_success(&monitor_id);
 }
 
 static MONITOR_DOWN: LazyLock<KeyedFailureLatch<i32>> = LazyLock::new(KeyedFailureLatch::default);
+
+/// Monitors whose latest check could not verify the application.
+static MONITOR_UNVERIFIED: LazyLock<KeyedFailureLatch<i32>> =
+    LazyLock::new(KeyedFailureLatch::default);
 
 /// Monitors whose check could not run at all (see [`report_check_error`]).
 static MONITOR_CHECK_ERRORS: LazyLock<KeyedFailureLatch<i32>> =
@@ -532,6 +602,21 @@ fn report_check_outcome(
         // Nothing was probed (ADR 068 D4): neither a failure nor a recovery.
         return None;
     }
+    if status == UNVERIFIED_STATUS {
+        // Neither here: it says nothing about the application.
+        if MONITOR_UNVERIFIED
+            .record_failure_bounded(monitor_id, 4096)
+            .should_log()
+        {
+            warn!(
+                monitor_id,
+                reason = error_message.unwrap_or("none"),
+                "Monitor check could not verify the monitored application"
+            );
+        }
+        return None;
+    }
+    MONITOR_UNVERIFIED.record_success(&monitor_id);
     if status == "operational" {
         if let Some(failures) = latch.record_success(&monitor_id) {
             info!(
@@ -657,13 +742,6 @@ fn use_worker_health(no_address: bool, has_worker: bool) -> bool {
 }
 
 impl HealthCheckService {
-    /// Match deployment-readiness semantics: a redirect is a valid public
-    /// application response (login/setup redirects are common), while 4xx/5xx
-    /// indicate that the configured application URL is not usable.
-    fn is_operational_http_status(status: reqwest::StatusCode) -> bool {
-        status.is_success() || status.is_redirection()
-    }
-
     /// Create a new HealthCheckService with mandatory ConfigService and JobQueue
     pub fn new(
         db: Arc<DatabaseConnection>,
@@ -1214,9 +1292,11 @@ impl HealthCheckService {
             return Self::record_check(
                 &db,
                 probe,
-                NO_ADDRESS_STATUS.to_string(),
-                None,
-                Some(NO_ADDRESS_MESSAGE.to_string()),
+                CheckOutcome::new(
+                    NO_ADDRESS_STATUS,
+                    None,
+                    Some(NO_ADDRESS_MESSAGE.to_string()),
+                ),
                 &job_queue,
             )
             .await;
@@ -1262,6 +1342,7 @@ impl HealthCheckService {
             return Ok(());
         }
         let primary_url = primary_probe_url(address.as_ref());
+        let accepted = stored_accepted_statuses(monitor.id, monitor.accepted_statuses.as_ref());
 
         // IMPORTANT: Always use the public URL for health checks
         // This ensures we're testing the actual user-facing endpoint, not internal container networking
@@ -1308,9 +1389,7 @@ impl HealthCheckService {
                 Self::record_check(
                     &db,
                     probe.clone(),
-                    "degraded".to_string(),
-                    None,
-                    Some(format!("Failed to determine public URL: {e}")),
+                    CheckOutcome::unverified(format!("Failed to determine public URL: {e}")),
                     &job_queue,
                 )
                 .await?;
@@ -1350,27 +1429,26 @@ impl HealthCheckService {
                             %reason,
                             "Health URL does not resolve and the environment has no address"
                         );
-                        (
-                            NO_ADDRESS_STATUS.to_string(),
-                            NO_ADDRESS_MESSAGE.to_string(),
-                        )
+                        (NO_ADDRESS_STATUS, NO_ADDRESS_MESSAGE.to_string())
                     } else {
-                        (
-                            "major_outage".to_string(),
-                            format!("DNS resolution failed: {reason}"),
-                        )
+                        ("major_outage", format!("DNS resolution failed: {reason}"))
                     };
-                    Self::record_check(&db, probe.clone(), status, None, Some(message), &job_queue)
-                        .await?;
+                    Self::record_check(
+                        &db,
+                        probe.clone(),
+                        CheckOutcome::new(status, None, Some(message)),
+                        &job_queue,
+                    )
+                    .await?;
                     return Ok(());
                 }
                 Err(error) => {
                     Self::record_check(
                         &db,
                         probe.clone(),
-                        "degraded".to_string(),
-                        None,
-                        Some(format!("Failed to configure health probe: {error}")),
+                        CheckOutcome::unverified(format!(
+                            "Failed to configure health probe: {error}"
+                        )),
                         &job_queue,
                     )
                     .await?;
@@ -1379,69 +1457,65 @@ impl HealthCheckService {
             }
         }
 
-        let (probe_client, is_local_probe, local_tls_listener, probe_listener) = if let Some(
-            client,
-        ) =
-            pinned_public_client
-        {
-            (client, false, None, None)
-        } else {
-            let server_config = config_service.get_server_config();
-            let Some(listener) = local_listener_for_url(
-                &health_url,
-                &server_config.address,
-                server_config.tls_address.as_deref(),
-            ) else {
-                Self::record_check(
+        let (probe_client, is_local_probe, local_tls_listener, probe_listener) =
+            if let Some(client) = pinned_public_client {
+                (client, false, None, None)
+            } else {
+                let server_config = config_service.get_server_config();
+                let Some(listener) = local_listener_for_url(
+                    &health_url,
+                    &server_config.address,
+                    server_config.tls_address.as_deref(),
+                ) else {
+                    Self::record_check(
                         &db,
                         probe.clone(),
-                        "degraded".to_string(),
-                        None,
-                        Some(
-                            "Managed HTTPS health URL has no configured local TLS proxy listener; application health is unverified"
+                        CheckOutcome::unverified(
+                            "Managed HTTPS health URL has no configured local TLS proxy listener; \
+                             application health is unverified"
                                 .to_string(),
                         ),
                         &job_queue,
                     )
                     .await?;
-                return Ok(());
-            };
-            match local_proxy_client(&health_url, listener) {
-                Ok(client) => {
-                    debug!(
-                        monitor_id = monitor.id,
-                        logical_url = %health_url,
-                        proxy_listener = %listener,
-                        "Routing managed health check through the configured local proxy"
-                    );
-                    (
-                        client,
-                        true,
-                        server_config.tls_address.clone(),
-                        Some(listener.to_string()),
-                    )
-                }
-                Err(error) => {
-                    error!(
-                        monitor_id = monitor.id,
-                        logical_url = %health_url,
-                        proxy_listener = %listener,
-                        error = %error,
-                        "Failed to configure local proxy health check"
-                    );
-                    Self::record_check(
-                        &db,
-                        probe.clone(),
-                        "degraded".to_string(),
-                        None,
-                        Some(format!("Failed to configure local proxy probe: {error}")),
-                        &job_queue,
-                    )
-                    .await?;
                     return Ok(());
+                };
+                match local_proxy_client(&health_url, listener) {
+                    Ok(client) => {
+                        debug!(
+                            monitor_id = monitor.id,
+                            logical_url = %health_url,
+                            proxy_listener = %listener,
+                            "Routing managed health check through the configured local proxy"
+                        );
+                        (
+                            client,
+                            true,
+                            server_config.tls_address.clone(),
+                            Some(listener.to_string()),
+                        )
+                    }
+                    Err(error) => {
+                        error!(
+                            monitor_id = monitor.id,
+                            logical_url = %health_url,
+                            proxy_listener = %listener,
+                            error = %error,
+                            "Failed to configure local proxy health check"
+                        );
+                        Self::record_check(
+                            &db,
+                            probe.clone(),
+                            CheckOutcome::unverified(format!(
+                                "Failed to configure local proxy probe: {error}"
+                            )),
+                            &job_queue,
+                        )
+                        .await?;
+                        return Ok(());
+                    }
                 }
-            }
-        };
+            };
 
         debug!("Checking URL: {}", health_url);
 
@@ -1510,9 +1584,11 @@ impl HealthCheckService {
                         return Self::record_check(
                             &db,
                             probe.clone(),
-                            "operational".to_string(),
-                            Some(total_response_time_ms),
-                            Some(note),
+                            CheckOutcome::new(
+                                "operational",
+                                Some(total_response_time_ms),
+                                Some(note),
+                            ),
                             &job_queue,
                         )
                         .await;
@@ -1534,18 +1610,13 @@ impl HealthCheckService {
                             // contacted. Without a local TLS listener the probe is
                             // therefore inconclusive and must not report a dead app
                             // as operational.
-                            return Self::record_check(
-                                &db,
-                                probe.clone(),
-                                "degraded".to_string(),
-                                Some(total_response_time_ms),
-                                Some(
-                                    "Local proxy requires HTTPS, but no local TLS listener is configured; application health is unverified"
-                                        .to_string(),
-                                ),
-                                &job_queue,
-                            )
-                            .await;
+                            let outcome = CheckOutcome::unverified(
+                                "Local proxy requires HTTPS, but no local TLS listener is \
+                                 configured; application health is unverified"
+                                    .to_string(),
+                            );
+                            return Self::record_check(&db, probe.clone(), outcome, &job_queue)
+                                .await;
                         };
                         let tls_client = match local_proxy_client_with_roots(
                             &https_url,
@@ -1557,9 +1628,7 @@ impl HealthCheckService {
                                 return Self::record_check(
                                     &db,
                                     probe.clone(),
-                                    "degraded".to_string(),
-                                    Some(total_response_time_ms),
-                                    Some(format!(
+                                    CheckOutcome::unverified(format!(
                                         "Failed to configure local HTTPS proxy probe: {error}"
                                     )),
                                     &job_queue,
@@ -1590,21 +1659,19 @@ impl HealthCheckService {
                             Err(error) => {
                                 let status =
                                     https_follow_up_failure_status(legacy_ambiguous_redirect);
-                                return Self::record_check(
-                                    &db,
-                                    probe.clone(),
-                                    status.to_string(),
-                                    Some(total_response_time_ms),
-                                    Some(if legacy_ambiguous_redirect {
-                                        format!(
-                                            "Legacy local proxy redirect could not be verified through HTTPS: {error}"
-                                        )
-                                    } else {
-                                        format!("Local HTTPS proxy probe failed: {error}")
-                                    }),
-                                    &job_queue,
-                                )
-                                .await;
+                                let outcome = if status == UNVERIFIED_STATUS {
+                                    CheckOutcome::unverified(format!(
+                                        "Legacy local proxy redirect could not be verified through HTTPS: {error}"
+                                    ))
+                                } else {
+                                    CheckOutcome::new(
+                                        status,
+                                        Some(total_response_time_ms),
+                                        Some(format!("Local HTTPS proxy probe failed: {error}")),
+                                    )
+                                };
+                                return Self::record_check(&db, probe.clone(), outcome, &job_queue)
+                                    .await;
                             }
                         }
                     } else {
@@ -1618,56 +1685,45 @@ impl HealthCheckService {
                             return Self::record_check(
                                 &db,
                                 probe.clone(),
-                                "operational".to_string(),
-                                Some(total_response_time_ms),
-                                Some(note),
+                                CheckOutcome::new(
+                                    "operational",
+                                    Some(total_response_time_ms),
+                                    Some(note),
+                                ),
                                 &job_queue,
                             )
                             .await;
                         }
                     }
 
-                    if is_local_probe
-                        && response.status().is_redirection()
-                        && !proxy_supports_probe_markers(&response)
-                    {
-                        return Self::record_check(
-                            &db,
-                            probe.clone(),
-                            "degraded".to_string(),
-                            Some(total_response_time_ms),
-                            Some(
-                                "Local proxy returned a redirect without probe capability metadata; application health is unverified during a mixed-version upgrade"
-                                    .to_string(),
-                            ),
-                            &job_queue,
+                    let code = response.status().as_u16();
+                    let answerer = if is_local_probe {
+                        Answerer::of_local_probe(
+                            response_source(&response),
+                            proxy_supports_probe_markers(&response),
                         )
-                        .await;
-                    }
-                    let status_code = response.status();
-
-                    let status = if Self::is_operational_http_status(status_code) {
-                        // Redirects are healthy (many apps redirect `/` to login or
-                        // setup); client/server errors are not usable.
-                        "operational"
-                    } else if status_code.is_server_error() {
-                        // For server errors, retry
-                        if attempt < MAX_RETRIES {
-                            last_error =
-                                Some(format!("HTTP {} (attempt {})", status_code, attempt + 1));
-                            continue;
-                        }
-                        "major_outage"
-                    } else if status_code.is_client_error() {
-                        "degraded"
+                    } else if code >= 400 && accepted.accepts(code) {
+                        // About to be called healthy on an error status, so
+                        // make sure Temps did not answer it.
+                        confirm_direct_answer(
+                            &probe_client,
+                            &health_url,
+                            &config_service.get_server_config().encryption_key,
+                        )
+                        .await
                     } else {
-                        "partial_outage"
+                        Answerer::Unproven
                     };
+                    let verdict = classify(answerer, code, &accepted, attempt + 1);
+                    if verdict.retry && attempt < MAX_RETRIES {
+                        last_error = verdict.message;
+                        continue;
+                    }
 
                     debug!(
                         "Monitor {} check completed: {} ({}ms, {} attempts)",
                         monitor.id,
-                        status,
+                        verdict.status,
                         total_response_time_ms,
                         attempt + 1
                     );
@@ -1676,12 +1732,12 @@ impl HealthCheckService {
                     // not admit with a bare 403 and must keep doing so for
                     // outsiders. A managed probe knows where it connects
                     // from, so it can tell when the refusal is the project's
-                    // own list. Only on a 403, so a healthy check costs
-                    // nothing extra.
+                    // own list. Only on a 403 the application did not answer,
+                    // so a healthy check costs nothing extra.
                     // `local_listener` is set only for a probe that went
                     // through this server's proxy, the one the policy sees.
-                    let refusal = match (status_code, &local_listener) {
-                        (reqwest::StatusCode::FORBIDDEN, Some(listener)) => {
+                    let refusal = match &local_listener {
+                        Some(listener) if code == 403 && answerer != Answerer::Application => {
                             ip_access_refusal(
                                 ip_access.as_ref(),
                                 monitor.id,
@@ -1694,27 +1750,19 @@ impl HealthCheckService {
                         _ => None,
                     };
 
-                    return Self::record_check(
-                        &db,
-                        probe.clone(),
-                        status.to_string(),
-                        Some(total_response_time_ms),
-                        if let Some(refusal) = refusal {
-                            Some(refusal)
-                        } else if status != "operational" {
-                            Some(format!(
-                                "HTTP {} (after {} attempts)",
-                                status_code,
-                                attempt + 1
-                            ))
-                        } else if attempt > 0 {
-                            Some(format!("Succeeded after {} attempts", attempt + 1))
-                        } else {
-                            None
-                        },
-                        &job_queue,
-                    )
-                    .await;
+                    let outcome = if verdict.status == UNVERIFIED_STATUS {
+                        CheckOutcome::unverified(refusal.or(verdict.message).unwrap_or_default())
+                    } else {
+                        CheckOutcome {
+                            http_status: verdict.http_status,
+                            ..CheckOutcome::new(
+                                verdict.status,
+                                Some(total_response_time_ms),
+                                verdict.message,
+                            )
+                        }
+                    };
+                    return Self::record_check(&db, probe.clone(), outcome, &job_queue).await;
                 }
                 Ok(Err(e)) => {
                     // Only retry on timeouts — connection refused means the container is down,
@@ -1747,14 +1795,16 @@ impl HealthCheckService {
                     return Self::record_check(
                         &db,
                         probe.clone(),
-                        "major_outage".to_string(),
-                        Some(total_response_time_ms),
-                        Some(format!(
-                            "{}: {} (after {} attempts)",
-                            error_msg,
-                            e,
-                            attempt + 1
-                        )),
+                        CheckOutcome::new(
+                            "major_outage",
+                            Some(total_response_time_ms),
+                            Some(format!(
+                                "{}: {} (after {} attempts)",
+                                error_msg,
+                                e,
+                                attempt + 1
+                            )),
+                        ),
                         &job_queue,
                     )
                     .await;
@@ -1776,12 +1826,14 @@ impl HealthCheckService {
                     return Self::record_check(
                         &db,
                         probe.clone(),
-                        "major_outage".to_string(),
-                        Some(10000), // Max timeout
-                        Some(format!(
-                            "Health check timeout after {} attempts",
-                            attempt + 1
-                        )),
+                        CheckOutcome::new(
+                            "major_outage",
+                            Some(10000), // Max timeout
+                            Some(format!(
+                                "Health check timeout after {} attempts",
+                                attempt + 1
+                            )),
+                        ),
                         &job_queue,
                     )
                     .await;
@@ -1794,9 +1846,11 @@ impl HealthCheckService {
         Self::record_check(
             &db,
             probe,
-            "major_outage".to_string(),
-            Some(total_response_time_ms),
-            Some(last_error.unwrap_or_else(|| "Unknown error after retries".to_string())),
+            CheckOutcome::new(
+                "major_outage",
+                Some(total_response_time_ms),
+                Some(last_error.unwrap_or_else(|| "Unknown error after retries".to_string())),
+            ),
             &job_queue,
         )
         .await
@@ -1837,17 +1891,22 @@ impl HealthCheckService {
     async fn record_check(
         db: &Arc<DatabaseConnection>,
         probe: MonitorProbeSnapshot,
-        status: String,
-        response_time_ms: Option<i32>,
-        error_message: Option<String>,
+        outcome: CheckOutcome,
         job_queue: &Arc<dyn JobQueue>,
     ) -> Result<(), StatusPageError> {
+        let CheckOutcome {
+            status,
+            response_time_ms,
+            message: error_message,
+            http_status,
+        } = outcome;
         let check = status_checks::ActiveModel {
             monitor_id: Set(probe.monitor_id),
             status: Set(status.clone()),
             response_time_ms: Set(response_time_ms),
             checked_at: Set(Utc::now()),
             error_message: Set(error_message.clone()),
+            http_status: Set(http_status.and_then(|code| i16::try_from(code).ok())),
             ..Default::default()
         };
 
@@ -2268,15 +2327,13 @@ impl HealthCheckService {
 
         match check_result {
             Ok(Ok(response)) => {
-                let code = response.status();
-                let status = if Self::is_operational_http_status(code) {
-                    "operational"
-                } else if code.is_server_error() {
-                    "major_outage"
-                } else {
-                    "degraded"
-                };
-                Ok((status.to_string(), Some(response_time_ms)))
+                let verdict = classify(
+                    Answerer::Application,
+                    response.status().as_u16(),
+                    &AcceptedStatuses::default(),
+                    1,
+                );
+                Ok((verdict.status.to_string(), Some(response_time_ms)))
             }
             Ok(Err(_)) => Ok(("major_outage".to_string(), Some(response_time_ms))),
             Err(_) => Ok(("major_outage".to_string(), Some(10000))),
@@ -2318,9 +2375,10 @@ mod tests {
             assert!(sign_in_note(direct, 503, Some(header), None).is_none());
             assert!(sign_in_note(direct, 403, Some(header), None).is_none());
         }
-        assert!(!HealthCheckService::is_operational_http_status(
-            reqwest::StatusCode::SERVICE_UNAVAILABLE
-        ));
+        assert_eq!(
+            classify(Answerer::Unproven, 503, &AcceptedStatuses::default(), 1).status,
+            "major_outage"
+        );
     }
 
     /// Directly, only a redirect to the sign-in of the address's own Access
@@ -2679,9 +2737,17 @@ mod tests {
         assert!(proxy_https_redirect(logical_url, &response).is_none());
         assert!(proxy_supports_probe_markers(&response));
         assert!(local_https_follow_up_url(logical_url, &response).is_none());
-        assert!(HealthCheckService::is_operational_http_status(
-            response.status()
-        ));
+        let answerer = Answerer::of_local_probe(response_source(&response), true);
+        assert_eq!(
+            classify(
+                answerer,
+                response.status().as_u16(),
+                &AcceptedStatuses::default(),
+                1
+            )
+            .status,
+            "operational"
+        );
         server.await.expect("application redirect task completes");
     }
 
@@ -2719,7 +2785,7 @@ mod tests {
             local_https_follow_up_url(logical_url, &response),
             Some(("https://old-proxy.invalid/health".to_string(), true))
         );
-        assert_eq!(https_follow_up_failure_status(true), "degraded");
+        assert_eq!(https_follow_up_failure_status(true), UNVERIFIED_STATUS);
         assert_eq!(https_follow_up_failure_status(false), "major_outage");
         server.await.expect("old proxy task completes");
     }
@@ -2980,6 +3046,7 @@ mod tests {
             location_results: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
+            accepted_statuses: None,
         }
     }
 
@@ -3157,25 +3224,6 @@ mod tests {
         assert_eq!(result[2].id, 5);
     }
 
-    #[test]
-    fn test_operational_http_status_matches_deployment_readiness() {
-        for status in [200, 204, 301, 302, 307, 308] {
-            let status = reqwest::StatusCode::from_u16(status).unwrap();
-            assert!(
-                HealthCheckService::is_operational_http_status(status),
-                "HTTP {status} should be operational"
-            );
-        }
-
-        for status in [400, 401, 403, 404, 405, 429, 500, 502, 503] {
-            let status = reqwest::StatusCode::from_u16(status).unwrap();
-            assert!(
-                !HealthCheckService::is_operational_http_status(status),
-                "HTTP {status} should not be operational"
-            );
-        }
-    }
-
     // ── check_monitor: paused-deployment skip ──────────────────────────
     //
     // Regression coverage for the gap Greptile flagged on PR #835: the
@@ -3305,6 +3353,7 @@ mod tests {
                     error_message: Some(
                         "HTTP monitoring does not apply to a background worker".into(),
                     ),
+                    http_status: None,
                 }]])
                 .into_connection(),
         );
@@ -3442,6 +3491,7 @@ mod tests {
                 created_at: now,
                 response_time_ms: None,
                 error_message: None,
+                http_status: None,
             }]])
             .append_exec_results([sea_orm::MockExecResult {
                 last_insert_id: 1,
@@ -3532,21 +3582,39 @@ mod tests {
     /// project's IP access policy answering `blocks`. Returns the recorded
     /// check and the addresses the policy was asked about.
     async fn refused_local_probe(blocks: bool) -> (StatusCheckCompletedJob, Vec<std::net::IpAddr>) {
+        local_probe_answered("403 Forbidden", "", None, blocks).await
+    }
+
+    /// The same, with the proxy answering `status_line` and `headers`, for a
+    /// monitor that accepts `accepted`.
+    async fn local_probe_answered(
+        status_line: &str,
+        headers: &str,
+        accepted: Option<&[&str]>,
+        blocks: bool,
+    ) -> (StatusCheckCompletedJob, Vec<std::net::IpAddr>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind local proxy listener");
         let proxy_address = listener.local_addr().expect("read proxy address");
+        let answer = format!(
+            "HTTP/1.1 {status_line}\r\n{headers}Connection: close\r\nContent-Length: 0\r\n\r\n"
+        );
         let proxy = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.expect("accept the probe");
-            let mut request = [0_u8; 2048];
-            let _ = stream.read(&mut request).await.expect("read the probe");
-            stream
-                .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 10\r\n\r\nForbidden\n")
-                .await
-                .expect("answer the probe");
+            // As often as the check asks: a 5xx is retried.
+            loop {
+                let (mut stream, _) = listener.accept().await.expect("accept the probe");
+                let mut request = [0_u8; 2048];
+                let _ = stream.read(&mut request).await.expect("read the probe");
+                stream
+                    .write_all(answer.as_bytes())
+                    .await
+                    .expect("answer the probe");
+            }
         });
-        let outcome = run_local_probe(proxy_address, None, Vec::new(), blocks).await;
-        proxy.await.expect("the local proxy was probed");
+        let outcome =
+            run_local_probe_accepting(proxy_address, None, Vec::new(), blocks, accepted).await;
+        proxy.abort();
         outcome
     }
 
@@ -3559,9 +3627,20 @@ mod tests {
         tls_roots: Vec<reqwest::Certificate>,
         blocks: bool,
     ) -> (StatusCheckCompletedJob, Vec<std::net::IpAddr>) {
+        run_local_probe_accepting(http_address, tls_address, tls_roots, blocks, None).await
+    }
+
+    async fn run_local_probe_accepting(
+        http_address: SocketAddr,
+        tls_address: Option<SocketAddr>,
+        tls_roots: Vec<reqwest::Certificate>,
+        blocks: bool,
+        accepted: Option<&[&str]>,
+    ) -> (StatusCheckCompletedJob, Vec<std::net::IpAddr>) {
         use sea_orm::{DatabaseBackend, MockDatabase};
         let mut monitor = make_monitor(1, Some(1));
         monitor.is_managed = true;
+        monitor.accepted_statuses = accepted.map(|patterns| serde_json::json!(patterns));
         let db = MockDatabase::new(DatabaseBackend::Postgres)
             .append_query_results([vec![make_env(1, false)]])
             .append_query_results([vec![health_probe_deployment()]])
@@ -3690,7 +3769,7 @@ mod tests {
         http.await.expect("both HTTP attempts were answered");
         tls.await.expect("the HTTPS follow-up was answered");
 
-        assert_eq!(check.status, "degraded");
+        assert_eq!(check.status, UNVERIFIED_STATUS);
         assert_eq!(
             asked,
             vec!["127.0.0.1".parse::<std::net::IpAddr>().expect("ip")],
@@ -3703,7 +3782,7 @@ mod tests {
     #[tokio::test]
     async fn a_check_refused_by_the_projects_ip_list_says_so() {
         let (check, asked) = refused_local_probe(true).await;
-        assert_eq!(check.status, "degraded");
+        assert_eq!(check.status, UNVERIFIED_STATUS);
         // The policy is asked about the address the probe connected from:
         // the listener's own address, here loopback.
         assert_eq!(
@@ -3722,15 +3801,260 @@ mod tests {
         assert!(!message.contains("(after 1 attempts)"), "{message}");
     }
 
+    const FROM_APP: &str =
+        "X-Temps-Proxy-Probe-Capable: 1\r\nX-Temps-Proxy-Response-Source: application\r\n";
+
     #[tokio::test]
-    async fn a_403_the_ip_list_does_not_explain_keeps_the_bare_status() {
+    async fn a_403_the_ip_list_does_not_explain_is_unverified_unless_the_app_sent_it() {
         let (check, asked) = refused_local_probe(false).await;
-        assert_eq!(check.status, "degraded");
+        assert_eq!(check.status, UNVERIFIED_STATUS);
         assert_eq!(asked.len(), 1);
-        assert_eq!(
-            check.error_message.as_deref(),
-            Some("HTTP 403 Forbidden (after 1 attempts)")
+        let message = check.error_message.expect("a reason is recorded");
+        assert!(
+            message.starts_with("Temps answered HTTP 403 itself"),
+            "{message}"
         );
+
+        // The application's own 403 is its answer, and no access list is
+        // asked about it.
+        let (check, asked) = local_probe_answered("403 Forbidden", FROM_APP, None, true).await;
+        assert_eq!(check.status, "operational");
+        assert_eq!(check.error_message.as_deref(), Some("Returning HTTP 403"));
+        assert!(asked.is_empty(), "{asked:?}");
+    }
+
+    /// The same 404, from the application and from Temps, under the default.
+    #[tokio::test]
+    async fn only_the_applications_own_4xx_is_healthy() {
+        for (status_line, code) in [
+            ("401 Unauthorized", 401),
+            ("404 Not Found", 404),
+            ("429 Too Many Requests", 429),
+        ] {
+            let (check, _) = local_probe_answered(status_line, FROM_APP, None, false).await;
+            assert_eq!(check.status, "operational", "{status_line}");
+            assert_eq!(
+                check.error_message,
+                Some(format!("Returning HTTP {code}")),
+                "{status_line}"
+            );
+        }
+        for (source, expected) in [
+            ("no-route", "degraded"),
+            ("access-rules", UNVERIFIED_STATUS),
+            ("rate-limit", UNVERIFIED_STATUS),
+            ("shield", UNVERIFIED_STATUS),
+            ("something-newer", UNVERIFIED_STATUS),
+        ] {
+            let headers = format!("X-Temps-Proxy-Response-Source: {source}\r\n");
+            let (check, _) = local_probe_answered("404 Not Found", &headers, None, false).await;
+            assert_eq!(check.status, expected, "{source}");
+            assert!(check.error_message.is_some(), "{source}");
+        }
+    }
+
+    /// A proxy that does not name the source yet: believed on everything but
+    /// a 4xx, and its 5xx is still an outage.
+    #[tokio::test]
+    async fn an_older_proxy_does_not_turn_a_4xx_healthy_or_failing() {
+        let capable = "X-Temps-Proxy-Probe-Capable: 1\r\n";
+        for (status_line, expected) in [
+            ("200 OK", "operational"),
+            ("404 Not Found", UNVERIFIED_STATUS),
+            ("503 Service Unavailable", "major_outage"),
+        ] {
+            let (check, _) = local_probe_answered(status_line, capable, None, false).await;
+            assert_eq!(check.status, expected, "{status_line}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_monitor_accepting_only_200_fails_on_anything_else_and_says_so() {
+        let only = Some(&["200"][..]);
+        let (check, _) = local_probe_answered("200 OK", FROM_APP, only, false).await;
+        assert_eq!(check.status, "operational");
+        assert_eq!(check.error_message, None);
+        for (status_line, code) in [
+            ("204 No Content", 204),
+            ("302 Found", 302),
+            ("404 Not Found", 404),
+        ] {
+            let (check, _) = local_probe_answered(status_line, FROM_APP, only, false).await;
+            assert_eq!(check.status, "degraded", "{status_line}");
+            assert_eq!(
+                check.error_message,
+                Some(format!("HTTP {code}, expected 200"))
+            );
+        }
+    }
+
+    /// Redirects are judged, never followed: an application's 302 to a page
+    /// that would answer 200 is still a 302.
+    #[tokio::test]
+    async fn an_applications_redirect_is_not_followed() {
+        let headers = format!("{FROM_APP}Location: /login\r\n");
+        for (accepted, expected) in [
+            (None, "operational"),
+            (Some(&["2xx", "3xx"][..]), "operational"),
+            (Some(&["200"][..]), "degraded"),
+        ] {
+            let (check, _) = local_probe_answered("302 Found", &headers, accepted, false).await;
+            assert_eq!(check.status, expected, "{accepted:?}");
+        }
+    }
+
+    /// The proxy's own upgrade to HTTPS is Temps', not the application's: a
+    /// monitor that accepts only 200 judges what answered over HTTPS.
+    #[tokio::test]
+    async fn only_200_judges_the_answer_behind_the_proxys_https_upgrade() {
+        let hostname = "proj-env-1.localho.st";
+        for (status_line, expected) in [("200 OK", "operational"), ("404 Not Found", "degraded")] {
+            let tls_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind TLS listener");
+            let tls_address = tls_listener.local_addr().expect("TLS address");
+            let (acceptor, root) = test_tls_acceptor(hostname);
+            let answer = format!(
+                "HTTP/1.1 {status_line}\r\n{FROM_APP}Connection: close\r\nContent-Length: 0\r\n\r\n"
+            );
+            let tls = tokio::spawn(async move {
+                let (stream, _) = tls_listener.accept().await.expect("accept the follow-up");
+                let mut stream = acceptor.accept(stream).await.expect("TLS handshake");
+                let mut request = [0_u8; 2048];
+                let _ = stream.read(&mut request).await.expect("read the follow-up");
+                stream
+                    .write_all(answer.as_bytes())
+                    .await
+                    .expect("answer the follow-up");
+            });
+            let http_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind HTTP listener");
+            let http_address = http_listener.local_addr().expect("HTTP address");
+            let http = tokio::spawn(async move {
+                let (mut stream, _) = http_listener.accept().await.expect("accept the probe");
+                let mut request = [0_u8; 2048];
+                let size = stream.read(&mut request).await.expect("read the probe");
+                let request = String::from_utf8_lossy(&request[..size]).to_string();
+                let path = request
+                    .split_whitespace()
+                    .nth(1)
+                    .expect("a path")
+                    .to_string();
+                let response = format!(
+                    "HTTP/1.1 301 Moved Permanently\r\nLocation: https://{hostname}{path}\r\n\
+                     X-Temps-Proxy-Https-Redirect: 1\r\nX-Temps-Proxy-Probe-Capable: 1\r\n\
+                     Connection: close\r\nContent-Length: 0\r\n\r\n"
+                );
+                stream
+                    .write_all(response.as_bytes())
+                    .await
+                    .expect("answer the probe");
+            });
+            let (check, _) = run_local_probe_accepting(
+                http_address,
+                Some(tls_address),
+                vec![root],
+                false,
+                Some(&["200"]),
+            )
+            .await;
+            http.await.expect("the HTTP probe was answered");
+            tls.await.expect("the follow-up was answered");
+            assert_eq!(check.status, expected, "{status_line}: {check:?}");
+        }
+    }
+
+    /// Temps' own answers to a probe that went straight to the public
+    /// address: one signed question tells them from the application's.
+    #[tokio::test]
+    async fn a_direct_answer_is_judged_as_temps_only_when_temps_says_so() {
+        for (header, expected) in [
+            (
+                "X-Temps-Proxy-Response-Source: access-rules\r\n",
+                Answerer::Temps(Some(temps_core::probe_auth::ResponseSource::AccessRules)),
+            ),
+            // Nothing in front can claim to be the application.
+            (
+                "X-Temps-Proxy-Response-Source: application\r\n",
+                Answerer::Unproven,
+            ),
+            ("", Answerer::Unproven),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let address = listener.local_addr().expect("address");
+            let answer = format!(
+                "HTTP/1.1 403 Forbidden\r\n{header}Connection: close\r\nContent-Length: 0\r\n\r\n"
+            );
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.expect("accept");
+                let mut request = [0_u8; 2048];
+                let size = stream.read(&mut request).await.expect("read");
+                stream.write_all(answer.as_bytes()).await.expect("answer");
+                String::from_utf8_lossy(&request[..size]).to_ascii_lowercase()
+            });
+            let answerer = confirm_direct_answer(
+                &reqwest::Client::new(),
+                &format!("http://{address}/"),
+                "test-key",
+            )
+            .await;
+            assert_eq!(answerer, expected, "{header:?}");
+            assert!(server
+                .await
+                .expect("asked")
+                .contains(temps_core::probe_auth::HEADER));
+        }
+        // Nothing there to ask: the first answer stands.
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = closed.local_addr().expect("address");
+        drop(closed);
+        assert_eq!(
+            confirm_direct_answer(
+                &reqwest::Client::new(),
+                &format!("http://{address}/"),
+                "test-key"
+            )
+            .await,
+            Answerer::Unproven
+        );
+    }
+
+    /// A list that no longer parses must not fail every check of its monitor.
+    #[tokio::test]
+    async fn an_unreadable_stored_list_falls_back_to_the_default() {
+        for stored in [
+            serde_json::json!(["nonsense"]),
+            serde_json::json!({"a": 1}),
+            serde_json::json!("200"),
+        ] {
+            assert!(stored_accepted_statuses(1, Some(&stored)).is_default());
+        }
+        assert!(stored_accepted_statuses(1, None).is_default());
+    }
+
+    #[test]
+    fn an_unverified_check_is_logged_once_and_is_neither_failure_nor_recovery() {
+        let latch = KeyedFailureLatch::default();
+        // An id no other test uses: the unverified latch is process-wide.
+        let id = 990_001;
+        report_check_outcome(&latch, id, "major_outage", Some("HTTP 503"));
+        assert_eq!(
+            report_check_outcome(&latch, id, UNVERIFIED_STATUS, Some("refused")),
+            None
+        );
+        assert!(
+            latch.record_success(&id).is_some(),
+            "still counted as failing"
+        );
+        assert!(MONITOR_UNVERIFIED.record_success(&id).is_some());
+        report_check_outcome(&latch, id, UNVERIFIED_STATUS, None);
+        report_check_outcome(&latch, id, "operational", None);
+        assert!(MONITOR_UNVERIFIED.record_success(&id).is_none());
     }
 
     async fn probe_on_a_local_install(is_managed: bool) {
@@ -3909,6 +4233,7 @@ mod tests {
                     created_at: now,
                     response_time_ms: None,
                     error_message: Some("DNS resolution failed".into()),
+                    http_status: None,
                 }]])
                 .append_exec_results([MockExecResult {
                     last_insert_id: 1,
@@ -4179,9 +4504,11 @@ mod tests {
                 deployment_id: deployment.id,
                 monitor_updated_at: monitor.updated_at,
             },
-            "major_outage".to_string(),
-            Some(5000),
-            Some("Connection failed".to_string()),
+            CheckOutcome::new(
+                "major_outage",
+                Some(5000),
+                Some("Connection failed".to_string()),
+            ),
             &job_queue,
         )
         .await;
@@ -4289,9 +4616,11 @@ mod tests {
                 deployment_id: old_deployment.id,
                 monitor_updated_at: monitor.updated_at,
             },
-            "major_outage".to_string(),
-            Some(5000),
-            Some("stale failure".to_string()),
+            CheckOutcome::new(
+                "major_outage",
+                Some(5000),
+                Some("stale failure".to_string()),
+            ),
             &job_queue,
         )
         .await
@@ -4318,9 +4647,11 @@ mod tests {
                 deployment_id: current_deployment.id,
                 monitor_updated_at: probed_monitor_updated_at,
             },
-            "major_outage".to_string(),
-            Some(5000),
-            Some("result from the old path".to_string()),
+            CheckOutcome::new(
+                "major_outage",
+                Some(5000),
+                Some("result from the old path".to_string()),
+            ),
             &job_queue,
         )
         .await

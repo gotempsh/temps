@@ -44,6 +44,7 @@ impl LoadBalancer {
                 // caller must not be able to tell "this project is
                 // restricted" from "this project does not exist".
                 let mut response = ResponseHeader::build(StatusCode::FORBIDDEN, None)?;
+                self.mark_response_source(session, &mut response, ResponseSource::AccessRules)?;
                 response.insert_header("Cache-Control", "no-store")?;
                 response.insert_header("X-Request-ID", &ctx.request_id)?;
                 response.insert_header("Content-Type", "text/plain; charset=utf-8")?;
@@ -72,6 +73,7 @@ impl LoadBalancer {
                 );
                 // Same generic 403 as the IP restriction above.
                 let mut response = ResponseHeader::build(StatusCode::FORBIDDEN, None)?;
+                self.mark_response_source(session, &mut response, ResponseSource::RateLimit)?;
                 response.insert_header("Cache-Control", "no-store")?;
                 response.insert_header("X-Request-ID", &ctx.request_id)?;
                 response.insert_header("Content-Type", "text/plain; charset=utf-8")?;
@@ -97,6 +99,7 @@ impl LoadBalancer {
                     "Request rejected by rate limit"
                 );
                 let mut response = ResponseHeader::build(StatusCode::TOO_MANY_REQUESTS, None)?;
+                self.mark_response_source(session, &mut response, ResponseSource::RateLimit)?;
                 response.insert_header("Retry-After", retry_after_secs.to_string())?;
                 response.insert_header("Cache-Control", "no-store")?;
                 response.insert_header("X-Request-ID", &ctx.request_id)?;
@@ -198,6 +201,7 @@ impl LoadBalancer {
             }
         };
         let refused = response.status != StatusCode::SEE_OTHER;
+        self.mark_response_source(session, &mut response, ResponseSource::SignIn)?;
         response.insert_header("Cache-Control", "no-store")?;
         response.insert_header("Referrer-Policy", "no-referrer")?;
         response.insert_header("X-Request-ID", &ctx.request_id)?;
@@ -284,6 +288,7 @@ impl LoadBalancer {
                 ResponseHeader::build(StatusCode::FORBIDDEN, None)?
             }
         };
+        self.mark_response_source(session, &mut response, ResponseSource::SignIn)?;
         response.insert_header("Cache-Control", "no-store")?;
         response.insert_header("Referrer-Policy", "no-referrer")?;
         response.insert_header("X-Request-ID", &ctx.request_id)?;

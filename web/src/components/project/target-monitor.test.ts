@@ -35,6 +35,7 @@ function monitor(check: MonitorResponse['check']): MonitorResponse {
     name: 'Payments API',
     monitor_type: 'http',
     check_path: null,
+    accepted_statuses: [],
     monitor_url: check?.target ?? '',
     check_kind: check?.check.kind ?? 'environment',
     check,

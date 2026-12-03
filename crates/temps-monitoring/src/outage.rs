@@ -60,6 +60,13 @@ impl MonitorStatus {
     }
 }
 
+/// Whether a recorded check says nothing about the application, so it is
+/// neither an outage nor a recovery.
+fn says_nothing(status: &str) -> bool {
+    use temps_core::environment_address::{NO_ADDRESS_CHECK_STATUS, UNVERIFIED_CHECK_STATUS};
+    status == NO_ADDRESS_CHECK_STATUS || status == UNVERIFIED_CHECK_STATUS
+}
+
 /// Incident severity levels
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IncidentSeverity {
@@ -948,9 +955,10 @@ impl OutageDetectionService {
                 .await?;
 
             if let Some(check) = recent_check {
-                // Nothing was probed (ADR 068 D4); read as a status it would
-                // be `operational`, which could resolve a real outage.
-                if check.status == temps_core::environment_address::NO_ADDRESS_CHECK_STATUS {
+                // Nothing was probed (ADR 068 D4), or the probe said nothing
+                // about the application; read as a status it would be
+                // `operational`, which could resolve a real outage.
+                if says_nothing(&check.status) {
                     continue;
                 }
                 let status = MonitorStatus::from_str(&check.status);
@@ -1091,12 +1099,14 @@ WHERE NOT EXISTS (
                         continue;
                     }
                     // ADR 068 D4: nothing was probed because nobody can
-                    // reach the environment. Neither an outage nor a
-                    // recovery: an open incident stays as it was.
-                    if job.status == "no_address" {
+                    // reach the environment, or Temps could not verify the
+                    // application. Neither an outage nor a recovery: an open
+                    // incident stays as it was.
+                    if says_nothing(&job.status) {
                         debug!(
                             monitor_id = job.monitor_id,
-                            "monitor has no address to check; outage state unchanged"
+                            status = %job.status,
+                            "check says nothing about the application; outage state unchanged"
                         );
                         continue;
                     }
@@ -1728,6 +1738,7 @@ pub(crate) mod tests {
             request_encrypted: None,
             probe_from_nodes: false,
             location_results: None,
+            accepted_statuses: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }
@@ -1777,50 +1788,111 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn a_monitor_with_no_address_is_neither_up_nor_down_in_the_scan() {
-        let check = temps_entities::status_checks::Model {
-            id: 1,
-            checked_at: Utc::now(),
-            monitor_id: 3,
-            status: temps_core::environment_address::NO_ADDRESS_CHECK_STATUS.to_string(),
-            response_time_ms: None,
-            error_message: Some("Nothing to check".to_string()),
-            created_at: Utc::now(),
-        };
-        let db = Arc::new(
-            MockDatabase::new(DatabaseBackend::Postgres)
-                .append_query_results([vec![make_status_monitor_model(3, Some(1))]])
-                .append_query_results([vec![check]])
-                .into_connection(),
-        );
-        let alarm_service = Arc::new(AlarmService::new(
-            db.clone(),
-            Arc::new(NoopNotificationService),
-            Arc::new(NoopJobQueue),
-        ));
-        let service = OutageDetectionService::new(
-            db.clone(),
-            Arc::new(NoopNotificationService),
-            alarm_service,
-        );
-        // It was down before its address went away.
-        service.monitor_states.write().await.insert(
-            3,
-            MonitorState {
-                status: MonitorStatus::Down,
-                active_incident_id: Some(42),
-                consecutive_failures: 3,
-            },
-        );
+    async fn a_check_that_says_nothing_is_neither_up_nor_down_in_the_scan() {
+        use temps_core::environment_address::{NO_ADDRESS_CHECK_STATUS, UNVERIFIED_CHECK_STATUS};
+        for recorded in [NO_ADDRESS_CHECK_STATUS, UNVERIFIED_CHECK_STATUS] {
+            let check = temps_entities::status_checks::Model {
+                id: 1,
+                checked_at: Utc::now(),
+                monitor_id: 3,
+                status: recorded.to_string(),
+                response_time_ms: None,
+                error_message: Some("Nothing to check".to_string()),
+                http_status: None,
+                created_at: Utc::now(),
+            };
+            let db = Arc::new(
+                MockDatabase::new(DatabaseBackend::Postgres)
+                    .append_query_results([vec![make_status_monitor_model(3, Some(1))]])
+                    .append_query_results([vec![check]])
+                    .into_connection(),
+            );
+            let alarm_service = Arc::new(AlarmService::new(
+                db.clone(),
+                Arc::new(NoopNotificationService),
+                Arc::new(NoopJobQueue),
+            ));
+            let service = OutageDetectionService::new(
+                db.clone(),
+                Arc::new(NoopNotificationService),
+                alarm_service,
+            );
+            // It was down before.
+            service.monitor_states.write().await.insert(
+                3,
+                MonitorState {
+                    status: MonitorStatus::Down,
+                    active_incident_id: Some(42),
+                    consecutive_failures: 3,
+                },
+            );
 
-        let events = service.scan_monitors().await.unwrap();
+            let events = service.scan_monitors().await.unwrap();
 
-        assert!(events.is_empty(), "{events:?}");
-        assert_eq!(
-            service.get_monitor_statuses().await.get(&3),
-            Some(&MonitorStatus::Down),
-            "no_address does not resolve the outage"
-        );
+            assert!(events.is_empty(), "{events:?}");
+            assert_eq!(
+                service.get_monitor_statuses().await.get(&3),
+                Some(&MonitorStatus::Down),
+                "{recorded} does not resolve the outage"
+            );
+        }
+    }
+
+    /// The same for the event the checker emits: nothing is read or written.
+    #[tokio::test]
+    async fn an_event_that_says_nothing_about_the_application_is_ignored() {
+        struct OneJob(Option<Job>);
+        #[async_trait]
+        impl JobReceiver for OneJob {
+            async fn recv(&mut self) -> Result<Job, temps_core::QueueError> {
+                match self.0.take() {
+                    Some(job) => Ok(job),
+                    None => std::future::pending().await,
+                }
+            }
+        }
+        use temps_core::environment_address::{NO_ADDRESS_CHECK_STATUS, UNVERIFIED_CHECK_STATUS};
+        for recorded in [NO_ADDRESS_CHECK_STATUS, UNVERIFIED_CHECK_STATUS] {
+            let db = Arc::new(MockDatabase::new(DatabaseBackend::Postgres).into_connection());
+            let service = Arc::new(OutageDetectionService::new(
+                db.clone(),
+                Arc::new(NoopNotificationService),
+                Arc::new(AlarmService::new(
+                    db.clone(),
+                    Arc::new(NoopNotificationService),
+                    Arc::new(NoopJobQueue),
+                )),
+            ));
+            service.monitor_states.write().await.insert(
+                3,
+                MonitorState {
+                    status: MonitorStatus::Down,
+                    active_incident_id: Some(42),
+                    consecutive_failures: 3,
+                },
+            );
+            let job = Job::StatusCheckCompleted(temps_core::StatusCheckCompletedJob {
+                monitor_id: 3,
+                status: recorded.to_string(),
+                error_message: Some("Temps answered".to_string()),
+            });
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_millis(100),
+                service
+                    .clone()
+                    .start_monitoring(Box::new(OneJob(Some(job)))),
+            )
+            .await;
+            assert_eq!(
+                service.get_monitor_statuses().await.get(&3),
+                Some(&MonitorStatus::Down)
+            );
+            drop(service);
+            let log = Arc::try_unwrap(db)
+                .expect("only holder")
+                .into_transaction_log();
+            assert!(log.is_empty(), "{recorded}: {log:?}");
+        }
     }
 
     #[tokio::test]

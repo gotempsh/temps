@@ -20,6 +20,8 @@ pub(super) fn strip_proxy_owned_response_headers(response: &mut ResponseHeader) 
     // used by managed monitors to decide whether a local TLS follow-up is safe.
     response.remove_header("X-Temps-Proxy-Https-Redirect");
     response.remove_header("X-Temps-Proxy-Probe-Capable");
+    // Monitors take this for who answered, so no app may name itself.
+    response.remove_header(temps_core::probe_auth::RESPONSE_SOURCE_HEADER);
     // Monitors read `x-temps-gate` as the gate's own answer (ADR 065 D10),
     // so no app, gated or not, may send it.
     response.remove_header(temps_core::gate::GATE_HEADER);

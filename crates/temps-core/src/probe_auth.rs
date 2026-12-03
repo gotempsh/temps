@@ -52,6 +52,75 @@ pub fn verify(key: &str, host: &str, token: &str, now: u64) -> bool {
     mac(key, host, issued).is_some_and(|mac| mac.verify_slice(&signature).is_ok())
 }
 
+/// Who produced the response a signed probe got, as the proxy states it. The
+/// proxy strips it from every upstream response, so an application cannot set
+/// it, and sends it only to a probe that proved it holds the installation key.
+pub const RESPONSE_SOURCE_HEADER: &str = "x-temps-proxy-response-source";
+
+/// What answered a signed probe. A proxy built before this marker sends none;
+/// callers must treat its absence as "unknown", never as the application.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResponseSource {
+    /// The deployment: its container's answer, or its own static file.
+    Application,
+    /// No application is routed at this host.
+    NoRoute,
+    /// A static deployment has no file at this path and no 404 page.
+    NoStaticFile,
+    /// Temps' own API or console answered on an application's host.
+    Platform,
+    /// An IP rule or the project's request policy refused it.
+    AccessRules,
+    /// A rate limit, or the blacklist of a rate limit, refused it.
+    RateLimit,
+    /// The environment requires a sign-in.
+    SignIn,
+    /// The environment's password page.
+    Password,
+    /// Shield refused or challenged it.
+    Shield,
+    /// An edge rule blocked or redirected it.
+    EdgeRule,
+}
+
+impl ResponseSource {
+    pub const ALL: [Self; 10] = [
+        Self::Application,
+        Self::NoRoute,
+        Self::NoStaticFile,
+        Self::Platform,
+        Self::AccessRules,
+        Self::RateLimit,
+        Self::SignIn,
+        Self::Password,
+        Self::Shield,
+        Self::EdgeRule,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Application => "application",
+            Self::NoRoute => "no-route",
+            Self::NoStaticFile => "no-static-file",
+            Self::Platform => "platform",
+            Self::AccessRules => "access-rules",
+            Self::RateLimit => "rate-limit",
+            Self::SignIn => "sign-in",
+            Self::Password => "password",
+            Self::Shield => "shield",
+            Self::EdgeRule => "edge-rule",
+        }
+    }
+
+    /// `None` for a value this build does not know, such as one a newer proxy
+    /// sends.
+    pub fn parse(value: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|source| source.as_str() == value)
+    }
+}
+
 /// Where this machine asks its own proxy who it is (host facts): answered
 /// only to a signed probe, so it says nothing to anyone else.
 pub const PROXY_IDENTITY_PATH: &str = "/.well-known/temps/proxy-identity";
@@ -100,6 +169,16 @@ pub fn verify_identity(key: &str, nonce: &str, answer: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_response_source_round_trips_and_an_unknown_one_is_not_the_application() {
+        for source in ResponseSource::ALL {
+            assert_eq!(ResponseSource::parse(source.as_str()), Some(source));
+        }
+        for value in ["", "Application", "application ", "something-newer"] {
+            assert_eq!(ResponseSource::parse(value), None, "{value:?}");
+        }
+    }
 
     #[test]
     fn only_the_installation_key_answers_an_identity_challenge() {

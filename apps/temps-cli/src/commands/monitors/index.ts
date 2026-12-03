@@ -51,6 +51,67 @@ export function normalizeCheckPath(rawCheckPath: string | undefined): string | u
   return checkPath
 }
 
+/** The entries of `--accepted-statuses`. The server validates each one. */
+export function acceptedStatuses(value: string | undefined): string[] | undefined {
+  if (value === undefined) return undefined
+  const entries = value
+    .split(',')
+    .map((item) => item.trim().toLowerCase())
+    .filter(Boolean)
+  if (entries.length === 0) {
+    throw new Error('--accepted-statuses takes codes, classes or ranges, e.g. 200,401 or 2xx,3xx or 200-299')
+  }
+  return entries
+}
+
+/** What a monitor counts as healthy, for `monitors show`. */
+export function acceptedStatusesText(entries: string[] | undefined): string {
+  return entries?.length ? entries.join(', ') : 'any response below 500 (default)'
+}
+
+/** A check's status as the CLI names it, with the non-2xx code a healthy app answers. */
+export function statusText(status: CheckSummary): string {
+  const code = status.last_check_http_status
+  switch (status.current_status) {
+    case 'operational':
+      return code != null && (code < 200 || code >= 300) ? `UP, returning HTTP ${code}` : 'UP'
+    case 'major_outage':
+      return 'DOWN'
+    case 'unknown':
+      return status.last_check_message ? 'UNVERIFIED' : 'UNKNOWN'
+    case undefined:
+      return 'UNKNOWN'
+    default:
+      return status.current_status.replaceAll('_', ' ').toUpperCase()
+  }
+}
+
+/** Why the latest check has its status, when the status does not already say it. */
+export function statusReason(status: CheckSummary): string | null {
+  const message = status.last_check_message
+  return message && message !== `Returning HTTP ${status.last_check_http_status}` ? message : null
+}
+
+interface CheckSummary {
+  current_status?: string
+  last_check_message?: string | null
+  last_check_http_status?: number | null
+}
+
+function statusColor(status: string | undefined): (text: string) => string {
+  switch (status) {
+    case 'operational':
+      return colors.success
+    case 'degraded':
+    case 'partial_outage':
+      return colors.warning
+    case 'major_outage':
+      return colors.error
+    default:
+      return colors.muted
+  }
+}
+
 export function uptimeColor(percentage: number): (text: string) => string {
   if (percentage >= 99) return colors.success
   if (percentage >= 95) return colors.warning
@@ -76,6 +137,7 @@ interface CreateOptions {
   interval?: string
   checkPath?: string
   environmentId?: string
+  acceptedStatuses?: string
   yes?: boolean
 }
 
@@ -128,6 +190,10 @@ export function registerMonitorsCommands(program: Command): void {
       'HTTP health-check path (must start with "/", e.g. /api/healthz). Defaults to "/" for HTTP monitors.',
     )
     .option('--environment-id <id>', 'Environment ID (default: 0 for production)')
+    .option(
+      '--accepted-statuses <codes>',
+      'HTTP codes counted as healthy, e.g. 200 or 2xx,3xx or 200-299,401 (default: any response below 500)',
+    )
     .option('-y, --yes', 'Skip confirmation prompts (for automation)')
     .action(createMonitorAction)
 
@@ -279,6 +345,7 @@ async function createMonitorAction(options: CreateOptions): Promise<void> {
 
   // Optional custom health-check path (e.g. /api/healthz).
   const checkPath = normalizeCheckPath(options.checkPath)
+  const accepted = acceptedStatuses(options.acceptedStatuses)
 
   await withSpinner('Creating monitor...', async () => {
     const { error } = await createMonitor({
@@ -290,6 +357,7 @@ async function createMonitorAction(options: CreateOptions): Promise<void> {
         check_interval_seconds: checkInterval,
         environment_id: environmentId,
         ...(checkPath ? { check_path: checkPath } : {}),
+        ...(accepted ? { accepted_statuses: accepted } : {}),
       },
     })
     if (error) {
@@ -332,6 +400,9 @@ async function showMonitor(options: ShowOptions): Promise<void> {
   keyValue('ID', monitor.id)
   keyValue('Type', monitor.monitor_type)
   keyValue('URL', monitor.monitor_url)
+  if (!monitor.check) {
+    keyValue('Healthy Status Codes', acceptedStatusesText(monitor.accepted_statuses))
+  }
   keyValue('Check Interval', `${monitor.check_interval_seconds} seconds`)
   keyValue('Status', monitor.is_active ? colors.success('Active') : colors.muted('Paused'))
   keyValue(
@@ -438,7 +509,9 @@ async function getMonitorStatusAction(options: StatusOptions & { project?: strin
 
     newline()
     header(`${icons.info} Monitor Status`)
-    keyValue('Current Status', statusBadge(status.current_status === 'up' ? 'active' : 'inactive'))
+    keyValue('Current Status', statusColor(status.current_status)(statusText(status)))
+    const reason = statusReason(status)
+    if (reason) keyValue('Reason', reason)
     if (status.avg_response_time_ms !== null && status.avg_response_time_ms !== undefined) {
       keyValue('Avg Response Time', `${Math.round(status.avg_response_time_ms)}ms`)
     }
@@ -510,15 +583,16 @@ async function getMonitorStatusAction(options: StatusOptions & { project?: strin
   newline()
 
   for (const { monitor, status } of statusResults) {
-    const s = status as { current_status?: string; avg_response_time_ms?: number; uptime_percentage?: number; last_check_at?: string } | null
-    const statusIcon = s?.current_status === 'up' ? colors.success('●') : colors.error('●')
-    const statusText = s?.current_status === 'up' ? 'UP' : s?.current_status?.toUpperCase() || 'UNKNOWN'
-    const responseTime = s?.avg_response_time_ms ? `${Math.round(s.avg_response_time_ms)}ms` : '-'
+    const s = status as (CheckSummary & { avg_response_time_ms?: number; uptime_percentage?: number; last_check_at?: string }) | null
+    const statusIcon = statusColor(s?.current_status)('●')
+    const reason = s ? statusReason(s) : null
+    const responseTime = s?.avg_response_time_ms != null ? `${Math.round(s.avg_response_time_ms)}ms` : '-'
     const uptime = s?.uptime_percentage !== null && s?.uptime_percentage !== undefined ? `${s.uptime_percentage.toFixed(1)}%` : '-'
     const lastCheck = s?.last_check_at ? new Date(s.last_check_at).toLocaleString() : '-'
 
     console.log(`  ${statusIcon} ${colors.bold(monitor.name)} (${monitor.monitor_type})`)
-    console.log(`    Status: ${statusText}  |  Response: ${responseTime}  |  Uptime: ${uptime}  |  Last: ${lastCheck}`)
+    console.log(`    Status: ${statusText(s ?? {})}  |  Response: ${responseTime}  |  Uptime: ${uptime}  |  Last: ${lastCheck}`)
+    if (reason) console.log(`    Reason: ${reason}`)
     console.log(`    URL: ${colors.muted(monitor.monitor_url || '-')}`)
     newline()
   }
@@ -571,9 +645,9 @@ async function getMonitorHistory(options: HistoryOptions): Promise<void> {
 
   // Show data points
   for (const entry of history.uptime_data) {
-    const statusIcon = entry.status === 'up' ? colors.success('●') : colors.error('●')
+    const statusIcon = statusColor(entry.status)('●')
     const date = new Date(entry.timestamp).toLocaleString()
-    const responseTime = entry.response_time_ms ? `${entry.response_time_ms}ms` : 'N/A'
+    const responseTime = entry.response_time_ms != null ? `${entry.response_time_ms}ms` : 'N/A'
     console.log(`  ${statusIcon} ${date}: ${entry.status} (${responseTime})`)
   }
   newline()

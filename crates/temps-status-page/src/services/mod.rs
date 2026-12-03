@@ -4,6 +4,7 @@
 pub mod checks;
 mod db_retry;
 pub mod health_check_service;
+mod http_verdict;
 pub mod incident_service;
 mod interval_history;
 pub mod maintenance;

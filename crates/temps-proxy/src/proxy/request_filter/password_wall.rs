@@ -107,6 +107,7 @@ impl LoadBalancer {
                 let html_bytes = Bytes::from(html);
 
                 let mut resp = ResponseHeader::build(StatusCode::OK, None)?;
+                self.mark_response_source(session, &mut resp, ResponseSource::Password)?;
                 resp.insert_header("Content-Type", "text/html; charset=utf-8")?;
                 resp.insert_header("Cache-Control", "no-store")?;
                 resp.insert_header("X-Request-ID", &ctx.request_id)?;
@@ -256,6 +257,7 @@ impl LoadBalancer {
             let html_bytes = Bytes::from(html);
 
             let mut resp = ResponseHeader::build(StatusCode::OK, None)?;
+            self.mark_response_source(session, &mut resp, ResponseSource::Password)?;
             resp.insert_header("Content-Type", "text/html; charset=utf-8")?;
             resp.insert_header("Cache-Control", "no-store")?;
             resp.insert_header("X-Request-ID", &ctx.request_id)?;
