@@ -25,8 +25,14 @@ permissions:
 # would ever look at, while the new commit's jobs queued behind it. Cancel
 # them. Never on `main`: those runs are what populate the default-branch
 # cache scope that every PR reads from.
+#
+# One run at a time on `main`, so a merge waits for the run before it and a
+# waiting run is dropped when the next merge arrives. A release commit gets a
+# group of its own: release.yml publishes nothing until this workflow passes
+# for that exact commit, so it must neither wait nor be dropped.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: >-
+    ${{ github.workflow }}-${{ github.ref }}${{ github.event_name == 'push' && startsWith(github.event.head_commit.message, 'chore: bump version to v') && format('-{0}', github.sha) || '' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
