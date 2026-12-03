@@ -382,26 +382,25 @@ dir=/tmp/temps-deployments/deployment-12-1700000000   # the one to remove
 sudo bash -s -- "$dir" <<'EOF'
 dir=$(realpath -e -- "$1") || exit 1
 name=${dir##*/} used=0 failed=0
-for p in /proc/[0-9]*; do
-  # A process that has ended uses nothing.
+# Every thread: one can have files, directories and mounts of its own.
+for p in /proc/[0-9]*/task/[0-9]*; do
+  # One that has ended uses nothing.
   case $(awk '/^State:/ { print $2 }' "$p/status" 2>/dev/null) in ''|Z|X) continue ;; esac
   for link in "$p/cwd" "$p/root" "$p"/fd/*; do
     if target=$(readlink -- "$link"); then
-      case $target in "$dir"|"$dir"/*) echo "IN USE: $link -> $target"; used=1 ;; esac
+      case $target in "$dir"|"$dir"/*|*"/$name"|*"/$name/"*) echo "IN USE: $link -> $target"; used=1 ;; esac
     elif [ -L "$link" ]; then
       echo "CANNOT READ: $link"; failed=1
     fi
   done
-  if maps=$(cat "$p/maps" 2>/dev/null); then
-    case $maps in *"$name"*) echo "IN USE: see $p/maps"; used=1 ;; esac
-  elif [ -d "$p" ]; then
-    echo "CANNOT READ: $p/maps"; failed=1
-  fi
-  if mounts=$(cat "$p/mountinfo" 2>/dev/null); then
-    case $mounts in *"$name"*) echo "MOUNTED: see $p/mountinfo"; used=1 ;; esac
-  elif [ -d "$p" ]; then
-    echo "CANNOT READ: $p/mountinfo"; failed=1
-  fi
+  for file in maps mountinfo; do
+    grep -qF -- "$name" "$p/$file" 2>/dev/null
+    case $? in
+      0) echo "IN USE: see $p/$file"; used=1 ;;
+      1) ;;
+      *) if [ -d "$p" ]; then echo "CANNOT READ: $p/$file"; failed=1; fi ;;
+    esac
+  done
 done
 if [ $used = 0 ] && [ $failed = 0 ]; then echo "NOT IN USE: $dir"; fi
 EOF
