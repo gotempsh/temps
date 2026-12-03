@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! What a heartbeat changed in a node's scheduling labels, for the audit log.
+//! The scheduling labels a node's heartbeat asks for (ADR-124): a node keeps the
+//! labels it joined with until an operator approves others.
 
 use std::collections::BTreeSet;
 
@@ -80,10 +81,123 @@ pub fn node_label_changes(before: &Value, after: &Value) -> NodeLabelChanges {
     }
 }
 
+/// What a heartbeat's labels mean for the node that reported them.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum LabelReport {
+    /// The node reports the labels it has.
+    Current,
+    /// It asks for labels it was not already waiting for.
+    Requested(NodeLabelChanges),
+    /// It still asks for the labels waiting for an operator.
+    Waiting,
+    /// It reports labels an operator could not approve, for the reason given.
+    Refused(String),
+}
+
+/// Compare what a node reports with the labels it has (`labels`) and the ones
+/// it is already waiting for (`waiting`).
+pub(crate) fn label_report(
+    labels: &Value,
+    waiting: Option<&Value>,
+    reported: &Value,
+) -> LabelReport {
+    if reported == labels {
+        return LabelReport::Current;
+    }
+    if let Err(reason) = check_reported(reported) {
+        return LabelReport::Refused(reason);
+    }
+    if waiting == Some(reported) {
+        return LabelReport::Waiting;
+    }
+    LabelReport::Requested(node_label_changes(labels, reported))
+}
+
+/// Characters that make text read as something else: an operator approves
+/// what they see. Controls, separators, and Unicode's Default_Ignorable_Code_Point,
+/// which renders as nothing.
+fn is_unreadable(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{00AD}'
+                | '\u{034F}'
+                | '\u{061C}'
+                | '\u{115F}'..='\u{1160}'
+                | '\u{17B4}'..='\u{17B5}'
+                | '\u{180B}'..='\u{180F}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2060}'..='\u{206F}'
+                | '\u{3164}'
+                | '\u{FE00}'..='\u{FE0F}'
+                | '\u{FEFF}'
+                | '\u{FFA0}'
+                | '\u{FFF0}'..='\u{FFFB}'
+                | '\u{1BCA0}'..='\u{1BCA3}'
+                | '\u{1D173}'..='\u{1D17A}'
+                | '\u{E0000}'..='\u{E0FFF}'
+        )
+}
+
+/// Refuse labels an operator could not read and approve: the node is not
+/// trusted to keep them small.
+fn check_reported(reported: &Value) -> Result<(), String> {
+    let labels = reported
+        .as_object()
+        .ok_or_else(|| "labels are not an object".to_string())?;
+    if labels.len() > MAX_LABELS {
+        return Err(format!("{} labels; the most is {MAX_LABELS}", labels.len()));
+    }
+    for (key, value) in labels {
+        if key.chars().count() > MAX_KEY_LEN {
+            return Err(format!("a key is longer than {MAX_KEY_LEN} characters"));
+        }
+        // Strings only, as `temps agent labels` writes them: a number would
+        // not come back from a browser as it was sent.
+        let Value::String(text) = value else {
+            return Err("a value is not a string".to_string());
+        };
+        if text.chars().count() > MAX_VALUE_LEN {
+            return Err(format!("a value is longer than {MAX_VALUE_LEN} characters"));
+        }
+        if key.chars().chain(text.chars()).any(is_unreadable) {
+            return Err("a key or value has a control or invisible character".to_string());
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn labels_that_do_not_read_as_what_they_are_are_refused() {
+        for reported in [
+            json!({ "region": "eu\nrole=edge" }),
+            json!({ "region": "eu\u{1b}[2K" }),
+            json!({ "region": "\u{202e}ue" }),
+            json!({ "tier\u{200b}": "a" }),
+            json!({ "region": "eu\u{34f}" }),
+            json!({ "tier\u{34f}": "a" }),
+            json!({ "region": "eu\u{3164}" }),
+            json!({ "region": "eu\u{e0041}" }),
+        ] {
+            assert!(
+                matches!(
+                    label_report(&json!({}), None, &reported),
+                    LabelReport::Refused(reason) if reason.contains("invisible")
+                ),
+                "{reported}"
+            );
+        }
+        assert!(matches!(
+            label_report(&json!({}), None, &json!({ "region": "España 東京" })),
+            LabelReport::Requested(_)
+        ));
+    }
 
     #[test]
     fn label_changes_name_what_was_added_removed_and_changed() {
@@ -175,5 +289,60 @@ mod tests {
                     .and_then(Value::as_str)
                     .is_some_and(|to| to.chars().count() <= MAX_VALUE_LEN)
         }));
+    }
+
+    #[test]
+    fn a_node_asks_for_labels_once_and_stops_by_reporting_the_ones_it_has() {
+        let labels = json!({ "region": "eu" });
+        let wanted = json!({ "region": "us" });
+        assert_eq!(label_report(&labels, None, &labels), LabelReport::Current);
+        assert_eq!(
+            label_report(&labels, Some(&wanted), &labels),
+            LabelReport::Current
+        );
+        assert_eq!(
+            label_report(&labels, None, &wanted),
+            LabelReport::Requested(node_label_changes(&labels, &wanted))
+        );
+        assert_eq!(
+            label_report(&labels, Some(&wanted), &wanted),
+            LabelReport::Waiting
+        );
+        let other = json!({ "region": "us", "gpu": "true" });
+        assert_eq!(
+            label_report(&labels, Some(&wanted), &other),
+            LabelReport::Requested(node_label_changes(&labels, &other))
+        );
+    }
+
+    #[test]
+    fn labels_an_operator_could_not_approve_are_refused() {
+        let many: serde_json::Map<String, Value> = (0..=MAX_LABELS)
+            .map(|i| (format!("k{i}"), json!("v")))
+            .collect();
+        for reported in [
+            json!("x"),
+            json!(null),
+            Value::Object(many),
+            json!({ "k".repeat(MAX_KEY_LEN + 1): "v" }),
+            json!({ "k": "v".repeat(MAX_VALUE_LEN + 1) }),
+            json!({ "k": ["v"] }),
+            json!({ "k": null }),
+            json!({ "k": true }),
+            // A browser reads these back as 1 and 9007199254740992.
+            json!({ "k": 1.0 }),
+            json!({ "k": 9_007_199_254_740_993_u64 }),
+        ] {
+            assert!(
+                matches!(
+                    label_report(&json!({}), None, &reported),
+                    LabelReport::Refused(_)
+                ),
+                "{reported}"
+            );
+        }
+        // A node that already carries such labels is left alone.
+        let legacy = json!({ "k": ["v"] });
+        assert_eq!(label_report(&legacy, None, &legacy), LabelReport::Current);
     }
 }

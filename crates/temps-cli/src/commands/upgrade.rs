@@ -11,7 +11,11 @@ use std::sync::Arc;
 use tempfile::{NamedTempFile, TempPath};
 use tracing::{debug, info};
 
+mod release_order;
 mod release_signature;
+
+pub(crate) use release_order::OrderingEvidence;
+use release_order::ReleaseLine;
 pub(crate) use release_signature::{
     ensure_signature_published, host_unsigned_remedy, verify_release_asset, ReleaseTrustSource,
 };
@@ -313,6 +317,10 @@ pub struct GitHubRelease {
     pub draft: bool,
     pub assets: Vec<GitHubAsset>,
     pub html_url: String,
+    /// When GitHub published the release. Orders a nightly against a beta or
+    /// stable cut when commit ancestry is unavailable ([`release_order`]).
+    #[serde(default)]
+    pub published_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// Metadata belongs to this artifact. Version ordering alone cannot establish
@@ -348,7 +356,16 @@ where
                 }
                 if let Some((lower, upper)) = range.trim().split_once("..") {
                     let (lower, upper) = (lower.trim(), upper.trim());
-                    if version_sort_key(lower).is_some() && is_newer_version(upper, lower) {
+                    // Across release lines the tags alone may not order the
+                    // bounds; only a range known to be empty is dropped.
+                    let empty = matches!(
+                        order_tags(lower, upper, &OrderingEvidence::default()),
+                        Some(order) if order.is_le()
+                    );
+                    if version_sort_key(lower).is_some()
+                        && version_sort_key(upper).is_some()
+                        && !empty
+                    {
                         metadata
                             .affected_ranges
                             .push((lower.to_string(), upper.to_string()));
@@ -360,19 +377,64 @@ where
     Ok(metadata)
 }
 
+/// When each published release was published, to order a security range's
+/// bounds against a build on the other release line.
+#[derive(Debug, Default)]
+struct ReleaseDates(Vec<(VersionSortKey, chrono::DateTime<chrono::Utc>)>);
+
+impl ReleaseDates {
+    fn of(releases: &[GitHubRelease]) -> Self {
+        Self(
+            releases
+                .iter()
+                .filter(|release| !release.draft)
+                .filter_map(|release| version_sort_key(&release.tag_name).zip(release.published_at))
+                .collect(),
+        )
+    }
+
+    fn published_at(&self, key: &VersionSortKey) -> Option<chrono::DateTime<chrono::Utc>> {
+        self.0
+            .iter()
+            .find(|(release, _)| release == key)
+            .map(|(_, published_at)| *published_at)
+    }
+
+    /// Order `candidate` against `reference`; `None` when nothing known can.
+    fn order(&self, candidate: &str, reference: &str) -> Option<std::cmp::Ordering> {
+        let evidence = OrderingEvidence {
+            ancestry: None,
+            current_published_at: self.published_at(&version_sort_key(reference)?),
+            latest_published_at: self.published_at(&version_sort_key(candidate)?),
+        };
+        order_tags(reference, candidate, &evidence)
+    }
+}
+
 impl GitHubRelease {
-    pub fn is_security_update_for(&self, current: &str) -> bool {
-        if !is_newer_version(&self.tag_name, current) {
-            return false;
+    /// Does this release, which the caller established is newer than
+    /// `current`, fix a vulnerability `current` has? A range bound on the
+    /// other release line is ordered by `dates`. One that cannot be ordered
+    /// does not exclude `current`: a needless security notice is better than
+    /// a missing one. That this release contains the fix is claimed only when
+    /// it is known to be at or past the range's end (a bound with no date is
+    /// not published yet, or cannot be placed).
+    fn is_security_update_when_newer(&self, current: &str, dates: &ReleaseDates) -> bool {
+        use std::cmp::Ordering;
+
+        if !self.security.ranges_present {
+            return self.is_security_release();
         }
-        if self.security.ranges_present {
-            return self.security.affected_ranges.iter().any(|(lower, upper)| {
-                !is_newer_version(lower, current)
-                    && is_newer_version(upper, current)
-                    && !is_newer_version(upper, &self.tag_name)
-            });
-        }
-        self.is_security_release()
+        let own_key = version_sort_key(&self.tag_name);
+        self.security.affected_ranges.iter().any(|(lower, upper)| {
+            let fixed_here = version_sort_key(upper) == own_key;
+            let started = dates.order(lower, current) != Some(Ordering::Greater);
+            let not_fixed_yet =
+                fixed_here || !matches!(dates.order(upper, current), Some(o) if o.is_le());
+            let contains_fix =
+                fixed_here || matches!(dates.order(upper, &self.tag_name), Some(o) if o.is_le());
+            started && not_fixed_yet && contains_fix
+        })
     }
 
     pub fn is_security_release(&self) -> bool {
@@ -453,16 +515,18 @@ impl UpgradeCommand {
         let channel_choice = self.resolved_channel(&current_version);
         let channel = channel_choice.channel;
 
-        // Fetch release info
-        let release = if let Some(ref version) = self.version {
+        // Fetch release info. A pinned version has no verdict: pinning is the
+        // deliberate way to install any release, older ones included.
+        let (release, verdict) = if let Some(ref version) = self.version {
             info!("Fetching release {}...", version);
-            fetch_specific_release(version).await?
+            (fetch_specific_release(version).await?, None)
         } else {
             info!(
                 "Checking for latest release on '{}' channel...",
                 channel.as_str()
             );
-            fetch_latest_release_in_channel(channel).await?
+            let check = check_release_channel(channel, &current_version).await?;
+            (check.release, Some(check.verdict))
         };
 
         let latest_version = &release.tag_name;
@@ -479,12 +543,19 @@ impl UpgradeCommand {
             return Ok(());
         }
 
+        if verdict == Some(UpdateVerdict::UpToDate) {
+            println!(
+                "Already up to date ({current_version} is the same build as {latest_version})"
+            );
+            return Ok(());
+        }
+
         // Channel selection is not permission to go backwards. This matters
         // when a beta installation runs plain `temps upgrade`: the newest
         // stable release can be older than the installed beta. An explicit
         // --version remains the deliberate escape hatch for rollback.
         ensure_implicit_upgrade_is_not_downgrade(
-            self.version.as_deref(),
+            verdict,
             channel,
             &current_version,
             latest_version,
@@ -1129,17 +1200,18 @@ fn version_sort_key(tag: &str) -> Option<VersionSortKey> {
 /// Is `candidate` strictly newer than `current`? Conservative by design:
 /// if either tag doesn't parse as a version, the answer is `false` — the
 /// notifier would rather stay silent than nag a dev build or a fork with
-/// exotic tags. This is deliberately stricter than `temps upgrade`, which
-/// treats any tag difference as upgradeable (including downgrades the
-/// operator explicitly pins with `--version`).
-pub(crate) fn is_newer_version(candidate: &str, current: &str) -> bool {
+/// exotic tags. `temps upgrade` still installs any release, downgrades
+/// included, that the operator explicitly pins with `--version`.
+#[cfg(test)]
+fn is_newer_version(candidate: &str, current: &str) -> bool {
     update_verdict(current, candidate) == UpdateVerdict::Available
 }
 
 /// How the newest release on a channel relates to the running build.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum UpdateVerdict {
-    /// The channel's newest release is the running version.
+    /// The channel's newest release is the running version, or the same
+    /// commit under another name.
     UpToDate,
     /// The channel's newest release is strictly newer: suggest it.
     Available,
@@ -1147,42 +1219,89 @@ pub(crate) enum UpdateVerdict {
     /// nightly host whose channel is set to stable). Never a suggestion:
     /// installing the channel's release would be a downgrade.
     AheadOfChannel,
+    /// Both are release tags, on different lines, and nothing known orders
+    /// them. Never a suggestion: it could be a downgrade.
+    Undetermined,
     /// One of the tags is not version-shaped (a dev build or a fork tag).
     Incomparable,
 }
 
-/// Compare the newest release on a channel against the running version. The
-/// single rule every "is there an update?" surface (`temps doctor`, the
-/// background notifier, the console's check) must agree on: only a strictly
-/// newer semver tag is an update, never merely a different one.
+/// Compare the newest release on a channel against the running version from
+/// the two tags alone. Within one release line (betas and stable, or
+/// nightlies) that is plain semver. A nightly against a beta or stable cut
+/// needs [`update_verdict_with`] and the evidence [`check_release_channel`]
+/// gathers; from tags alone such a pair is ordered only by core version.
+#[cfg(test)]
 pub(crate) fn update_verdict(current: &str, latest: &str) -> UpdateVerdict {
+    update_verdict_with(current, latest, &OrderingEvidence::default())
+}
+
+/// The single rule every "is there an update?" surface (`temps doctor`, the
+/// background notifier, the console's check and update, `temps upgrade`) must
+/// agree on: only a strictly newer release is an update, never merely a
+/// different one. Semver orders tags within a release line; across lines
+/// (a nightly against a beta or stable cut) semver is meaningless, because
+/// `nightly.*` sorts above `beta.*` alphabetically and below the stable
+/// release of the same core version whatever their age, so the order comes
+/// from `evidence` ([`release_order::cross_line_order`]).
+pub(crate) fn update_verdict_with(
+    current: &str,
+    latest: &str,
+    evidence: &OrderingEvidence,
+) -> UpdateVerdict {
     if current.trim() == latest.trim() {
         return UpdateVerdict::UpToDate;
     }
-    match (version_sort_key(latest), version_sort_key(current)) {
-        (Some(latest_key), Some(current_key)) => match latest_key.cmp(&current_key) {
-            std::cmp::Ordering::Greater => UpdateVerdict::Available,
-            std::cmp::Ordering::Less => UpdateVerdict::AheadOfChannel,
-            std::cmp::Ordering::Equal => UpdateVerdict::UpToDate,
-        },
-        _ => UpdateVerdict::Incomparable,
+    if version_sort_key(latest).is_none() || version_sort_key(current).is_none() {
+        return UpdateVerdict::Incomparable;
+    }
+    match order_tags(current, latest, evidence) {
+        Some(std::cmp::Ordering::Greater) => UpdateVerdict::Available,
+        Some(std::cmp::Ordering::Less) => UpdateVerdict::AheadOfChannel,
+        Some(std::cmp::Ordering::Equal) => UpdateVerdict::UpToDate,
+        None => UpdateVerdict::Undetermined,
     }
 }
 
-/// Is `candidate` strictly older than `current`? Unparsable development or
-/// fork tags are not classified as downgrades so existing explicit workflows
-/// keep working; official release tags are always semver-shaped.
-pub(crate) fn is_older_version(candidate: &str, current: &str) -> bool {
-    update_verdict(current, candidate) == UpdateVerdict::AheadOfChannel
+/// Order `latest` against `current`: semver within a release line, `evidence`
+/// across lines. `None` when a tag is not a version or nothing orders them.
+fn order_tags(
+    current: &str,
+    latest: &str,
+    evidence: &OrderingEvidence,
+) -> Option<std::cmp::Ordering> {
+    let latest_key = version_sort_key(latest)?;
+    let current_key = version_sort_key(current)?;
+    if ReleaseLine::of(current) == ReleaseLine::of(latest) {
+        return Some(latest_key.cmp(&current_key));
+    }
+    release_order::cross_line_order(current, latest, current_key.0, latest_key.0, evidence)
 }
 
+impl UpdateVerdict {
+    /// The same relation as the console API reports it.
+    pub(crate) fn comparison(self) -> temps_core::ReleaseComparison {
+        match self {
+            Self::UpToDate => temps_core::ReleaseComparison::UpToDate,
+            Self::Available => temps_core::ReleaseComparison::UpdateAvailable,
+            Self::AheadOfChannel => temps_core::ReleaseComparison::AheadOfChannel,
+            Self::Undetermined | Self::Incomparable => temps_core::ReleaseComparison::Undetermined,
+        }
+    }
+}
+
+/// Refuse a channel-selected release that is older than the running build, or
+/// that may be: the two could not be ordered, or the running build's tag is
+/// not a version (a development or fork build). `verdict` is
+/// [`check_release_channel`]'s, or `None` when the operator pinned the version
+/// with `--version`, the deliberate way to install any release.
 fn ensure_implicit_upgrade_is_not_downgrade(
-    requested_version: Option<&str>,
+    verdict: Option<UpdateVerdict>,
     channel: UpgradeChannel,
     current: &str,
     candidate: &str,
 ) -> anyhow::Result<()> {
-    if requested_version.is_none() && is_older_version(candidate, current) {
+    if verdict == Some(UpdateVerdict::AheadOfChannel) {
         anyhow::bail!(
             "Refusing to downgrade temps from {} to {} selected by the '{}' channel. \
              Choose a channel that contains a newer release (for example `--channel beta`) \
@@ -1190,6 +1309,20 @@ fn ensure_implicit_upgrade_is_not_downgrade(
             current,
             candidate,
             channel.as_str(),
+            candidate
+        );
+    }
+    if matches!(
+        verdict,
+        Some(UpdateVerdict::Undetermined | UpdateVerdict::Incomparable)
+    ) {
+        anyhow::bail!(
+            "Could not establish that {}, the newest release on the '{}' channel, is newer than \
+             the running {}, so installing it could be a downgrade. To install it anyway, pin it \
+             with `--version {}`.",
+            candidate,
+            channel.as_str(),
+            current,
             candidate
         );
     }
@@ -1209,13 +1342,17 @@ pub async fn check_for_newer_release(configured_channel: Option<&str>) -> Option
         .and_then(UpgradeChannel::from_setting)
         .unwrap_or_else(|| UpgradeChannel::for_installed_version(&current_version));
 
-    let release = match tokio::time::timeout(
+    let ChannelCheck {
+        release,
+        verdict,
+        security_update,
+    } = match tokio::time::timeout(
         UPDATE_CHECK_TIMEOUT,
-        fetch_latest_release_in_channel(channel),
+        check_release_channel(channel, &current_version),
     )
     .await
     {
-        Ok(Ok(release)) => release,
+        Ok(Ok(check)) => check,
         Ok(Err(e)) => {
             debug!(
                 "Update check on '{}' channel failed: {}",
@@ -1234,9 +1371,9 @@ pub async fn check_for_newer_release(configured_channel: Option<&str>) -> Option
         }
     };
 
-    if is_newer_version(&release.tag_name, &current_version) {
+    if verdict == UpdateVerdict::Available {
         Some(UpdateNotice {
-            security_update: release.is_security_update_for(&current_version),
+            security_update,
             current_version,
             latest_version: release.tag_name,
             channel,
@@ -1244,10 +1381,11 @@ pub async fn check_for_newer_release(configured_channel: Option<&str>) -> Option
         })
     } else {
         debug!(
-            "temps {} is up to date on '{}' channel (latest published: {})",
+            "temps {} has no update on '{}' channel (latest published: {}, verdict: {:?})",
             current_version,
             channel.as_str(),
-            release.tag_name
+            release.tag_name,
+            verdict
         );
         None
     }
@@ -1339,6 +1477,122 @@ async fn fetch_latest_release_in_channel_from(
     releases_api: &str,
     target: &str,
 ) -> anyhow::Result<GitHubRelease> {
+    let releases = fetch_all_releases(releases_api).await?;
+    pick_latest_installable(releases, channel, target)
+}
+
+/// The newest release on a channel and how it relates to the running build.
+pub(crate) struct ChannelCheck {
+    pub(crate) release: GitHubRelease,
+    pub(crate) verdict: UpdateVerdict,
+    /// The release is an update and fixes a vulnerability the running build has.
+    pub(crate) security_update: bool,
+}
+
+/// Fetch the newest installable release on `channel` and decide whether it is
+/// an update for `current_version`. When the two are on different release
+/// lines (a nightly against a beta or stable cut) this makes one more bounded
+/// call, GitHub's compare API, for their commit ancestry, and falls back to
+/// the publish times in the release list it already fetched.
+pub(crate) async fn check_release_channel(
+    channel: UpgradeChannel,
+    current_version: &str,
+) -> anyhow::Result<ChannelCheck> {
+    let target = platform_target()?;
+    check_release_channel_from(
+        channel,
+        current_version,
+        GITHUB_RELEASES_API,
+        &target,
+        &release_order::GITHUB_ANCESTRY,
+        is_tagged_build(env!("TEMPS_VERSION")),
+    )
+    .await
+}
+
+/// Was this binary built from the release tag it reports? A build between
+/// tags (`v0.1.0-abc1234 built ...`) reports the older tag.
+fn is_tagged_build(full_version: &str) -> bool {
+    full_version.split_whitespace().next()
+        == Some(temps_core::worker_install::version_tag(full_version).as_str())
+}
+
+async fn check_release_channel_from(
+    channel: UpgradeChannel,
+    current_version: &str,
+    releases_api: &str,
+    target: &str,
+    ancestry_client: &release_order::AncestryClient,
+    tagged_build: bool,
+) -> anyhow::Result<ChannelCheck> {
+    let releases = fetch_all_releases(releases_api).await?;
+    let current_published_at = releases
+        .iter()
+        .find(|release| release.tag_name == current_version.trim())
+        .and_then(|release| release.published_at);
+    let dates = ReleaseDates::of(&releases);
+    let release = pick_latest_installable(releases, channel, target)?;
+
+    let cross_line = version_sort_key(current_version).is_some()
+        && version_sort_key(&release.tag_name).is_some()
+        && release_order::needs_ancestry(current_version, &release.tag_name);
+    // A build between tags has commits its tag lacks, so what holds for the
+    // tag does not hold for the build.
+    if cross_line && !tagged_build {
+        return Ok(ChannelCheck {
+            release,
+            verdict: UpdateVerdict::Undetermined,
+            security_update: false,
+        });
+    }
+
+    let mut evidence = OrderingEvidence {
+        ancestry: None,
+        current_published_at,
+        latest_published_at: release.published_at,
+    };
+    if cross_line {
+        evidence.ancestry = match ancestry_client
+            .fetch(releases_api, current_version, &release.tag_name)
+            .await
+        {
+            Ok(ancestry) => Some(ancestry),
+            Err(error) => {
+                debug!(
+                    current = current_version,
+                    latest = %release.tag_name,
+                    "Commit ancestry unavailable, ordering by publish time: {error}"
+                );
+                None
+            }
+        };
+    }
+    let verdict = update_verdict_with(current_version, &release.tag_name, &evidence);
+    let security_update = verdict == UpdateVerdict::Available
+        && release.is_security_update_when_newer(current_version, &dates);
+    Ok(ChannelCheck {
+        release,
+        verdict,
+        security_update,
+    })
+}
+
+fn pick_latest_installable(
+    releases: Vec<GitHubRelease>,
+    channel: UpgradeChannel,
+    target: &str,
+) -> anyhow::Result<GitHubRelease> {
+    // Decided before the picker consumes the list: an empty channel and a
+    // channel without this platform's archive need different advice.
+    let channel_has_releases = releases
+        .iter()
+        .any(|release| channel.includes(release) && version_sort_key(&release.tag_name).is_some());
+    pick_installable_release_for_channel(releases, channel, target)
+        .ok_or_else(|| no_installable_release_error(channel, channel_has_releases, target))
+}
+
+/// Every release in the repository, all pages.
+async fn fetch_all_releases(releases_api: &str) -> anyhow::Result<Vec<GitHubRelease>> {
     let client = reqwest::Client::new();
     let mut releases = Vec::new();
     let mut page = 1_u32;
@@ -1374,14 +1628,7 @@ async fn fetch_latest_release_in_channel_from(
         }
         page += 1;
     }
-
-    // Decided before the picker consumes the list: an empty channel and a
-    // channel without this platform's archive need different advice.
-    let channel_has_releases = releases
-        .iter()
-        .any(|release| channel.includes(release) && version_sort_key(&release.tag_name).is_some());
-    pick_installable_release_for_channel(releases, channel, target)
-        .ok_or_else(|| no_installable_release_error(channel, channel_has_releases, target))
+    Ok(releases)
 }
 
 /// Explain why a channel offers nothing to install. The stable channel with
@@ -3415,6 +3662,7 @@ mod tests {
                 })
                 .collect(),
             html_url: format!("https://example.test/releases/{tag}"),
+            published_at: None,
         }
     }
 
@@ -4671,18 +4919,231 @@ mod tests {
         assert!(is_newer_version("v1.1.0-beta.1", "v1.0.0"));
     }
 
+    fn published(rfc3339: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+        Some(
+            chrono::DateTime::parse_from_rfc3339(rfc3339)
+                .unwrap()
+                .with_timezone(&chrono::Utc),
+        )
+    }
+
+    fn published_pair(current: &str, latest: &str) -> OrderingEvidence {
+        OrderingEvidence {
+            ancestry: None,
+            current_published_at: published(current),
+            latest_published_at: published(latest),
+        }
+    }
+
+    #[test]
+    fn test_update_verdict_nightly_is_offered_a_newer_beta() {
+        // The reported bug: semver sorts `nightly.*` above `beta.*`, so a
+        // nightly host on the beta channel was never offered a beta cut days
+        // later, and installing it was refused as a downgrade.
+        let nightly = "v0.1.0-nightly.20261128.4e35ef2b2";
+        let by_ancestry = OrderingEvidence {
+            ancestry: Some(release_order::Ancestry::Ahead),
+            ..OrderingEvidence::default()
+        };
+        assert_eq!(
+            update_verdict_with(nightly, "v0.1.0-beta.67", &by_ancestry),
+            UpdateVerdict::Available
+        );
+        let by_publish_time = published_pair("2026-11-28T03:40:00Z", "2026-12-01T10:00:00Z");
+        assert_eq!(
+            update_verdict_with(nightly, "v0.1.0-beta.67", &by_publish_time),
+            UpdateVerdict::Available
+        );
+        // The running nightly's release is missing: its tag date stands in.
+        let by_tag_date = OrderingEvidence {
+            latest_published_at: published("2026-12-01T10:00:00Z"),
+            ..OrderingEvidence::default()
+        };
+        assert_eq!(
+            update_verdict_with(nightly, "v0.1.0-beta.67", &by_tag_date),
+            UpdateVerdict::Available
+        );
+    }
+
     #[test]
     fn test_update_verdict_nightly_never_offered_an_older_beta() {
-        // The reported bug: a nightly host was told the newest beta was
-        // "available", which would have been a cross-channel downgrade.
+        // A nightly host switched to beta, where the newest beta predates
+        // it: installing the beta would be a downgrade.
+        let nightly = "v0.1.0-nightly.20261004.32a8e9c1";
+        let evidence = published_pair("2026-10-04T03:40:00Z", "2026-09-20T12:00:00Z");
+        let verdict = update_verdict_with(nightly, "v0.1.0-beta.56", &evidence);
+        assert_eq!(verdict, UpdateVerdict::AheadOfChannel);
+        let behind = OrderingEvidence {
+            ancestry: Some(release_order::Ancestry::Behind),
+            ..OrderingEvidence::default()
+        };
         assert_eq!(
-            update_verdict("v0.1.0-nightly.20261004.32a8e9c1", "v0.1.0-beta.56"),
+            update_verdict_with(nightly, "v0.1.0-beta.56", &behind),
             UpdateVerdict::AheadOfChannel
         );
-        assert!(!is_newer_version(
+        let error = ensure_implicit_upgrade_is_not_downgrade(
+            Some(verdict),
+            UpgradeChannel::Beta,
+            nightly,
             "v0.1.0-beta.56",
-            "v0.1.0-nightly.20261004.32a8e9c1"
+        )
+        .expect_err("an older beta must not replace a newer nightly");
+        assert!(error.to_string().contains("Refusing to downgrade"));
+    }
+
+    #[test]
+    fn test_update_verdict_beta_is_offered_a_newer_nightly() {
+        // A beta host switched to the nightly channel.
+        let beta = "v0.1.0-beta.67";
+        let evidence = published_pair("2026-12-01T10:00:00Z", "2026-12-02T03:40:00Z");
+        assert_eq!(
+            update_verdict_with(beta, "v0.1.0-nightly.20261202.9b1c2d3e", &evidence),
+            UpdateVerdict::Available
+        );
+    }
+
+    #[test]
+    fn test_update_verdict_beta_is_not_offered_an_older_nightly() {
+        // Semver used to rank this nightly above the beta and offer it.
+        let beta = "v0.1.0-beta.67";
+        let older_nightly = "v0.1.0-nightly.20261128.4e35ef2b2";
+        let evidence = published_pair("2026-12-01T10:00:00Z", "2026-11-28T03:40:00Z");
+        let verdict = update_verdict_with(beta, older_nightly, &evidence);
+        assert_eq!(verdict, UpdateVerdict::AheadOfChannel);
+        assert!(ensure_implicit_upgrade_is_not_downgrade(
+            Some(verdict),
+            UpgradeChannel::Nightly,
+            beta,
+            older_nightly,
+        )
+        .is_err());
+        // From the tags alone the pair cannot be ordered: never offered.
+        assert_eq!(
+            update_verdict(beta, older_nightly),
+            UpdateVerdict::Undetermined
+        );
+        assert!(!is_newer_version(older_nightly, beta));
+    }
+
+    #[test]
+    fn test_update_verdict_nightly_promoted_to_a_stable_release() {
+        // v0.1.0 is tagged on the commit of a qualified nightly.
+        let nightly = "v0.1.0-nightly.20261203.df438c157";
+        let identical = OrderingEvidence {
+            ancestry: Some(release_order::Ancestry::Identical),
+            ..published_pair("2026-12-03T05:39:07Z", "2026-12-06T10:00:00Z")
+        };
+        assert_eq!(
+            update_verdict_with(nightly, "v0.1.0", &identical),
+            UpdateVerdict::Available
+        );
+        // And never back to the nightly it already is.
+        assert_eq!(
+            update_verdict_with("v0.1.0", nightly, &identical),
+            UpdateVerdict::UpToDate
+        );
+    }
+
+    #[test]
+    fn test_update_verdict_cut_line_through_the_stable_release() {
+        // beta -> rc -> stable -> patch is one line, ordered by semver.
+        for (current, latest) in [
+            ("v0.1.0-beta.67", "v0.1.0-rc.1"),
+            ("v0.1.0-rc.1", "v0.1.0-rc.2"),
+            ("v0.1.0-rc.2", "v0.1.0"),
+            ("v0.1.0-beta.67", "v0.1.0"),
+            ("v0.1.0", "v0.1.1-beta.1"),
+            ("v0.1.1-beta.1", "v0.1.1"),
+        ] {
+            assert!(!release_order::needs_ancestry(current, latest));
+            assert_eq!(
+                update_verdict(current, latest),
+                UpdateVerdict::Available,
+                "{current} -> {latest}"
+            );
+            assert_eq!(
+                update_verdict(latest, current),
+                UpdateVerdict::AheadOfChannel,
+                "{latest} -> {current}"
+            );
+        }
+        // A release candidate is on the cut line, so it needs evidence
+        // against a nightly like any beta.
+        assert!(release_order::needs_ancestry(
+            "v0.1.0-nightly.20261203.df438c157",
+            "v0.1.0-rc.1"
         ));
+    }
+
+    #[test]
+    fn test_library_tags_are_never_offered() {
+        for tag in [
+            "libraries/v0.2.0-beta.1",
+            "sdk/cli/v0.2.0-beta.5",
+            "sdk/python-plugin/v0.2.0b1",
+        ] {
+            assert_eq!(
+                update_verdict("v0.1.0-beta.67", tag),
+                UpdateVerdict::Incomparable
+            );
+            assert_eq!(
+                update_verdict("v0.1.0-nightly.20261203.df438c157", tag),
+                UpdateVerdict::Incomparable
+            );
+            let mut library = release_with_assets(tag, &["temps-linux-amd64.tar.gz"]);
+            library.published_at = published("2026-12-03T10:00:00Z");
+            let server = release_with_assets("v0.1.0-beta.67", &["temps-linux-amd64.tar.gz"]);
+            let picked = pick_installable_release_for_channel(
+                vec![library, server],
+                UpgradeChannel::Beta,
+                "linux-amd64",
+            )
+            .unwrap();
+            assert_eq!(picked.tag_name, "v0.1.0-beta.67");
+        }
+    }
+
+    #[test]
+    fn test_update_verdict_nightly_built_after_a_stable_release() {
+        // `0.1.0-nightly.*` is a semver prerelease of `0.1.0`, but a nightly
+        // built after `v0.1.0` shipped is newer than it.
+        let evidence = published_pair("2026-12-05T03:40:00Z", "2026-12-01T10:00:00Z");
+        assert_eq!(
+            update_verdict_with("v0.1.0-nightly.20261205.aaaa1111", "v0.1.0", &evidence),
+            UpdateVerdict::AheadOfChannel
+        );
+        // The reverse: a v0.1.0 host switched to the nightly channel gets it.
+        // Semver called this a downgrade.
+        let reverse = published_pair("2026-12-01T10:00:00Z", "2026-12-05T03:40:00Z");
+        assert_eq!(
+            update_verdict_with("v0.1.0", "v0.1.0-nightly.20261205.aaaa1111", &reverse),
+            UpdateVerdict::Available
+        );
+        // And the next patch is offered to that nightly.
+        let patch = published_pair("2026-12-05T03:40:00Z", "2026-12-12T10:00:00Z");
+        assert_eq!(
+            update_verdict_with("v0.1.0-nightly.20261205.aaaa1111", "v0.1.1", &patch),
+            UpdateVerdict::Available
+        );
+    }
+
+    #[test]
+    fn test_update_verdict_same_line_ignores_evidence() {
+        // Within one line semver decides, whatever the publish times say (a
+        // backfilled beta can be published after a later one).
+        let misleading = published_pair("2026-12-01T10:00:00Z", "2026-11-01T10:00:00Z");
+        assert_eq!(
+            update_verdict_with("v0.1.0-beta.65", "v0.1.0-beta.67", &misleading),
+            UpdateVerdict::Available
+        );
+        assert_eq!(
+            update_verdict_with(
+                "v0.1.0-nightly.20261127.aaaa",
+                "v0.1.0-nightly.20261128.bbbb",
+                &misleading
+            ),
+            UpdateVerdict::Available
+        );
     }
 
     #[test]
@@ -4724,7 +5185,8 @@ mod tests {
             update_verdict("v0.1.0", "v0.1.0-beta.56"),
             UpdateVerdict::AheadOfChannel
         );
-        // A newer core version wins regardless of the prerelease label.
+        // Across lines, from the tags alone, only a newer core version
+        // orders the pair.
         assert_eq!(
             update_verdict("v0.1.0-nightly.20261004.32a8e9c1", "v0.2.0-beta.1"),
             UpdateVerdict::Available
@@ -4741,7 +5203,10 @@ mod tests {
             update_verdict("v0.1.0", "nightly"),
             UpdateVerdict::Incomparable
         );
-        assert!(!is_older_version("nightly", "v0.1.0"));
+        assert_ne!(
+            update_verdict("v0.1.0", "nightly"),
+            UpdateVerdict::AheadOfChannel
+        );
     }
 
     #[test]
@@ -4756,17 +5221,48 @@ mod tests {
 
     #[test]
     fn implicit_channel_selection_detects_downgrades() {
-        assert!(is_older_version("v0.0.8", "v0.1.0-beta.56"));
-        assert!(is_older_version("v1.0.0-beta.2", "v1.0.0"));
-        assert!(!is_older_version("v1.0.0", "v1.0.0-beta.2"));
-        assert!(!is_older_version("v1.0.0", "v1.0.0"));
-        assert!(!is_older_version("stable", "local-dev"));
+        let ahead =
+            |current, latest| update_verdict(current, latest) == UpdateVerdict::AheadOfChannel;
+        assert!(ahead("v0.1.0-beta.56", "v0.0.8"));
+        assert!(ahead("v1.0.0", "v1.0.0-beta.2"));
+        assert!(!ahead("v1.0.0-beta.2", "v1.0.0"));
+        assert!(!ahead("v1.0.0", "v1.0.0"));
+        assert!(!ahead("local-dev", "stable"));
+    }
+
+    #[test]
+    fn implicit_upgrade_policy_refuses_builds_that_cannot_be_ordered() {
+        for (current, candidate) in [
+            ("local-dev", "v0.1.0"),
+            ("v2026.12-custom", "v0.1.0"),
+            ("v0.1.0-beta.67", "v0.1.0-nightly.20261128.4e35ef2b2"),
+        ] {
+            let error = ensure_implicit_upgrade_is_not_downgrade(
+                Some(update_verdict(current, candidate)),
+                UpgradeChannel::Stable,
+                current,
+                candidate,
+            )
+            .expect_err("a release that may be older must not be installed implicitly")
+            .to_string();
+            assert!(error.contains("Could not establish"), "{error}");
+            assert!(error.contains(current), "{error}");
+            assert!(error.contains(&format!("--version {candidate}")), "{error}");
+            // Pinned: no verdict, always the operator's choice.
+            assert!(ensure_implicit_upgrade_is_not_downgrade(
+                None,
+                UpgradeChannel::Stable,
+                current,
+                candidate,
+            )
+            .is_ok());
+        }
     }
 
     #[test]
     fn implicit_upgrade_policy_refuses_downgrades_but_allows_explicit_rollbacks() {
         let error = ensure_implicit_upgrade_is_not_downgrade(
-            None,
+            Some(update_verdict("v0.1.0-beta.56", "v0.0.8")),
             UpgradeChannel::Stable,
             "v0.1.0-beta.56",
             "v0.0.8",
@@ -4776,21 +5272,21 @@ mod tests {
         assert!(error.to_string().contains("--channel beta"));
 
         assert!(ensure_implicit_upgrade_is_not_downgrade(
-            Some("v0.0.8"),
+            None,
             UpgradeChannel::Stable,
             "v0.1.0-beta.56",
             "v0.0.8",
         )
         .is_ok());
         assert!(ensure_implicit_upgrade_is_not_downgrade(
-            None,
+            Some(update_verdict("v0.1.0-beta.56", "v0.1.0-beta.57")),
             UpgradeChannel::Beta,
             "v0.1.0-beta.56",
             "v0.1.0-beta.57",
         )
         .is_ok());
         assert!(ensure_implicit_upgrade_is_not_downgrade(
-            None,
+            Some(update_verdict("v1.0.0", "v1.0.0")),
             UpgradeChannel::Stable,
             "v1.0.0",
             "v1.0.0",
@@ -4843,6 +5339,7 @@ mod tests {
             draft,
             assets: vec![],
             html_url: String::new(),
+            published_at: None,
         }
     }
 
@@ -5182,6 +5679,343 @@ mod tests {
             no_installable_release_error(UpgradeChannel::Stable, true, "linux-amd64").to_string();
         assert!(message.contains("temps-linux-amd64.tar.gz"), "{message}");
         assert!(message.contains("--channel beta"), "{message}");
+    }
+
+    /// Serve a release list with a running nightly and a beta cut after it,
+    /// plus, when `compare_status` is set, GitHub's compare endpoint. Returns
+    /// the releases URL, the server task and the compare queries received.
+    async fn serve_nightly_and_beta(
+        compare_status: Option<&'static str>,
+    ) -> (
+        String,
+        tokio::task::JoinHandle<()>,
+        Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
+        use axum::{
+            extract::{Path, RawQuery},
+            routing::get,
+            Json, Router,
+        };
+
+        let release = |tag: &str, prerelease: bool, published_at: &str| {
+            serde_json::json!({
+                "tag_name": tag,
+                "prerelease": prerelease,
+                "draft": false,
+                "assets": [{
+                    "name": "temps-test-target.tar.gz",
+                    "browser_download_url": format!("https://example.test/{tag}.tar.gz"),
+                    "size": 1
+                }],
+                "html_url": format!("https://example.test/{tag}"),
+                "published_at": published_at,
+            })
+        };
+        let releases = serde_json::Value::Array(vec![
+            release("v0.1.0-beta.67", true, "2026-12-01T10:00:00Z"),
+            release(
+                "v0.1.0-nightly.20261128.4e35ef2b2",
+                true,
+                "2026-11-28T03:40:00Z",
+            ),
+            release("v0.1.0-beta.65", true, "2026-11-20T10:00:00Z"),
+        ]);
+        let queries = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut router = Router::new().route(
+            "/repo/releases",
+            get(move || {
+                let releases = releases.clone();
+                async move { Json(releases) }
+            }),
+        );
+        if let Some(status) = compare_status {
+            let seen = queries.clone();
+            router = router.route(
+                "/repo/compare/{basehead}",
+                get(move |Path(basehead): Path<String>, RawQuery(query): RawQuery| {
+                    let seen = seen.clone();
+                    async move {
+                        seen.lock()
+                            .unwrap()
+                            .push(format!("{basehead}?{}", query.unwrap_or_default()));
+                        Json(serde_json::json!({ "status": status, "ahead_by": 0, "behind_by": 0 }))
+                    }
+                }),
+            );
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("test listener should bind");
+        let address = listener
+            .local_addr()
+            .expect("listener should have an address");
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router)
+                .await
+                .expect("test release server should run");
+        });
+        (format!("http://{address}/repo/releases"), server, queries)
+    }
+
+    /// A client of the test's own: tests run in parallel, and the process's
+    /// client remembers only one pair.
+    fn ancestry_client() -> release_order::AncestryClient {
+        release_order::AncestryClient::new(release_order::COMPARE_TIMEOUT)
+    }
+
+    #[tokio::test]
+    async fn channel_check_orders_a_nightly_against_a_beta_by_ancestry() {
+        // GitHub says the beta is behind the running nightly although it was
+        // published later: ancestry wins, nothing is offered.
+        let (releases_api, server, queries) = serve_nightly_and_beta(Some("behind")).await;
+        let check = check_release_channel_from(
+            UpgradeChannel::Beta,
+            "v0.1.0-nightly.20261128.4e35ef2b2",
+            &releases_api,
+            "test-target",
+            &ancestry_client(),
+            true,
+        )
+        .await
+        .expect("channel check should succeed");
+        server.abort();
+
+        assert_eq!(check.release.tag_name, "v0.1.0-beta.67");
+        assert_eq!(check.verdict, UpdateVerdict::AheadOfChannel);
+        let queries = queries.lock().unwrap().clone();
+        assert_eq!(
+            queries,
+            vec![format!(
+                "v0.1.0-nightly.20261128.4e35ef2b2...v0.1.0-beta.67?{}",
+                release_order::COMPARE_EMPTY_PAGE
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn channel_check_falls_back_to_publish_times_without_ancestry() {
+        // No compare endpoint (a 404, as when GitHub refuses the call): the
+        // publish times in the release list order the pair.
+        let (releases_api, server, _) = serve_nightly_and_beta(None).await;
+        let check = check_release_channel_from(
+            UpgradeChannel::Beta,
+            "v0.1.0-nightly.20261128.4e35ef2b2",
+            &releases_api,
+            "test-target",
+            &ancestry_client(),
+            true,
+        )
+        .await
+        .expect("channel check should succeed");
+        server.abort();
+
+        assert_eq!(check.release.tag_name, "v0.1.0-beta.67");
+        assert_eq!(check.verdict, UpdateVerdict::Available);
+    }
+
+    #[tokio::test]
+    async fn channel_check_within_one_line_makes_no_compare_call() {
+        let (releases_api, server, queries) = serve_nightly_and_beta(Some("behind")).await;
+        let check = check_release_channel_from(
+            UpgradeChannel::Beta,
+            "v0.1.0-beta.65",
+            &releases_api,
+            "test-target",
+            &ancestry_client(),
+            true,
+        )
+        .await
+        .expect("channel check should succeed");
+        server.abort();
+
+        assert_eq!(check.verdict, UpdateVerdict::Available);
+        assert!(queries.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn channel_check_asks_for_ancestry_once_per_pair() {
+        let (releases_api, server, queries) = serve_nightly_and_beta(Some("ahead")).await;
+        let client = ancestry_client();
+        for _ in 0..3 {
+            let check = check_release_channel_from(
+                UpgradeChannel::Beta,
+                "v0.1.0-nightly.20261128.4e35ef2b2",
+                &releases_api,
+                "test-target",
+                &client,
+                true,
+            )
+            .await
+            .expect("channel check should succeed");
+            assert_eq!(check.verdict, UpdateVerdict::Available);
+        }
+        server.abort();
+        assert_eq!(queries.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn channel_check_does_not_order_a_build_between_tags_across_lines() {
+        // Built from commits after the nightly it names: the beta is ahead of
+        // that nightly, not necessarily of the running commit.
+        let (releases_api, server, queries) = serve_nightly_and_beta(Some("ahead")).await;
+        let check = check_release_channel_from(
+            UpgradeChannel::Beta,
+            "v0.1.0-nightly.20261128.4e35ef2b2",
+            &releases_api,
+            "test-target",
+            &ancestry_client(),
+            false,
+        )
+        .await
+        .expect("channel check should succeed");
+        assert_eq!(check.verdict, UpdateVerdict::Undetermined);
+        assert!(queries.lock().unwrap().is_empty());
+
+        // Within one line nothing changes.
+        let same_line = check_release_channel_from(
+            UpgradeChannel::Beta,
+            "v0.1.0-beta.65",
+            &releases_api,
+            "test-target",
+            &ancestry_client(),
+            false,
+        )
+        .await
+        .expect("channel check should succeed");
+        server.abort();
+        assert_eq!(same_line.verdict, UpdateVerdict::Available);
+    }
+
+    #[test]
+    fn a_build_between_tags_is_not_a_tagged_build() {
+        let built = "built 2026-12-03 10:00:00 UTC";
+        assert!(is_tagged_build(&format!("v0.1.0 (6af2f4949) {built}")));
+        assert!(is_tagged_build(&format!(
+            "v0.1.0-nightly.20261203.df438c157 (df438c157) {built}"
+        )));
+        assert!(!is_tagged_build(&format!("v0.1.0-6af2f4949 {built}")));
+        assert!(!is_tagged_build(&format!(
+            "v0.1.0-nightly.20261203.df438c157-6af2f4949 {built}"
+        )));
+    }
+
+    /// Answer every request with a raw HTTP response, then, when `hang` is
+    /// set, keep the connection open without sending the rest of the body.
+    async fn serve_raw(response: Vec<u8>, hang: bool) -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("test listener should bind");
+        let address = listener
+            .local_addr()
+            .expect("listener should have an address");
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let response = response.clone();
+                tokio::spawn(async move {
+                    let mut request = [0_u8; 4096];
+                    let _ = socket.read(&mut request).await;
+                    let _ = socket.write_all(&response).await;
+                    if hang {
+                        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                    }
+                });
+            }
+        });
+        (format!("http://{address}/repo/releases"), server)
+    }
+
+    #[tokio::test]
+    async fn ancestry_is_refused_when_the_compare_response_is_unusable() {
+        fn http(status: &str, body: &str) -> Vec<u8> {
+            format!(
+                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+                 connection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .into_bytes()
+        }
+        // Every body claims `behind`, so using one would be caught.
+        let behind = r#"{"status":"behind"}"#;
+        let oversized = format!(
+            r#"{{"status":"behind","files":"{}"}}"#,
+            "x".repeat(300 * 1024)
+        );
+        // Announces more body than it sends, then stalls.
+        let stalled = format!("HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\n{behind}");
+        let cases = [
+            (
+                "rate limited (403)",
+                http("403 Forbidden", behind),
+                false,
+                "403",
+            ),
+            (
+                "rate limited (429)",
+                http("429 Too Many Requests", behind),
+                false,
+                "429",
+            ),
+            ("not found", http("404 Not Found", behind), false, "404"),
+            (
+                "server error",
+                http("502 Bad Gateway", behind),
+                false,
+                "502",
+            ),
+            (
+                "oversized",
+                http("200 OK", &oversized),
+                false,
+                "larger than",
+            ),
+            (
+                "not JSON",
+                http("200 OK", "<html>rate limited</html>"),
+                false,
+                "Failed to parse",
+            ),
+            (
+                "JSON without a status",
+                http("200 OK", r#"{"commits":[]}"#),
+                false,
+                "Failed to parse",
+            ),
+            (
+                "unknown status",
+                http("200 OK", r#"{"status":"sideways"}"#),
+                false,
+                "Unknown compare status",
+            ),
+            ("no response", Vec::new(), true, "timed out"),
+            ("stalled body", stalled.into_bytes(), true, "timed out"),
+            ("closed connection", Vec::new(), false, "Failed to compare"),
+        ];
+        for (case, response, hang, expected) in cases {
+            // Short only where the case is the timeout itself.
+            let timeout = if hang {
+                std::time::Duration::from_millis(200)
+            } else {
+                std::time::Duration::from_secs(10)
+            };
+            let (compare_api, server) = serve_raw(response, hang).await;
+            let error = release_order::AncestryClient::new(timeout)
+                .fetch(
+                    &compare_api,
+                    "v0.1.0-nightly.20261128.4e35ef2b2",
+                    "v0.1.0-beta.67",
+                )
+                .await
+                .expect_err(case)
+                .to_string();
+            server.abort();
+            assert!(error.contains(expected), "{case}: {error}");
+        }
     }
 
     #[tokio::test]

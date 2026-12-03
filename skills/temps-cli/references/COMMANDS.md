@@ -9001,6 +9001,7 @@ Worker nodes and workload placement
 - `resources` - What the scheduler keeps for the OS and Temps on a node, and whether a placement that does not fit the remaining capacity is refused
 - `state-status` - Show the workload plane's desired-state stream: whether it runs here, its lag and counters
 - `show` - Show one node: status, addresses, labels and capacity
+- `approve-labels` - Approve the scheduling labels a worker asks for (it asks with `temps agent labels`)
 - `containers` - List the containers running on a node
 - `drain` - Stop scheduling on a node and move its replicas elsewhere (redeploys the affected environments)
 - `undrain` - Let a drained node accept new deployments again
@@ -9272,6 +9273,19 @@ Show one node: status, addresses, labels and capacity
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+### `nodes approve-labels`
+
+Approve the scheduling labels a worker asks for (it asks with `temps agent labels`)
+
+**Usage:** `nodes approve-labels <node-id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-y, --yes` | Approve whatever it asks for now, without showing it first | - | No |
 | `--json` | Output in JSON format | - | No |
 
 ### `nodes containers`
