@@ -34,16 +34,18 @@ struct KeptReport<'a> {
     directories: &'a [KeptDirectory],
 }
 
+/// No host runs this version before it was written: 2026-01-01.
+const EARLIEST_CLOCK: u64 = 1_767_225_600;
+
 /// When this installation first saw old directories, recorded now if it is
 /// the first time.
-pub(super) fn cleanup_since(root: &Path) -> Result<SystemTime, SweepError> {
+pub(super) fn cleanup_since(root: &Path, now: SystemTime) -> Result<SystemTime, SweepError> {
     let path = root.join(SINCE_FILE);
     let failed = |source| SweepError::State {
         path: path.display().to_string(),
         source,
     };
     super::super::prepare_root(root)?;
-    let now = SystemTime::now();
     let opened = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -64,9 +66,13 @@ pub(super) fn cleanup_since(root: &Path) -> Result<SystemTime, SweepError> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(failed(error)),
     }
+    // A clock that was not set yet would end the grace once it is.
     let seconds = now
         .duration_since(SystemTime::UNIX_EPOCH)
-        .map_or(0, |since| since.as_secs());
+        .ok()
+        .map(|since| since.as_secs())
+        .filter(|seconds| *seconds >= EARLIEST_CLOCK)
+        .ok_or_else(|| failed(std::io::Error::other("the clock of this host is not set")))?;
     replace(&path, seconds.to_string().as_bytes()).map_err(failed)?;
     Ok(now)
 }
@@ -87,8 +93,9 @@ pub(super) fn write_report(root: &Path, kept: &[KeptDirectory]) -> Result<(), Sw
     super::super::prepare_root(root)?;
     let report = KeptReport {
         updated_at: chrono::Utc::now(),
-        note: "Temps does not remove these directories. Check each for data, then remove it by \
-               hand: see 'Directories Temps keeps' in the troubleshooting reference.",
+        note: "What Temps kept when it last looked (updated_at). Some are in use or still needed: \
+               do not remove those. What to do for each reason is under 'Directories Temps \
+               keeps' in the troubleshooting reference.",
         directories: kept,
     };
     let bytes = serde_json::to_vec_pretty(&report).map_err(|error| failed(error.into()))?;

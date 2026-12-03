@@ -18,6 +18,7 @@ impl Proc {
     fn new(own_mounts: &str) -> Self {
         let proc = Self(tempfile::tempdir().unwrap());
         proc.process("self", own_mounts);
+        proc.process("1", own_mounts);
         proc
     }
 
@@ -165,6 +166,70 @@ fn the_real_proc_shows_an_open_file() {
     let path = directory.path().canonicalize().unwrap();
     let scan = || HostUse::scan(Path::new("/proc"), std::slice::from_ref(&path));
     assert_eq!(scan().used_by(&path), None);
+    // Kernel threads and root's own processes.
+    let is_root = std::fs::metadata("/proc/self").unwrap().uid() == 0;
+    if !is_root {
+        assert!(scan().unknown_for(&path).is_some());
+    }
     let _open = std::fs::File::create(path.join("file")).unwrap();
     assert!(scan().used_by(&path).is_some());
+}
+
+/// Nothing can be said about any directory while a process cannot be read.
+#[test]
+fn a_process_that_cannot_be_read_makes_every_directory_unknown() {
+    for unreadable in ["fd", "mountinfo", "cwd"] {
+        let proc = Proc::new(HOST_MOUNTS);
+        let process = proc.process("41", HOST_MOUNTS);
+        assert_eq!(proc.unknown(), None);
+        let path = process.join(unreadable);
+        match unreadable {
+            // Not a directory, not a file, not a link: errors other than
+            // "gone", whoever runs the test.
+            "fd" => {
+                std::fs::remove_dir(&path).unwrap();
+                std::fs::write(&path, "").unwrap();
+            }
+            "mountinfo" => {
+                std::fs::remove_file(&path).unwrap();
+                std::fs::create_dir(&path).unwrap();
+            }
+            // A link that is none reads as EINVAL, like a zombie's.
+            _ => {
+                std::fs::write(&path, "").unwrap();
+                assert_eq!(proc.unknown(), None);
+                continue;
+            }
+        }
+        let why = proc.unknown().expect(unreadable);
+        assert!(why.contains("process 41"), "{why}");
+    }
+}
+
+#[test]
+fn processes_hidden_from_this_user_make_every_directory_unknown() {
+    let proc = Proc::new(HOST_MOUNTS);
+    std::fs::remove_dir_all(proc.0.path().join("1")).unwrap();
+    assert!(proc.unknown().unwrap().contains("does not show"));
+}
+
+/// A namespace is known once the mounts of one of its processes were read.
+#[test]
+fn an_unreadable_process_does_not_hide_the_mounts_of_its_namespace() {
+    let proc = Proc::new(HOST_MOUNTS);
+    let mounts = "90 80 0:33 /temps-deployments/deployment-12-1700000000 /x rw - tmpfs x rw\n";
+    for pid in ["41", "42"] {
+        let namespace = proc.process(pid, mounts).join("ns/mnt");
+        if pid == "42" {
+            std::fs::remove_file(&namespace).unwrap();
+            std::fs::hard_link(proc.0.path().join("41/ns/mnt"), &namespace).unwrap();
+        }
+    }
+    let first = std::fs::read_dir(proc.0.path())
+        .unwrap()
+        .flatten()
+        .find(|entry| ["41", "42"].iter().any(|pid| entry.file_name() == *pid))
+        .unwrap();
+    std::fs::remove_file(first.path().join("mountinfo")).unwrap();
+    assert!(proc.used_by().is_some());
 }

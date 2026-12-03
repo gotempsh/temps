@@ -82,10 +82,20 @@ pub(super) fn inspect_bounded(
         changed: None,
         unexpected: None,
     };
-    let mut open: Vec<(PathBuf, ReadDir)> = Vec::new();
+    let mut open: Vec<Open> = Vec::new();
     visit(root, expected, &mut contents)?;
-    open.push((root.to_path_buf(), read_dir(root)?));
-    while let Some((directory, entries)) = open.last_mut() {
+    open.push(Open {
+        path: root.to_path_buf(),
+        entries: read_dir(root)?,
+        late: false,
+    });
+    while let Some(Open {
+        path: directory,
+        entries,
+        late,
+    }) = open.last_mut()
+    {
+        let in_late = *late;
         let Some(entry) = entries.next() else {
             open.pop();
             continue;
@@ -102,7 +112,10 @@ pub(super) fn inspect_bounded(
                 contents.unexpected.get_or_insert_with(|| path.clone());
             }
         }
-        let is_dir = visit(&path, expected, &mut contents)?;
+        let visited = visit(&path, expected, &mut contents)?;
+        if in_late && !visited.is_dir {
+            contents.changed.get_or_insert_with(|| path.clone());
+        }
         if contents.fingerprint.entries > max_entries {
             return Err(KeptReason::Unproven(format!(
                 "it holds more than {max_entries} entries, too many to check"
@@ -111,25 +124,48 @@ pub(super) fn inspect_bounded(
         if contents.fingerprint.entries.is_multiple_of(PAUSE_EVERY) {
             std::thread::sleep(PAUSE);
         }
-        if is_dir {
+        if visited.is_dir {
             if open.len() >= MAX_DEPTH {
                 return Err(KeptReason::Unproven(format!(
                     "it is nested more than {MAX_DEPTH} directories deep"
                 )));
             }
             let entries = read_dir(&path)?;
-            open.push((path, entries));
+            // Adding a generated file changed the directory it is in.
+            let generated_into = expected
+                .generated
+                .iter()
+                .any(|file| file.parent() == Some(path.as_path()));
+            open.push(Open {
+                late: in_late || (visited.late && !generated_into),
+                path,
+                entries,
+            });
         }
     }
     Ok(contents)
 }
 
-/// Record one entry; whether it is a directory.
+struct Open {
+    path: PathBuf,
+    entries: ReadDir,
+    /// It, or a directory it is in, changed after the deadline. Files moved in
+    /// with a directory keep their own times, so nothing in it is accounted
+    /// for. An empty one holds nothing.
+    late: bool,
+}
+
+struct Visited {
+    is_dir: bool,
+    late: bool,
+}
+
+/// Record one entry.
 fn visit(
     path: &Path,
     expected: &Expectation<'_>,
     contents: &mut Contents,
-) -> Result<bool, KeptReason> {
+) -> Result<Visited, KeptReason> {
     let metadata = std::fs::symlink_metadata(path).map_err(|error| unreadable(path, &error))?;
     if metadata.dev() != expected.device {
         return Err(KeptReason::NotOurs(format!(
@@ -152,13 +188,12 @@ fn visit(
     if metadata.uid() != expected.owner {
         contents.other_owner.get_or_insert_with(|| path.into());
     }
+    let late = expected.deadline.is_some_and(|deadline| changed > deadline);
     if kind.is_dir() {
-        // A directory changes whenever an entry is added or removed, and
-        // holds nothing by itself: its entries are what counts.
         if is_data_directory(path) {
             contents.data.get_or_insert_with(|| path.into());
         }
-        return Ok(true);
+        return Ok(Visited { is_dir: true, late });
     }
     let usual = kind.is_symlink() || (kind.is_file() && metadata.nlink() == 1);
     if !usual {
@@ -167,11 +202,13 @@ fn visit(
     if is_data_file(path) {
         contents.data.get_or_insert_with(|| path.into());
     }
-    let late = expected.deadline.is_some_and(|deadline| changed > deadline);
     if late && !expected.generated.iter().any(|allowed| allowed == path) {
         contents.changed.get_or_insert_with(|| path.into());
     }
-    Ok(false)
+    Ok(Visited {
+        is_dir: false,
+        late,
+    })
 }
 
 fn read_dir(path: &Path) -> Result<ReadDir, KeptReason> {

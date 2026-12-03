@@ -170,8 +170,17 @@ impl HostUse {
         if located.paths.is_empty() {
             return;
         }
-        let Ok(processes) = std::fs::read_dir(proc_root) else {
-            return;
+        let mut blind: Option<String> = None;
+        // Hidden from this user (`hidepid`) when it is not there.
+        if !proc_root.join("1").exists() {
+            blind = Some("/proc does not show the processes of other users".to_string());
+        }
+        let processes = match std::fs::read_dir(proc_root) {
+            Ok(processes) => processes,
+            Err(error) => {
+                self.blind_to(located, &format!("cannot read /proc: {error}"));
+                return;
+            }
         };
         let this_process = std::fs::read_link(proc_root.join("self")).ok();
         let mut namespaces = HashSet::new();
@@ -184,23 +193,30 @@ impl HostUse {
             let is_this = this_process.as_deref() == Some(Path::new(&name));
             let pid = name.to_string_lossy();
             for link in ["cwd", "root"] {
-                self.note_link(&process.join(link), &pid, false, located);
+                if let Err(error) = self.note_link(&process.join(link), &pid, false, located) {
+                    blind.get_or_insert_with(|| cannot_read(&pid, link, &error));
+                }
             }
-            // Processes of other users can be read by root only. Their
-            // containers are covered by the Docker inventory.
-            for entry in std::fs::read_dir(process.join("fd"))
-                .into_iter()
-                .flatten()
-                .flatten()
-            {
-                self.note_link(&entry.path(), &pid, is_this, located);
+            match std::fs::read_dir(process.join("fd")) {
+                Ok(entries) => {
+                    for entry in entries.flatten() {
+                        if let Err(error) = self.note_link(&entry.path(), &pid, is_this, located) {
+                            blind.get_or_insert_with(|| cannot_read(&pid, "fd", &error));
+                        }
+                    }
+                }
+                Err(error) if is_gone(&error) => {}
+                Err(error) => {
+                    blind.get_or_insert_with(|| cannot_read(&pid, "fd", &error));
+                }
             }
-            let namespace = std::fs::metadata(process.join("ns/mnt")).map(|link| link.ino());
-            if namespace.is_ok_and(|namespace| !namespaces.insert(namespace)) {
+            let namespace = std::fs::metadata(process.join("ns/mnt"))
+                .ok()
+                .map(|link| link.ino());
+            if namespace.is_some_and(|namespace| namespaces.contains(&namespace)) {
                 continue;
             }
-            // A process may end at any time; what is gone uses nothing.
-            let _ = read_mounts(&process.join("mountinfo"), |mount| {
+            let read = read_mounts(&process.join("mountinfo"), |mount| {
                 let Some(directory) = located
                     .by_device
                     .get(&mount.device)
@@ -215,26 +231,55 @@ impl HostUse {
                     )
                 });
             });
+            match read {
+                // Only what was read speaks for the other processes in it.
+                Ok(()) => namespaces.extend(namespace),
+                Err(error) if is_gone(&error) => {}
+                Err(error) => {
+                    blind.get_or_insert_with(|| cannot_read(&pid, "mountinfo", &error));
+                }
+            }
+        }
+        if let Some(why) = blind {
+            self.blind_to(located, &why);
+        }
+    }
+
+    /// Any of the directories may be in use by what could not be read.
+    fn blind_to(&mut self, located: &Located, why: &str) {
+        for directory in &located.paths {
+            self.unknown
+                .entry(directory.clone())
+                .or_insert_with(|| why.to_string());
         }
     }
 
     /// The sweep holds the lock of a directory it is about to remove, which
     /// nobody else can then, so its own (`own_lock_is_fine`) is no use of it.
-    fn note_link(&mut self, link: &Path, pid: &str, own_lock_is_fine: bool, located: &Located) {
-        let Ok(target) = std::fs::read_link(link) else {
-            return;
+    fn note_link(
+        &mut self,
+        link: &Path,
+        pid: &str,
+        own_lock_is_fine: bool,
+        located: &Located,
+    ) -> std::io::Result<()> {
+        let target = match std::fs::read_link(link) {
+            Ok(target) => target,
+            Err(error) if is_gone(&error) => return Ok(()),
+            Err(error) => return Err(error),
         };
         if let Some(directory) = target
             .ancestors()
             .find(|path| located.paths.contains(*path))
         {
             if own_lock_is_fine && target == directory.join(LOCK_FILE_NAME) {
-                return;
+                return Ok(());
             }
             self.used
                 .entry(directory.to_path_buf())
                 .or_insert_with(|| format!("process {pid} uses '{}'", target.display()));
         }
+        Ok(())
     }
 
     fn all_unknown(&mut self, directories: &[PathBuf], why: &str) {
@@ -251,6 +296,22 @@ impl HostUse {
     pub(super) fn unknown_for(&self, directory: &Path) -> Option<&str> {
         self.unknown.get(directory).map(String::as_str)
     }
+}
+
+/// The process ended, which makes it a user of nothing. One that nobody waited
+/// for yet has no mounts (`EINVAL`).
+fn is_gone(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::NotFound
+        || [libc::ESRCH, libc::EINVAL]
+            .into_iter()
+            .any(|code| error.raw_os_error() == Some(code))
+}
+
+fn cannot_read(pid: &str, what: &str, error: &std::io::Error) -> String {
+    format!(
+        "cannot tell what process {pid} uses (its {what}: {error}); only root can read the \
+         processes of other users"
+    )
 }
 
 #[cfg(test)]

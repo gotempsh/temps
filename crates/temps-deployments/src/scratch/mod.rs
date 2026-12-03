@@ -249,6 +249,11 @@ fn lock_new_dir(path: &Path, deployment_id: i32) -> std::io::Result<File> {
         .mode(0o600)
         .open(path.join(LOCK_FILE_NAME))?;
     if let Err(error) = lock.try_lock() {
+        if matches!(error, TryLockError::WouldBlock) {
+            return Err(std::io::Error::other(
+                "another process holds the lock of a directory that was only just created",
+            ));
+        }
         // A filesystem without `flock` (some network mounts). The sweep
         // cannot take the lock either, so it leaves the directory alone.
         tracing::warn!(
@@ -410,6 +415,9 @@ pub(crate) fn remove_tree(path: &Path) -> std::io::Result<()> {
 /// lock file goes last: without it, a directory that could only be removed
 /// in part would no longer be recognised as an abandoned one.
 fn remove_once(path: &Path) -> std::io::Result<()> {
+    if !std::fs::symlink_metadata(path)?.is_dir() {
+        return Err(std::io::ErrorKind::NotADirectory.into());
+    }
     let mut failed = None;
     for entry in std::fs::read_dir(path)? {
         let entry = entry?;

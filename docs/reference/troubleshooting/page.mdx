@@ -271,7 +271,7 @@ You can also run `docker system df` to see what is using space, and remove unuse
 
 Each deployment works in its own directory under `<data_dir>/deployment-scratch/`: the repository checkout or the uploaded source, the build context sent to Docker, and images on their way to another node. Temps removes it when the deployment ends. A directory that a killed or restarted server left behind is removed at the next start and every hour after that, unless something still uses it or a Compose stack may have written data to it. The server log says what was removed and how large it was.
 
-When debugging a build, `TEMPS_DEPLOYMENT_KEEP_TEMP_FILES` keeps these directories after each deployment. Unset it afterwards and restart Temps: with it set, nothing in there is ever cleaned up, and once it is unset the kept directories are removed like any other leftover.
+When debugging a build, `TEMPS_DEPLOYMENT_KEEP_TEMP_FILES` keeps the checkout or extracted source of each deployment; build contexts and image transfers are still removed. Unset it afterwards and restart Temps: with it set, leftovers are never cleaned up, and once it is unset the kept directories are handled like any other leftover.
 
 ### `/tmp` fills up, or memory use is high with nothing running {{ anchor: true, id: 'tmp' }}
 
@@ -282,7 +282,7 @@ findmnt /tmp                        # FSTYPE tmpfs: /tmp is in memory
 sudo du -sh /tmp/temps-deployments/* /tmp/uploaded-source-* 2>/dev/null
 ```
 
-Upgrade Temps. New deployments no longer use `/tmp`, and Temps removes what it can prove to be leftovers there. **Nothing in `/tmp` is removed in the first 24 hours after the first start of the new version.** In that time the server log names each directory it is going to remove, with its size.
+Upgrade Temps. New deployments no longer use `/tmp`, and Temps removes what it can prove to be leftovers there. **Nothing in `/tmp` is removed in the first 24 hours after the first start of the new version.** In that time the server log names the directories that qualify for removal, with their size. One that changed recently is not named and can qualify later, so follow the steps below instead of waiting for the log.
 
 #### Rescue data before you upgrade {{ anchor: true, id: 'rescue-tmp' }}
 
@@ -306,8 +306,9 @@ Do this if you deploy Docker Compose stacks with relative volumes, such as `./da
 3. Stop the stack, so that its files are complete, and copy the directory to disk, with its owners:
 
    ```bash
+   checkout=/tmp/temps-deployments/deployment-12-1700000000   # the one to rescue
    sudo mkdir -p /var/backups/temps-rescue
-   sudo cp -a /tmp/temps-deployments/deployment-<id>-<time>/repository/data /var/backups/temps-rescue/
+   sudo cp -a "$checkout/repository/data" /var/backups/temps-rescue/
    ```
 
 To make Temps remove nothing at all, start it with `TEMPS_DEPLOYMENT_KEEP_TEMP_FILES=1` until you are done.
@@ -317,18 +318,19 @@ To make Temps remove nothing at all, start it with `TEMPS_DEPLOYMENT_KEEP_TEMP_F
 Only a directory for which all of this holds:
 
 - It has exactly the name Temps gives one and belongs to the user Temps runs as.
-- No container, running or stopped, mounts anything in it, no process uses it, and nothing is mounted below it.
+- No container, running or stopped, mounts anything in it, no process uses it, and nothing is mounted below it. Only root can see what the processes of other users use, so a Temps that runs as another user removes nothing from `/tmp`.
 - The database says that one deployment of this installation used it and that the deployment has ended. If that was a Compose stack, its environment serves another deployment now.
-- No file in it changed after the deployment ended. For a Compose stack: after its source was fetched, except for the Compose files Temps writes itself.
+- No file in it changed or was moved in after the deployment ended. For a Compose stack: after its source was fetched, except for the Compose files Temps writes itself.
 - It holds no database files, sockets, devices, hard links, files of other users or entries Temps did not create.
 - Nothing in it changed for 24 hours.
 
 #### Directories Temps keeps {{ anchor: true, id: 'tmp-kept' }}
 
-Everything else is kept, and the server log says so once, with the path, the size and the reason. The current list is in a file in the data directory. It is absent when there is nothing to list:
+Everything else is kept, and the server log says so once, with the path, the size and the reason. What it kept when it last looked (`updated_at`) is in a file in the data directory, including directories that are still in use. It is absent when there is nothing to list:
 
 ```bash
-sudo cat <data_dir>/deployment-scratch/kept-directories.json
+data_dir=~/.temps   # or your TEMPS_DATA_DIR
+sudo cat "$data_dir/deployment-scratch/kept-directories.json"
 ```
 
 | Reason | What to do |
@@ -337,16 +339,26 @@ sudo cat <data_dir>/deployment-scratch/kept-directories.json
 | `in use: ...` | Stop the process it names. |
 | `may hold data: ...` | Look at the file it names. Copy the data you need, then remove the directory. |
 | `not proven disposable: no deployment of this installation ...` | Its project was deleted, or another installation uses the same `/tmp`. Remove it if you recognise it. |
+| `not proven disposable: cannot tell what process ...` | Temps does not run as root. Check as below, then remove it. |
 | `not proven disposable: ...`, `not only Temps' own: ...` | The reason says what could not be checked. Look inside, then remove it. |
 | `still needed: ...` | Nothing: it is checked again every hour. |
 | `waiting before it is removed` | Nothing, or copy what you need: it goes after the 24 hours. |
 | `could not be removed: ...` | Remove it as root. |
 
-To remove one yourself, check it with steps 1 and 2 above, then delete that one directory, not all of `/tmp`:
+To remove one yourself, check it with steps 1 and 2 above. Then check that nothing is mounted in it and that no process uses it. A bind mount can be on the same filesystem, where `--one-file-system` does not stop at it. Stop if one of these prints something:
 
 ```bash
-sudo ls -la /tmp/temps-deployments/deployment-<id>-<time>/repository
-sudo rm -r --one-file-system /tmp/temps-deployments/deployment-<id>-<time>
+dir=/tmp/temps-deployments/deployment-12-1700000000   # the one to remove
+findmnt -rno TARGET | grep -F "$dir"
+sudo grep -lF "${dir#/tmp}" /proc/[0-9]*/mountinfo 2>/dev/null
+sudo lsof +D "$dir" 2>/dev/null
+```
+
+Look inside, then delete that one directory, not all of `/tmp`:
+
+```bash
+sudo ls -la "$dir/repository"
+sudo rm -r --one-file-system -- "$dir"
 ```
 
 ---

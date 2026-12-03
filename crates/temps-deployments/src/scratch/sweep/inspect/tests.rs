@@ -111,6 +111,15 @@ fn what_changed_after_the_deadline_is_found_even_with_an_old_modification_time()
     expected.deadline = Some(SystemTime::now() - Duration::from_secs(60));
     let changed = inspect(root.path(), &expected).unwrap().changed;
     assert_eq!(changed, Some(file));
+
+    // By its own times, not by those of the directory it is in.
+    let source = root.path().join("repository/src");
+    expected.deadline = Some(old + Duration::from_secs(60));
+    let directories = [source.clone(), root.path().join("repository")];
+    let generated: Vec<_> = directories.iter().map(|dir| dir.join("x")).collect();
+    expected.generated = &generated;
+    let changed = inspect(root.path(), &expected).unwrap().changed;
+    assert_eq!(changed, Some(source.join("main.go")));
 }
 
 #[test]
@@ -123,7 +132,7 @@ fn only_the_named_generated_files_may_change_after_the_deadline() {
     let mut expected = expectation(root.path());
     expected.deadline = Some(SystemTime::UNIX_EPOCH);
     expected.generated = &allowed;
-    // Nor do directories count: their entries do.
+    // Nor does the directory they are written to.
     assert_eq!(inspect(root.path(), &expected).unwrap().changed, None);
 
     let other = root.path().join("repository/.env");
@@ -235,4 +244,36 @@ fn another_filesystem_or_an_unreadable_directory_is_an_error() {
         ));
     }
     std::fs::set_permissions(&sealed, std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+/// Files that are moved along with their directory keep all their times.
+#[test]
+fn what_is_in_a_directory_that_was_moved_in_counts_as_changed() {
+    let root = tree();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let old = elsewhere.path().join("data/base");
+    std::fs::create_dir_all(&old).unwrap();
+    std::fs::write(old.join("16384"), "rows").unwrap();
+    std::thread::sleep(Duration::from_millis(30));
+    let deadline = SystemTime::now();
+    std::thread::sleep(Duration::from_millis(30));
+    let into = root.path().join("repository/data");
+    std::fs::rename(elsewhere.path().join("data"), &into).unwrap();
+    let mut expected = expectation(root.path());
+    expected.deadline = Some(deadline);
+    let file = into.join("base/16384");
+    assert!(inspect(root.path(), &expected).unwrap().changed.is_some());
+
+    // Also next to the files Temps writes, whose directory changes with them.
+    let generated = [root.path().join("repository/.env.temps")];
+    expected.generated = &generated;
+    assert_eq!(
+        inspect(root.path(), &expected).unwrap().changed,
+        Some(file.clone())
+    );
+
+    // An empty directory, as Docker makes for a mount, holds nothing.
+    std::fs::remove_dir_all(&into).unwrap();
+    std::fs::create_dir_all(&into).unwrap();
+    assert_eq!(inspect(root.path(), &expected).unwrap().changed, None);
 }

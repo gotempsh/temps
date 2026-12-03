@@ -18,8 +18,8 @@
 //!   rename entries of;
 //! - no container of the local Docker daemon, running or stopped, mounts
 //!   anything inside it, and no process has it mounted, open or as its
-//!   working directory; nothing is mounted below it. This and the records
-//!   are read again right before the removal;
+//!   working directory; nothing is mounted below it. This, the records
+//!   and the tree are read again right before the removal;
 //! - every entry in it can be read and is on its filesystem.
 //!
 //! A directory of this layout must also have a lock nobody holds. Unless its
@@ -59,7 +59,7 @@ use host_use::HostUse;
 use inspect::{inspect, Contents, Expectation, Fingerprint};
 use notice::KeptDirectory;
 use records::{Accounted, Unaccounted};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -402,15 +402,18 @@ impl ScratchSweeper {
         }
         let roots = self.roots.clone();
         let candidates = tokio::task::spawn_blocking(move || candidates(&roots)).await?;
-        self.seen
-            .retain(|path, _| candidates.iter().any(|candidate| candidate.path == *path));
+        let found: HashSet<&PathBuf> = candidates.iter().map(|found| &found.path).collect();
+        self.seen.retain(|path, _| found.contains(path));
         if candidates.is_empty() {
             return Ok(SweepReport::default());
         }
 
         let grace = if candidates.iter().any(Candidate::is_legacy) {
             let root = self.scratch_root();
-            let since = tokio::task::spawn_blocking(move || notice::cleanup_since(&root)).await??;
+            let since = tokio::task::spawn_blocking(move || {
+                notice::cleanup_since(&root, SystemTime::now())
+            })
+            .await??;
             !is_older_than(since, self.ages.grace)
         } else {
             false
@@ -502,6 +505,10 @@ impl ScratchSweeper {
         policy.mounts = self.mounts.inventory().await?;
         let proc_root = self.proc_root.clone();
         Ok(tokio::task::spawn_blocking(move || {
+            // Before `/proc`, where whoever is still writing shows up.
+            if let Err(reason) = policy.contents_unchanged(&candidate, &cleared) {
+                return (candidate, Err(reason));
+            }
             policy.host_use = Arc::new(HostUse::scan(
                 &proc_root,
                 std::slice::from_ref(&candidate.path),
@@ -617,9 +624,9 @@ impl ScratchSweeper {
                         path = %path.display(),
                         bytes,
                         grace_hours = self.ages.grace.as_secs() / 3600,
-                        "This directory from an older version of Temps will be checked again and \
-                         removed once the grace period after the upgrade is over; copy anything \
-                         you need out of it before"
+                        "This directory from an older version of Temps will be checked again once \
+                         the grace period after the upgrade is over, and removed if it still \
+                         holds nothing else; copy anything you need out of it before"
                     );
                 } else {
                     tracing::warn!(
@@ -742,6 +749,7 @@ struct Cleared {
     /// Held until the directory is gone.
     lock: LockState,
     accounted: Option<Accounted>,
+    contents: Fingerprint,
 }
 
 impl Cleared {
@@ -806,6 +814,41 @@ impl Policy {
         remove_tree(&candidate.path).map_err(|error| KeptReason::RemoveFailed(error.to_string()))
     }
 
+    /// Whoever wrote to it since [`Self::judge`] may have ended already.
+    fn contents_unchanged(
+        &self,
+        candidate: &Candidate,
+        cleared: &Cleared,
+    ) -> Result<(), KeptReason> {
+        let contents = self.read(candidate, cleared.accounted.as_ref())?;
+        if contents.fingerprint != cleared.contents {
+            return Err(KeptReason::Recent);
+        }
+        // The records may ask for this proof only now.
+        if !cleared.released() || self.needs_content_proof() {
+            holds_nothing_else(&contents)?;
+        }
+        Ok(())
+    }
+
+    fn read(
+        &self,
+        candidate: &Candidate,
+        accounted: Option<&Accounted>,
+    ) -> Result<Contents, KeptReason> {
+        inspect(
+            &candidate.path,
+            &Expectation {
+                device: candidate.device,
+                owner: self.file_owner,
+                deadline: accounted.map(|accounted| accounted.until),
+                generated: accounted.map_or(&[][..], |accounted| accounted.generated.as_slice()),
+                top_level: (candidate.kind == RootKind::LegacyCheckouts)
+                    .then_some(&["repository", "source.tar.gz"][..]),
+            },
+        )
+    }
+
     fn not_in_use(&self, path: &Path) -> Result<(), KeptReason> {
         if self.is_mounted(path) {
             return Err(KeptReason::Mounted);
@@ -860,7 +903,11 @@ impl Policy {
             LockState::Acquired(_) => true,
             LockState::Held => return Err(KeptReason::InUse),
             LockState::Unknown(error) => return Err(KeptReason::Unproven(error.to_string())),
-            LockState::Missing => false,
+            LockState::Missing if candidate.is_legacy() => false,
+            // Whatever made it, this version did not finish doing so.
+            LockState::Missing => {
+                return Err(KeptReason::Unproven("it has no lock file".to_string()))
+            }
         };
         let min_age = if released {
             self.ages.locked
@@ -873,24 +920,13 @@ impl Policy {
         }
         self.use_can_be_told(path, released)?;
         let accounted = self.account_for(candidate, created_at, released)?;
-        let contents = inspect(
-            path,
-            &Expectation {
-                device: candidate.device,
-                owner: self.file_owner,
-                deadline: accounted.as_ref().map(|accounted| accounted.until),
-                generated: accounted
-                    .as_ref()
-                    .map_or(&[][..], |accounted| accounted.generated.as_slice()),
-                top_level: (candidate.kind == RootKind::LegacyCheckouts)
-                    .then_some(&["repository", "source.tar.gz"][..]),
-            },
-        )
-        .map_err(|reason| match reason {
-            // Abandoned for sure, only not removable.
-            KeptReason::Unproven(error) if released => KeptReason::RemoveFailed(error),
-            other => other,
-        })?;
+        let contents = self
+            .read(candidate, accounted.as_ref())
+            .map_err(|reason| match reason {
+                // Abandoned for sure, only not removable.
+                KeptReason::Unproven(error) if released => KeptReason::RemoveFailed(error),
+                other => other,
+            })?;
         *fingerprint = Some(contents.fingerprint);
         if !released && !is_older_than(contents.fingerprint.last_change, min_age) {
             return Err(KeptReason::Recent);
@@ -910,7 +946,11 @@ impl Policy {
                 return Err(KeptReason::Recent);
             }
         }
-        Ok(Cleared { lock, accounted })
+        Ok(Cleared {
+            lock,
+            accounted,
+            contents: contents.fingerprint,
+        })
     }
 
     /// What may be in the directory by the records of its deployment. Nothing

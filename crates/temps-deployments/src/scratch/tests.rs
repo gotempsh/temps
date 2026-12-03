@@ -299,3 +299,15 @@ fn directory_names_are_matched_exactly() {
         assert!(DirName::parse(name).is_none(), "{name:?}");
     }
 }
+
+#[test]
+fn a_link_in_place_of_the_directory_is_not_followed() {
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("keep"), "x").unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let link = data.path().join("deployment-1-1700000000-0123456789ab");
+    std::os::unix::fs::symlink(outside.path(), &link).unwrap();
+    let error = remove_tree(&link).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::NotADirectory);
+    assert!(outside.path().join("keep").exists());
+}
