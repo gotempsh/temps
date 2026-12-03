@@ -955,3 +955,159 @@ async fn leaves_directories_of_another_user_alone() {
         assert!(path.exists());
     }
 }
+
+/// Docker, the records and `/proc` as they are when a sweep starts, and as
+/// they are once it is about to remove something.
+struct Changing {
+    calls: std::sync::atomic::AtomicUsize,
+    first: Vec<PathBuf>,
+    then: Vec<PathBuf>,
+    /// Runs when the list is asked for again.
+    meanwhile: Box<dyn Fn() + Send + Sync>,
+}
+
+#[async_trait]
+impl ContainerMounts for Changing {
+    async fn inventory(&self) -> Result<MountInventory, SweepError> {
+        let sources = match self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+            0 => &self.first,
+            _ => {
+                (self.meanwhile)();
+                &self.then
+            }
+        };
+        Ok(MountInventory::Known(sources.clone()))
+    }
+}
+
+/// Records that change after they were read `stable` times.
+struct ChangingRecords {
+    calls: std::sync::atomic::AtomicUsize,
+    stable: usize,
+    first: Records,
+    then: Records,
+}
+
+impl ChangingRecords {
+    fn now(&self) -> &Records {
+        match self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+            call if call < self.stable => &self.first,
+            _ => &self.then,
+        }
+    }
+}
+
+#[async_trait]
+impl DeploymentRecords for ChangingRecords {
+    async fn by_id(&self, ids: &[i32]) -> Result<Vec<DeploymentRecord>, SweepError> {
+        self.now().by_id(ids).await
+    }
+
+    async fn by_uploaded_source(
+        &self,
+        paths: &[PathBuf],
+    ) -> Result<HashMap<PathBuf, i32>, SweepError> {
+        self.first.by_uploaded_source(paths).await
+    }
+}
+
+/// Seen once and cleared, then about to be removed by the next sweep.
+async fn ready_to_remove(host: &Host) -> (PathBuf, ScratchSweeper) {
+    let path = legacy_dir(&host.legacy(), OLD_NAME);
+    let mut sweeper = host.sweeper(mounting(&[]));
+    let report = sweeper.sweep().await.unwrap();
+    assert_eq!(kept(&report, &path), KeptReason::Recent);
+    (path, sweeper)
+}
+
+#[tokio::test]
+#[serial_test::serial(deployment_temp_dir_env_var)]
+async fn a_container_that_starts_during_a_sweep_keeps_its_directory() {
+    let host = Host::new();
+    let (path, mut sweeper) = ready_to_remove(&host).await;
+    sweeper.mounts = Arc::new(Changing {
+        calls: Default::default(),
+        first: Vec::new(),
+        then: vec![path.join("repository")],
+        meanwhile: Box::new(|| {}),
+    });
+    let report = sweeper.sweep().await.unwrap();
+    assert_eq!(kept(&report, &path), KeptReason::Mounted);
+    assert!(path.join("repository/blob").exists());
+}
+
+/// Another engine's container, which asking Docker again does not show.
+#[tokio::test]
+#[serial_test::serial(deployment_temp_dir_env_var)]
+async fn a_process_that_starts_during_a_sweep_keeps_its_directory() {
+    for bind_mounted in [false, true] {
+        let host = Host::new();
+        let proc = tempfile::tempdir().unwrap();
+        std::fs::create_dir(proc.path().join("self")).unwrap();
+        let own = proc.path().join("self/mountinfo");
+        std::fs::write(&own, "25 1 8:1 / / rw - ext4 x rw\n").unwrap();
+        let (path, mut sweeper) = ready_to_remove(&host).await;
+        let fd = proc.path().join("42/fd");
+        let (target, root) = (path.join("repository/blob"), host.sources());
+        sweeper.proc_root = proc.path().to_path_buf();
+        sweeper.mounts = Arc::new(Changing {
+            calls: Default::default(),
+            first: Vec::new(),
+            then: Vec::new(),
+            meanwhile: Box::new(move || {
+                if bind_mounted {
+                    let bind = format!("26 25 8:1 /x {} rw - ext4 x rw\n", root.display());
+                    let mounts = std::fs::read_to_string(&own).unwrap() + &bind;
+                    std::fs::write(&own, mounts).unwrap();
+                } else {
+                    std::fs::create_dir_all(&fd).unwrap();
+                    std::os::unix::fs::symlink(&target, fd.join("3")).unwrap();
+                }
+            }),
+        });
+        let report = sweeper.sweep().await.unwrap();
+        match kept(&report, &path) {
+            KeptReason::Used(_) if !bind_mounted => {}
+            KeptReason::Unproven(_) if bind_mounted => {}
+            other => panic!("{other:?}"),
+        }
+        assert!(path.join("repository/blob").exists());
+    }
+}
+
+/// Deleted, or changed in what it accounts for, while the directory was read.
+#[tokio::test]
+#[serial_test::serial(deployment_temp_dir_env_var)]
+async fn records_that_change_during_a_sweep_keep_the_directory() {
+    let mut running = built(12, Path::new("/set below"));
+    running.ended = false;
+    let mut longer = built(12, Path::new("/set below"));
+    longer.finished_at = Some(Utc::now() + chrono::Duration::hours(3));
+
+    for then in [Vec::new(), vec![running], vec![longer]] {
+        let host = Host::new();
+        let (path, mut sweeper) = ready_to_remove(&host).await;
+        let deleted = then.is_empty();
+        let then = then
+            .into_iter()
+            .map(|mut record| {
+                record.jobs[0].source_dir = Some(path.join("repository"));
+                record
+            })
+            .collect();
+        sweeper.records = Arc::new(ChangingRecords {
+            calls: Default::default(),
+            stable: 1,
+            first: Records(Some(vec![built(12, &path)])),
+            then: Records(Some(then)),
+        });
+        let report = sweeper.sweep().await.unwrap();
+        let reason = kept(&report, &path);
+        assert_eq!(
+            matches!(reason, KeptReason::Unproven(_)),
+            deleted,
+            "{reason}"
+        );
+        assert!(path.join("repository/blob").exists());
+    }
+}

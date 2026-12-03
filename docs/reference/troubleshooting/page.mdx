@@ -286,7 +286,7 @@ Upgrade Temps. New deployments no longer use `/tmp`, and Temps removes what it c
 
 #### Rescue data before you upgrade {{ anchor: true, id: 'rescue-tmp' }}
 
-Do this if you deploy Docker Compose stacks with relative volumes, such as `./data:/var/lib/postgresql/data`. Compose runs in the checkout, so such a volume can be a directory inside it: always in versions before 0.1.0-beta.56, and later when the directory exists in the repository. On a tmpfs, a restart of the server loses it whether you upgrade or not.
+Do this if you deploy Docker Compose stacks with relative volumes, such as `./data:/var/lib/postgresql/data`. Compose runs in the checkout, so such a volume can be a directory inside it: always in versions before 0.1.0-beta.56, and later when the directory exists in the repository. On a tmpfs, a reboot of the host loses it whether you upgrade or not.
 
 1. List what containers use. Keep these directories for as long as the containers exist:
 

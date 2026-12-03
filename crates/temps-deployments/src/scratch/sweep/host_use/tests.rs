@@ -132,6 +132,31 @@ fn without_proc_nothing_is_known_on_linux() {
     );
 }
 
+/// The sweep's own lock is not a use; any other file of this process is, and
+/// so is the lock in any other process.
+#[test]
+fn only_the_lock_this_process_holds_does_not_count() {
+    for (pid, file, counts) in [
+        ("41", LOCK_FILE_NAME, false),
+        ("41", "repository/file", true),
+        ("41", "repository/.temps-scratch.lock", true),
+        ("42", LOCK_FILE_NAME, true),
+    ] {
+        let proc = Proc(tempfile::tempdir().unwrap());
+        proc.process("41", HOST_MOUNTS);
+        symlink("41", proc.0.path().join("self")).unwrap();
+        let process = proc.process(pid, HOST_MOUNTS);
+        symlink(format!("{DIRECTORY}/{file}"), process.join("fd/3")).unwrap();
+        assert_eq!(proc.used_by().is_some(), counts, "{pid} {file}");
+    }
+    // Being in the directory counts for this process too.
+    let proc = Proc(tempfile::tempdir().unwrap());
+    let process = proc.process("41", HOST_MOUNTS);
+    symlink("41", proc.0.path().join("self")).unwrap();
+    symlink(format!("{DIRECTORY}/{LOCK_FILE_NAME}"), process.join("cwd")).unwrap();
+    assert!(proc.used_by().is_some());
+}
+
 /// The real thing: this process holds a file open.
 #[cfg(target_os = "linux")]
 #[test]

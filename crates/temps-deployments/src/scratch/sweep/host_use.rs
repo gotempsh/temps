@@ -5,6 +5,7 @@
 //! Docker daemon cannot: containers of another engine, context or user, plain
 //! processes, and mounts below the directory.
 
+use super::super::LOCK_FILE_NAME;
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -172,6 +173,7 @@ impl HostUse {
         let Ok(processes) = std::fs::read_dir(proc_root) else {
             return;
         };
+        let this_process = std::fs::read_link(proc_root.join("self")).ok();
         let mut namespaces = HashSet::new();
         for process in processes.flatten() {
             let name = process.file_name();
@@ -179,9 +181,10 @@ impl HostUse {
                 continue;
             }
             let process = process.path();
+            let is_this = this_process.as_deref() == Some(Path::new(&name));
             let pid = name.to_string_lossy();
             for link in ["cwd", "root"] {
-                self.note_link(&process.join(link), &pid, located);
+                self.note_link(&process.join(link), &pid, false, located);
             }
             // Processes of other users can be read by root only. Their
             // containers are covered by the Docker inventory.
@@ -190,7 +193,7 @@ impl HostUse {
                 .flatten()
                 .flatten()
             {
-                self.note_link(&entry.path(), &pid, located);
+                self.note_link(&entry.path(), &pid, is_this, located);
             }
             let namespace = std::fs::metadata(process.join("ns/mnt")).map(|link| link.ino());
             if namespace.is_ok_and(|namespace| !namespaces.insert(namespace)) {
@@ -215,7 +218,9 @@ impl HostUse {
         }
     }
 
-    fn note_link(&mut self, link: &Path, pid: &str, located: &Located) {
+    /// The sweep holds the lock of a directory it is about to remove, which
+    /// nobody else can then, so its own (`own_lock_is_fine`) is no use of it.
+    fn note_link(&mut self, link: &Path, pid: &str, own_lock_is_fine: bool, located: &Located) {
         let Ok(target) = std::fs::read_link(link) else {
             return;
         };
@@ -223,6 +228,9 @@ impl HostUse {
             .ancestors()
             .find(|path| located.paths.contains(*path))
         {
+            if own_lock_is_fine && target == directory.join(LOCK_FILE_NAME) {
+                return;
+            }
             self.used
                 .entry(directory.to_path_buf())
                 .or_insert_with(|| format!("process {pid} uses '{}'", target.display()));

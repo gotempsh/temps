@@ -18,7 +18,8 @@
 //!   rename entries of;
 //! - no container of the local Docker daemon, running or stopped, mounts
 //!   anything inside it, and no process has it mounted, open or as its
-//!   working directory; nothing is mounted below it;
+//!   working directory; nothing is mounted below it. This and the records
+//!   are read again right before the removal;
 //! - every entry in it can be read and is on its filesystem.
 //!
 //! A directory of this layout must also have a lock nobody holds. Unless its
@@ -422,6 +423,7 @@ impl ScratchSweeper {
         let proc_root = self.proc_root.clone();
         let host_use =
             Arc::new(tokio::task::spawn_blocking(move || HostUse::scan(&proc_root, &paths)).await?);
+        let mounts = self.mounts.inventory().await?;
 
         // One directory at a time: this must not compete with deployments for
         // disk or blocking threads.
@@ -437,11 +439,8 @@ impl ScratchSweeper {
                     continue;
                 }
             }
-            // Asked again for each one: removing the one before may have
-            // taken minutes, in which a container can start.
-            let inventory = self.mounts.inventory().await?;
             let policy = Policy {
-                mounts: inventory,
+                mounts: mounts.clone(),
                 host_use: host_use.clone(),
                 record: records.remove(&candidate.path),
                 ages: self.ages,
@@ -453,14 +452,19 @@ impl ScratchSweeper {
                     .get(&candidate.path)
                     .and_then(|seen| Some((seen.fingerprint?, seen.since.elapsed()))),
             };
-            let (candidate, outcome) = tokio::task::spawn_blocking(move || {
-                let outcome = policy.remove_if_abandoned(&candidate);
-                (candidate, outcome)
+            let (candidate, policy, verdict) = tokio::task::spawn_blocking(move || {
+                let verdict = policy.judge(&candidate);
+                (candidate, policy, verdict)
             })
             .await?;
-            match outcome.result {
+            let fingerprint = verdict.fingerprint;
+            let (candidate, result) = match verdict.result {
+                Ok(cleared) => self.remove(candidate, policy, cleared).await?,
+                Err(reason) => (candidate, Err(reason)),
+            };
+            match result {
                 Ok(()) => {
-                    let bytes = outcome.fingerprint.map_or(0, |print| print.bytes);
+                    let bytes = fingerprint.map_or(0, |print| print.bytes);
                     tracing::info!(
                         path = %candidate.path.display(),
                         bytes,
@@ -474,12 +478,38 @@ impl ScratchSweeper {
                     tokio::time::sleep(REMOVE_PAUSE).await;
                 }
                 Err(reason) => {
-                    self.remember(&candidate, outcome.fingerprint, &reason);
+                    self.remember(&candidate, fingerprint, &reason);
                     report.kept.push((candidate.path, reason));
                 }
             }
         }
         Ok(report)
+    }
+
+    /// Remove a directory that was judged abandoned, if it still is: reading
+    /// it, and removing those before it, may have taken minutes in which a
+    /// container could start or a deployment become the current one.
+    async fn remove(
+        &self,
+        candidate: Candidate,
+        mut policy: Policy,
+        cleared: Cleared,
+    ) -> Result<(Candidate, Result<(), KeptReason>), SweepError> {
+        policy.record = self
+            .records_of(std::slice::from_ref(&candidate))
+            .await?
+            .remove(&candidate.path);
+        policy.mounts = self.mounts.inventory().await?;
+        let proc_root = self.proc_root.clone();
+        Ok(tokio::task::spawn_blocking(move || {
+            policy.host_use = Arc::new(HostUse::scan(
+                &proc_root,
+                std::slice::from_ref(&candidate.path),
+            ));
+            let result = policy.remove_if_unchanged(&candidate, cleared);
+            (candidate, result)
+        })
+        .await?)
     }
 
     async fn records_of(
@@ -702,9 +732,22 @@ fn effective_uid() -> u32 {
 
 /// What was decided about a directory, and what was found in it if it was
 /// read.
-struct Outcome {
-    result: Result<(), KeptReason>,
+struct Verdict {
+    result: Result<Cleared, KeptReason>,
     fingerprint: Option<Fingerprint>,
+}
+
+/// A directory that may be removed, and what that rests on.
+struct Cleared {
+    /// Held until the directory is gone.
+    lock: LockState,
+    accounted: Option<Accounted>,
+}
+
+impl Cleared {
+    fn released(&self) -> bool {
+        matches!(self.lock, LockState::Acquired(_))
+    }
 }
 
 struct Policy {
@@ -720,9 +763,9 @@ struct Policy {
 }
 
 impl Policy {
-    fn remove_if_abandoned(&self, candidate: &Candidate) -> Outcome {
+    fn judge(&self, candidate: &Candidate) -> Verdict {
         let mut fingerprint = None;
-        let result = self.check_and_remove(candidate, &mut fingerprint);
+        let result = self.check(candidate, &mut fingerprint);
         // Its size is what makes a kept directory worth looking at.
         if let (Err(reason), None) = (&result, &fingerprint) {
             if reason.needs_operator() || *reason == KeptReason::Grace {
@@ -740,17 +783,62 @@ impl Policy {
                 .map(|contents| contents.fingerprint);
             }
         }
-        Outcome {
+        Verdict {
             result,
             fingerprint,
         }
     }
 
-    fn check_and_remove(
+    /// Last look at what can have changed since [`Self::judge`], then removal.
+    fn remove_if_unchanged(
+        &self,
+        candidate: &Candidate,
+        cleared: Cleared,
+    ) -> Result<(), KeptReason> {
+        let released = cleared.released();
+        self.not_in_use(&candidate.path)?;
+        self.use_can_be_told(&candidate.path, released)?;
+        let created_at = candidate.created_at_unix.map(unix_time);
+        // The contents were checked against the earlier records.
+        if self.account_for(candidate, created_at, released)? != cleared.accounted {
+            return Err(KeptReason::Recent);
+        }
+        remove_tree(&candidate.path).map_err(|error| KeptReason::RemoveFailed(error.to_string()))
+    }
+
+    fn not_in_use(&self, path: &Path) -> Result<(), KeptReason> {
+        if self.is_mounted(path) {
+            return Err(KeptReason::Mounted);
+        }
+        match self.host_use.used_by(path) {
+            Some(why) => Err(KeptReason::Used(why.to_string())),
+            None => Ok(()),
+        }
+    }
+
+    /// A released lock tells that the directory is not in use; without one,
+    /// Docker and `/proc` must be able to.
+    fn use_can_be_told(&self, path: &Path, released: bool) -> Result<(), KeptReason> {
+        if released {
+            return Ok(());
+        }
+        if matches!(self.mounts, MountInventory::NoDaemon) {
+            return Err(KeptReason::Unproven(
+                "this process has no Docker daemon to ask whether a container mounts it"
+                    .to_string(),
+            ));
+        }
+        match self.host_use.unknown_for(path) {
+            Some(why) => Err(KeptReason::Unproven(why.to_string())),
+            None => Ok(()),
+        }
+    }
+
+    fn check(
         &self,
         candidate: &Candidate,
         fingerprint: &mut Option<Fingerprint>,
-    ) -> Result<(), KeptReason> {
+    ) -> Result<Cleared, KeptReason> {
         let path = &candidate.path;
         let metadata = std::fs::symlink_metadata(path)
             .map_err(|error| KeptReason::Unproven(error.to_string()))?;
@@ -762,10 +850,7 @@ impl Policy {
                 "it belongs to another user or is another filesystem".to_string(),
             ));
         }
-        if self.is_mounted(path) {
-            return Err(KeptReason::Mounted);
-        }
-        // Held until the directory is gone.
+        self.not_in_use(path)?;
         let lock = if candidate.is_legacy() {
             LockState::Missing
         } else {
@@ -777,9 +862,6 @@ impl Policy {
             LockState::Unknown(error) => return Err(KeptReason::Unproven(error.to_string())),
             LockState::Missing => false,
         };
-        if let Some(why) = self.host_use.used_by(path) {
-            return Err(KeptReason::Used(why.to_string()));
-        }
         let min_age = if released {
             self.ages.locked
         } else {
@@ -789,17 +871,7 @@ impl Policy {
         if created_at.is_some_and(|created| !is_older_than(created, min_age)) {
             return Err(KeptReason::Recent);
         }
-        if !released {
-            if matches!(self.mounts, MountInventory::NoDaemon) {
-                return Err(KeptReason::Unproven(
-                    "this process has no Docker daemon to ask whether a container mounts it"
-                        .to_string(),
-                ));
-            }
-            if let Some(why) = self.host_use.unknown_for(path) {
-                return Err(KeptReason::Unproven(why.to_string()));
-            }
-        }
+        self.use_can_be_told(path, released)?;
         let accounted = self.account_for(candidate, created_at, released)?;
         let contents = inspect(
             path,
@@ -838,7 +910,7 @@ impl Policy {
                 return Err(KeptReason::Recent);
             }
         }
-        remove_tree(path).map_err(|error| KeptReason::RemoveFailed(error.to_string()))
+        Ok(Cleared { lock, accounted })
     }
 
     /// What may be in the directory by the records of its deployment. Nothing
