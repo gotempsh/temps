@@ -12083,3 +12083,129 @@ async fn test_runtime_health_statuses_default_and_reverse() -> anyhow::Result<()
     }
     Ok(())
 }
+
+/// Only the 200 the console stored without a field for it becomes unset; every
+/// code somebody could have chosen stays.
+#[tokio::test]
+async fn test_unset_console_health_status_keeps_every_chosen_code() -> anyhow::Result<()> {
+    const MIGRATION: &str = "m20261203_000003_unset_console_health_status";
+    let Some((_container, db)) = runtime_health_status_database().await? else {
+        return Ok(());
+    };
+    Migrator::down(&db, Some(steps_back_to(MIGRATION))).await?;
+    // health, and the code it has afterwards
+    let cases: [(&str, Option<i64>); 12] = [
+        (
+            r#"{"path":"/","status":200,"interval":30,"timeout":5,"retries":3}"#,
+            None,
+        ),
+        (
+            r#"{"type":"http","path":"/ready","status":200,"interval":30,"timeout":5,"retries":3}"#,
+            None,
+        ),
+        (
+            r#"{"type":"process","path":"/","status":200,"interval":30,"timeout":5,"retries":3}"#,
+            None,
+        ),
+        (
+            r#"{"type":"tcp","path":"/","status":200,"interval":10,"timeout":9,"retries":3}"#,
+            None,
+        ),
+        (
+            r#"{"type":"exec","command":["check"],"path":"/","status":200,"interval":10,"timeout":9,"retries":3}"#,
+            None,
+        ),
+        (
+            r#"{"path":"/","status":204,"interval":30,"timeout":5,"retries":3}"#,
+            Some(204),
+        ),
+        (
+            r#"{"path":"/","status":404,"interval":30,"timeout":5,"retries":3}"#,
+            Some(404),
+        ),
+        (
+            r#"{"path":"/","status":200,"interval":30,"timeout":5,"retries":5}"#,
+            Some(200),
+        ),
+        (
+            r#"{"path":"/","status":200,"interval":15,"timeout":5,"retries":3}"#,
+            Some(200),
+        ),
+        (
+            r#"{"type":"http","path":"/","status":200,"interval":30,"timeout":10,"retries":3}"#,
+            Some(200),
+        ),
+        (r#"{"status":200}"#, Some(200)),
+        (r#"{"path":"/ready"}"#, None),
+    ];
+    for (index, (health, _)) in cases.iter().enumerate() {
+        let id = index + 1;
+        db.execute_unprepared(&format!(
+            "INSERT INTO projects (id, name, slug, repo_name, repo_owner, directory, main_branch, preset, deployment_config, created_at, updated_at) \
+             VALUES ({id}, 'Sample {id}', 'sample-{id}', 'sample', 'example', '/', 'main', 'static', \
+                     '{{\"replicas\": 2, \"health\": {health}}}', now(), now())"
+        ))
+        .await?;
+    }
+    db.execute_unprepared(
+        "INSERT INTO projects (id, name, slug, repo_name, repo_owner, directory, main_branch, preset, created_at, updated_at) \
+         VALUES (50, 'No config', 'no-config', 'sample', 'example', '/', 'main', 'static', now(), now()); \
+         INSERT INTO environments (id, project_id, name, slug, subdomain, host, upstreams, deployment_config, created_at, updated_at) \
+         VALUES (2, 1, 'Production', 'production', 'sample', '', '[]', \
+                 '{\"health\": {\"path\":\"/\",\"status\":200,\"interval\":30,\"timeout\":5,\"retries\":3}}', now(), now())",
+    )
+    .await?;
+
+    let check = |stage: &'static str| {
+        let db = &db;
+        let cases = &cases;
+        async move {
+            for (index, (health, expected)) in cases.iter().enumerate() {
+                let row = db
+                    .query_one(sea_orm::Statement::from_string(
+                        sea_orm::DatabaseBackend::Postgres,
+                        format!(
+                            "SELECT deployment_config::jsonb AS config FROM projects WHERE id = {}",
+                            index + 1
+                        ),
+                    ))
+                    .await?
+                    .expect("the project");
+                let config: sea_orm::JsonValue = row.try_get("", "config")?;
+                assert_eq!(
+                    config["health"].get("status").and_then(|s| s.as_i64()),
+                    *expected,
+                    "{stage}: {health}"
+                );
+                // Nothing else changed.
+                let mut before: sea_orm::JsonValue = health.parse()?;
+                if expected.is_none() {
+                    before.as_object_mut().expect("object").remove("status");
+                }
+                assert_eq!(config["health"], before, "{stage}");
+                assert_eq!(config["replicas"], 2, "{stage}");
+            }
+            let row = db
+                .query_one(sea_orm::Statement::from_string(
+                    sea_orm::DatabaseBackend::Postgres,
+                    "SELECT (deployment_config::jsonb->'health'->>'status') AS status FROM environments WHERE id = 2",
+                ))
+                .await?
+                .expect("the environment");
+            assert_eq!(
+                row.try_get::<Option<String>>("", "status")?.as_deref(),
+                Some("200"),
+                "{stage}: the console never wrote an environment's"
+            );
+            anyhow::Ok(())
+        }
+    };
+    Migrator::up(&db, None).await?;
+    check("up").await?;
+    // Down has nothing to restore: the previous binary reads unset as 200.
+    Migrator::down(&db, Some(steps_back_to(MIGRATION))).await?;
+    check("down").await?;
+    Migrator::up(&db, None).await?;
+    check("up again").await?;
+    Ok(())
+}
