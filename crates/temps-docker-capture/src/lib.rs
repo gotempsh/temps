@@ -279,6 +279,11 @@ fn default_answer(method: &Method, path: &str) -> (StatusCode, Value) {
         ("GET", "/containers/json") | ("GET", "/networks") | ("GET", "/images/json") => {
             (StatusCode::OK, json!([]))
         }
+        // Present on every daemon that does not disable it.
+        ("GET", "/networks/bridge") => (
+            StatusCode::OK,
+            json!({ "Name": "bridge", "Driver": "bridge", "Scope": "local" }),
+        ),
         ("GET", "/volumes") => (StatusCode::OK, json!({ "Volumes": [], "Warnings": [] })),
         ("POST", "/networks/create") => (
             StatusCode::CREATED,
