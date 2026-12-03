@@ -71,6 +71,7 @@ describe('nodes approve-labels', () => {
       'region: eu -> us',
       '- zone=a',
     ])
+    expect(labelChangeLines({ gpu: true }, { gpu: 'true' })).toEqual(['gpu: true -> "true"'])
     expect(labelChangeLines(null, ['x'])).toEqual([])
   })
 

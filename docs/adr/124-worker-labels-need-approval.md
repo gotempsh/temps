@@ -30,7 +30,8 @@ heartbeat that reports other labels stores them in `nodes.reported_labels`,
 which nothing schedules by, and is audited once as `NODE_LABELS_REQUESTED`.
 Reporting the node's own labels again withdraws the request. Labels an
 operator could not read (more than 64, a key or value over the limits of ADR-091
-D2, control or invisible characters) are logged and not kept.
+D2, a value that is not a string, control or invisible characters) are logged and
+not kept, and the heartbeat's answer says why.
 
 This covers removing a label as well as adding one: leaving a role lets work in.
 
@@ -56,8 +57,9 @@ tokens do not have that problem.
 ### D4. `temps agent labels` keeps working
 
 It edits `agent.json` as before. The heartbeat's answer says whether the labels
-are in use (`labels_pending`), the agent records that in `labels-status.json`,
-and the command says the change waits for an administrator. `list` shows it
+are in use (`labels_pending`, or `labels_refused` with the reason), the agent records
+that in `labels-status.json`, and the command says the change waits for an
+administrator, or why it is refused. `list` shows it
 until the approval, which the next heartbeat brings back. A command on an
 older agent reports the labels as accepted when they are only received; the
 console shows the truth.

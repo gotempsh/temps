@@ -18,6 +18,12 @@ test('a request names what is added, removed and changed, and nothing else', () 
   ])
 })
 
+test('a label that only changes type is shown as a change', () => {
+  expect(labelChanges({ gpu: true }, { gpu: 'true' })).toEqual([
+    { key: 'gpu', from: 'true', to: '"true"' },
+  ])
+})
+
 test('labels that are not an object count as none', () => {
   expect(labelChanges(null, ['x'])).toEqual([])
   expect(labelChanges('x', { toString: 'a' })).toEqual([

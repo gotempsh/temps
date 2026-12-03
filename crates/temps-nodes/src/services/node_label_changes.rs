@@ -90,7 +90,7 @@ pub(crate) enum LabelReport {
     Requested(NodeLabelChanges),
     /// It still asks for the labels waiting for an operator.
     Waiting,
-    /// It reports labels too large to keep, for the reason given.
+    /// It reports labels an operator could not approve, for the reason given.
     Refused(String),
 }
 
@@ -114,18 +114,29 @@ pub(crate) fn label_report(
 }
 
 /// Characters that make text read as something else: an operator approves
-/// what they see.
+/// what they see. Controls, separators, and Unicode's Default_Ignorable_Code_Point,
+/// which renders as nothing.
 fn is_unreadable(c: char) -> bool {
     c.is_control()
         || matches!(
             c,
             '\u{00AD}'
+                | '\u{034F}'
                 | '\u{061C}'
-                | '\u{180E}'
+                | '\u{115F}'..='\u{1160}'
+                | '\u{17B4}'..='\u{17B5}'
+                | '\u{180B}'..='\u{180F}'
                 | '\u{200B}'..='\u{200F}'
                 | '\u{2028}'..='\u{202E}'
                 | '\u{2060}'..='\u{206F}'
+                | '\u{3164}'
+                | '\u{FE00}'..='\u{FE0F}'
                 | '\u{FEFF}'
+                | '\u{FFA0}'
+                | '\u{FFF0}'..='\u{FFFB}'
+                | '\u{1BCA0}'..='\u{1BCA3}'
+                | '\u{1D173}'..='\u{1D17A}'
+                | '\u{E0000}'..='\u{E0FFF}'
         )
 }
 
@@ -142,22 +153,16 @@ fn check_reported(reported: &Value) -> Result<(), String> {
         if key.chars().count() > MAX_KEY_LEN {
             return Err(format!("a key is longer than {MAX_KEY_LEN} characters"));
         }
-        if key.chars().any(is_unreadable)
-            || value
-                .as_str()
-                .is_some_and(|text| text.chars().any(is_unreadable))
-        {
-            return Err("a key or value has a control or invisible character".to_string());
-        }
-        let ok = match value {
-            Value::String(text) => text.chars().count() <= MAX_VALUE_LEN,
-            Value::Bool(_) | Value::Number(_) => true,
-            Value::Null | Value::Array(_) | Value::Object(_) => false,
+        // Strings only, as `temps agent labels` writes them: a number would
+        // not come back from a browser as it was sent.
+        let Value::String(text) = value else {
+            return Err("a value is not a string".to_string());
         };
-        if !ok {
-            return Err(format!(
-                "a value is not a string of at most {MAX_VALUE_LEN} characters, a number or a boolean"
-            ));
+        if text.chars().count() > MAX_VALUE_LEN {
+            return Err(format!("a value is longer than {MAX_VALUE_LEN} characters"));
+        }
+        if key.chars().chain(text.chars()).any(is_unreadable) {
+            return Err("a key or value has a control or invisible character".to_string());
         }
     }
     Ok(())
@@ -175,6 +180,10 @@ mod tests {
             json!({ "region": "eu\u{1b}[2K" }),
             json!({ "region": "\u{202e}ue" }),
             json!({ "tier\u{200b}": "a" }),
+            json!({ "region": "eu\u{34f}" }),
+            json!({ "tier\u{34f}": "a" }),
+            json!({ "region": "eu\u{3164}" }),
+            json!({ "region": "eu\u{e0041}" }),
         ] {
             assert!(
                 matches!(
@@ -299,7 +308,7 @@ mod tests {
             label_report(&labels, Some(&wanted), &wanted),
             LabelReport::Waiting
         );
-        let other = json!({ "region": "us", "gpu": true });
+        let other = json!({ "region": "us", "gpu": "true" });
         assert_eq!(
             label_report(&labels, Some(&wanted), &other),
             LabelReport::Requested(node_label_changes(&labels, &other))
@@ -307,7 +316,7 @@ mod tests {
     }
 
     #[test]
-    fn labels_too_large_to_show_an_operator_are_refused() {
+    fn labels_an_operator_could_not_approve_are_refused() {
         let many: serde_json::Map<String, Value> = (0..=MAX_LABELS)
             .map(|i| (format!("k{i}"), json!("v")))
             .collect();
@@ -319,6 +328,10 @@ mod tests {
             json!({ "k": "v".repeat(MAX_VALUE_LEN + 1) }),
             json!({ "k": ["v"] }),
             json!({ "k": null }),
+            json!({ "k": true }),
+            // A browser reads these back as 1 and 9007199254740992.
+            json!({ "k": 1.0 }),
+            json!({ "k": 9_007_199_254_740_993_u64 }),
         ] {
             assert!(
                 matches!(

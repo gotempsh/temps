@@ -128,6 +128,16 @@ pub struct LabelsStatus {
     /// operator approves them (ADR-124).
     #[serde(default)]
     pub awaiting_approval: bool,
+    /// Why the control plane does not keep `labels` for approval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused: Option<String>,
+}
+
+/// What the control plane said about the labels of a heartbeat.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct LabelsAnswer {
+    pub awaiting_approval: bool,
+    pub refused: Option<String>,
 }
 
 /// The node and control plane the running agent reports as. `agent.json`
@@ -342,7 +352,7 @@ pub fn read_status_file(data_dir: &Path) -> Option<(LabelsStatus, std::fs::Metad
 pub(crate) struct AcceptedLabels {
     settings: LabelsSettings,
     enrollment: Enrollment,
-    recorded: Option<(serde_json::Value, bool)>,
+    recorded: Option<(serde_json::Value, LabelsAnswer)>,
     /// The revision the last heartbeat attempt carried, accepted or not.
     sending: Option<u64>,
 }
@@ -372,14 +382,13 @@ impl AcceptedLabels {
     }
 
     /// After a heartbeat carrying `labels` succeeded: write the record if
-    /// these labels, waiting for approval or not, have not been recorded by
-    /// this process yet. A failed write is logged and retried after the next
+    /// these labels and the answer have not been recorded by this process yet. A failed write is logged and retried after the next
     /// heartbeat.
-    pub(crate) async fn accepted(&mut self, labels: &serde_json::Value, awaiting_approval: bool) {
+    pub(crate) async fn accepted(&mut self, labels: &serde_json::Value, answer: LabelsAnswer) {
         let Some(dir) = self.settings.data_dir.clone() else {
             return;
         };
-        let record = (labels.clone(), awaiting_approval);
+        let record = (labels.clone(), answer.clone());
         if self.recorded.as_ref() == Some(&record) {
             return;
         }
@@ -390,11 +399,12 @@ impl AcceptedLabels {
             labels: labels.clone(),
             origin: self.settings.origin,
             accepted_at: Utc::now(),
-            awaiting_approval,
+            awaiting_approval: answer.awaiting_approval,
+            refused: answer.refused,
         };
         match tokio::task::spawn_blocking(move || record_accepted(&dir, &status)).await {
             Ok(Ok(())) => {
-                debug!(node_id, labels = %labels, awaiting_approval, "recorded the labels the control plane received");
+                debug!(node_id, labels = %labels, answer = ?record.1, "recorded the labels the control plane received");
                 self.recorded = Some(record);
             }
             Ok(Err(error)) => warn!(
@@ -566,13 +576,13 @@ mod tests {
             revision,
         };
         accepted.sending(&at(0));
-        accepted.accepted(&a, false).await;
+        accepted.accepted(&a, LabelsAnswer::default()).await;
         let first = read_status(dir.path()).unwrap().accepted_at;
         // agent.json is written (B, then back to A, or B never accepted
         // because the control plane is down) and A is accepted again.
         accepted.sending(&at(2));
         tokio::time::sleep(Duration::from_millis(5)).await;
-        accepted.accepted(&a, false).await;
+        accepted.accepted(&a, LabelsAnswer::default()).await;
         let second = read_status(dir.path()).unwrap();
         assert_eq!(second.labels, a);
         assert_eq!(second.control_plane_url.as_deref(), Some(PLANE));
@@ -590,7 +600,7 @@ mod tests {
         // The same revision beat after beat: no rewrite.
         accepted.sending(&at(2));
         std::fs::remove_file(dir.path().join(STATUS_FILE)).unwrap();
-        accepted.accepted(&a, false).await;
+        accepted.accepted(&a, LabelsAnswer::default()).await;
         assert!(read_status(dir.path()).is_none());
     }
 
@@ -649,6 +659,7 @@ mod tests {
             origin: LabelsOrigin::AgentJson,
             accepted_at: Utc::now(),
             awaiting_approval: false,
+            refused: None,
         };
         record_accepted(dir.path(), &status).unwrap();
         let size = std::fs::metadata(dir.path().join(STATUS_FILE))
@@ -673,7 +684,7 @@ mod tests {
             },
         );
         accepted
-            .accepted(&serde_json::json!({"gpu":"true"}), false)
+            .accepted(&serde_json::json!({"gpu":"true"}), LabelsAnswer::default())
             .await;
         let first = read_status(dir.path()).unwrap();
         assert_eq!(first.node_id, 7);
@@ -691,10 +702,12 @@ mod tests {
         // The same labels again: no rewrite.
         std::fs::remove_file(dir.path().join(STATUS_FILE)).unwrap();
         accepted
-            .accepted(&serde_json::json!({"gpu":"true"}), false)
+            .accepted(&serde_json::json!({"gpu":"true"}), LabelsAnswer::default())
             .await;
         assert!(read_status(dir.path()).is_none());
-        accepted.accepted(&serde_json::json!({}), false).await;
+        accepted
+            .accepted(&serde_json::json!({}), LabelsAnswer::default())
+            .await;
         assert_eq!(
             read_status(dir.path()).unwrap().labels,
             serde_json::json!({})
@@ -718,11 +731,25 @@ mod tests {
             },
         );
         let labels = serde_json::json!({"gpu":"true"});
-        accepted.accepted(&labels, true).await;
+        let waiting = LabelsAnswer {
+            awaiting_approval: true,
+            refused: None,
+        };
+        accepted.accepted(&labels, waiting).await;
         assert!(read_status(dir.path()).unwrap().awaiting_approval);
-        accepted.accepted(&labels, false).await;
+        accepted.accepted(&labels, LabelsAnswer::default()).await;
         let status = read_status(dir.path()).unwrap();
         assert!(!status.awaiting_approval);
         assert_eq!(status.labels, labels);
+
+        // A refusal is neither: nobody can approve it.
+        let refused = LabelsAnswer {
+            awaiting_approval: false,
+            refused: Some("a value is not a string".to_string()),
+        };
+        accepted.accepted(&labels, refused).await;
+        let status = read_status(dir.path()).unwrap();
+        assert!(!status.awaiting_approval);
+        assert_eq!(status.refused.as_deref(), Some("a value is not a string"));
     }
 }

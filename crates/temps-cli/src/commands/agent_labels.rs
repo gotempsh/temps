@@ -279,12 +279,17 @@ fn list(target: &Target) -> anyhow::Result<()> {
                 .accepted_at
                 .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
             status.labels,
-            if status.awaiting_approval {
-                format!("\n{}.", awaiting_approval(&worker))
-            } else {
-                String::new()
+            match &status.refused {
+                Some(reason) => format!("\n{}", refused(reason)),
+                None if status.awaiting_approval => format!("\n{}.", awaiting_approval(&worker)),
+                None => String::new(),
             }
         ),
+        Some(LabelsStatus {
+            labels,
+            refused: Some(reason),
+            ..
+        }) if labels == saved => println!("{}", refused(&reason)),
         Some(status) if status.labels == saved && status.awaiting_approval => println!(
             "{} (reported at {}).",
             awaiting_approval(&worker),
@@ -437,6 +442,9 @@ enum Confirmation {
     /// The control plane received exactly these labels and keeps the node's
     /// own until an operator approves them (ADR-124).
     AwaitingApproval,
+    /// The control plane received exactly these labels and does not keep them
+    /// for approval, for this reason.
+    Refused(String),
     /// A newer agent reported, but its labels are pinned by an override.
     Overridden(serde_json::Value),
     /// Nothing yet.
@@ -451,12 +459,11 @@ fn confirmation(
     match status {
         Some(status) if status.accepted_at >= since => match status.origin {
             LabelsOrigin::Override => Confirmation::Overridden(status.labels.clone()),
-            LabelsOrigin::AgentJson if status.labels == *wanted && status.awaiting_approval => {
-                Confirmation::AwaitingApproval
-            }
-            LabelsOrigin::AgentJson if status.labels == *wanted => {
-                Confirmation::Accepted(status.accepted_at)
-            }
+            LabelsOrigin::AgentJson if status.labels == *wanted => match &status.refused {
+                Some(reason) => Confirmation::Refused(reason.clone()),
+                None if status.awaiting_approval => Confirmation::AwaitingApproval,
+                None => Confirmation::Accepted(status.accepted_at),
+            },
             LabelsOrigin::AgentJson => Confirmation::Pending,
         },
         _ => Confirmation::Pending,
@@ -569,6 +576,7 @@ fn settled(worker: &Worker, found: Confirmation) -> anyhow::Result<Option<()>> {
             println!("{}.", awaiting_approval(worker));
             Ok(Some(()))
         }
+        Confirmation::Refused(reason) => anyhow::bail!("{}", refused(&reason)),
         Confirmation::Overridden(labels) => anyhow::bail!(
             "agent.json was saved, but the running agent was started with --labels or \
              {LABELS_ENV}, which override it, and still reports {labels}. Restart it without \
@@ -576,6 +584,14 @@ fn settled(worker: &Worker, found: Confirmation) -> anyhow::Result<Option<()>> {
         ),
         Confirmation::Pending => Ok(None),
     }
+}
+
+/// A change the control plane does not keep, so nobody can approve it.
+fn refused(reason: &str) -> String {
+    format!(
+        "The control plane refuses these labels: {reason}. The node keeps the labels it had; \
+         change them with `temps agent labels`."
+    )
 }
 
 /// What a change the control plane has received is waiting for.
@@ -1425,6 +1441,7 @@ mod tests {
             origin,
             accepted_at: Utc::now() - ChronoDuration::seconds(age_secs),
             awaiting_approval: false,
+            refused: None,
         }
     }
 
@@ -1456,6 +1473,15 @@ mod tests {
         assert_eq!(
             confirmation(Some(&waiting), &wanted, since),
             Confirmation::AwaitingApproval
+        );
+        let not_kept = LabelsStatus {
+            awaiting_approval: false,
+            refused: Some("too many".to_string()),
+            ..waiting
+        };
+        assert_eq!(
+            confirmation(Some(&not_kept), &wanted, since),
+            Confirmation::Refused("too many".to_string())
         );
     }
 

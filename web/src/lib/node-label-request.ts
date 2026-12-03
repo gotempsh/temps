@@ -14,7 +14,7 @@ function labelMap(labels: unknown): Record<string, unknown> {
     : {}
 }
 
-function shown(value: unknown): string {
+function text(value: unknown): string {
   return typeof value === 'string' ? value : JSON.stringify(value)
 }
 
@@ -34,10 +34,23 @@ export function labelChanges(
     Object.prototype.hasOwnProperty.call(map, key)
   return [...new Set([...Object.keys(before), ...Object.keys(after)])]
     .sort()
-    .map((key) => ({
-      key,
-      from: has(before, key) ? shown(before[key]) : null,
-      to: has(after, key) ? shown(after[key]) : null,
-    }))
-    .filter((change) => change.from !== change.to)
+    .filter(
+      (key) =>
+        has(before, key) !== has(after, key) ||
+        JSON.stringify(before[key]) !== JSON.stringify(after[key])
+    )
+    .map((key) => {
+      // `true` and `"true"` are different labels: shown as JSON when their
+      // text alone would look the same.
+      const same =
+        has(before, key) &&
+        has(after, key) &&
+        text(before[key]) === text(after[key])
+      const shown = same ? JSON.stringify : text
+      return {
+        key,
+        from: has(before, key) ? shown(before[key]) : null,
+        to: has(after, key) ? shown(after[key]) : null,
+      }
+    })
 }

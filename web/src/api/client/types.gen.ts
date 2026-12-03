@@ -20124,6 +20124,11 @@ export type HeartbeatResponse = {
      * servers, which apply what a heartbeat reports.
      */
     labels_pending: boolean;
+    /**
+     * Why the labels in this heartbeat are not kept for approval. Absent when
+     * they are.
+     */
+    labels_refused?: string | null;
     message: string;
     status: string;
 };

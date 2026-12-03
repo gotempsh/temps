@@ -758,6 +758,8 @@ pub struct HeartbeatChanges {
     /// The labels the node reports are not the ones it has: an operator has to
     /// approve them first.
     pub labels_pending: bool,
+    /// Why the labels the node reports are not kept for approval.
+    pub labels_refused: Option<String>,
 }
 
 /// A node whose label request was approved, and what that changed.
@@ -2085,6 +2087,7 @@ impl NodeService {
         }
         let mut label_request = None;
         let mut labels_pending = false;
+        let mut labels_refused = None;
         if request.labels.is_none() && ready_cidr.is_none() {
             write_heartbeat(self.db.as_ref(), node_id, active, recovering).await?;
         } else {
@@ -2112,14 +2115,14 @@ impl NodeService {
                             tracing::warn!(
                                 node_id,
                                 node_name = %stored.name,
-                                reason,
+                                %reason,
                                 "ignoring the labels a node reports"
                             );
-                            labels_pending = true;
+                            labels_refused = Some(reason);
                             None
                         }
                     };
-                labels_pending |= waiting.is_some();
+                labels_pending = waiting.is_some();
                 if stored.reported_labels != waiting {
                     active.reported_labels = Set(waiting);
                 }
@@ -2156,6 +2159,7 @@ impl NodeService {
             architecture: architecture_change,
             label_request,
             labels_pending,
+            labels_refused,
         })
     }
 
@@ -8744,7 +8748,10 @@ mod tests {
         )
         .await;
         assert_eq!(changes.label_request, None);
-        assert!(changes.labels_pending);
+        assert!(!changes.labels_pending);
+        assert!(changes
+            .labels_refused
+            .is_some_and(|reason| reason.contains("longer")));
         assert!(!writes(&statements, "reported_labels"), "{statements:?}");
     }
 
@@ -8807,9 +8814,9 @@ mod tests {
     /// next heartbeat.
     #[tokio::test]
     async fn approved_labels_take_effect_and_a_rejoin_replaces_them() {
-        let test_db = temps_test_utils::TestDatabase::with_migrations()
-            .await
-            .expect("Failed to create test database");
+        let Some(test_db) = migrated_test_db().await else {
+            return;
+        };
         let service = NodeService::new(test_db.connection_arc());
         let registration = |labels: serde_json::Value| RegisterNodeRequest {
             name: "worker-labels".to_string(),

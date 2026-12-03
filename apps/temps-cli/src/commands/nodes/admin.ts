@@ -123,22 +123,24 @@ export function leaseSecsFlag(raw: string): number | null {
   return secs
 }
 
-function labelMap(labels: unknown): Map<string, string> {
-  if (!labels || typeof labels !== 'object' || Array.isArray(labels)) return new Map()
-  return new Map(Object.entries(labels).map(([key, value]) => [key, typeof value === 'string' ? value : JSON.stringify(value)]))
+function labelMap(labels: unknown): Map<string, unknown> {
+  return labels && typeof labels === 'object' && !Array.isArray(labels) ? new Map(Object.entries(labels)) : new Map()
 }
 
 /** What approving `requested` changes, one line per label, sorted by key. */
 export function labelChangeLines(current: unknown, requested: unknown): string[] {
   const before = labelMap(current)
   const after = labelMap(requested)
+  const text = (value: unknown) => (typeof value === 'string' ? value : JSON.stringify(value))
   return [...new Set([...before.keys(), ...after.keys()])].sort().flatMap((key) => {
     const from = before.get(key)
     const to = after.get(key)
-    if (from === to) return []
-    if (from === undefined) return [`+ ${key}=${to}`]
-    if (to === undefined) return [`- ${key}=${from}`]
-    return [`${key}: ${from} -> ${to}`]
+    if (!before.has(key)) return [`+ ${key}=${text(to)}`]
+    if (!after.has(key)) return [`- ${key}=${text(from)}`]
+    if (JSON.stringify(from) === JSON.stringify(to)) return []
+    // `true` and `"true"` are different labels.
+    const shown = text(from) === text(to) ? JSON.stringify : text
+    return [`${key}: ${shown(from)} -> ${shown(to)}`]
   })
 }
 

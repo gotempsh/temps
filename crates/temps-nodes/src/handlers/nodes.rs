@@ -491,6 +491,10 @@ pub struct HeartbeatResponse {
     /// used only once an operator approves them (ADR-124). Absent from older
     /// servers, which apply what a heartbeat reports.
     pub labels_pending: bool,
+    /// Why the labels in this heartbeat are not kept for approval. Absent when
+    /// they are.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub labels_refused: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, ToSchema)]
@@ -2825,6 +2829,7 @@ async fn node_heartbeat(
         message: "Heartbeat received".to_string(),
         instances_accepted,
         labels_pending: changes.labels_pending,
+        labels_refused: changes.labels_refused,
     }))
 }
 

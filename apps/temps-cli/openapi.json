@@ -42407,6 +42407,13 @@
             "description": "Whether the labels in this heartbeat are not the node's own: they are\nused only once an operator approves them (ADR-124). Absent from older\nservers, which apply what a heartbeat reports.",
             "type": "boolean"
           },
+          "labels_refused": {
+            "description": "Why the labels in this heartbeat are not kept for approval. Absent when\nthey are.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "message": {
             "type": "string"
           },

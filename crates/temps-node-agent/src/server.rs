@@ -603,6 +603,9 @@ struct HeartbeatAck {
     /// (ADR-124). Absent from servers that apply what a heartbeat reports.
     #[serde(default)]
     labels_pending: bool,
+    /// Why the labels sent are not kept for approval either.
+    #[serde(default)]
+    labels_refused: Option<String>,
 }
 
 /// What a successful heartbeat's response says, or `None` for one that cannot
@@ -1085,7 +1088,14 @@ fn spawn_heartbeat_loop(
                             beats_since_addresses_sent = 0;
                         }
                         if let Some(ack) = &ack {
-                            accepted_labels.accepted(&labels, ack.labels_pending).await;
+                            if let Some(reason) = &ack.labels_refused {
+                                tracing::warn!(node_id, %reason, "the control plane refuses these labels");
+                            }
+                            let answer = crate::labels::LabelsAnswer {
+                                awaiting_approval: ack.labels_pending,
+                                refused: ack.labels_refused.clone(),
+                            };
+                            accepted_labels.accepted(&labels, answer).await;
                         }
                         tracing::debug!(node_id = node_id, "Heartbeat sent to control plane");
                         break;
@@ -1716,6 +1726,13 @@ pub(crate) mod tests {
         // A server that applies what a heartbeat reports.
         assert_eq!(pending(br#"{"status":"ok"}"#), Some(false));
         assert_eq!(pending(b"<html>bad gateway</html>"), None);
+
+        let refused = |body: &[u8]| heartbeat_ack(body).and_then(|ack| ack.labels_refused);
+        assert_eq!(refused(br#"{"labels_pending":true}"#), None);
+        assert_eq!(
+            refused(br#"{"labels_pending":false,"labels_refused":"too many"}"#).as_deref(),
+            Some("too many")
+        );
     }
 
     #[test]
