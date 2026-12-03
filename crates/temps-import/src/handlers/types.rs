@@ -121,9 +121,10 @@ pub struct ExecuteImportRequest {
     /// Dry run mode (don't create resources)
     pub dry_run: Option<bool>,
     /// Whether to start the application once it is imported. Defaults to
-    /// `true`. With `false` the project, environment, variables, services,
-    /// data copy and domains are created but no container starts, and
-    /// automatic deploys are off until someone turns them on.
+    /// `true`. With `false` everything else in the plan still happens
+    /// (project, environment, variables, services, domains, and the data that
+    /// can be copied), but no container starts, and automatic deploys are off
+    /// until someone turns them on.
     #[serde(default)]
     #[schema(default = true)]
     pub start: Option<bool>,

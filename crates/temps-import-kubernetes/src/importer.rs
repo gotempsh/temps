@@ -14,9 +14,9 @@ use temps_import_types::{
     ImportError, ImportOutcome, ImportPlan, ImportResult, ImportSelector, ImportServiceProvider,
     ImportSource, ImporterCapabilities, ManualAction, ManualActionTiming, NetworkInfo, NetworkMode,
     ProjectSnapshot, ResourceInfo, RestartPolicy, ServiceAction, ServicePlan, ServiceSnapshot,
-    SiblingWorkload, SnapshotServiceType, StepResult, UnsupportedFeature,
-    VolumeMount as SnapshotVolumeMount, VolumeType, WorkloadDescriptor, WorkloadId,
-    WorkloadImporter, WorkloadSnapshot, WorkloadStatus, WorkloadType,
+    SiblingWorkload, SnapshotServiceType, UnsupportedFeature, VolumeMount as SnapshotVolumeMount,
+    VolumeType, WorkloadDescriptor, WorkloadId, WorkloadImporter, WorkloadSnapshot, WorkloadStatus,
+    WorkloadType,
 };
 
 use crate::client::KubeClient;
@@ -1905,54 +1905,6 @@ impl KubernetesImporter {
 // Execution (mirrors the Docker importer's record-only execution)
 // ---------------------------------------------------------------------------
 
-/// Steps the importer does not perform itself, reported in the outcome.
-fn manual_steps(plan: &ImportPlan) -> (Vec<StepResult>, Vec<String>) {
-    let mut step_results: Vec<StepResult> = Vec::new();
-    let mut warnings: Vec<String> = Vec::new();
-    for service_plan in plan
-        .services
-        .iter()
-        .filter(|s| s.action == ServiceAction::Create)
-    {
-        let message = format!(
-            "Managed service creation is not yet automated for Kubernetes imports — create a {} service named '{}' in temps and migrate its data (see the plan's data implications)",
-            service_plan.service_type, service_plan.name
-        );
-        warnings.push(message.clone());
-        step_results.push(StepResult {
-            step_id: format!("create-service-{}", sanitize_slug(&service_plan.name)),
-            step_title: format!("Create managed service '{}'", service_plan.name),
-            success: true,
-            skipped: true,
-            message,
-            created_resources: vec![],
-            duration_seconds: 0.0,
-        });
-    }
-    for domain_plan in plan
-        .domains
-        .iter()
-        .filter(|d| d.action == DomainAction::Import)
-    {
-        let message = format!(
-            "Domain registration is not yet automated for Kubernetes imports — add '{}' to the environment in temps and update its DNS",
-            domain_plan.domain
-        );
-        warnings.push(message.clone());
-        step_results.push(StepResult {
-            step_id: format!("import-domain-{}", sanitize_slug(&domain_plan.domain)),
-            step_title: format!("Import domain '{}'", domain_plan.domain),
-            success: true,
-            skipped: true,
-            message,
-            created_resources: vec![],
-            duration_seconds: 0.0,
-        });
-    }
-
-    (step_results, warnings)
-}
-
 async fn execute_plan(
     _importer: &KubernetesImporter,
     context: ImportContext,
@@ -1972,7 +1924,8 @@ async fn execute_plan(
         context.session_id, context.dry_run
     );
 
-    let (step_results, mut warnings) = manual_steps(&plan);
+    // Services and domains are created, and reported, by the orchestrator.
+    let mut warnings: Vec<String> = Vec::new();
 
     if context.dry_run {
         info!(
@@ -1988,7 +1941,7 @@ async fn execute_plan(
             warnings,
             errors: vec![],
             created_resources: vec![],
-            step_results,
+            step_results: vec![],
             duration_seconds: start_time.elapsed().as_secs_f64(),
         });
     }
@@ -2098,7 +2051,7 @@ async fn execute_plan(
             environment.id,
             warnings,
             created_resources,
-            step_results,
+            vec![],
             start_time.elapsed().as_secs_f64(),
         ));
     }
@@ -2216,7 +2169,7 @@ async fn execute_plan(
         warnings,
         errors: vec![],
         created_resources,
-        step_results,
+        step_results: vec![],
         duration_seconds: duration,
     })
 }
@@ -2647,8 +2600,10 @@ mod tests {
             .any(|r| r.rule_id == "k8s-multi-replica" && !r.passed));
     }
 
+    /// The orchestrator creates the plan's services and domains and reports
+    /// each one; telling the user to create them again would duplicate them.
     #[tokio::test]
-    async fn test_execute_dry_run_reports_manual_steps() {
+    async fn execute_does_not_ask_for_services_and_domains_to_be_created_by_hand() {
         struct StubProvider {
             db: sea_orm::DatabaseConnection,
         }
@@ -2689,13 +2644,15 @@ mod tests {
             metadata: HashMap::new(),
         };
 
-        let outcome = importer.execute(context, plan, &provider).await.unwrap();
+        let outcome = importer
+            .execute(context, plan.clone(), &provider)
+            .await
+            .unwrap();
         assert!(outcome.success);
         assert!(outcome.project_id.is_none());
-        // One manual service step + one manual domain step
-        assert_eq!(outcome.step_results.len(), 2);
-        assert!(outcome.step_results.iter().all(|s| s.skipped));
-        assert_eq!(outcome.warnings.len(), 2);
+        assert!(!plan.services.is_empty() && !plan.domains.is_empty());
+        assert!(outcome.step_results.is_empty());
+        assert!(outcome.warnings.is_empty());
     }
 
     #[test]

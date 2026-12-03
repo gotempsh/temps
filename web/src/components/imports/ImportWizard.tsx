@@ -1199,6 +1199,7 @@ export function ImportWizard({
                   notice={importPlan.plan.start_notice}
                   start={startApplication}
                   onStartChange={setStartApplication}
+                  disabled={executeImportMut.isPending}
                 />
 
                 <Card>
@@ -1404,7 +1405,11 @@ export function ImportWizard({
       <div className="flex justify-between gap-3">
         <div>
           {currentStep !== 'select-source' && currentStep !== 'execute' && (
-            <Button variant="outline" onClick={handleBack}>
+            <Button
+              variant="outline"
+              onClick={handleBack}
+              disabled={executeImportMut.isPending}
+            >
               <ArrowLeft className="h-4 w-4 mr-2" />
               Back
             </Button>

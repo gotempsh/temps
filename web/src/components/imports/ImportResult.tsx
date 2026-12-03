@@ -5,7 +5,12 @@ import { AlertCircle, CheckCircle2, CirclePause } from 'lucide-react'
 import type { ExecuteImportResponse } from '@/api/client/types.gen'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
-import { OUTCOME_TITLES, importOutcome, stepsToRead } from './import-outcome'
+import {
+  OUTCOME_TITLES,
+  STEP_LABELS,
+  importOutcome,
+  stepOutcome,
+} from './import-outcome'
 
 interface ImportResultProps {
   result: ExecuteImportResponse
@@ -15,7 +20,7 @@ interface ImportResultProps {
 /** How an executed import ended, and what to do next. */
 export function ImportResult({ result, onOpenProject }: ImportResultProps) {
   const outcome = importOutcome(result.status)
-  const steps = stepsToRead(result.step_results)
+  const steps = result.step_results
   const projectId = result.project_id
   return (
     <div className="space-y-4" role="status">
@@ -42,7 +47,9 @@ export function ImportResult({ result, onOpenProject }: ImportResultProps) {
         <Card>
           <CardHeader>
             <CardTitle>
-              {outcome === 'not-started' ? 'Next steps' : 'What happened'}
+              {outcome === 'not-started'
+                ? 'What happened and what is next'
+                : 'What happened'}
             </CardTitle>
           </CardHeader>
           <CardContent>
@@ -53,10 +60,16 @@ export function ImportResult({ result, onOpenProject }: ImportResultProps) {
                   className="space-y-1 py-3 first:pt-0 last:pb-0"
                 >
                   <p className="text-sm font-medium">
-                    {step.step_title}
-                    {!step.success && (
-                      <span className="text-destructive"> (failed)</span>
-                    )}
+                    {step.step_title}{' '}
+                    <span
+                      className={
+                        stepOutcome(step) === 'failed'
+                          ? 'text-destructive'
+                          : 'text-muted-foreground'
+                      }
+                    >
+                      ({STEP_LABELS[stepOutcome(step)]})
+                    </span>
                   </p>
                   <p className="break-words text-sm text-muted-foreground">
                     {step.message}

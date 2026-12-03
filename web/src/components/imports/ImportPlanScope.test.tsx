@@ -58,6 +58,15 @@ test('does not offer to import without starting when the server would ignore it'
   expect(view.getByText(/Update it to use this option/)).toBeTruthy()
 })
 
+test('the choice cannot change while the import runs', () => {
+  const onStartChange = mock((_start: boolean) => {})
+  const view = render(
+    <StartChoice notice={NOTICE} start disabled onStartChange={onStartChange} />
+  )
+  fireEvent.click(view.getByRole('checkbox'))
+  expect(onStartChange.mock.calls).toEqual([])
+})
+
 test('lists every workload and domain left out, with what to do', () => {
   const view = render(
     <LeftOut
@@ -76,6 +85,11 @@ test('lists every workload and domain left out, with what to do', () => {
             belongs_to: 'worker',
             reason: "It routes to 'worker', which this import does not create",
           },
+          {
+            domain: 'example.com',
+            reason: 'Only its path(s) /api route to this workload',
+            what_to_do: 'Keep the current path routing',
+          },
         ],
       }}
     />
@@ -83,7 +97,8 @@ test('lists every workload and domain left out, with what to do', () => {
   expect(view.getByText('Not imported (1)')).toBeTruthy()
   expect(view.getByText('worker')).toBeTruthy()
   expect(view.getByText(/Run the import again, pick 'worker'/)).toBeTruthy()
-  expect(view.getByText('Domains left out (1)')).toBeTruthy()
+  expect(view.getByText('Domains left out (2)')).toBeTruthy()
+  expect(view.getByText(/Keep the current path routing\./)).toBeTruthy()
   expect(view.getByText('worker.example.com')).toBeTruthy()
   expect(view.getByText(/It routes to 'worker'/)).toBeTruthy()
 })

@@ -54,7 +54,8 @@ test('an import that was not started is not called completed or failed', () => {
     />
   )
   expect(view.getByText('Imported, not started')).toBeTruthy()
-  expect(view.getByText('Next steps')).toBeTruthy()
+  expect(view.getByText('What happened and what is next')).toBeTruthy()
+  expect(view.getByText('(Skipped)')).toBeTruthy()
   expect(view.getByText(/press Deploy on the project page/)).toBeTruthy()
   expect(view.queryByText('Import completed')).toBeNull()
   expect(view.queryByText('Import failed')).toBeNull()
@@ -79,7 +80,10 @@ test('a failed import is shown as failed with the step that failed', () => {
   )
   expect(view.getByText('Import failed')).toBeTruthy()
   expect(view.getByText('Deployment did not succeed')).toBeTruthy()
-  expect(view.queryByText("Create managed service 'db'")).toBeNull()
+  // What did work is shown too: it exists and has to be kept or removed.
+  expect(view.getByText(/Create managed service 'db'/)).toBeTruthy()
+  expect(view.getByText('(Succeeded)')).toBeTruthy()
+  expect(view.getByText('(Failed)')).toBeTruthy()
 })
 
 test('a running import is completed', () => {

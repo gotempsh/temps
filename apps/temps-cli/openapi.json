@@ -35412,7 +35412,7 @@
         "type": "object"
       },
       "ExcludedDomain": {
-        "description": "A domain found next to the imported workload that is **not** planned for\nits project, because it serves a different workload or because what it\nserves could not be determined.",
+        "description": "A domain found next to the imported workload that is **not** planned for\nits project, because it serves a different workload or because what it\nserves could not be determined. Also lists the paths of a planned domain\nthat another workload serves.",
         "properties": {
           "belongs_to": {
             "description": "The workload it routes to on the source platform, when known",
@@ -35428,6 +35428,13 @@
           "reason": {
             "description": "Why it is not planned for this project",
             "type": "string"
+          },
+          "what_to_do": {
+            "description": "What to do about it, unless it simply moves with the workload it\nbelongs to",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -35532,7 +35539,7 @@
           },
           "start": {
             "default": true,
-            "description": "Whether to start the application once it is imported. Defaults to\n`true`. With `false` the project, environment, variables, services,\ndata copy and domains are created but no container starts, and\nautomatic deploys are off until someone turns them on.",
+            "description": "Whether to start the application once it is imported. Defaults to\n`true`. With `false` everything else in the plan still happens\n(project, environment, variables, services, domains, and the data that\ncan be copied), but no container starts, and automatic deploys are off\nuntil someone turns them on.",
             "type": [
               "boolean",
               "null"
@@ -44106,7 +44113,7 @@
         "description": "Complete import plan describing all operations to onboard a workload.\n\nThe plan is generated from a snapshot and presented to the user for review\nbefore any resources are created. Users can modify individual items\n(skip services, change actions) before approving execution.",
         "properties": {
           "additional_deployments": {
-            "description": "Configuration of the sibling workloads found next to the imported one.\n\nInformational only: executing the plan creates `deployment` and nothing\nfrom this list. [`Self::not_imported`] names each sibling and says how\nto move it. Kept for clients that already read it.",
+            "description": "Configuration of the sibling workloads found next to the imported one.\n\nInformational only: executing the plan deploys `deployment` (unless it\nis executed with `start: false`) and nothing from this list. [`Self::not_imported`] names each sibling and says how\nto move it. Kept for clients that already read it.",
             "items": {
               "$ref": "#/components/schemas/DeploymentConfiguration"
             },
@@ -44125,7 +44132,7 @@
           },
           "deployment": {
             "$ref": "#/components/schemas/DeploymentConfiguration",
-            "description": "Primary deployment configuration"
+            "description": "Primary deployment configuration. Its variables are copied either way;\nit is deployed unless the plan is executed with `start: false`"
           },
           "domains": {
             "description": "Custom domains to migrate",

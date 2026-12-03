@@ -40,6 +40,11 @@ function plan(): Record<string, unknown> {
         belongs_to: 'worker',
         reason: "It routes to 'worker', which this import does not create",
       },
+      {
+        domain: 'example.com',
+        reason: 'Only its path(s) /api route to this workload',
+        what_to_do: 'Keep the current path routing',
+      },
     ],
   }
 }
@@ -168,9 +173,10 @@ describe('migrate run/execute start choice', () => {
     expect(text).toContain('Not Imported (1)')
     expect(text).toContain('worker')
     expect(text).toContain('Run the import again')
-    expect(text).toContain('Domains Left Out (1)')
+    expect(text).toContain('Domains Left Out (2)')
     expect(text).toContain('worker.example.com')
     expect(text).toContain("It routes to 'worker'")
+    expect(text).toContain('Keep the current path routing.')
     expect(text).toContain('--no-start')
   })
 })

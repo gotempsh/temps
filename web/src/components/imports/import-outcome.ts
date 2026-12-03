@@ -35,12 +35,18 @@ export const OUTCOME_TITLES: Record<ImportOutcome, string> = {
   failed: 'Import failed',
 }
 
-/**
- * Steps worth reading once the import ended: what failed, and how to start an
- * application that was not started.
- */
-export function stepsToRead(steps: StepResult[]): StepResult[] {
-  return steps.filter(
-    (step) => !step.success || step.step_id === 'start-application'
-  )
+export type StepOutcome = 'succeeded' | 'skipped' | 'failed'
+
+/** A step that failed is failed even when it also says it was skipped. */
+export function stepOutcome(
+  step: Pick<StepResult, 'success' | 'skipped'>
+): StepOutcome {
+  if (!step.success) return 'failed'
+  return step.skipped ? 'skipped' : 'succeeded'
+}
+
+export const STEP_LABELS: Record<StepOutcome, string> = {
+  succeeded: 'Succeeded',
+  skipped: 'Skipped',
+  failed: 'Failed',
 }

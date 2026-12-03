@@ -70,10 +70,16 @@ impl Harness {
     async fn new() -> Option<Self> {
         let test_db = match TestDatabase::with_migrations().await {
             Ok(test_db) => test_db,
-            Err(e) => {
-                eprintln!("Test database unavailable, skipping: {e}");
+            // Only a missing container runtime is a reason to skip. With a
+            // configured database, or a broken migration, the test must fail.
+            Err(e)
+                if !temps_test_utils::external_database_configured()
+                    && temps_test_utils::is_container_runtime_unavailable(&format!("{e:#}")) =>
+            {
+                eprintln!("Test database unavailable, skipping: {e:#}");
                 return None;
             }
+            Err(e) => panic!("the test database could not be prepared: {e:#}"),
         };
         let db = test_db.db.clone();
         let logs = tempfile::tempdir().unwrap();

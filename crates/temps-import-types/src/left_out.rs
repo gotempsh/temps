@@ -37,7 +37,8 @@ pub struct NotImportedWorkload {
 
 /// A domain found next to the imported workload that is **not** planned for
 /// its project, because it serves a different workload or because what it
-/// serves could not be determined.
+/// serves could not be determined. Also lists the paths of a planned domain
+/// that another workload serves.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct ExcludedDomain {
     /// Full domain name
@@ -47,6 +48,10 @@ pub struct ExcludedDomain {
     pub belongs_to: Option<String>,
     /// Why it is not planned for this project
     pub reason: String,
+    /// What to do about it, unless it simply moves with the workload it
+    /// belongs to
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub what_to_do: Option<String>,
 }
 
 impl ExcludedDomain {
@@ -57,6 +62,7 @@ impl ExcludedDomain {
             domain: domain.into(),
             reason: format!("It routes to '{workload}', which this import does not create"),
             belongs_to: Some(workload),
+            what_to_do: None,
         }
     }
 
@@ -73,7 +79,38 @@ impl ExcludedDomain {
             reason: format!(
                 "Its path '{path}' routes to '{workload}', which this import does not create. A temps domain routes the whole host, so once DNS points at temps that path reaches this project instead"
             ),
+            what_to_do: Some(split_host_advice()),
             belongs_to: Some(workload),
+        }
+    }
+
+    /// A domain planned for this project, one of whose paths routes somewhere
+    /// that could not be determined
+    pub fn partly_undetermined(domain: impl Into<String>, path: &str, why: &str) -> Self {
+        Self {
+            domain: domain.into(),
+            belongs_to: None,
+            reason: format!(
+                "Where its path '{path}' routes could not be determined ({why}). A temps domain routes the whole host, so once DNS points at temps that path reaches this project"
+            ),
+            what_to_do: Some(format!(
+                "Check what serves that path before moving DNS. If it is another application: {}",
+                split_host_advice()
+            )),
+        }
+    }
+
+    /// A domain of which the imported workload serves only some paths, so it
+    /// is not planned
+    pub fn split_by_path(domain: impl Into<String>, own_paths: &[&str]) -> Self {
+        Self {
+            domain: domain.into(),
+            belongs_to: None,
+            reason: format!(
+                "Only its path(s) {} route to this workload, and a temps domain routes the whole host",
+                own_paths.join(", ")
+            ),
+            what_to_do: Some(split_host_advice()),
         }
     }
 
@@ -83,8 +120,16 @@ impl ExcludedDomain {
             domain: domain.into(),
             belongs_to: None,
             reason: why.into(),
+            what_to_do: Some(
+                "It is NOT imported by this plan: add it to the project that serves it".to_string(),
+            ),
         }
     }
+}
+
+/// How to keep every path of a host working when several workloads share it.
+fn split_host_advice() -> String {
+    "Keep the current path routing in front of both applications until you replace it, or give each application its own hostname".to_string()
 }
 
 /// One route the source platform has from a host (and path) to a workload.
@@ -127,9 +172,13 @@ impl DomainRoute {
             .trim()
             .split_once("://")
             .map_or(raw.trim(), |(_, rest)| rest);
-        let (authority, path) = without_scheme
-            .split_once('/')
-            .unwrap_or((without_scheme, ""));
+        // The authority ends at the first path, query or fragment delimiter,
+        // and a query or fragment does not decide where a request goes.
+        let without_query = without_scheme
+            .split(['?', '#'])
+            .next()
+            .unwrap_or(without_scheme);
+        let (authority, path) = without_query.split_once('/').unwrap_or((without_query, ""));
         // Only the host: never carry credentials a URL may embed.
         let authority = authority
             .rsplit_once('@')
@@ -201,33 +250,26 @@ pub fn split_domain_routes(routes: &[DomainRoute]) -> (Vec<String>, Vec<Excluded
 
         if !foreign.is_empty() && !own.iter().any(|route| route.is_root()) {
             let paths: Vec<&str> = own.iter().map(|route| route.path.as_str()).collect();
-            excluded.push(ExcludedDomain::undetermined(
-                host,
-                format!(
-                    "Only its path(s) {} route to this workload, and a temps domain routes the whole host",
-                    paths.join(", ")
-                ),
-            ));
+            excluded.push(ExcludedDomain::split_by_path(host, &paths));
             continue;
         }
 
         planned.push(host.to_string());
         for route in foreign {
-            // The same host and path as the imported workload's own: they
-            // serve it together, so nothing is cut off.
-            if own.iter().any(|mine| mine.path == route.path) {
-                continue;
+            match &route.target {
+                // The same host and path as the imported workload's own: they
+                // serve it together, so nothing is cut off.
+                RouteTarget::Other(_) if own.iter().any(|mine| mine.path == route.path) => {}
+                RouteTarget::Other(workload) => excluded.push(ExcludedDomain::partly_of_workload(
+                    host,
+                    workload.as_str(),
+                    &route.path,
+                )),
+                RouteTarget::Unknown(why) => {
+                    excluded.push(ExcludedDomain::partly_undetermined(host, &route.path, why))
+                }
+                RouteTarget::Picked => {}
             }
-            let workload = match &route.target {
-                RouteTarget::Other(workload) => workload.as_str(),
-                RouteTarget::Unknown(_) => "an unknown workload",
-                RouteTarget::Picked => continue,
-            };
-            excluded.push(ExcludedDomain::partly_of_workload(
-                host,
-                workload,
-                &route.path,
-            ));
         }
     }
     (planned, excluded)
@@ -315,18 +357,15 @@ impl ImportPlan {
         }
     }
 
-    /// Report domains that are not planned for this project. A domain whose
-    /// workload is known moves with it; one that could not be attributed gets
-    /// a manual action, because nothing else will bring it over.
+    /// Report domains that are not planned for this project. One that belongs
+    /// to another workload moves with it; any other gets a manual action,
+    /// because nothing else will take care of it.
     pub fn leave_out_domains(&mut self, domains: impl IntoIterator<Item = ExcludedDomain>) {
         for domain in domains {
-            if domain.belongs_to.is_none() {
+            if let Some(what_to_do) = &domain.what_to_do {
                 self.summary.manual_actions_required.push(ManualAction {
                     timing: ManualActionTiming::AfterMigration,
-                    description: format!(
-                        "Add domain '{}' to the project that serves it: it is NOT imported by this plan",
-                        domain.domain
-                    ),
+                    description: format!("Domain '{}': {what_to_do}", domain.domain),
                     reason: domain.reason.clone(),
                 });
             }
@@ -570,6 +609,18 @@ mod tests {
             parse("https://user:hunter2@app.example.com/x"),
             expected("app.example.com", "/x")
         );
+        assert_eq!(
+            parse("https://shop.example.com?preview=1"),
+            expected("shop.example.com", "/")
+        );
+        assert_eq!(
+            parse("https://shop.example.com:8443#top/x"),
+            expected("shop.example.com", "/")
+        );
+        assert_eq!(
+            parse("shop.example.com/api/?preview=a@b/c"),
+            expected("shop.example.com", "/api")
+        );
         assert_eq!(parse(""), None);
         assert_eq!(parse("https://"), None);
     }
@@ -636,6 +687,38 @@ mod tests {
         assert_eq!(excluded.len(), 1);
         assert!(excluded[0].reason.contains("/api"));
         assert_eq!(excluded[0].belongs_to, None);
+
+        // One project cannot serve both parts: adding the host to one of them
+        // is not the way out.
+        let mut plan = plan(vec![]);
+        plan.leave_out_domains(excluded);
+        let action = &plan.summary.manual_actions_required[0].description;
+        assert!(action.contains("Keep the current path routing"), "{action}");
+        assert!(!action.contains("add it to the project"), "{action}");
+    }
+
+    #[test]
+    fn a_path_that_could_not_be_followed_keeps_its_reason_and_names_no_owner() {
+        let unknown = || RouteTarget::Unknown("Services could not be listed".to_string());
+        for path in ["/api", "/"] {
+            let (planned, excluded) = split_domain_routes(&[
+                route("example.com", "/", RouteTarget::Picked),
+                route("example.com", path, unknown()),
+            ]);
+            assert_eq!(planned, vec!["example.com"], "{path}");
+            assert_eq!(excluded.len(), 1, "{path}");
+            assert_eq!(excluded[0].belongs_to, None);
+            assert!(excluded[0].reason.contains(&format!("'{path}'")));
+            assert!(excluded[0].reason.contains("Services could not be listed"));
+            assert!(excluded[0].reason.contains("routes the whole host"));
+
+            let mut plan = plan(vec![]);
+            plan.leave_out_domains(excluded);
+            let action = &plan.summary.manual_actions_required[0].description;
+            assert!(action.contains("Check what serves that path"), "{action}");
+            // The host itself is planned.
+            assert!(!action.contains("NOT imported"), "{action}");
+        }
     }
 
     #[test]

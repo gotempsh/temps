@@ -17,6 +17,8 @@ interface StartChoiceProps {
   notice: string | null | undefined
   start: boolean
   onStartChange: (start: boolean) => void
+  /** The import is running: what it was asked for can no longer change. */
+  disabled?: boolean
 }
 
 /** Says that the import starts the application, and lets it not do that. */
@@ -24,6 +26,7 @@ export function StartChoice({
   notice,
   start,
   onStartChange,
+  disabled = false,
 }: StartChoiceProps) {
   const checkboxId = useId()
   return (
@@ -38,13 +41,13 @@ export function StartChoice({
         <p>
           {start
             ? notice || START_FALLBACK
-            : 'The project, variables, services, data and domains are created. No container runs, and automatic deploys are off, so a Git push does not start it either.'}
+            : 'Everything else in the plan is created. No container runs, and automatic deploys are off, so a Git push does not start it either.'}
         </p>
         <div className="flex items-center gap-2">
           <Checkbox
             id={checkboxId}
             checked={!start}
-            disabled={start && !notice}
+            disabled={disabled || (start && !notice)}
             onCheckedChange={(checked) => onStartChange(checked !== true)}
           />
           <Label htmlFor={checkboxId}>Import without starting</Label>
@@ -111,6 +114,7 @@ export function LeftOut({
                   </p>
                   <p className="text-sm text-muted-foreground">
                     {domain.reason}.
+                    {domain.what_to_do ? ` ${domain.what_to_do}.` : ''}
                   </p>
                 </li>
               ))}

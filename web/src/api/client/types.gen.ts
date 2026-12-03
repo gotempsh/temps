@@ -16902,7 +16902,8 @@ export type EvictionUnconfirmedContainer = {
 /**
  * A domain found next to the imported workload that is **not** planned for
  * its project, because it serves a different workload or because what it
- * serves could not be determined.
+ * serves could not be determined. Also lists the paths of a planned domain
+ * that another workload serves.
  */
 export type ExcludedDomain = {
     /**
@@ -16917,6 +16918,11 @@ export type ExcludedDomain = {
      * Why it is not planned for this project
      */
     reason: string;
+    /**
+     * What to do about it, unless it simply moves with the workload it
+     * belongs to
+     */
+    what_to_do?: string | null;
 };
 
 export type ExecBody = {
@@ -16967,9 +16973,10 @@ export type ExecuteImportRequest = {
     session_id: string;
     /**
      * Whether to start the application once it is imported. Defaults to
-     * `true`. With `false` the project, environment, variables, services,
-     * data copy and domains are created but no container starts, and
-     * automatic deploys are off until someone turns them on.
+     * `true`. With `false` everything else in the plan still happens
+     * (project, environment, variables, services, domains, and the data that
+     * can be copied), but no container starts, and automatic deploys are off
+     * until someone turns them on.
      */
     start?: boolean | null;
 };
@@ -20974,14 +20981,15 @@ export type ImportPlan = {
     /**
      * Configuration of the sibling workloads found next to the imported one.
      *
-     * Informational only: executing the plan creates `deployment` and nothing
-     * from this list. [`Self::not_imported`] names each sibling and says how
+     * Informational only: executing the plan deploys `deployment` (unless it
+     * is executed with `start: false`) and nothing from this list. [`Self::not_imported`] names each sibling and says how
      * to move it. Kept for clients that already read it.
      */
     additional_deployments?: Array<DeploymentConfiguration>;
     cost_analysis?: CostAnalysis | null;
     /**
-     * Primary deployment configuration
+     * Primary deployment configuration. Its variables are copied either way;
+     * it is deployed unless the plan is executed with `start: false`
      */
     deployment: DeploymentConfiguration;
     /**

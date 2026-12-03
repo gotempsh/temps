@@ -153,8 +153,8 @@ wizard, or pass `--no-start` to the CLI (`start: false` in the API):
 temps migrate run --source coolify --workload <id> --no-start
 ```
 
-The project, its variables, the managed services and their data, and the domains
-are created, but no container runs and automatic deployments are off, so a Git
+The project, its variables, the managed services (with the data Temps can copy)
+and the domains are created, but no container runs and automatic deployments are off, so a Git
 push does not start the app either. The result says it was imported and not
 started, and what to do next. When you are ready, change the variables you need
 to, then deploy the project from its page.
@@ -222,7 +222,8 @@ it and the app it belongs to. The same applies when the owner cannot be
 determined, as with a Kubernetes ingress whose Service matches several
 workloads: add the domain yourself once you know where it goes. A host that
 several apps share by path goes to the app that serves `/`; the other paths are
-listed, because a Temps domain points to one app.
+listed, because a Temps domain points to one app. For such a host, keep the
+current path routing until you replace it, or give each app its own hostname.
 
 Two kinds of address show up, and they are treated differently.
 

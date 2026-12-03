@@ -190,6 +190,7 @@ function displayExcludedDomains(domains: ExcludedDomain[]): void {
   for (const domain of domains) {
     console.log(`  ${colors.bold(domain.domain)}`)
     console.log(`    ${colors.muted(`${domain.reason}.`)}`)
+    if (domain.what_to_do) console.log(`    ${domain.what_to_do}.`)
   }
 }
 

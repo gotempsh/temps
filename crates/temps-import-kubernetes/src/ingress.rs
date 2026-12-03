@@ -71,14 +71,18 @@ pub(crate) fn ingress_routes(
     routes
 }
 
-/// The path prefix of a rule, `/` for the spellings controllers use for "all".
+/// The path prefix of a rule, `/` when it covers the whole host. The wildcard
+/// spellings mean that only where the controller interprets the path; a
+/// `Prefix` path is literal.
 fn route_path(path: Option<&str>, path_type: Option<&str>) -> String {
     let path = path.unwrap_or("/");
     if path_type == Some("Exact") {
         return format!("{path} (exact)");
     }
     match path {
-        "" | "/" | "/*" | "/.*" | "/(.*)" | "/?(.*)" | "/()(.*)" => "/".to_string(),
+        "" | "/" => "/".to_string(),
+        literal if path_type == Some("Prefix") => literal.to_string(),
+        "/*" | "/.*" | "/(.*)" | "/?(.*)" | "/()(.*)" => "/".to_string(),
         other => other.to_string(),
     }
 }
@@ -309,6 +313,25 @@ mod tests {
         );
         assert!(planned.is_empty());
         assert!(excluded[0].reason.contains("/shop"));
+    }
+
+    #[test]
+    fn a_wildcard_covers_the_host_only_where_the_controller_interprets_it() {
+        let wildcard = |path_type: &str| {
+            split(
+                ingress(&[
+                    ("example.com", "/.*", path_type, "shop-svc"),
+                    ("example.com", "/", "Prefix", "admin-svc"),
+                ]),
+                Some(&services()),
+            )
+        };
+        let (planned, excluded) = wildcard("Prefix");
+        assert!(planned.is_empty());
+        assert!(excluded[0].reason.contains("/.*"));
+
+        let (planned, _) = wildcard("ImplementationSpecific");
+        assert_eq!(planned, vec!["example.com"]);
     }
 
     #[test]

@@ -44,7 +44,8 @@ pub struct ImportPlan {
     pub project: ProjectConfiguration,
     /// Environment configuration
     pub environment: EnvironmentConfiguration,
-    /// Primary deployment configuration
+    /// Primary deployment configuration. Its variables are copied either way;
+    /// it is deployed unless the plan is executed with `start: false`
     pub deployment: DeploymentConfiguration,
 
     // -- Extended configuration (for platform migrations) --
@@ -58,8 +59,8 @@ pub struct ImportPlan {
     pub domains: Vec<DomainPlan>,
     /// Configuration of the sibling workloads found next to the imported one.
     ///
-    /// Informational only: executing the plan creates `deployment` and nothing
-    /// from this list. [`Self::not_imported`] names each sibling and says how
+    /// Informational only: executing the plan deploys `deployment` (unless it
+    /// is executed with `start: false`) and nothing from this list. [`Self::not_imported`] names each sibling and says how
     /// to move it. Kept for clients that already read it.
     #[serde(default)]
     pub additional_deployments: Vec<DeploymentConfiguration>,

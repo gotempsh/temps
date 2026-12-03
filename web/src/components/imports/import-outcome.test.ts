@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { expect, test } from 'bun:test'
-import type { ExecuteImportResponse, StepResult } from '@/api/client/types.gen'
-import { canImportAsChosen, importOutcome, stepsToRead } from './import-outcome'
+import type { ExecuteImportResponse } from '@/api/client/types.gen'
+import { canImportAsChosen, importOutcome, stepOutcome } from './import-outcome'
 
 test('only a completed import is a running application', () => {
   expect(importOutcome('completed')).toBe('running')
@@ -17,23 +17,11 @@ test('a status this build does not know is never shown as a success', () => {
   ).toBe('failed')
 })
 
-test('failed steps and how to start the application are kept, the rest is not', () => {
-  const step = (step_id: string, success: boolean): StepResult => ({
-    step_id,
-    step_title: step_id,
-    success,
-    skipped: step_id === 'start-application',
-    message: '',
-    created_resources: [],
-    duration_seconds: 0,
-  })
-  expect(
-    stepsToRead([
-      step('create-service-db', true),
-      step('populate-db', false),
-      step('start-application', true),
-    ]).map((s) => s.step_id)
-  ).toEqual(['populate-db', 'start-application'])
+test('every step has an outcome, and a failure is never shown as skipped', () => {
+  expect(stepOutcome({ success: true, skipped: false })).toBe('succeeded')
+  expect(stepOutcome({ success: true, skipped: true })).toBe('skipped')
+  expect(stepOutcome({ success: false, skipped: false })).toBe('failed')
+  expect(stepOutcome({ success: false, skipped: true })).toBe('failed')
 })
 
 test('not starting is only possible when the server says it understands it', () => {
