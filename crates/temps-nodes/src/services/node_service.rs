@@ -1970,11 +1970,6 @@ impl NodeService {
         if node.failover_at.is_some() {
             active.failover_at = Set(None);
         }
-        // Every heartbeat carries the labels; only a change is written.
-        let label_changes = match request.labels {
-            Some(labels) if labels != node.labels => self.change_labels(node_id, labels).await?,
-            _ => None,
-        };
         // Same rule as registration: absent means "not reported", not "unset".
         let mut architecture_change = None;
         if let Some(architecture) = request.architecture {
@@ -2130,6 +2125,13 @@ impl NodeService {
         if occupied_changed {
             self.remediate_overlay_allocation(node_id).await;
         }
+        // Every heartbeat carries the labels; only a change is written. Last,
+        // so nothing can fail after it: a stored change the caller never heard
+        // of would go unaudited, since a retry finds the labels unchanged.
+        let label_changes = match request.labels {
+            Some(labels) if labels != node.labels => self.change_labels(node_id, labels).await?,
+            _ => None,
+        };
 
         Ok(HeartbeatChanges {
             architecture: architecture_change,
@@ -8560,8 +8562,9 @@ mod tests {
         let mut node = sample_node();
         node.labels = seen;
         let node_id = node.id;
-        let mut mock =
-            MockDatabase::new(DatabaseBackend::Postgres).append_query_results([vec![node.clone()]]);
+        // Read when the heartbeat starts, then returned by its write.
+        let mut mock = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![node.clone()], vec![node.clone()]]);
         if let Some(labels) = locked {
             let mut locked = node.clone();
             locked.labels = labels;
@@ -8572,7 +8575,7 @@ mod tests {
                     rows_affected: 1,
                 }]);
         }
-        let db = Arc::new(mock.append_query_results([vec![node]]).into_connection());
+        let db = Arc::new(mock.into_connection());
         let service = NodeService::new(db.clone());
         let changes = service
             .heartbeat(
@@ -8641,6 +8644,15 @@ mod tests {
         assert!(writes_labels(&statements), "{statements:?}");
         assert!(
             statements.iter().any(|sql| sql.contains("FOR UPDATE")),
+            "{statements:?}"
+        );
+        // Nothing after it can fail and lose the change for the audit log.
+        let last_update = statements
+            .iter()
+            .rfind(|sql| sql.starts_with("UPDATE"))
+            .cloned();
+        assert!(
+            writes_labels(&last_update.into_iter().collect::<Vec<_>>()),
             "{statements:?}"
         );
     }
