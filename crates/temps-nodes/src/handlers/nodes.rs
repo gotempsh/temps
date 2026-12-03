@@ -6974,9 +6974,13 @@ mod tests {
         node.token_hash = sha256_hex("test-token");
         node.labels = stored;
         let db = MockDatabase::new(DatabaseBackend::Postgres)
-            .append_query_results([vec![node.clone()]])
-            .append_query_results([vec![node.clone()]])
-            .append_query_results([vec![node]])
+            // The token check, the heartbeat, and what follows: the locked row
+            // when labels changed, then the write; or only the write.
+            .append_query_results((0..4).map(|_| vec![node.clone()]))
+            .append_exec_results([sea_orm::MockExecResult {
+                last_insert_id: 0,
+                rows_affected: 1,
+            }])
             .into_connection();
         let audit = Arc::new(RecordingAuditLogger::default());
         let app = make_app_with_audit(

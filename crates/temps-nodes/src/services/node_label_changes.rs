@@ -13,9 +13,12 @@ use temps_core::node_labels::{MAX_LABELS, MAX_NAME_LEN, MAX_PREFIX_LEN, MAX_VALU
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct NodeLabelChange {
     pub key: String,
-    /// `None` when the node did not carry the label before.
+    /// Left out when the node did not carry the label before, so it is never
+    /// mistaken for a label whose value is null.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub from: Option<serde_json::Value>,
-    /// `None` when the node no longer carries the label.
+    /// Left out when the node no longer carries the label.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub to: Option<serde_json::Value>,
 }
 
@@ -120,6 +123,21 @@ mod tests {
         let found = node_label_changes(&json!({ "gpu": "true" }), &json!({ "gpu": true }));
         assert_eq!(found.changes[0].from, Some(json!("true")));
         assert_eq!(found.changes[0].to, Some(json!(true)));
+    }
+
+    #[test]
+    fn a_null_label_is_not_recorded_as_an_absent_one() {
+        let recorded = |before, after| {
+            serde_json::to_value(&node_label_changes(&before, &after).changes[0]).unwrap()
+        };
+        assert_eq!(
+            recorded(json!({}), json!({ "gpu": null })),
+            json!({ "key": "gpu", "to": null })
+        );
+        assert_eq!(
+            recorded(json!({ "gpu": null }), json!({})),
+            json!({ "key": "gpu", "from": null })
+        );
     }
 
     #[test]
