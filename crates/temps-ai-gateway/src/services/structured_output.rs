@@ -21,13 +21,16 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use temps_ai::{AiRequest, AiService};
 
-use crate::services::{AiRequestContext, UsageService};
+use crate::error::AiGatewayError;
+use crate::services::budget_reservation::BudgetReservation;
+use crate::services::{AiLimitsService, AiRequestContext, UsageService};
 
 const CACHE_CAPACITY: u64 = 512;
 const DEFAULT_CACHE_TTL_SECONDS: u64 = 60;
 const MAX_CACHE_TTL_SECONDS: u64 = 300;
 const MAX_STREAM_BYTES: usize = 128 * 1024;
 const STREAM_TIMEOUT: Duration = Duration::from_secs(35);
+const MAX_OUTPUT_TOKENS: u32 = 2_048;
 const REFRESH_COOLDOWN: Duration = Duration::from_secs(10);
 const REQUEST_WINDOW: Duration = Duration::from_secs(60);
 const MAX_REQUESTS_PER_WINDOW: usize = 12;
@@ -51,6 +54,8 @@ pub enum StructuredOutputError {
     Timeout { seconds: u64 },
     #[error("structured AI request is rate limited: {reason}")]
     RateLimited { reason: &'static str },
+    #[error(transparent)]
+    Budget(#[from] AiGatewayError),
 }
 
 #[derive(Debug, Clone)]
@@ -165,6 +170,8 @@ struct UsageRecorder {
     output_bytes: usize,
     started: Instant,
     status: i16,
+    /// Budget held for the request, settled once its usage row is written.
+    reservation: Option<BudgetReservation>,
 }
 
 impl Drop for UsageRecorder {
@@ -180,12 +187,13 @@ impl Drop for UsageRecorder {
         let (input_tokens, output_tokens) = (self.input_tokens, estimate_tokens(self.output_bytes));
         let latency_ms = i32::try_from(self.started.elapsed().as_millis()).unwrap_or(i32::MAX);
         let status = self.status;
+        let reservation = self.reservation.take();
         runtime.spawn(async move {
             // `provider` is a route such as `gateway_key:7`; usage rows carry
             // the provider name so totals and filters group with other calls.
             let provider = usage.provider_name_for_route(&provider).await;
             // Cost 0 asks the usage service to price it from the catalog.
-            if let Err(error) = usage
+            match usage
                 .log_usage_with_context(
                     user_id,
                     &provider,
@@ -202,13 +210,18 @@ impl Drop for UsageRecorder {
                 )
                 .await
             {
-                tracing::warn!(
+                Ok(cost) => {
+                    if let Some(reservation) = reservation {
+                        reservation.settle(cost);
+                    }
+                }
+                Err(error) => tracing::warn!(
                     project_id = ?context.project_id,
                     provider,
                     model,
                     %error,
                     "Failed to record structured AI usage"
-                );
+                ),
             }
         });
     }
@@ -250,6 +263,17 @@ impl StructuredOutputService {
     pub async fn stream(
         &self,
         request: StructuredOutputRequest,
+    ) -> Result<StructuredOutputStream, StructuredOutputError> {
+        self.stream_within_budget(request, None).await
+    }
+
+    /// [`Self::stream`], holding what the request will cost against the
+    /// project's budget when `limits` is given. A reply served from the cache
+    /// costs nothing and holds nothing.
+    pub async fn stream_within_budget(
+        &self,
+        request: StructuredOutputRequest,
+        limits: Option<&AiLimitsService>,
     ) -> Result<StructuredOutputStream, StructuredOutputError> {
         validate_request(&request)?;
         let validator = jsonschema::validator_for(&request.schema).map_err(|error| {
@@ -343,6 +367,23 @@ impl StructuredOutputService {
             SYSTEM_PROMPT.len() + request.prompt.len() + request.schema.to_string().len(),
         );
 
+        let reservation = match limits {
+            Some(limits) => {
+                // Usage is priced by provider name, not by route.
+                let provider_name = self.usage.provider_name_for_route(&provider).await;
+                limits
+                    .hold_request(
+                        request.project_id,
+                        &provider_name,
+                        &model,
+                        input_tokens,
+                        i64::from(MAX_OUTPUT_TOKENS),
+                    )
+                    .await?
+            }
+            None => None,
+        };
+
         // Latency counts the wait for the provider to start responding.
         let started = Instant::now();
         let deadline = tokio::time::Instant::now() + STREAM_TIMEOUT;
@@ -357,7 +398,7 @@ impl StructuredOutputService {
                 model: Some(model.clone()),
                 thinking_level: request.thinking_level.clone(),
                 response_schema: Some(request.schema),
-                max_tokens: Some(2_048),
+                max_tokens: Some(MAX_OUTPUT_TOKENS),
                 // New reasoning models across OpenAI, Anthropic, and Gemini
                 // reject non-default sampling controls. Structured output is
                 // constrained by schema and prompt, so omit sampling entirely.
@@ -387,6 +428,7 @@ impl StructuredOutputService {
             output_bytes: 0,
             started,
             status: STATUS_CLIENT_CLOSED,
+            reservation,
         };
 
         let cache = self.cache.clone();
@@ -1154,6 +1196,80 @@ mod tests {
         assert_eq!(estimate_tokens(1), 1);
         assert_eq!(estimate_tokens(4), 1);
         assert_eq!(estimate_tokens(5), 2);
+    }
+
+    /// A budget of `budget` microcents, none of it spent.
+    fn limits_with_budget(budget: i64) -> AiLimitsService {
+        let now = chrono::Utc::now();
+        let db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results([vec![temps_entities::ai_gateway_config::Model {
+                    id: 1,
+                    scope: "instance".to_string(),
+                    allowed_models: None,
+                    max_requests_per_minute: Some(0),
+                    max_cost_per_month_microcents: Some(budget),
+                    created_at: now,
+                    updated_at: now,
+                    provider_type: "gateway".to_string(),
+                    agent_cli_provider_id: None,
+                    interactive_bridge_enabled: false,
+                    summary_provider_id: None,
+                    summary_model: None,
+                    summary_thinking_level: None,
+                }]])
+                .append_query_results([vec![BTreeMap::from([(
+                    "spend".to_string(),
+                    sea_orm::Value::BigInt(Some(0)),
+                )])]])
+                // No catalogue price: the worst case is charged.
+                .append_query_results([
+                    Vec::<temps_entities::ai_provider_models::Model>::new(),
+                    Vec::<temps_entities::ai_provider_models::Model>::new(),
+                ])
+                .into_connection(),
+        );
+        AiLimitsService::new(db.clone(), Arc::new(UsageService::new(db)))
+    }
+
+    /// Two at once on a budget with room for one: the second is refused before
+    /// a provider is called, and only while the first runs.
+    #[tokio::test]
+    async fn a_running_stream_holds_its_projects_budget() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let usage = Arc::new(UsageService::new(Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results([vec![provider_key()], vec![provider_key()]])
+                .into_connection(),
+        )));
+        let service = StructuredOutputService::new(
+            Arc::new(StreamingAi {
+                calls: calls.clone(),
+            }),
+            usage,
+        );
+        let limits = limits_with_budget(1);
+        let mut first = request(false);
+        first.cache_key = None;
+        let mut second = first.clone();
+        second.prompt = "Something else".to_string();
+
+        let running = service
+            .stream_within_budget(first, Some(&limits))
+            .await
+            .expect("the budget has room");
+        let refused = service.stream_within_budget(second, Some(&limits)).await;
+        assert!(
+            matches!(
+                refused.err(),
+                Some(StructuredOutputError::Budget(
+                    AiGatewayError::BudgetHeld { .. }
+                ))
+            ),
+            "the first holds the budget"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        drop(running);
     }
 
     #[tokio::test]

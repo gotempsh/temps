@@ -1825,6 +1825,45 @@ mod tests {
         assert_eq!(read_after_disconnect(false).await, (false, false));
     }
 
+    /// Endpoints that answer with Problem Details tell the caller when to retry
+    /// too.
+    #[test]
+    fn limit_refusals_as_problems_carry_retry_after() {
+        for (error, seconds) in [
+            (
+                AiGatewayError::RateLimited {
+                    project_id: 7,
+                    limit: 1,
+                    retry_after_secs: 12,
+                },
+                12,
+            ),
+            (
+                AiGatewayError::BudgetExceeded {
+                    project_id: 7,
+                    limit_microcents: 1,
+                    used_microcents: 2,
+                    retry_after_secs: 3_600,
+                },
+                3_600,
+            ),
+            (
+                AiGatewayError::BudgetHeld {
+                    project_id: 7,
+                    limit_microcents: 2,
+                    used_microcents: 1,
+                    held_microcents: 1,
+                    retry_after_secs: 5,
+                },
+                5,
+            ),
+        ] {
+            let problem = Problem::from(error);
+            assert_eq!(problem.status_code, StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(problem.retry_after_secs(), Some(seconds));
+        }
+    }
+
     #[test]
     fn a_held_budget_is_a_429_to_retry_soon() {
         let response = error_to_response(AiGatewayError::BudgetHeld {

@@ -354,32 +354,17 @@ impl AiLimitsService {
             }
         };
 
-        let mut reservation = None;
-        if let Some(budget) = limits
+        let mut budget = None;
+        if let Some(limit) = limits
             .max_cost_per_month_microcents
             .filter(|_| !caller_funded)
         {
             match self.month_spend(project_id).await {
-                // The read is in the ledger, so the reservation sees it.
+                // The read is in the ledger. A budget that is already spent or
+                // held refuses here, before the request is priced.
                 Ok(_) => {
-                    let expected = expected_cost.await;
-                    reservation = Some(self.ledger.reserve(project_id, budget, expected).map_err(
-                        |refused| match refused {
-                            Refused::Spent { used } => AiGatewayError::BudgetExceeded {
-                                project_id,
-                                limit_microcents: budget,
-                                used_microcents: used,
-                                retry_after_secs: secs_until_next_month(Utc::now()),
-                            },
-                            Refused::Held { used, held } => AiGatewayError::BudgetHeld {
-                                project_id,
-                                limit_microcents: budget,
-                                used_microcents: used,
-                                held_microcents: held,
-                                retry_after_secs: HELD_RETRY_AFTER_SECS,
-                            },
-                        },
-                    )?);
+                    drop(self.hold(project_id, limit, 0)?);
+                    budget = Some(limit);
                 }
                 Err(spend_error) => warn!(
                     project_id,
@@ -401,7 +386,78 @@ impl AiLimitsService {
                 });
             }
         }
-        Ok(reservation)
+        match budget {
+            Some(budget) => {
+                let expected = expected_cost.await;
+                self.hold(project_id, budget, expected).map(Some)
+            }
+            None => Ok(None),
+        }
+    }
+
+    fn hold(
+        &self,
+        project_id: i32,
+        budget: i64,
+        estimate: i64,
+    ) -> Result<BudgetReservation, AiGatewayError> {
+        self.ledger
+            .reserve(project_id, budget, estimate)
+            .map_err(|refused| match refused {
+                Refused::Spent { used } => AiGatewayError::BudgetExceeded {
+                    project_id,
+                    limit_microcents: budget,
+                    used_microcents: used,
+                    retry_after_secs: secs_until_next_month(Utc::now()),
+                },
+                Refused::Held { used, held } => AiGatewayError::BudgetHeld {
+                    project_id,
+                    limit_microcents: budget,
+                    used_microcents: used,
+                    held_microcents: held,
+                    retry_after_secs: HELD_RETRY_AFTER_SECS,
+                },
+            })
+    }
+
+    /// Hold the cost of an operator-funded request `provider` is about to serve,
+    /// that [`Self::enforce`] already admitted. `None` when no budget applies,
+    /// or when it cannot be checked.
+    pub(crate) async fn hold_request(
+        &self,
+        project_id: i32,
+        provider: &str,
+        model: &str,
+        input_tokens: i64,
+        output_tokens: i64,
+    ) -> Result<Option<BudgetReservation>, AiGatewayError> {
+        let budget = match self.effective_limits(project_id).await {
+            Ok(limits) => limits.max_cost_per_month_microcents,
+            Err(limits_error) => {
+                error!(
+                    project_id,
+                    error = %limits_error,
+                    "Could not load AI gateway limits; holding no budget for the request"
+                );
+                None
+            }
+        };
+        let Some(budget) = budget else {
+            return Ok(None);
+        };
+        if let Err(spend_error) = self.month_spend(project_id).await {
+            warn!(
+                project_id,
+                error = %spend_error,
+                "Could not read AI spend for budget check; allowing the request"
+            );
+            return Ok(None);
+        }
+        let expected = self
+            .usage_service
+            .expected_cost_microcents(provider, model, input_tokens, output_tokens)
+            .await;
+        self.hold(project_id, budget, expected).map(Some)
     }
 
     /// [`Self::enforce`] for a request sent to a model, whose estimated cost is
@@ -1059,6 +1115,75 @@ mod tests {
             AiGatewayError::RateLimited { .. }
         ));
         assert!(service.ledger.reserve(4, 1_000, 1).is_ok());
+    }
+
+    /// Pricing a request reads the database, so one that is refused anyway is
+    /// not priced.
+    #[tokio::test]
+    async fn a_refused_request_is_not_priced() {
+        let priced = || async { panic!("priced a request that is refused") };
+        let spent = service_with(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![config_row("project:4", Some(0), Some(1_000))]])
+                .append_query_results([vec![spend_row(1_000)]])
+                .into_connection(),
+        );
+        assert!(matches!(
+            spent.enforce(4, false, priced()).await.unwrap_err(),
+            AiGatewayError::BudgetExceeded { .. }
+        ));
+
+        let limited = service_with(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![config_row("project:4", Some(1), Some(1_000))]])
+                .append_query_results([vec![spend_row(0)]])
+                .into_connection(),
+        );
+        drop(limited.enforce(4, false, async { 1 }).await.unwrap());
+        assert!(matches!(
+            limited.enforce(4, false, priced()).await.unwrap_err(),
+            AiGatewayError::RateLimited { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn hold_request_prices_and_holds_what_the_provider_will_cost() {
+        use temps_entities::ai_provider_models;
+        let service = service_with(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![config_row("project:4", Some(0), Some(1_000))]])
+                .append_query_results([vec![spend_row(0)]])
+                // No catalogue price: the built-in list prices it.
+                .append_query_results([Vec::<ai_provider_models::Model>::new()])
+                .append_query_results([Vec::<ai_provider_models::Model>::new()])
+                .into_connection(),
+        );
+        let held = service
+            .hold_request(4, "openai", "gpt-4o", 1_000_000, 1_000_000)
+            .await
+            .unwrap();
+        assert!(held.is_some());
+        assert!(matches!(
+            service
+                .hold_request(4, "openai", "gpt-4o", 1, 1)
+                .await
+                .unwrap_err(),
+            AiGatewayError::BudgetHeld { project_id: 4, .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn hold_request_holds_nothing_without_a_budget() {
+        let service = service_with(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![config_row("project:4", Some(0), None)]])
+                .into_connection(),
+        );
+        assert!(service
+            .hold_request(4, "openai", "gpt-4o", 1, 1)
+            .await
+            .unwrap()
+            .is_none());
     }
 
     #[tokio::test]
