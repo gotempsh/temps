@@ -1427,6 +1427,40 @@ mod tests {
         }
     }
 
+    /// A removed node's 404 is plain text, as the control plane's route sync
+    /// answers it, and stops what the node serves.
+    #[tokio::test]
+    async fn a_plain_text_404_from_route_sync_clears_routes_and_certificates() {
+        let _health_guard = health_test_lock().lock().await;
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind control plane fixture");
+        let address = listener.local_addr().expect("read fixture address");
+        let app = axum::Router::new()
+            .fallback(|| async { (StatusCode::NOT_FOUND, "Node 7 does not exist") });
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let snapshot_dir = TempDir::new().expect("create route snapshot directory");
+        let store = Arc::new(RouteStore::new(snapshot_dir.path().join("routes.json")));
+        store.configure_public_tls(PRIVATE_KEY_B64.to_string());
+        store.apply_public_snapshot(valid_tls_snapshot("app.example.test"));
+        let client = RouteSyncClient::new(
+            format!("http://{address}"),
+            7,
+            "test-token".to_string(),
+            Arc::clone(&store),
+            Arc::new(Notify::new()),
+        )
+        .expect("create route sync client");
+
+        let error = client.tick_once().await.expect_err("a 404 fails the round");
+
+        assert!(error.refused, "{error}");
+        assert!(store.lookup_public("app.example.test").is_none());
+        assert!(store.lookup_public_tls_key("app.example.test").is_none());
+        server.abort();
+    }
+
     /// A 404 page from whatever stands in front of the control plane is an
     /// outage: the node keeps serving its routes and certificates.
     #[tokio::test]

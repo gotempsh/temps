@@ -10,34 +10,30 @@ use reqwest::StatusCode;
 /// Whether a response is the control plane's API rejecting this node (removed
 /// from the cluster, token revoked), which must stop what it serves.
 ///
-/// A 404 counts only with a JSON body, which every API error has. Anything
-/// else in front of the API (a proxy that no longer routes this hostname, a
-/// load balancer, a captive portal) answers 404 with a page of its own: the
-/// control plane never saw the request, so this node keeps what it has, as in
-/// any other outage.
+/// A 404 with an HTML page is not: the API answers JSON or plain text, so the
+/// page comes from something in front of it (a proxy that no longer routes
+/// this hostname, a load balancer). The control plane never saw the request
+/// and this node keeps what it has, as in any other outage. Every other 404
+/// counts as a rejection.
 pub(crate) fn is_rejection(status: StatusCode, headers: &HeaderMap) -> bool {
     match status {
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => true,
-        StatusCode::NOT_FOUND => is_json(headers),
+        StatusCode::NOT_FOUND => !is_html(headers),
         _ => false,
     }
 }
 
-/// Whether a 404 came from something in front of the control plane's API.
+/// Whether a 404 is a page from something in front of the control plane's API.
 pub(crate) fn is_foreign_not_found(status: StatusCode, headers: &HeaderMap) -> bool {
-    status == StatusCode::NOT_FOUND && !is_json(headers)
+    status == StatusCode::NOT_FOUND && is_html(headers)
 }
 
-fn is_json(headers: &HeaderMap) -> bool {
+fn is_html(headers: &HeaderMap) -> bool {
     headers
         .get(CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.split(';').next())
-        .is_some_and(|media_type| {
-            let media_type = media_type.trim().to_ascii_lowercase();
-            media_type == "application/json"
-                || (media_type.starts_with("application/") && media_type.ends_with("+json"))
-        })
+        .is_some_and(|media_type| media_type.trim().eq_ignore_ascii_case("text/html"))
 }
 
 #[cfg(test)]
@@ -56,20 +52,22 @@ mod tests {
     }
 
     #[test]
-    fn only_a_json_404_is_the_control_planes_own() {
-        for content_type in [
-            "application/problem+json",
-            "application/json",
-            "Application/JSON; charset=utf-8",
-        ] {
+    fn only_an_html_404_is_not_the_control_planes_own() {
+        for content_type in ["text/html", "Text/HTML; charset=utf-8"] {
             let headers = headers(Some(content_type));
-            assert!(is_rejection(StatusCode::NOT_FOUND, &headers));
-            assert!(!is_foreign_not_found(StatusCode::NOT_FOUND, &headers));
-        }
-        for content_type in [Some("text/html; charset=utf-8"), Some("text/plain"), None] {
-            let headers = headers(content_type);
             assert!(!is_rejection(StatusCode::NOT_FOUND, &headers));
             assert!(is_foreign_not_found(StatusCode::NOT_FOUND, &headers));
+        }
+        for content_type in [
+            Some("application/problem+json"),
+            Some("application/json"),
+            // How route sync answers a node that was removed.
+            Some("text/plain; charset=utf-8"),
+            None,
+        ] {
+            let headers = headers(content_type);
+            assert!(is_rejection(StatusCode::NOT_FOUND, &headers));
+            assert!(!is_foreign_not_found(StatusCode::NOT_FOUND, &headers));
         }
     }
 
