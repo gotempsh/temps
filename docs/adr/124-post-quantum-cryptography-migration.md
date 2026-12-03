@@ -141,41 +141,201 @@ Not covered by D1, see D8: clients whose provider is fixed at compile time by
 a dependency's feature flags, and servers Temps manages that do not offer the
 hybrid.
 
-### D2. A preshared key on every WireGuard tunnel
+### D2. A post-quantum pair key on every WireGuard tunnel
 
-WireGuard mixes an optional 256-bit preshared key into the handshake. With
-one set, recorded mesh traffic stays confidential if Curve25519 falls, as
-long as the key itself was delivered over something that does not. D1
-provides that: the node API runs over TLS that is now hybrid.
+WireGuard mixes an optional 256-bit preshared key into its handshake. With
+one set, recording a tunnel and later breaking Curve25519 is not enough: the
+attacker also needs that key. It is the only post-quantum mechanism stock
+WireGuard has, and the mesh runs on the kernel's WireGuard on every platform
+(in-process on Linux, in the Docker VM on macOS, ADR-090), so it is the one to
+use. A handshake that carries ML-KEM itself is a different protocol, which
+the kernel does not speak; see [Alternatives](#alternatives-considered).
 
-Design:
+Where the key comes from decides how much it is worth. This design has four
+properties:
 
-- The control plane generates one random 32-byte key per pair of peers, keeps
-  it encrypted with `EncryptionService` next to the pair, and returns it to
-  each of the two nodes in its peer list (`/network/peers`), in a field older
-  agents ignore.
-- `WireGuardPeer` gains the key; `add_peer` sets
-  `defguard_wireguard_rs::peer::Peer::preshared_key`, which the library
-  already has. The Mac worker path (`temps-wireguard/src/vm.rs`) passes it to
-  `wg` the same way. The key is never logged; `vm.rs` already redacts it.
-- A pair's key is rotated by writing a new one with the same procedure.
+1. **Harvest now, decrypt later is closed.** Opening a recorded tunnel takes
+   a break of Curve25519 and of ML-KEM-768.
+2. **The control plane never learns a pair key.** It carries public values
+   only, so its database, its backups and its logs hold nothing that opens
+   recorded traffic.
+3. **Nothing long-lived opens past traffic.** The ML-KEM private key exists in
+   one agent's memory for one exchange; pair keys are replaced on a schedule
+   and the replaced key is wiped.
+4. **A pair never returns to no key by itself**, and an operator can require
+   a key on every pair.
 
-Compatibility. WireGuard has no negotiation: both ends must hold the same
-key or the handshake fails, and the node API itself is reached through the
-mesh. So a key is activated in two steps. A node reports in its heartbeat
-which pair keys it holds. The control plane marks a pair active only when
-both ends have reported the same key generation, and each end applies the key
-when it sees the pair active. An established session keeps its transport keys
-until the next rekey (at most three minutes), which is the window both ends
-have to apply it. A pair with a node that does not report keys stays without
-one, and the console shows which pairs are unprotected.
+#### Agreement
 
-To settle before implementing, on a microVM cluster: that the userspace
-implementation, like the kernel one, keeps the current session when only the
-preshared key changes; and what a node does when the window is missed. It must
-not fall back to no key on its own, because an attacker who can drop packets
-could then force the fallback. The proposed answer is that the node retries
-with the key and the operator has the existing re-join path.
+For each pair one end is the *leader*: the control plane when it is one of
+the two, otherwise the member with the lower WireGuard public key, the order
+`mesh_links` already uses. The other end is the *follower*.
+
+1. The follower generates an ML-KEM-768 key pair in memory and publishes the
+   encapsulation key (1,184 bytes) with its mesh registration
+   (`POST …/network/wireguard`).
+2. The leader reads it in its peer list, encapsulates, and posts the
+   ciphertext (1,088 bytes) for the pair. The control plane stores it on the
+   pair's row under a generation number one above the pair's last.
+3. The follower reads the ciphertext in its peer list and decapsulates. Both
+   ends derive
+
+   ```text
+   pair key = HKDF-SHA256(
+       secret ‖ previous pair key,
+       "temps-mesh-pair-key-v1" ‖ leader public key ‖ follower public key
+           ‖ generation ‖ SHA-256(encapsulation key) ‖ SHA-256(ciphertext))
+   ```
+
+The exchange needs an authentic channel, not a confidential one: everything
+the control plane relays could be published. ML-KEM is `aws-lc-rs`'s
+`kem::ML_KEM_768`, already linked into `temps`, which is also the agent.
+Mixing in the previous key gives continuity: whoever did not hold generation
+*n* cannot take part in generation *n+1*, whatever they control later.
+
+Each end keeps its pair keys in a `0600` file beside its WireGuard private
+key and writes a key there before telling anyone it holds it. The private key
+they complement lives there under the same rule, generated on the node and
+never leaving it. A column on the control plane, even an encrypted one, would
+put every pair's key into every database backup, which gives property 2
+away. The control plane's own pairs follow the same rule as a node's.
+
+#### Activation
+
+WireGuard holds one preshared key per peer and negotiates nothing: a
+handshake completes only when both ends hold the same key. Three facts about
+the kernel implementation, measured for this ADR, make a switch safe:
+
+- Changing a peer's key does not touch the session in progress. It carried
+  traffic for its full 180 seconds with the two ends on different keys.
+- While the ends disagree no handshake completes and neither end's
+  last-handshake time moves. A handshake newer than the moment an end applied
+  a key therefore proves the other end holds it.
+- Once they agree, a handshake completes within seconds. With one end
+  switched 30 seconds after the other, across the two-minute rekey, not one
+  probe in 92 was lost.
+
+The rules:
+
+- The follower reports *ready* only after it has derived the key and written
+  it to disk.
+- The leader applies a key only after it has seen *ready*, and never goes
+  back from a key it applied.
+- The follower applies the key when it learns the leader has (it polls every
+  few seconds while an exchange is open) and keeps the previous key until a
+  handshake completes under the new one. If the tunnel has completed no
+  handshake for longer than a session lives, the follower tries the keys it
+  holds in turn, newest first, 90 seconds each.
+
+No message has to arrive in time for these to converge:
+
+| What goes wrong | What happens |
+|---|---|
+| A relayed message is lost or late | Its sender repeats it at the next poll. Either nothing was applied yet, or the old session is still carrying traffic |
+| The follower stops between *ready* and applying | The leader is on the new key and the old session ends within 180 seconds. The follower finds the new key by trying it |
+| The leader never sees *ready* | Both ends stay on the previous key and the exchange is repeated |
+| The path between the two is down throughout | Nothing changes until it is back. The leader's key is fixed, and the follower finds it within two tries |
+| An agent restarts, or the host reboots | Keys are read from the file and set before the interface comes up |
+| A node loses its key file or is restored from an older disk image | It reports the generation it holds, the control plane sees the two ends disagree and opens a new exchange with no previous key mixed in. That is written to the audit log and shown on the pair, because it is the one moment continuity does not cover |
+
+The last row works whenever both ends reach the control plane by a path
+other than the broken tunnel. A node whose only path to the control plane is
+that tunnel runs `temps join` again, as it does when it loses its WireGuard
+private key.
+
+#### Rotation
+
+Every pair repeats the exchange on a period,
+`network_config.mesh_pair_key_rotation_secs`, one hour by default, with an
+offset per pair so that pairs do not all rotate together. An exchange opens
+only when both ends report the same generation, so both mix in the same
+previous key. The leader wipes
+the previous key when it applies the new one, the follower when a handshake
+completes under it. Compromising a node therefore exposes the recorded
+traffic of the generation in use, not the history. The period has a floor of
+ten minutes: one exchange takes up to four, three relayed steps at the
+agents' poll interval and then WireGuard's own rekey.
+
+#### New pairs, and joining
+
+- Two nodes that both support this agree their first key before either adds
+  the other as a WireGuard peer. The exchange needs the control plane, not
+  the tunnel, so the tunnel never exists without a key.
+- A node that joins with a token sends its encapsulation key in the join
+  request and gets the ciphertext in the response. Its tunnel to the control
+  plane is keyed from the first packet.
+- A node paired from the control plane over the mesh port (ADR-048 D2b)
+  exchanges public keys in single small datagrams. It brings the tunnel up
+  without a key and upgrades it at its first poll.
+- An existing cluster upgrades each pair the same way, in place.
+
+#### Compatibility
+
+Every new field is optional and ignored by a release that does not know it.
+A pair gets a key only when both ends publish support. Any other pair stays
+as it is today, and the mesh page says which node holds it back. An older
+control plane relays nothing, so nothing changes under it.
+
+Rolling a node back to a release without pair keys is the case to handle on
+purpose. The older agent leaves the kernel's key in place (reconfiguring a
+peer without naming a key keeps it) but will not set it again after a reboot
+or an interface rebuild, and its peers refuse it without. The node page
+therefore offers "Turn pair keys off for this node", an audit-logged write
+that takes each of its pairs to no key through the same three rules, and the
+upgrade notes say to use it before rolling back. It is the only way a pair
+returns to no key.
+
+#### Requiring it, and seeing it
+
+`network_config.mesh_require_pair_keys`, off by default. When on, the control
+plane gives a node only the peers it shares a key with, refuses a join that
+cannot produce a keyed tunnel and says why, and refuses "Turn pair keys off".
+It can be turned on once the mesh page shows every pair keyed.
+
+The mesh page lists every pair with its state: keyed (generation and age),
+agreeing, not keyed and why, or keys disagree. Each end's generation rides in
+the handshake report it already sends, and a typed capability endpoint backs
+the page.
+
+#### Hub routing
+
+ADR-048 D4 moves a pair onto the hub when neither end has completed a
+handshake for 150 seconds, and never moves it back on a timer. Two ends that
+disagree on a key look exactly like that. The hub decision therefore skips a
+pair whose ends report different generations: that pair has a key problem,
+which the rules above resolve, not a path problem. A pair routed through the
+hub has no tunnel of its own to key. Its traffic is protected on each leg and
+readable at the hub, as today.
+
+#### What this does not cover
+
+- **`temps join --relay`** builds a userspace tunnel through an external
+  rendezvous that ADR-020 treats as untrusted. An exchange through it needs
+  authentication the rendezvous cannot forge, which is a design of its own.
+- **An actively malicious control plane.** One that interferes from a pair's
+  first exchange can run the exchange with each end separately and know the
+  key, which leaves that pair where every pair is today. It cannot do so
+  later, because of continuity, and it learns nothing from what it stores.
+  Authentication is D4 and D5.
+
+#### Cost
+
+Per pair and period: one ML-KEM key generation, one encapsulation and one
+decapsulation, each well under a millisecond, about 3 kB through the control
+plane, and three small writes to the pair's row. A full mesh of 50 nodes is
+1,225 pairs, so at the default period the control plane sees one exchange
+every three seconds. A peer list carries an encapsulation key or a
+ciphertext only for a pair with an exchange open.
+
+#### Tests it ships with
+
+- The three rules as a pure state machine, enumerating every interleaving of
+  lost messages and stops at each step and asserting both ends finish on the
+  same key.
+- The kernel behaviours above, beside the existing kernel tests in
+  `temps-network/tests/it_kernel.rs`.
+- A pair with one end that does not support pair keys stays without one and
+  keeps working.
 
 ### D3. A hybrid sealed-request envelope
 
@@ -389,8 +549,11 @@ A client that offers the hybrid gains nothing from a server that does not.
 ## Order of work
 
 1. D1 (this ADR's pull request).
-2. D8's feature flags and the PostgreSQL 18 setting: small, no format change.
-3. D2, the preshared key. It closes the mesh, and it depends only on D1.
+2. D2, the pair key. The mesh carries everything nodes say to each other,
+   workload traffic included, and after D1 it is the largest thing still
+   resting on a 256-bit curve alone. It depends on nothing else here: the
+   exchange needs an authentic channel, which nodes already have.
+3. D8's feature flags and the PostgreSQL 18 setting: small, no format change.
 4. D3, the hybrid envelope. It closes the last classical layer around
    deployment secrets.
 5. D4 and D5 together: the algorithm setting is only useful with a rotation
@@ -412,7 +575,12 @@ Temps components can be opened by breaking a 256-bit curve alone.
 | `aws-lc-rs` accepts everything `ring` does | Compared the two providers' cipher suites, signature algorithms and key loaders in the rustls source |
 | D4's support table and timings | A scratch program against the pinned versions; not part of the repository |
 | PostgreSQL defaults | The sample configuration in the official 17 and 18 images |
-| D2's session-survives-a-key-change behaviour | Not measured; listed as a precondition |
+| A WireGuard session survives a key change on one end: traffic flowed for the session's full 180 seconds, and no handshake completed while the ends disagreed | Two interfaces on the Linux 6.8 kernel implementation, probed once a second; not part of the repository. D2 ships it as a kernel test |
+| Once both ends hold the same key a handshake completes within seconds, and the last-handshake time moves on both ends | Same setup: 5 and 6 seconds after a mismatch that outlived the session, 1 second with no session |
+| A key switched on one end 30 seconds before the other, across the rekey at 120 seconds, loses nothing | Same setup: 92 probes, none lost |
+| An end that holds a key refuses a peer without one, and reconfiguring a peer without naming a key keeps the key | Same setup |
+| D2's activation rules converge under every loss and stop | Argued in D2, not run; D2 ships the state machine with an exhaustive test |
+| D2 on the macOS worker path | Not run. It is the same kernel implementation, driven through `wg` in the Docker VM |
 | P-384 signing cost on the proxy's OpenSSL | Not measured; a precondition of D6 |
 
 ## Alternatives considered
@@ -438,7 +606,34 @@ certificates, the proxy's handshake cost, and it is not post-quantum. As a
 default for newly created keys behind a setting (D4, D6) it gets the same
 result without touching what exists.
 
+**Change the WireGuard handshake to carry ML-KEM.** A vendor that ships its
+own WireGuard on both ends can do this, and Tailscale 1.106.3 (December 2026)
+[does](https://tailscale.com/changelog). The mesh here runs on the kernel's
+WireGuard, chosen because the interface outlives the agent and because the
+userspace backend is far slower for data-plane traffic. A changed handshake
+means giving that up for a userspace fork on every node and maintaining a
+protocol of our own. Against an attacker who records traffic, D2's pair key
+gives the same result. What it gives up is freshness per handshake, every two
+minutes, for freshness per rotation period.
+
+**A pair key generated by the control plane and delivered over TLS.** The
+first draft of D2. The control plane then holds every pair's key, at rest and
+in every backup, and delivery leans on the confidentiality of TLS. The
+activation rules are needed either way, so it saves little.
+
+**Rosenpass beside WireGuard.** It does this job for stock WireGuard and
+rotates every two minutes. It is a second daemon on every node, with its own
+UDP port and its own long-term keys to distribute, on nodes some of which
+accept no inbound connection at all (ADR-055). D2 reuses the channel and the
+identities nodes already have.
+
 ## Open questions
+
+- Whether pairing from the control plane (ADR-048 D2b) should carry D2's
+  exchange, so that tunnel is keyed from its first packet too. Its HELLO
+  would grow from 160 bytes to about 1,350, close to what one datagram
+  carries on every path, and `mesh_require_pair_keys` cannot admit a node
+  paired that way until it does.
 
 - Whether a public listener should be able to refuse classical-only visitors.
   Nothing enforces the hybrid today and nothing in this ADR does. If wanted,
