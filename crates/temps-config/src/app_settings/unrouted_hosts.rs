@@ -88,10 +88,13 @@ impl UnroutedHostSettings {
         Ok(())
     }
 
+    /// Runs for requests the console would answer, so it allocates nothing:
+    /// the list is stored normalized (see [`Self::normalize`]).
     fn allows(&self, host: &str) -> bool {
+        let host = host.trim().trim_end_matches('.');
         self.allowed_hosts
             .iter()
-            .any(|allowed| normalized_host(allowed) == host)
+            .any(|allowed| allowed.eq_ignore_ascii_case(host))
     }
 }
 
@@ -118,8 +121,8 @@ impl AppSettings {
     /// the block is on.
     pub fn blocks_unrouted_host(&self, host: &str) -> bool {
         self.unrouted_hosts.block
+            && !self.unrouted_hosts.allows(host)
             && self.is_application_host(host)
-            && !self.unrouted_hosts.allows(&normalized_host(host))
     }
 }
 
