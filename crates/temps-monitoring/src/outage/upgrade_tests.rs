@@ -501,15 +501,11 @@ async fn a_genuine_or_unclear_outage_stays_open_while_unverified() {
         return;
     };
     let down = "HTTP 503 Service Unavailable (after 4 attempts)";
-    // (opened by, failing checks since, hours ago)
-    let cases: [(&str, Option<&str>, &[Option<&str>], i64); 9] = [
-        ("opened by a 5xx", Some(down), &[Some(HTTP_403)], 5),
-        (
-            "a 5xx since",
-            Some(HTTP_403),
-            &[Some(HTTP_403), Some(down)],
-            5,
-        ),
+    /// The case, the message it was opened with, and the failing checks since.
+    type Case<'a> = (&'a str, Option<&'a str>, &'a [Option<&'a str>]);
+    let cases: [Case; 9] = [
+        ("opened by a 5xx", Some(down), &[Some(HTTP_403)]),
+        ("a 5xx since", Some(HTTP_403), &[Some(HTTP_403), Some(down)]),
         (
             "a timeout since",
             Some(HTTP_403),
@@ -517,7 +513,6 @@ async fn a_genuine_or_unclear_outage_stays_open_while_unverified() {
                 Some(HTTP_403),
                 Some("Health check timeout after 4 attempts"),
             ],
-            5,
         ),
         (
             "a refused connection since",
@@ -526,30 +521,26 @@ async fn a_genuine_or_unclear_outage_stays_open_while_unverified() {
                 Some(HTTP_403),
                 Some("Connection failed: refused (after 1 attempts)"),
             ],
-            5,
         ),
         (
             "a DNS failure since",
             Some(HTTP_403),
             &[Some(HTTP_403), Some("DNS resolution failed: no such host")],
-            5,
         ),
         (
             "another status, which Temps does not answer now",
             Some("HTTP 401 Unauthorized (after 1 attempts)"),
             &[Some("HTTP 401 Unauthorized (after 1 attempts)")],
-            5,
         ),
         (
             "a failure without a message",
             Some(HTTP_403),
             &[Some(HTTP_403), None],
-            5,
         ),
-        ("no opening message", None, &[Some(HTTP_403)], 5),
-        ("no history", Some(HTTP_403), &[], 5),
+        ("no opening message", None, &[Some(HTTP_403)]),
+        ("no history", Some(HTTP_403), &[]),
     ];
-    for (case, opening, failures, hours_ago) in cases {
+    for (case, opening, failures) in cases {
         status_checks::Entity::delete_many()
             .exec(i.db.as_ref())
             .await
@@ -557,10 +548,8 @@ async fn a_genuine_or_unclear_outage_stays_open_while_unverified() {
         for failure in failures {
             i.check("degraded", *failure, 60).await;
         }
-        let incident = i.incident("degraded", opening, hours_ago).await;
-        let alarm = i
-            .alarm(i.deployment_id, opening.unwrap_or(""), hours_ago)
-            .await;
+        let incident = i.incident("degraded", opening, 5).await;
+        let alarm = i.alarm(i.deployment_id, opening.unwrap_or(""), 5).await;
         // A new process, so nothing is remembered between cases.
         let service = started(&i.db, &i.sent);
         let resolved = service
@@ -608,6 +597,31 @@ async fn an_old_outage_does_not_keep_a_later_refusal_open() {
     assert_eq!(i.incident_row(outage).await.status, "investigating");
     assert_eq!(i.incident_row(refusal).await.status, "resolved");
     assert_eq!(i.sent().len(), 1);
+}
+
+/// More kinds of failure than are read keep open only what they belong to.
+#[tokio::test]
+async fn an_outage_of_many_messages_does_not_keep_a_later_refusal_open() {
+    let Some(i) = installation().await else {
+        return;
+    };
+    let outage = i.incident("degraded", Some(HTTP_403), 50).await;
+    let outage_alarm = i.alarm(i.deployment_id, HTTP_403, 50).await;
+    for minute in 0..250 {
+        let message = format!("Connection failed: attempt {minute} (after 4 attempts)");
+        i.check("major_outage", Some(&message), 40 * 60 + minute)
+            .await;
+    }
+    let refusal = i.incident("degraded", Some(HTTP_403), 5).await;
+    let refusal_alarm = i.alarm(i.deployment_id, HTTP_403, 5).await;
+    i.check("degraded", Some(HTTP_403), 60).await;
+
+    i.report("unknown", Some(REFUSED)).await;
+
+    assert_eq!(i.incident_row(outage).await.status, "investigating");
+    assert_eq!(i.alarm_row(outage_alarm).await.status, "firing");
+    assert_eq!(i.incident_row(refusal).await.status, "resolved");
+    assert_eq!(i.alarm_row(refusal_alarm).await.status, "resolved");
 }
 
 /// A failed write is tried again by the next check, and nothing of it is
