@@ -610,6 +610,38 @@ async fn an_old_outage_does_not_keep_a_later_refusal_open() {
     assert_eq!(i.sent().len(), 1);
 }
 
+/// A failed write is tried again by the next check, and nothing of it is
+/// announced meanwhile.
+#[tokio::test]
+async fn a_failed_resolution_is_tried_again() {
+    let Some(i) = installation().await else {
+        return;
+    };
+    let incident = i.incident("degraded", Some(HTTP_403), 5).await;
+    let alarm = i.alarm(i.deployment_id, HTTP_403, 5).await;
+    i.check("degraded", Some(HTTP_403), 60).await;
+    i.db.execute_unprepared(
+        "CREATE FUNCTION refuse_alarm_update() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN RAISE EXCEPTION 'refused'; END $$; \
+         CREATE TRIGGER refuse BEFORE UPDATE ON alarms \
+         FOR EACH ROW EXECUTE FUNCTION refuse_alarm_update()",
+    )
+    .await
+    .unwrap();
+    i.report("unknown", Some(REFUSED)).await;
+    assert_eq!(i.incident_row(incident).await.status, "investigating");
+    assert_eq!(i.alarm_row(alarm).await.status, "firing");
+    assert!(i.sent().is_empty());
+
+    i.db.execute_unprepared("DROP TRIGGER refuse ON alarms")
+        .await
+        .unwrap();
+    i.report("unknown", Some(REFUSED)).await;
+    assert_eq!(i.incident_row(incident).await.status, "resolved");
+    assert_eq!(i.alarm_row(alarm).await.status, "resolved");
+    assert_eq!(i.sent().len(), 1);
+}
+
 #[tokio::test]
 async fn an_environment_with_no_address_resolves_nothing() {
     let Some(i) = installation().await else {

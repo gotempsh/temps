@@ -26,7 +26,7 @@ const HISTORY_DAYS: i64 = 85;
 
 /// The distinct failing messages read of one incident. More than this many is
 /// not an outage of one kind.
-const MAX_MESSAGES: u64 = 200;
+const MAX_MESSAGES: usize = 200;
 
 /// Messages of a check Temps could not run, as recorded when that counted as
 /// a failure.
@@ -100,6 +100,50 @@ struct Opened {
     message: Option<String>,
 }
 
+impl Opened {
+    /// Whether every check since is still stored.
+    fn has_a_history(&self) -> bool {
+        self.started_at >= Utc::now() - Duration::days(HISTORY_DAYS)
+    }
+
+    /// The check is recorded just before what it opens.
+    fn history_start(&self) -> DateTime<Utc> {
+        self.started_at - Duration::minutes(1)
+    }
+}
+
+/// One message of failing checks, and when the last of them was.
+#[derive(Debug, FromQueryResult)]
+struct Failure {
+    error_message: Option<String>,
+    last_at: DateTime<Utc>,
+}
+
+/// Whether what opened `opened`, and every failing check since, said nothing
+/// about the application. `failures` covers at least that time.
+fn was_never_shown_down(
+    opened: &Opened,
+    failures: &Option<Vec<Failure>>,
+    refused: Option<u16>,
+) -> bool {
+    let says_nothing = |message: &Option<String>| {
+        message
+            .as_deref()
+            .is_some_and(|message| says_nothing_of_the_application(message, refused))
+    };
+    let Some(failures) = failures else {
+        return false;
+    };
+    if !opened.has_a_history() || !says_nothing(&opened.message) {
+        return false;
+    }
+    let mut since = failures
+        .iter()
+        .filter(|failure| failure.last_at >= opened.history_start())
+        .peekable();
+    since.peek().is_some() && since.all(|failure| says_nothing(&failure.error_message))
+}
+
 impl OutageDetectionService {
     /// Resolve what is open for `monitor_id` only because earlier checks that
     /// said nothing about its application counted as failures. `reason` is why
@@ -141,23 +185,25 @@ impl OutageDetectionService {
         if self.reviewed_unverified.read().await.get(&monitor_id) == Some(&reviewed) {
             return Ok(false);
         }
-        let incidents = self
-            .only_never_shown_down(&monitor, incidents, refused)
+        let failures = self
+            .failures_since_the_oldest(monitor_id, incidents.iter().chain(&alarms))
             .await?;
-        let alarms = self
-            .only_never_shown_down(&monitor, alarms, refused)
-            .await?;
+        let never_shown_down = |opened: Vec<Opened>| -> Vec<i32> {
+            opened
+                .iter()
+                .filter(|opened| was_never_shown_down(opened, &failures, refused))
+                .map(|opened| opened.id)
+                .collect()
+        };
+        let incidents = never_shown_down(incidents);
+        let alarms = never_shown_down(alarms);
 
         let detail = format!(
             "Resolved: Temps could not verify this application; it was not shown to be down. \
              {reason}"
         );
-        let mut resolved = 0;
-        for incident_id in &incidents {
-            resolved += self
-                .resolve_unverified_incident(&monitor, *incident_id, &detail)
-                .await?;
-        }
+        // Alarms first: if they cannot be resolved, nothing else has changed
+        // and the next check tries all of it again.
         let alarms = self
             .alarm_service
             .resolve_monitor_outage_alarms(
@@ -168,10 +214,16 @@ impl OutageDetectionService {
                 &detail,
             )
             .await
-            .unwrap_or_else(|error| {
-                error!(monitor_id, %error, "Failed to resolve outage alarms of an unverified monitor");
-                Vec::new()
-            });
+            .map_err(|error| OutageError::Alarms {
+                monitor_id,
+                reason: error.to_string(),
+            })?;
+        let mut resolved = 0;
+        for incident_id in &incidents {
+            resolved += self
+                .resolve_unverified_incident(&monitor, *incident_id, &detail)
+                .await?;
+        }
         self.reviewed_unverified
             .write()
             .await
@@ -188,22 +240,6 @@ impl OutageDetectionService {
         );
         self.send_unverified_notification(&monitor, &detail).await?;
         Ok(true)
-    }
-
-    /// The ids of those in `opened` that were [`Self::never_shown_down`].
-    async fn only_never_shown_down(
-        &self,
-        monitor: &status_monitors::Model,
-        opened: Vec<Opened>,
-        refused: Option<u16>,
-    ) -> Result<Vec<i32>, OutageError> {
-        let mut ids = Vec::new();
-        for opened in &opened {
-            if self.never_shown_down(monitor, opened, refused).await? {
-                ids.push(opened.id);
-            }
-        }
-        Ok(ids)
     }
 
     async fn open_incidents(
@@ -250,52 +286,34 @@ impl OutageDetectionService {
             .collect())
     }
 
-    /// Whether what opened `opened`, and every failing check since, said
-    /// nothing about the application.
-    async fn never_shown_down(
+    /// The messages of the failing checks since the oldest of `opened` that
+    /// can be judged, in one query however many there are. `None` when there
+    /// are more kinds of them than one outage has.
+    async fn failures_since_the_oldest(
         &self,
-        monitor: &status_monitors::Model,
-        opened: &Opened,
-        refused: Option<u16>,
-    ) -> Result<bool, OutageError> {
-        #[derive(FromQueryResult)]
-        struct Failure {
-            error_message: Option<String>,
-        }
-        if opened.started_at < Utc::now() - Duration::days(HISTORY_DAYS) {
-            return Ok(false);
-        }
-        let opening = opened
-            .message
-            .as_deref()
-            .is_some_and(|message| says_nothing_of_the_application(message, refused));
-        if !opening {
-            return Ok(false);
-        }
+        monitor_id: i32,
+        opened: impl Iterator<Item = &Opened>,
+    ) -> Result<Option<Vec<Failure>>, OutageError> {
+        let Some(oldest) = opened
+            .filter(|opened| opened.has_a_history())
+            .map(Opened::history_start)
+            .min()
+        else {
+            return Ok(Some(Vec::new()));
+        };
         let failures = Failure::find_by_statement(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
             format!(
-                "SELECT DISTINCT error_message FROM status_checks \
+                "SELECT error_message, MAX(checked_at) AS last_at FROM status_checks \
                  WHERE monitor_id = $1 AND checked_at >= $2 \
                    AND status NOT IN ('operational', 'unknown', 'no_address') \
-                 LIMIT {MAX_MESSAGES}"
+                 GROUP BY error_message LIMIT {MAX_MESSAGES}"
             ),
-            [
-                monitor.id.into(),
-                // The check is recorded just before what it opens.
-                (opened.started_at - Duration::minutes(1)).into(),
-            ],
+            [monitor_id.into(), oldest.into()],
         ))
         .all(self.db.as_ref())
         .await?;
-        Ok(!failures.is_empty()
-            && u64::try_from(failures.len()).is_ok_and(|read| read < MAX_MESSAGES)
-            && failures.iter().all(|failure| {
-                failure
-                    .error_message
-                    .as_deref()
-                    .is_some_and(|message| says_nothing_of_the_application(message, refused))
-            }))
+        Ok((failures.len() < MAX_MESSAGES).then_some(failures))
     }
 
     /// Resolve one incident, if it is still untouched, and say why in its

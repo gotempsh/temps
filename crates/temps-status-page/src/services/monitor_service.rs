@@ -1377,9 +1377,10 @@ impl MonitorService {
         )
         .await?;
 
-        // `status != 'unknown'` excludes create_monitor's synthetic bootstrap
-        // row (and a retired background-worker marker), which say nothing
-        // about whether the endpoint answered.
+        // `unknown` is create_monitor's synthetic bootstrap row, a retired
+        // background-worker marker or an unverified check, which say nothing
+        // about whether the endpoint answered: they bound the span of the
+        // check before them and have none of their own.
         //
         // `intervals` turns the recorded changes into disjoint spans
         // `[valid_from, valid_until)`, each with the interval that ran
@@ -1418,10 +1419,6 @@ impl MonitorService {
                 WHERE c.monitor_id = $1
                   AND c.checked_at >= $2 - make_interval(secs => $5)
                   AND c.checked_at < $3
-                  AND c.status != 'unknown'
-                  -- ADR 068: nobody could reach the environment, so nothing
-                  -- was monitored; neither up nor down.
-                  AND c.status != 'no_address'
             ),
             spans AS (
                 SELECT
@@ -1431,6 +1428,10 @@ impl MonitorService {
                         - GREATEST(checked_at, $2)
                     ))::float8 AS secs
                 FROM checks
+                -- Neither up nor down: the check was not one of the
+                -- application, or (ADR 068) nobody could reach it. Dropped
+                -- only here, so that such a check ends the span before it.
+                WHERE status NOT IN ('unknown', 'no_address')
             )
             SELECT
                 COALESCE(SUM(secs) FILTER (WHERE secs > 0 AND status = 'operational'), 0)::float8 AS up_secs,
@@ -3625,6 +3626,43 @@ mod tests {
             .unwrap();
         assert_eq!(status.monitored_seconds, 40);
         assert_eq!(status.unknown_seconds, 3_560);
+    }
+
+    /// An unverified check says nothing of its own time, and ends what the one
+    /// before it said: a failure does not last until its grace period expires
+    /// once a check could no longer tell.
+    #[tokio::test]
+    async fn an_unverified_check_ends_the_span_before_it() {
+        let test_db = TestDatabase::with_migrations().await.unwrap();
+        let db = test_db.connection_arc();
+        let service = MonitorService::new(db.clone(), create_mock_config_service(&db));
+        let (start, end) = past_day_window();
+        let monitor_id = create_backdated_monitor(&db, start).await;
+        for boundary in ["unknown", "no_address"] {
+            status_checks::Entity::delete_many()
+                .filter(status_checks::Column::MonitorId.eq(monitor_id))
+                .exec(db.as_ref())
+                .await
+                .unwrap();
+            insert_minutely_checks(&db, monitor_id, start, |minute| {
+                Some(match minute {
+                    60 => "major_outage",
+                    61..=119 => boundary,
+                    _ => "operational",
+                })
+            })
+            .await;
+            let status = service
+                .get_current_status_with_timeframes(monitor_id, start, end)
+                .await
+                .unwrap();
+            assert_eq!(status.unknown_seconds, 59 * 60, "{boundary}");
+            assert_eq!(status.monitored_seconds, 86_400 - 59 * 60, "{boundary}");
+            let uptime = status.uptime_percentage.unwrap();
+            let monitored = (86_400 - 59 * 60) as f64;
+            let expected = 100.0 * (monitored - 60.0) / monitored;
+            assert!((uptime - expected).abs() < 0.02, "{uptime} {expected}");
+        }
     }
 
     #[tokio::test]

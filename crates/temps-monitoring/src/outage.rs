@@ -139,6 +139,8 @@ pub enum OutageError {
     Database(sea_orm::DbErr),
     #[error("Monitor not found: {0}")]
     MonitorNotFound(i32),
+    #[error("Failed to resolve the outage alarms of monitor {monitor_id}: {reason}")]
+    Alarms { monitor_id: i32, reason: String },
     #[error("Failed to send the {kind} notification for monitor {monitor_id}: {reason}")]
     Notification {
         monitor_id: i32,

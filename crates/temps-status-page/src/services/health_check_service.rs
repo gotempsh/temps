@@ -455,6 +455,19 @@ fn may_be_a_gate(environment: &environments::Model, response: &reqwest::Response
                 .is_some_and(|location| location.contains(SIGN_IN_PAGE_PATH)))
 }
 
+/// Whether a direct answer must be confirmed not to be Temps': an error status,
+/// or what may be Temps' own sign-in or password page, says something about the
+/// application only then. Whether the list accepts it changes nothing, since a
+/// refusal by Temps is no failure either. A 5xx that is not accepted is an
+/// outage whoever answered.
+fn needs_confirmation(code: u16, is_accepted: bool, may_be_a_gate: bool) -> bool {
+    match code {
+        0..=399 => may_be_a_gate,
+        400..=499 => true,
+        _ => is_accepted,
+    }
+}
+
 /// The console page the proxy sends a visitor to for an environment that
 /// requires a sign-in (`login_redirect_url` in `temps-proxy`).
 const SIGN_IN_PAGE_PATH: &str = "/ingress/login?";
@@ -1750,12 +1763,12 @@ impl HealthCheckService {
                             proxy_supports_probe_markers(&response),
                         )
                     } else if !is_sign_in
-                        && accepted.accepts(code)
-                        && (code >= 400 || may_be_a_gate(&environment, &response))
+                        && needs_confirmation(
+                            code,
+                            accepted.accepts(code),
+                            may_be_a_gate(&environment, &response),
+                        )
                     {
-                        // About to be called healthy on an error status, or on
-                        // what may be Temps' own sign-in or password page, so
-                        // learn whether Temps answered it.
                         confirm_direct_answer(
                             &probe_client,
                             &health_url,
@@ -1776,7 +1789,7 @@ impl HealthCheckService {
                     }
                     // A gate answers the same in front of a dead application,
                     // so what the runtime probes know decides too.
-                    let verdict = if verdict.gate && verdict.status == "operational" {
+                    let verdict = if verdict.gate && verdict.status != "major_outage" {
                         match runtime_outage(&db, &probe).await {
                             Some(reason) => gate_in_front_of_an_outage(reason),
                             None => verdict,
@@ -4073,9 +4086,35 @@ mod tests {
                 "HTTP 302 from the sign-in in front of this address, expected 200",
             ),
         ] {
-            let (check, _) = local_probe_answered(status_line, headers, only, false).await;
+            let check = gate_answered(status_line, headers, only, None).await;
             assert_eq!(check.status, "degraded", "{headers}");
             assert_eq!(check.error_message.as_deref(), Some(message));
+            // A known outage behind it is one whatever the list says.
+            let check = gate_answered(status_line, headers, only, Some("not_running")).await;
+            assert_eq!(check.status, "major_outage", "{headers}");
+        }
+    }
+
+    /// A refusal by Temps must be recognised on a check that leaves the server
+    /// even when the list does not accept its status.
+    #[test]
+    fn a_direct_answer_that_may_be_temps_own_is_confirmed() {
+        for (code, is_accepted, may_be_a_gate, expected) in [
+            (200, true, false, false),
+            (200, true, true, true),
+            (303, false, true, true),
+            (302, true, false, false),
+            (403, true, false, true),
+            (403, false, false, true),
+            (503, false, false, false),
+            (503, false, true, false),
+            (503, true, false, true),
+        ] {
+            assert_eq!(
+                needs_confirmation(code, is_accepted, may_be_a_gate),
+                expected,
+                "{code} {is_accepted} {may_be_a_gate}"
+            );
         }
     }
 
@@ -4195,6 +4234,7 @@ mod tests {
                 vec![root],
                 false,
                 Some(&["200"]),
+                None,
             )
             .await;
             http.await.expect("the HTTP probe was answered");
