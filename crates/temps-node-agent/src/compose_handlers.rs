@@ -194,6 +194,12 @@ impl ComposeHostState {
         generation_dir.join("volumes-moved")
     }
 
+    /// Whether an agent from before the marker prepared the generation.
+    fn may_hold_data(generation_dir: &Path) -> bool {
+        !Self::volumes_moved_marker(generation_dir).exists()
+            && generation_dir.join("source").symlink_metadata().is_ok()
+    }
+
     fn current_marker(&self, project: &str) -> PathBuf {
         self.stacks_dir(project).join("current")
     }
@@ -402,12 +408,23 @@ impl ComposeHostState {
         }
     }
 
-    /// Remove a generation's checkout unless it is the one running.
+    /// Remove a generation's checkout unless it is the one running, or
+    /// containers may have written to it.
     async fn remove_unused_generation(&self, project: &str, generation: &str) {
         if self.current_generation(project).await.as_deref() == Some(generation) {
             return;
         }
         let dir = self.generation_dir(project, generation);
+        if Self::may_hold_data(&dir) {
+            tracing::warn!(
+                project = %project,
+                generation = %generation,
+                path = %dir.display(),
+                "Keeping the checkout of a Compose generation whose containers mounted it: it may \
+                 hold data they wrote. Remove it once nothing in it is needed"
+            );
+            return;
+        }
         if let Err(error) = tokio::fs::remove_dir_all(&dir).await {
             if error.kind() != std::io::ErrorKind::NotFound {
                 tracing::warn!(
@@ -626,6 +643,14 @@ pub async fn prepare(
     };
 
     let generation_dir = state.generation_dir(&project, &generation);
+    if ComposeHostState::may_hold_data(&generation_dir) {
+        return Err(AgentComposeError::Storage(format!(
+            "Generation '{generation}' of project '{project}' already has a checkout that \
+             containers may have written to, in {}",
+            generation_dir.display()
+        ))
+        .into());
+    }
     // A retried attempt reuses no files from an earlier one.
     let _ = tokio::fs::remove_dir_all(&generation_dir).await;
     tokio::fs::create_dir_all(&generation_dir)
@@ -1248,6 +1273,11 @@ mod tests {
             state.promote("temps-1-2", generation).await.unwrap();
         }
 
+        // Nor when it is named in a discard.
+        state
+            .remove_unused_generation("temps-1-2", "deployment-1-a")
+            .await;
+
         assert_eq!(std::fs::read_to_string(&written).unwrap(), "kept");
         assert!(!state.generation_dir("temps-1-2", "deployment-2-b").exists());
     }
@@ -1332,6 +1362,7 @@ mod tests {
         let state = state(data.path());
         let stale_dir = state.generation_dir("temps-1-2", "deployment-1-a");
         std::fs::create_dir_all(stale_dir.join("source")).unwrap();
+        std::fs::write(ComposeHostState::volumes_moved_marker(&stale_dir), b"").unwrap();
         state.prepared.lock().await.insert(
             ("temps-1-2".to_string(), "deployment-1-a".to_string()),
             prepared_generation("temps-1-2", "deployment-1-a", "10.30.0.7"),
@@ -1388,8 +1419,9 @@ mod tests {
         for generation in ["deployment-1-a", "deployment-2-b"] {
             std::fs::create_dir_all(secrets(generation)).unwrap();
             std::fs::write(secrets(generation).join("db_password"), "s3cret").unwrap();
-            std::fs::create_dir_all(state.generation_dir("temps-1-2", generation).join("source"))
-                .unwrap();
+            let dir = state.generation_dir("temps-1-2", generation);
+            std::fs::create_dir_all(dir.join("source")).unwrap();
+            std::fs::write(ComposeHostState::volumes_moved_marker(&dir), b"").unwrap();
         }
         let Some(expired_at) =
             std::time::Instant::now().checked_sub(PREPARED_TTL + std::time::Duration::from_secs(1))
