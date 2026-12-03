@@ -11,15 +11,15 @@ from pathlib import Path
 
 # An external penetration test is not a v0.1.0 gate (#1216): the maintainers
 # deferred it past v0.1.0, and the release notes say none has been done.
-RC_GATES = (
+# v0.1.0 is released without a release candidate, so there is no tester feedback
+# window: what a published release must show is checked after publishing it.
+CANDIDATE_GATES = (
     'integration-ci', 'fresh-install', 'upgrade-v0.0.8', 'rollback-v0.0.8',
     'workload-soak', 'security-review', 'release-packaging',
-    'maturity-and-defaults',
+    'maturity-and-defaults', 'release-notes', 'support-window',
+    'promotion-approval',
 )
-STABLE_GATES = RC_GATES + (
-    'tester-feedback', 'published-assets', 'stable-installer', 'release-notes',
-    'support-window', 'promotion-approval',
-)
+PUBLISHED_GATES = CANDIDATE_GATES + ('published-assets', 'stable-installer')
 
 
 def timestamp(value):
@@ -34,9 +34,9 @@ def timestamp(value):
 def template():
     return {
         'candidate_commit': '',
-        'candidate_version': 'v0.1.0-rc.1',
+        'candidate_version': 'v0.1.0',
         'gates': {key: {'status': 'untested', 'reviewer': '', 'evidence': []}
-                  for key in STABLE_GATES},
+                  for key in PUBLISHED_GATES},
     }
 
 
@@ -50,7 +50,7 @@ def check(ledger, root, phase, commit):
     gates = ledger.get('gates', {})
     if not isinstance(gates, dict):
         return problems + ['gates must be an object']
-    for key in RC_GATES if phase == 'rc' else STABLE_GATES:
+    for key in CANDIDATE_GATES if phase == 'candidate' else PUBLISHED_GATES:
         gate = gates.get(key)
         if not isinstance(gate, dict) or gate.get('status') != 'passed':
             problems.append(f'{key}: missing or not passed')
@@ -78,7 +78,7 @@ def check(ledger, root, phase, commit):
                     raise ValueError('SHA-256 mismatch')
             except (OSError, KeyError, TypeError, ValueError) as error:
                 problems.append(f'{key}: invalid evidence: {error}')
-        minimum = {'workload-soak': 24, 'tester-feedback': 5 * 24}.get(key)
+        minimum = {'workload-soak': 24}.get(key)
         if minimum is not None:
             try:
                 elapsed = (timestamp(gate['ended_at']) - timestamp(gate['started_at'])).total_seconds()
@@ -95,7 +95,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('ledger', type=Path)
     parser.add_argument('--init', action='store_true', help='create an untested ledger without overwriting')
-    parser.add_argument('--phase', choices=['rc', 'stable'], default='rc')
+    parser.add_argument('--phase', choices=['candidate', 'published'], default='candidate')
     parser.add_argument('--commit', help='exact 40-character candidate source commit')
     args = parser.parse_args()
     if args.init:
