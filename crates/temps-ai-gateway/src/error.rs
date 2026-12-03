@@ -110,8 +110,8 @@ pub enum AiGatewayError {
 
     #[error(
         "Project {project_id} has {} of its monthly AI gateway budget of {} held by requests \
-         still running ({} used); retry in {retry_after_secs}s",
-        format_usd(*reserved_microcents),
+         running or just finished ({} used); retry in {retry_after_secs}s",
+        format_usd(*held_microcents),
         format_usd(*limit_microcents),
         format_usd(*used_microcents)
     )]
@@ -119,7 +119,7 @@ pub enum AiGatewayError {
         project_id: i32,
         limit_microcents: i64,
         used_microcents: i64,
-        reserved_microcents: i64,
+        held_microcents: i64,
         retry_after_secs: u64,
     },
 

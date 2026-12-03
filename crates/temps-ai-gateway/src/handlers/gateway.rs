@@ -21,7 +21,7 @@ use utoipa::OpenApi;
 use super::sse_usage::{SseUsage, UsageKind};
 use crate::error::AiGatewayError;
 use crate::handlers::types::AiGatewayAppState;
-use crate::services::budget_reservation::{BudgetReservation, ExpectedTokens};
+use crate::services::budget_reservation::BudgetReservation;
 use crate::services::gateway_service::{ByokOverride, CredentialType};
 use crate::services::usage_service::AiRequestContext;
 use crate::services::UsageService;
@@ -203,7 +203,11 @@ pub(crate) fn wrap_stream_with_usage_tracking(
 
     let with_cleanup = StreamWithCleanup {
         inner: Box::pin(mapped),
-        drain_on_drop: reservation.is_some(),
+        drain_on_drop: reservation.is_some().then(|| DrainedRequest {
+            project_id: ai_context.project_id,
+            request_id: ai_context.request_id.clone(),
+            model: model.clone(),
+        }),
         on_drop: Some(Box::new(move || {
             let input = pt_final.load(std::sync::atomic::Ordering::Relaxed);
             let output = ct_final.load(std::sync::atomic::Ordering::Relaxed);
@@ -259,8 +263,15 @@ struct StreamWithCleanup {
     inner:
         std::pin::Pin<Box<dyn tokio_stream::Stream<Item = Result<Bytes, AiGatewayError>> + Send>>,
     on_drop: Option<Box<dyn FnOnce() + Send>>,
-    /// Read the rest of `inner` in the background before cleaning up.
-    drain_on_drop: bool,
+    /// Set to read the rest of `inner` in the background before cleaning up.
+    drain_on_drop: Option<DrainedRequest>,
+}
+
+/// The request whose stream is read after its caller disconnected, for logs.
+struct DrainedRequest {
+    project_id: Option<i32>,
+    request_id: Option<String>,
+    model: String,
 }
 
 impl tokio_stream::Stream for StreamWithCleanup {
@@ -287,8 +298,11 @@ impl Drop for StreamWithCleanup {
         let Some(cleanup) = self.on_drop.take() else {
             return;
         };
-        match tokio::runtime::Handle::try_current() {
-            Ok(runtime) if self.drain_on_drop => {
+        match (
+            tokio::runtime::Handle::try_current(),
+            self.drain_on_drop.take(),
+        ) {
+            (Ok(runtime), Some(request)) => {
                 use tokio_stream::StreamExt;
                 let mut inner = std::mem::replace(&mut self.inner, Box::pin(tokio_stream::empty()));
                 // Bounded in time here, and in number by the budget: the
@@ -299,6 +313,9 @@ impl Drop for StreamWithCleanup {
                     });
                     if drained.await.is_err() {
                         warn!(
+                            project_id = ?request.project_id,
+                            request_id = ?request.request_id,
+                            model = request.model,
                             seconds = MAX_DRAIN.as_secs(),
                             "AI stream of a disconnected caller did not end; its usage is unknown"
                         );
@@ -634,24 +651,16 @@ pub(crate) async fn reserve_project_budget<R: serde::Serialize>(
     let Some(token) = auth.deployment_token_info() else {
         return Ok(None);
     };
-    let expected_cost = async {
-        let body = serde_json::to_value(request).unwrap_or_default();
-        let expected = ExpectedTokens::of_request(&body, generates);
-        // A request no provider can be resolved for is priced as a model no
-        // price covers; it fails right after, releasing what it held.
-        let provider = app_state
-            .gateway_service
-            .resolve_credentials(model, byok)
-            .await
-            .map_or("unknown", |credentials| credentials.provider_id);
-        app_state
-            .usage_service
-            .expected_cost_microcents(provider, model, expected.input, expected.output)
-            .await
-    };
     app_state
         .limits_service
-        .enforce(token.project_id, byok.is_caller_funded(), expected_cost)
+        .enforce_request(
+            &app_state.gateway_service,
+            token.project_id,
+            byok,
+            model,
+            request,
+            generates,
+        )
         .await
 }
 
@@ -1822,7 +1831,7 @@ mod tests {
             project_id: 7,
             limit_microcents: 100_000_000,
             used_microcents: 90_000_000,
-            reserved_microcents: 10_000_000,
+            held_microcents: 10_000_000,
             retry_after_secs: 5,
         })
         .into_response();

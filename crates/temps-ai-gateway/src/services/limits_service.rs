@@ -36,7 +36,8 @@ use temps_entities::ai_gateway_config::{self, Column};
 use tracing::{error, warn};
 use utoipa::ToSchema;
 
-use super::budget_reservation::{BudgetReservation, Refused, SpendLedger};
+use super::budget_reservation::{BudgetReservation, ExpectedTokens, Refused, SpendLedger};
+use super::gateway_service::{ByokOverride, GatewayService};
 use crate::error::AiGatewayError;
 use crate::services::UsageService;
 
@@ -370,11 +371,11 @@ impl AiLimitsService {
                                 used_microcents: used,
                                 retry_after_secs: secs_until_next_month(Utc::now()),
                             },
-                            Refused::Held { used, reserved } => AiGatewayError::BudgetHeld {
+                            Refused::Held { used, held } => AiGatewayError::BudgetHeld {
                                 project_id,
                                 limit_microcents: budget,
                                 used_microcents: used,
-                                reserved_microcents: reserved,
+                                held_microcents: held,
                                 retry_after_secs: HELD_RETRY_AFTER_SECS,
                             },
                         },
@@ -401,6 +402,34 @@ impl AiLimitsService {
             }
         }
         Ok(reservation)
+    }
+
+    /// [`Self::enforce`] for a request sent to a model, whose estimated cost is
+    /// priced as its usage row will be. `generates` is false for embeddings.
+    pub(crate) async fn enforce_request<R: Serialize>(
+        &self,
+        gateway: &GatewayService,
+        project_id: i32,
+        byok: &ByokOverride,
+        model: &str,
+        request: &R,
+        generates: bool,
+    ) -> Result<Option<BudgetReservation>, AiGatewayError> {
+        let expected_cost = async {
+            let body = serde_json::to_value(request).unwrap_or_default();
+            let expected = ExpectedTokens::of_request(&body, generates);
+            // A request no provider can be resolved for is priced as a model no
+            // price covers; it fails right after, releasing what it held.
+            let provider = gateway
+                .resolve_credentials(model, byok)
+                .await
+                .map_or("unknown", |credentials| credentials.provider_id);
+            self.usage_service
+                .expected_cost_microcents(provider, model, expected.input, expected.output)
+                .await
+        };
+        self.enforce(project_id, byok.is_caller_funded(), expected_cost)
+            .await
     }
 
     /// Limits that apply to `project_id` after inheritance.
@@ -992,7 +1021,7 @@ mod tests {
                     project_id: 4,
                     limit_microcents: 1_000,
                     used_microcents: 900,
-                    reserved_microcents: 100,
+                    held_microcents: 100,
                     retry_after_secs,
                 }) => assert_eq!(retry_after_secs, HELD_RETRY_AFTER_SECS),
                 Err(other) => panic!("expected BudgetHeld, got {other:?}"),
@@ -1006,8 +1035,9 @@ mod tests {
         next.expect("a budget applies").settle(40);
         assert!(matches!(
             service.enforce(4, false, async { 1 }).await.unwrap_err(),
-            AiGatewayError::BudgetExceeded {
-                used_microcents: 1_000,
+            AiGatewayError::BudgetHeld {
+                used_microcents: 900,
+                held_microcents: 100,
                 ..
             }
         ));

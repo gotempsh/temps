@@ -105,10 +105,12 @@ struct ProjectSpend {
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Refused {
-    /// The budget is spent.
+    /// The budget is spent, going by the usage rows.
     Spent { used: i64 },
-    /// What is left is held by requests still running.
-    Held { used: i64, reserved: i64 },
+    /// What the usage rows leave is held by requests running, or finished
+    /// since the rows were read. Those may already be in the rows, so this is
+    /// settled by the next read, never by waiting for the month to end.
+    Held { used: i64, held: i64 },
 }
 
 /// Spend of every project with a budget that used the gateway. One small entry
@@ -153,15 +155,13 @@ impl SpendLedger {
         let estimate = estimate.max(0);
         let mut projects = self.lock();
         let spend = projects.entry(project_id).or_default();
-        let used = spend.recorded.saturating_add(spend.settled);
+        let used = spend.recorded;
         if used >= budget {
             return Err(Refused::Spent { used });
         }
-        if used.saturating_add(spend.reserved) >= budget {
-            return Err(Refused::Held {
-                used,
-                reserved: spend.reserved,
-            });
+        let held = spend.reserved.saturating_add(spend.settled);
+        if used.saturating_add(held) >= budget {
+            return Err(Refused::Held { used, held });
         }
         spend.reserved = spend.reserved.saturating_add(estimate);
         Ok(BudgetReservation {
@@ -216,10 +216,7 @@ mod tests {
         assert_eq!(held.len(), 3);
         assert_eq!(
             ledger.reserve(1, 100, 40).unwrap_err(),
-            Refused::Held {
-                used: 0,
-                reserved: 120
-            }
+            Refused::Held { used: 0, held: 120 }
         );
         // Another project is untouched.
         assert!(ledger.reserve(2, 100, 40).is_ok());
@@ -242,12 +239,16 @@ mod tests {
         ledger.reserve(1, 100, 10).unwrap().settle(10);
         assert_eq!(
             ledger.reserve(1, 100, 1).unwrap_err(),
-            Refused::Spent { used: 100 }
+            Refused::Held { used: 0, held: 100 }
         );
 
         // The read includes both, so neither is counted twice.
         let included = ledger.begin_read(1);
         ledger.finish_read(1, 100, included);
+        assert_eq!(
+            ledger.reserve(1, 100, 1).unwrap_err(),
+            Refused::Spent { used: 100 }
+        );
         assert_eq!(
             ledger.reserve(1, 101, 1).map(|_| ()),
             Ok(()),
@@ -255,17 +256,23 @@ mod tests {
         );
     }
 
+    /// The read may or may not include it, so it stays counted, and a budget
+    /// that is only full because of it is held, not spent for the month.
     #[test]
-    fn a_request_settling_during_a_read_stays_counted() {
+    fn a_request_settling_during_a_read_stays_counted_until_the_next() {
         let ledger = Arc::new(SpendLedger::default());
         let running = ledger.reserve(1, 100, 10).unwrap();
         let included = ledger.begin_read(1);
         running.settle(60);
-        ledger.finish_read(1, 40, included);
+        ledger.finish_read(1, 60, included);
         assert_eq!(
             ledger.reserve(1, 100, 1).unwrap_err(),
-            Refused::Spent { used: 100 }
+            Refused::Held { used: 60, held: 60 }
         );
+
+        let included = ledger.begin_read(1);
+        ledger.finish_read(1, 60, included);
+        assert!(ledger.reserve(1, 100, 1).is_ok(), "60 used of 100");
     }
 
     #[test]
