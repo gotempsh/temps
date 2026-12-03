@@ -1150,7 +1150,8 @@ pub async fn set_environment_hosts(
 }
 
 /// What already holds `host`, if anything: a custom domain, an environment
-/// domain (generated or not), a status page, the console or the public ingress.
+/// domain (generated or not), a status page, the console, the public ingress or
+/// the preview domain.
 /// Compared case-insensitively.
 async fn hostname_holder<C: ConnectionTrait>(
     conn: &C,
@@ -1189,7 +1190,9 @@ async fn hostname_holder<C: ConnectionTrait>(
         .await?
         .is_reserved_hostname(&host)
     {
-        return Ok(Some("the console or the public ingress"));
+        return Ok(Some(
+            "the console, the public ingress or the preview domain",
+        ));
     }
     Ok(None)
 }
@@ -1752,7 +1755,7 @@ mod tests {
             .into_connection();
         assert_eq!(
             hostname_holder(&db, "Console.t.example.com").await.unwrap(),
-            Some("the console or the public ingress")
+            Some("the console, the public ingress or the preview domain")
         );
     }
 
