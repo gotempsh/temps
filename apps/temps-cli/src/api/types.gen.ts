@@ -32313,6 +32313,12 @@ export type ReleaseCheckResult = {
      */
     channel: string;
     /**
+     * How `latest_version` relates to the running build. `update_available`
+     * is false for three different reasons, which must not all read as "up
+     * to date".
+     */
+    comparison: ReleaseComparison;
+    /**
      * Version tag of the running binary.
      */
     current_version: string;
@@ -32331,6 +32337,11 @@ export type ReleaseCheckResult = {
      */
     update_available: boolean;
 };
+
+/**
+ * How the newest release on a channel relates to the running build.
+ */
+export type ReleaseComparison = 'up_to_date' | 'update_available' | 'ahead_of_channel' | 'undetermined';
 
 /**
  * The deployment a release was first shipped by, when Temps deployed it.

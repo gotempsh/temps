@@ -25,6 +25,7 @@ import {
 import { Skeleton } from '@/components/ui/skeleton'
 import { Switch } from '@/components/ui/switch'
 import { UpdateNowDialog } from '@/components/alerts/UpdateNowDialog'
+import { UpdateAvailability } from './UpdateAvailability'
 import { useBreadcrumbs } from '@/contexts/BreadcrumbContext'
 import { usePageTitle } from '@/hooks/usePageTitle'
 import {
@@ -33,16 +34,7 @@ import {
 } from '@/hooks/useSelfUpdate'
 import { useSettings, useUpdateSettings } from '@/hooks/useSettings'
 import { useUpdateStatus } from '@/hooks/useUpdateStatus'
-import {
-  AlertTriangle,
-  ArrowUpCircle,
-  CheckCircle2,
-  Info,
-  Loader2,
-  RefreshCw,
-  Terminal,
-  XCircle,
-} from 'lucide-react'
+import { AlertTriangle, Info, Loader2, RefreshCw, Terminal } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { toast } from 'sonner'
 
@@ -233,6 +225,7 @@ export function VersionPage() {
                   updateAvailable={Boolean(
                     latest?.update_available ?? status?.update_available
                   )}
+                  comparison={latest?.comparison ?? null}
                   currentVersion={capability?.current_version ?? null}
                   releaseUrl={
                     latest?.release_url ?? status?.release_url ?? null
@@ -407,85 +400,6 @@ function ManualCommand({ command }: { command: string }) {
       />
       <CopyButton value={command} minimal />
     </div>
-  )
-}
-
-function UpdateAvailability({
-  latestVersion,
-  updateAvailable,
-  currentVersion,
-  releaseUrl,
-  checked,
-  error,
-  canApply,
-  onUpdate,
-}: {
-  latestVersion: string | null
-  updateAvailable: boolean
-  currentVersion: string | null
-  releaseUrl: string | null
-  checked: boolean
-  error: string | null
-  canApply: boolean
-  onUpdate: () => void
-}) {
-  if (error) {
-    return (
-      <p className="flex gap-2 rounded border border-destructive/40 bg-destructive/10 p-2 text-sm text-destructive">
-        <XCircle className="mt-0.5 h-4 w-4 shrink-0" />
-        <span>{error}</span>
-      </p>
-    )
-  }
-
-  if (updateAvailable && latestVersion) {
-    return (
-      <div className="flex flex-col gap-3 rounded border border-blue-200 bg-blue-50/60 p-3 dark:border-blue-900/50 dark:bg-blue-950/20 sm:flex-row sm:items-center sm:justify-between">
-        <p className="flex gap-2 text-sm text-blue-900 dark:text-blue-200">
-          <ArrowUpCircle className="mt-0.5 h-4 w-4 shrink-0" />
-          <span>
-            <strong className="font-mono">{latestVersion}</strong> is available
-            {currentVersion && (
-              <>
-                {' '}
-                (you have <span className="font-mono">{currentVersion}</span>)
-              </>
-            )}
-            {releaseUrl && (
-              <>
-                {' · '}
-                <a
-                  href={releaseUrl}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="underline underline-offset-2"
-                >
-                  Release notes
-                </a>
-              </>
-            )}
-          </span>
-        </p>
-        {canApply && (
-          <Button onClick={onUpdate} className="shrink-0">
-            Update now
-          </Button>
-        )}
-      </div>
-    )
-  }
-
-  // Distinguish "we asked and there is nothing" from "we haven't asked yet",
-  // so a stale page never reads as a fresh all-clear.
-  return (
-    <p className="flex gap-2 text-sm text-muted-foreground">
-      <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" />
-      <span>
-        {checked
-          ? `Up to date${latestVersion ? ` — the newest release on this channel is ${latestVersion}` : ''}.`
-          : 'No newer release has been found. The server re-checks periodically, or check now.'}
-      </span>
-    </p>
   )
 }
 
