@@ -567,6 +567,7 @@ impl UsageService {
             &AiRequestContext::default(),
         )
         .await
+        .map(|_| ())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -584,7 +585,7 @@ impl UsageService {
         is_byok: bool,
         cache: PromptTokensDetails,
         context: &AiRequestContext,
-    ) -> Result<(), AiGatewayError> {
+    ) -> Result<i64, AiGatewayError> {
         self.log_usage_on_connection(
             self.db.as_ref(),
             user_id,
@@ -651,7 +652,8 @@ impl UsageService {
     }
 
     /// Write usage on the caller's transaction so batch accounting and its
-    /// idempotency marker commit together.
+    /// idempotency marker commit together. Returns the cost recorded, in
+    /// microcents.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn log_usage_on_connection<C: sea_orm::ConnectionTrait>(
         &self,
@@ -669,7 +671,7 @@ impl UsageService {
         cache: PromptTokensDetails,
         count: UsageCount,
         context: &AiRequestContext,
-    ) -> Result<(), AiGatewayError> {
+    ) -> Result<i64, AiGatewayError> {
         // Callers that already priced the request keep their figure. Everything
         // else is priced here, once, so every path records the same estimate
         // and spend caps and per-project reports have a cost to work with:
@@ -729,7 +731,39 @@ impl UsageService {
         };
 
         record.insert(connection).await?;
-        Ok(())
+        Ok(estimated_cost_microcents)
+    }
+
+    /// What a request `provider` serves would be recorded at if it used these
+    /// tokens, priced exactly as [`Self::log_usage_with_context`] prices it.
+    pub(crate) async fn expected_cost_microcents(
+        &self,
+        provider: &str,
+        model: &str,
+        input_tokens: i64,
+        output_tokens: i64,
+    ) -> i64 {
+        let cache = PromptTokensDetails::default();
+        let catalogue = self
+            .estimate_cost_microcents(
+                self.db.as_ref(),
+                provider,
+                model,
+                input_tokens,
+                output_tokens,
+                cache,
+            )
+            .await;
+        recorded_cost_microcents(
+            provider,
+            model,
+            catalogue,
+            input_tokens,
+            output_tokens,
+            cache,
+            UsageCount::OneRequest,
+        )
+        .0
     }
 
     /// Get usage summary (totals) for a time range with optional filters.

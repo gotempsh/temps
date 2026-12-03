@@ -236,6 +236,9 @@ fn completion_error(purpose: &str, model: &str, error: AiGatewayError) -> AiErro
         AiGatewayError::BudgetExceeded {
             retry_after_secs, ..
         } => (Kind::BudgetExceeded, None, Some(*retry_after_secs)),
+        AiGatewayError::BudgetHeld {
+            retry_after_secs, ..
+        } => (Kind::RateLimited, None, Some(*retry_after_secs)),
         AiGatewayError::TranslationError { .. }
         | AiGatewayError::Validation { .. }
         | AiGatewayError::Encryption(_)
@@ -1118,6 +1121,7 @@ impl AiService for GatewayAiService {
                     ..AiRequestContext::default()
                 },
                 UsageKind::ChatCompletions,
+                None,
             ),
             None => byte_stream,
         };
