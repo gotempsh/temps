@@ -293,8 +293,12 @@ jobs:
             org.opencontainers.image.version=${{ needs.prepare-context.outputs.sandbox_image_version }}
             org.opencontainers.image.title=temps-sandbox-${{ matrix.runtime }}
             org.opencontainers.image.description=Temps workspace sandbox image (${{ matrix.runtime }} runtime, beta channel)
-          cache-from: type=gha,scope=sandbox-${{ matrix.runtime }}
-          cache-to: type=gha,scope=sandbox-${{ matrix.runtime }},mode=max
+          # A registry cache, as daemon-images.yml has: layers of six runtimes on
+          # two architectures took 16GB of the 50GB Actions cache, which evicted
+          # the musl build cache that rust-tests.yml depends on. `main` only, and
+          # never on a dry run. A failed export must not fail the publication.
+          cache-from: type=registry,ref=ghcr.io/${{ github.repository_owner }}/temps-sandbox-${{ matrix.runtime }}:beta-buildcache
+          cache-to: ${{ github.ref == 'refs/heads/main' && (github.event_name != 'workflow_dispatch' || inputs.dry_run != true) && format('type=registry,ref=ghcr.io/{0}/temps-sandbox-{1}:beta-buildcache,mode=max,ignore-error=true', github.repository_owner, matrix.runtime) || '' }}
 
   # ─────────────────────────────────────────────────────────────────────
   # Preview gateway has its own crate + own Dockerfile, no shared bundle
@@ -371,8 +375,9 @@ jobs:
             org.opencontainers.image.version=${{ needs.prepare-context.outputs.gateway_version }}
             org.opencontainers.image.title=temps-preview-gateway
             org.opencontainers.image.description=Temps preview gateway (beta channel)
-          cache-from: type=gha,scope=preview-gateway
-          cache-to: type=gha,scope=preview-gateway,mode=max
+          # See the sandbox images above.
+          cache-from: type=registry,ref=ghcr.io/${{ github.repository_owner }}/temps-preview-gateway:beta-buildcache
+          cache-to: ${{ github.ref == 'refs/heads/main' && (github.event_name != 'workflow_dispatch' || inputs.dry_run != true) && format('type=registry,ref=ghcr.io/{0}/temps-preview-gateway:beta-buildcache,mode=max,ignore-error=true', github.repository_owner) || '' }}
       - name: Set up Cosign for runtime image
         if: ${{ github.event_name != 'workflow_dispatch' || inputs.dry_run != true }}
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4

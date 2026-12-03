@@ -21,11 +21,9 @@ name: Release
 # Rust build caches that `rust-tests.yml` and the e2e job depend on. That is
 # what turned the Compose Security job's musl build from ~5 minutes into 81.
 #
-# Reads stay: `sandbox-images-beta.yml` writes the `sandbox-*` and
-# `preview-gateway` scopes from `main`, where they *are* readable from a tag.
-# If cross-nightly layer reuse becomes worth it, use a registry-backed cache
-# (`type=registry,ref=ghcr.io/...:buildcache`) — it does not touch the 10GB
-# Actions cache budget and is readable across refs.
+# The sandbox and preview-gateway image layers come from a registry cache
+# (`:beta-buildcache`) that `sandbox-images-beta.yml` writes from `main`: it
+# does not touch the Actions cache budget and is readable across refs.
 
 # Libraries-only releases: a `libraries/vX.Y.Z-beta.N` tag publishes the SDKs
 # and the CLI prepared for it in .github/releases/prepared.json and skips the
@@ -1903,10 +1901,9 @@ jobs:
             org.opencontainers.image.version=${{ needs.prepare-sandbox-context.outputs.sandbox_image_version }}
             org.opencontainers.image.title=temps-sandbox-${{ matrix.runtime }}
             org.opencontainers.image.description=Temps workspace sandbox image (${{ matrix.runtime }} runtime)
-          # Read-only: `sandbox-images-beta.yml` populates this scope from
-          # `main`, where it is readable by every ref. See the "Actions cache is
-          # read-only here" note at the top of this file.
-          cache-from: type=gha,scope=sandbox-${{ matrix.runtime }}
+          # Read-only: `sandbox-images-beta.yml` writes it from `main`. See the
+          # "Actions cache is read-only here" note at the top of this file.
+          cache-from: type=registry,ref=ghcr.io/${{ github.repository_owner }}/temps-sandbox-${{ matrix.runtime }}:beta-buildcache
 
 
       - name: Record runtime image digest
@@ -1996,7 +1993,7 @@ jobs:
             org.opencontainers.image.title=temps-preview-gateway
             org.opencontainers.image.description=Temps preview gateway — routes ws-<sid>-<port> hosts to sandbox containers
           # Read-only, same reasoning as the sandbox images above.
-          cache-from: type=gha,scope=preview-gateway
+          cache-from: type=registry,ref=ghcr.io/${{ github.repository_owner }}/temps-preview-gateway:beta-buildcache
 
       - name: Record runtime image digest
         env:
