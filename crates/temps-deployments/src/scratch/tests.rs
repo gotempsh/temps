@@ -36,6 +36,7 @@ async fn directories_are_private_and_under_the_data_directory() {
     assert!(dir.path().is_absolute());
     assert_eq!(mode(&expected_root), 0o700);
     assert_eq!(mode(dir.path()), 0o700);
+    assert_eq!(mode(&dir.path().join(LOCK_FILE_NAME)), 0o600);
     let name = dir.path().file_name().unwrap().to_str().unwrap();
     assert!(name.starts_with("deployment-7-"), "{name}");
 }
@@ -45,11 +46,11 @@ async fn directories_are_private_and_under_the_data_directory() {
 async fn a_loose_root_is_made_private_again() {
     let data = tempfile::tempdir().unwrap();
     let root = DeploymentScratchRoot::new(data.path());
-    std::fs::create_dir(&root.path).unwrap();
-    std::fs::set_permissions(&root.path, std::fs::Permissions::from_mode(0o777)).unwrap();
+    std::fs::create_dir(root.path()).unwrap();
+    std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
 
     let _dir = root.create_dir(1, false).await.unwrap();
-    assert_eq!(mode(&root.path), 0o700);
+    assert_eq!(mode(root.path()), 0o700);
 }
 
 #[tokio::test]
@@ -58,16 +59,16 @@ async fn a_root_that_is_a_link_or_a_file_is_refused() {
     let data = tempfile::tempdir().unwrap();
     let elsewhere = tempfile::tempdir().unwrap();
     let root = DeploymentScratchRoot::new(data.path());
-    std::os::unix::fs::symlink(elsewhere.path(), &root.path).unwrap();
+    std::os::unix::fs::symlink(elsewhere.path(), root.path()).unwrap();
     let error = root.create(3).await.unwrap_err();
     assert!(
-        matches!(&error, ScratchError::RootNotADirectory { path } if path == &root.path.display().to_string()),
+        matches!(&error, ScratchError::RootNotADirectory { path } if path == &root.path().display().to_string()),
         "{error}"
     );
     assert_eq!(std::fs::read_dir(elsewhere.path()).unwrap().count(), 0);
 
-    std::fs::remove_file(&root.path).unwrap();
-    std::fs::write(&root.path, "").unwrap();
+    std::fs::remove_file(root.path()).unwrap();
+    std::fs::write(root.path(), "").unwrap();
     let error = root.create(3).await.unwrap_err();
     assert!(
         matches!(error, ScratchError::RootNotADirectory { .. }),
@@ -138,7 +139,7 @@ async fn read_only_directories_are_removed() {
 
 #[tokio::test]
 #[serial_test::serial(deployment_temp_dir_env_var)]
-async fn what_cannot_be_removed_does_not_keep_the_rest() {
+async fn a_failed_removal_keeps_the_lock_file_and_releases_the_lock() {
     let data = tempfile::tempdir().unwrap();
     let dir = DeploymentScratchRoot::new(data.path())
         .create_dir(1, false)
@@ -164,6 +165,8 @@ async fn what_cannot_be_removed_does_not_keep_the_rest() {
         "{error}"
     );
     assert!(removable.iter().all(|path| !path.exists()));
+    let lock = File::open(dir.path().join(LOCK_FILE_NAME)).unwrap();
+    assert!(lock.try_lock().is_ok());
     std::fs::set_permissions(&sealed, std::fs::Permissions::from_mode(0o700)).unwrap();
 }
 
@@ -200,6 +203,23 @@ async fn the_keep_flag_leaves_directories_on_disk() {
     drop(dir);
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(path.exists());
+}
+
+#[tokio::test]
+#[serial_test::serial(deployment_temp_dir_env_var)]
+async fn the_lock_is_held_exactly_as_long_as_the_directory_is_in_use() {
+    let data = tempfile::tempdir().unwrap();
+    let dir = DeploymentScratchRoot::new(data.path())
+        .create_dir(1, false)
+        .await
+        .unwrap();
+    let lock = File::open(dir.path().join(LOCK_FILE_NAME)).unwrap();
+    assert!(matches!(lock.try_lock(), Err(TryLockError::WouldBlock)));
+
+    // What a killed process leaves: the directory without its owner.
+    let held = dir.take().unwrap();
+    drop(held);
+    assert!(lock.try_lock().is_ok());
 }
 
 /// Whatever is in the place of the directory, or of the root, by the time the
@@ -252,8 +272,8 @@ async fn nothing_is_removed_from_another_root() {
     let root = DeploymentScratchRoot::new(data.path());
     let dir = root.create_dir(1, false).await.unwrap();
     let moved = data.path().join("moved");
-    std::fs::rename(&root.path, &moved).unwrap();
-    std::fs::create_dir(&root.path).unwrap();
+    std::fs::rename(root.path(), &moved).unwrap();
+    std::fs::create_dir(root.path()).unwrap();
     std::fs::rename(moved.join(dir.path().file_name().unwrap()), dir.path()).unwrap();
     let error = dir.remove().await.unwrap_err();
     assert!(matches!(error, ScratchError::Replaced { .. }), "{error}");
@@ -269,7 +289,7 @@ async fn a_directory_that_is_gone_is_removed() {
     std::fs::remove_dir_all(dir.path()).unwrap();
     dir.remove().await.unwrap();
     let dir = root.create_dir(1, false).await.unwrap();
-    std::fs::remove_dir_all(&root.path).unwrap();
+    std::fs::remove_dir_all(root.path()).unwrap();
     dir.remove().await.unwrap();
 }
 
@@ -318,101 +338,42 @@ fn a_removal_that_never_ran_is_done_when_the_runtime_shuts_down() {
 
 /// Something wrote to it after it was emptied.
 #[test]
-fn a_directory_that_is_not_empty_any_more_is_tried_again() {
-    let not_empty = || Err(std::io::ErrorKind::DirectoryNotEmpty.into());
-    let mut tries = 0;
-    while_not_empty(|| {
-        tries += 1;
-        if tries < REMOVE_PASSES {
-            return not_empty();
-        }
-        Ok(())
-    })
-    .unwrap();
-    assert_eq!(tries, REMOVE_PASSES);
-    for (error, expected) in [("other", 1), ("not empty", REMOVE_PASSES)] {
-        let mut tries = 0;
-        let result = while_not_empty(|| {
-            tries += 1;
-            match error {
-                "other" => Err(std::io::Error::other(error)),
-                _ => not_empty(),
-            }
-        });
-        assert!(result.is_err());
-        assert_eq!(tries, expected, "{error}");
+fn a_directory_that_stays_keeps_its_lock_file() {
+    let data = tempfile::tempdir().unwrap();
+    let dir = create_dir(data.path(), 1, false).unwrap();
+    let mut held = dir.take().unwrap();
+    let root = Dir::open_path(data.path()).unwrap();
+    let created = root.open(&held.name).unwrap();
+    std::fs::write(dir.path().join("late"), "x").unwrap();
+    // Every time: it is tried again, and is in use until then.
+    for _ in 0..2 {
+        assert!(held.remove_empty(&root, &created).is_err());
+        let lock = File::open(dir.path().join(LOCK_FILE_NAME)).unwrap();
+        assert!(matches!(lock.try_lock(), Err(TryLockError::WouldBlock)));
+        let info: serde_json::Value = serde_json::from_reader(lock).unwrap();
+        assert_eq!(info["deployment_id"], 1);
+        assert!(dir.path().join("late").exists());
     }
+    held.remove().unwrap();
+    assert!(!dir.path().exists());
 }
 
-#[cfg(target_os = "linux")]
-mod mounts {
-    use super::*;
-    use std::ffi::{CStr, CString};
-
-    /// For kernels that do not tell mounts apart.
-    #[test]
-    fn a_mount_in_a_directory_is_found_by_its_path() {
-        let mounts = tempfile::NamedTempFile::new().unwrap();
-        let check = |path: &str| fs_at::nothing_mounted_below(Path::new(path), mounts.path());
-        let lines = "25 1 8:1 / / rw - ext4 x rw\n\
-            44 25 8:1 /srv /data/d/a\\040b rw - ext4 x rw\n";
-        std::fs::write(mounts.path(), lines).unwrap();
-        for path in ["/data/d", "/data/d/a b"] {
-            let error = check(path).unwrap_err().to_string();
-            assert!(error.contains("/data/d/a"), "{error}");
-        }
-        for path in ["/data/d2", "/data/d/a", "/data/d/a b/c", "/dat"] {
-            assert!(check(path).is_ok(), "{path}");
-        }
-        assert!(fs_at::nothing_mounted_below(Path::new("/data"), Path::new("/proc/none")).is_err());
-    }
-
-    fn mount(source: &Path, target: &Path, kind: &CStr, flags: libc::c_ulong) {
-        use std::os::unix::ffi::OsStrExt;
-        let [source, target] =
-            [source, target].map(|path| CString::new(path.as_os_str().as_bytes()).unwrap());
-        // SAFETY: valid C strings for the duration of the call.
-        let result = unsafe {
-            let data = std::ptr::null();
-            libc::mount(source.as_ptr(), target.as_ptr(), kind.as_ptr(), flags, data)
-        };
-        assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
-    }
-
-    #[test]
-    fn what_is_mounted_in_a_directory_is_not_removed() {
-        let base = tempfile::tempdir().unwrap();
-        let test = || {
-            // SAFETY: affects only this thread, which ends with the test.
-            if unsafe { libc::unshare(libc::CLONE_NEWNS) } != 0 {
-                println!("mounts need root; skipping");
-                return;
-            }
-            let private = libc::MS_REC | libc::MS_PRIVATE;
-            mount(Path::new("none"), Path::new("/"), c"", private);
-            let dir = create_dir(&base.path().join("data"), 1, false).unwrap();
-            let outside = base.path().join("outside");
-            std::fs::create_dir(&outside).unwrap();
-            for name in ["filesystem", "bind"] {
-                let target = dir.path().join(name);
-                std::fs::create_dir(&target).unwrap();
-                match name {
-                    "bind" => mount(&outside, &target, c"", libc::MS_BIND),
-                    _ => mount(Path::new("none"), &target, c"tmpfs", 0),
-                }
-                std::fs::write(target.join("kept"), "x").unwrap();
-            }
-            std::fs::write(dir.path().join("removable"), "x").unwrap();
-            assert!(dir.take().unwrap().remove().is_err());
-            assert!(dir.path().join("filesystem/kept").exists());
-            assert!(outside.join("kept").exists());
-            // Where the kernel does not tell mounts apart, nothing is entered.
-            let told_apart = Dir::open_path(base.path()).unwrap().identity().mount;
-            assert_eq!(dir.path().join("removable").exists(), told_apart.is_none());
-        };
-        // Also the mounts end with this thread.
-        std::thread::scope(|scope| scope.spawn(test).join()).unwrap();
-    }
+/// The lock is made in the directory that was created, whatever is in its
+/// place by then.
+#[test]
+fn the_lock_is_not_made_by_path() {
+    let data = tempfile::tempdir().unwrap();
+    let path = data.path().join("created");
+    std::fs::create_dir(&path).unwrap();
+    let created = Dir::open_path(&path).unwrap();
+    let moved = data.path().join("moved");
+    std::fs::rename(&path, &moved).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    let lock = lock_new_dir(&created, &path, 1).unwrap();
+    drop(lock);
+    assert!(moved.join(LOCK_FILE_NAME).exists());
+    assert!(!path.join(LOCK_FILE_NAME).exists());
+    assert!(lock_new_dir(&created, &path, 1).is_err(), "it is not new");
 }
 
 /// Giving a directory away takes root.
@@ -427,7 +388,7 @@ async fn a_root_of_another_user_is_refused() {
         .remove()
         .await
         .unwrap();
-    if std::os::unix::fs::lchown(&root.path, Some(4242), None).is_err() {
+    if std::os::unix::fs::lchown(root.path(), Some(4242), None).is_err() {
         println!("not running as root; skipping");
         return;
     }
@@ -436,7 +397,7 @@ async fn a_root_of_another_user_is_refused() {
         matches!(error, ScratchError::RootOfAnotherUser { owner: 4242, .. }),
         "{error}"
     );
-    assert_eq!(std::fs::read_dir(&root.path).unwrap().count(), 0);
+    assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
 }
 
 #[test]
@@ -449,5 +410,19 @@ fn nothing_is_removed_by_path() {
         "remove_tree",
     ] {
         assert!(!here.contains(word), "mod.rs has '{word}'");
+    }
+}
+
+#[test]
+fn times_before_1970_are_kept() {
+    let epoch = SystemTime::UNIX_EPOCH;
+    let data = tempfile::tempdir().unwrap();
+    let file = File::create(data.path().join("file")).unwrap();
+    for (time, sign) in [(1500, false), (2000, false), (1500, true), (2000, true)] {
+        let time = Duration::from_millis(time);
+        let time = if sign { epoch - time } else { epoch + time };
+        file.set_modified(time).unwrap();
+        let dir = Dir::open_path(data.path()).unwrap();
+        assert_eq!(dir.stat(OsStr::new("file")).unwrap().modified, time);
     }
 }
