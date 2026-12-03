@@ -17,7 +17,7 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use chrono::Utc;
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, DatabaseConnection, DbErr, EntityTrait,
-    QueryFilter, QueryOrder, SqlErr,
+    QueryFilter, QueryOrder, QuerySelect, SqlErr, TransactionTrait,
 };
 use serde::Serialize;
 use temps_core::secret_string::SecretString;
@@ -87,6 +87,10 @@ pub fn is_awaiting_secret(integration: &IntegrationModel) -> bool {
         .trim()
         .is_empty()
 }
+
+/// Inserts tried when another create keeps taking the project's slot for the
+/// provider and giving it up again.
+const CREATE_ATTEMPTS: u32 = 3;
 
 /// A pasted secret without its surrounding whitespace, or a validation error
 /// when nothing is left. Both create and update go through here: an empty
@@ -180,16 +184,6 @@ impl RevenueIntegrationService {
             });
         }
 
-        // Enforce invariant at the service layer so we can return a
-        // typed error before hitting the partial unique index.
-        if let Some(existing) = self
-            .find_active_integration(input.project_id, &input.provider)
-            .await?
-        {
-            return resume_or_duplicate(existing, signing_secret.is_some());
-        }
-
-        let token = generate_path_token()?;
         let encrypted = match signing_secret {
             Some(secret) => self.encryption.encrypt_string(secret).map_err(|e| {
                 RevenueError::EncryptionFailed {
@@ -202,30 +196,41 @@ impl RevenueIntegrationService {
             None => String::new(),
         };
 
-        let model = IntegrationActiveModel {
-            project_id: Set(input.project_id),
-            provider: Set(input.provider.clone()),
-            webhook_path_token: Set(token),
-            webhook_signing_secret_encrypted: Set(encrypted),
-            status: Set(STATUS_PENDING.to_string()),
-            last_event_at: Set(None),
-            ..Default::default()
-        };
-
-        match model.insert(self.db.as_ref()).await {
-            Ok(inserted) => Ok(CreateIntegrationOutcome::Created(inserted)),
-            Err(error) if matches!(error.sql_err(), Some(SqlErr::UniqueConstraintViolation(_))) => {
-                // A concurrent create won the partial unique index between
-                // our check and this insert: answer as if it had been there.
-                match self
-                    .find_active_integration(input.project_id, &input.provider)
-                    .await?
-                {
-                    Some(existing) => resume_or_duplicate(existing, signing_secret.is_some()),
-                    None => Err(error.into()),
-                }
+        let mut attempts_left = CREATE_ATTEMPTS;
+        loop {
+            // Enforce invariant at the service layer so we can return a
+            // typed error before hitting the partial unique index.
+            if let Some(existing) = self
+                .find_active_integration(input.project_id, &input.provider)
+                .await?
+            {
+                return resume_or_duplicate(existing, signing_secret.is_some());
             }
-            Err(error) => Err(error.into()),
+
+            let model = IntegrationActiveModel {
+                project_id: Set(input.project_id),
+                provider: Set(input.provider.clone()),
+                webhook_path_token: Set(generate_path_token()?),
+                webhook_signing_secret_encrypted: Set(encrypted.clone()),
+                status: Set(STATUS_PENDING.to_string()),
+                last_event_at: Set(None),
+                ..Default::default()
+            };
+
+            attempts_left -= 1;
+            match model.insert(self.db.as_ref()).await {
+                Ok(inserted) => return Ok(CreateIntegrationOutcome::Created(inserted)),
+                // A concurrent create won the partial unique index between our
+                // check and this insert. Check again: answer as if its row had
+                // been there, or insert if it is already deleted.
+                Err(error)
+                    if attempts_left > 0
+                        && matches!(
+                            error.sql_err(),
+                            Some(SqlErr::UniqueConstraintViolation(_))
+                        ) => {}
+                Err(error) => return Err(error.into()),
+            }
         }
     }
 
@@ -346,8 +351,6 @@ impl RevenueIntegrationService {
     ) -> Result<SigningSecretUpdate, RevenueError> {
         let new_secret = normalize_signing_secret(new_secret)?;
 
-        let row = self.get(project_id, integration_id).await?;
-        let was_awaiting_secret = is_awaiting_secret(&row);
         let encrypted = self.encryption.encrypt_string(new_secret).map_err(|e| {
             RevenueError::EncryptionFailed {
                 project_id,
@@ -355,9 +358,23 @@ impl RevenueIntegrationService {
             }
         })?;
 
+        // Locked, so that of two concurrent updates only the first to write
+        // is reported (and audited) as the integration's first secret.
+        let txn = self.db.begin().await?;
+        let row = IntegrationEntity::find_by_id(integration_id)
+            .filter(revenue_integrations::Column::ProjectId.eq(project_id))
+            .lock_exclusive()
+            .one(&txn)
+            .await?
+            .ok_or(RevenueError::IntegrationNotFound {
+                integration_id,
+                project_id,
+            })?;
+        let was_awaiting_secret = is_awaiting_secret(&row);
         let mut active: IntegrationActiveModel = row.into();
         active.webhook_signing_secret_encrypted = Set(encrypted);
-        let integration = self.update_row(project_id, integration_id, active).await?;
+        let integration = active.update(&txn).await?;
+        txn.commit().await?;
         Ok(SigningSecretUpdate {
             integration,
             was_awaiting_secret,
@@ -969,15 +986,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn setting_the_secret_of_a_concurrently_deleted_integration_is_not_found() {
+    async fn rotating_the_token_of_a_concurrently_deleted_integration_is_not_found() {
         let db = MockDatabase::new(DatabaseBackend::Postgres)
             .append_query_results(vec![vec![awaiting_model(9)]])
             .append_query_errors(vec![sea_orm::DbErr::RecordNotUpdated])
             .into_connection();
-        let err = service(db)
-            .update_signing_secret(42, 9, "whsec_x")
-            .await
-            .unwrap_err();
+        let err = service(db).rotate_path_token(42, 9).await.unwrap_err();
         assert!(
             matches!(
                 err,

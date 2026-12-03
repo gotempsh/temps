@@ -19,7 +19,7 @@ import type { IntegrationResponse, ProviderDescriptor } from '../../api/types.ge
 import { client } from '../../lib/api-client.js'
 import { call, connect, resolveProjectFlag } from '../../lib/command-kit.js'
 import { promptPassword } from '../../ui/prompts.js'
-import { colors, header, icons, info, json as printJson, keyValue, list, newline, success } from '../../ui/output.js'
+import { colors, header, icons, info, json as printJson, keyValue, list, newline, success, warning } from '../../ui/output.js'
 import { ValidationError } from '../../utils/errors.js'
 
 interface ConnectOptions {
@@ -79,10 +79,20 @@ async function connectProvider(options: ConnectOptions, askSecret: AskSecret): P
   const url = webhookUrl(ingress.effective_url, integration.webhook_path)
 
   if (options.json) {
-    printJson({ ...integration, webhook_url: url, recommended_events: provider.recommended_events })
+    printJson({
+      ...integration,
+      webhook_url: url,
+      recommended_events: provider.recommended_events,
+      public_url: { configured: ingress.configured, reason: ingress.reason, setup_path: ingress.setup_path },
+    })
     return
   }
   printSetup(provider, integration, url)
+  if (!ingress.configured) {
+    warning(ingress.reason ?? `${provider.display_name} cannot reach this URL.`)
+    if (ingress.setup_path) info(`Set a public URL in the console: ${ingress.setup_path}`)
+    newline()
+  }
 
   const later = `Finish later with: ${colors.bold(finishCommand(project.id, integration.id))}`
   if (!process.stdin.isTTY) {

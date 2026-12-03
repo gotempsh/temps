@@ -172,6 +172,8 @@ export function ProjectRevenue({ project }: ProjectRevenueProps) {
 
   const integrationsSection = (
     <IntegrationsSection
+      // Keyed: it moves when setup finishes, and must keep its open dialogs.
+      key="integrations"
       projectId={project.id}
       integrations={integrations}
       onFinishSetup={openSetup}

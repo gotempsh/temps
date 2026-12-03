@@ -528,7 +528,7 @@ async fn revenue_list_integrations(
         (status = 200, body = IntegrationResponse, description = "Already waiting for its signing secret; nothing changed"),
         (status = 201, body = IntegrationResponse),
         (status = 400, description = "Validation error"),
-        (status = 409, description = "Already connected")
+        (status = 409, description = "Already connected, or a secret was sent while an integration is waiting for one: finish that one with `update-secret`")
     ),
     params(("project_id" = i32, Path)),
     tag = "Revenue",

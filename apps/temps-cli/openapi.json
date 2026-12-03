@@ -185969,7 +185969,7 @@
             "description": "Validation error"
           },
           "409": {
-            "description": "Already connected"
+            "description": "Already connected, or a secret was sent while an integration is waiting for one: finish that one with `update-secret`"
           }
         },
         "security": [

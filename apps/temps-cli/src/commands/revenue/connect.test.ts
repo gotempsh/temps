@@ -104,6 +104,27 @@ describe('temps revenue connect', () => {
     expect(result.stdout).toContain('/webhooks/revenue/stripe/tok')
   })
 
+  test('a URL the provider cannot reach says so, in text and in JSON', async () => {
+    const unreachable = {
+      effective_url: 'http://localho.st',
+      configured: false,
+      source: 'external_url_fallback',
+      reason: 'third parties cannot reach http://localho.st',
+      setup_path: '/settings#public-ingress',
+    }
+    const text = await run(['connect'], { 'GET /settings/public-ingress': unreachable })
+    expect(text.stdout + text.stderr).toContain(unreachable.reason)
+    expect(text.stdout).toContain(unreachable.setup_path)
+    const json = await run(['connect', '--json'], { 'GET /settings/public-ingress': unreachable })
+    expect(JSON.parse(json.stdout).public_url).toEqual({
+      configured: false,
+      reason: unreachable.reason,
+      setup_path: unreachable.setup_path,
+    })
+    const reachable = await run(['connect'])
+    expect(reachable.stdout).not.toContain('Set a public URL')
+  })
+
   test('an already connected provider fails with the API explanation', async () => {
     const result = await run(['connect'], {
       [CREATE]: () =>

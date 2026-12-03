@@ -794,6 +794,137 @@ async fn a_create_that_loses_the_insert_race_answers_like_the_row_was_there() {
     }
 }
 
+/// The winner of the insert race can be gone before the loser looks for it.
+/// A trigger refuses the first insert the way the index would.
+#[tokio::test]
+async fn a_create_whose_rival_is_already_gone_inserts() {
+    let Some(test_db) = try_test_db().await else {
+        return;
+    };
+    let conn = test_db.connection_arc();
+    insert_project(conn.as_ref(), 4005, "vanished-rival").await;
+    conn.execute_unprepared(
+        "CREATE SEQUENCE revenue_test_inserts;
+         CREATE FUNCTION revenue_test_refuse_first() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+           IF NEW.project_id = 4005 AND nextval('revenue_test_inserts') = 1 THEN
+             RAISE unique_violation;
+           END IF;
+           RETURN NEW;
+         END $$;
+         CREATE TRIGGER revenue_test_refuse_first BEFORE INSERT ON revenue_integrations
+         FOR EACH ROW EXECUTE FUNCTION revenue_test_refuse_first();",
+    )
+    .await
+    .expect("trigger");
+
+    let outcome = RevenueIntegrationService::new(
+        conn.clone(),
+        encryption(),
+        ProviderRegistry::default_registry(),
+    )
+    .create(CreateIntegrationInput {
+        project_id: 4005,
+        provider: "stripe".into(),
+        signing_secret: None,
+    })
+    .await;
+    assert!(
+        matches!(outcome, Ok(CreateIntegrationOutcome::Created(_))),
+        "{outcome:?}"
+    );
+}
+
+/// Two first secrets at once: the one that writes second replaced a secret and
+/// must not be reported as the first.
+#[tokio::test]
+async fn only_one_of_two_concurrent_secrets_is_the_first() {
+    let Some(test_db) = try_test_db().await else {
+        return;
+    };
+    let conn = test_db.connection_arc();
+    insert_project(conn.as_ref(), 4006, "two-secrets").await;
+    // One connection per update, so neither waits for the other's.
+    let mut services = Vec::new();
+    for _ in 0..2 {
+        services.push(RevenueIntegrationService::new(
+            Arc::new(
+                Database::connect(test_db.database_url.as_str())
+                    .await
+                    .expect("connection"),
+            ),
+            encryption(),
+            ProviderRegistry::default_registry(),
+        ));
+    }
+    let id = services[0]
+        .create(CreateIntegrationInput {
+            project_id: 4006,
+            provider: "stripe".into(),
+            signing_secret: None,
+        })
+        .await
+        .expect("create")
+        .into_integration()
+        .id;
+
+    // Hold the row until both updates are waiting for it.
+    let holder = Database::connect(test_db.database_url.as_str())
+        .await
+        .expect("holder connection");
+    let txn = holder.begin().await.expect("begin");
+    txn.execute_unprepared(&format!(
+        "SELECT 1 FROM revenue_integrations WHERE id = {id} FOR UPDATE"
+    ))
+    .await
+    .expect("lock row");
+    let updates: Vec<_> = services
+        .into_iter()
+        .enumerate()
+        .map(|(n, service)| {
+            tokio::spawn(async move {
+                service
+                    .update_signing_secret(4006, id, &format!("whsec_{n}"))
+                    .await
+            })
+        })
+        .collect();
+    let waiting = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        loop {
+            let row = conn
+                .query_one(Statement::from_string(
+                    DatabaseBackend::Postgres,
+                    "SELECT COUNT(*) AS n FROM pg_stat_activity \
+                     WHERE datname = current_database() AND wait_event_type = 'Lock' \
+                     AND query LIKE '%revenue_integrations%'",
+                ))
+                .await
+                .expect("read activity")
+                .expect("row");
+            if row.try_get::<i64>("", "n").expect("n") >= 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(waiting.is_ok(), "the updates never met at the row");
+    txn.commit().await.expect("release row");
+
+    let mut first = Vec::new();
+    for update in updates {
+        first.push(
+            update
+                .await
+                .expect("join")
+                .expect("update")
+                .was_awaiting_secret,
+        );
+    }
+    first.sort_unstable();
+    assert_eq!(first, [false, true]);
+}
+
 /// Two creates at once: the partial unique index lets one insert through, and
 /// the other answers with the same integration instead of a database error.
 #[tokio::test]

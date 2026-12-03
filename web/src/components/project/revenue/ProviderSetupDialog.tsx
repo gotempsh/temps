@@ -6,6 +6,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Loader2 } from 'lucide-react'
 import { type ReactNode, useState } from 'react'
 import { useForm } from 'react-hook-form'
+import { Link } from 'react-router'
 import { z } from 'zod'
 import {
   revenueCreateIntegrationMutation,
@@ -39,6 +40,8 @@ import {
   SelectValue,
 } from '@/components/ui/select'
 import { Skeleton } from '@/components/ui/skeleton'
+import { usePublicIngress } from '@/hooks/usePublicIngress'
+import { isInternalConsolePath } from '@/lib/cloud-telemetry-activation'
 import { httpStatusOf } from '@/lib/http-error-status'
 import { getErrorMessage } from '@/utils/errorHandling'
 import { providerGuide } from './provider-guides'
@@ -300,6 +303,7 @@ function RegisterWebhookStep({
         path={revenueWebhookPath(integration.webhook_path)}
         label="Copy webhook URL"
       />
+      <UnreachableUrlWarning />
     </SetupStep>
   )
 
@@ -382,6 +386,22 @@ function SetupStep({
         {children}
       </div>
     </li>
+  )
+}
+
+/** The provider cannot deliver to a URL Temps knows is not public. */
+function UnreachableUrlWarning() {
+  const { status } = usePublicIngress()
+  if (!status || status.configured) return null
+  return (
+    <p role="alert" className="text-xs text-warning-strong">
+      {status.reason ?? 'Third parties cannot reach this URL.'}{' '}
+      {isInternalConsolePath(status.setup_path) && (
+        <Link to={status.setup_path} className="underline">
+          Set a public URL
+        </Link>
+      )}
+    </p>
   )
 }
 

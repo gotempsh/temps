@@ -75,7 +75,7 @@ describe('PublicCallbackUrl', () => {
     expect(html).not.toContain('aria-label="Copy webhook URL"')
   })
 
-  describe('styling and keyboard access', () => {
+  describe('styling', () => {
     const known = (queryClient: QueryClient) => {
       queryClient.setQueryData(getPublicIngressStatusOptions().queryKey, {
         effective_url: 'https://hooks.example.com',
@@ -102,7 +102,14 @@ describe('PublicCallbackUrl', () => {
 
       expect(classes).toContain('bg-muted')
       expect(classes).toContain('px-2')
-      expect(classes).toContain('overflow-auto')
+    })
+
+    test('a URL longer than its space wraps instead of scrolling sideways', () => {
+      const html = render(known)
+
+      expect(html).toContain('[overflow-wrap:anywhere]')
+      expect(html).not.toContain('overflow-auto')
+      expect(html).not.toContain('whitespace-nowrap')
     })
 
     test('a vertical-padding override replaces the default instead of adding to it', () => {

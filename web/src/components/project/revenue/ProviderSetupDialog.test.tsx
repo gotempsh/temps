@@ -183,6 +183,24 @@ test('an empty or blank secret is explained and never sent', async () => {
   expect(secrets).toEqual([])
 })
 
+test('a URL the provider cannot reach says so and links to the fix', async () => {
+  renderRevenue({
+    'GET /settings/public-ingress': () =>
+      jsonResponse({
+        effective_url: 'http://localho.st',
+        configured: false,
+        source: 'external_url_fallback',
+        reason: 'Third parties cannot reach http://localho.st.',
+        setup_path: '/settings#public-ingress',
+      }),
+  })
+  const ui = await getWebhookUrl()
+  expect(await ui.findByText(/cannot reach http:\/\/localho\.st/)).toBeTruthy()
+  expect(
+    ui.getByRole('link', { name: 'Set a public URL' }).getAttribute('href')
+  ).toBe('/settings#public-ingress')
+})
+
 test('closing half-way keeps the integration, and Finish setup continues it', async () => {
   renderRevenue()
   const ui = await getWebhookUrl()
@@ -195,6 +213,7 @@ test('closing half-way keeps the integration, and Finish setup continues it', as
     await screen.findByText(/recorded once the signing secret is saved/)
   ).toBeTruthy()
   expect(screen.queryByText(/Send a test webhook/)).toBeNull()
+  const heading = screen.getByText('Payment providers')
   fireEvent.click(screen.getByRole('button', { name: 'Finish setup' }))
   const resumed = await dialog()
   expect(await resumed.findByText(WEBHOOK_URL)).toBeTruthy()
@@ -209,6 +228,12 @@ test('closing half-way keeps the integration, and Finish setup continues it', as
   })
   fireEvent.click(resumed.getByRole('button', { name: 'Save secret' }))
   expect(await resumed.findByText('Stripe connected')).toBeTruthy()
+  // The section moves below the metrics without being remounted, so what is
+  // being edited in it survives.
+  await waitFor(() =>
+    expect(screen.queryByText('Waiting for signing secret')).toBeNull()
+  )
+  expect(screen.getByText('Payment providers')).toBe(heading)
   // Resuming never creates a second integration.
   expect(created).toHaveLength(1)
   expect(secrets).toEqual([{ signing_secret: SECRET }])

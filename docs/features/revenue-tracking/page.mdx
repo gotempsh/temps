@@ -121,7 +121,7 @@ https://app.temps.example.com/api/webhooks/revenue/stripe/a1b2c3d4e5f6a7b8c9d0e1
 The integration is now **Waiting for signing secret**. Closing the dialog loses nothing: the integration stays listed on the Revenue tab, and **Finish setup** opens the same URL and events again and takes the secret.
 
 <Note>
-The `webhook_path_token` is random and unguessable, but it only routes the request. What authenticates a delivery is its signature. Until a signing secret is saved nothing can be verified, so every delivery is refused with `409` and nothing is recorded. Providers retry failed deliveries, so events sent in between arrive once the secret is saved.
+The `webhook_path_token` is random and unguessable, but it only routes the request. What authenticates a delivery is its signature. Until a signing secret is saved nothing can be verified, so every delivery is refused with `409` and nothing is recorded. Providers retry failed deliveries for a limited time, so events sent in between arrive if the secret is saved soon. Stripe retries for up to three days in live mode, and three times over a few hours in a sandbox; after that, resend them from its dashboard.
 </Note>
 
 ### Step 2: Register the webhook with your provider

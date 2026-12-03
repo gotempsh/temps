@@ -99293,7 +99293,7 @@ export type RevenueCreateIntegrationErrors = {
      */
     400: unknown;
     /**
-     * Already connected
+     * Already connected, or a secret was sent while an integration is waiting for one: finish that one with `update-secret`
      */
     409: unknown;
 };
