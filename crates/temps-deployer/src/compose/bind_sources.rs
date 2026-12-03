@@ -143,6 +143,13 @@ struct Seed {
     previous: Option<PreviousSource>,
 }
 
+impl Seed {
+    /// Whether the whole checkout is mounted.
+    fn is_root(&self) -> bool {
+        self.storage == ComposeExecutor::stable_bind_name(".")
+    }
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct SeedPlan {
     seeds: Vec<Seed>,
@@ -877,7 +884,12 @@ fn measure_previous(
     for seed in seeds {
         if let Some(previous) = &seed.previous {
             if storage::is_unused(binds, &seed.storage)? {
-                previous.check_readable(&seed.written, &binds.join(&seed.storage), budget)?;
+                previous.check_readable(
+                    &seed.written,
+                    &binds.join(&seed.storage),
+                    seed.is_root(),
+                    budget,
+                )?;
             }
         }
     }
@@ -893,16 +905,27 @@ fn measure_seeds(
     budget: &mut CaptureBudget,
 ) -> Result<u64, ComposeError> {
     let previous = measure_previous(binds, seeds, budget)?;
-    if !staged_root.exists() {
-        return Ok(previous);
-    }
-    let staged = capture::measure_checkout_content(
-        staged_root,
-        staged_root,
-        "the staged volume content",
-        &mut CaptureBudget::for_checkout(),
-    )?;
+    let staged = measure_staged(staged_root, seeds, &mut CaptureBudget::for_checkout())?;
     Ok(previous.saturating_add(staged))
+}
+
+/// Each source on its own: the directory they are staged in is no content.
+fn measure_staged(
+    staged_root: &Path,
+    seeds: &[Seed],
+    budget: &mut CaptureBudget,
+) -> Result<u64, ComposeError> {
+    for seed in seeds {
+        let source = staged_root.join(&seed.storage);
+        match std::fs::symlink_metadata(&source) {
+            Ok(_) => {
+                capture::measure_checkout_content(staged_root, &source, &seed.written, budget)?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(storage_error(&source, error)),
+        }
+    }
+    Ok(budget.bytes())
 }
 
 async fn read_plan(generation_dir: &Path) -> Result<Option<SeedPlan>, ComposeError> {

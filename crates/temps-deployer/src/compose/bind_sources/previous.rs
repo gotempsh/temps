@@ -402,13 +402,14 @@ impl PreviousSource {
         &self,
         written: &str,
         storage: &Path,
+        is_root: bool,
         budget: &mut CaptureBudget,
     ) -> Result<(), ComposeError> {
         let check = |budget: &mut CaptureBudget| -> io::Result<()> {
             let (parent, name) = self.open_parent()?;
             match parent.entry(name)? {
                 Some(entry) if entry.kind == Kind::Directory => {
-                    check_dir(&parent.open_dir(name)?, budget)
+                    check_dir(&parent.open_dir(name)?, is_root, budget)
                 }
                 Some(entry) if entry.kind == Kind::File => {
                     budget.add(entry.size)?;
@@ -556,8 +557,13 @@ impl PreviousSource {
     }
 }
 
-fn check_dir(dir: &Dir, budget: &mut CaptureBudget) -> io::Result<()> {
+/// `is_root` as for [`PreviousSource::copy_dir_into`]: what is not copied is
+/// not counted either.
+fn check_dir(dir: &Dir, is_root: bool, budget: &mut CaptureBudget) -> io::Result<()> {
     for name in dir.names()? {
+        if is_root && name.to_str().is_some_and(excluded_at_root) {
+            continue;
+        }
         let Some(entry) = dir.entry(&name)? else {
             continue;
         };
@@ -570,7 +576,7 @@ fn check_dir(dir: &Dir, budget: &mut CaptureBudget) -> io::Result<()> {
         match entry.kind {
             Kind::Directory => {
                 budget.add(0)?;
-                check_dir(&dir.open_dir(&name).map_err(described)?, budget)?;
+                check_dir(&dir.open_dir(&name).map_err(described)?, false, budget)?;
             }
             Kind::File => {
                 budget.add(entry.size)?;

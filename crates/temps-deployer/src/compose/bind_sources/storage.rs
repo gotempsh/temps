@@ -520,8 +520,7 @@ fn adopt(
         Ok(()) | Err(_) => {}
     }
     let dir = parent.create_dir(&partial, 0o755)?;
-    let is_root = seed.storage == super::ComposeExecutor::stable_bind_name(".");
-    previous.copy_dir_into(&dir, staged, is_root, budget)?;
+    previous.copy_dir_into(&dir, staged, seed.is_root(), budget)?;
     // Replaces an empty directory, and nothing else.
     parent.rename(&partial, name)
 }

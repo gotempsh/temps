@@ -186,10 +186,13 @@ impl Dir {
         for suffix in ["-wal", "-journal"] {
             let mut journal = name.to_os_string();
             journal.push(suffix);
-            if self
-                .entry(&journal)?
-                .is_some_and(|entry| entry.size > 0 || entry.kind != Kind::File)
-            {
+            let entry = match self.entry(&journal) {
+                Ok(entry) => entry,
+                // No file can have that name.
+                Err(error) if error.kind() == io::ErrorKind::InvalidFilename => None,
+                Err(error) => return Err(error),
+            };
+            if entry.is_some_and(|entry| entry.size > 0 || entry.kind != Kind::File) {
                 return Ok(true);
             }
         }

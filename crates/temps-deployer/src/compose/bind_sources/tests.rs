@@ -958,6 +958,7 @@ fn links_on_the_way_to_previous_data_are_never_followed() {
             .check_readable(
                 "./volume",
                 Path::new("/srv/binds/data-0123"),
+                false,
                 &mut CaptureBudget::for_previous_stack(),
             )
             .unwrap_err()
@@ -973,6 +974,7 @@ fn links_on_the_way_to_previous_data_are_never_followed() {
         let readable = previous.check_readable(
             "./volume",
             Path::new("/srv/binds/data-0123"),
+            false,
             &mut CaptureBudget::for_previous_stack(),
         );
         fs::set_permissions(old.join("config"), fs::Permissions::from_mode(0o755)).unwrap();
@@ -995,6 +997,7 @@ fn previous_data_that_cannot_be_copied_refuses_the_deployment() {
         .check_readable(
             "./data",
             Path::new("/srv/binds/data-0123"),
+            false,
             &mut CaptureBudget::new(5, 100),
         )
         .unwrap_err()
@@ -1008,6 +1011,7 @@ fn previous_data_that_cannot_be_copied_refuses_the_deployment() {
             .check_readable(
                 "./data",
                 Path::new("/srv/binds/data-0123"),
+                false,
                 &mut CaptureBudget::for_previous_stack(),
             )
             .unwrap_err()
@@ -1019,6 +1023,7 @@ fn previous_data_that_cannot_be_copied_refuses_the_deployment() {
             .check_readable(
                 "./data",
                 Path::new("/srv/binds/data-0123"),
+                false,
                 &mut CaptureBudget::new(u64::MAX, 100),
             )
             .is_ok()
@@ -1336,11 +1341,104 @@ async fn the_limits_are_checked_again_before_the_previous_stack_stops() {
                 .executor
                 .file_generation_dir(PROJECT, &generation)
                 .join("seeds"),
-            &[seed_from(&old.join("data"), 0)],
+            &[Seed {
+                storage: name.clone(),
+                ..seed_from(&old.join("data"), 0)
+            }],
             &mut CaptureBudget::for_previous_stack(),
         )
         .unwrap(),
         // "app" and the staged "12345678".
         11
     );
+}
+
+/// Names that are valid, although a journal's next to them could not be.
+#[tokio::test]
+async fn a_file_with_the_longest_possible_name_is_not_refused() {
+    let host = Host::new();
+    let name = "n".repeat(250);
+    let path = format!("data/{name}");
+    let compose = volumes(&["./data:/data"]);
+    host.deploy(&compose, &[(&path, "v1")]).await;
+    let (model, _) = host.deploy(&compose, &[(&path, "v2")]).await;
+    assert_eq!(read(source(&model, 0).join(&name)), "v2");
+}
+
+/// What cannot be copied is found before anything else is.
+#[test]
+fn unsupported_entries_are_refused_while_measuring() {
+    let measure = |checkout: &Path| {
+        measure_checkout_content(
+            checkout,
+            &checkout.join("data"),
+            "volume './data'",
+            &mut CaptureBudget::for_checkout(),
+        )
+    };
+    let checkout = Host::checkout(&[("data/a", "12345")]);
+    symlink("missing", checkout.path().join("data/link")).unwrap();
+    assert_eq!(measure(checkout.path()).unwrap(), 5);
+    nix::unistd::mkfifo(
+        &checkout.path().join("data/pipe"),
+        nix::sys::stat::Mode::from_bits_truncate(0o600),
+    )
+    .unwrap();
+    let error = measure(checkout.path()).unwrap_err().to_string();
+    assert!(error.contains("data/pipe"), "{error}");
+
+    // Only some filesystems can hold such a name.
+    let checkout = Host::checkout(&[("data/a", "12345")]);
+    let name = std::os::unix::ffi::OsStrExt::from_bytes(b"bad-\xff");
+    let name: &std::ffi::OsStr = name;
+    if fs::write(checkout.path().join("data").join(name), "x").is_ok() {
+        let error = measure(checkout.path()).unwrap_err().to_string();
+        assert!(error.contains("UTF-8"), "{error}");
+    }
+}
+
+/// The limit is on what the stack mounts, and is the same both times.
+#[test]
+fn staged_content_is_measured_like_the_checkout_it_came_from() {
+    let dir = tempfile::tempdir().unwrap();
+    let staged = Host::checkout(&[("data-0123/a", "12345")]);
+    let seed = Seed {
+        previous: None,
+        ..seed_from(&dir.path().join("data"), 0)
+    };
+    let mut budget = CaptureBudget::new(u64::MAX, 2);
+    measure_checkout_content(
+        staged.path(),
+        &staged.path().join("data-0123"),
+        "volume './data'",
+        &mut budget,
+    )
+    .unwrap();
+    let mut budget = CaptureBudget::new(u64::MAX, 2);
+    assert_eq!(
+        measure_staged(staged.path(), &[seed], &mut budget).unwrap(),
+        5
+    );
+}
+
+/// The repository's `.git` is not copied, so it counts toward no limit.
+#[test]
+fn a_previous_checkout_is_measured_without_what_is_not_copied() {
+    let (_old, old) = previous_checkout(&[
+        (".git/objects/pack", "0123456789"),
+        ("data/.git/app", "01234"),
+    ]);
+    let previous = seed_from(&old, 0).previous.unwrap();
+    let check = |is_root: bool, bytes: u64| {
+        previous.check_readable(
+            ".",
+            Path::new("/srv/binds/data-0123"),
+            is_root,
+            &mut CaptureBudget::new(bytes, 100),
+        )
+    };
+    assert!(check(true, 5).is_ok());
+    assert!(check(true, 4).is_err());
+    assert!(check(false, 14).is_err());
+    assert!(check(false, 15).is_ok());
 }

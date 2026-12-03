@@ -1120,6 +1120,9 @@ pub async fn remove_verified(
 }
 
 #[cfg(test)]
+mod docker_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

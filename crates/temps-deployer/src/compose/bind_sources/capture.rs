@@ -3,6 +3,7 @@
 
 //! Copying what a stack mounts out of its checkout.
 
+use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
@@ -122,22 +123,42 @@ fn capture_error(from: &Path, label: &str, error: io::Error) -> ComposeError {
 
 fn measure_entry(checkout: &Path, from: &Path, budget: &mut CaptureBudget) -> io::Result<()> {
     let metadata = fs::symlink_metadata(from)?;
-    if !metadata.is_dir() {
-        return budget.add(if metadata.is_file() {
-            metadata.len()
-        } else {
-            0
-        });
+    let kind = metadata.file_type();
+    if kind.is_symlink() {
+        return budget.add(0);
+    }
+    if kind.is_file() {
+        return budget.add(metadata.len());
+    }
+    if !kind.is_dir() {
+        return Err(unsupported_kind(checkout, from));
     }
     budget.add(0)?;
     for entry in fs::read_dir(from)? {
         let entry = entry?;
-        let excluded = from == checkout && entry.file_name().to_str().is_some_and(excluded_at_root);
-        if !excluded {
+        let name = entry.file_name();
+        let utf8 = utf8_name(&entry, &name)?;
+        if !(from == checkout && excluded_at_root(utf8)) {
             measure_entry(checkout, &entry.path(), budget)?;
         }
     }
     Ok(())
+}
+
+fn unsupported_kind(checkout: &Path, from: &Path) -> io::Error {
+    io::Error::other(format!(
+        "'{}' is neither a file, a directory nor a symbolic link",
+        from.strip_prefix(checkout).unwrap_or(from).display()
+    ))
+}
+
+fn utf8_name<'a>(entry: &fs::DirEntry, name: &'a OsStr) -> io::Result<&'a str> {
+    name.to_str().ok_or_else(|| {
+        io::Error::other(format!(
+            "the name of '{}' is not valid UTF-8",
+            entry.path().display()
+        ))
+    })
 }
 
 /// Copy one file or directory of the checkout, keeping permission bits.
@@ -176,22 +197,14 @@ fn copy_entry(
         return set_mode(to, metadata.permissions().mode());
     }
     if !kind.is_dir() {
-        return Err(io::Error::other(format!(
-            "'{}' is neither a file, a directory nor a symbolic link",
-            from.strip_prefix(checkout).unwrap_or(from).display()
-        )));
+        return Err(unsupported_kind(checkout, from));
     }
     budget.add(0)?;
     fs::create_dir(to)?;
     for entry in fs::read_dir(from)? {
         let entry = entry?;
         let name = entry.file_name();
-        let Some(utf8) = name.to_str() else {
-            return Err(io::Error::other(format!(
-                "the name of '{}' is not valid UTF-8",
-                entry.path().display()
-            )));
-        };
+        let utf8 = utf8_name(&entry, &name)?;
         if from == checkout && excluded_at_root(utf8) {
             continue;
         }
