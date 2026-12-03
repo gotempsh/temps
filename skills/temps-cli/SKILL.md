@@ -189,7 +189,6 @@ write:
 
 ```bash
 bunx @temps-sdk/cli@beta context list
-bunx @temps-sdk/cli@beta context show production
 bunx @temps-sdk/cli@beta --target-context production whoami
 ```
 
