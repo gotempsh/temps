@@ -66,7 +66,7 @@ impl WorkloadTls {
             rcgen::ExtendedKeyUsagePurpose::ServerAuth,
         )?;
         // The provider the rest of the workspace takes from
-        // `temps_core::tls_provider` (ADR-124), named directly because this
+        // `temps_core::tls_provider` (ADR-125), named directly because this
         // crate does not depend on `temps-core`. The workspace's
         // `prefer-post-quantum` rustls feature puts X25519MLKEM768 first.
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());

@@ -1186,7 +1186,7 @@ mod tests {
     }
 
     /// A visitor that offers the post-quantum hybrid, as current browsers
-    /// do, gets it from an edge node's public listener (ADR-124).
+    /// do, gets it from an edge node's public listener (ADR-125).
     #[test]
     fn the_public_listener_agrees_on_the_hybrid_key_exchange_when_the_visitor_offers_it() {
         assert_eq!(

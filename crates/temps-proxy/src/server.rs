@@ -997,7 +997,7 @@ pub fn setup_proxy_server(
 /// No key exchange group list is set, on purpose: the listener then offers
 /// what the linked OpenSSL offers by default, which for the vendored OpenSSL
 /// 3.6 is the X25519MLKEM768 hybrid first and the classical groups after it
-/// (ADR-124). `public_tls_tests` holds both halves of that against a real
+/// (ADR-125). `public_tls_tests` holds both halves of that against a real
 /// listener, so setting a group list here, or linking an OpenSSL without the
 /// hybrid, fails a test instead of silently dropping it.
 fn public_tls_settings(

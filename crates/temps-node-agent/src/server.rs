@@ -2902,7 +2902,7 @@ pub(crate) mod tests {
     }
 
     /// The control plane and a node agent, both on this release, exchange
-    /// keys with the post-quantum hybrid (ADR-124).
+    /// keys with the post-quantum hybrid (ADR-125).
     #[test]
     fn the_control_plane_and_the_agent_agree_on_the_hybrid_key_exchange() {
         let agent = agent_identity();

@@ -31,7 +31,7 @@ disallowed-methods = [
     { path = "tokio::sync::mpsc::unbounded_channel", reason = "use a bounded mpsc::channel with an explicit overflow policy (CLAUDE.md: Scalability & Efficiency)" },
 
     # `ring` has no ML-KEM, so a TLS configuration built on it can only do
-    # classical key exchange. Temps' provider comes from one place (ADR-124).
+    # classical key exchange. Temps' provider comes from one place (ADR-125).
     # The exception is a test that needs a peer from before the switch.
-    { path = "rustls::crypto::ring::default_provider", reason = "use temps_core::tls_provider::crypto_provider() or install_default(); ring cannot negotiate the X25519MLKEM768 hybrid (ADR-124)" },
+    { path = "rustls::crypto::ring::default_provider", reason = "use temps_core::tls_provider::crypto_provider() or install_default(); ring cannot negotiate the X25519MLKEM768 hybrid (ADR-125)" },
 ]
