@@ -1125,12 +1125,12 @@ pub async fn deploy_from_image(
         (None, Some(ext_id)) => {
             let external_image = state
                 .remote_deployment_service
-                .get_external_image(ext_id)
+                .get_external_image(project_id, ext_id)
                 .await
                 .map_err(|e| {
                     error!("Failed to get external image {}: {}", ext_id, e);
                     match e {
-                        RemoteDeploymentError::ImageNotFound(_) => {
+                        RemoteDeploymentError::ImageNotFound { .. } => {
                             problemdetails::new(StatusCode::NOT_FOUND)
                                 .with_title("External Image Not Found")
                                 .with_detail(format!("External image with ID {} not found", ext_id))
@@ -1140,13 +1140,6 @@ pub async fn deploy_from_image(
                             .with_detail(e.to_string()),
                     }
                 })?;
-
-            // Verify the external image belongs to the same project
-            if external_image.project_id != project_id {
-                return Err(problemdetails::new(StatusCode::BAD_REQUEST)
-                    .with_title("Invalid External Image")
-                    .with_detail("External image does not belong to this project"));
-            }
 
             (external_image.image_ref, Some(ext_id))
         }
@@ -1438,12 +1431,12 @@ pub async fn deploy_from_static(
     // 3. Verify static bundle exists and belongs to project
     let bundle = state
         .remote_deployment_service
-        .get_static_bundle(req.static_bundle_id)
+        .get_static_bundle(project_id, req.static_bundle_id)
         .await
         .map_err(|e| {
             error!("Failed to get static bundle: {}", e);
             match e {
-                RemoteDeploymentError::BundleNotFound(_) => {
+                RemoteDeploymentError::BundleNotFound { .. } => {
                     problemdetails::new(StatusCode::NOT_FOUND)
                         .with_title("Static Bundle Not Found")
                         .with_detail(e.to_string())
@@ -1453,12 +1446,6 @@ pub async fn deploy_from_static(
                     .with_detail(e.to_string()),
             }
         })?;
-
-    if bundle.project_id != project_id {
-        return Err(problemdetails::new(StatusCode::BAD_REQUEST)
-            .with_title("Invalid Bundle")
-            .with_detail("Static bundle does not belong to this project"));
-    }
 
     // 4. Generate deployment slug using project slug (canonical hostname source —
     //    must match the normal git-push path so URLs read `<project>-<n>`, not `<env>-<n>`)
@@ -2600,12 +2587,12 @@ pub async fn get_remote_external_image(
 
     let image = state
         .remote_deployment_service
-        .get_external_image(image_id)
+        .get_external_image(project_id, image_id)
         .await
         .map_err(|e| {
             error!("Failed to get external image: {}", e);
             match e {
-                RemoteDeploymentError::ImageNotFound(_) => {
+                RemoteDeploymentError::ImageNotFound { .. } => {
                     problemdetails::new(StatusCode::NOT_FOUND)
                         .with_title("Image Not Found")
                         .with_detail(e.to_string())
@@ -2645,12 +2632,12 @@ pub async fn delete_external_image(
 
     state
         .remote_deployment_service
-        .delete_external_image(image_id)
+        .delete_external_image(project_id, image_id)
         .await
         .map_err(|e| {
             error!("Failed to delete external image: {}", e);
             match e {
-                RemoteDeploymentError::ImageNotFound(_) => {
+                RemoteDeploymentError::ImageNotFound { .. } => {
                     problemdetails::new(StatusCode::NOT_FOUND)
                         .with_title("Image Not Found")
                         .with_detail(e.to_string())
@@ -2755,12 +2742,12 @@ pub async fn get_static_bundle(
 
     let bundle = state
         .remote_deployment_service
-        .get_static_bundle(bundle_id)
+        .get_static_bundle(project_id, bundle_id)
         .await
         .map_err(|e| {
             error!("Failed to get static bundle: {}", e);
             match e {
-                RemoteDeploymentError::BundleNotFound(_) => {
+                RemoteDeploymentError::BundleNotFound { .. } => {
                     problemdetails::new(StatusCode::NOT_FOUND)
                         .with_title("Bundle Not Found")
                         .with_detail(e.to_string())
@@ -2800,12 +2787,12 @@ pub async fn delete_static_bundle(
 
     state
         .remote_deployment_service
-        .delete_static_bundle(bundle_id)
+        .delete_static_bundle(project_id, bundle_id)
         .await
         .map_err(|e| {
             error!("Failed to delete static bundle: {}", e);
             match e {
-                RemoteDeploymentError::BundleNotFound(_) => {
+                RemoteDeploymentError::BundleNotFound { .. } => {
                     problemdetails::new(StatusCode::NOT_FOUND)
                         .with_title("Bundle Not Found")
                         .with_detail(e.to_string())

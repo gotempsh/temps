@@ -117,7 +117,7 @@
     },
     "temps-deployments": {
       "handler_db_access": 2,
-      "lazy_error_variants": 33,
+      "lazy_error_variants": 31,
       "anyhow_in_library": 30,
       "files_over_3000_lines": 2,
       "functions_over_300_lines": 20
