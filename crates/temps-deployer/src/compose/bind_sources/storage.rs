@@ -89,12 +89,16 @@ struct Intents {
 }
 
 impl Intents {
-    fn open(records: &Path, name: &str) -> io::Result<Self> {
+    /// Start over with `unresolved`, in one step: a process that dies here
+    /// leaves either what was there or this.
+    fn start(records: &Path, name: &str, unresolved: &[Intent]) -> io::Result<Self> {
         let path = intents_path(records, name);
-        let file = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)?;
+        let mut file = tempfile::NamedTempFile::new_in(records)?;
+        for intent in unresolved {
+            file.write_all(&intent.line()?)?;
+        }
+        file.as_file().sync_all()?;
+        let file = file.persist(&path).map_err(|error| error.error)?;
         Ok(Self { path, file })
     }
 
@@ -104,9 +108,7 @@ impl Intents {
             inode,
             written: written.clone(),
         };
-        let mut line = serde_json::to_vec(&intent).map_err(io::Error::other)?;
-        line.push(b'\n');
-        self.file.write_all(&line)
+        self.file.write_all(&intent.line()?)
     }
 
     /// Drop what the saved record says as well.
@@ -137,6 +139,12 @@ fn read_intents(records: &Path, name: &str) -> io::Result<Vec<Intent>> {
 }
 
 impl Intent {
+    fn line(&self) -> io::Result<Vec<u8>> {
+        let mut line = serde_json::to_vec(self).map_err(io::Error::other)?;
+        line.push(b'\n');
+        Ok(line)
+    }
+
     /// Whether the file was moved into place and still is there.
     fn is_installed(&self, parent: &Dir, storage: &OsStr) -> io::Result<bool> {
         let found = || -> io::Result<Option<Entry>> {
@@ -155,9 +163,16 @@ impl Intent {
         };
         match found() {
             Ok(entry) => Ok(entry.is_some_and(|entry| entry.inode == self.inode)),
-            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => Err(error),
-            // Something else is there now.
-            Err(_) => Ok(false),
+            // Something else, or nothing, is there now.
+            Err(error)
+                if matches!(
+                    error.raw_os_error(),
+                    Some(nix::libc::ENOENT | nix::libc::ENOTDIR | nix::libc::ELOOP)
+                ) =>
+            {
+                Ok(false)
+            }
+            Err(error) => Err(error),
         }
     }
 }
@@ -182,6 +197,39 @@ fn read_record(records: &Path, name: &str) -> Result<Option<Record>, ComposeErro
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(storage_error(&path, error)),
     }
+}
+
+/// Whether Temps ever put repository content into this storage.
+pub(super) fn has_record(records: &Path, name: &str) -> Result<bool, ComposeError> {
+    Ok(read_record(records, name)?.is_some())
+}
+
+/// Note that any storage of the project may be written to from now on.
+pub(super) fn assume_writable(records: &Path) -> Result<(), ComposeError> {
+    let entries = match fs::read_dir(records) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(storage_error(records, error)),
+    };
+    let _lock = lock(records)?;
+    for entry in entries {
+        let entry = entry.map_err(|error| storage_error(records, error))?;
+        let file_name = entry.file_name();
+        let Some(name) = file_name
+            .to_str()
+            .and_then(|name| name.strip_suffix(".json"))
+            .filter(|name| !name.ends_with(".previous"))
+        else {
+            continue;
+        };
+        if let Some(mut record) = read_record(records, name)? {
+            if record.read_only {
+                record.read_only = false;
+                write_record(records, name, &record)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn write_record(records: &Path, name: &str, record: &Record) -> Result<(), ComposeError> {
@@ -506,6 +554,12 @@ pub(super) fn apply_seed(
             if is_unused(binds, &seed.storage)? {
                 adopt(&parent, &name, &staged, seed, binds, budget).map_err(failed)?;
             }
+            if let Some(mut record) = read_record(records, &seed.storage)? {
+                if record.read_only != seed.read_only {
+                    record.read_only = seed.read_only;
+                    write_record(records, &seed.storage, &record)?;
+                }
+            }
             fs::create_dir_all(&storage)
                 .or_else(|error| match fs::symlink_metadata(&storage) {
                     Ok(_) => Ok(()),
@@ -545,22 +599,13 @@ pub(super) fn apply_seed(
                 record.files.insert(intent.path, intent.written);
             }
             Ok(false) => {}
-            // The application closed the directory to Temps, so whether it
-            // was written is for a later deployment to find out.
+            // The application closed the directory to Temps, or the disk
+            // failed: for a later deployment to find out.
             Err(_) => unresolved.push(intent),
         }
     }
     write_record(records, &seed.storage, &record)?;
-    match fs::remove_file(intents_path(records, &seed.storage)) {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(failed(error)),
-        Ok(()) | Err(_) => {}
-    }
-    let mut intents = Intents::open(records, &seed.storage).map_err(failed)?;
-    for intent in &unresolved {
-        intents
-            .add(&intent.path, intent.inode, &intent.written)
-            .map_err(failed)?;
-    }
+    let intents = Intents::start(records, &seed.storage, &unresolved).map_err(failed)?;
 
     let mut merge = Merge {
         record,
@@ -860,7 +905,7 @@ impl Merge {
 /// Write a file or link under a temporary name and move it into place, so a
 /// container never sees half of it. `before_move` gets its inode first. A
 /// replaced file keeps its owner.
-fn write_leaf(
+pub(super) fn write_leaf(
     dir: &Dir,
     name: &OsStr,
     staged: &Path,

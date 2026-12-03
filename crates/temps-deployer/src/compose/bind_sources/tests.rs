@@ -7,8 +7,11 @@ use super::capture::{
     check_free_space, copy_checkout_content, measure_checkout_content, require_free_space,
     CaptureBudget,
 };
+use super::nofollow::Dir;
 use super::previous::is_checkout_path;
-use super::storage::{apply_seed, disposition, read_pending, write_pending};
+use super::storage::{
+    apply_seed, disposition, read_pending, staged_content, write_leaf, write_pending,
+};
 use super::*;
 use crate::compose::test_support::{disabled_executor, executor_with_checks_disabled};
 use sha2::Digest;
@@ -1236,36 +1239,51 @@ fn replace(file: &Path, content: &str) {
     fs::rename(temporary, file).unwrap();
 }
 
-/// What makes that possible is saved before any file is put in place.
+/// What makes that possible is saved before a file is put in place.
 #[test]
 fn a_file_is_noted_before_it_is_put_in_place() {
     let dir = tempfile::tempdir().unwrap();
-    let staged = Host::checkout(&[("data-0123/a", "v1"), ("data-0123/b", "v1")]);
-    let binds = dir.path().join("binds");
-    let records = dir.path().join("records");
-    let seed = Seed {
-        previous: None,
-        ..seed_from(&dir.path().join("data"), 0)
+    let staged = Host::checkout(&[("a", "v2")]);
+    fs::write(dir.path().join("a"), "v1").unwrap();
+    let target = Dir::open(dir.path()).unwrap();
+    let write = |before_move: &mut dyn FnMut(u64) -> std::io::Result<()>| {
+        let metadata = fs::symlink_metadata(staged.path().join("a")).unwrap();
+        let written = staged_content(&staged.path().join("a"), &metadata).unwrap();
+        let name = std::ffi::OsStr::new("a");
+        let staged = staged.path().join("a");
+        write_leaf(&target, name, &staged, &written, None, before_move)
     };
-    let apply = || {
-        apply_seed(
-            &binds,
-            &records,
-            staged.path(),
-            &seed,
-            &mut CaptureBudget::for_previous_copy(),
-        )
-    };
-    let intents = records.join("data-0123.writing.jsonl");
-    fs::create_dir_all(&intents).unwrap();
-    assert!(apply().is_err());
-    assert!(!binds.join("data-0123/a").exists());
+    let mut noted = 0;
+    let failed = write(&mut |inode| {
+        noted = inode;
+        Err(std::io::Error::other("not noted"))
+    });
+    assert!(failed.is_err());
+    assert_ne!(noted, 0);
+    assert_eq!(read(dir.path().join("a")), "v1");
+    // Nor is what was prepared left there.
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
 
-    fs::remove_dir(&intents).unwrap();
-    apply().unwrap();
-    assert_eq!(read(binds.join("data-0123/a")), "v1");
-    // The record says it now.
-    assert!(!intents.exists());
+    write(&mut |inode| {
+        assert_eq!(read(dir.path().join("a")), "v1");
+        noted = inode;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(read(dir.path().join("a")), "v2");
+    assert_eq!(fs::metadata(dir.path().join("a")).unwrap().ino(), noted);
+}
+
+/// The record says it once everything is in place.
+#[tokio::test]
+async fn notes_are_kept_only_while_they_are_needed() {
+    let host = Host::new();
+    let name = ComposeExecutor::stable_bind_name("data");
+    let records = host.executor.bind_records_dir(PROJECT);
+    host.deploy(&volumes(&["./data:/data"]), &[("data/a", "v1")])
+        .await;
+    assert!(records.join(format!("{name}.json")).exists());
+    assert!(!records.join(format!("{name}.writing.jsonl")).exists());
 }
 
 /// Neither a file that was not reached nor one the application wrote is
@@ -1560,4 +1578,55 @@ fn a_previous_checkout_is_measured_without_what_is_not_copied() {
     assert!(check(true, 4).is_err());
     assert!(check(false, 14).is_err());
     assert!(check(false, 15).is_ok());
+}
+
+/// What the running stack writes until it stops is never left behind in the
+/// storage of a volume that became read-only, whichever deployment last made
+/// it writable.
+#[tokio::test]
+async fn storage_mounted_writable_again_is_not_taken_for_read_only() {
+    let writable = volumes(&["./data:/data"]);
+    let read_only = volumes(&["./data:/data:ro"]);
+    let name = ComposeExecutor::stable_bind_name("data");
+    // Without its repository content, or from a stack without a repository,
+    // which has no plan to apply.
+    for has_checkout in [true, false] {
+        let host = Host::new();
+        host.deploy(&writable, &[("data/seed", "v1")]).await;
+        for _ in 0..2 {
+            host.deploy(&read_only, &[("data/seed", "v1")]).await;
+        }
+        if has_checkout {
+            host.deploy(&writable, &[("README", "x")]).await;
+        } else {
+            host.executor
+                .apply_bind_seeds(PROJECT, "deployment-9-inline")
+                .await
+                .unwrap();
+        }
+
+        let checkout = Host::checkout(&[("data/seed", "v1")]);
+        let (model, _, generation) = host.prepare(&read_only, checkout.path()).await.unwrap();
+        fs::write(host.binds().join(&name).join("late"), "rows").unwrap();
+        host.executor
+            .apply_bind_seeds(PROJECT, &generation)
+            .await
+            .unwrap();
+
+        assert_eq!(read(source(&model, 0).join("late")), "rows");
+    }
+}
+
+/// A read-only deployment while the repository lacks the path lets nothing
+/// write to its storage either.
+#[tokio::test]
+async fn storage_mounted_read_only_without_its_content_becomes_exact_again() {
+    let host = Host::new();
+    let read_only = volumes(&["./data:/data:ro"]);
+    host.deploy(&volumes(&["./data:/data"]), &[("data/seed", "v1")])
+        .await;
+    host.deploy(&read_only, &[("README", "x")]).await;
+    let (model, _) = host.deploy(&read_only, &[("data/seed", "v2")]).await;
+    assert!(source(&model, 0).starts_with(host.data.path().join(COMPOSE_FILES_DIR)));
+    assert_eq!(read(source(&model, 0).join("seed")), "v2");
 }

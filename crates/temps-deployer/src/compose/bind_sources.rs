@@ -346,7 +346,12 @@ impl ComposeExecutor {
                 storage::clear_pending(&records, name)?;
                 None
             };
-            if *disposition == Disposition::Seeded || adopted.is_some() {
+            // Without repository content there is nothing to put into it, but
+            // how it is mounted from now on is recorded all the same.
+            if *disposition == Disposition::Seeded
+                || adopted.is_some()
+                || storage::has_record(&records, name)?
+            {
                 plan.seeds.push(Seed {
                     written: source.written.clone(),
                     storage: name.clone(),
@@ -459,8 +464,11 @@ impl ComposeExecutor {
     ) -> Result<Vec<String>, ComposeError> {
         Self::validate_service_dir_name(generation)?;
         let generation_dir = self.file_generation_dir(project_name, generation);
-        // The stack may mount nothing from its checkout.
         let Some(plan) = read_plan(&generation_dir).await? else {
+            // The stack mounts nothing from its checkout, or has none: one
+            // written in Temps may mount the same storage, and write to it.
+            let records = self.bind_records_dir(project_name);
+            blocking(&generation_dir, move || storage::assume_writable(&records)).await?;
             return Ok(Vec::new());
         };
         let marker = generation_dir.join(STARTED_MARKER);
