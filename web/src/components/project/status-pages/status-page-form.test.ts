@@ -45,6 +45,7 @@ function monitor(id: number, name: string): MonitorResponse {
     id,
     name,
     project_id: 1,
+    accepted_statuses: [],
     environment_id: 1,
     monitor_type: 'web',
     monitor_url: `https://internal-${id}.example.test/health`,

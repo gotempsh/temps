@@ -7126,12 +7126,15 @@ export const getMonitor = <ThrowOnError extends boolean = false>(options: Option
 });
 
 /**
- * Update a monitor's name, check interval or check path
+ * Update a monitor's name, check interval, check path or accepted statuses
  *
  * Fields left out keep their stored value; at least one is required. The
  * monitor keeps its ID and uptime history. `check_interval_seconds` is
  * clamped like on create (minimum 30). Changing `check_path` discards probe
- * results still in flight for the old path.
+ * results still in flight for the old path. `accepted_statuses` takes codes,
+ * classes and ranges (`401`, `2xx`, `200-299`); an empty list goes back to
+ * the default, any response below 500. A monitor of a target outside Temps
+ * refuses it: use `check.expected_status`.
  */
 export const updateMonitor = <ThrowOnError extends boolean = false>(options: Options<UpdateMonitorData, ThrowOnError>): RequestResult<UpdateMonitorResponses, UpdateMonitorErrors, ThrowOnError> => (options.client ?? client).patch<UpdateMonitorResponses, UpdateMonitorErrors, ThrowOnError>({
     security: [{ scheme: 'bearer', type: 'http' }],

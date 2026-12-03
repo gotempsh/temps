@@ -43,6 +43,10 @@ pub struct Model {
     /// What each location reported on the latest check of a monitor checked
     /// from worker nodes. Written by the scheduler only.
     pub location_results: Option<Json>,
+    /// Which HTTP statuses count as up for an environment monitor: a JSON
+    /// list of codes, classes and ranges. `None` is the default, any
+    /// response below 500. Target monitors use `check_spec` instead.
+    pub accepted_statuses: Option<Json>,
     pub created_at: DBDateTime,
     pub updated_at: DBDateTime,
 }

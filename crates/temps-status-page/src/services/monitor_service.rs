@@ -18,12 +18,14 @@ use temps_core::{Job, JobQueue, MonitorCreatedJob, UtcDateTime};
 use temps_entities::{environments, status_checks, status_monitors};
 use tracing::{debug, warn};
 
+use super::checks::MonitorCheckKind;
 use super::db_retry::with_db_retry;
 use super::interval_history::record_interval_change;
 use super::types::{
-    normalize_check_interval_seconds, validate_check_path, CreateMonitorRequest, MonitorResponse,
-    MonitorStatus, StatusBucket, StatusCheckResponse, StatusPageError, UpdateMonitorRequest,
-    UptimeDataPoint, UptimeHistoryResponse, DEFAULT_CHECK_INTERVAL_SECS,
+    normalize_check_interval_seconds, validate_accepted_statuses, validate_check_path,
+    CreateMonitorRequest, MonitorResponse, MonitorStatus, StatusBucket, StatusCheckResponse,
+    StatusPageError, UpdateMonitorRequest, UptimeDataPoint, UptimeHistoryResponse,
+    DEFAULT_CHECK_INTERVAL_SECS,
 };
 
 const USER_CREATED_MONITOR_BOOTSTRAP_MESSAGE: &str =
@@ -214,6 +216,9 @@ impl UptimeCoverage {
 /// - `not_applicable`: every deployed monitor's environment runs a background
 ///   worker with no port, whose HTTP monitor is retired. Neutral, and left
 ///   out of the other tallies, like `no_address`.
+/// - `unknown`: the latest check of every remaining monitor could not verify
+///   the application (Temps answered in its place, or could not probe it).
+///   Not up and not down; such monitors are left out of the other tallies.
 /// - `degraded`: anything in between.
 fn project_monitor_status(
     monitor_count: i64,
@@ -222,10 +227,17 @@ fn project_monitor_status(
     major_outage_count: i64,
     no_address_count: i64,
     not_applicable_count: i64,
+    unverified_count: i64,
 ) -> &'static str {
-    let checked = monitor_count - undeployed_count - no_address_count - not_applicable_count;
+    let checked = monitor_count
+        - undeployed_count
+        - no_address_count
+        - not_applicable_count
+        - unverified_count;
     if monitor_count == 0 {
         "no_monitors"
+    } else if checked <= 0 && unverified_count > 0 {
+        "unknown"
     } else if checked <= 0 && no_address_count > 0 {
         "no_address"
     } else if checked <= 0 && not_applicable_count > 0 {
@@ -362,8 +374,7 @@ impl MonitorService {
     ) -> Option<UptimeMonitorIpBlock> {
         let last_check_error = last_check_error?;
         if !monitor.is_managed
-            || super::checks::MonitorCheckKind::from_stored(&monitor.check_kind)
-                != super::checks::MonitorCheckKind::Environment
+            || MonitorCheckKind::from_stored(&monitor.check_kind) != MonitorCheckKind::Environment
         {
             return None;
         }
@@ -650,6 +661,10 @@ impl MonitorService {
         if let Some(ref path) = request.check_path {
             validate_check_path(path)?;
         }
+        let accepted_statuses = match request.accepted_statuses.as_deref() {
+            Some(patterns) => validate_accepted_statuses(patterns)?,
+            None => None,
+        };
 
         let environment_project_id = environments::Entity::find_by_id(request.environment_id)
             .select_only()
@@ -675,6 +690,7 @@ impl MonitorService {
             name: Set(request.name),
             monitor_type: Set(request.monitor_type),
             check_path: Set(request.check_path),
+            accepted_statuses: Set(accepted_statuses.map(|patterns| serde_json::json!(patterns))),
             // Normalise at the write boundary rather than storing the
             // request verbatim and letting the scheduler silently clamp it.
             // `0`, `-120` and `i32::MAX` all used to round-trip through the
@@ -724,7 +740,7 @@ impl MonitorService {
         Ok(self.populate_monitor_url(response).await)
     }
 
-    /// Update a monitor's probe path without replacing the monitor row.
+    /// Update a monitor's settings without replacing the monitor row.
     /// Keeping the same row preserves its managed ownership and status-check history.
     pub async fn update_monitor(
         &self,
@@ -734,10 +750,11 @@ impl MonitorService {
         if request.name.is_none()
             && request.check_interval_seconds.is_none()
             && request.check_path.is_none()
+            && request.accepted_statuses.is_none()
         {
             return Err(StatusPageError::Validation(format!(
                 "nothing to update on monitor {monitor_id}: send at least one of \
-                 name, check_interval_seconds or check_path"
+                 name, check_interval_seconds, check_path or accepted_statuses"
             )));
         }
         let name = request
@@ -747,6 +764,20 @@ impl MonitorService {
             .transpose()?;
         if let Some(path) = request.check_path.as_deref() {
             validate_check_path(path)?;
+        }
+        let accepted_statuses = request
+            .accepted_statuses
+            .as_deref()
+            .map(validate_accepted_statuses)
+            .transpose()?;
+        if accepted_statuses.is_some() {
+            let monitor = self.find_monitor_model(monitor_id).await?;
+            if MonitorCheckKind::from_stored(&monitor.check_kind) != MonitorCheckKind::Environment {
+                return Err(StatusPageError::Validation(format!(
+                    "accepted_statuses does not apply to monitor {monitor_id}, which checks a \
+                     target outside Temps: set check.expected_status instead"
+                )));
+            }
         }
 
         let mut update = status_monitors::Entity::update_many()
@@ -777,6 +808,20 @@ impl MonitorService {
                 .col_expr(
                     status_monitors::Column::CheckPathRevision,
                     Expr::col(status_monitors::Column::CheckPathRevision).add(1_i64),
+                );
+        }
+
+        if let Some(accepted) = accepted_statuses {
+            // Checked again on the next sweep, so the new list shows at once.
+            // `updated_at` already discards a result judged by the old one.
+            update = update
+                .col_expr(
+                    status_monitors::Column::AcceptedStatuses,
+                    Expr::value(accepted.map(|patterns| serde_json::json!(patterns))),
+                )
+                .col_expr(
+                    status_monitors::Column::NextCheckAt,
+                    Expr::value(Option::<temps_core::UtcDateTime>::None),
                 );
         }
 
@@ -850,7 +895,7 @@ impl MonitorService {
     /// Get production health for multiple projects in one query.
     /// Checks only monitors linked to the "production" environment.
     /// Returns a simple status per project: operational, degraded, down,
-    /// not_deployed, no_address, not_applicable, or no_monitors (see
+    /// not_deployed, no_address, not_applicable, unknown, or no_monitors (see
     /// [`project_monitor_status`]).
     pub async fn get_projects_monitor_health(
         &self,
@@ -907,6 +952,7 @@ impl MonitorService {
             major_outage_count: i64,
             no_address_count: i64,
             not_applicable_count: i64,
+            unverified_count: i64,
             runtime_count: i64,
             runtime_healthy: i64,
             runtime_unhealthy: i64,
@@ -964,6 +1010,10 @@ impl MonitorService {
                     WHERE e.current_deployment_id IS NOT NULL AND worker.deployment_id IS NULL
                       AND lc.status = 'no_address'
                 ) as no_address_count,
+                COUNT(lc.status) FILTER (
+                    WHERE e.current_deployment_id IS NOT NULL AND worker.deployment_id IS NULL
+                      AND lc.status = 'unknown'
+                ) as unverified_count,
                 COUNT(*) FILTER (WHERE worker.deployment_id IS NOT NULL) as not_applicable_count,
                 COUNT(*) FILTER (WHERE rh.answers) AS runtime_count,
                 COUNT(*) FILTER (WHERE rh.answers AND rh.state = 'healthy') AS runtime_healthy,
@@ -1065,6 +1115,7 @@ impl MonitorService {
                 r.major_outage_count,
                 r.no_address_count,
                 r.not_applicable_count,
+                r.unverified_count,
             );
 
             health_map.insert(
@@ -1263,6 +1314,7 @@ impl MonitorService {
                 status: check.status,
                 response_time_ms: check.response_time_ms,
                 error_message: check.error_message,
+                http_status: check.http_status,
             })
             .collect();
 
@@ -1325,9 +1377,10 @@ impl MonitorService {
         )
         .await?;
 
-        // `status != 'unknown'` excludes create_monitor's synthetic bootstrap
-        // row (and a retired background-worker marker), which say nothing
-        // about whether the endpoint answered.
+        // `unknown` is create_monitor's synthetic bootstrap row, a retired
+        // background-worker marker or an unverified check, which say nothing
+        // about whether the endpoint answered: they bound the span of the
+        // check before them and have none of their own.
         //
         // `intervals` turns the recorded changes into disjoint spans
         // `[valid_from, valid_until)`, each with the interval that ran
@@ -1366,10 +1419,6 @@ impl MonitorService {
                 WHERE c.monitor_id = $1
                   AND c.checked_at >= $2 - make_interval(secs => $5)
                   AND c.checked_at < $3
-                  AND c.status != 'unknown'
-                  -- ADR 068: nobody could reach the environment, so nothing
-                  -- was monitored; neither up nor down.
-                  AND c.status != 'no_address'
             ),
             spans AS (
                 SELECT
@@ -1379,6 +1428,10 @@ impl MonitorService {
                         - GREATEST(checked_at, $2)
                     ))::float8 AS secs
                 FROM checks
+                -- Neither up nor down: the check was not one of the
+                -- application, or (ADR 068) nobody could reach it. Dropped
+                -- only here, so that such a check ends the span before it.
+                WHERE status NOT IN ('unknown', 'no_address')
             )
             SELECT
                 COALESCE(SUM(secs) FILTER (WHERE secs > 0 AND status = 'operational'), 0)::float8 AS up_secs,
@@ -1651,12 +1704,16 @@ impl MonitorService {
             last_check_status: Option<String>,
             last_check_at: Option<UtcDateTime>,
             last_check_error: Option<String>,
+            last_check_http_status: Option<i16>,
         }
 
         let monitor = self.find_monitor_model(monitor_id).await?;
 
-        // `status != 'unknown'` excludes create_monitor's synthetic bootstrap
-        // row from the "latest status" pick -- see uptime_coverage's comment.
+        // The latest check counts even when it could not verify the
+        // application: its reason is what the caller needs to see. Only
+        // create_monitor's synthetic bootstrap row ($4) is not a check.
+        // An unverified check has no response time, so it is not in the
+        // average either.
         let query = r#"
             WITH recent_checks AS (
                 SELECT
@@ -1664,19 +1721,21 @@ impl MonitorService {
                     response_time_ms,
                     checked_at,
                     error_message,
+                    http_status,
                     ROW_NUMBER() OVER (ORDER BY checked_at DESC) as rn
                 FROM status_checks
                 WHERE monitor_id = $1
                     AND checked_at >= $2
                     AND checked_at <= $3
-                    AND status != 'unknown'
+                    AND NOT (status = 'unknown' AND error_message IS NOT DISTINCT FROM $4)
             ),
             stats AS (
-                SELECT AVG(response_time_ms) as avg_response_time
+                SELECT AVG(response_time_ms) FILTER (WHERE status != 'unknown')
+                    as avg_response_time
                 FROM recent_checks
             ),
             latest AS (
-                SELECT status, checked_at, error_message
+                SELECT status, checked_at, error_message, http_status
                 FROM recent_checks
                 WHERE rn = 1
             )
@@ -1684,7 +1743,8 @@ impl MonitorService {
                 s.avg_response_time,
                 l.status as last_check_status,
                 l.checked_at as last_check_at,
-                l.error_message as last_check_error
+                l.error_message as last_check_error,
+                l.http_status as last_check_http_status
             FROM stats s
             CROSS JOIN latest l
         "#;
@@ -1692,7 +1752,12 @@ impl MonitorService {
         let stats = LatestStats::find_by_statement(sea_orm::Statement::from_sql_and_values(
             sea_orm::DatabaseBackend::Postgres,
             query,
-            vec![monitor_id.into(), start_time.into(), end_time.into()],
+            vec![
+                monitor_id.into(),
+                start_time.into(),
+                end_time.into(),
+                USER_CREATED_MONITOR_BOOTSTRAP_MESSAGE.into(),
+            ],
         ))
         .one(self.db.as_ref())
         .await?
@@ -1701,6 +1766,7 @@ impl MonitorService {
             last_check_status: None,
             last_check_at: None,
             last_check_error: None,
+            last_check_http_status: None,
         });
 
         let coverage = self.uptime_coverage(&monitor, start_time, end_time).await?;
@@ -1722,6 +1788,8 @@ impl MonitorService {
         Ok(super::types::CurrentStatusResponse {
             monitor_id,
             current_status,
+            last_check_message: stats.last_check_error,
+            last_check_http_status: stats.last_check_http_status,
             uptime_percentage: coverage.uptime_percentage(),
             avg_response_time_ms: stats.avg_response_time.and_then(decimal_to_f64),
             last_check_at: stats.last_check_at,
@@ -1956,6 +2024,7 @@ mod tests {
             location_results: None,
             created_at: now,
             updated_at: now,
+            accepted_statuses: None,
         }
     }
 
@@ -2046,6 +2115,7 @@ mod tests {
                     name: Some("  API health ".to_string()),
                     check_interval_seconds: Some(10),
                     check_path: None,
+                    accepted_statuses: None,
                 },
             )
             .await
@@ -2394,6 +2464,7 @@ mod tests {
                     environment_id: environment.id,
                     check_interval_seconds: Some(60),
                     check_path: Some("/api/ready".to_string()),
+                    accepted_statuses: None,
                 },
             )
             .await
@@ -2561,6 +2632,7 @@ mod tests {
                     environment_id: environment.id,
                     check_interval_seconds: Some(90),
                     check_path: Some("/user-health".to_string()),
+                    accepted_statuses: None,
                 },
             )
             .await
@@ -2694,6 +2766,7 @@ mod tests {
                     environment_id: foreign_environment.id,
                     check_interval_seconds: Some(60),
                     check_path: None,
+                    accepted_statuses: None,
                 },
             )
             .await;
@@ -2729,6 +2802,7 @@ mod tests {
                     environment_id: i32::MAX,
                     check_interval_seconds: Some(60),
                     check_path: None,
+                    accepted_statuses: None,
                 },
             )
             .await;
@@ -2762,6 +2836,7 @@ mod tests {
                     environment_id: 11,
                     check_interval_seconds: Some(60),
                     check_path: None,
+                    accepted_statuses: None,
                 },
             )
             .await;
@@ -3553,6 +3628,43 @@ mod tests {
         assert_eq!(status.unknown_seconds, 3_560);
     }
 
+    /// An unverified check says nothing of its own time, and ends what the one
+    /// before it said: a failure does not last until its grace period expires
+    /// once a check could no longer tell.
+    #[tokio::test]
+    async fn an_unverified_check_ends_the_span_before_it() {
+        let test_db = TestDatabase::with_migrations().await.unwrap();
+        let db = test_db.connection_arc();
+        let service = MonitorService::new(db.clone(), create_mock_config_service(&db));
+        let (start, end) = past_day_window();
+        let monitor_id = create_backdated_monitor(&db, start).await;
+        for boundary in ["unknown", "no_address"] {
+            status_checks::Entity::delete_many()
+                .filter(status_checks::Column::MonitorId.eq(monitor_id))
+                .exec(db.as_ref())
+                .await
+                .unwrap();
+            insert_minutely_checks(&db, monitor_id, start, |minute| {
+                Some(match minute {
+                    60 => "major_outage",
+                    61..=119 => boundary,
+                    _ => "operational",
+                })
+            })
+            .await;
+            let status = service
+                .get_current_status_with_timeframes(monitor_id, start, end)
+                .await
+                .unwrap();
+            assert_eq!(status.unknown_seconds, 59 * 60, "{boundary}");
+            assert_eq!(status.monitored_seconds, 86_400 - 59 * 60, "{boundary}");
+            let uptime = status.uptime_percentage.unwrap();
+            let monitored = (86_400 - 59 * 60) as f64;
+            let expected = 100.0 * (monitored - 60.0) / monitored;
+            assert!((uptime - expected).abs() < 0.02, "{uptime} {expected}");
+        }
+    }
+
     #[tokio::test]
     async fn monitor_with_no_checks_reports_no_uptime_and_unknown_buckets() {
         let test_db = TestDatabase::with_migrations().await.unwrap();
@@ -4227,61 +4339,347 @@ mod tests {
         assert_eq!(health.runtime_status.as_deref(), Some("unknown"));
     }
 
+    // ── accepted statuses and unverified checks ─────────────────────────────
+
+    /// Nothing a deployment syncs resets the list, and an empty one restores
+    /// the default.
+    #[tokio::test]
+    async fn accepted_statuses_are_stored_survive_a_deployment_and_reset() {
+        let Ok(test_db) = TestDatabase::with_migrations().await else {
+            println!("Docker not available, skipping");
+            return;
+        };
+        let db = test_db.connection_arc();
+        let service = MonitorService::new(db.clone(), create_mock_config_service(&db));
+        let project = create_test_project(&db).await;
+        let environment = create_test_environment(&db, project.id).await;
+        let managed = service
+            .ensure_monitor_for_environment(project.id, environment.id, &environment.name)
+            .await
+            .unwrap();
+        assert!(managed.accepted_statuses.is_empty(), "the default");
+
+        let accept = |patterns: &[&str]| UpdateMonitorRequest {
+            accepted_statuses: Some(patterns.iter().map(|p| p.to_string()).collect()),
+            ..Default::default()
+        };
+        // Due far from now, so the update has something to bring forward.
+        status_monitors::Entity::update_many()
+            .col_expr(
+                status_monitors::Column::NextCheckAt,
+                Expr::value(Utc::now() + chrono::Duration::hours(1)),
+            )
+            .filter(status_monitors::Column::Id.eq(managed.id))
+            .exec(db.as_ref())
+            .await
+            .unwrap();
+        let updated = service
+            .update_monitor(managed.id, accept(&[" 2XX ", "200 - 299", "401", "401"]))
+            .await
+            .unwrap();
+        assert_eq!(updated.accepted_statuses, ["2xx", "200-299", "401"]);
+        assert_eq!(updated.next_check_at, None, "checked on the next sweep");
+        assert!(updated.updated_at > managed.updated_at);
+
+        service
+            .update_managed_check_path_for_environment(project.id, environment.id, Some("/ready"))
+            .await
+            .unwrap();
+        service
+            .ensure_monitor_for_environment(project.id, environment.id, &environment.name)
+            .await
+            .unwrap();
+        let kept = service.get_monitor(managed.id).await.unwrap();
+        assert_eq!(kept.check_path.as_deref(), Some("/ready"));
+        assert_eq!(kept.accepted_statuses, ["2xx", "200-299", "401"]);
+
+        let reset = service
+            .update_monitor(managed.id, accept(&[]))
+            .await
+            .unwrap();
+        assert!(reset.accepted_statuses.is_empty());
+        let stored = service.find_monitor_model(managed.id).await.unwrap();
+        assert_eq!(stored.accepted_statuses, None, "NULL, not []");
+
+        let created = service
+            .create_monitor(
+                project.id,
+                CreateMonitorRequest {
+                    name: "Login".to_string(),
+                    monitor_type: "web".to_string(),
+                    environment_id: environment.id,
+                    accepted_statuses: Some(vec!["200".to_string()]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(created.accepted_statuses, ["200"]);
+    }
+
+    #[tokio::test]
+    async fn update_monitor_rejects_invalid_accepted_statuses_before_the_database() {
+        let db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection(),
+        );
+        let service = MonitorService::new(db.clone(), create_mock_config_service(&db));
+        let eleven: Vec<String> = (200..211).map(|code| code.to_string()).collect();
+        for invalid in [
+            vec!["ok".to_string()],
+            vec!["".to_string()],
+            vec!["99".to_string()],
+            vec!["600".to_string()],
+            vec!["6xx".to_string()],
+            vec!["299-200".to_string()],
+            eleven,
+        ] {
+            let error = service
+                .update_monitor(
+                    11,
+                    UpdateMonitorRequest {
+                        accepted_statuses: Some(invalid.clone()),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect_err("invalid");
+            assert!(
+                matches!(&error, StatusPageError::Validation(m) if m.contains("accepted_statuses")),
+                "{invalid:?}: {error}"
+            );
+        }
+        drop(service);
+        assert!(Arc::try_unwrap(db)
+            .expect("one owner")
+            .into_transaction_log()
+            .is_empty());
+    }
+
+    /// A target monitor has `check.expected_status`; two lists would disagree.
+    #[tokio::test]
+    async fn update_monitor_refuses_accepted_statuses_on_a_target_monitor() {
+        let mut target = mock_monitor(11, None);
+        target.check_kind = "http".to_string();
+        target.target = Some("https://status.example.com/".to_string());
+        let db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results([vec![target]])
+                .into_connection(),
+        );
+        let service = MonitorService::new(db.clone(), create_mock_config_service(&db));
+        let error = service
+            .update_monitor(
+                11,
+                UpdateMonitorRequest {
+                    accepted_statuses: Some(vec!["200".to_string()]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("a target monitor");
+        assert!(
+            matches!(&error, StatusPageError::Validation(m) if m.contains("expected_status")),
+            "{error}"
+        );
+    }
+
+    /// Uptime, the current status and project health agree about an accepted
+    /// 401 and about a check that verified nothing.
+    #[tokio::test]
+    async fn accepted_and_unverified_checks_read_the_same_everywhere() {
+        let Ok(test_db) = TestDatabase::with_migrations().await else {
+            println!("Docker not available, skipping");
+            return;
+        };
+        let db = test_db.connection_arc();
+        let service = MonitorService::new(db.clone(), create_mock_config_service(&db));
+        let project = create_test_project(&db).await;
+        let environment = create_production_environment(&db, project.id, true).await;
+        let monitor = service
+            .create_monitor(
+                project.id,
+                CreateMonitorRequest {
+                    name: "Production".to_string(),
+                    monitor_type: "web".to_string(),
+                    environment_id: environment.id,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        // Old enough for the window to have something to cover.
+        status_monitors::Entity::update_many()
+            .col_expr(
+                status_monitors::Column::CreatedAt,
+                Expr::value(Utc::now() - chrono::Duration::minutes(10)),
+            )
+            .filter(status_monitors::Column::Id.eq(monitor.id))
+            .exec(db.as_ref())
+            .await
+            .unwrap();
+        let project_status = || async {
+            service
+                .get_projects_monitor_health(&[project.id])
+                .await
+                .unwrap()[0]
+                .status
+                .clone()
+        };
+        // Only the bootstrap row: nothing checked yet, so not degraded.
+        assert_eq!(project_status().await, "unknown");
+        let status = service.get_current_status(monitor.id).await.unwrap();
+        assert_eq!(status.last_check_at, None);
+        assert_eq!(status.last_check_message, None);
+        // Dated now, so later than the checks recorded below.
+        status_checks::Entity::delete_many()
+            .filter(status_checks::Column::MonitorId.eq(monitor.id))
+            .exec(db.as_ref())
+            .await
+            .unwrap();
+
+        let record = |minutes: i64,
+                      status: &'static str,
+                      response: Option<i32>,
+                      message: &'static str,
+                      code: Option<i16>| {
+            let db = db.clone();
+            async move {
+                status_checks::ActiveModel {
+                    monitor_id: Set(monitor.id),
+                    status: Set(status.to_string()),
+                    response_time_ms: Set(response),
+                    checked_at: Set(Utc::now() - chrono::Duration::minutes(minutes)),
+                    error_message: Set(Some(message.to_string())),
+                    http_status: Set(code),
+                    ..Default::default()
+                }
+                .insert(db.as_ref())
+                .await
+                .unwrap();
+            }
+        };
+        record(4, "operational", Some(40), "Returning HTTP 401", Some(401)).await;
+        let status = service.get_current_status(monitor.id).await.unwrap();
+        assert_eq!(status.current_status, "operational");
+        assert_eq!(status.uptime_percentage, Some(100.0));
+        assert_eq!(
+            status.last_check_message.as_deref(),
+            Some("Returning HTTP 401")
+        );
+        assert_eq!(status.last_check_http_status, Some(401));
+        assert_eq!(project_status().await, "operational");
+
+        record(2, "unknown", None, "Temps answered HTTP 403 itself", None).await;
+        let status = service.get_current_status(monitor.id).await.unwrap();
+        assert_eq!(status.current_status, "unknown");
+        assert_eq!(
+            status.last_check_message.as_deref(),
+            Some("Temps answered HTTP 403 itself")
+        );
+        assert_eq!(status.last_check_http_status, None);
+        assert_eq!(
+            status.uptime_percentage,
+            Some(100.0),
+            "an unverified check is no downtime"
+        );
+        assert_eq!(status.downtime_seconds, 0);
+        assert_eq!(status.avg_response_time_ms, Some(40.0));
+        assert_eq!(project_status().await, "unknown");
+        let history = service
+            .get_uptime_history(monitor.id, Some(1))
+            .await
+            .unwrap();
+        assert_eq!(
+            history
+                .uptime_data
+                .iter()
+                .map(|point| point.http_status)
+                .collect::<Vec<_>>(),
+            [Some(401), None],
+            "the 401, then the unverified check"
+        );
+
+        // A real outage after it is one.
+        record(1, "major_outage", Some(9), "HTTP 503", Some(503)).await;
+        assert_eq!(project_status().await, "down");
+        let status = service.get_current_status(monitor.id).await.unwrap();
+        assert_eq!(status.current_status, "major_outage");
+        assert!(status.downtime_seconds > 0);
+    }
+
     // ── project_monitor_status ──────────────────────────────────────────────
 
     #[test]
     fn never_deployed_project_is_not_deployed_rather_than_down() {
         // One managed production monitor, environment never deployed: the
         // checker skips it, so there is no check row at all.
-        assert_eq!(project_monitor_status(1, 1, 0, 0, 0, 0), "not_deployed");
+        assert_eq!(project_monitor_status(1, 1, 0, 0, 0, 0, 0), "not_deployed");
     }
 
     #[test]
     fn project_without_monitors_is_no_monitors() {
-        assert_eq!(project_monitor_status(0, 0, 0, 0, 0, 0), "no_monitors");
+        assert_eq!(project_monitor_status(0, 0, 0, 0, 0, 0, 0), "no_monitors");
     }
 
     #[test]
     fn deployed_project_with_all_checks_passing_is_operational() {
-        assert_eq!(project_monitor_status(1, 0, 1, 0, 0, 0), "operational");
+        assert_eq!(project_monitor_status(1, 0, 1, 0, 0, 0, 0), "operational");
     }
 
     #[test]
     fn deployed_project_with_all_checks_failing_is_down() {
-        assert_eq!(project_monitor_status(2, 0, 0, 2, 0, 0), "down");
+        assert_eq!(project_monitor_status(2, 0, 0, 2, 0, 0, 0), "down");
     }
 
     /// An undeployed monitor alongside a healthy deployed one must not drag
     /// the project to "degraded".
     #[test]
     fn undeployed_monitors_do_not_count_against_deployed_ones() {
-        assert_eq!(project_monitor_status(2, 1, 1, 0, 0, 0), "operational");
-        assert_eq!(project_monitor_status(2, 1, 0, 1, 0, 0), "down");
+        assert_eq!(project_monitor_status(2, 1, 1, 0, 0, 0, 0), "operational");
+        assert_eq!(project_monitor_status(2, 1, 0, 1, 0, 0, 0), "down");
     }
 
     #[test]
     fn mixed_results_are_degraded() {
-        assert_eq!(project_monitor_status(3, 0, 1, 1, 0, 0), "degraded");
+        assert_eq!(project_monitor_status(3, 0, 1, 1, 0, 0, 0), "degraded");
+    }
+
+    /// A check that could not verify the application counts as neither, so it
+    /// cannot turn a project degraded, down or healthy on its own.
+    #[test]
+    fn unverified_checks_are_neutral() {
+        assert_eq!(project_monitor_status(1, 0, 0, 0, 0, 0, 1), "unknown");
+        assert_eq!(project_monitor_status(2, 1, 0, 0, 0, 0, 1), "unknown");
+        assert_eq!(project_monitor_status(2, 0, 0, 0, 1, 0, 1), "unknown");
+        assert_eq!(project_monitor_status(2, 0, 1, 0, 0, 0, 1), "operational");
+        assert_eq!(project_monitor_status(2, 0, 0, 1, 0, 0, 1), "down");
+        assert_eq!(project_monitor_status(3, 0, 1, 1, 0, 0, 1), "degraded");
     }
 
     /// ADR 068 D4: a monitor with nothing to probe is grey, never down, and
     /// never drags a checked one down.
     #[test]
     fn no_address_is_neutral() {
-        assert_eq!(project_monitor_status(1, 0, 0, 0, 1, 0), "no_address");
-        assert_eq!(project_monitor_status(2, 1, 0, 0, 1, 0), "no_address");
-        assert_eq!(project_monitor_status(2, 0, 1, 0, 1, 0), "operational");
-        assert_eq!(project_monitor_status(2, 0, 0, 1, 1, 0), "down");
+        assert_eq!(project_monitor_status(1, 0, 0, 0, 1, 0, 0), "no_address");
+        assert_eq!(project_monitor_status(2, 1, 0, 0, 1, 0, 0), "no_address");
+        assert_eq!(project_monitor_status(2, 0, 1, 0, 1, 0, 0), "operational");
+        assert_eq!(project_monitor_status(2, 0, 0, 1, 1, 0, 0), "down");
     }
 
     /// A background worker's retired HTTP monitor is neutral in the same way.
     #[test]
     fn not_applicable_is_neutral() {
-        assert_eq!(project_monitor_status(1, 0, 0, 0, 0, 1), "not_applicable");
-        assert_eq!(project_monitor_status(2, 1, 0, 0, 0, 1), "not_applicable");
-        assert_eq!(project_monitor_status(2, 0, 1, 0, 0, 1), "operational");
-        assert_eq!(project_monitor_status(2, 0, 0, 1, 0, 1), "down");
-        assert_eq!(project_monitor_status(2, 0, 0, 0, 1, 1), "no_address");
+        assert_eq!(
+            project_monitor_status(1, 0, 0, 0, 0, 1, 0),
+            "not_applicable"
+        );
+        assert_eq!(
+            project_monitor_status(2, 1, 0, 0, 0, 1, 0),
+            "not_applicable"
+        );
+        assert_eq!(project_monitor_status(2, 0, 1, 0, 0, 1, 0), "operational");
+        assert_eq!(project_monitor_status(2, 0, 0, 1, 0, 1, 0), "down");
+        assert_eq!(project_monitor_status(2, 0, 0, 0, 1, 1, 0), "no_address");
     }
 }
 

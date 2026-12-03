@@ -7889,7 +7889,7 @@ Manage uptime monitors for status pages
 - `status` - Get current status — all monitors for a project, or a single monitor by ID
 - `history` - Get monitor uptime history
 - `get-health` - Get monitor-based health summaries for multiple projects in a single query
-- `update` - Update a monitor's name, check interval or check path
+- `update` - Update a monitor's name, check interval, check path or healthy status codes
 - `get-bucketed-status` - Get bucketed status data for a monitor using TimescaleDB
 - `crons` - Crons commands
 - `http-checks` - Http checks commands
@@ -7919,6 +7919,7 @@ Create a new monitor for a project
 | `-i, --interval <seconds>` | Check interval in seconds (60, 300, 600, 900, 1800) | - | No |
 | `--check-path <path>` | HTTP health-check path (must start with "/", e.g. /api/healthz). Defaults to "/" for HTTP monitors. | - | No |
 | `--environment-id <id>` | Environment ID (default: 0 for production) | - | No |
+| `--accepted-statuses <codes>` | HTTP codes counted as healthy, e.g. 200 or 2xx,3xx or 200-299,401 (default: any response below 500) | - | No |
 | `-y, --yes` | Skip confirmation prompts (for automation) | - | No |
 
 ### `monitors add-target`
@@ -8051,7 +8052,7 @@ Get monitor-based health summaries for multiple projects in a single query
 
 ### `monitors update`
 
-Update a monitor's name, check interval or check path
+Update a monitor's name, check interval, check path or healthy status codes
 
 **Usage:** `monitors update <monitor-id> [options]`
 
@@ -8059,6 +8060,7 @@ Update a monitor's name, check interval or check path
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
+| `--accepted-statuses <value>` | Status code, class or range counted as healthy, e.g. 200, 2xx or 200-299 (replaces the list). Back to any response below 500: --set accepted_statuses=[] (repeatable) | - | No |
 | `--check-interval-seconds <n>` | How often to probe, in seconds. **Clamped, not rejected**, exactly like on create: values below 30 are... | - | No |
 | `--check-path <value>` | Path probed on the monitored environment; must start with '/' | - | No |
 | `--name <value>` | Display name; 1 to 255 characters after trimming | - | No |

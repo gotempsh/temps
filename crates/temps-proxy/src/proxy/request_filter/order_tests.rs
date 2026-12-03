@@ -17,6 +17,7 @@ use pingora_proxy::{ProxyHttp, Session};
 use sea_orm::{DatabaseBackend, DatabaseConnection, MockDatabase};
 use temps_core::admin_gate::{AdminGateConfig, AdminGateHandle, AdminGateSource};
 use temps_core::gate::{GateKind, GatePolicy, TempsGate};
+use temps_core::probe_auth::ResponseSource;
 use temps_core::{ProjectIpGate, RequestPolicyContext, RequestPolicyDecision, RequestPolicyGate};
 use temps_entities::deployment_config::{
     DeploymentConfig, PasswordProtectionConfig, RateLimitConfig, SecurityConfig,
@@ -2610,5 +2611,340 @@ async fn the_proxy_proves_who_it_is_only_to_a_signed_identity_probe() {
             "{}",
             reply.head
         );
+    }
+}
+
+// ── Who answered a monitor's probe ──────────────────────────────────────────
+
+/// `raw` as a monitor of this installation sends it: signed for its host.
+fn signed(f: &Fixture, host: &str, raw: &str) -> String {
+    let token = temps_core::probe_auth::sign(
+        &f.lb.config_service.get_server_config().encryption_key,
+        host,
+        temps_core::probe_auth::now(),
+    );
+    raw.replacen(
+        "\r\n\r\n",
+        &format!("\r\n{}: {token}\r\n\r\n", temps_core::probe_auth::HEADER),
+        1,
+    )
+}
+
+fn source_in(head: &str) -> Option<ResponseSource> {
+    head.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.eq_ignore_ascii_case(temps_core::probe_auth::RESPONSE_SOURCE_HEADER)
+            .then(|| ResponseSource::parse(value.trim()))?
+    })
+}
+
+/// Sends `raw` signed and unsigned: the same answer both times, named only
+/// to the signed one.
+async fn assert_answered_by(
+    f: &Fixture,
+    host: &str,
+    path: &str,
+    ip: &str,
+    routing_status: &str,
+    status_line: &str,
+    source: ResponseSource,
+) {
+    let raw = get_on(host, path);
+    let probe = send(&f.lb, &signed(f, host, &raw), ip).await;
+    probe.assert_answered(routing_status, status_line);
+    assert_eq!(source_in(&probe.head), Some(source), "{}", probe.head);
+    let visitor = send(&f.lb, &raw, ip).await;
+    visitor.assert_answered(routing_status, status_line);
+    assert!(
+        !visitor
+            .head
+            .to_ascii_lowercase()
+            .contains(temps_core::probe_auth::RESPONSE_SOURCE_HEADER),
+        "{}",
+        visitor.head
+    );
+}
+
+/// Every refusal the proxy answers itself is named as its own, whatever its
+/// status, so a monitor never takes one for the application's.
+#[tokio::test]
+async fn a_signed_probe_is_told_which_answers_are_not_the_applications() {
+    let mut f = fixture();
+    f.deny_all_ips();
+    f.route_host(|_, _| {});
+    assert_answered_by(
+        &f,
+        HOST,
+        "/api/health",
+        CLEAN_IP,
+        "project_ip_restricted",
+        "403",
+        ResponseSource::AccessRules,
+    )
+    .await;
+
+    let mut f = fixture();
+    f.fix_request_policy(POLICY_DENY);
+    f.route_host(|_, _| {});
+    assert_answered_by(
+        &f,
+        HOST,
+        "/",
+        CLEAN_IP,
+        "request_policy_denied",
+        "403",
+        ResponseSource::AccessRules,
+    )
+    .await;
+
+    let f = fixture().with_edge_rules(block_rule());
+    f.route_host(|_, _| {});
+    assert_answered_by(
+        &f,
+        HOST,
+        "/",
+        CLEAN_IP,
+        "edge_rule_blocked",
+        "403",
+        ResponseSource::EdgeRule,
+    )
+    .await;
+
+    let mut f = fixture();
+    enforcing_login_route(&mut f);
+    assert_answered_by(
+        &f,
+        HOST,
+        "/",
+        CLEAN_IP,
+        "ingress_login_required",
+        "403",
+        ResponseSource::SignIn,
+    )
+    .await;
+
+    let f = fixture();
+    f.route_host(|project, env| {
+        project.shield_mode = "selective".to_string();
+        password_walled(env);
+    });
+    assert_answered_by(
+        &f,
+        HOST,
+        "/",
+        SHIELD_BLOCKED_IP,
+        "shield_block",
+        "403",
+        ResponseSource::Shield,
+    )
+    .await;
+    assert_answered_by(
+        &f,
+        HOST,
+        "/",
+        CLEAN_IP,
+        "password_wall",
+        "200",
+        ResponseSource::Password,
+    )
+    .await;
+
+    let f = fixture();
+    f.route_host(|_, env| rate_limited(env));
+    send(&f.lb, &get("/"), CLEAN_IP).await;
+    assert_answered_by(
+        &f,
+        HOST,
+        "/",
+        CLEAN_IP,
+        "rate_limited",
+        "429",
+        ResponseSource::RateLimit,
+    )
+    .await;
+
+    let f = app_domain_fixture();
+    let gone = "gone.apps.example.test";
+    assert_answered_by(
+        &f,
+        gone,
+        "/",
+        CLEAN_IP,
+        "unrouted_application_host",
+        "404",
+        ResponseSource::NoRoute,
+    )
+    .await;
+}
+
+/// A sign-in or password page answers the same in front of a dead
+/// application, so a signed probe is told that nothing runs behind it. The
+/// visitor meets the same page either way.
+#[tokio::test]
+async fn a_signed_probe_is_told_when_nothing_runs_behind_the_gate() {
+    let unavailable = |configure: fn(&mut environments::Model)| {
+        let mut env = environment(ENVIRONMENT, PROJECT);
+        configure(&mut env);
+        temps_routes::UnavailableRoute {
+            project: Arc::new(project(PROJECT)),
+            environment: Arc::new(env),
+            deployment: Arc::new(deployment(1, PROJECT, ENVIRONMENT)),
+            reason: temps_routes::UnavailableReason::NoLiveBackend,
+        }
+    };
+
+    let f = fixture();
+    f.routes
+        .insert_unavailable_route_for_test(HOST, unavailable(password_walled));
+    assert_answered_by(
+        &f,
+        HOST,
+        "/",
+        CLEAN_IP,
+        "password_wall",
+        "200",
+        ResponseSource::NoBackend,
+    )
+    .await;
+
+    let mut f = fixture();
+    let mut env = environment(ENVIRONMENT, PROJECT);
+    env.ingress_mode = IngressMode::Enforce;
+    enforce_endpoint(&mut f, &env, vec![temps_login()]);
+    f.routes.insert_unavailable_route_for_test(
+        HOST,
+        unavailable(|env| env.ingress_mode = IngressMode::Enforce),
+    );
+    assert_answered_by(
+        &f,
+        HOST,
+        "/",
+        CLEAN_IP,
+        "ingress_login_required",
+        "403",
+        ResponseSource::NoBackend,
+    )
+    .await;
+
+    // A signed-in address decides before any route is looked up.
+    for (live, expected) in [(false, Some(ResponseSource::NoBackend)), (true, None)] {
+        let mut f = fixture();
+        f.sign_in_gate(HOST);
+        f.lb.route_table = Some(f.routes.clone());
+        f.routes
+            .insert_unavailable_route_for_test(HOST, unavailable(|_| {}));
+        if live {
+            f.route_host(|_, _| {});
+        }
+        let raw = get_on(HOST, "/");
+        let probe = send(&f.lb, &signed(&f, HOST, &raw), CLEAN_IP).await;
+        assert_eq!(source_in(&probe.head), expected, "{}", probe.head);
+        assert!(
+            probe
+                .head
+                .to_ascii_lowercase()
+                .contains(temps_core::gate::GATE_HEADER),
+            "{}",
+            probe.head
+        );
+        let visitor = send(&f.lb, &raw, CLEAN_IP).await;
+        assert_eq!(source_in(&visitor.head), None, "{}", visitor.head);
+    }
+}
+
+/// A response of the upstream the proxy really selects for `host`, as a
+/// signed or an unsigned client receives it.
+async fn forwarded_response(
+    f: &Fixture,
+    host: &str,
+    path: &str,
+    sign: bool,
+    mut response: pingora_http::ResponseHeader,
+) -> pingora_http::ResponseHeader {
+    let raw = get_on(host, path);
+    let raw = if sign { signed(f, host, &raw) } else { raw };
+    let (mut client, server) = tokio::io::duplex(64 * 1024);
+    client.write_all(raw.as_bytes()).await.unwrap();
+    let mut session = Session::new_h1(Box::new(server) as pingora_core::protocols::Stream);
+    assert!(session.read_request().await.unwrap());
+    let mut ctx = f.lb.new_ctx();
+    f.lb.early_request_filter(&mut session, &mut ctx)
+        .await
+        .unwrap();
+    ctx.ip_address = Some(CLEAN_IP.to_string());
+    assert!(!f.lb.request_filter(&mut session, &mut ctx).await.unwrap());
+    f.lb.upstream_peer(&mut session, &mut ctx).await.unwrap();
+    f.lb.upstream_response_filter(&mut session, &mut response, &mut ctx)
+        .await
+        .unwrap();
+    response
+}
+
+fn forwarded_source(response: &pingora_http::ResponseHeader) -> Option<ResponseSource> {
+    ResponseSource::parse(
+        response
+            .headers
+            .get(temps_core::probe_auth::RESPONSE_SOURCE_HEADER)?
+            .to_str()
+            .unwrap(),
+    )
+}
+
+/// The application's own 404 and Temps' console answering the same path on a
+/// host with no route differ only in who answered, and the probe is told.
+#[tokio::test]
+async fn a_signed_probe_tells_the_applications_404_from_the_consoles() {
+    let f = fixture();
+    f.route_host(|_, _| {});
+    for status in [200, 301, 401, 404, 503] {
+        let response = pingora_http::ResponseHeader::build(status, None).unwrap();
+        let response = forwarded_response(&f, HOST, "/api/health", true, response).await;
+        assert_eq!(
+            forwarded_source(&response),
+            Some(ResponseSource::Application),
+            "HTTP {status}"
+        );
+    }
+
+    let response = pingora_http::ResponseHeader::build(404, None).unwrap();
+    let response =
+        forwarded_response(&f, "unrouted.example.test", "/api/health", true, response).await;
+    assert_eq!(forwarded_source(&response), Some(ResponseSource::NoRoute));
+}
+
+/// Temps' own API answers `/api/_temps` on an application's host.
+#[tokio::test]
+async fn temps_api_on_an_applications_host_is_not_the_application() {
+    let f = fixture();
+    let mut ctx = f.lb.new_ctx();
+    ctx.project = Some(Arc::new(project(PROJECT)));
+    ctx.upstream_host = Some("127.0.0.1:3000".into());
+    assert_eq!(f.lb.upstream_source(&ctx), ResponseSource::Platform);
+    ctx.upstream_host = Some("127.0.0.1:9".into());
+    assert_eq!(f.lb.upstream_source(&ctx), ResponseSource::Application);
+    // Nothing was selected: never the application.
+    ctx.upstream_host = None;
+    assert_eq!(f.lb.upstream_source(&ctx), ResponseSource::Platform);
+}
+
+/// Whatever the application sends, the header says what the proxy knows, and
+/// a visitor never sees it.
+#[tokio::test]
+async fn an_application_cannot_name_the_source_of_its_response() {
+    let f = fixture();
+    f.route_host(|_, _| {});
+    for forged in ["application", "access-rules", "no-route"] {
+        for (sign, expected) in [(true, Some(ResponseSource::Application)), (false, None)] {
+            let mut response = pingora_http::ResponseHeader::build(403, None).unwrap();
+            response
+                .insert_header(temps_core::probe_auth::RESPONSE_SOURCE_HEADER, forged)
+                .unwrap();
+            let response = forwarded_response(&f, HOST, "/", sign, response).await;
+            assert_eq!(
+                forwarded_source(&response),
+                expected,
+                "{forged} signed={sign}"
+            );
+        }
     }
 }
