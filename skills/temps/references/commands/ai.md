@@ -672,6 +672,8 @@ Provide the credential the assistant asked for
 
 Discard a credential request and anything already typed into it
 
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
+
 **Usage:** `ai chat discard-secret <public-id> <secret-id> [options]`
 
 **Options:**
@@ -1803,6 +1805,8 @@ Update instance limits
 
 Reset project limits
 
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
+
 **Options:**
 
 | Flag | Description | Default | Required |
@@ -2020,6 +2024,8 @@ Test provider key inline
 
 Delete provider key
 
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
+
 **Usage:** `ai gateway providers delete-key <id> [options]`
 
 **Options:**
@@ -2096,6 +2102,8 @@ Refresh provider models
 ##### `ai gateway providers delete-model`
 
 Delete provider model
+
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
 
 **Usage:** `ai gateway providers delete-model <id> <model-row-id> [options]`
 
@@ -2372,6 +2380,8 @@ Upload file
 #### `ai gateway delete-file`
 
 Delete file
+
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
 
 **Usage:** `ai gateway delete-file <file-id> [options]`
 

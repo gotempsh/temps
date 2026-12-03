@@ -205,9 +205,9 @@ export function ConnectAgentPanel({
       </div>
 
       <p className="text-xs text-muted-foreground">
-        The agent signs in with the Temps CLI after you approve it in the
-        browser. That login has your whole role for 90 days; revoke it, or the
-        key it creates, under{' '}
+        You sign the Temps CLI in yourself, with a command the agent gives you
+        for your own terminal. That login has your whole role for 90 days;
+        revoke it, or the key it creates, under{' '}
         <Link to="/settings/keys" className="underline">
           API keys
         </Link>

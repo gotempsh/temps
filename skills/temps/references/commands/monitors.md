@@ -151,6 +151,8 @@ Show monitor details and current status
 
 Delete a monitor
 
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
+
 **Options:**
 
 | Flag | Description | Default | Required |
@@ -272,6 +274,8 @@ Create cron monitor
 #### `monitors crons delete`
 
 Delete cron monitor
+
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
 
 **Usage:** `monitors crons delete <monitor-id> [options]`
 
@@ -452,6 +456,8 @@ Show one http check
 #### `monitors http-checks delete`
 
 Delete http check
+
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
 
 **Usage:** `monitors http-checks delete <check-id> [options]`
 

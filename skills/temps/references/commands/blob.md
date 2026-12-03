@@ -97,6 +97,8 @@ Copy a blob (by pathname or URL) to a new pathname
 
 Delete one or more blobs
 
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
+
 **Usage:** `blob del <pathnames...> [options]`
 
 **Options:**
@@ -127,7 +129,7 @@ Enable the Blob service on this instance (starts its S3-compatible container)
 |------|-------------|---------|----------|
 | `--image <ref>` | Docker image to run (default: the one this Temps release pins) | - | No |
 | `--root-user <user>` | Root user for S3 access (default: generated) | - | No |
-| `--root-password <password>` | Root password for S3 access (prefer --root-password-stdin) | - | No |
+| `--root-password <password>` | Root password for S3 access (prefer --root-password-stdin) (a secret: agents use `--root-password-file` or `--root-password-stdin`, never this flag) | - | No |
 | `--json` | Output in JSON format | - | No |
 | `--root-password-file <path>` | Read the root password from a file (- reads stdin) instead of --root-password | - | No |
 | `--root-password-stdin` | Read the root password from stdin instead of --root-password | - | No |
@@ -148,6 +150,8 @@ Change the Docker image the Blob service runs (recreates its container)
 ### `blob disable`
 
 Disable the Blob service on this instance (stops its container; every project loses Blob access)
+
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
 
 **Options:**
 

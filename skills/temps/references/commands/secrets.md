@@ -34,7 +34,7 @@ Create or update a secret (upsert by name). Prefer --value-file or --value-stdin
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-n, --name <name>` | Secret name | - | Yes |
-| `-v, --value <value>` | Secret value on the command line (visible in shell history and `ps`). `-v @path` reading a file is deprecated: use --value-file | - | No |
+| `-v, --value <value>` | Secret value on the command line (visible in shell history and `ps`). `-v @path` reading a file is deprecated: use --value-file (a secret: agents use `--value-file` or `--value-stdin`, never this flag) | - | No |
 | `-t, --type <type>` | Secret type: "env" (default) or "file" | `env` | No |
 | `-m, --mount-path <path>` | Absolute path inside sandbox where file-type secret is written (required for --type file) | - | No |
 | `-d, --description <description>` | Human-readable description | - | No |
@@ -53,7 +53,7 @@ Update an existing secret (alias for create — upserts). The value must be re-s
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-n, --name <name>` | Secret name | - | Yes |
-| `-v, --value <value>` | New value on the command line (visible in shell history). `-v @path` is deprecated: use --value-file | - | No |
+| `-v, --value <value>` | New value on the command line (visible in shell history). `-v @path` is deprecated: use --value-file (a secret: agents use `--value-file` or `--value-stdin`, never this flag) | - | No |
 | `-t, --type <type>` | Secret type: "env" or "file" | - | No |
 | `-m, --mount-path <path>` | New mount path (file type only) | - | No |
 | `-d, --description <description>` | New description | - | No |
@@ -66,6 +66,8 @@ Update an existing secret (alias for create — upserts). The value must be re-s
 ### `secrets delete` (alias: `rm`)
 
 Delete a secret
+
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
 
 **Usage:** `secrets delete <name> [options]`
 

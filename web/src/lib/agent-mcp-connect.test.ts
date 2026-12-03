@@ -32,14 +32,14 @@ describe('every prompt', () => {
       prompt({ plugin: { name: 'reports', route: 'temps' } }),
     ],
     ['a plugin directly', direct('write')],
-  ])('%s: signs in with the CLI and asks for no secret', (_name, text) => {
+  ])('%s: the person signs in, and it asks for no secret', (_name, text) => {
     expect(text).toContain(
-      `${CLI} login ${ORIGIN} --context temps-example-com --no-wait`
+      `Do not run it yourself:\n   ${CLI} login ${ORIGIN} --context temps-example-com\n`
     )
+    expect(text).not.toMatch(/--no-wait|--resume/)
     expect(text).toContain(
-      `${CLI} login ${ORIGIN} --context temps-example-com --resume`
+      'Never ask me for a link, a code, a password or a key.'
     )
-    expect(text).toContain('Never ask me for a password or a key.')
     expect(text).not.toMatch(/tk_[A-Za-z0-9]{40}/)
     // Steps are numbered without a gap.
     const steps = [...text.matchAll(/^(\d)\. /gm)].map((m) => Number(m[1]))

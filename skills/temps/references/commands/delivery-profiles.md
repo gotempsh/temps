@@ -51,7 +51,7 @@ Create a delivery profile
 | `-n, --name <name>` | Profile name (1-100 characters) | - | No |
 | `-k, --kind <kind>` | Delivery provider (cloudflare, bunny, direct) | - | No |
 | `--pull-zone-id <id>` | Bunny Pull Zone ID (required for --kind bunny) | - | No |
-| `--api-key <key>` | Bunny account API key (prefer --api-key-stdin to keep it out of shell history) | - | No |
+| `--api-key <key>` | Bunny account API key (prefer --api-key-stdin to keep it out of shell history) (a secret: agents use `--api-key-stdin`, never this flag) | - | No |
 | `--api-key-stdin` | Read the Bunny API key from stdin | - | No |
 | `--json` | Output in JSON format | - | No |
 | `-y, --yes` | Never prompt (for automation) | - | No |
@@ -59,6 +59,8 @@ Create a delivery profile
 ### `delivery-profiles remove` (alias: `rm`, `delete`)
 
 Delete a delivery profile
+
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
 
 **Options:**
 

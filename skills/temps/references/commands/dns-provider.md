@@ -44,15 +44,15 @@ Create a new DNS provider
 | `-n, --name <name>` | Provider name | - | No |
 | `-t, --type <type>` | Provider type (cloudflare, bunny, route53, digitalocean, namecheap, gcp, azure, powerdns, manual, pebble) | - | No |
 | `-d, --description <description>` | Provider description | - | No |
-| `--api-token <token>` | API token (Cloudflare, DigitalOcean; prefer --api-token-stdin to keep it out of shell history) | - | No |
+| `--api-token <token>` | API token (Cloudflare, DigitalOcean; prefer --api-token-stdin to keep it out of shell history) (a secret: agents use `--api-token-stdin`, never this flag) | - | No |
 | `--api-token-stdin` | Read the API token from stdin | - | No |
 | `--account-id <id>` | Cloudflare account ID (optional) | - | No |
 | `--access-key-id <key>` | AWS access key ID | - | No |
-| `--secret-access-key <secret>` | AWS secret access key (prefer --secret-access-key-stdin to keep it out of shell history) | - | No |
+| `--secret-access-key <secret>` | AWS secret access key (prefer --secret-access-key-stdin to keep it out of shell history) (a secret: agents use `--secret-access-key-stdin`, never this flag) | - | No |
 | `--secret-access-key-stdin` | Read the AWS secret access key from stdin | - | No |
 | `--region <region>` | AWS region | - | No |
 | `--api-user <user>` | Namecheap API user | - | No |
-| `--api-key <key>` | API key (Bunny, Namecheap, PowerDNS; prefer --api-key-stdin to keep it out of shell history) | - | No |
+| `--api-key <key>` | API key (Bunny, Namecheap, PowerDNS; prefer --api-key-stdin to keep it out of shell history) (a secret: agents use `--api-key-stdin`, never this flag) | - | No |
 | `--api-key-stdin` | Read the Bunny, Namecheap or PowerDNS API key from stdin | - | No |
 | `--api-url <url>` | PowerDNS webserver URL, e.g. http://10.0.0.5:8081 | - | No |
 | `--server-id <id>` | PowerDNS server ID (default: localhost) | - | No |
@@ -61,11 +61,11 @@ Create a new DNS provider
 | `--project-id <id>` | GCP project ID | - | No |
 | `--service-account-email <email>` | GCP service account email | - | No |
 | `--private-key-id <id>` | GCP private key ID | - | No |
-| `--private-key <key>` | GCP private key (prefer --private-key-stdin to keep it out of shell history) | - | No |
+| `--private-key <key>` | GCP private key (prefer --private-key-stdin to keep it out of shell history) (a secret: agents use `--private-key-stdin`, never this flag) | - | No |
 | `--private-key-stdin` | Read the GCP private key from stdin | - | No |
 | `--tenant-id <id>` | Azure tenant ID | - | No |
 | `--client-id <id>` | Azure client ID | - | No |
-| `--client-secret <secret>` | Azure client secret (prefer --client-secret-stdin to keep it out of shell history) | - | No |
+| `--client-secret <secret>` | Azure client secret (prefer --client-secret-stdin to keep it out of shell history) (a secret: agents use `--client-secret-stdin`, never this flag) | - | No |
 | `--client-secret-stdin` | Read the Azure client secret from stdin | - | No |
 | `--subscription-id <id>` | Azure subscription ID | - | No |
 | `--resource-group <name>` | Azure resource group | - | No |
@@ -94,13 +94,15 @@ Update a DNS provider
 | `--id <id>` | Provider ID | - | Yes |
 | `-n, --name <name>` | New provider name | - | No |
 | `-d, --description <description>` | New description | - | No |
-| `--api-key <key>` | New API key/token (prefer --api-key-stdin to keep it out of shell history) | - | No |
+| `--api-key <key>` | New API key/token (prefer --api-key-stdin to keep it out of shell history) (a secret: agents use `--api-key-stdin`, never this flag) | - | No |
 | `--api-key-stdin` | Read the new API key/token from stdin | - | No |
 | `--active <boolean>` | Set active status (true/false) | - | No |
 
 ### `dns-provider remove` (alias: `rm`)
 
 Delete a DNS provider
+
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
 
 **Options:**
 
@@ -173,6 +175,8 @@ Add a managed domain to a provider
 #### `dns-provider domains remove` (alias: `rm`)
 
 Remove a managed domain from a provider
+
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
 
 **Options:**
 

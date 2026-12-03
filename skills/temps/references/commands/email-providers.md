@@ -42,15 +42,15 @@ Create a new email provider
 | `-t, --type <type>` | Provider type (ses, scaleway, smtp) | - | No |
 | `-r, --region <region>` | Cloud region | - | No |
 | `--access-key-id <key>` | AWS access key ID (for SES) | - | No |
-| `--secret-access-key <secret>` | AWS secret access key (for SES) | - | No |
-| `--api-key <key>` | Scaleway API key | - | No |
+| `--secret-access-key <secret>` | AWS secret access key (for SES) (a secret: agents use `--secret-access-key-file` or `--secret-access-key-stdin`, never this flag) | - | No |
+| `--api-key <key>` | Scaleway API key (a secret: agents use `--api-key-file` or `--api-key-stdin`, never this flag) | - | No |
 | `--project-id <id>` | Scaleway project ID | - | No |
 | `--sns-topic-arn <arn>` | SES: the only SNS topic allowed to deliver bounce and complaint events | - | No |
 | `--smtp-host <host>` | SMTP server host name | - | No |
 | `--smtp-port <port>` | SMTP port (default: 587, or 465 with --smtp-encryption tls) | - | No |
 | `--smtp-encryption <mode>` | starttls (default), tls or none | - | No |
 | `--smtp-username <user>` | SMTP user name, when the server requires a sign-in | - | No |
-| `--smtp-password <password>` | SMTP password | - | No |
+| `--smtp-password <password>` | SMTP password (a secret: agents use `--smtp-password-file` or `--smtp-password-stdin`, never this flag) | - | No |
 | `--smtp-accept-invalid-certs` | Accept a self-signed or otherwise invalid server certificate | - | No |
 | `-y, --yes` | Skip confirmation prompts (for automation) | - | No |
 | `--secret-access-key-file <path>` | Read the AWS secret access key from a file (- reads stdin) instead of --secret-access-key | - | No |
@@ -75,6 +75,8 @@ Show email provider details
 ### `email-providers remove` (alias: `rm`)
 
 Remove an email provider
+
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
 
 **Options:**
 

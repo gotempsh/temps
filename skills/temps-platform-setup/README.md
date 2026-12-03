@@ -15,13 +15,14 @@ The skill guides an agent to:
 3. run a bounded QuickStart, advanced, or local installation;
 4. expose only allowlisted non-secret install results;
 5. verify the console URL and service health;
-6. start the Temps CLI login itself;
-7. give the user the short-lived browser approval URL and code;
-8. keep polling until approval, then verify the named context with `whoami`.
+6. give the user the CLI login command to run in their own terminal, which keeps
+   the approval link and code out of the agent session;
+7. once they approved it, verify the named context with `whoami`.
 
 Raw installer output and `setup-result.json` can contain an administrator
 password and API key. They remain on the target server and are never copied
-into chat. CLI authentication uses browser approval, not a pasted token.
+into chat. The user approves CLI authentication in their browser; no token, link or
+code is pasted.
 
 See [SKILL.md](SKILL.md) for the complete provisioning, authorization, safety,
 and platform-configuration workflow.

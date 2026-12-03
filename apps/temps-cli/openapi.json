@@ -68362,6 +68362,10 @@
             "description": "Channel that was queried.",
             "type": "string"
           },
+          "comparison": {
+            "$ref": "#/components/schemas/ReleaseComparison",
+            "description": "How `latest_version` relates to the running build. `update_available`\nis false for three different reasons, which must not all read as \"up\nto date\"."
+          },
           "current_version": {
             "description": "Version tag of the running binary.",
             "type": "string"
@@ -68388,9 +68392,20 @@
         "required": [
           "channel",
           "current_version",
-          "update_available"
+          "update_available",
+          "comparison"
         ],
         "type": "object"
+      },
+      "ReleaseComparison": {
+        "description": "How the newest release on a channel relates to the running build.",
+        "enum": [
+          "up_to_date",
+          "update_available",
+          "ahead_of_channel",
+          "undetermined"
+        ],
+        "type": "string"
       },
       "ReleaseDeployment": {
         "description": "The deployment a release was first shipped by, when Temps deployed it.",

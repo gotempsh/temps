@@ -175,21 +175,39 @@ fn migration_check_reports_every_schema_state() {
     }
 }
 
+/// The verdict from the tags alone, as within one release line.
+fn tag_only_check(current: &str, channel: upgrade::UpgradeChannel, latest: &str) -> CheckResult {
+    update_check_result(
+        current,
+        channel,
+        latest,
+        upgrade::update_verdict(current, latest),
+    )
+}
+
 #[test]
-fn test_update_check_nightly_is_not_offered_an_older_beta() {
+fn test_update_check_ahead_of_channel_says_so() {
     // Previously: "v0.1.0-beta.56 available (prerelease) - run `temps upgrade`".
-    let current = "v0.1.0-nightly.20261004.32a8e9c1";
-    let channel = upgrade::UpgradeChannel::for_installed_version(current);
-    assert_eq!(channel, upgrade::UpgradeChannel::Nightly);
-    match update_check_result(current, channel, "v0.1.0-beta.56") {
-        CheckResult::Pass(msg) => assert!(msg.contains("nightly channel"), "{msg}"),
+    let current = "v0.1.0-beta.57";
+    let channel = upgrade::UpgradeChannel::Beta;
+    match update_check_result(
+        current,
+        channel,
+        "v0.1.0-beta.56",
+        upgrade::UpdateVerdict::AheadOfChannel,
+    ) {
+        CheckResult::Pass(msg) => {
+            assert!(msg.contains("Running a newer build"), "{msg}");
+            assert!(msg.contains("v0.1.0-beta.56"), "{msg}");
+            assert!(msg.contains("beta channel"), "{msg}");
+        }
         other => panic!("expected Pass, got {other:?}"),
     }
 }
 
 #[test]
 fn test_update_check_suggests_channel_specific_upgrade() {
-    match update_check_result(
+    match tag_only_check(
         "v0.1.0-nightly.20261003.6f74680e",
         upgrade::UpgradeChannel::Nightly,
         "v0.1.0-nightly.20261004.32a8e9c1",
@@ -200,7 +218,7 @@ fn test_update_check_suggests_channel_specific_upgrade() {
         }
         other => panic!("expected Warn, got {other:?}"),
     }
-    match update_check_result(
+    match tag_only_check(
         "v0.1.0-beta.55",
         upgrade::UpgradeChannel::Beta,
         "v0.1.0-beta.56",
@@ -213,15 +231,30 @@ fn test_update_check_suggests_channel_specific_upgrade() {
 #[test]
 fn test_update_check_same_version_is_up_to_date() {
     assert!(matches!(
-        update_check_result("v0.1.0", upgrade::UpgradeChannel::Stable, "v0.1.0"),
+        tag_only_check("v0.1.0", upgrade::UpgradeChannel::Stable, "v0.1.0"),
         CheckResult::Pass(_)
     ));
 }
 
 #[test]
+fn test_update_check_that_cannot_be_ordered_is_informational() {
+    match tag_only_check(
+        "v0.1.0-beta.67",
+        upgrade::UpgradeChannel::Nightly,
+        "v0.1.0-nightly.20261128.4e35ef2b2",
+    ) {
+        CheckResult::Info(msg) => {
+            assert!(msg.contains("could not establish"), "{msg}");
+            assert!(msg.contains("v0.1.0-nightly.20261128.4e35ef2b2"), "{msg}");
+        }
+        other => panic!("expected Info, got {other:?}"),
+    }
+}
+
+#[test]
 fn test_update_check_dev_build_is_informational() {
     assert!(matches!(
-        update_check_result("dev", upgrade::UpgradeChannel::Stable, "v0.1.0"),
+        tag_only_check("dev", upgrade::UpgradeChannel::Stable, "v0.1.0"),
         CheckResult::Info(_)
     ));
 }
