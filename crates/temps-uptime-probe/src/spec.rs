@@ -433,23 +433,33 @@ fn validate_degraded(
     Ok(())
 }
 
-/// Whether `pattern` ("204", "2xx") is a valid expected status.
+/// Parse one status pattern: a code ("204"), a class ("2xx") or an inclusive
+/// range ("200-299").
 pub fn parse_status_pattern(pattern: &str) -> Option<StatusPattern> {
+    fn code(value: &str) -> Option<u16> {
+        value
+            .parse::<u16>()
+            .ok()
+            .filter(|code| (100..=599).contains(code))
+    }
     let p = pattern.trim().to_ascii_lowercase();
     if let Some(class) = p.strip_suffix("xx") {
         let digit = class.parse::<u16>().ok().filter(|d| (1..=5).contains(d))?;
         return (class.len() == 1).then_some(StatusPattern::Class(digit));
     }
-    p.parse::<u16>()
-        .ok()
-        .filter(|code| (100..=599).contains(code))
-        .map(StatusPattern::Exact)
+    if let Some((from, to)) = p.split_once('-') {
+        let (from, to) = (code(from.trim())?, code(to.trim())?);
+        return (from <= to).then_some(StatusPattern::Range(from, to));
+    }
+    code(&p).map(StatusPattern::Exact)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatusPattern {
     Exact(u16),
     Class(u16),
+    /// Both ends included.
+    Range(u16, u16),
 }
 
 impl StatusPattern {
@@ -457,6 +467,106 @@ impl StatusPattern {
         match self {
             Self::Exact(code) => code == status,
             Self::Class(class) => status / 100 == class,
+            Self::Range(from, to) => (from..=to).contains(&status),
+        }
+    }
+}
+
+/// The canonical text of a pattern, what is stored and shown.
+impl std::fmt::Display for StatusPattern {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Exact(code) => write!(f, "{code}"),
+            Self::Class(class) => write!(f, "{class}xx"),
+            Self::Range(from, to) => write!(f, "{from}-{to}"),
+        }
+    }
+}
+
+/// Parse a list of status patterns, dropping repeats. `field` names the
+/// setting in the error.
+fn parse_status_patterns(
+    field: &'static str,
+    patterns: &[String],
+    allow_ranges: bool,
+) -> Result<Vec<StatusPattern>, CheckConfigError> {
+    if patterns.len() > MAX_EXPECTED_STATUSES {
+        return Err(invalid(
+            field,
+            if allow_ranges {
+                "at most 10 status codes, classes or ranges"
+            } else {
+                "at most 10 status codes or classes"
+            },
+        ));
+    }
+    let mut parsed: Vec<StatusPattern> = Vec::with_capacity(patterns.len());
+    for pattern in patterns {
+        let value = parse_status_pattern(pattern)
+            .filter(|p| allow_ranges || !matches!(p, StatusPattern::Range(..)))
+            .ok_or_else(|| {
+                invalid(
+                    field,
+                    if allow_ranges {
+                        format!(
+                            "'{pattern}' is not a status code (100-599), a class (2xx) or a range \
+                             (200-299)"
+                        )
+                    } else {
+                        format!("'{pattern}' is not a status code (100-599) or class (2xx)")
+                    },
+                )
+            })?;
+        if !parsed.contains(&value) {
+            parsed.push(value);
+        }
+    }
+    Ok(parsed)
+}
+
+/// What a monitor of a Temps environment accepts by default.
+pub const DEFAULT_ACCEPTED_DESCRIPTION: &str = "any response below 500";
+
+/// The answers of an application that count as up for a monitor of a Temps
+/// environment: codes, classes and ranges. Empty is the default, any
+/// response below 500.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AcceptedStatuses(Vec<StatusPattern>);
+
+impl AcceptedStatuses {
+    /// Parse a setting as sent or stored. An empty list is the default.
+    pub fn parse(patterns: &[String]) -> Result<Self, CheckConfigError> {
+        parse_status_patterns("accepted_statuses", patterns, true).map(Self)
+    }
+
+    pub fn is_default(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The canonical patterns, as stored and returned.
+    pub fn patterns(&self) -> Vec<String> {
+        self.0.iter().map(ToString::to_string).collect()
+    }
+
+    pub fn accepts(&self, status: u16) -> bool {
+        if self.0.is_empty() {
+            return status < 500;
+        }
+        self.0.iter().any(|pattern| pattern.matches(status))
+    }
+
+    /// Whether the setting names exactly this code, rather than a class or a
+    /// range it falls into.
+    pub fn names(&self, status: u16) -> bool {
+        self.0.contains(&StatusPattern::Exact(status))
+    }
+
+    /// For a message: "HTTP 404, expected 200".
+    pub fn describe(&self) -> String {
+        if self.0.is_empty() {
+            DEFAULT_ACCEPTED_DESCRIPTION.to_string()
+        } else {
+            self.patterns().join(", ")
         }
     }
 }
@@ -476,26 +586,14 @@ pub fn validate_spec(
         CheckSpec::Http(mut http) => {
             validate_timeout(http.timeout_ms)?;
             validate_degraded(http.degraded_after_ms, http.timeout_ms)?;
-            if http.expected_status.len() > MAX_EXPECTED_STATUSES {
-                return Err(invalid(
-                    "expected_status",
-                    "at most 10 status codes or classes",
-                ));
-            }
-            let mut normalized = Vec::with_capacity(http.expected_status.len());
-            for pattern in &http.expected_status {
-                if parse_status_pattern(pattern).is_none() {
-                    return Err(invalid(
-                        "expected_status",
-                        format!("'{pattern}' is not a status code (100-599) or class (2xx)"),
-                    ));
-                }
-                let value = pattern.trim().to_ascii_lowercase();
-                if !normalized.contains(&value) {
-                    normalized.push(value);
-                }
-            }
-            http.expected_status = normalized;
+            // Ranges are for environment monitors only: a worker node's agent
+            // checks this list with its own version's rules, and an older one
+            // would refuse a range and report the target down.
+            http.expected_status =
+                parse_status_patterns("expected_status", &http.expected_status, false)?
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect();
             if let Some(keyword) = &http.keyword {
                 let chars = keyword.text.chars().count();
                 if chars == 0 || chars > MAX_KEYWORD_CHARS {
@@ -821,6 +919,24 @@ mod tests {
         assert!(parse_status_pattern("2xx").expect("class").matches(204));
         assert!(!parse_status_pattern("2xx").expect("class").matches(301));
         assert!(parse_status_pattern("404").expect("exact").matches(404));
+        assert!(parse_status_pattern("200-204").expect("range").matches(200));
+        assert!(parse_status_pattern("200 - 204")
+            .expect("range")
+            .matches(204));
+        assert!(!parse_status_pattern("200-204").expect("range").matches(205));
+        for bad in [
+            "204-200",
+            "200-",
+            "-200",
+            "200-299-300",
+            "2xx-3xx",
+            "99-200",
+            "200-600",
+            "",
+            "all",
+        ] {
+            assert_eq!(parse_status_pattern(bad), None, "{bad}");
+        }
         assert_eq!(parse_status_pattern("6xx"), None);
         assert_eq!(parse_status_pattern("22xx"), None);
     }
@@ -842,5 +958,71 @@ mod tests {
             MonitorCheckKind::from_stored("web"),
             MonitorCheckKind::Environment
         );
+    }
+
+    /// An older agent checks this list with its own rules and would refuse a
+    /// range, which reads as the target being down.
+    #[test]
+    fn a_target_monitor_takes_codes_and_classes_but_no_range() {
+        let error = validate_spec(
+            CheckSpec::Http(HttpCheck {
+                expected_status: vec!["200-299".into()],
+                ..Default::default()
+            }),
+            &CheckRequest::default(),
+        )
+        .expect_err("a range");
+        assert!(error.to_string().contains("expected_status"), "{error}");
+    }
+
+    fn accepted(patterns: &[&str]) -> AcceptedStatuses {
+        let patterns: Vec<String> = patterns.iter().map(ToString::to_string).collect();
+        AcceptedStatuses::parse(&patterns).expect("valid")
+    }
+
+    #[test]
+    fn accepted_statuses_per_preset() {
+        let default = accepted(&[]);
+        let redirects = accepted(&["2xx", "3xx"]);
+        let only_200 = accepted(&["200"]);
+        let custom = accepted(&["200-204", "401", "503"]);
+        // status, default, 2xx and 3xx, only 200, custom
+        for (status, by_default, by_redirects, by_200, by_custom) in [
+            (200, true, true, true, true),
+            (204, true, true, false, true),
+            (301, true, true, false, false),
+            (401, true, false, false, true),
+            (403, true, false, false, false),
+            (404, true, false, false, false),
+            (405, true, false, false, false),
+            (429, true, false, false, false),
+            (500, false, false, false, false),
+            (503, false, false, false, true),
+        ] {
+            assert_eq!(default.accepts(status), by_default, "default {status}");
+            assert_eq!(redirects.accepts(status), by_redirects, "2xx,3xx {status}");
+            assert_eq!(only_200.accepts(status), by_200, "200 {status}");
+            assert_eq!(custom.accepts(status), by_custom, "custom {status}");
+        }
+        assert!(default.is_default());
+        assert!(!only_200.is_default());
+        assert!(custom.names(503));
+        assert!(!accepted(&["5xx", "500-510"]).names(503));
+        assert_eq!(default.describe(), "any response below 500");
+        assert_eq!(redirects.describe(), "2xx, 3xx");
+    }
+
+    #[test]
+    fn accepted_statuses_are_normalised_and_bounded() {
+        assert_eq!(
+            accepted(&[" 2XX ", "2xx", "200 - 299", "404"]).patterns(),
+            vec!["2xx", "200-299", "404"]
+        );
+        let error = AcceptedStatuses::parse(&["teapot".to_string()]).expect_err("not a status");
+        assert!(error.to_string().contains("accepted_statuses"), "{error}");
+        assert!(error.to_string().contains("'teapot'"), "{error}");
+        let many: Vec<String> = (200..211).map(|code: u16| code.to_string()).collect();
+        assert!(AcceptedStatuses::parse(&many).is_err());
+        assert!(AcceptedStatuses::parse(&many[..10]).is_ok());
     }
 }

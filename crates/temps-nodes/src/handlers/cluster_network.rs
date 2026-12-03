@@ -413,6 +413,7 @@ mod tests {
             overlay_ready_cidr: ready_cidr.map(str::to_owned),
             overlay_remediation: None,
             overlay_network_name: None,
+            reported_labels: None,
             overlay_vxlan_vni: None,
             created_at: now,
             updated_at: now,

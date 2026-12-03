@@ -3367,6 +3367,22 @@ export type ApplyServiceHealthcheckResponse = {
     service_id: number;
 };
 
+export type ApproveNodeLabelsRequest = {
+    /**
+     * The node's `reported_labels` as they were shown. The approval is refused
+     * when the node asks for anything else by now.
+     */
+    labels: unknown;
+};
+
+export type ApproveNodeLabelsResponse = {
+    /**
+     * The labels the node has now.
+     */
+    labels: unknown;
+    node_id: number;
+};
+
 export type ApproveSandboxService = {
     expected_version: number;
     /**
@@ -9832,6 +9848,12 @@ export type CreateMetricAlertRequest = {
 
 export type CreateMonitorRequest = {
     /**
+     * Status codes that count as healthy: codes (`"401"`), classes (`"2xx"`)
+     * and inclusive ranges (`"200-299"`), at most 10. Omitted or empty means
+     * the default, any response below 500.
+     */
+    accepted_statuses?: Array<string> | null;
+    /**
      * How often to probe, in seconds. Defaults to 60 when omitted.
      *
      * **Clamped, not rejected**: values below 30 are stored as 30 and
@@ -11165,6 +11187,12 @@ export type CrossProjectTraceResponse = {
 
 export type CurrentStatusResponse = {
     avg_response_time_ms?: number | null;
+    /**
+     * Status of the latest check: "operational", "degraded",
+     * "partial_outage", "major_outage" or "no_address". "unknown" when there
+     * is no check, or when the latest one could not verify the application;
+     * `last_check_message` then says why.
+     */
     current_status: string;
     /**
      * Seconds of the window covered by a non-operational check result.
@@ -11172,6 +11200,15 @@ export type CurrentStatusResponse = {
     downtime_seconds: number;
     ip_access_block?: UptimeMonitorIpBlock | null;
     last_check_at?: string | null;
+    /**
+     * The status code the application answered the latest check with.
+     */
+    last_check_http_status?: number | null;
+    /**
+     * Why the latest check has its status, for every status. `null` when
+     * there is nothing to say, such as a 200.
+     */
+    last_check_message?: string | null;
     monitor_id: number;
     /**
      * Seconds of the window covered by a check result.
@@ -19984,7 +20021,8 @@ export type HeartbeatApiRequest = {
         [key: string]: unknown;
     }> | null;
     /**
-     * Updated node labels for scheduling (allows runtime label changes).
+     * The node's scheduling labels. Others than its own are only a request
+     * (ADR-124).
      */
     labels?: unknown;
     /**
@@ -20016,6 +20054,17 @@ export type HeartbeatResponse = {
      * Absent from older servers, which agents read as `false`.
      */
     instances_accepted: boolean;
+    /**
+     * Whether the labels in this heartbeat are not the node's own: they are
+     * used only once an operator approves them (ADR-124). Absent from older
+     * servers, which apply what a heartbeat reports.
+     */
+    labels_pending: boolean;
+    /**
+     * Why the labels in this heartbeat are not kept for approval. Absent when
+     * they are.
+     */
+    labels_refused?: string | null;
     message: string;
     status: string;
 };
@@ -24701,6 +24750,12 @@ export type MonitorLocationResults = {
 };
 
 export type MonitorResponse = {
+    /**
+     * Status codes an environment monitor counts as healthy. Empty means the
+     * default, any response below 500; always empty for a monitor of a
+     * target outside Temps, which has `check.expected_status`.
+     */
+    accepted_statuses: Array<string>;
     check?: MonitorCheckView | null;
     check_interval_seconds: number;
     /**
@@ -25528,6 +25583,12 @@ export type NodeInfoResponse = {
     public_ingress_running?: boolean | null;
     public_ingress_unsupported_reasons: Array<string>;
     public_ingress_unsupported_route_count?: number | null;
+    /**
+     * Labels the node asks for instead of `labels`, unused until they are
+     * approved (`POST /internal/nodes/{node_id}/labels/approve`). `None` when
+     * it asks for none.
+     */
+    reported_labels?: unknown;
     role: string;
     /**
      * Containers on this node that a deployment still uses: a node with
@@ -29834,7 +29895,8 @@ export type ProjectMonitorHealth = {
      * (monitors exist but the environment has no deployment to check yet),
      * "no_address" (nobody can reach the environment yet), "not_applicable"
      * (it runs a background worker with no port, so there is no uptime check
-     * to run), or "no_monitors"
+     * to run), "unknown" (the latest check of every checked monitor could not
+     * verify the application, so it is neither up nor down), or "no_monitors"
      */
     status: string;
 };
@@ -42597,6 +42659,14 @@ export type UpdateMetricAlertRequest = {
  */
 export type UpdateMonitorRequest = {
     /**
+     * Status codes that count as healthy: codes (`"401"`), classes (`"2xx"`)
+     * and inclusive ranges (`"200-299"`), at most 10. Replaces the stored
+     * list; an empty list goes back to the default, any response below 500.
+     * Only for an environment monitor: a monitor of a target outside Temps
+     * sets `check.expected_status`.
+     */
+    accepted_statuses?: Array<string> | null;
+    /**
      * How often to probe, in seconds. **Clamped, not rejected**, exactly
      * like on create: values below 30 are stored as 30 and non-positive
      * values as 60, and the response reports the stored value.
@@ -43530,6 +43600,10 @@ export type UpsertSecretRequest = {
 
 export type UptimeDataPoint = {
     error_message?: string | null;
+    /**
+     * The status code the application answered with, when it did.
+     */
+    http_status?: number | null;
     response_time_ms?: number | null;
     status: string;
     timestamp: string;
@@ -70639,6 +70713,50 @@ export type NodeInstanceEnvResponses = {
 };
 
 export type NodeInstanceEnvResponse = NodeInstanceEnvResponses[keyof NodeInstanceEnvResponses];
+
+export type AdminApproveNodeLabelsData = {
+    body: ApproveNodeLabelsRequest;
+    path: {
+        /**
+         * Worker node ID
+         */
+        node_id: number;
+    };
+    query?: never;
+    url: '/internal/nodes/{node_id}/labels/approve';
+};
+
+export type AdminApproveNodeLabelsErrors = {
+    /**
+     * Not signed in
+     */
+    401: unknown;
+    /**
+     * Missing the settings:write permission
+     */
+    403: unknown;
+    /**
+     * Node not found
+     */
+    404: unknown;
+    /**
+     * The node does not ask for these labels any more; nothing was changed
+     */
+    409: unknown;
+    /**
+     * The labels could not be saved
+     */
+    500: unknown;
+};
+
+export type AdminApproveNodeLabelsResponses = {
+    /**
+     * The node has the labels it asked for
+     */
+    200: ApproveNodeLabelsResponse;
+};
+
+export type AdminApproveNodeLabelsResponse = AdminApproveNodeLabelsResponses[keyof AdminApproveNodeLabelsResponses];
 
 export type ListPeersData = {
     body?: never;

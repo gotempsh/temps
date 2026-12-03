@@ -300,6 +300,7 @@ impl LoadBalancer {
                 "Request denied by project policy"
             );
             let mut response = ResponseHeader::build(StatusCode::FORBIDDEN, None)?;
+            self.mark_response_source(session, &mut response, ResponseSource::AccessRules)?;
             response.insert_header("Cache-Control", "no-store")?;
             response.insert_header("X-Request-ID", &ctx.request_id)?;
             response.insert_header("Content-Type", "text/plain; charset=utf-8")?;

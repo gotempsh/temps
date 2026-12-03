@@ -11841,3 +11841,116 @@ async fn test_ai_model_catalog_capabilities_become_unknown_and_reverse() -> anyh
     }
     Ok(())
 }
+
+/// A monitor's accepted statuses default to NULL, the new default, for
+/// existing rows and for the previous binary's inserts; a monitor of a target
+/// outside Temps may not carry one; recorded checks keep no status code they
+/// never had. Both columns go on an already compressed `status_checks` chunk,
+/// and `down` drops them.
+#[tokio::test]
+async fn test_status_monitor_accepted_statuses_default_and_reverse() -> anyhow::Result<()> {
+    const MIGRATION: &str = "m20261203_000001_status_monitor_accepted_statuses";
+    if external_db_configured() {
+        return Ok(());
+    }
+    let container = match GenericImage::new("timescale/timescaledb-ha", "pg18")
+        .with_wait_for(postgres_ready_wait_for())
+        .with_env_var("POSTGRES_DB", "postgres")
+        .with_env_var("POSTGRES_USER", "postgres")
+        .with_env_var("POSTGRES_PASSWORD", "postgres")
+        .with_env_var("POSTGRES_HOST_AUTH_METHOD", "trust")
+        .with_cmd(vec![
+            "postgres",
+            "-c",
+            "timescaledb.max_background_workers=0",
+        ])
+        .with_startup_timeout(CONTAINER_STARTUP_TIMEOUT)
+        .with_test_labels()
+        .start()
+        .await
+    {
+        Ok(container) => container,
+        Err(error) => {
+            if !temps_test_utils::docker_available().await {
+                eprintln!("Skipping monitor accepted statuses migration test: Docker unavailable");
+                return Ok(());
+            }
+            return Err(error.into());
+        }
+    };
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+    Migrator::up(&db, None).await?;
+    Migrator::down(&db, Some(steps_back_to(MIGRATION))).await?;
+    for (table, column) in [
+        ("status_monitors", "accepted_statuses"),
+        ("status_checks", "http_status"),
+    ] {
+        assert!(
+            !column_exists(&db, table, column).await?,
+            "{table}.{column}"
+        );
+    }
+    db.execute_unprepared(
+        "INSERT INTO projects (id, name, slug, repo_name, repo_owner, directory, main_branch, preset, created_at, updated_at) \
+         VALUES (1, 'Sample site', 'sample-site', 'sample', 'example', '/', 'main', 'static', now(), now()); \
+         INSERT INTO status_monitors (id, project_id, name, monitor_type, check_interval_seconds, is_active, created_at, updated_at) \
+         VALUES (7, 1, 'Sample monitor', 'web', 60, true, now(), now()); \
+         INSERT INTO status_monitors (id, project_id, name, monitor_type, check_interval_seconds, is_active, check_kind, target, check_spec, created_at, updated_at) \
+         VALUES (8, 1, 'Sample target', 'http', 60, true, 'http', 'https://status.example.com/', '{}', now(), now()); \
+         INSERT INTO status_checks (monitor_id, status, checked_at, error_message, created_at) \
+         VALUES (7, 'degraded', now() - interval '40 days', 'HTTP 404 Not Found (after 1 attempts)', now() - interval '40 days'); \
+         SELECT compress_chunk(c, true) FROM show_chunks('status_checks', older_than => interval '35 days') c;",
+    )
+    .await?;
+
+    Migrator::up(&db, None).await?;
+    let row = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT m.accepted_statuses IS NULL AS by_default, c.http_status, c.status \
+             FROM status_monitors m JOIN status_checks c ON c.monitor_id = m.id WHERE m.id = 7",
+        ))
+        .await?
+        .expect("the monitor and its check");
+    assert!(row.try_get::<bool>("", "by_default")?);
+    assert_eq!(row.try_get::<Option<i16>>("", "http_status")?, None);
+    assert_eq!(
+        row.try_get::<String>("", "status")?,
+        "degraded",
+        "history is not rewritten"
+    );
+    db.execute_unprepared(
+        "UPDATE status_monitors SET accepted_statuses = '[\"2xx\", \"401\"]' WHERE id = 7; \
+         INSERT INTO status_checks (monitor_id, status, checked_at, http_status, created_at) \
+         VALUES (7, 'operational', now(), 401, now()); \
+         INSERT INTO status_monitors (id, project_id, name, monitor_type, check_interval_seconds, is_active, created_at, updated_at) \
+         VALUES (9, 1, 'From the previous binary', 'web', 60, true, now(), now())",
+    )
+    .await?;
+    assert!(
+        db.execute_unprepared(
+            "UPDATE status_monitors SET accepted_statuses = '[\"200\"]' WHERE id = 8"
+        )
+        .await
+        .is_err(),
+        "a target monitor has check_spec.expected_status"
+    );
+
+    Migrator::down(&db, Some(steps_back_to(MIGRATION))).await?;
+    for (table, column) in [
+        ("status_monitors", "accepted_statuses"),
+        ("status_checks", "http_status"),
+    ] {
+        assert!(
+            !column_exists(&db, table, column).await?,
+            "{table}.{column} after down"
+        );
+    }
+    // And up again, with the rows that exist by now.
+    Migrator::up(&db, None).await?;
+    Ok(())
+}

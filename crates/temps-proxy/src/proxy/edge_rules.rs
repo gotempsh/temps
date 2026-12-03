@@ -117,6 +117,7 @@ impl LoadBalancer {
                 };
                 let body = Bytes::from(body);
                 let mut response = ResponseHeader::build(status, None)?;
+                self.mark_response_source(session, &mut response, ResponseSource::EdgeRule)?;
                 response.insert_header("Content-Type", "text/plain; charset=utf-8")?;
                 response.insert_header("Content-Length", body.len().to_string())?;
                 response.insert_header("Cache-Control", "no-store")?;
@@ -138,6 +139,7 @@ impl LoadBalancer {
             } => {
                 let status = StatusCode::from_u16(status).unwrap_or(StatusCode::TEMPORARY_REDIRECT);
                 let mut response = ResponseHeader::build(status, None)?;
+                self.mark_response_source(session, &mut response, ResponseSource::EdgeRule)?;
                 response.insert_header("Location", location.as_str())?;
                 response.insert_header("Content-Length", "0")?;
                 response.insert_header("X-Request-ID", &ctx.request_id)?;

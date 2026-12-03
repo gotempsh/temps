@@ -32,7 +32,14 @@ pub struct Model {
     /// "pending", "active", "offline", "draining"
     pub status: String,
     /// Arbitrary key-value labels for scheduling, e.g. {"region": "us-east"}
+    ///
+    /// Set when the node joins and when an operator approves what the node
+    /// asks for; a heartbeat never changes them (ADR-124).
     pub labels: serde_json::Value,
+    /// Labels the node reports instead of `labels`, waiting for an operator to
+    /// approve them. `None` when it reports the labels it has.
+    #[serde(default)]
+    pub reported_labels: Option<Json>,
     /// Resource capacity metrics from heartbeats
     pub capacity: serde_json::Value,
     pub last_heartbeat: Option<DBDateTime>,
@@ -379,6 +386,7 @@ mod tests {
             overlay_ready_cidr: None,
             overlay_remediation: None,
             overlay_network_name: None,
+            reported_labels: None,
             overlay_vxlan_vni: None,
             created_at: now,
             updated_at: now,

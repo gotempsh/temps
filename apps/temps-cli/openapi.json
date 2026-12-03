@@ -7179,6 +7179,33 @@
         ],
         "type": "object"
       },
+      "ApproveNodeLabelsRequest": {
+        "properties": {
+          "labels": {
+            "description": "The node's `reported_labels` as they were shown. The approval is refused\nwhen the node asks for anything else by now."
+          }
+        },
+        "required": [
+          "labels"
+        ],
+        "type": "object"
+      },
+      "ApproveNodeLabelsResponse": {
+        "properties": {
+          "labels": {
+            "description": "The labels the node has now."
+          },
+          "node_id": {
+            "format": "int32",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "node_id",
+          "labels"
+        ],
+        "type": "object"
+      },
       "ApproveSandboxService": {
         "additionalProperties": false,
         "properties": {
@@ -20309,6 +20336,20 @@
       },
       "CreateMonitorRequest": {
         "properties": {
+          "accepted_statuses": {
+            "description": "Status codes that count as healthy: codes (`\"401\"`), classes (`\"2xx\"`)\nand inclusive ranges (`\"200-299\"`), at most 10. Omitted or empty means\nthe default, any response below 500.",
+            "example": [
+              "2xx",
+              "401"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "check_interval_seconds": {
             "description": "How often to probe, in seconds. Defaults to 60 when omitted.\n\n**Clamped, not rejected**: values below 30 are stored as 30 and\nnon-positive values as 60, and the created monitor comes back with the\nclamped value — so the response always reports the interval the\nscheduler will actually use.",
             "format": "int32",
@@ -22976,6 +23017,7 @@
             ]
           },
           "current_status": {
+            "description": "Status of the latest check: \"operational\", \"degraded\",\n\"partial_outage\", \"major_outage\" or \"no_address\". \"unknown\" when there\nis no check, or when the latest one could not verify the application;\n`last_check_message` then says why.",
             "type": "string"
           },
           "downtime_seconds": {
@@ -22996,6 +23038,21 @@
           },
           "last_check_at": {
             "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_check_http_status": {
+            "description": "The status code the application answered the latest check with.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "last_check_message": {
+            "description": "Why the latest check has its status, for every status. `null` when\nthere is nothing to say, such as a 200.",
             "type": [
               "string",
               "null"
@@ -42328,7 +42385,7 @@
             ]
           },
           "labels": {
-            "description": "Updated node labels for scheduling (allows runtime label changes)."
+            "description": "The node's scheduling labels. Others than its own are only a request\n(ADR-124)."
           },
           "occupied_ranges": {
             "description": "The node's occupied IPv4 ranges (ADR 056), sent when they change.",
@@ -42389,6 +42446,17 @@
             "description": "Whether the instance reports in this heartbeat (ADR-055 §7) were\nrecorded. `false` when it carried none, when recording them failed,\nor when this process runs no node state stream: the node must keep\nresending them until a heartbeat answers `true`. The heartbeat itself\nstill succeeds, so a failed ingest never costs the node its liveness.\nAbsent from older servers, which agents read as `false`.",
             "type": "boolean"
           },
+          "labels_pending": {
+            "description": "Whether the labels in this heartbeat are not the node's own: they are\nused only once an operator approves them (ADR-124). Absent from older\nservers, which apply what a heartbeat reports.",
+            "type": "boolean"
+          },
+          "labels_refused": {
+            "description": "Why the labels in this heartbeat are not kept for approval. Absent when\nthey are.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "message": {
             "type": "string"
           },
@@ -42399,7 +42467,8 @@
         "required": [
           "status",
           "message",
-          "instances_accepted"
+          "instances_accepted",
+          "labels_pending"
         ],
         "type": "object"
       },
@@ -52684,6 +52753,13 @@
       },
       "MonitorResponse": {
         "properties": {
+          "accepted_statuses": {
+            "description": "Status codes an environment monitor counts as healthy. Empty means the\ndefault, any response below 500; always empty for a monitor of a\ntarget outside Temps, which has `check.expected_status`.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "check": {
             "oneOf": [
               {
@@ -52778,6 +52854,7 @@
           "project_id",
           "name",
           "monitor_type",
+          "accepted_statuses",
           "monitor_url",
           "check_kind",
           "probe_from_nodes",
@@ -54287,6 +54364,9 @@
               "integer",
               "null"
             ]
+          },
+          "reported_labels": {
+            "description": "Labels the node asks for instead of `labels`, unused until they are\napproved (`POST /internal/nodes/{node_id}/labels/approve`). `None` when\nit asks for none."
           },
           "role": {
             "type": "string"
@@ -63181,7 +63261,7 @@
             ]
           },
           "status": {
-            "description": "Overall status: \"operational\", \"degraded\", \"down\", \"not_deployed\"\n(monitors exist but the environment has no deployment to check yet),\n\"no_address\" (nobody can reach the environment yet), \"not_applicable\"\n(it runs a background worker with no port, so there is no uptime check\nto run), or \"no_monitors\"",
+            "description": "Overall status: \"operational\", \"degraded\", \"down\", \"not_deployed\"\n(monitors exist but the environment has no deployment to check yet),\n\"no_address\" (nobody can reach the environment yet), \"not_applicable\"\n(it runs a background worker with no port, so there is no uptime check\nto run), \"unknown\" (the latest check of every checked monitor could not\nverify the application, so it is neither up nor down), or \"no_monitors\"",
             "type": "string"
           }
         },
@@ -90402,6 +90482,20 @@
       "UpdateMonitorRequest": {
         "description": "Fields to change on a monitor. Every field is optional, a field left out\nkeeps its stored value, and at least one must be present. The monitor's ID\nand uptime history are kept.",
         "properties": {
+          "accepted_statuses": {
+            "description": "Status codes that count as healthy: codes (`\"401\"`), classes (`\"2xx\"`)\nand inclusive ranges (`\"200-299\"`), at most 10. Replaces the stored\nlist; an empty list goes back to the default, any response below 500.\nOnly for an environment monitor: a monitor of a target outside Temps\nsets `check.expected_status`.",
+            "example": [
+              "2xx",
+              "401"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "check_interval_seconds": {
             "description": "How often to probe, in seconds. **Clamped, not rejected**, exactly\nlike on create: values below 30 are stored as 30 and non-positive\nvalues as 60, and the response reports the stored value.",
             "example": 60,
@@ -92463,6 +92557,14 @@
           "error_message": {
             "type": [
               "string",
+              "null"
+            ]
+          },
+          "http_status": {
+            "description": "The status code the application answered with, when it did.",
+            "format": "int32",
+            "type": [
+              "integer",
               "null"
             ]
           },
@@ -138684,6 +138786,69 @@
         ]
       }
     },
+    "/internal/nodes/{node_id}/labels/approve": {
+      "post": {
+        "operationId": "admin_approve_node_labels",
+        "parameters": [
+          {
+            "description": "Worker node ID",
+            "in": "path",
+            "name": "node_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ApproveNodeLabelsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApproveNodeLabelsResponse"
+                }
+              }
+            },
+            "description": "The node has the labels it asked for"
+          },
+          "401": {
+            "description": "Not signed in"
+          },
+          "403": {
+            "description": "Missing the settings:write permission"
+          },
+          "404": {
+            "description": "Node not found"
+          },
+          "409": {
+            "description": "The node does not ask for these labels any more; nothing was changed"
+          },
+          "500": {
+            "description": "The labels could not be saved"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Give a worker the scheduling labels it asks for. A worker that joined keeps\nits labels until then, whatever its heartbeat reports. Workloads already on\nthe node stay there; the labels decide future placements.",
+        "tags": [
+          "Nodes"
+        ]
+      }
+    },
     "/internal/nodes/{node_id}/network/peers": {
       "get": {
         "operationId": "list_peers",
@@ -142237,7 +142402,7 @@
         ]
       },
       "patch": {
-        "description": "Fields left out keep their stored value; at least one is required. The\nmonitor keeps its ID and uptime history. `check_interval_seconds` is\nclamped like on create (minimum 30). Changing `check_path` discards probe\nresults still in flight for the old path.",
+        "description": "Fields left out keep their stored value; at least one is required. The\nmonitor keeps its ID and uptime history. `check_interval_seconds` is\nclamped like on create (minimum 30). Changing `check_path` discards probe\nresults still in flight for the old path. `accepted_statuses` takes codes,\nclasses and ranges (`401`, `2xx`, `200-299`); an empty list goes back to\nthe default, any response below 500. A monitor of a target outside Temps\nrefuses it: use `check.expected_status`.",
         "operationId": "update_monitor",
         "parameters": [
           {
@@ -142293,7 +142458,7 @@
             "bearer_auth": []
           }
         ],
-        "summary": "Update a monitor's name, check interval or check path",
+        "summary": "Update a monitor's name, check interval, check path or accepted statuses",
         "tags": [
           "Status Page"
         ]

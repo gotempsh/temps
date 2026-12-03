@@ -93,6 +93,11 @@ import {
   bucketSummary,
   unknownTimeNote,
 } from '@/lib/monitor-uptime'
+import {
+  monitorStatusLabel,
+  monitorStatusReason,
+  returningNote,
+} from '@/lib/monitor-status'
 import { StatusBucketBar } from './StatusBucketBar'
 
 interface ProjectMonitorsProps {
@@ -174,6 +179,14 @@ function MonitorCard({
     () => currentMonitorStatus?.uptime_percentage,
     [currentMonitorStatus]
   )
+  const statusNote = currentMonitorStatus && returningNote(currentMonitorStatus)
+  const statusText = !currentMonitorStatus
+    ? 'Unknown'
+    : currentMonitorStatus.current_status === 'operational'
+      ? `Healthy${statusNote ? `, ${statusNote}` : ''}`
+      : monitorStatusLabel(currentMonitorStatus)
+  const statusReason =
+    currentMonitorStatus && monitorStatusReason(currentMonitorStatus)
 
   return (
     <Card className="hover:bg-accent/50 transition-colors">
@@ -264,10 +277,13 @@ function MonitorCard({
                       )}
                   </div>
                   <div
+                    title={statusReason ?? undefined}
                     className={`text-xs flex items-center gap-1 ${
                       currentMonitorStatus?.current_status === 'operational'
                         ? 'text-green-700 dark:text-green-500'
-                        : currentMonitorStatus?.current_status === 'degraded'
+                        : currentMonitorStatus?.current_status === 'degraded' ||
+                            currentMonitorStatus?.current_status ===
+                              'partial_outage'
                           ? 'text-yellow-700 dark:text-yellow-500'
                           : currentMonitorStatus?.current_status ===
                               'major_outage'
@@ -279,7 +295,10 @@ function MonitorCard({
                       className={`inline-block h-1.5 w-1.5 rounded-full ${
                         currentMonitorStatus?.current_status === 'operational'
                           ? 'bg-green-500'
-                          : currentMonitorStatus?.current_status === 'degraded'
+                          : currentMonitorStatus?.current_status ===
+                                'degraded' ||
+                              currentMonitorStatus?.current_status ===
+                                'partial_outage'
                             ? 'bg-yellow-500'
                             : currentMonitorStatus?.current_status ===
                                 'major_outage'
@@ -287,17 +306,7 @@ function MonitorCard({
                               : 'bg-gray-400'
                       }`}
                     ></span>
-                    {currentMonitorStatus?.current_status === 'operational'
-                      ? 'Healthy'
-                      : currentMonitorStatus?.current_status === 'degraded'
-                        ? 'Degraded'
-                        : currentMonitorStatus?.current_status ===
-                            'major_outage'
-                          ? 'Major Outage'
-                          : currentMonitorStatus?.current_status ===
-                              'no_address'
-                            ? 'Nothing to check'
-                            : 'Unknown'}
+                    {statusText}
                   </div>
                 </div>
                 {/* Mini Status Timeline */}

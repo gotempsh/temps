@@ -2,6 +2,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { DateRangePicker } from '@/components/ui/date-range-picker'
+import {
+  MonitorAcceptedStatusesForm,
+  TreatAsHealthy,
+} from './MonitorAcceptedStatuses'
 import { MonitorIpAccessWarning } from './MonitorIpAccessWarning'
 import { MonitorLocations } from './MonitorLocations'
 import { MonitorPathForm } from './MonitorPathForm'
@@ -58,6 +62,12 @@ import {
   formatUptime,
   unknownTimeNote,
 } from '@/lib/monitor-uptime'
+import {
+  formatResponseTime,
+  monitorStatusLabel,
+  monitorStatusReason,
+  returningNote,
+} from '@/lib/monitor-status'
 import { StatusBucketBar } from './StatusBucketBar'
 import { useWindowQuery } from '@/hooks/useWindowQuery'
 
@@ -285,11 +295,17 @@ export function MonitorDetail({ project }: MonitorDetailProps) {
       path: {
         monitor_id: parseInt(monitorId || '0'),
       },
-      query: {
-        start_time: startDate ? startDate.toISOString() : undefined,
-        end_time: endDate ? endDate.toISOString() : undefined,
-      },
+      // Without a range the server answers the last 24 hours up to now, so
+      // the latest check is the latest one and not the one at page load.
+      query:
+        activeFilter === '24hours'
+          ? undefined
+          : {
+              start_time: startDate ? startDate.toISOString() : undefined,
+              end_time: endDate ? endDate.toISOString() : undefined,
+            },
     }),
+    refetchInterval: MONITOR_REFRESH_MS,
   })
 
   const {
@@ -316,14 +332,17 @@ export function MonitorDetail({ project }: MonitorDetailProps) {
   const unknownNote = currentMonitorStatus
     ? unknownTimeNote(currentMonitorStatus)
     : null
-  const avgResponseTime = useMemo(
-    () => currentMonitorStatus?.avg_response_time_ms ?? 0,
-    [currentMonitorStatus]
-  )
   const currentStatus = useMemo(
     () => currentMonitorStatus?.current_status ?? 'unknown',
     [currentMonitorStatus]
   )
+
+  const statusReason = currentMonitorStatus
+    ? monitorStatusReason(currentMonitorStatus)
+    : null
+  const statusNote = currentMonitorStatus
+    ? returningNote(currentMonitorStatus)
+    : null
 
   // A failed refresh keeps the loaded page (and the path form); only data
   // that never loaded is replaced by the error.
@@ -478,19 +497,35 @@ export function MonitorDetail({ project }: MonitorDetailProps) {
                     ? 'bg-green-500'
                     : currentStatus === 'major_outage'
                       ? 'bg-red-500'
-                      : currentStatus === 'degraded'
+                      : currentStatus === 'degraded' ||
+                          currentStatus === 'partial_outage'
                         ? 'bg-yellow-500'
                         : 'bg-gray-400'
                 }`}
               />
-              <div className="text-2xl font-bold capitalize">
-                {currentStatus === 'major_outage'
-                  ? 'Major Outage'
-                  : currentStatus === 'no_address'
-                    ? 'Nothing to check'
-                    : currentStatus}
-              </div>
+              <p className="min-w-0 text-2xl font-bold">
+                {monitorStatusLabel(
+                  currentMonitorStatus ?? { current_status: currentStatus }
+                )}
+                {statusNote ? (
+                  <span className="text-base font-normal text-muted-foreground">
+                    , {statusNote}
+                  </span>
+                ) : null}
+              </p>
             </div>
+            {statusReason && currentStatus !== 'no_address' ? (
+              <p className="mt-1 text-sm [overflow-wrap:anywhere]">
+                {statusReason}
+              </p>
+            ) : null}
+            {currentMonitorStatus ? (
+              <TreatAsHealthy
+                monitor={monitor}
+                status={currentStatus}
+                httpStatus={currentMonitorStatus.last_check_http_status}
+              />
+            ) : null}
             {currentStatus === 'no_address' && (
               <p className="text-xs text-muted-foreground mt-1">
                 Nothing to check: nobody can reach this environment yet.
@@ -562,7 +597,9 @@ export function MonitorDetail({ project }: MonitorDetailProps) {
             ) : (
               <>
                 <div className="text-2xl font-bold">
-                  {avgResponseTime.toFixed(0)}ms
+                  {formatResponseTime(
+                    currentMonitorStatus?.avg_response_time_ms
+                  )}
                 </div>
                 <p className="text-xs text-muted-foreground mt-1">
                   Average over selected period
@@ -624,7 +661,7 @@ export function MonitorDetail({ project }: MonitorDetailProps) {
                       className={`h-3 w-3 rounded-sm ${BUCKET_TONE_CLASS[tone]}`}
                     />
                     <span>
-                      {tone === 'unknown' ? 'No checks' : CHECK_LABEL[tone]}
+                      {tone === 'unknown' ? 'Not verified' : CHECK_LABEL[tone]}
                     </span>
                   </li>
                 ))}
@@ -659,6 +696,14 @@ export function MonitorDetail({ project }: MonitorDetailProps) {
               </p>
               <MonitorPathForm key={monitor.id} monitor={monitor} />
             </div>
+            {monitor.check == null ? (
+              <div className="md:col-span-2">
+                <MonitorAcceptedStatusesForm
+                  key={monitor.id}
+                  monitor={monitor}
+                />
+              </div>
+            ) : null}
             <div className="space-y-2">
               <p className="text-sm font-medium text-muted-foreground">
                 Monitor type

@@ -75,6 +75,7 @@ impl LoadBalancer {
         routing_status: &str,
     ) -> Result<Flow> {
         let mut response = ResponseHeader::build(StatusCode::NOT_FOUND, None)?;
+        self.mark_response_source(session, &mut response, ResponseSource::NoRoute)?;
         response.insert_header("Cache-Control", "no-store")?;
         response.insert_header("X-Request-ID", &ctx.request_id)?;
         response.insert_header("Content-Type", "text/html; charset=utf-8")?;
