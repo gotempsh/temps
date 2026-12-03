@@ -112,8 +112,13 @@ abort "the server image must get a registry-pushed provenance attestation by dig
 abort "public release can precede required daemon images" unless
   publish.fetch("needs").include?("runtime-image-manifest") &&
   publish.fetch("needs").include?("promote-runtime-images") && !publish.key?("if")
-%w[daemon-images build-and-push-sandbox-images build-and-push-preview-gateway].each do |name|
-  abort "#{name} publishes before tests" unless Array(release.dig("jobs", name, "needs")).include?("require-tests")
+# The runtime images are staged while the tests run, under this commit's
+# revision tag only (see the tag and daemon checks below). Waiting for the
+# tests first added their whole duration to every release.
+staging_jobs = %w[daemon-images build-and-push-sandbox-images build-and-push-preview-gateway]
+staging_jobs.each do |name|
+  abort "#{name} waits for the tests before building" if
+    Array(release.dig("jobs", name, "needs")).include?("require-tests")
 end
 # The only condition a server job may carry skips it for a libraries-only tag.
 server_gate = "needs.validate-release-ref.outputs.server == 'true'"
@@ -125,7 +130,7 @@ abort "a release can publish without its managed-database images being pullable"
   !database_call.key?("continue-on-error") && publish.fetch("needs").include?("database-images")
 daemon_call = release.dig("jobs", "daemon-images")
 abort "daemon staging must follow ref validation without moving channel tags" unless
-  daemon_call["needs"].sort == %w[validate-release-ref require-tests].sort &&
+  daemon_call["needs"] == "validate-release-ref" &&
   daemon_call.dig("with", "revision_only") == true && !daemon_call.key?("continue-on-error")
 manifest = release.dig("jobs", "runtime-image-manifest")
 abort "manifest can precede one of the required image sets" unless
@@ -154,10 +159,44 @@ abort "release test gate does not wait for rust-tests.yml on the released SHA" u
 abort "the test gate bypass must be an explicit, default-off dispatch input" unless
   # Psych reads the bare `on:` key as YAML 1.1 boolean true.
   (release["on"] || release[true]).dig("workflow_dispatch", "inputs", "skip_test_gate", "default") == false
-%w[promote-runtime-images create-release].each do |name|
+%w[promote-runtime-images database-images create-release publish-sdks].each do |name|
   abort "#{name} can publish before the test gate passes" unless
     Array(release.dig("jobs", name, "needs")).include?("require-tests")
 end
+# Staging is the only thing that may push before the gate: every other job
+# that can write to a registry, a release or a tag sits behind it.
+behind_gate = lambda do |name|
+  needs = Array(release.dig("jobs", name, "needs"))
+  needs.include?("require-tests") || needs.any? { |need| behind_gate.call(need) }
+end
+release.fetch("jobs").each do |name, job|
+  writes = job.fetch("permissions").values.include?("write")
+  abort "#{name} can publish before the test gate passes" if
+    writes && !staging_jobs.include?(name) && !behind_gate.call(name)
+end
+# A release commit's tests must not wait behind, or be dropped for, other merges.
+abort "a release commit's tests share the queue of main" unless
+  rust_tests.dig("concurrency", "group").include?(
+    "startsWith(github.event.head_commit.message, 'chore: bump version to v') && format('-{0}', github.sha)")
+abort "release.sh no longer writes the commit message rust-tests.yml looks for" unless
+  File.read(File.join(repository_root, "scripts/release.sh")).include?('git commit -s -m "chore: bump version to v${VERSION}"')
+# The release reads the cargo cache the beta workflow saves on main, so both
+# must compute the same key: shared-key, and the CARGO_* and RUST_* variables.
+cargo_caches = [release.dig("jobs", "prepare-sandbox-context"), sandbox.dig("jobs", "prepare-context")].map do |job|
+  job.fetch("steps").find { |step| step.fetch("uses", "").start_with?("Swatinem/rust-cache@") }.fetch("with")
+end
+abort "the release cannot read the sandbox helper cache main saves" unless
+  cargo_caches.map { |with| with["shared-key"] } == %w[sandbox-image-builder sandbox-image-builder] &&
+  cargo_caches.none? { |with| with.key?("key") } && release["env"] == sandbox["env"]
+# Nightlies tag the commit that was checked, not whatever main points at.
+nightly_steps = nightly.dig("jobs", "check-and-tag", "steps")
+nightly_check = nightly_steps.find { |step| step["id"] == "check" }.fetch("run")
+abort "nightlies are not cut from the newest commit with passing tests" unless
+  nightly_check.include?("--newest-passing-on main") && nightly_check.include?('echo "sha=$head_sha" >> "$GITHUB_OUTPUT"')
+nightly_tag = nightly_steps.find { |step| step["name"] == "Create and push nightly tag" }
+abort "nightlies tag a commit other than the one that was checked" unless
+  nightly_tag.dig("env", "RELEASE_SHA") == "${{ steps.check.outputs.sha }}" &&
+  nightly_tag.fetch("run").include?('git tag -a "$TAG" -m "Nightly build $TAG" "$RELEASE_SHA"')
 abort "the server image can be pushed before the test gate passes" unless
   Array(release.dig("jobs", "build-and-push-docker", "needs")).include?("create-release")
 

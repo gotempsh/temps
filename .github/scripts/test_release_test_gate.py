@@ -10,7 +10,16 @@ from unittest.mock import patch
 import io
 from contextlib import redirect_stderr, redirect_stdout
 
-from release_test_gate import fetch_runs, classify, guidance, print_state, wait
+from release_test_gate import (
+    classify,
+    fetch_passing_shas,
+    fetch_runs,
+    guidance,
+    newest_passing,
+    print_newest_passing,
+    print_state,
+    wait,
+)
 
 SHA = "a" * 40
 
@@ -219,6 +228,57 @@ class PrintStateTests(unittest.TestCase):
             raise urllib.error.URLError("boom")
 
         self.assertEqual(self.query(fetch), (0, "tests_state=unknown"))
+
+
+class NewestPassingTests(unittest.TestCase):
+    def pick(self, shas, fetch):
+        out = io.StringIO()
+        with patch.dict(os.environ, {"GH_TOKEN": "token"}), redirect_stdout(
+            out
+        ), redirect_stderr(io.StringIO()):
+            code = print_newest_passing(
+                args(newest_passing_on="main"), shas, fetch=fetch
+            )
+        return code, out.getvalue().strip()
+
+    def test_the_first_passing_commit_wins(self):
+        self.assertEqual(newest_passing(["c", "b", "a"], {"a", "b"}), "b")
+        self.assertIsNone(newest_passing(["c", "b"], {"a"}))
+        self.assertIsNone(newest_passing([], {"a"}))
+
+    def test_prints_the_commit_or_nothing(self):
+        self.assertEqual(self.pick(["c", "b"], lambda *a: {"b"}), (0, "b"))
+        self.assertEqual(self.pick(["c"], lambda *a: {"b"}), (0, ""))
+
+    def test_api_error_prints_nothing(self):
+        def fetch(*_):
+            raise urllib.error.URLError("boom")
+
+        self.assertEqual(self.pick(["c"], fetch), (0, ""))
+
+    def test_missing_token_is_an_error(self):
+        with patch.dict(os.environ, {}, clear=True), redirect_stderr(
+            io.StringIO()
+        ), redirect_stdout(io.StringIO()):
+            self.assertEqual(
+                print_newest_passing(args(newest_passing_on="main"), ["c"]), 2
+            )
+
+    def test_only_qualifying_successes_on_the_branch_count(self):
+        import json
+
+        runs = [
+            dict(run(), head_sha="pushed"),
+            dict(run(event="pull_request"), head_sha="pull-request"),
+            dict(run(conclusion="failure"), head_sha="failed"),
+        ]
+        response = io.BytesIO(json.dumps({"workflow_runs": runs}).encode())
+        with patch("urllib.request.urlopen", side_effect=[response]) as fetch:
+            passing = fetch_passing_shas("owner/repo", "rust-tests.yml", "main", "t")
+        self.assertEqual(passing, {"pushed"})
+        url = fetch.call_args.args[0].full_url
+        self.assertIn("branch=main", url)
+        self.assertIn("status=success", url)
 
 
 class GuidanceTests(unittest.TestCase):
