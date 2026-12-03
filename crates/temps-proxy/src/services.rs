@@ -45,6 +45,73 @@ pub fn is_internal_dns_sync_path(path: &str) -> bool {
     )
 }
 
+/// Whether `path` (without its query) is a call a worker or edge node makes to
+/// the control plane.
+///
+/// An exact list: `/api/internal/nodes` also holds the console's own node
+/// routes (drain, resources, labels), which are not workers' business. Ids are
+/// plain digits and every other segment a fixed word, so an encoded, dotted or
+/// doubled segment never matches.
+///
+/// Matching decides nothing about authentication: each route checks its own
+/// node token, join token or mesh key, and the admin gate still applies.
+/// Everything the mesh node API serves must be here (tested in `temps-cli`).
+pub fn is_worker_api_path(path: &str) -> bool {
+    if path == "/api/internal/edge/routes" {
+        return true;
+    }
+    let Some(rest) = path.strip_prefix("/api/internal/nodes/") else {
+        return false;
+    };
+    // Before a node has an id: each checks the join token itself, except
+    // `plane-identity`, which names the cluster `temps join` is about to trust.
+    if matches!(rest, "register" | "mesh-enroll" | "plane-identity") {
+        return true;
+    }
+    let Some((node_id, route)) = rest.split_once('/') else {
+        return false;
+    };
+    is_path_id::<i32>(node_id)
+        && (matches!(
+            route,
+            "heartbeat"
+                | "network/peers"
+                | "network/wireguard"
+                | "network/wireguard/handshakes"
+                | "network-policy"
+                | "routes/snapshot"
+                | "routes/ack"
+                | "dns/changes"
+                | "dns/ack"
+                | "state"
+                | "state/ack"
+                | "acme-challenge"
+                | "ingress/connectors"
+                | "ingress/status"
+                | "public-ingress/key"
+                | "public-ingress/report"
+                | "gate/redeem"
+                | "gate/logout"
+                | "gate/access-keys"
+                | "shield/snapshot"
+                | "shield/events"
+                | "egress-records"
+        ) || route
+            .strip_prefix("instances/")
+            .and_then(|rest| rest.strip_suffix("/env"))
+            .is_some_and(is_path_id::<i64>)
+            || route
+                .strip_prefix("ingress/prewarm/")
+                .is_some_and(is_path_id::<i32>))
+}
+
+/// A database id as it appears in a path: ASCII digits that fit `T`.
+fn is_path_id<T: std::str::FromStr>(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment.bytes().all(|byte| byte.is_ascii_digit())
+        && segment.parse::<T>().is_ok()
+}
+
 /// How long a request will wait for the route table's first load to complete
 /// before falling back to the console. The proxy now binds its listeners before
 /// the initial (DB-heavy) route load finishes, so a request that arrives in that
@@ -869,6 +936,62 @@ mod dns_sync_tests {
             "/api/internal/nodes/1/dns/changes-extra",
         ] {
             assert!(!is_internal_dns_sync_path(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn worker_api_paths_are_exact() {
+        for path in [
+            "/api/internal/edge/routes",
+            "/api/internal/nodes/register",
+            "/api/internal/nodes/mesh-enroll",
+            "/api/internal/nodes/plane-identity",
+            "/api/internal/nodes/1/heartbeat",
+            "/api/internal/nodes/1/network/peers",
+            "/api/internal/nodes/1/network/wireguard/handshakes",
+            "/api/internal/nodes/1/routes/snapshot",
+            "/api/internal/nodes/1/dns/ack",
+            "/api/internal/nodes/1/shield/snapshot",
+            "/api/internal/nodes/1/gate/redeem",
+            "/api/internal/nodes/1/ingress/prewarm/2",
+            "/api/internal/nodes/1/network-policy",
+            "/api/internal/nodes/1/instances/4294967296/env",
+        ] {
+            assert!(is_worker_api_path(path), "{path}");
+        }
+        for path in [
+            // The console's own node routes.
+            "/api/internal/nodes",
+            "/api/internal/nodes/",
+            "/api/internal/nodes/1",
+            "/api/internal/nodes/1/drain",
+            "/api/internal/nodes/1/resources",
+            "/api/internal/nodes/1/containers",
+            "/api/internal/nodes/1/build-limits",
+            "/api/internal/nodes/1/labels/approve",
+            "/api/internal/nodes/1/public-ingress",
+            "/api/internal/nodes/1/public-ingress/lease",
+            "/api/internal/nodes/1/public-ingress/settings",
+            // Anything that is not exactly a worker's path.
+            "/api/internal/nodes/register/",
+            "/api/internal/nodes/registered",
+            "/api/internal/nodes/1/heartbeat/",
+            "/api/internal/nodes/1/heartbeat/../../../users",
+            "/api/internal/nodes/../users/heartbeat",
+            "/api/internal/nodes//heartbeat",
+            "/api/internal/nodes/%31/heartbeat",
+            "/api/internal/nodes/+1/heartbeat",
+            "/api/internal/nodes/-1/heartbeat",
+            "/api/internal/nodes/2147483648/heartbeat",
+            "/api/internal/nodes/1/instances/x/env",
+            "/api/internal/nodes/1/s3-credentials/3",
+            "/api/internal/nodes/1/ingress/prewarm/2/3",
+            "/API/internal/nodes/register",
+            "/internal/nodes/register",
+            "/api/internal/edge/routes/",
+            "/api/users",
+        ] {
+            assert!(!is_worker_api_path(path), "{path}");
         }
     }
 

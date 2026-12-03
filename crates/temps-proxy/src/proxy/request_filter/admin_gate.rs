@@ -19,7 +19,10 @@ impl LoadBalancer {
     /// setup wizard still work. Nothing is refused until the external URL is
     /// set, and the operator can turn the check off.
     /// Public ingest paths under `/api/_temps` work from any host, as for the
-    /// admin gate. Runs only for console fall-throughs: the route lookup is in
+    /// admin gate. So do the calls workers make (`is_worker_api_path`): a
+    /// worker keeps the address it joined with, and a 404 there would cut it
+    /// off from the control plane. Those calls still meet the admin gate and
+    /// their own token checks. Runs only for console fall-throughs: the route lookup is in
     /// memory and the settings read is cached.
     pub(super) async fn unrouted_application_host_stage(
         &self,
@@ -29,6 +32,7 @@ impl LoadBalancer {
         if ctx.private_route.is_some()
             || ctx.preview_route.is_some()
             || ctx.path.starts_with(ROUTE_PREFIX_TEMPS)
+            || crate::services::is_worker_api_path(&ctx.path)
             || self.is_public_ingress_request(&ctx.host)
             || self.upstream_resolver.has_route_for_host(&ctx.host).await
         {
