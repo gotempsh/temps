@@ -44,6 +44,7 @@ impl Worker {
             .route(COMPOSE_PREPARE_PATH, axum::routing::post(prepare))
             .route("/agent/compose/deploy", axum::routing::post(deploy))
             .route("/agent/compose/teardown", axum::routing::post(teardown))
+            .route("/agent/compose/discard", axum::routing::post(discard))
             .layer(axum::extract::DefaultBodyLimit::disable())
             .layer(Extension(Arc::new(crate::auth::AgentAuth::new("token"))))
             .layer(Extension(Arc::new(state)))
@@ -72,6 +73,16 @@ impl Worker {
     /// The steps of the deployment job: prepare on the worker, stop what runs,
     /// start the candidate, and drop the control plane's checkout.
     async fn deploy(&self, compose: &str, files: &[(&str, &str)]) -> Vec<String> {
+        self.try_deploy(compose, files, || ()).await.unwrap()
+    }
+
+    /// The same, doing something once it is prepared.
+    async fn try_deploy(
+        &self,
+        compose: &str,
+        files: &[(&str, &str)],
+        prepared: impl FnOnce(),
+    ) -> Result<Vec<String>, ComposeError> {
         self.deployments.set(self.deployments.get() + 1);
         let generation = format!("deployment-{}-a", self.deployments.get());
         let checkout = tempfile::tempdir().unwrap();
@@ -107,29 +118,35 @@ impl Worker {
         let output = request.output_sink.as_ref();
         self.client
             .compose_prepare(&spec, Some(checkout.path()), output)
-            .await
-            .expect("prepare");
+            .await?;
         checkout.close().expect("remove the checkout");
-        self.client
+        prepared();
+        let stopped = self
+            .client
             .compose_teardown(&ComposeStackRequest {
                 project_name: self.project.clone(),
                 generation: Some(generation.clone()),
                 compose_path: Some("docker-compose.yml".to_string()),
                 remove_secrets: false,
             })
-            .await
-            .expect("teardown");
+            .await;
+        if let Err(error) = stopped {
+            self.client
+                .compose_discard_generation(&self.project, &generation)
+                .await
+                .expect("discard");
+            return Err(error);
+        }
         self.client
             .compose_deploy(&self.project, &generation, output)
             .await
-            .map_err(|failure| failure.error)
-            .expect("deploy");
+            .map_err(|failure| failure.error)?;
         let lines = lines.lock().unwrap();
-        lines
+        Ok(lines
             .iter()
             .filter(|line| line.starts_with("WARN "))
             .cloned()
-            .collect()
+            .collect())
     }
 
     fn generation_dir(&self, generation: &str) -> PathBuf {
@@ -212,82 +229,142 @@ fn compose() -> String {
     )
 }
 
-const READ: &str = "cat /config/f /data/seed /data/database";
+const READ: &str = "cat /config/f /data/seed; cat /data/database 2>/dev/null || true";
 
 #[tokio::test]
 async fn volumes_on_a_worker_outlive_each_checkout() {
     let Some(worker) = Worker::new("worker").await else {
         return;
     };
-    worker
-        .deploy(&compose(), &[("config/f", "c1\n"), ("data/seed", "s1\n")])
-        .await;
+    let files = |version: &'static str| [("config/f", version), ("data/seed", version)];
+    worker.deploy(&compose(), &files("v1\n")).await;
+    // Nothing written: both follow the repository.
+    let warnings = worker.deploy(&compose(), &files("v2\n")).await;
+    assert_eq!(warnings, Vec::<String>::new());
+    assert_eq!(worker.exec(READ), "v2\nv2");
     worker.exec("echo rows > /data/database");
-    assert_eq!(worker.exec(READ), "c1\ns1\nrows");
 
-    worker
-        .deploy(&compose(), &[("config/f", "c2\n"), ("data/seed", "s2\n")])
-        .await;
+    let warnings = worker.deploy(&compose(), &files("v3\n")).await;
     for _ in 0..2 {
-        assert_eq!(worker.exec(READ), "c2\ns2\nrows");
+        assert_eq!(worker.exec(READ), "v3\nv2\nrows");
         docker(&["restart", "--time", "0", &worker.container()]);
     }
-    // The first checkout is gone from the worker too.
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("'./data'"), "{warnings:?}");
+    // The earlier checkouts are gone from the worker too.
     assert!(!worker.generation_dir("deployment-1-a").exists());
-    assert!(worker.generation_dir("deployment-2-a").exists());
+    assert!(!worker.generation_dir("deployment-2-a").exists());
+    assert!(worker.generation_dir("deployment-3-a").exists());
 
     // A rollback.
-    worker
-        .deploy(&compose(), &[("config/f", "c1\n"), ("data/seed", "s1\n")])
-        .await;
-    assert_eq!(worker.exec(READ), "c1\ns1\nrows");
+    worker.deploy(&compose(), &files("v1\n")).await;
+    assert_eq!(worker.exec(READ), "v1\nv2\nrows");
 }
 
-/// Earlier agents let containers mount the checkout they kept.
-#[tokio::test]
-async fn data_in_a_checkout_an_earlier_agent_kept_is_carried_over() {
-    let Some(worker) = Worker::new("worker-upgrade").await else {
-        return;
-    };
+/// The commands a refusal prints that keep the data, in order.
+fn commands(refusal: &str) -> Vec<String> {
+    refusal
+        .lines()
+        .filter_map(|line| line.strip_prefix("  "))
+        .filter(|line| !line.starts_with("mv -- "))
+        .map(str::to_string)
+        .collect()
+}
+
+fn run(command: &str) {
+    let output = std::process::Command::new("sh")
+        .args(["-c", command])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{command}: {output:?}");
+}
+
+/// A stack an earlier agent started: containers mount the checkout it kept.
+fn start_earlier_stack(worker: &Worker, files: &[(&str, &str)]) -> PathBuf {
     let old = worker.generation_dir("deployment-0-old");
     let source = old.join("source");
-    write_files(
-        &source,
-        &[
-            ("docker-compose.yml", &compose()),
-            ("config/f", "c1\n"),
-            ("data/seed", "s1\n"),
-        ],
-    );
+    write_files(&source, &[("docker-compose.yml", &compose())]);
+    write_files(&source, files);
+    // Docker would make it root's.
+    std::fs::create_dir_all(source.join("data")).unwrap();
     write_files(old.parent().unwrap(), &[("current", "deployment-0-old")]);
-    // As a checkout: written before the container is created.
-    tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
     let started = std::process::Command::new("docker")
         .args(["compose", "-p", &worker.project, "up", "-d"])
         .current_dir(&source)
         .output()
         .unwrap();
     assert!(started.status.success(), "{started:?}");
+    source
+}
+
+/// Refused with commands that work as printed, and then deployed.
+#[tokio::test]
+async fn data_in_a_checkout_an_earlier_agent_kept_is_refused_and_then_deployed() {
+    let Some(worker) = Worker::new("worker-upgrade").await else {
+        return;
+    };
+    let source = start_earlier_stack(&worker, &[("config/f", "c1\n"), ("data/seed", "s1\n")]);
     worker.exec("echo rows > /data/database");
+    let container = worker.container();
+    let files = [("config/f", "c2\n"), ("data/seed", "s2\n")];
 
-    let warnings = worker
-        .deploy(&compose(), &[("config/f", "c2\n"), ("data/seed", "s2\n")])
-        .await;
+    let error = worker
+        .try_deploy(&compose(), &files, || ())
+        .await
+        .unwrap_err()
+        .to_string();
 
-    assert_eq!(worker.exec(READ), "c2\ns2\nrows");
-    assert!(
-        warnings
-            .iter()
-            .any(|warning| warning.contains("'./data'") && warning.contains("original")),
-        "{warnings:?}"
-    );
+    assert!(error.contains("must be copied first"), "{error}");
+    assert!(error.contains("worker-a"), "{error}");
+    assert_eq!(worker.container(), container);
+    assert_eq!(worker.exec(READ), "c1\ns1\nrows");
+    for command in commands(&error) {
+        run(&command);
+    }
+    worker.deploy(&compose(), &files).await;
+    assert_eq!(worker.exec(READ), "c2\ns1\nrows");
     worker
         .deploy(&compose(), &[("config/f", "c3\n"), ("data/seed", "s3\n")])
         .await;
-    assert_eq!(worker.exec(READ), "c3\ns3\nrows");
+    assert_eq!(worker.exec(READ), "c3\ns1\nrows");
     // Temps never removes the original.
     assert_eq!(
         std::fs::read_to_string(source.join("data/database")).unwrap(),
         "rows\n"
     );
+}
+
+/// Written between preparing and stopping: the stack runs again, and the
+/// control plane gets the same typed refusal.
+#[tokio::test]
+async fn data_written_after_preparation_is_refused_by_the_worker() {
+    let Some(worker) = Worker::new("worker-race").await else {
+        return;
+    };
+    let source = start_earlier_stack(&worker, &[("config/f", "c1\n")]);
+    let container = worker.container();
+    let files = [("config/f", "c2\n"), ("data/seed", "s2\n")];
+
+    let error = worker
+        .try_deploy(&compose(), &files, || {
+            worker.exec("echo rows > /data/database");
+        })
+        .await
+        .unwrap_err();
+
+    let ComposeError::VolumesInCheckout { project, details } = error else {
+        panic!("{error}");
+    };
+    assert_eq!(project, worker.project);
+    assert!(details.contains("started again"), "{details}");
+    assert_eq!(worker.container(), container);
+    assert_eq!(worker.exec("cat /config/f /data/database"), "c1\nrows");
+    assert!(source.exists());
+    assert!(!worker.generation_dir("deployment-1-a").exists());
+
+    for command in commands(&details) {
+        run(&command);
+    }
+    worker.deploy(&compose(), &files).await;
+    assert_eq!(worker.exec("cat /config/f /data/database"), "c2\nrows");
 }

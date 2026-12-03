@@ -139,8 +139,11 @@ impl ComposeStackHost {
         }
     }
 
-    /// `docker compose down`, keeping volumes. `generation` names the
-    /// candidate whose files a worker should run it from, when there is one.
+    /// `docker compose down`, keeping volumes. `generation` names the prepared
+    /// candidate it makes way for, when there is one: a worker runs it from
+    /// that candidate's files, and it is refused when the candidate would
+    /// start without files the stack wrote. After that candidate started there
+    /// is nothing to refuse for, so cleaning it up names none.
     #[allow(clippy::too_many_arguments)]
     pub async fn teardown(
         &self,
@@ -153,17 +156,30 @@ impl ComposeStackHost {
         generation: Option<&str>,
     ) -> Result<(), ComposeError> {
         match self {
-            Self::ControlPlane => {
-                executor
-                    .teardown_at(
-                        project_name,
-                        repo_dir,
-                        compose_path,
-                        environment_vars,
-                        remove_secrets,
-                    )
-                    .await
-            }
+            Self::ControlPlane => match generation {
+                Some(generation) => {
+                    executor
+                        .teardown_for_generation(
+                            project_name,
+                            repo_dir,
+                            compose_path,
+                            remove_secrets,
+                            generation,
+                        )
+                        .await
+                }
+                None => {
+                    executor
+                        .teardown_at(
+                            project_name,
+                            repo_dir,
+                            compose_path,
+                            environment_vars,
+                            remove_secrets,
+                        )
+                        .await
+                }
+            },
             Self::Worker { deployer, .. } => {
                 deployer
                     .compose_teardown(&ComposeStackRequest {

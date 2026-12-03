@@ -16,11 +16,14 @@
 //!   and no container, running or stopped, mounts it (see [`generations`]).
 //! - **Writable volumes** live in `<data dir>/compose/<project>/binds/`, the
 //!   storage relative volumes that are not in the repository already used. It
-//!   outlives every deployment. Repository content is put into it under one
-//!   rule (see [`storage`]): a file is written when it is absent, or replaced
-//!   while it is still byte for byte what Temps last wrote there. Anything the
-//!   application created, changed or deleted stays as the application left it,
-//!   and nothing is ever deleted.
+//!   outlives every deployment. Repository content replaces a volume only while
+//!   the whole volume is exactly what Temps last put there (see [`storage`]);
+//!   otherwise the whole volume stays as the application left it. A volume that
+//!   exists stays mounted whatever becomes of it in the repository.
+//!
+//! Where a running stack from an earlier version still has its volumes in a
+//! checkout, the deployment is refused until the operator copied them (see
+//! [`previous`]).
 //!
 //! Each distinct source gets its own directory, exactly like sources missing
 //! from the repository always have. One source inside another is therefore not
@@ -29,6 +32,9 @@
 //! a symbolic link, which Docker follows on the host.
 
 mod capture;
+#[cfg(test)]
+mod crash;
+mod fingerprint;
 mod generations;
 mod nofollow;
 mod previous;
@@ -42,7 +48,8 @@ use tracing::warn;
 use yaml_serde::{Mapping, Value as YamlValue};
 
 use self::capture::CaptureBudget;
-use self::previous::{PreviousMount, PreviousSource};
+use self::previous::{refuse_old_places, NewVolume, OldPlace, StackState};
+use self::storage::Volumes;
 use super::diagnostics::{collect_redactable_values, redact_compose_text};
 use super::{ComposeDeployRequest, ComposeError, ComposeExecutor};
 
@@ -54,16 +61,16 @@ const STARTED_MARKER: &str = "started";
 /// Keys of `configs` and `secrets` files. No path starts like this.
 const FILE_KEY_PREFIX: &str = "\0file:";
 const SEED_PLAN: &str = "seeds.json";
+/// Staged copies of what storage is brought up to date with.
+const SEEDS_DIR: &str = "seeds";
 
 /// How the content of one relative source reaches containers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Disposition {
     /// A copy that belongs to this deployment.
     Generation,
-    /// Persistent storage that repository content is put into.
-    Seeded,
-    /// Persistent storage that repository content is not put into.
-    Persistent,
+    /// Storage that outlives the deployment.
+    Storage,
 }
 
 /// Where a source was written in the Compose model.
@@ -129,30 +136,23 @@ impl Source {
     }
 }
 
-/// One writable source whose repository content is applied when the stack
-/// starts, after the previous stack has stopped writing to it.
+/// One volume whose storage is brought up to date when the stack starts, after
+/// the previous stack has stopped writing to it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Seed {
     /// As written in the Compose file, for messages.
     written: String,
     /// Name under the project's `binds` directory, and of the staged copy.
     storage: String,
-    /// Whether every service of this deployment mounts it read-only.
-    read_only: bool,
-    /// What the running stack mounts instead, when this storage is new.
-    previous: Option<PreviousSource>,
-}
-
-impl Seed {
-    /// Whether the whole checkout is mounted.
-    fn is_root(&self) -> bool {
-        self.storage == ComposeExecutor::stable_bind_name(".")
-    }
+    /// Whether the repository has content for it.
+    staged: bool,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct SeedPlan {
     seeds: Vec<Seed>,
+    /// Where the running stack could write what these volumes start without.
+    old_places: Vec<OldPlace>,
 }
 
 fn storage_error(path: &Path, reason: impl std::fmt::Display) -> ComposeError {
@@ -178,10 +178,19 @@ impl ComposeExecutor {
         self.project_dir(project_name).join("binds")
     }
 
-    /// Records of what Temps wrote into each bind directory, kept next to
-    /// `binds` so no container can see or change them.
-    fn bind_records_dir(&self, project_name: &str) -> PathBuf {
-        self.project_dir(project_name).join("bind-records")
+    /// So the commands a refusal prints, which copy files there, work.
+    async fn create_binds_dir(&self, project_name: &str) -> Result<(), ComposeError> {
+        let binds = self.binds_dir(project_name);
+        tokio::fs::create_dir_all(&binds)
+            .await
+            .map_err(|error| storage_error(&binds, error))
+    }
+
+    fn volumes(&self, project_name: &str) -> Volumes {
+        Volumes::new(
+            self.binds_dir(project_name),
+            self.project_dir(project_name).join("bind-records"),
+        )
     }
 
     pub(super) fn compose_files_dir(&self, project_name: &str) -> PathBuf {
@@ -219,11 +228,14 @@ impl ComposeExecutor {
         let generation_dir = self.file_generation_dir(&request.project_name, generation);
         // A retried attempt reuses nothing from an earlier one.
         remove_tree_if_present(&generation_dir).await?;
+        let mut warnings = self.recover_volumes(&request.project_name).await?;
         if sources.is_empty() {
-            return Ok((compose_content.to_string(), Vec::new()));
+            self.checked_old_places(&request.project_name, &[], &mut warnings)
+                .await?;
+            return Ok((compose_content.to_string(), warnings));
         }
         let binds = self.binds_dir(&request.project_name);
-        let records = self.bind_records_dir(&request.project_name);
+        let volumes = self.volumes(&request.project_name);
         for path in [&binds, &generation_dir] {
             // Docker splits a short-form bind on ':', so a data directory
             // containing one would mount the wrong path rather than fail.
@@ -236,36 +248,22 @@ impl ComposeExecutor {
             }
         }
 
-        let mut warnings = Vec::new();
-        let mut placed: Vec<(&Source, String, Disposition)> = Vec::new();
+        let mut placed: Vec<(&str, &Source, String, Disposition)> = Vec::new();
         for (key, source) in &sources {
             let name = Self::stable_bind_name(key);
-            let disposition = {
-                let (binds, records, name) = (binds.clone(), records.clone(), name.clone());
-                let read_only = source.read_only();
-                let in_checkout = source.in_checkout.is_some();
-                let only_files = source.is_file_reference();
-                let label = source.describe();
-                let (disposition, warning) = blocking(&binds.clone(), move || {
-                    storage::disposition(
-                        &binds,
-                        &records,
-                        &name,
-                        in_checkout,
-                        read_only,
-                        only_files,
-                        &label,
-                    )
-                })
-                .await?;
-                warnings.extend(warning);
-                disposition
+            // What exists stays mounted: an application may have written it.
+            let storage = !source.is_file_reference()
+                && (volumes.exists(&name)? || !source.read_only() || source.in_checkout.is_none());
+            let disposition = if storage {
+                Disposition::Storage
+            } else {
+                Disposition::Generation
             };
-            placed.push((source, name, disposition));
+            placed.push((key, source, name, disposition));
         }
         warnings.extend(overlap_warnings(&sources, &placed));
 
-        for (source, name, _) in &placed {
+        for (_, source, name, _) in &placed {
             for usage in &source.uses {
                 if let Reference::Device { volume } = &usage.reference {
                     self.refuse_volume_in_checkout(
@@ -279,91 +277,61 @@ impl ComposeExecutor {
             }
         }
 
-        // What the running stack mounts at the same places, for stacks started
-        // by a version that mounted the checkout itself.
-        let previous = self.previous_checkout_mounts(&request.project_name).await?;
-        let mut plan = SeedPlan::default();
-        let mut captures: Vec<(PathBuf, PathBuf, String)> = Vec::new();
-        for ((key, source), (_, name, disposition)) in sources.iter().zip(placed.iter_mut()) {
-            let services: Vec<(&str, &str)> = source
-                .uses
-                .iter()
-                .filter_map(|usage| match &usage.reference {
-                    Reference::Volume { service, .. } => {
-                        Some((service.as_str(), usage.target.as_deref()?))
-                    }
-                    Reference::File { .. } | Reference::Device { .. } => None,
-                })
-                .collect();
-            let mounts: Vec<&PreviousMount> = previous
-                .iter()
-                .filter(|mount| mount.is_volume(key, &services))
-                .collect();
-            // Left by an attempt that stopped the containers but did not finish
-            // copying their files.
-            let pending = if storage::is_unused(&binds, name)? {
-                storage::read_pending(&records, name)?.filter(PreviousSource::is_on_disk)
-            } else {
-                None
-            };
-            if *disposition == Disposition::Generation
-                && !source.is_file_reference()
-                && (pending.is_some()
-                    || mounts
-                        .iter()
-                        .any(|mount| mount.is_writable() && mount.still_on_disk().is_some()))
-            {
-                // Mounted read-only from now on, but the running stack can
-                // still write to it, until it is stopped, or its data still
-                // has to be copied.
-                *disposition = Disposition::Seeded;
-            }
-            match (*disposition, &source.in_checkout) {
-                (Disposition::Generation, Some(in_checkout)) => {
-                    captures.push((
-                        in_checkout.clone(),
-                        generation_dir.join("files").join(&*name),
-                        source.describe(),
-                    ));
-                    warnings.extend(mounts.iter().filter_map(|mount| mount.lost_warning()));
-                    continue;
+        // Read-only ones too: the running stack may be able to write to them.
+        let new: Vec<NewVolume<'_>> = placed
+            .iter()
+            .filter(|(_, source, _, _)| !source.is_file_reference())
+            .map(|(key, source, name, _)| NewVolume {
+                written: &source.written,
+                key,
+                services: source
+                    .uses
+                    .iter()
+                    .filter_map(|usage| match &usage.reference {
+                        Reference::Volume { service, .. } => {
+                            Some((service.as_str(), usage.target.as_deref()?))
+                        }
+                        Reference::File { .. } | Reference::Device { .. } => None,
+                    })
+                    .collect(),
+                storage: name,
+            })
+            .collect();
+        let old_places = self
+            .checked_old_places(&request.project_name, &new, &mut warnings)
+            .await?;
+
+        let mut plan = SeedPlan {
+            old_places,
+            ..SeedPlan::default()
+        };
+        let mut captures: Vec<(PathBuf, PathBuf, String, u64)> = Vec::new();
+        for (_, source, name, disposition) in &placed {
+            // Content for storage may have to be copied once more, when it is
+            // not on the same filesystem.
+            let (to, copies) = match disposition {
+                Disposition::Generation => ("files", 1),
+                Disposition::Storage => {
+                    plan.seeds.push(Seed {
+                        written: source.written.clone(),
+                        storage: name.clone(),
+                        staged: source.in_checkout.is_some(),
+                    });
+                    (SEEDS_DIR, 2)
                 }
-                (Disposition::Seeded, Some(in_checkout)) => captures.push((
+            };
+            if let Some(in_checkout) = &source.in_checkout {
+                captures.push((
                     in_checkout.clone(),
-                    generation_dir.join("seeds").join(&*name),
+                    generation_dir.join(to).join(name),
                     source.describe(),
-                )),
-                (Disposition::Generation | Disposition::Seeded, None)
-                | (Disposition::Persistent, _) => {}
-            }
-            let adopted = if storage::is_unused(&binds, name)? {
-                warnings.extend(mounts.iter().filter_map(|mount| mount.lost_warning()));
-                match mounts.iter().find_map(|mount| mount.still_on_disk()) {
-                    Some(previous) => Some(previous.clone()),
-                    None => pending,
-                }
-            } else {
-                storage::clear_pending(&records, name)?;
-                None
-            };
-            // Without repository content there is nothing to put into it, but
-            // how it is mounted from now on is recorded all the same.
-            if *disposition == Disposition::Seeded
-                || adopted.is_some()
-                || storage::has_record(&records, name)?
-            {
-                plan.seeds.push(Seed {
-                    written: source.written.clone(),
-                    storage: name.clone(),
-                    read_only: source.read_only(),
-                    previous: adopted,
-                });
+                    copies,
+                ));
             }
         }
 
         self.create_private_generation_dir(&request.project_name, &generation_dir)
             .await?;
-        let seeds = plan.seeds.clone();
         let space_for = binds.clone();
         let capture_root = canonical_root.clone();
         let staged = blocking(&generation_dir, move || {
@@ -371,76 +339,29 @@ impl ComposeExecutor {
             // previous stack still runs and could run out of space with it.
             let mut budget = CaptureBudget::for_checkout();
             let mut needed: u64 = 0;
-            for (from, to, label) in &captures {
+            for (from, _, label, copies) in &captures {
                 let bytes =
                     capture::measure_checkout_content(&capture_root, from, label, &mut budget)?;
-                // Staged content is copied once more, into its storage.
-                let copies = if to.components().any(|part| part.as_os_str() == "seeds") {
-                    2
-                } else {
-                    1
-                };
-                needed = needed.saturating_add(bytes.saturating_mul(copies));
+                needed = needed.saturating_add(bytes.saturating_mul(*copies));
             }
-            let adopted =
-                measure_previous(&space_for, &seeds, &mut CaptureBudget::for_previous_stack())?;
-            capture::require_free_space(&space_for, needed.saturating_add(adopted))?;
+            capture::require_free_space(&space_for, needed)?;
             let mut budget = CaptureBudget::for_checkout();
-            for (from, to, label) in &captures {
+            for (from, to, label, _) in &captures {
                 capture::copy_checkout_content(&capture_root, from, to, label, &mut budget)?;
             }
-            Ok(adopted)
+            Ok(())
         })
         .await;
-        let adopted_bytes = match staged {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                remove_tree_if_present(&generation_dir).await?;
-                return Err(error);
-            }
-        };
-        for seed in &plan.seeds {
-            if let Some(previous) = &seed.previous {
-                storage::write_pending(&records, &seed.storage, previous)?;
-                warnings.push(format!(
-                    "volume '{}' of the running stack is stored in the checkout of an earlier \
-                     deployment ({}). Its files ({} MiB for all such volumes) are copied to {} \
-                     before the new stack starts, and the original is left in place",
-                    seed.written,
-                    previous.path.display(),
-                    adopted_bytes.div_ceil(1024 * 1024),
-                    binds.join(&seed.storage).display(),
-                ));
-            }
+        if let Err(error) = staged {
+            remove_tree_if_present(&generation_dir).await?;
+            return Err(error);
         }
-        let plan_path = generation_dir.join(SEED_PLAN);
-        let encoded =
-            serde_json::to_vec(&plan).map_err(|error| storage_error(&plan_path, error))?;
-        tokio::fs::write(&plan_path, encoded)
-            .await
-            .map_err(|error| storage_error(&plan_path, error))?;
+        write_plan(&generation_dir, &plan).await?;
 
-        for (source, name, disposition) in &placed {
+        for (_, source, name, disposition) in &placed {
             let location = match disposition {
                 Disposition::Generation => generation_dir.join("files").join(name),
-                Disposition::Seeded => binds.join(name),
-                Disposition::Persistent => {
-                    let location = binds.join(name);
-                    let seeded = plan.seeds.iter().any(|seed| seed.storage == *name);
-                    if !seeded && !location.exists() {
-                        std::fs::create_dir_all(&location).map_err(|error| {
-                            storage_error(
-                                &location,
-                                format!(
-                                    "failed to create persistent directory for relative bind \
-                                     '{}': {error}",
-                                    source.written
-                                ),
-                            )
-                        })?;
-                    }
-                    location
-                }
+                Disposition::Storage => binds.join(name),
             };
             for usage in &source.uses {
                 Self::set_reference(&mut root, &usage.reference, &location);
@@ -454,9 +375,98 @@ impl ComposeExecutor {
         Ok((content, warnings))
     }
 
-    /// Put repository content into the stack's writable volumes. Runs once the
-    /// previous stack has stopped, so nothing is replaced under a container
-    /// that is using it and a failed preparation changes nothing.
+    /// Finish or undo what an interrupted deployment left half done. Runs
+    /// before anything else looks at the project's volumes.
+    pub(super) async fn recover_volumes(
+        &self,
+        project_name: &str,
+    ) -> Result<Vec<String>, ComposeError> {
+        let volumes = self.volumes(project_name);
+        let binds = self.binds_dir(project_name);
+        if !binds.exists() {
+            return Ok(Vec::new());
+        }
+        blocking(&binds, move || {
+            let _lock = volumes.lock()?;
+            volumes.recover()
+        })
+        .await
+    }
+
+    /// Refuse a deployment that would start without files the running stack
+    /// keeps in an earlier checkout. Returns the places that have none so far.
+    async fn checked_old_places(
+        &self,
+        project_name: &str,
+        new: &[NewVolume<'_>],
+        warnings: &mut Vec<String>,
+    ) -> Result<Vec<OldPlace>, ComposeError> {
+        let volumes = self.volumes(project_name);
+        let (places, unused) = self.old_places(project_name, new, &volumes).await?;
+        if !places.is_empty() {
+            self.create_binds_dir(project_name).await?;
+        }
+        refuse_old_places(project_name, &places, &volumes, &StackState::Running)?;
+        warnings.extend(unused);
+        Ok(places)
+    }
+
+    /// The same for a stack without a checkout, which may replace one that had
+    /// one.
+    pub(super) async fn refuse_old_places_of_inline_stack(
+        &self,
+        request: &ComposeDeployRequest,
+        compose_content: &str,
+        generation: &str,
+    ) -> Result<Vec<String>, ComposeError> {
+        Self::validate_service_dir_name(generation)?;
+        let mut warnings = self.recover_volumes(&request.project_name).await?;
+        let root = Self::parse_model(compose_content)?;
+        let sources: Vec<(String, String, String, Option<String>)> = service_volumes(&root)
+            .into_iter()
+            .filter(|volume| !Self::is_dangerous_host_path(&volume.source))
+            .map(|volume| {
+                let key = Self::lexically_normalize(&volume.source);
+                (volume.source, key, volume.service, volume.target)
+            })
+            .collect();
+        let names: Vec<String> = sources
+            .iter()
+            .map(|(_, key, _, _)| Self::stable_bind_name(key))
+            .collect();
+        let new: Vec<NewVolume<'_>> = sources
+            .iter()
+            .zip(&names)
+            .map(|((written, key, service, target), storage)| NewVolume {
+                written,
+                key,
+                services: target
+                    .iter()
+                    .map(|target| (service.as_str(), target.as_str()))
+                    .collect(),
+                storage,
+            })
+            .collect();
+        let old_places = self
+            .checked_old_places(&request.project_name, &new, &mut warnings)
+            .await?;
+        let generation_dir = self.file_generation_dir(&request.project_name, generation);
+        remove_tree_if_present(&generation_dir).await?;
+        if !old_places.is_empty() {
+            self.create_private_generation_dir(&request.project_name, &generation_dir)
+                .await?;
+            let plan = SeedPlan {
+                seeds: Vec::new(),
+                old_places,
+            };
+            write_plan(&generation_dir, &plan).await?;
+        }
+        Ok(warnings)
+    }
+
+    /// Bring the stack's volumes up to date. Runs once the previous stack has
+    /// stopped, so nothing is replaced under a container that is using it and a
+    /// failed preparation changes nothing.
     pub(super) async fn apply_bind_seeds(
         &self,
         project_name: &str,
@@ -465,39 +475,38 @@ impl ComposeExecutor {
         Self::validate_service_dir_name(generation)?;
         let generation_dir = self.file_generation_dir(project_name, generation);
         let Some(plan) = read_plan(&generation_dir).await? else {
-            // The stack mounts nothing from its checkout, or has none: one
-            // written in Temps may mount the same storage, and write to it.
-            let records = self.bind_records_dir(project_name);
-            blocking(&generation_dir, move || storage::assume_writable(&records)).await?;
             return Ok(Vec::new());
         };
         let marker = generation_dir.join(STARTED_MARKER);
         tokio::fs::write(&marker, b"")
             .await
             .map_err(|error| storage_error(&marker, error))?;
-        let binds = self.binds_dir(project_name);
-        let records = self.bind_records_dir(project_name);
-        let staged_root = generation_dir.join("seeds");
+        let volumes = self.volumes(project_name);
+        // Looked at before the stack was taken down. This only finds something
+        // when it was not.
+        let stopped = StackState::Stopped("it was replaced by this deployment".to_string());
+        refuse_old_places(project_name, &plan.old_places, &volumes, &stopped)?;
+        let in_use = if plan.seeds.is_empty() {
+            Vec::new()
+        } else {
+            self.volumes_in_use(project_name, &plan.seeds).await
+        };
+        let staged_root = generation_dir.join(SEEDS_DIR);
         let warnings = blocking(&generation_dir, {
             let staged_root = staged_root.clone();
             move || {
                 if plan.seeds.is_empty() {
                     return Ok(Vec::new());
                 }
-                let _lock = storage::lock(&records)?;
-                // The previous stack has stopped, so this is what it left.
-                let mut budget = CaptureBudget::for_previous_copy();
-                let needed = measure_seeds(&binds, &staged_root, &plan.seeds, &mut budget)?;
-                capture::require_free_space(&binds, needed)?;
-                let mut budget = CaptureBudget::for_previous_copy();
-                let mut warnings = Vec::new();
-                for seed in &plan.seeds {
-                    warnings.extend(storage::apply_seed(
-                        &binds,
-                        &records,
-                        &staged_root,
-                        seed,
-                        &mut budget,
+                let _lock = volumes.lock()?;
+                let mut warnings = volumes.recover()?;
+                for (seed, in_use) in plan.seeds.iter().zip(in_use) {
+                    let staged = seed.staged.then(|| staged_root.join(&seed.storage));
+                    warnings.extend(volumes.apply(
+                        &seed.storage,
+                        &seed.written,
+                        staged.as_deref(),
+                        in_use.as_deref(),
                     )?);
                 }
                 Ok(warnings)
@@ -507,6 +516,35 @@ impl ComposeExecutor {
         // Staged copies were only ever input to the step above.
         remove_tree_if_present(&staged_root).await?;
         Ok(warnings)
+    }
+
+    /// Why each volume cannot be replaced now, when it cannot: a container that
+    /// is not stopped has it, or that cannot be told.
+    async fn volumes_in_use(&self, project_name: &str, seeds: &[Seed]) -> Vec<Option<String>> {
+        let mounted = match self.paths_in_use().await {
+            Ok(mounted) => mounted,
+            // Then nothing runs either.
+            Err(ComposeError::DockerUnavailable(_)) => Vec::new(),
+            Err(error) => {
+                let reason = format!("Temps cannot tell whether a container uses it ({error})");
+                return vec![Some(reason); seeds.len()];
+            }
+        };
+        seeds
+            .iter()
+            .map(|seed| {
+                // However the daemon reports the directories above it.
+                let volume = Path::new(project_name).join("binds").join(&seed.storage);
+                let parts: Vec<_> = volume.components().collect();
+                mounted
+                    .iter()
+                    .any(|path| {
+                        let path: Vec<_> = path.components().collect();
+                        path.windows(parts.len()).any(|window| window == parts)
+                    })
+                    .then(|| "a running container uses it".to_string())
+            })
+            .collect()
     }
 
     /// Show `warnings` in the deployment's log and the server's.
@@ -527,10 +565,9 @@ impl ComposeExecutor {
         }
     }
 
-    /// Measure once more what the running stack left in an earlier checkout,
-    /// after building and pulling and right before it is stopped: it kept
-    /// writing in the meantime.
-    pub(super) async fn recheck_bind_seeds(
+    /// Look once more for files in earlier checkouts, after building and
+    /// pulling and right before the running stack is stopped.
+    pub(super) async fn recheck_old_places(
         &self,
         project_name: &str,
         generation: &str,
@@ -539,14 +576,28 @@ impl ComposeExecutor {
         let Some(plan) = read_plan(&generation_dir).await? else {
             return Ok(());
         };
-        let binds = self.binds_dir(project_name);
-        let staged_root = generation_dir.join("seeds");
-        blocking(&generation_dir, move || {
-            let mut budget = CaptureBudget::for_previous_stack();
-            let needed = measure_seeds(&binds, &staged_root, &plan.seeds, &mut budget)?;
-            capture::require_free_space(&binds, needed)
-        })
-        .await
+        refuse_old_places(
+            project_name,
+            &plan.old_places,
+            &self.volumes(project_name),
+            &StackState::Running,
+        )
+    }
+
+    /// And once the containers that could write there have stopped. A refusal
+    /// starts them again.
+    pub(super) async fn stop_writers_to_old_places(
+        &self,
+        project_name: &str,
+        generation: &str,
+    ) -> Result<(), ComposeError> {
+        Self::validate_service_dir_name(generation)?;
+        let generation_dir = self.file_generation_dir(project_name, generation);
+        let Some(plan) = read_plan(&generation_dir).await? else {
+            return Ok(());
+        };
+        self.stop_and_look_again(project_name, &plan.old_places, &self.volumes(project_name))
+            .await
     }
 
     async fn create_private_generation_dir(
@@ -617,32 +668,16 @@ impl ComposeExecutor {
             Ok(())
         };
 
-        if let Some(services) = root.get("services").and_then(YamlValue::as_mapping) {
-            for (service_name, definition) in services {
-                let service_name = service_name.as_str().unwrap_or("<unknown>");
-                let Some(entries) = definition.get("volumes").and_then(YamlValue::as_sequence)
-                else {
-                    continue;
-                };
-                for (index, entry) in entries.iter().enumerate() {
-                    let Some(source) = Self::volume_source(entry) else {
-                        continue;
-                    };
-                    if Self::is_named_volume_ref(&source) && !Self::is_explicit_bind_mount(entry) {
-                        continue;
-                    }
-                    let (target, read_only) = mount_options(entry);
-                    let usage = SourceUse {
-                        reference: Reference::Volume {
-                            service: service_name.to_string(),
-                            index,
-                        },
-                        target,
-                        read_only,
-                    };
-                    add(&source, usage, "volumes")?;
-                }
-            }
+        for volume in service_volumes(root) {
+            let usage = SourceUse {
+                reference: Reference::Volume {
+                    service: volume.service,
+                    index: volume.index,
+                },
+                target: volume.target,
+                read_only: volume.read_only,
+            };
+            add(&volume.source, usage, "volumes")?;
         }
         for (section, field) in [("configs", "configs.file"), ("secrets", "secrets.file")] {
             let Some(definitions) = root.get(section).and_then(YamlValue::as_mapping) else {
@@ -780,6 +815,46 @@ impl ComposeExecutor {
     }
 }
 
+/// One entry of a service's `volumes` that names a path.
+struct ServiceVolume {
+    service: String,
+    index: usize,
+    source: String,
+    target: Option<String>,
+    read_only: bool,
+}
+
+fn service_volumes(root: &YamlValue) -> Vec<ServiceVolume> {
+    let mut volumes = Vec::new();
+    let Some(services) = root.get("services").and_then(YamlValue::as_mapping) else {
+        return volumes;
+    };
+    for (service, definition) in services {
+        let Some(entries) = definition.get("volumes").and_then(YamlValue::as_sequence) else {
+            continue;
+        };
+        for (index, entry) in entries.iter().enumerate() {
+            let Some(source) = ComposeExecutor::volume_source(entry) else {
+                continue;
+            };
+            if ComposeExecutor::is_named_volume_ref(&source)
+                && !ComposeExecutor::is_explicit_bind_mount(entry)
+            {
+                continue;
+            }
+            let (target, read_only) = mount_options(entry);
+            volumes.push(ServiceVolume {
+                service: service.as_str().unwrap_or("<unknown>").to_string(),
+                index,
+                source,
+                target,
+                read_only,
+            });
+        }
+    }
+    volumes
+}
+
 fn insert(mapping: &mut Mapping, key: &str, value: String) {
     mapping.insert(YamlValue::String(key.to_string()), YamlValue::String(value));
 }
@@ -828,12 +903,12 @@ fn normalize_target(target: &str) -> String {
 /// own storage. Say so when one of them is written to.
 fn overlap_warnings(
     sources: &BTreeMap<String, Source>,
-    placed: &[(&Source, String, Disposition)],
+    placed: &[(&str, &Source, String, Disposition)],
 ) -> Vec<String> {
     let writable: Vec<&str> = placed
         .iter()
-        .filter(|(_, _, disposition)| *disposition != Disposition::Generation)
-        .map(|(source, _, _)| source.written.as_str())
+        .filter(|(_, _, _, disposition)| *disposition == Disposition::Storage)
+        .map(|(_, source, _, _)| source.written.as_str())
         .collect();
     let mut warnings = Vec::new();
     for (outer_key, outer) in sources {
@@ -887,58 +962,12 @@ fn overlap_warnings(
     warnings
 }
 
-/// Bytes to copy from where the previous stack kept its volumes, refusing what
-/// cannot be copied. Storage that has something in it takes nothing.
-fn measure_previous(
-    binds: &Path,
-    seeds: &[Seed],
-    budget: &mut CaptureBudget,
-) -> Result<u64, ComposeError> {
-    for seed in seeds {
-        if let Some(previous) = &seed.previous {
-            if storage::is_unused(binds, &seed.storage)? {
-                previous.check_readable(
-                    &seed.written,
-                    &binds.join(&seed.storage),
-                    seed.is_root(),
-                    budget,
-                )?;
-            }
-        }
-    }
-    Ok(budget.bytes())
-}
-
-/// Bytes applying the seeds may still write: the previous stack's files and the
-/// staged repository content.
-fn measure_seeds(
-    binds: &Path,
-    staged_root: &Path,
-    seeds: &[Seed],
-    budget: &mut CaptureBudget,
-) -> Result<u64, ComposeError> {
-    let previous = measure_previous(binds, seeds, budget)?;
-    let staged = measure_staged(staged_root, seeds, &mut CaptureBudget::for_checkout())?;
-    Ok(previous.saturating_add(staged))
-}
-
-/// Each source on its own: the directory they are staged in is no content.
-fn measure_staged(
-    staged_root: &Path,
-    seeds: &[Seed],
-    budget: &mut CaptureBudget,
-) -> Result<u64, ComposeError> {
-    for seed in seeds {
-        let source = staged_root.join(&seed.storage);
-        match std::fs::symlink_metadata(&source) {
-            Ok(_) => {
-                capture::measure_checkout_content(staged_root, &source, &seed.written, budget)?;
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(storage_error(&source, error)),
-        }
-    }
-    Ok(budget.bytes())
+async fn write_plan(generation_dir: &Path, plan: &SeedPlan) -> Result<(), ComposeError> {
+    let path = generation_dir.join(SEED_PLAN);
+    let encoded = serde_json::to_vec(plan).map_err(|error| storage_error(&path, error))?;
+    tokio::fs::write(&path, encoded)
+        .await
+        .map_err(|error| storage_error(&path, error))
 }
 
 async fn read_plan(generation_dir: &Path) -> Result<Option<SeedPlan>, ComposeError> {

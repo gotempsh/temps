@@ -243,6 +243,8 @@ pub struct DeployComposeJob {
     /// deployment that never got as far as replacing it. Stays set across
     /// attempts, because the stack an earlier attempt stopped does not come back.
     replacing_running_stack: AtomicBool,
+    /// It is known to be gone, so whatever runs is an attempt's own.
+    running_stack_stopped: AtomicBool,
     /// The failed stack was stopped and recorded so its logs stay readable.
     /// [`WorkflowTask::cleanup`] leaves it in place; the next attempt removes it.
     retained_failed_stack: AtomicBool,
@@ -502,6 +504,7 @@ impl DeployComposeJobBuilder {
                 .ok_or_else(|| WorkflowError::JobValidationFailed("log_service required".into()))?,
             cancellation_requested: AtomicBool::new(false),
             replacing_running_stack: AtomicBool::new(false),
+            running_stack_stopped: AtomicBool::new(false),
             retained_failed_stack: AtomicBool::new(false),
             secret_generation: secret_generation_for_attempt(
                 deployment_id,
@@ -793,8 +796,11 @@ impl DeployComposeJob {
     }
 
     /// Stop the running stack to make way for this attempt's. Volumes are kept.
+    ///
     /// From here on a failure leaves nothing worth keeping, so
-    /// [`Self::cleanup`] removes what is left.
+    /// [`Self::cleanup`] removes what is left. A refusal leaves the stack as it
+    /// was. While it is not known to be stopped its containers may be all that
+    /// says where the application's files are, so cleanup asks again.
     async fn stop_running_stack(
         &self,
         project_name: &str,
@@ -803,7 +809,8 @@ impl DeployComposeJob {
         secret_generation: &str,
     ) -> Result<(), ComposeError> {
         self.replacing_running_stack.store(true, Ordering::Release);
-        self.host
+        let stopped = self
+            .host
             .teardown(
                 &self.compose_executor,
                 project_name,
@@ -817,7 +824,15 @@ impl DeployComposeJob {
                 false,
                 Some(secret_generation),
             )
-            .await
+            .await;
+        match &stopped {
+            Ok(()) => self.running_stack_stopped.store(true, Ordering::Release),
+            Err(ComposeError::VolumesInCheckout { .. }) => {
+                self.replacing_running_stack.store(false, Ordering::Release);
+            }
+            Err(_) => {}
+        }
+        stopped
     }
 
     /// Pin the stack's home (first start only) and, when a move is pending,
@@ -1827,26 +1842,24 @@ impl DeployComposeJob {
             )
             .await
         {
-            // Preparation wrote only this attempt's candidate generation. Do
-            // not prune older generations unless teardown succeeded: a
-            // partially-running previous stack can still have those files
-            // bind-mounted and must keep them intact.
-            self.host
-                .discard_generation(&self.compose_executor, &project_name, &secret_generation)
-                .await
-                .map_err(|cleanup_error| {
-                    WorkflowError::JobExecutionFailed(format!(
-                        "Failed to stop the previous Compose stack for deployment {} in project {} environment {}: {error}; additionally failed to clean candidate secret generation '{}': {cleanup_error}",
-                        self.deployment_id,
-                        self.project_id,
-                        self.environment_id,
-                        secret_generation
-                    ))
-                })?;
-            return Err(WorkflowError::JobExecutionFailed(format!(
-                "Failed to stop the previous Compose stack for deployment {} in project {} environment {}: {error}",
-                self.deployment_id, self.project_id, self.environment_id
-            )));
+            let refused = matches!(error, ComposeError::VolumesInCheckout { .. });
+            // Preparation wrote only this attempt's candidate generation, which
+            // cleanup discards once it no longer needs it. Do not prune older
+            // generations unless teardown succeeded: a partially-running
+            // previous stack can still have those files bind-mounted and must
+            // keep them intact.
+            let error_msg = if refused {
+                format!("Compose deploy refused: {error}")
+            } else {
+                format!(
+                    "Failed to stop the previous Compose stack for deployment {} in project {} environment {}: {error}",
+                    self.deployment_id, self.project_id, self.environment_id
+                )
+            };
+            if let Some(ref log_id) = self.log_id {
+                let _ = self.log_service.log_error(log_id, &error_msg).await;
+            }
+            return Err(WorkflowError::JobExecutionFailed(error_msg));
         }
 
         // The previous stack is no longer serving, so its materialized
@@ -2435,7 +2448,12 @@ impl WorkflowTask for DeployComposeJob {
                 .await;
         }
 
-        self.host
+        // What runs may still be the previous stack, when stopping it failed or
+        // was cancelled.
+        let makes_way_for = (!self.running_stack_stopped.load(Ordering::Acquire))
+            .then_some(self.secret_generation.as_str());
+        let torn_down = self
+            .host
             .teardown(
                 &self.compose_executor,
                 &project_name,
@@ -2445,7 +2463,7 @@ impl WorkflowTask for DeployComposeJob {
                 // The workflow has failed and no subsequent deploy will consume
                 // the materialized secret files.
                 true,
-                None,
+                makes_way_for,
             )
             .await
             .map_err(|error| {
@@ -2453,7 +2471,25 @@ impl WorkflowTask for DeployComposeJob {
                     "Failed to clean up compose stack {project_name} on {} after job failure: {error}",
                     self.host.describe()
                 ))
-            })
+            });
+        if let (Err(error), Some(log_id)) = (&torn_down, &self.log_id) {
+            let _ = self.log_service.log_error(log_id, &error.to_string()).await;
+        }
+        let discarded = match makes_way_for {
+            Some(generation) => self
+                .host
+                .discard_generation(&self.compose_executor, &project_name, generation)
+                .await
+                .map_err(|error| {
+                    WorkflowError::JobExecutionFailed(format!(
+                        "Failed to clean candidate generation '{generation}' of compose stack \
+                         {project_name} on {} after job failure: {error}",
+                        self.host.describe()
+                    ))
+                }),
+            None => Ok(()),
+        };
+        torn_down.and(discarded)
     }
 }
 
@@ -3544,9 +3580,15 @@ services:
     struct FakeComposeAgent {
         url: String,
         routes: Arc<std::sync::Mutex<Vec<String>>>,
+        /// For each teardown, whether it named the candidate it makes way for.
+        guarded_teardowns: Arc<std::sync::Mutex<Vec<bool>>>,
     }
 
     impl FakeComposeAgent {
+        fn guarded_teardowns(&self) -> Vec<bool> {
+            self.guarded_teardowns.lock().unwrap().clone()
+        }
+
         fn routes(&self) -> Vec<String> {
             self.routes.lock().unwrap().clone()
         }
@@ -3573,21 +3615,70 @@ services:
         failing_route: Option<&'static str>,
         deploy_event: Option<ComposeHostEvent>,
     ) -> FakeComposeAgent {
+        let failure = failing_route.map(|route| {
+            (
+                route,
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                String::new(),
+            )
+        });
+        fake_compose_agent_failing(prepare_event, failure, deploy_event).await
+    }
+
+    /// A worker that will not stop the running stack for this deployment.
+    async fn fake_compose_agent_refusing_teardown() -> FakeComposeAgent {
+        let problem = serde_json::json!({
+            "type": "about:blank",
+            "title": "Volume data must be copied first",
+            "status": 409,
+            "detail": "volume './data' holds files",
+        });
+        fake_compose_agent_failing(
+            ComposeHostEvent::Prepared,
+            Some((
+                TEARDOWN,
+                axum::http::StatusCode::CONFLICT,
+                problem.to_string(),
+            )),
+            None,
+        )
+        .await
+    }
+
+    async fn fake_compose_agent_failing(
+        prepare_event: ComposeHostEvent,
+        failure: Option<(&'static str, axum::http::StatusCode, String)>,
+        deploy_event: Option<ComposeHostEvent>,
+    ) -> FakeComposeAgent {
         let routes = Arc::new(std::sync::Mutex::new(Vec::new()));
         let recorded = routes.clone();
+        let guarded_teardowns = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded_teardowns = guarded_teardowns.clone();
         let prepare_line = format!("{}\n", serde_json::to_string(&prepare_event).unwrap());
         let deploy_line =
             deploy_event.map(|event| format!("{}\n", serde_json::to_string(&event).unwrap()));
         let app =
-            axum::Router::new().fallback(move |uri: axum::http::Uri, _: axum::body::Bytes| {
+            axum::Router::new().fallback(move |uri: axum::http::Uri, body: axum::body::Bytes| {
                 let recorded = recorded.clone();
+                let recorded_teardowns = recorded_teardowns.clone();
+                let failure = failure.clone();
                 let prepare_line = prepare_line.clone();
                 let deploy_line = deploy_line.clone();
                 async move {
                     let path = uri.path().to_string();
                     recorded.lock().unwrap().push(path.clone());
-                    if failing_route == Some(path.as_str()) {
-                        return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, String::new());
+                    if path == TEARDOWN {
+                        let request: temps_deployer::compose_protocol::ComposeStackRequest =
+                            serde_json::from_slice(&body).unwrap();
+                        recorded_teardowns
+                            .lock()
+                            .unwrap()
+                            .push(request.generation.is_some());
+                    }
+                    if let Some((route, status, body)) = failure {
+                        if route == path {
+                            return (status, body);
+                        }
                     }
                     if path == PREPARE {
                         return (axum::http::StatusCode::OK, prepare_line);
@@ -3607,7 +3698,11 @@ services:
         tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
-        FakeComposeAgent { url, routes }
+        FakeComposeAgent {
+            url,
+            routes,
+            guarded_teardowns,
+        }
     }
 
     /// A deployment of an inline stack to that worker, from a control plane
@@ -3765,7 +3860,34 @@ services:
             2,
             "one to replace the stack and one from cleanup: {routes:?}"
         );
-        assert_eq!(routes.last().map(String::as_str), Some(TEARDOWN));
+        // Its containers may still be the previous stack's, so cleanup has the
+        // worker look for files only they know of, which takes the candidate's
+        // plan. Only then is the candidate discarded.
+        assert_eq!(agent.guarded_teardowns(), [true, true]);
+        assert_eq!(routes.last().map(String::as_str), Some(DISCARD));
+        assert_eq!(routes.iter().filter(|route| *route == DISCARD).count(), 1);
+    }
+
+    /// The worker found files the new stack would start without, and started
+    /// the stack again: it must not be removed, and the reason says what to do.
+    #[tokio::test]
+    async fn a_stack_the_worker_will_not_stop_is_left_running() {
+        let agent = fake_compose_agent_refusing_teardown().await;
+        let job = job_on_worker(db_with_placement_on_worker(), &agent, sealed_to_a_key());
+
+        let error = fail_and_clean_up(&job).await.to_string();
+
+        // What the failure reason is recognised by.
+        assert!(
+            error.contains(
+                "Compose deploy refused: Compose volumes of project 'temps-2-3' must be copied \
+                 first: volume './data' holds files"
+            ),
+            "{error}"
+        );
+        let routes = agent.routes();
+        assert_eq!(agent.guarded_teardowns(), [true], "{routes:?}");
+        assert_eq!(routes.last().map(String::as_str), Some(DISCARD));
     }
 
     /// A placement on that worker, and room to record the retained containers.
@@ -3905,5 +4027,11 @@ services:
         let routes = agent.routes();
         assert!(routes.iter().any(|route| route == DEPLOY), "{routes:?}");
         assert_eq!(routes.last().map(String::as_str), Some(TEARDOWN));
+        // What runs now is this attempt's own.
+        let guarded = agent.guarded_teardowns();
+        assert!(
+            guarded[0] && guarded.len() > 1 && !guarded[1..].contains(&true),
+            "{guarded:?}"
+        );
     }
 }

@@ -17,11 +17,6 @@ use super::storage_error;
 const MAX_CHECKOUT_BYTES: u64 = crate::compose_protocol::MAX_COMPOSE_STACK_BYTES;
 const MAX_CHECKOUT_ENTRIES: u64 = crate::compose_protocol::MAX_COMPOSE_STACK_ENTRIES as u64;
 
-/// Most bytes and files copied from volumes an earlier version kept in a
-/// checkout. Happens once per volume, the first time it gets its own storage.
-const MAX_PREVIOUS_BYTES: u64 = 10 * 1024 * 1024 * 1024;
-const MAX_PREVIOUS_ENTRIES: u64 = 1_000_000;
-
 /// Left free on the filesystem after a copy.
 const FREE_SPACE_MARGIN: u64 = 64 * 1024 * 1024;
 
@@ -36,19 +31,6 @@ pub(super) struct CaptureBudget {
 impl CaptureBudget {
     pub fn for_checkout() -> Self {
         Self::new(MAX_CHECKOUT_BYTES, MAX_CHECKOUT_ENTRIES)
-    }
-
-    pub fn for_previous_stack() -> Self {
-        Self::new(MAX_PREVIOUS_BYTES, MAX_PREVIOUS_ENTRIES)
-    }
-
-    /// For the copy itself. The running stack may still have written a little
-    /// after it was measured for the last time.
-    pub fn for_previous_copy() -> Self {
-        Self::new(
-            MAX_PREVIOUS_BYTES + MAX_PREVIOUS_BYTES / 10,
-            MAX_PREVIOUS_ENTRIES + MAX_PREVIOUS_ENTRIES / 10,
-        )
     }
 
     pub fn new(max_bytes: u64, max_entries: u64) -> Self {
@@ -93,7 +75,7 @@ fn is_temps_file(name: &str) -> bool {
 
 /// Whether an entry directly in the checkout's root stays out of every copy:
 /// Temps' own files and the repository's `.git`, which may hold credentials.
-pub(super) fn excluded_at_root(name: &str) -> bool {
+fn excluded_at_root(name: &str) -> bool {
     name == ".git" || is_temps_file(name)
 }
 

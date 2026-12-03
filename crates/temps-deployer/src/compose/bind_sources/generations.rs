@@ -37,9 +37,14 @@ impl MountedPaths {
 
 impl ComposeExecutor {
     async fn mounted_paths(&self) -> Result<MountedPaths, ComposeError> {
+        self.mounted_by(true).await
+    }
+
+    /// `stopped` containers too, or only the others.
+    async fn mounted_by(&self, stopped: bool) -> Result<MountedPaths, ComposeError> {
         let docker = self.require_docker()?;
         let options = bollard::query_parameters::ListContainersOptions {
-            all: true,
+            all: stopped,
             ..Default::default()
         };
         let containers = tokio::time::timeout(
@@ -61,6 +66,12 @@ impl ComposeExecutor {
                 .filter_map(|mount| mount.source)
                 .collect(),
         ))
+    }
+
+    /// Host paths that containers which are not stopped mount.
+    pub(super) async fn paths_in_use(&self) -> Result<Vec<PathBuf>, ComposeError> {
+        let running = self.mounted_by(false).await?;
+        Ok(running.0.iter().map(PathBuf::from).collect())
     }
 
     /// Remove one generation that will not start, unless something mounts it.

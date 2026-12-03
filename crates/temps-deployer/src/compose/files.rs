@@ -237,6 +237,10 @@ impl ComposeExecutor {
             Self::report_bind_warnings(request, &warnings).await;
             content
         } else {
+            let warnings = self
+                .refuse_old_places_of_inline_stack(request, &compose_to_write, secret_generation)
+                .await?;
+            Self::report_bind_warnings(request, &warnings).await;
             Self::rewrite_missing_relative_bind_mounts(
                 &compose_to_write,
                 compose_path.parent().unwrap_or(project_dir),

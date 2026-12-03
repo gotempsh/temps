@@ -42,7 +42,7 @@ use futures::stream;
 use temps_authz::permission_guard;
 use temps_core::problemdetails::{self, Problem};
 use temps_deployer::compose::{
-    ComposeDeployRequest, ComposeExecutor, ComposeOutputSink, PreparedComposeDeploy,
+    ComposeDeployRequest, ComposeError, ComposeExecutor, ComposeOutputSink, PreparedComposeDeploy,
 };
 use temps_deployer::compose_protocol::{
     unpack_compose_stack, validate_stack_name, ComposeAck, ComposeGenerationRequest,
@@ -103,6 +103,9 @@ enum AgentComposeError {
     },
     #[error("Worker Compose storage operation failed: {0}")]
     Storage(String),
+    /// The control plane reads `details` back into the same error.
+    #[error("{details}")]
+    VolumesInCheckout { details: String },
     #[error("Compose operation on project '{project}' failed: {message}")]
     Operation { project: String, message: String },
 }
@@ -129,6 +132,9 @@ impl From<AgentComposeError> for Problem {
                 StatusCode::SERVICE_UNAVAILABLE,
                 "Node not on its private network yet",
             ),
+            AgentComposeError::VolumesInCheckout { .. } => {
+                (StatusCode::CONFLICT, "Compose volumes must be copied first")
+            }
             AgentComposeError::Storage(_) => {
                 (StatusCode::INTERNAL_SERVER_ERROR, "Compose storage failed")
             }
@@ -929,6 +935,7 @@ fn ack(project_name: String) -> Json<AgentResponse<ComposeAck>> {
         (status = 200, description = "Stack torn down", body = ComposeAck),
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Deployment-create permission required"),
+        (status = 409, description = "The stack stores files in an earlier checkout that the new generation would start without; it was started again"),
         (status = 500, description = "docker compose down failed")
     ),
     security(("bearer_auth" = []))
@@ -944,19 +951,39 @@ pub async fn teardown(
     let _lock = executor
         .acquire_project_lifecycle_lock(&request.project_name)
         .await;
-    executor
-        .teardown_at(
-            &request.project_name,
-            source.as_deref(),
-            request.compose_path.as_deref(),
-            &HashMap::new(),
-            request.remove_secrets,
-        )
-        .await
-        .map_err(|error| AgentComposeError::Operation {
+    let torn_down = match request.generation.as_deref() {
+        Some(generation) => {
+            executor
+                .teardown_for_generation(
+                    &request.project_name,
+                    source.as_deref(),
+                    request.compose_path.as_deref(),
+                    request.remove_secrets,
+                    generation,
+                )
+                .await
+        }
+        None => {
+            executor
+                .teardown_at(
+                    &request.project_name,
+                    source.as_deref(),
+                    request.compose_path.as_deref(),
+                    &HashMap::new(),
+                    request.remove_secrets,
+                )
+                .await
+        }
+    };
+    torn_down.map_err(|error| match error {
+        ComposeError::VolumesInCheckout { details, .. } => {
+            AgentComposeError::VolumesInCheckout { details }
+        }
+        error => AgentComposeError::Operation {
             project: request.project_name.clone(),
             message: error.to_string(),
-        })?;
+        },
+    })?;
     Ok(ack(request.project_name))
 }
 

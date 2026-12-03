@@ -271,7 +271,7 @@ impl ComposeExecutor {
         self.write_security_override(&effective_dir, request, &image_owned_init_services)
             .await?;
 
-        self.recheck_bind_seeds(&project_name, generation).await?;
+        self.recheck_old_places(&project_name, generation).await?;
 
         Ok(PreparedComposeDeploy {
             effective_dir,
@@ -597,6 +597,30 @@ impl ComposeExecutor {
 
         info!(project = %project_name, "Compose stack torn down (volumes preserved)");
         Ok(())
+    }
+
+    /// [`Self::teardown_at`] to make way for `generation`, which was prepared
+    /// on this host. Refuses, leaving the stack as it was, when the stack wrote
+    /// files in the meantime that the new one would start without
+    /// ([`ComposeError::VolumesInCheckout`]).
+    pub async fn teardown_for_generation(
+        &self,
+        project_name: &str,
+        repo_dir: Option<&Path>,
+        compose_path: Option<&str>,
+        remove_secrets: bool,
+        generation: &str,
+    ) -> Result<(), ComposeError> {
+        self.stop_writers_to_old_places(project_name, generation)
+            .await?;
+        self.teardown_at(
+            project_name,
+            repo_dir,
+            compose_path,
+            &HashMap::new(),
+            remove_secrets,
+        )
+        .await
     }
 
     /// Fully destroy a compose stack including all volumes and data.

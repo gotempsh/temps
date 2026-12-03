@@ -200,8 +200,16 @@ impl RemoteNodeDeployer {
         &self,
         request: &ComposeStackRequest,
     ) -> Result<(), ComposeError> {
-        self.compose_post("/agent/compose/teardown", "teardown", request)
-            .await
+        let response = self
+            .compose_send("/agent/compose/teardown", "teardown", request)
+            .await?;
+        if response.status() == reqwest::StatusCode::CONFLICT {
+            return Err(ComposeError::VolumesInCheckout {
+                project: request.project_name.clone(),
+                details: problem_detail(response).await,
+            });
+        }
+        self.compose_ack("teardown", response).await
     }
 
     /// `docker compose stop` on the worker.
@@ -265,9 +273,18 @@ impl RemoteNodeDeployer {
         operation: &str,
         body: &B,
     ) -> Result<(), ComposeError> {
+        let response = self.compose_send(path, operation, body).await?;
+        self.compose_ack(operation, response).await
+    }
+
+    async fn compose_send<B: Serialize>(
+        &self,
+        path: &str,
+        operation: &str,
+        body: &B,
+    ) -> Result<reqwest::Response, ComposeError> {
         let url = format!("{}{}", self.agent_url, path);
-        let response = self
-            .client
+        self.client
             .post(&url)
             .bearer_auth(&self.token)
             .timeout(COMPOSE_LIFECYCLE_REQUEST_TIMEOUT)
@@ -276,7 +293,15 @@ impl RemoteNodeDeployer {
             .await
             .map_err(|error| {
                 self.compose_transport_error(operation, format!("cannot reach {url}: {error}"))
-            })?;
+            })
+    }
+
+    async fn compose_ack(
+        &self,
+        operation: &str,
+        response: reqwest::Response,
+    ) -> Result<(), ComposeError> {
+        let url = response.url().clone();
         if !response.status().is_success() {
             let status = response.status();
             let detail = agent_error_detail(response).await;
@@ -371,6 +396,33 @@ impl RemoteNodeDeployer {
             "the event stream ended without a result; the worker may have restarted".to_string(),
         ))
     }
+}
+
+/// Longest problem detail read from a worker: the commands for every volume of
+/// a stack.
+const MAX_PROBLEM_BYTES: usize = 256 * 1024;
+
+/// The `detail` of a worker's problem response.
+async fn problem_detail(response: reqwest::Response) -> String {
+    #[derive(serde::Deserialize)]
+    struct Problem {
+        detail: String,
+    }
+    let mut chunks = response.bytes_stream();
+    let mut body = Vec::new();
+    while let Some(chunk) = chunks.next().await {
+        match chunk {
+            Ok(chunk) if body.len() + chunk.len() <= MAX_PROBLEM_BYTES => {
+                body.extend_from_slice(&chunk)
+            }
+            Ok(_) => return "the worker's explanation is too long to show".to_string(),
+            Err(error) => return format!("the worker's explanation is not readable: {error}"),
+        }
+    }
+    serde_json::from_slice::<Problem>(&body).map_or_else(
+        |_| String::from_utf8_lossy(&body).into_owned(),
+        |problem| problem.detail,
+    )
 }
 
 /// An agent that predates Compose support answers its routes with 404.

@@ -147,6 +147,12 @@ pub enum ComposeError {
     #[error("Failed to write compose files to '{path}': {reason}")]
     FileWriteFailed { path: String, reason: String },
 
+    /// The running stack stores files in the checkout of an earlier deployment.
+    /// `details` says what the operator has to do; the stack runs as before
+    /// unless it says otherwise.
+    #[error("Compose volumes of project '{project}' must be copied first: {details}")]
+    VolumesInCheckout { project: String, details: String },
+
     #[error("Failed to discover containers for project '{project}': {reason}")]
     DiscoveryFailed { project: String, reason: String },
 
@@ -273,6 +279,7 @@ impl ComposeError {
                 ComposeCheckErrorClass::ComposeUnavailable
             }
             Self::FileWriteFailed { .. }
+            | Self::VolumesInCheckout { .. }
             | Self::DiscoveryFailed { .. }
             | Self::Docker(_)
             | Self::ServicesNotReady { .. }

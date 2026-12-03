@@ -5,87 +5,117 @@
 //!
 //! Such a stack keeps working until its checkout is removed: at that point its
 //! files are gone, and Docker recreates the missing directory empty when the
-//! container restarts. What is still on disk (a worker keeps the checkout of
-//! the running generation, and a restarted container writes to the recreated
-//! directory) may be the only copy of the application's data, so it is copied
-//! into the volume's new storage. The original is never changed or removed.
+//! container restarts. What is on disk (a worker keeps the checkout of the
+//! running generation, and a restarted container writes to the recreated
+//! directory) may be the only copy of the application's data.
+//!
+//! Temps never copies, sorts, moves or deletes any of it. A deployment that
+//! would start without it is refused while the running stack still runs, with
+//! the exact commands that copy it, for the operator to run.
 
-use std::collections::HashMap;
-use std::ffi::{OsStr, OsString};
-use std::fs;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ffi::OsStr;
 use std::io;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
 use super::super::{ComposeError, ComposeExecutor, COMPOSE_PROJECT_LABEL};
-use super::capture::{excluded_at_root, CaptureBudget};
 use super::nofollow::{Dir, Entry, Kind};
-use super::storage::{staged_content, stored_content};
-use super::storage_error;
+use super::storage::Volumes;
 
 /// How long listing containers may take before it is treated as failed.
 pub(super) const CONTAINER_LIST_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How long a container of the previous stack gets to stop, as `docker compose
+/// down` does.
+const STOP_TIMEOUT_SECONDS: i32 = 30;
+
 /// A bind mount of the running stack whose source is in a checkout.
 #[derive(Debug, Clone)]
 pub(super) struct PreviousMount {
+    container: String,
+    /// Whether the container is running, or will be again.
+    running: bool,
     service: String,
     target: String,
     /// The source as written in the Compose file it came from, when the
     /// container says where that was.
     relative: Option<String>,
     writable: bool,
-    source: PreviousSource,
+    path: PathBuf,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(super) struct PreviousSource {
-    pub path: PathBuf,
-    /// When the container that mounts it was created, in seconds since the
-    /// epoch. Its checkout was written before that.
-    created: i64,
+/// One volume of a deployment, as far as the running stack may have it.
+pub(super) struct NewVolume<'a> {
+    pub written: &'a str,
+    /// The normalized path in the checkout.
+    pub key: &'a str,
+    /// Where it is mounted, as `(service, container path)`.
+    pub services: Vec<(&'a str, &'a str)>,
+    pub storage: &'a str,
+}
+
+/// A place the running stack can still write to, instead of the storage the
+/// volume gets. Kept in the plan and looked at again until the stack is gone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct OldPlace {
+    /// The volume, as written in the Compose file.
+    written: String,
+    /// Its name under the project's `binds` directory.
+    storage: String,
+    path: PathBuf,
+    /// The containers that mount it, by name.
+    containers: BTreeSet<String>,
+}
+
+/// What is found at a path in a checkout, without following a link.
+#[derive(Debug, PartialEq, Eq)]
+enum Found {
+    Gone,
+    EmptyDirectory,
+    Directory,
+    File,
+    /// Why the way there cannot be trusted or the thing is not understood.
+    Unusual(String),
+    Unreadable(String),
+}
+
+/// What became of the running stack by the time a deployment was refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum StackState {
+    /// It was never touched.
+    Running,
+    /// It was stopped to look again, and started again.
+    StartedAgain,
+    /// It is stopped, for the reason given.
+    Stopped(String),
 }
 
 impl PreviousMount {
-    /// Whether this is the volume now read from `key`, mounted by `services`
-    /// as `(service, target)`. The same source is the same volume wherever it
-    /// is mounted.
-    pub fn is_volume(&self, key: &str, services: &[(&str, &str)]) -> bool {
-        match &self.relative {
-            Some(relative) => relative == key,
-            None => services.contains(&(self.service.as_str(), self.target.as_str())),
-        }
-    }
-
-    /// Whether its container could write to it.
-    pub fn is_writable(&self) -> bool {
-        self.writable
-    }
-
-    /// Set when the source is gone, so whatever was in it is too.
-    pub fn lost_warning(&self) -> Option<String> {
-        self.source.is_gone().then(|| {
-            format!(
-                "service '{}' of the running stack mounts '{}' from the checkout of an earlier \
-                 deployment, which was removed when that deployment ended: files there were lost. \
-                 This deployment stores it outside the checkout",
-                self.service, self.target
-            )
-        })
-    }
-
-    pub fn still_on_disk(&self) -> Option<&PreviousSource> {
-        self.source.is_on_disk().then_some(&self.source)
+    /// Whether this is the volume now mounted from `volume`. The same source
+    /// is the same volume wherever it is mounted, and so is whatever a service
+    /// finds at the same place.
+    fn is(&self, volume: &NewVolume<'_>) -> bool {
+        self.relative.as_deref() == Some(volume.key)
+            || volume
+                .services
+                .contains(&(self.service.as_str(), self.target.as_str()))
     }
 }
 
 /// How many leading components of a host path name a directory Temps checks
 /// source out into. Containers can mount what is below it, never the directory
 /// itself.
+///
+/// The names are recognised wherever they are: checkouts have been under more
+/// than one root, and a root that moved since (another data directory or
+/// temporary directory) must not make a running stack's data look like
+/// something else. A directory that only happens to have such a name costs a
+/// refusal that says what to do, and only when a volume of the deployment takes
+/// its place.
 fn checkouts_dir_len(path: &Path) -> Option<usize> {
     path.components()
         .position(|component| {
@@ -109,11 +139,193 @@ pub(super) fn is_checkout_path(path: &Path) -> bool {
 
 /// A mount source as this process sees it: Docker Desktop reports host paths
 /// under the mount point they have in its virtual machine.
-fn host_path(source: &str) -> PathBuf {
+pub(super) fn host_path(source: &str) -> PathBuf {
     match Path::new(source).strip_prefix("/host_mnt") {
         Ok(path) => Path::new("/").join(path),
         Err(_) => PathBuf::from(source),
     }
+}
+
+/// Open the directory `path` is in. A container may have mounted anything
+/// below the directory checkouts are in and left links there, so from that
+/// point on none is followed.
+fn open_parent(path: &Path) -> io::Result<(Dir, &OsStr)> {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(io::Error::other("it has no parent directory"));
+    };
+    let trusted = checkouts_dir_len(parent)
+        .ok_or_else(|| io::Error::other("it is not in a deployment checkout"))?;
+    let trusted_path: PathBuf = parent.components().take(trusted).collect();
+    let mut dir = Dir::open(&trusted_path)?;
+    for component in parent.components().skip(trusted) {
+        let Component::Normal(component) = component else {
+            return Err(io::Error::other("its path is not normalized"));
+        };
+        dir = dir.open_dir(component)?;
+    }
+    Ok((dir, name))
+}
+
+fn find(path: &Path) -> Found {
+    let entry = || -> io::Result<Option<(Dir, &OsStr, Entry)>> {
+        let (parent, name) = open_parent(path)?;
+        Ok(parent.entry(name)?.map(|entry| (parent, name, entry)))
+    };
+    let found = match entry() {
+        Ok(found) => found,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) if is_link_error(&error) => {
+            return Found::Unusual("a directory on the way to it is a symbolic link".to_string())
+        }
+        Err(error) => return Found::Unreadable(error.to_string()),
+    };
+    let Some((parent, name, entry)) = found else {
+        return Found::Gone;
+    };
+    match entry.kind {
+        Kind::File => Found::File,
+        Kind::Directory => match parent.open_dir(name).and_then(|dir| dir.is_empty()) {
+            Ok(true) => Found::EmptyDirectory,
+            Ok(false) => Found::Directory,
+            Err(error) => Found::Unreadable(error.to_string()),
+        },
+        Kind::Link => Found::Unusual("it is a symbolic link".to_string()),
+        Kind::Other => Found::Unusual("it is neither a file nor a directory".to_string()),
+    }
+}
+
+/// How opening a link with `O_NOFOLLOW` fails: as a link, or, where it must be
+/// a directory, as not being one.
+fn is_link_error(error: &io::Error) -> bool {
+    [nix::libc::ELOOP, nix::libc::ENOTDIR]
+        .iter()
+        .any(|code| error.raw_os_error() == Some(*code))
+}
+
+/// Quote for a POSIX shell.
+fn quoted(path: &Path) -> String {
+    format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
+}
+
+/// A name that does not exist yet, so a copy that was interrupted is never
+/// continued and never taken for a complete one.
+fn fresh(path: &Path, purpose: &str) -> PathBuf {
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let mut name = path.as_os_str().to_os_string();
+    name.push(format!(".{purpose}-{}", &id[..8]));
+    PathBuf::from(name)
+}
+
+/// The command that copies `from` to the storage at `to`. It appears there
+/// only once it is complete.
+fn copy_command(from: &Path, to: &Path) -> String {
+    let copy = fresh(to, "copy");
+    // An empty directory Temps or Docker made; never one with anything in it.
+    let make_room = if to.is_dir() {
+        format!("rmdir -- {} && ", quoted(to))
+    } else {
+        String::new()
+    };
+    format!(
+        "cp -a -- {} {} && {make_room}mv -- {} {}",
+        quoted(from),
+        quoted(&copy),
+        quoted(&copy),
+        quoted(to)
+    )
+}
+
+fn names(containers: &BTreeSet<String>) -> String {
+    containers
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+impl OldPlace {
+    /// Whether files are found where the running stack can write, and not in
+    /// the storage it gets.
+    fn conflict(&self, volumes: &Volumes) -> Result<Option<Found>, ComposeError> {
+        Ok(match find(&self.path) {
+            Found::Gone | Found::EmptyDirectory => None,
+            found if volumes.is_empty(&self.storage)? => Some(found),
+            _ => None,
+        })
+    }
+
+    fn describe(&self, found: &Found, volumes: &Volumes) -> String {
+        let storage = volumes.path(&self.storage);
+        let from = quoted(&self.path);
+        let mut text = format!("Volume '{}' is in {}. ", self.written, self.path.display());
+        match found {
+            Found::Unusual(reason) => text.push_str(&format!(
+                "Temps does not follow it, because {reason}. Look at what is there, and put the \
+                 files the application needs in {}",
+                storage.display()
+            )),
+            Found::Unreadable(reason) => text.push_str(&format!(
+                "Temps cannot read it ({reason}). Check that nothing on that path is a symbolic \
+                 link, then copy it:\n\n  {}",
+                copy_command(&self.path, &storage)
+            )),
+            Found::Directory | Found::File | Found::Gone | Found::EmptyDirectory => {
+                text.push_str(&format!(
+                    "Copy it:\n\n  {}",
+                    copy_command(&self.path, &storage)
+                ));
+            }
+        }
+        text.push_str(&format!(
+            "\n\nIf nothing in it is needed, move it away instead, and the volume starts from the \
+             repository:\n\n  mv -- {from} {}",
+            quoted(&fresh(&self.path, "unused"))
+        ));
+        text
+    }
+}
+
+/// Refuse when any place holds files a deployment would start without.
+pub(super) fn refuse_old_places(
+    project_name: &str,
+    places: &[OldPlace],
+    volumes: &Volumes,
+    stack: &StackState,
+) -> Result<(), ComposeError> {
+    let mut described = Vec::new();
+    let mut containers = BTreeSet::new();
+    for place in places {
+        if let Some(found) = place.conflict(volumes)? {
+            described.push(place.describe(&found, volumes));
+            containers.extend(place.containers.iter().cloned());
+        }
+    }
+    if described.is_empty() {
+        return Ok(());
+    }
+    let state = match stack {
+        StackState::Running => "The running stack was left as it is".to_string(),
+        StackState::StartedAgain => {
+            "It wrote them after this deployment was prepared. The stack was stopped to look again, \
+             and then started again as it was"
+                .to_string()
+        }
+        StackState::Stopped(reason) => format!("The stack is stopped: {reason}"),
+    };
+    Err(ComposeError::VolumesInCheckout {
+        project: project_name.to_string(),
+        details: format!(
+            "the running stack stores files in the checkout of an earlier deployment, and the new \
+             one would start without them. Temps does not copy or delete them. {state}. To go on, \
+             on the machine that runs the stack and as root, first stop the containers that write \
+             there, because a copy of files that are being written, above all of a database, can be \
+             unusable:\n\n  docker stop {}\n\n{}\n\nThen deploy again without starting those \
+             containers in between. Temps keeps what is copied as it is and does not put repository \
+             content into it; the originals stay where they are",
+            names(&containers),
+            described.join("\n\n")
+        ),
+    })
 }
 
 impl ComposeExecutor {
@@ -134,7 +346,7 @@ impl ComposeExecutor {
             filters: Some(filters),
             ..Default::default()
         };
-        let containers = tokio::time::timeout(
+        let mut containers = tokio::time::timeout(
             CONTAINER_LIST_TIMEOUT,
             docker.list_containers(Some(options)),
         )
@@ -148,21 +360,35 @@ impl ComposeExecutor {
         .map_err(|error| {
             ComposeError::Docker(format!("list_containers for '{project_name}': {error}"))
         })?;
+        // In the order Compose created them, which is that of their
+        // dependencies.
+        containers.sort_by_key(|container| container.created);
         let mut mounts = Vec::new();
         for container in containers {
-            let service = container
-                .labels
+            let label = |name: &str| {
+                container
+                    .labels
+                    .as_ref()
+                    .and_then(|labels| labels.get(name))
+                    .cloned()
+            };
+            let name = container
+                .names
                 .as_ref()
-                .and_then(|labels| labels.get("com.docker.compose.service"))
-                .cloned();
-            let Some(service) = service else {
+                .and_then(|names| names.first())
+                .map(|name| name.trim_start_matches('/').to_string())
+                .or_else(|| container.id.clone());
+            let Some(name) = name else {
                 continue;
             };
-            let working_dir = container
-                .labels
-                .as_ref()
-                .and_then(|labels| labels.get("com.docker.compose.project.working_dir"))
-                .map(|dir| host_path(dir));
+            use bollard::models::ContainerSummaryStateEnum as State;
+            let running = !matches!(
+                container.state,
+                Some(State::EXITED | State::CREATED | State::DEAD | State::REMOVING)
+            );
+            let service = label("com.docker.compose.service").unwrap_or_else(|| name.clone());
+            let working_dir =
+                label("com.docker.compose.project.working_dir").map(|dir| host_path(&dir));
             for mount in container.mounts.unwrap_or_default() {
                 let bind = mount.typ.as_deref() == Some("bind");
                 let (Some(source), Some(target), true) = (mount.source, mount.destination, bind)
@@ -178,23 +404,145 @@ impl ComposeExecutor {
                             ComposeExecutor::lexically_normalize(&relative.to_string_lossy())
                         });
                     mounts.push(PreviousMount {
+                        container: name.clone(),
+                        running,
                         service: service.clone(),
                         target: super::normalize_target(&target),
                         relative,
                         // Unknown counts as writable.
                         writable: mount.rw != Some(false),
-                        source: PreviousSource {
-                            path,
-                            created: container.created.unwrap_or_default(),
-                        },
+                        path,
                     });
                 }
             }
         }
-        // Containers of several deployments may be left; the newest is what
-        // the application wrote last.
-        mounts.sort_by_key(|mount| std::cmp::Reverse(mount.source.created));
         Ok(mounts)
+    }
+
+    /// Where the running stack can write, for every volume of a deployment
+    /// whose storage has nothing in it. Returns those places, and what to tell
+    /// the operator about the others.
+    pub(super) async fn old_places(
+        &self,
+        project_name: &str,
+        new: &[NewVolume<'_>],
+        volumes: &Volumes,
+    ) -> Result<(Vec<OldPlace>, Vec<String>), ComposeError> {
+        let mounts = self.previous_checkout_mounts(project_name).await?;
+        let mut places: BTreeMap<(String, PathBuf), OldPlace> = BTreeMap::new();
+        let mut warnings = BTreeSet::new();
+        for mount in &mounts {
+            let found = find(&mount.path);
+            let taken_by: Vec<_> = new.iter().filter(|volume| mount.is(volume)).collect();
+            if found == Found::Gone {
+                warnings.insert(format!(
+                    "service '{}' of the running stack mounts '{}' from the checkout of an earlier \
+                     deployment ({}), where there is nothing any more: files lost with it are not \
+                     restored. This deployment stores the volume outside the checkout",
+                    mount.service,
+                    mount.target,
+                    mount.path.display()
+                ));
+            }
+            if !mount.writable {
+                continue;
+            }
+            let mut needed = false;
+            for volume in &taken_by {
+                if volumes.is_empty(volume.storage)? {
+                    needed = true;
+                    places
+                        .entry((volume.storage.to_string(), mount.path.clone()))
+                        .or_insert_with(|| OldPlace {
+                            written: volume.written.to_string(),
+                            storage: volume.storage.to_string(),
+                            path: mount.path.clone(),
+                            containers: BTreeSet::new(),
+                        })
+                        .containers
+                        .insert(mount.container.clone());
+                }
+            }
+            if !needed && !matches!(found, Found::Gone | Found::EmptyDirectory) {
+                warnings.insert(format!(
+                    "the files service '{}' of the running stack stores at '{}' ({}) are not used \
+                     by this deployment{}, and are left where they are",
+                    mount.service,
+                    mount.target,
+                    mount.path.display(),
+                    taken_by.first().map_or_else(String::new, |volume| format!(
+                        ", which uses {}",
+                        volumes.path(volume.storage).display()
+                    ))
+                ));
+            }
+        }
+        Ok((
+            places.into_values().collect(),
+            warnings.into_iter().collect(),
+        ))
+    }
+
+    /// Stop the containers that can write to the places a deployment was
+    /// prepared without, and look at them once more. When files appeared in the
+    /// meantime the containers are started again and the deployment is refused.
+    pub(super) async fn stop_and_look_again(
+        &self,
+        project_name: &str,
+        places: &[OldPlace],
+        volumes: &Volumes,
+    ) -> Result<(), ComposeError> {
+        if places.is_empty() {
+            return Ok(());
+        }
+        let docker = self.require_docker()?;
+        let mut writers: Vec<String> = Vec::new();
+        for mount in self.previous_checkout_mounts(project_name).await? {
+            let writes = mount.running
+                && mount.writable
+                && places.iter().any(|place| place.path == mount.path);
+            if writes && !writers.contains(&mount.container) {
+                writers.push(mount.container);
+            }
+        }
+        let mut outcome = Ok(());
+        for container in &writers {
+            let options = bollard::query_parameters::StopContainerOptions {
+                t: Some(STOP_TIMEOUT_SECONDS),
+                signal: None,
+            };
+            if let Err(error) = docker.stop_container(container, Some(options)).await {
+                outcome = Err(ComposeError::Docker(format!(
+                    "stop_container '{container}' of '{project_name}': {error}"
+                )));
+                break;
+            }
+        }
+        if outcome.is_ok() {
+            outcome = refuse_old_places(project_name, places, volumes, &StackState::StartedAgain);
+        }
+        let Err(error) = outcome else {
+            return Ok(());
+        };
+        let mut failures = Vec::new();
+        for container in &writers {
+            if let Err(error) = docker.start_container(container, None).await {
+                failures.push(format!("starting '{container}' again failed: {error}"));
+            }
+        }
+        if failures.is_empty() || !matches!(error, ComposeError::VolumesInCheckout { .. }) {
+            if !failures.is_empty() {
+                warn!(project = %project_name, ?failures, "Could not start a stopped stack again");
+            }
+            return Err(error);
+        }
+        refuse_old_places(
+            project_name,
+            places,
+            volumes,
+            &StackState::Stopped(failures.join("; ")),
+        )?;
+        Err(error)
     }
 
     /// Docker never changes the device of a named volume that exists, and
@@ -240,21 +588,80 @@ impl ComposeExecutor {
                 )))
             }
         };
-        let device = existing.options.get("device").cloned().unwrap_or_default();
-        if !is_checkout_path(&host_path(&device)) {
+        let device = host_path(existing.options.get("device").map_or("", String::as_str));
+        if !is_checkout_path(&device) {
             return Ok(());
         }
-        Err(storage_error(
-            Path::new(&device),
-            format!(
-                "named volume '{volume}' was created with that directory, in the checkout of an \
-                 earlier deployment, and Docker keeps using it. The running stack was left as it \
-                 is. Stop the environment, copy what is still in that directory to {}, remove the \
-                 volume with 'docker volume rm {name}' (which does not delete the directory) and \
-                 deploy again",
-                location.display()
+        let users = self.containers_of_volume(&name).await?;
+        let mut commands = Vec::new();
+        if !users.is_empty() {
+            commands.push(format!("docker stop {}", names(&users)));
+        }
+        let mut caution = "";
+        match find(&device) {
+            Found::Gone | Found::EmptyDirectory => {}
+            Found::Directory | Found::File | Found::Unreadable(_) => {
+                if location.exists() {
+                    caution = " There already are files in that volume's new place, so Temps \
+                               proposes no copy";
+                } else {
+                    self.create_binds_dir(project_name).await?;
+                    commands.push(copy_command(&device, location));
+                }
+            }
+            Found::Unusual(_) => {
+                caution = " Temps proposes no copy, because a symbolic link is involved: look at \
+                           what is there first";
+            }
+        }
+        if !users.is_empty() {
+            commands.push(format!("docker rm {}", names(&users)));
+        }
+        commands.push(format!("docker volume rm {}", quoted(Path::new(&name))));
+        Err(ComposeError::VolumesInCheckout {
+            project: project_name.to_string(),
+            details: format!(
+                "named volume '{volume}' was created with the directory {}, in the checkout of an \
+                 earlier deployment, and Docker keeps using it. Temps does not copy or delete its \
+                 files. The running stack was left as it is.{caution} To go on, on the machine that \
+                 runs the stack and as root, stop the containers that use it, because a copy of \
+                 files that are being written, above all of a database, can be unusable; copy the \
+                 files to {}; and remove the volume, which does not delete the directory:\n\n  \
+                 {}\n\nThen deploy again",
+                device.display(),
+                location.display(),
+                commands.join("\n  ")
             ),
-        ))
+        })
+    }
+
+    async fn containers_of_volume(&self, volume: &str) -> Result<BTreeSet<String>, ComposeError> {
+        let docker = self.require_docker()?;
+        let filters = HashMap::from([("volume".to_string(), vec![volume.to_string()])]);
+        let options = bollard::query_parameters::ListContainersOptions {
+            all: true,
+            filters: Some(filters),
+            ..Default::default()
+        };
+        let containers = tokio::time::timeout(
+            CONTAINER_LIST_TIMEOUT,
+            docker.list_containers(Some(options)),
+        )
+        .await
+        .map_err(|_| {
+            ComposeError::Docker(format!(
+                "listing the containers of volume '{volume}' took longer than {}s",
+                CONTAINER_LIST_TIMEOUT.as_secs()
+            ))
+        })?
+        .map_err(|error| {
+            ComposeError::Docker(format!("list_containers for volume '{volume}': {error}"))
+        })?;
+        Ok(containers
+            .into_iter()
+            .filter_map(|container| container.names?.into_iter().next().or(container.id))
+            .map(|name| name.trim_start_matches('/').to_string())
+            .collect())
     }
 
     /// Compose services whose containers mount a deployment checkout that no
@@ -338,288 +745,4 @@ impl ComposeExecutor {
             }
         }
     }
-}
-
-impl PreviousSource {
-    /// Whether there is something to copy, as far as can be told: what cannot
-    /// be looked at is for [`Self::check_readable`] to refuse.
-    pub fn is_on_disk(&self) -> bool {
-        match self.inspect() {
-            Ok(Some((parent, name, entry))) => match entry.kind {
-                Kind::Directory => parent
-                    .open_dir(name)
-                    .and_then(|dir| dir.names())
-                    .map_or(true, |names| !names.is_empty()),
-                Kind::File | Kind::Link => true,
-                Kind::Other => false,
-            },
-            Ok(None) => false,
-            Err(_) => true,
-        }
-    }
-
-    /// Whether the checkout it was in, or the path in it, no longer exists.
-    fn is_gone(&self) -> bool {
-        matches!(self.inspect(), Ok(None))
-    }
-
-    /// The source, and the directory it is in. `None` when it does not exist.
-    fn inspect(&self) -> io::Result<Option<(Dir, &OsStr, Entry)>> {
-        let found = self.open_parent().and_then(|(parent, name)| {
-            let entry = parent.entry(name)?;
-            Ok(entry.map(|entry| (parent, name, entry)))
-        });
-        match found {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-            found => found,
-        }
-    }
-
-    /// Open the directory the source is in. A container may have mounted
-    /// anything below the directory checkouts are in and left links there, so
-    /// from that point on none is followed.
-    fn open_parent(&self) -> io::Result<(Dir, &OsStr)> {
-        let (Some(parent), Some(name)) = (self.path.parent(), self.path.file_name()) else {
-            return Err(io::Error::other("it has no parent directory"));
-        };
-        let trusted = checkouts_dir_len(parent)
-            .ok_or_else(|| io::Error::other("it is not in a deployment checkout"))?;
-        let trusted_path: PathBuf = parent.components().take(trusted).collect();
-        let mut dir = Dir::open(&trusted_path)?;
-        for component in parent.components().skip(trusted) {
-            let Component::Normal(component) = component else {
-                return Err(io::Error::other("its path is not normalized"));
-            };
-            dir = dir.open_dir(component)?;
-        }
-        Ok((dir, name))
-    }
-
-    /// Fail while the previous stack still runs when its files cannot all be
-    /// read or are more than Temps copies, rather than start the new stack
-    /// without them.
-    pub fn check_readable(
-        &self,
-        written: &str,
-        storage: &Path,
-        is_root: bool,
-        budget: &mut CaptureBudget,
-    ) -> Result<(), ComposeError> {
-        let check = |budget: &mut CaptureBudget| -> io::Result<()> {
-            let (parent, name) = self.open_parent()?;
-            match parent.entry(name)? {
-                Some(entry) if entry.kind == Kind::Directory => {
-                    check_dir(&parent.open_dir(name)?, is_root, budget)
-                }
-                Some(entry) if entry.kind == Kind::File => {
-                    budget.add(entry.size)?;
-                    parent.open_file(name).map(|_| ())
-                }
-                Some(entry) if entry.kind == Kind::Link => Err(io::Error::other(
-                    "it is a symbolic link, which Temps does not follow there",
-                )),
-                Some(_) | None => Ok(()),
-            }
-        };
-        check(budget).map_err(|error| {
-            storage_error(
-                &self.path,
-                format!(
-                    "volume '{written}' of the running stack is stored there, in the checkout of \
-                     an earlier deployment, and Temps cannot copy it to its permanent place: \
-                     {error}. Copy that directory to {} and deploy again",
-                    storage.display()
-                ),
-            )
-        })
-    }
-
-    /// Whether the source is a directory.
-    pub fn is_dir(&self) -> bool {
-        matches!(
-            self.inspect(),
-            Ok(Some((_, _, entry))) if entry.kind == Kind::Directory
-        )
-    }
-
-    /// Copy the previous file into `parent` as `name`. It wins over the
-    /// repository's when the application wrote it.
-    pub fn copy_file_into(
-        &self,
-        parent: &Dir,
-        name: &OsStr,
-        staged: &Path,
-        budget: &mut CaptureBudget,
-    ) -> io::Result<()> {
-        let (source, source_name) = self.open_parent()?;
-        match source.entry(source_name)? {
-            Some(entry)
-                if entry.kind == Kind::File
-                    && self.is_application_file(&source, source_name, &entry, staged)? =>
-            {
-                budget.add(entry.size)?;
-                copy_file(&source, source_name, &entry, parent, name)
-            }
-            Some(_) | None => Ok(()),
-        }
-    }
-
-    /// Copy the previous directory into `target`: every file the repository
-    /// does not have, and its own version of those the application wrote.
-    pub fn copy_dir_into(
-        &self,
-        target: &Dir,
-        staged: &Path,
-        is_root: bool,
-        budget: &mut CaptureBudget,
-    ) -> io::Result<()> {
-        let (parent, name) = self.open_parent()?;
-        match parent.entry(name)? {
-            Some(entry) if entry.kind == Kind::Directory => {
-                let source = parent.open_dir(name)?;
-                target.set_owner(entry.uid, entry.gid);
-                target.set_mode(entry.mode | 0o700)?;
-                self.copy_dir(&source, target, staged, is_root, budget)
-            }
-            Some(_) | None => Ok(()),
-        }
-    }
-
-    fn copy_dir(
-        &self,
-        source: &Dir,
-        target: &Dir,
-        staged: &Path,
-        is_root: bool,
-        budget: &mut CaptureBudget,
-    ) -> io::Result<()> {
-        for name in source.names()? {
-            if is_root && name.to_str().is_some_and(excluded_at_root) {
-                continue;
-            }
-            let Some(entry) = source.entry(&name)? else {
-                continue;
-            };
-            let staged = staged.join(&name);
-            match entry.kind {
-                Kind::Directory => {
-                    budget.add(0)?;
-                    let child = target.create_dir(&name, entry.mode | 0o700)?;
-                    child.set_owner(entry.uid, entry.gid);
-                    self.copy_dir(&source.open_dir(&name)?, &child, &staged, false, budget)?;
-                }
-                Kind::File if self.is_application_file(source, &name, &entry, &staged)? => {
-                    budget.add(entry.size)?;
-                    copy_file(source, &name, &entry, target, &name)?;
-                }
-                Kind::Link if self.is_application_file(source, &name, &entry, &staged)? => {
-                    budget.add(0)?;
-                    target.create_link(&source.read_link(&name)?, &name)?;
-                }
-                // The repository's version replaces an unchanged file, and
-                // sockets and pipes mean nothing without their process.
-                Kind::File | Kind::Link | Kind::Other => {}
-            }
-        }
-        Ok(())
-    }
-
-    /// Whether a file or link is to be copied rather than taken from the
-    /// repository, which has `staged` in its place. The checkout was written
-    /// before the container was created, so whatever changed later was changed
-    /// by the application. One that is still the same as the repository's is
-    /// taken from there, and keeps following it.
-    fn is_application_file(
-        &self,
-        dir: &Dir,
-        name: &OsStr,
-        entry: &Entry,
-        staged: &Path,
-    ) -> io::Result<bool> {
-        let staged_metadata = match fs::symlink_metadata(staged) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
-            // A parent that is a file in the repository.
-            Err(error) if error.kind() == io::ErrorKind::NotADirectory => return Ok(true),
-            Err(error) => return Err(error),
-        };
-        // A database whose changes are in its journal goes with it.
-        if entry.kind == Kind::File && dir.has_journal(name)? {
-            return Ok(true);
-        }
-        if entry.changed < self.created && entry.modified < self.created {
-            return Ok(false);
-        }
-        if staged_metadata.is_dir() {
-            return Ok(true);
-        }
-        Ok(stored_content(dir, name, entry)? != staged_content(staged, &staged_metadata)?.content)
-    }
-}
-
-/// `is_root` as for [`PreviousSource::copy_dir_into`]: what is not copied is
-/// not counted either.
-fn check_dir(dir: &Dir, is_root: bool, budget: &mut CaptureBudget) -> io::Result<()> {
-    for name in dir.names()? {
-        if is_root && name.to_str().is_some_and(excluded_at_root) {
-            continue;
-        }
-        let Some(entry) = dir.entry(&name)? else {
-            continue;
-        };
-        let described = |error: io::Error| {
-            io::Error::new(
-                error.kind(),
-                format!("'{}': {error}", name.to_string_lossy()),
-            )
-        };
-        match entry.kind {
-            Kind::Directory => {
-                budget.add(0)?;
-                check_dir(&dir.open_dir(&name).map_err(described)?, false, budget)?;
-            }
-            Kind::File => {
-                budget.add(entry.size)?;
-                match dir.open_file(&name) {
-                    Ok(_) => {}
-                    // The stack is still running and may delete files.
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(described(error)),
-                }
-            }
-            Kind::Link => budget.add(0)?,
-            Kind::Other => {}
-        }
-    }
-    Ok(())
-}
-
-fn copy_file(
-    source: &Dir,
-    source_name: &OsStr,
-    entry: &Entry,
-    target: &Dir,
-    name: &OsStr,
-) -> io::Result<()> {
-    let mut reader = source.open_file(source_name)?;
-    let temporary = OsString::from(format!(".temps-seed-{}", uuid::Uuid::new_v4().simple()));
-    let mut file = target.create_file(&temporary)?;
-    let result = io::copy(&mut reader, &mut file).and_then(|_| {
-        // Containers run as many users; only root can give files away.
-        let _ = std::os::unix::fs::fchown(&file, Some(entry.uid), Some(entry.gid));
-        file.set_permissions(fs::Permissions::from_mode(entry.mode))?;
-        if let Ok(seconds) = u64::try_from(entry.modified) {
-            if let Err(error) =
-                file.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(seconds))
-            {
-                warn!(%error, "Could not keep the modification time of a copied volume file");
-            }
-        }
-        file.sync_all()?;
-        target.rename(&temporary, name)
-    });
-    if result.is_err() {
-        let _ = target.remove(&temporary);
-    }
-    result
 }
