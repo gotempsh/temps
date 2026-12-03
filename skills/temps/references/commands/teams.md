@@ -71,6 +71,8 @@ Update a team name or description
 
 Delete a team (removes its members and project grants)
 
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
+
 **Usage:** `teams delete <team> [options]`
 
 **Options:**
@@ -146,6 +148,8 @@ Change a member's role in the team
 #### `teams members remove` (alias: `rm`)
 
 Remove a user from a team
+
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
 
 **Usage:** `teams members remove <team> [options]`
 

@@ -69,6 +69,7 @@ fn make_node(id: i32, name: &str, status: &str, heartbeat_age_secs: i64) -> node
         overlay_ready_cidr: None,
         overlay_remediation: None,
         overlay_network_name: None,
+        reported_labels: None,
         overlay_vxlan_vni: None,
         created_at: chrono::Utc::now(),
         updated_at: chrono::Utc::now(),

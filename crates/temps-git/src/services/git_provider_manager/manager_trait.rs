@@ -77,6 +77,11 @@ impl GitProviderManagerTrait for GitProviderManager {
             .await
             .map_err(|_| TraitError::ConnectionNotFound(connection_id))?;
 
+        let provider = self
+            .get_provider(connection.provider_id)
+            .await
+            .map_err(|_| TraitError::ProviderNotFound(connection.provider_id))?;
+
         let provider_service = self
             .get_provider_service(connection.provider_id)
             .await
@@ -99,6 +104,17 @@ impl GitProviderManagerTrait for GitProviderManager {
             )
             .await
             .map_err(repository_lookup_error)?;
+
+        // The clone URL comes from the provider's API, which for a self-hosted
+        // provider is whatever that server returns. Refuse local paths,
+        // non-HTTPS transports and internal addresses before cloning it.
+        super::clone_url_guard::validate_provider_clone_url(
+            connection_id,
+            &format!("{repo_owner}/{repo_name}"),
+            &repo.clone_url,
+            provider.base_url.as_deref(),
+        )
+        .await?;
 
         // Clone the repository. On auth failure (libgit2 surfaces 401/403 as a
         // generic credential error), force-refresh the OAuth token and retry
@@ -281,6 +297,15 @@ impl GitProviderManagerTrait for GitProviderManager {
             )
             .await
             .map_err(repository_lookup_error)?;
+
+        // Same guard as `clone_repository`: the provider chose this URL.
+        super::clone_url_guard::validate_provider_clone_url(
+            connection_id,
+            &format!("{repo_owner}/{repo_name}"),
+            &repo.clone_url,
+            provider.base_url.as_deref(),
+        )
+        .await?;
 
         let username = Self::clone_username_for_provider_type(&provider.provider_type).to_string();
         let clone_url = repo.clone_url.clone();
@@ -629,6 +654,71 @@ impl GitProviderManagerTrait for GitProviderManager {
                 "Failed to mint scoped token for connection {} on {}/{}: {}",
                 connection_id, owner, repo, e
             ))),
+        }
+    }
+}
+
+#[cfg(test)]
+mod clone_url_wiring_tests {
+    use super::super::test_support::manager_with_clone_url;
+    use super::*;
+    use crate::services::git_provider_manager_trait::GitProviderManagerError as TraitError;
+
+    #[tokio::test]
+    async fn provider_local_and_internal_clone_urls_are_refused_before_cloning() {
+        for url in [
+            "file:///etc/passwd",
+            "https://127.0.0.1/repository.git",
+            r"https://8.8.8.8\@127.0.0.1/repository.git",
+            "\thttps://8.8.8.8/repository.git",
+        ] {
+            for mode in 0..3 {
+                let (manager, _server, request) = manager_with_clone_url(url).await;
+                let target = tempfile::tempdir().unwrap();
+                let result = match mode {
+                    0 => {
+                        manager
+                            .clone_repository(11, "owner", "repository", target.path(), None)
+                            .await
+                    }
+                    1 => {
+                        manager
+                            .clone_repository(
+                                11,
+                                "owner",
+                                "repository",
+                                target.path(),
+                                Some("main"),
+                            )
+                            .await
+                    }
+                    _ => {
+                        manager
+                            .clone_sparse_subdirectory(
+                                11,
+                                "owner",
+                                "repository",
+                                target.path(),
+                                "src",
+                                Some("main"),
+                            )
+                            .await
+                    }
+                };
+                let error = result.unwrap_err();
+                assert!(
+                    matches!(
+                        error,
+                        TraitError::UnsafeCloneUrl {
+                            connection_id: 11,
+                            ..
+                        }
+                    ),
+                    "{error:?}"
+                );
+                assert_eq!(std::fs::read_dir(target.path()).unwrap().count(), 0);
+                request.assert_async().await;
+            }
         }
     }
 }

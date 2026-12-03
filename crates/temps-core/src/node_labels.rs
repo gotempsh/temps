@@ -4,9 +4,10 @@
 //! A worker's scheduling labels, as an operator types them (ADR-091 D2).
 //!
 //! `temps join --labels` and `temps agent labels set` both parse and check
-//! labels here, so one rule set decides what a node may carry. The control
-//! plane stores whatever a heartbeat reports; these checks are where a typo
-//! (`temps.sh/role=dedicatd`) is caught instead of silently doing nothing.
+//! labels here, so one rule set decides what a node may carry. After that
+//! a heartbeat can only ask for other labels, which an operator approves
+//! (ADR-124); these checks are where a typo (`temps.sh/role=dedicatd`) is caught
+//! instead of silently doing nothing.
 
 use std::collections::BTreeMap;
 

@@ -1549,6 +1549,7 @@ impl AppSettingsResponse {
         temps_core::SelfUpdateRestartMode,
         temps_core::SelfUpdateStatus,
         temps_core::ReleaseCheckResult,
+        temps_core::ReleaseComparison,
         temps_core::SupervisorKind,
         temps_core::worker_install::WorkerInstall,
         temps_core::feature_maturity::FeatureMaturity,

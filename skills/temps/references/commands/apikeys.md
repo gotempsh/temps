@@ -37,6 +37,8 @@ List all API keys
 
 Create a new API key
 
+**Run by the person, not the agent.** It prints a credential, or a link that leads to one, which belongs in their own terminal and never in an agent session.
+
 **Options:**
 
 | Flag | Description | Default | Required |
@@ -63,6 +65,8 @@ Show API key details
 ### `apikeys remove` (alias: `rm`)
 
 Delete an API key
+
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
 
 **Options:**
 
@@ -134,6 +138,8 @@ Update api key
 ### `apikeys rotate-api-key`
 
 Rotate api key
+
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
 
 **Usage:** `apikeys rotate-api-key <id> [options]`
 

@@ -6,6 +6,7 @@ pub mod cluster_dns;
 pub mod cluster_network;
 pub mod compose_placement;
 pub mod network;
+pub mod node_labels;
 pub mod node_pairings;
 pub mod node_public_ingress;
 pub mod node_ssh;

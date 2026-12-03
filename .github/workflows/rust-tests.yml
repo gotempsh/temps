@@ -25,8 +25,14 @@ permissions:
 # would ever look at, while the new commit's jobs queued behind it. Cancel
 # them. Never on `main`: those runs are what populate the default-branch
 # cache scope that every PR reads from.
+#
+# One run at a time on `main`, so a merge waits for the run before it and a
+# waiting run is dropped when the next merge arrives. A release commit gets a
+# group of its own: release.yml publishes nothing until this workflow passes
+# for that exact commit, so it must neither wait nor be dropped.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: >-
+    ${{ github.workflow }}-${{ github.ref }}${{ github.event_name == 'push' && startsWith(github.event.head_commit.message, 'chore: bump version to v') && format('-{0}', github.sha) || '' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -1665,6 +1671,11 @@ jobs:
       # which also says why each excluded binary cannot run here (live
       # services, KVM, privileged firewall changes).
       #
+      # golden_container_create (four crates) compares container-create
+      # requests with fixtures against a fake Docker API: no daemon, about
+      # 0.1s in all. It is here, and not with its crates in
+      # docker-deployments, so a pull request that changes a request runs it.
+      #
       # The last clause is library tests, moved here from the two groups
       # above to even the three out: this group took 1 minute of test time
       # against their 8 and 9, and a pull request waits for the slowest of
@@ -1684,7 +1695,8 @@ jobs:
         (package(temps-metrics) and binary(postgres_checkpoint_stats_integration)) or
         (package(temps-observability) and binary(merge_integration)) or
         (package(temps-presets) and (binary(preset_scenarios) or binary(starters))) or
-        (package(temps-proxy) and binary(ingress_no_alloc)))
+        (package(temps-proxy) and binary(ingress_no_alloc)) or
+        binary(golden_container_create))
         and kind(=test)
         and not binary(oidc_discovery_live)
         and not binary(cloud_query_proxy_live_test)
@@ -1813,7 +1825,7 @@ jobs:
             # sandboxes, containers or per-test databases.
             archive: default
             filter: >-
-              package(temps-deployments) or package(temps-nodes) or package(temps-docker-housekeeping) or package(temps-ci-tokens) or package(temps-traefik-discovery) or package(temps-backup) or
+              (package(temps-deployments) or package(temps-nodes) or package(temps-docker-housekeeping) or package(temps-ci-tokens) or package(temps-traefik-discovery) or package(temps-backup) or
               package(temps-vulnerability-scanner) or package(temps-import-docker) or
               package(temps-database) or package(temps-schema) or
               package(temps-test-utils) or package(temps-test-containers) or package(temps-docker-util) or
@@ -1826,7 +1838,7 @@ jobs:
               package(temps-runtime-health) or
               (package(temps-ai-agents) and kind(=lib)) or
               (package(temps-sandbox-providers) and
-               (kind(=lib) or binary(golden_container_create) or
+               (kind(=lib) or
                 binary(netpol_sdk_compat) or binary(sandbox_driver_eval))) or
               (package(temps-git) and binary(gitea_e2e)) or
               (package(temps-network) and binary(it_allocator)) or
@@ -1841,7 +1853,8 @@ jobs:
                 binary(cloud_primary_write_mode_test) or
                 binary(cloud_primary_outbox_load_test) or
                 binary(cloud_bulk_activation_test) or
-                binary(global_traces_postgres_test)))
+                binary(global_traces_postgres_test))))
+              and not binary(golden_container_create)
             test_threads: num-cpus
           - group: migrations
             # temps-migrations' up()/down() tests guard on

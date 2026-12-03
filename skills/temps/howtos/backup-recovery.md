@@ -19,17 +19,33 @@ specific managed service, [the services reference](../references/commands/servic
 
 ## Restore workflow
 
-Restore is destructive or can create billable infrastructure. Obtain explicit
-confirmation immediately before execution. Name the source artifact, recovery
-point, destination service/volume, overwrite behavior, and expected downtime.
+Restore into a new isolated service, check it, and switch to it: the service that
+is running stays as it is. A new service can be billable, so name the source
+artifact, recovery point, new service and expected cost, and obtain explicit
+confirmation immediately before execution. `services restore plan` with
+`--mode new_service` shows what would happen first. After that confirmation:
+
+```bash
+bunx @temps-sdk/cli@beta --target-context production services restore \
+  --id <service-id> --backup-id <backup-id> --new-service <new-name> --yes
+```
+
+Check that `--new-service` is there before you run it: without it the same command
+overwrites the service.
+
+An in-place restore overwrites what the service holds now, for every project that
+reads it, and a failure halfway can leave it with neither the old data nor the
+new. You do not run one: it goes as in
+[Destructive operations](../references/cli-runtime.md#destructive-operations),
+like `backups delete` and `backups cleanup`. Urgency does not change that.
 
 Prove the target service belongs to the intended project and environment; a
-CLI target context identifies only the Temps server. Before an in-place
-restore, define maintenance/write fencing, active-connection draining, a fresh
+CLI target context identifies only the Temps server. Before the person runs an
+in-place restore, define maintenance/write fencing, active-connection draining, a fresh
 pre-restore safety backup, rollback criteria, and a downtime estimate based on
 a comparable restore test. Stop if the platform cannot provide those controls.
 
-Prefer restoring into a new isolated service. Verify engine startup and inspect
+After a restore, verify engine startup and inspect
 structural evidence appropriate to the engine: databases/tables and estimated
 rows for SQL, databases/collections for MongoDB, key counts/types for Redis,
 and bucket/object counts plus bytes for S3-compatible storage. Switch traffic

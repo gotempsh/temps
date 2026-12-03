@@ -62,6 +62,8 @@ Update an existing MCP server definition
 
 Delete an MCP server definition
 
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
+
 **Usage:** `mcp-servers delete <slug> [options]`
 
 **Options:**

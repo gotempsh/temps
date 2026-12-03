@@ -136,6 +136,8 @@ Alert when a node metric crosses a threshold
 
 Delete a node's resource alert
 
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
+
 **Usage:** `server alert-rules delete <rule-id> [options]`
 
 **Options:**

@@ -11,6 +11,11 @@
  * Pure: the facts come from `GET /platform/host-facts`.
  */
 
+import {
+  publicPreviewDomain,
+  type OnDemandTlsSettingsSource,
+} from '@/lib/on-demand-tls'
+
 export type Audience = 'public' | 'private'
 export type WayIn = 'tunnel' | 'direct' | 'tailnet_domain' | 'tailnet_name'
 export type Naming = 'wildcard' | 'per_app'
@@ -38,6 +43,11 @@ export interface BoxFacts {
    * say this instead of offering a plan its save would refuse.
    */
   privateUnavailable?: string | null
+  /**
+   * The public domain `temps setup` (or Settings) already serves apps under
+   * on this box's own ports, if any.
+   */
+  configuredDomain?: string | null
 }
 
 /** A private network of this box, as the private-ingress status lists it. */
@@ -161,9 +171,22 @@ export function consentedNetwork(
 export const PRIVATE_UNAVAILABLE =
   'This console runs without its proxy, so it serves no private addresses. Run temps serve with both in one process, or serve them from a worker.'
 
+/**
+ * The domain apps are already served under on this box's own ports: the
+ * preview domain, when it is a public name and certificates are issued for
+ * it on demand, which is what `temps setup` turns on for a public address.
+ */
+export function configuredDomainOf(
+  settings: OnDemandTlsSettingsSource | undefined
+): string | null {
+  if (!settings?.on_demand_tls?.enabled) return null
+  return publicPreviewDomain(settings.preview_domain)
+}
+
 export function factsFromHost(
   host: HostFactsLike,
-  privateIngress?: PrivateIngressLike
+  privateIngress?: PrivateIngressLike,
+  settings?: OnDemandTlsSettingsSource
 ): BoxFacts {
   const tailscale =
     host.tailscale.running && host.tailscale.ip
@@ -203,6 +226,7 @@ export function factsFromHost(
               admit: ['100.64.0.0/10', 'fd7a:115c:a1e0::/48'],
             },
     privateUnavailable: unavailable,
+    configuredDomain: configuredDomainOf(settings),
   }
 }
 
@@ -269,13 +293,20 @@ function tailnetName(facts: BoxFacts): string | null {
 export function waysFor(audience: Audience, facts: BoxFacts): WayOption[] {
   if (audience === 'public') {
     const ip = facts.publicIp ?? 'this box’s public address'
+    const configured = facts.configuredDomain
+    // Setup already serves apps on these ports, unless they are known not
+    // to answer.
+    const directFits =
+      facts.inbound === true || (facts.inbound === null && !!configured)
     const directNote =
       facts.inbound === true
         ? 'Ports 80 and 443 answer from the internet.'
-        : facts.inbound === false
-          ? `Ports 80 and 443 don’t answer from the internet. Forward them on your router${facts.lanIp ? ` to ${facts.lanIp}` : ''} first.`
-          : `Not checked from outside: open http://${ip} from a phone off this network to see if it answers.`
-    return [
+        : facts.inbound === null && configured
+          ? `Already set up: apps are served under ${configured} on these ports. Not checked from outside: open http://${ip} from a phone off this network to see if it answers.`
+          : facts.inbound === false
+            ? `Ports 80 and 443 don’t answer from the internet. Forward them on your router${facts.lanIp ? ` to ${facts.lanIp}` : ''} first.`
+            : `Not checked from outside: open http://${ip} from a phone off this network to see if it answers.`
+    const ways: WayOption[] = [
       {
         way: 'tunnel',
         audience,
@@ -283,7 +314,7 @@ export function waysFor(audience: Audience, facts: BoxFacts): WayOption[] {
         detail:
           'This box dials out to Cloudflare; no port is opened. Needs a domain on Cloudflare.',
         available: true,
-        recommended: facts.inbound !== true,
+        recommended: !directFits,
         note:
           facts.inbound === true
             ? undefined
@@ -293,12 +324,19 @@ export function waysFor(audience: Audience, facts: BoxFacts): WayOption[] {
         way: 'direct',
         audience,
         label: 'Open ports 80 and 443',
-        detail: `A wildcard record to ${ip}. Any DNS provider; certificates from Let’s Encrypt.`,
+        detail:
+          configured && ipNameTarget(configured, facts.publicIp)?.at === 'here'
+            ? `Apps under ${configured}, which already points here. Certificates from Let’s Encrypt.`
+            : configured && ipNameService(configured)
+              ? `Apps under ${configured}, at the address written in it. Certificates from Let’s Encrypt.`
+              : `A wildcard record to ${ip}. Any DNS provider; certificates from Let’s Encrypt.`,
         available: true,
-        recommended: facts.inbound === true,
+        recommended: directFits,
         note: directNote,
       },
     ]
+    // What is already set up leads.
+    return directFits && configured ? ways.reverse() : ways
   }
   const ts = facts.tailscale
   const net = facts.privateNetwork
@@ -582,6 +620,79 @@ export function domainProblem(
   return null
 }
 
+/**
+ * Services that answer any name under them with the IP written in it
+ * (203-0-113-7.sslip.io). Nobody else can add a record there, so they only
+ * work with open ports. Mirrors `IP_NAME_SERVICES` in temps-config.
+ */
+const IP_NAME_SERVICES = ['sslip.io', 'nip.io', 'traefik.me']
+
+/** The service behind a name that spells its own address, if it is one. */
+export function ipNameService(domain: string): string | null {
+  const name = domain.trim().toLowerCase()
+  return (
+    IP_NAME_SERVICES.find((s) => name === s || name.endsWith(`.${s}`)) ?? null
+  )
+}
+
+/**
+ * Where such a name points, next to this box's public address: `here`, at
+ * another address, or `unknown` when either address is not known or the name
+ * spells none this can read. `null` for a name of any other kind.
+ */
+export function ipNameTarget(
+  domain: string,
+  publicIp: string | null
+): { at: 'here' | 'unknown' } | { at: 'elsewhere'; ip: string } | null {
+  const service = ipNameService(domain)
+  if (!service) return null
+  const name = domain
+    .trim()
+    .toLowerCase()
+    .slice(0, -service.length)
+    .replace(/\.$/, '')
+  if (!publicIp) return { at: 'unknown' }
+  // IPv6 is written with dashes for its colons, in the last part.
+  if (publicIp.includes(':')) {
+    const spelled = publicIp.toLowerCase().replace(/:/g, '-')
+    if (name.split('.').pop() === spelled) return { at: 'here' }
+  }
+  const ips = new Set(
+    [
+      ...name.matchAll(
+        /(?:^|[.-])(\d{1,3})([.-])(\d{1,3})\2(\d{1,3})\2(\d{1,3})(?=$|[.-])/g
+      ),
+    ]
+      .map((m) => [m[1], m[3], m[4], m[5]].map(Number))
+      .filter((octets) => octets.every((n) => n <= 255))
+      .map((octets) => octets.join('.'))
+  )
+  const [ip] = ips
+  // None, or more than one: which the service answers is its own rule.
+  if (ips.size !== 1 || !ip) return { at: 'unknown' }
+  return ip === publicIp ? { at: 'here' } : { at: 'elsewhere', ip }
+}
+
+/** Whether Temps adds the records, so the domain has to be in a zone you control. */
+const needsOwnZone = (way: WayIn) =>
+  way === 'tunnel' || way === 'tailnet_domain'
+
+/**
+ * The domain to keep when the way in or the naming changes: the one already
+ * set up starts the open-ports wildcard, and never ends up as the name of one
+ * app or, when it only spells this box's address, behind a tunnel.
+ */
+export function domainFor(
+  next: Pick<AccessChoice, 'way' | 'naming' | 'domain'>,
+  facts: BoxFacts
+): string {
+  const configured = facts.configuredDomain ?? ''
+  const prefills = next.way === 'direct' && next.naming === 'wildcard'
+  if (prefills) return next.domain.trim() ? next.domain : configured
+  if (next.naming === 'per_app' && next.domain === configured) return ''
+  return needsOwnZone(next.way) && ipNameService(next.domain) ? '' : next.domain
+}
+
 /** The DNS name each way in points: the wildcard, or the one app's name. */
 export function recordName(choice: AccessChoice): string {
   if (choice.naming === 'per_app') return choice.domain
@@ -595,6 +706,10 @@ export function nameProblem(choice: AccessChoice): string | null {
     return choice.naming === 'per_app' && !choice.domain.trim()
       ? 'Enter the full name for your first app, such as hello.example.com.'
       : problem.reason
+  }
+  const service = ipNameService(choice.domain)
+  if (service && needsOwnZone(choice.way)) {
+    return `No record can be added under ${service}. Use a domain you control, or go back and pick “Open ports 80 and 443”, which works with this name.`
   }
   if (
     choice.way === 'tunnel' &&
@@ -731,28 +846,46 @@ export function accessPlan(choice: AccessChoice, facts: BoxFacts): AccessPlan {
       ]
     : []
   if (choice.way === 'direct') {
-    return {
-      ...base,
-      records: [
-        {
-          // An IPv6 address is published in an AAAA record; an A record
-          // holds IPv4 only, and DNS providers refuse anything else.
-          type: facts.publicIp?.includes(':') ? 'AAAA' : 'A',
-          name,
-          value: facts.publicIp ?? 'this box’s public IP',
-          by: 'you',
-        },
-      ],
-      you: [
-        perApp
-          ? 'Add the record below at your DNS provider, and one like it for each new app'
-          : 'Add the record below at your DNS provider',
-        ...(facts.inbound === true
+    // A name that spells its address needs no record.
+    const target = ipNameTarget(choice.domain, facts.publicIp)
+    const here = facts.publicIp ?? 'this box’s public address'
+    const you = [
+      ...(target
+        ? target.at === 'here'
           ? []
           : [
-              `Make sure ports 80 and 443 reach this box${facts.lanIp ? ` (forward them on your router to ${facts.lanIp})` : ''}`,
-            ]),
-      ],
+              target.at === 'elsewhere'
+                ? `${choice.domain} points at ${target.ip}, but this box’s public address is ${here}. Use a name with ${here} in it, unless ${target.ip} also reaches this box`
+                : `Check that ${choice.domain} points at ${here}: its address is the one written in the name, and no record changes it`,
+            ]
+        : [
+            perApp
+              ? 'Add the record below at your DNS provider, and one like it for each new app'
+              : choice.domain === facts.configuredDomain
+                ? 'Check that the record below is at your DNS provider'
+                : 'Add the record below at your DNS provider',
+          ]),
+      ...(facts.inbound === true
+        ? []
+        : [
+            `Make sure ports 80 and 443 reach this box${facts.lanIp ? ` (forward them on your router to ${facts.lanIp})` : ''}`,
+          ]),
+    ]
+    return {
+      ...base,
+      records: target
+        ? []
+        : [
+            {
+              // An IPv6 address is published in an AAAA record; an A record
+              // holds IPv4 only, and DNS providers refuse anything else.
+              type: facts.publicIp?.includes(':') ? 'AAAA' : 'A',
+              name,
+              value: facts.publicIp ?? 'this box’s public IP',
+              by: 'you',
+            },
+          ],
+      you: you.length > 0 ? you : ['Nothing: this name already points here'],
       temps: [
         perApp
           ? `Serve ${name} on ports 80 and 443`
@@ -877,11 +1010,12 @@ export function consoleOrigin(
 export function initialChoice(facts: BoxFacts): AccessChoice {
   const ways = allWays(facts)
   const best = ways.find((w) => w.recommended && w.available) ?? ways[0]
+  const naming = best.way === 'tailnet_name' ? 'per_app' : 'wildcard'
   return {
     audience: best.audience,
     way: best.way,
-    naming: best.way === 'tailnet_name' ? 'per_app' : 'wildcard',
-    domain: '',
+    naming,
+    domain: domainFor({ way: best.way, naming, domain: '' }, facts),
     token: '',
   }
 }

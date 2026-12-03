@@ -41,6 +41,8 @@ Register an attribute key as a facet, making it fast to filter on across all tra
 
 Remove a registered facet, freeing its slot for reuse
 
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
+
 **Usage:** `facets remove <attribute-key> [options]`
 
 **Options:**

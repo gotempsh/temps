@@ -157,6 +157,18 @@ impl GitProviderManager {
         } else {
             connection.account_name.clone()
         };
+        // The provider chose this URL, and the clone below carries the
+        // connection's token in it: refuse anything but the provider's own
+        // HTTPS address space before the token goes anywhere.
+        let provider = self.get_provider(connection.provider_id).await?;
+        super::clone_url_guard::validate_provider_push_url(
+            connection_id,
+            &repository.full_name,
+            &repository.clone_url,
+            provider.base_url.as_deref(),
+        )
+        .await?;
+
         let clone_url = repository.clone_url.clone();
         let clone_username =
             Self::clone_username_for_provider_type(&provider_service.provider_type().to_string());
@@ -354,6 +366,18 @@ impl GitProviderManager {
             "Created repository: {} (clone_url: {})",
             new_repo.full_name, new_repo.clone_url
         );
+
+        // Step 4 clones this provider-chosen URL with the connection's token
+        // in it. Refuse it now, before any template work, if it points
+        // anywhere but a public (or operator-trusted) HTTPS address.
+        let provider = self.get_provider(connection.provider_id).await?;
+        super::clone_url_guard::validate_provider_push_url(
+            connection_id,
+            &new_repo.full_name,
+            &new_repo.clone_url,
+            provider.base_url.as_deref(),
+        )
+        .await?;
 
         // Step 2: Download the template archive
         let temp_dir = tempfile::tempdir().map_err(|e| {
@@ -668,6 +692,43 @@ fn extract_template_files(
 mod tests {
     use super::*;
     use crate::services::git_provider_manager::test_support::*;
+
+    #[tokio::test]
+    async fn commit_files_refuses_provider_local_and_internal_clone_urls() {
+        for url in [
+            "file:///etc/passwd",
+            "https://127.0.0.1/repository.git",
+            r"https://8.8.8.8\@127.0.0.1/repository.git",
+            "\thttps://8.8.8.8/repository.git",
+        ] {
+            let (manager, _server, request) = manager_with_clone_url(url).await;
+            let error = manager
+                .commit_files_for_user(
+                    11,
+                    5,
+                    "owner",
+                    "repository",
+                    None,
+                    None,
+                    None,
+                    one_file("README.md"),
+                    "Update readme",
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    GitProviderManagerError::UnsafeCloneUrl {
+                        connection_id: 11,
+                        ..
+                    }
+                ),
+                "{error:?}"
+            );
+            request.assert_async().await;
+        }
+    }
 
     #[tokio::test]
     async fn commit_and_pull_request_reject_bad_input_before_any_connection_lookup() {

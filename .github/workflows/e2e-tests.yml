@@ -504,18 +504,20 @@ jobs:
           REPO_NAME="${SOURCE_REPOSITORY#*/}"
           BRANCH="$SOURCE_BRANCH"
 
-          # Define example apps: name|directory|preset
+          # Define example apps: name|directory|preset|marker. The marker is text
+          # only the app's `/` serves: a bare 200 is no proof, because the console
+          # and the platform's interstitial pages answer 200 too.
           APPS=(
-            "nextjs-e2e|examples/nextjs/basic|nextjs"
-            "vite-e2e|examples/vite/react-basic|vite"
-            "go-e2e|examples/go/gin-basic|go"
+            "nextjs-e2e|examples/nextjs/basic|nextjs|To get started, edit the page.tsx file."
+            "vite-e2e|examples/vite/react-basic|vite|<title>react-basic</title>"
+            "go-e2e|examples/go/gin-basic|go|Hello from Go Gin!"
           )
 
           RESULTS=()
           FAILED=0
 
           for APP_DEF in "${APPS[@]}"; do
-            IFS='|' read -r APP_NAME APP_DIR APP_PRESET <<< "$APP_DEF"
+            IFS='|' read -r APP_NAME APP_DIR APP_PRESET APP_MARKER <<< "$APP_DEF"
             echo ""
             echo "============================================"
             echo "Deploying: $APP_NAME (preset: $APP_PRESET)"
@@ -645,23 +647,29 @@ jobs:
 
             VERIFY_DEADLINE=$((SECONDS + 60))
             VERIFY_CODE="000"
+            VERIFY_BODY=$(mktemp)
+            SERVED=false
             while [ $SECONDS -lt $VERIFY_DEADLINE ]; do
-              VERIFY_CODE=$(curl -s -o /dev/null -w "%{http_code}" --max-time 10 "$APP_URL" || echo "000")
-              if [ "$VERIFY_CODE" = "200" ] || [ "$VERIFY_CODE" = "304" ]; then
+              : > "$VERIFY_BODY"
+              VERIFY_CODE=$(curl -s -o "$VERIFY_BODY" -w "%{http_code}" --max-time 10 "$APP_URL") || VERIFY_CODE="000"
+              if [ "$VERIFY_CODE" = "200" ] && grep -qF -- "$APP_MARKER" "$VERIFY_BODY"; then
+                SERVED=true
                 break
               fi
-              echo "  HTTP $VERIFY_CODE — waiting for app to be reachable..."
+              echo "  HTTP $VERIFY_CODE without the app's marker — waiting for app to be reachable..."
               sleep 5
             done
 
-            if [ "$VERIFY_CODE" = "200" ] || [ "$VERIFY_CODE" = "304" ]; then
-              echo "PASS: $APP_NAME is reachable (HTTP $VERIFY_CODE)"
+            if [ "$SERVED" = true ]; then
+              echo "PASS: $APP_NAME is serving (HTTP $VERIFY_CODE, '$APP_MARKER')"
               RESULTS+=("$APP_NAME: PASS (HTTP $VERIFY_CODE)")
             else
-              echo "FAIL: $APP_NAME not reachable (HTTP $VERIFY_CODE)"
+              echo "FAIL: $APP_NAME does not serve '$APP_MARKER' (HTTP $VERIFY_CODE)"
+              echo "  body starts: $(head -c 300 "$VERIFY_BODY" | tr -c '[:print:]' ' ')"
               RESULTS+=("$APP_NAME: FAIL (HTTP $VERIFY_CODE)")
               FAILED=$((FAILED + 1))
             fi
+            rm -f "$VERIFY_BODY"
           done
 
           # --- Summary ---
