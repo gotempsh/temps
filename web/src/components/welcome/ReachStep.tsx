@@ -22,6 +22,7 @@ import {
   audienceStatus,
   accessPlan,
   domainField,
+  domainFor,
   domainProblem,
   flatNote,
   initialChoice,
@@ -79,6 +80,12 @@ export function ReachStep({
   const problems = stageProblems(choice, stage, facts)
   const set = (patch: Partial<AccessChoice>) =>
     setChoice((c) => ({ ...c, ...patch }))
+  // Another way in or naming keeps the domain only where it can work.
+  const setHow = (patch: Partial<AccessChoice>) =>
+    setChoice((c) => {
+      const next = { ...c, ...patch }
+      return { ...next, domain: domainFor(next, facts) }
+    })
 
   // What an earlier, failed Save already wrote, so trying again never
   // stores the pasted token in a second DNS provider.
@@ -167,7 +174,7 @@ export function ReachStep({
               ) ??
               waysFor(audience, facts).find((w) => w.available) ??
               waysFor(audience, facts)[0]
-            set({
+            setHow({
               audience,
               way: first.way,
               naming: first.way === 'tailnet_name' ? 'per_app' : choice.naming,
@@ -191,7 +198,7 @@ export function ReachStep({
           label={STAGE_TITLE.way}
           value={choice.way}
           onChange={(way) =>
-            set({
+            setHow({
               way,
               naming: way === 'tailnet_name' ? 'per_app' : choice.naming,
             })
@@ -215,7 +222,7 @@ export function ReachStep({
           label={STAGE_TITLE.naming}
           columns={2}
           value={choice.naming}
-          onChange={(naming) => set({ naming })}
+          onChange={(naming) => setHow({ naming })}
           choices={namingsFor(choice.way).map((n) => ({
             id: n.id,
             label: n.label,

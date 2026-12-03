@@ -237,6 +237,31 @@ pub fn domain_problem(input: &str) -> Option<String> {
     None
 }
 
+/// Services that answer any name under them with the IP written in it
+/// (`203-0-113-7.sslip.io`). Nobody else can add a record there, so they only
+/// work where the address itself is what serves the apps.
+const IP_NAME_SERVICES: [&str; 3] = ["sslip.io", "nip.io", "traefik.me"];
+
+/// The service behind a name that spells its own address, if it is one.
+fn ip_name_service(domain: &str) -> Option<&'static str> {
+    IP_NAME_SERVICES.into_iter().find(|service| {
+        domain
+            .strip_suffix(service)
+            .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
+    })
+}
+
+impl ReachWay {
+    /// Whether Temps adds the records itself, so the domain has to be in a
+    /// zone the user controls.
+    fn needs_own_zone(self) -> bool {
+        match self {
+            Self::Tunnel | Self::TailnetDomain => true,
+            Self::Direct | Self::TailnetName => false,
+        }
+    }
+}
+
 impl DefaultReach {
     /// Check the combination is one Temps can set up. Returns it normalized.
     pub fn validated(mut self) -> Result<Self, OnboardingError> {
@@ -277,6 +302,16 @@ impl DefaultReach {
             (true, _, Some(domain)) => {
                 if let Some(problem) = domain_problem(domain) {
                     return Err(invalid("default_reach.domain", problem));
+                }
+                if let Some(service) = ip_name_service(domain) {
+                    if self.way.needs_own_zone() {
+                        return Err(invalid(
+                            "default_reach.domain",
+                            format!(
+                                "'{domain}' is under {service}, where no record can be added; use a domain you control, or the direct way in (open ports 80 and 443), which works with this name"
+                            ),
+                        ));
+                    }
                 }
             }
             _ => {}
@@ -736,6 +771,43 @@ mod tests {
         let mut connector = reach(ReachWay::Direct, ReachNaming::PerApp, None);
         connector.connector_id = Some(3);
         assert!(connector.validated().is_err());
+    }
+
+    #[test]
+    fn a_name_that_spells_its_ip_is_only_for_open_ports() {
+        for domain in [
+            "203-0-113-7.sslip.io",
+            "apps.203.0.113.7.sslip.io",
+            "203-0-113-7.nip.io",
+            "203-0-113-7.traefik.me",
+            "SSLIP.IO.",
+        ] {
+            for way in [ReachWay::Tunnel, ReachWay::TailnetDomain] {
+                for naming in [ReachNaming::Wildcard, ReachNaming::PerApp] {
+                    let error = reach(way, naming, Some(domain)).validated().unwrap_err();
+                    assert!(
+                        matches!(
+                            error,
+                            OnboardingError::Validation {
+                                field: "default_reach.domain",
+                                ..
+                            }
+                        ),
+                        "{domain}: {error}"
+                    );
+                    assert!(error.to_string().contains("ports 80 and 443"), "{error}");
+                }
+            }
+            assert!(reach(ReachWay::Direct, ReachNaming::Wildcard, Some(domain))
+                .validated()
+                .is_ok());
+        }
+        // Only the service itself, never a domain that ends in its letters.
+        assert!(
+            reach(ReachWay::Tunnel, ReachNaming::Wildcard, Some("mysslip.io"))
+                .validated()
+                .is_ok()
+        );
     }
 
     #[test]

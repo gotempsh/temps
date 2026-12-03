@@ -21,6 +21,7 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { useBreadcrumbs } from '@/contexts/BreadcrumbContext'
 import { useCurrentUserRole } from '@/hooks/useCurrentUserRole'
 import { useIsInstanceAdmin } from '@/hooks/useIsInstanceAdmin'
+import { useSettings } from '@/hooks/useSettings'
 import { usePageTitle } from '@/hooks/usePageTitle'
 import { problemDetail } from '@/lib/api-problem'
 import { Button, Callout, Wizard } from '@temps-sdk/ds'
@@ -58,6 +59,10 @@ export function Welcome() {
     staleTime: 60_000,
     enabled: isAdmin,
   })
+
+  // The domain `temps setup` already configured is the one to start from.
+  // A failed read leaves the step without it, not blocked.
+  const settings = useSettings()
 
   useEffect(() => {
     setBreadcrumbs([{ label: 'Welcome' }])
@@ -135,9 +140,13 @@ export function Welcome() {
               onContinue={() => hostDone.mutate()}
             />
           ) : step === 'reach' ? (
-            host.data ? (
+            host.data && !settings.isPending ? (
               <ReachStep
-                facts={factsFromHost(host.data, privateIngress.data)}
+                facts={factsFromHost(
+                  host.data,
+                  privateIngress.data,
+                  settings.data
+                )}
                 onContinue={() => goTo(following('reach'))}
               />
             ) : host.isError ? (

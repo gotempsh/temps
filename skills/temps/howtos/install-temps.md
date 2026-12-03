@@ -382,9 +382,10 @@ bunx @temps-sdk/cli@beta --target-context "$context" mcp add claude-code -y
 Without `-y` it stops at a prompt your shell cannot answer. A zero exit code
 does not prove the connection works:
 
-- **"already configured"**: the client kept the key of an earlier install, which
-  a reinstalled server rejects. Run `mcp remove claude-code`, then `mcp add`
-  again.
+- **"already configured"**: the client kept the key of an earlier install. A
+  newer CLI replaces one the server rejects and says so; with an older one, or
+  when it says the key was not checked and the client cannot connect, run
+  `mcp remove claude-code`, then `mcp add` again.
 - **Claude Code or Codex already has a `temps` server for another instance**: it
   exits with an error. Once the user agreed to replace it, `mcp remove` it and
   add it again.
