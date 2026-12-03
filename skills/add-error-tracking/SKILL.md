@@ -126,6 +126,10 @@ instead (see the `add-session-recording` and `add-react-analytics` skills).
 
 Every snippet below reads the DSN from an env var — do not hardcode it.
 
+The Sentry wizard edits the project, so its version is pinned instead of
+following `@latest`. It appears in the Next.js, SvelteKit and React Native
+commands below: change all three together, after trying the new version.
+
 ### Next.js
 
 ```bash
