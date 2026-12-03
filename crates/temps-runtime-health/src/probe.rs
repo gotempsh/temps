@@ -57,7 +57,7 @@ pub(crate) async fn network_probe(
                 // together. Headers are scanned, never accumulated in memory.
                 let mut response = BufReader::with_capacity(256, stream);
                 let status = read_final_status(&mut response).await?;
-                if status == *expected_status {
+                if crate::http_status_is_healthy(*expected_status, status) {
                     Ok(())
                 } else {
                     Err(HealthReason::HttpStatusMismatch)
@@ -152,6 +152,13 @@ mod tests {
     use tokio::net::TcpListener;
 
     async fn response_result(parts: Vec<Vec<u8>>) -> Result<(), HealthReason> {
+        response_result_expecting(200, parts).await
+    }
+
+    async fn response_result_expecting(
+        expected_status: u16,
+        parts: Vec<Vec<u8>>,
+    ) -> Result<(), HealthReason> {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
@@ -176,7 +183,7 @@ mod tests {
         let result = network_probe(
             &Probe::Http {
                 path: "/ready".into(),
-                expected_status: 200,
+                expected_status,
             },
             &snapshot,
             Instant::now() + Duration::from_secs(1),
@@ -185,6 +192,82 @@ mod tests {
         .await;
         server.await.unwrap();
         result
+    }
+
+    async fn answer(expected_status: u16, status: &str) -> Result<(), HealthReason> {
+        response_result_expecting(
+            expected_status,
+            vec![format!("HTTP/1.1 {status} Test\r\nContent-Length: 0\r\n\r\n").into_bytes()],
+        )
+        .await
+    }
+
+    /// 200 is the default and what the console stored unasked, so it means
+    /// "not chosen": a server that answers, even with a 4xx, is up.
+    #[tokio::test]
+    async fn any_answer_below_500_is_healthy_when_no_status_was_chosen() {
+        for status in [
+            "200", "204", "301", "302", "401", "403", "404", "429", "499",
+        ] {
+            assert_eq!(answer(200, status).await, Ok(()), "{status}");
+        }
+        for status in [
+            "500", "502", "503", "504", "599", "600", "999", "000", "099",
+        ] {
+            assert_eq!(
+                answer(200, status).await,
+                Err(HealthReason::HttpStatusMismatch),
+                "{status}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_explicitly_chosen_status_stays_exact() {
+        assert_eq!(answer(204, "204").await, Ok(()));
+        for status in ["200", "201", "301", "404", "500"] {
+            assert_eq!(
+                answer(204, status).await,
+                Err(HealthReason::HttpStatusMismatch),
+                "{status}"
+            );
+        }
+    }
+
+    /// A stored status no node accepts cannot be required, so it does not count
+    /// as a choice, and a server error is never healthy.
+    #[tokio::test]
+    async fn a_chosen_status_outside_2xx_follows_the_general_rule() {
+        for expected in [100, 301, 401, 404, 500, 503, 600] {
+            assert_eq!(answer(expected, "200").await, Ok(()), "{expected}");
+            assert_eq!(answer(expected, "404").await, Ok(()), "{expected}");
+            assert_eq!(
+                answer(expected, "503").await,
+                Err(HealthReason::HttpStatusMismatch),
+                "{expected}"
+            );
+        }
+    }
+
+    /// Either side can be updated first: an assignment sent by an older
+    /// control plane is judged by the same rule, and the report it gets back
+    /// is the one it already understands.
+    #[tokio::test]
+    async fn the_assignment_and_report_formats_older_versions_use_are_unchanged() {
+        let sent = r#"{"type":"http","path":"/ready","expected_status":200}"#;
+        let probe: Probe = serde_json::from_str(sent).unwrap();
+        assert_eq!(serde_json::to_string(&probe).unwrap(), sent);
+        let Probe::Http {
+            expected_status, ..
+        } = probe
+        else {
+            panic!("not an HTTP probe");
+        };
+        assert_eq!(answer(expected_status, "404").await, Ok(()));
+        assert_eq!(
+            serde_json::to_string(&HealthReason::HttpStatusMismatch).unwrap(),
+            r#""http_status_mismatch""#
+        );
     }
 
     #[tokio::test]
