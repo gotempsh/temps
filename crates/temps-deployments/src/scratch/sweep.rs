@@ -5,32 +5,64 @@
 //! restarted process left behind, and those that versions before this layout
 //! left in `/tmp` (RAM on hosts with systemd's `tmp.mount`).
 //!
-//! Other Temps processes and installs may share these directories, and a
-//! Compose stack may still bind-mount a checkout its deployment ran from, so a
-//! directory is removed only when all of this holds:
+//! Deleted data cannot be brought back, and a Compose service with a relative
+//! volume keeps its data in the checkout its stack was started from. So a
+//! directory is removed on evidence that it holds nothing else than what
+//! Temps put there, not for lack of evidence that something uses it. In doubt
+//! it is kept, and an operator is told once, with its size and the reason.
+//!
+//! All of this must hold for any directory:
 //!
 //! - it is a real directory (never a link) with exactly the name Temps gives
 //!   one, owned by the user Temps runs as, in a root other users cannot
-//!   rename entries of, and does not reach into another filesystem;
-//! - no container, running or stopped, mounts anything inside it;
-//! - either its lock exists and nobody holds it, or (directories from older
-//!   versions have no lock) nothing in it has changed for
-//!   [`UNLOCKED_MIN_AGE`] and everything in it is owned by the user Temps runs
-//!   as: those versions kept the data of Compose services there, and what a
-//!   service wrote may be the only copy.
+//!   rename entries of;
+//! - no container of the local Docker daemon, running or stopped, mounts
+//!   anything inside it, and no process has it mounted, open or as its
+//!   working directory; nothing is mounted below it;
+//! - every entry in it can be read and is on its filesystem.
 //!
-//! Whatever cannot be established counts against removal.
+//! A directory of this layout must also have a lock nobody holds. Unless its
+//! deployment is known not to have run Compose, it must also pass the checks
+//! of its contents below.
+//!
+//! One from an older version, which has no lock, must also pass all of these:
+//!
+//! - the operator had [`LEGACY_GRACE`] since this version first ran here;
+//! - this installation's records tie it to one deployment that has ended
+//!   ([`records`]). If that ran Compose, its environment must serve another;
+//! - no file in it changed after the deployment got its source (Compose) or
+//!   ended (anything else), save those Temps writes for Compose;
+//! - it holds no database file, socket, device, hard link, file of another
+//!   user or unknown entry ([`inspect`]);
+//! - nothing in it changed for [`UNLOCKED_MIN_AGE`], nor since this process
+//!   saw it at least [`MIN_OBSERVATION`] ago by a clock that cannot be set.
+//!
+//! Directories are not moved aside first. A rename within `/tmp` frees no
+//! memory and breaks the path a stopped container would mount again, and a
+//! copy to disk can fill it. Links are never followed: the standard library
+//! removes trees relative to open directories.
+
+mod host_use;
+mod inspect;
+mod notice;
+mod records;
+
+pub use records::{DatabaseRecords, DeploymentRecord, DeploymentRecords, JobEvidence};
 
 use super::{
     keep_deployment_temp_files, lock_existing, remove_tree, DeploymentScratchRoot, DirName,
     LockState,
 };
 use async_trait::async_trait;
-use std::collections::HashSet;
+use host_use::HostUse;
+use inspect::{inspect, Contents, Expectation, Fingerprint};
+use notice::KeptDirectory;
+use records::{Accounted, Unaccounted};
+use std::collections::HashMap;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 use temps_core::DockerHandle;
 use thiserror::Error;
 
@@ -51,6 +83,23 @@ const LOCKED_MIN_AGE: Duration = Duration::from_secs(10 * 60);
 /// How long a directory without a lock must have been left untouched.
 const UNLOCKED_MIN_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
+/// How long an operator has, after the first start of a version that removes
+/// them, to look at directories from older versions.
+const LEGACY_GRACE: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// How long this process must have seen a directory without a lock unchanged.
+/// Wall clocks jump (no battery, first NTP answer); this one does not.
+const MIN_OBSERVATION: Duration = Duration::from_secs(30 * 60);
+
+/// A directory kept for what it holds is not read again until then.
+const RECHECK_KEPT: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Between two removals, so that a large backlog does not starve the disk.
+const REMOVE_PAUSE: Duration = Duration::from_millis(250);
+
+/// Bounds the memory of a sweep. Hosts have tens of these directories.
+const MAX_CANDIDATES: usize = 20_000;
+
 const CONTAINER_LIST_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Error)]
@@ -60,6 +109,18 @@ pub enum SweepError {
 
     #[error("Listing container mounts before removing abandoned deployment scratch directories took longer than {seconds}s")]
     ListContainersTimedOut { seconds: u64 },
+
+    #[error("Failed to read deployment records before removing abandoned deployment scratch directories: {0}")]
+    Records(#[from] sea_orm::DbErr),
+
+    #[error("Failed to prepare deployment scratch space for its sweep: {0}")]
+    Scratch(#[from] super::ScratchError),
+
+    #[error("Failed to keep the state of the deployment scratch sweep in '{path}': {source}")]
+    State {
+        path: String,
+        source: std::io::Error,
+    },
 
     #[error("The sweep of abandoned deployment scratch directories did not finish: {0}")]
     TaskFailed(#[from] tokio::task::JoinError),
@@ -129,13 +190,11 @@ enum RootKind {
 }
 
 impl RootKind {
-    /// When the directory was created, if its name says so; `None` when the
-    /// name is not one Temps gives.
-    fn parse(self, name: &str) -> Option<Option<u64>> {
+    /// What the name says about the directory; `None` when the name is not
+    /// one Temps gives.
+    fn parse(self, name: &str) -> Option<Option<DirName>> {
         match self {
-            Self::Scratch | Self::LegacyCheckouts => {
-                DirName::parse(name).map(|parsed| Some(parsed.created_at_unix))
-            }
+            Self::Scratch | Self::LegacyCheckouts => DirName::parse(name).map(Some),
             Self::LegacySources => {
                 let rest = name.strip_prefix(LEGACY_SOURCE_PREFIX)?;
                 let split = rest.len().checked_sub(36)?;
@@ -168,15 +227,58 @@ pub enum KeptReason {
     InUse,
     /// A container mounts something inside it.
     Mounted,
+    /// A process uses it.
+    Used(String),
     /// Too recent to be sure nothing uses it.
     Recent,
+    /// Its deployment still runs, or still serves.
+    Waiting(String),
+    /// From an older version, and the operator still has time to look.
+    Grace,
     /// Not a directory of this user's, or it holds files of another user or
     /// reaches into another filesystem.
-    NotOurs,
-    /// Whether it is in use cannot be established.
+    NotOurs(String),
+    /// It may hold data that is nowhere else.
+    MayHoldData(String),
+    /// Whether it is in use, or what it holds, cannot be established.
     Unproven(String),
     /// Removing it failed; it is retried at the next sweep.
     RemoveFailed(String),
+}
+
+impl KeptReason {
+    /// Whether it stays until an operator does something, rather than until
+    /// time passes or something ends.
+    fn needs_operator(&self) -> bool {
+        match self {
+            Self::NotOurs(_) | Self::MayHoldData(_) | Self::Unproven(_) | Self::RemoveFailed(_) => {
+                true
+            }
+            Self::InUse
+            | Self::Mounted
+            | Self::Used(_)
+            | Self::Recent
+            | Self::Waiting(_)
+            | Self::Grace => false,
+        }
+    }
+}
+
+impl std::fmt::Display for KeptReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InUse => f.write_str("a deployment uses it"),
+            Self::Mounted => f.write_str("a container, running or stopped, mounts it"),
+            Self::Used(why) => write!(f, "in use: {why}"),
+            Self::Recent => f.write_str("changed recently"),
+            Self::Waiting(why) => write!(f, "still needed: {why}"),
+            Self::Grace => f.write_str("waiting before it is removed"),
+            Self::NotOurs(why) => write!(f, "not only Temps' own: {why}"),
+            Self::MayHoldData(why) => write!(f, "may hold data: {why}"),
+            Self::Unproven(why) => write!(f, "not proven disposable: {why}"),
+            Self::RemoveFailed(why) => write!(f, "could not be removed: {why}"),
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -185,20 +287,50 @@ pub struct SweepReport {
     pub kept: Vec<(PathBuf, KeptReason)>,
 }
 
+/// What this process remembers of a directory between sweeps.
+#[derive(Debug)]
+struct Seen {
+    fingerprint: Option<Fingerprint>,
+    /// Since when the fingerprint has been the same.
+    since: Instant,
+    /// Kept for what it holds: not read again before this.
+    kept_until: Option<(Instant, KeptReason)>,
+    legacy: bool,
+    /// The reason an operator was last told.
+    told: Option<String>,
+}
+
+/// Minimum ages, replaced in tests.
+#[derive(Debug, Clone, Copy)]
+struct Ages {
+    locked: Duration,
+    unlocked: Duration,
+    grace: Duration,
+    observation: Duration,
+    recheck: Duration,
+}
+
 /// Removes abandoned scratch directories. See the [module docs](self).
 pub struct ScratchSweeper {
     roots: Vec<SweepRoot>,
     mounts: Arc<dyn ContainerMounts>,
-    locked_min_age: Duration,
-    unlocked_min_age: Duration,
+    records: Arc<dyn DeploymentRecords>,
+    ages: Ages,
+    /// Who must own a directory.
+    directory_owner: u32,
     /// Who must own everything in a directory without a lock.
     file_owner: u32,
-    /// Directories already reported as not removable.
-    reported: HashSet<PathBuf>,
+    proc_root: PathBuf,
+    /// Only directories that still exist, so as many as candidates.
+    seen: HashMap<PathBuf, Seen>,
 }
 
 impl ScratchSweeper {
-    pub fn new(root: &DeploymentScratchRoot, mounts: Arc<dyn ContainerMounts>) -> Self {
+    pub fn new(
+        root: &DeploymentScratchRoot,
+        mounts: Arc<dyn ContainerMounts>,
+        records: Arc<dyn DeploymentRecords>,
+    ) -> Self {
         Self {
             roots: vec![
                 SweepRoot {
@@ -215,10 +347,18 @@ impl ScratchSweeper {
                 },
             ],
             mounts,
-            locked_min_age: LOCKED_MIN_AGE,
-            unlocked_min_age: UNLOCKED_MIN_AGE,
+            records,
+            ages: Ages {
+                locked: LOCKED_MIN_AGE,
+                unlocked: UNLOCKED_MIN_AGE,
+                grace: LEGACY_GRACE,
+                observation: MIN_OBSERVATION,
+                recheck: RECHECK_KEPT,
+            },
+            directory_owner: effective_uid(),
             file_owner: effective_uid(),
-            reported: HashSet::new(),
+            proc_root: PathBuf::from("/proc"),
+            seen: HashMap::new(),
         }
     }
 
@@ -230,7 +370,14 @@ impl ScratchSweeper {
             loop {
                 interval.tick().await;
                 match self.sweep().await {
-                    Ok(report) => self.report(&report),
+                    Ok(report) => {
+                        if let Err(error) = self.report(&report).await {
+                            tracing::warn!(
+                                error = %error,
+                                "Failed to record which deployment scratch directories are kept"
+                            );
+                        }
+                    }
                     Err(error) => tracing::warn!(
                         error = %error,
                         "Skipped the sweep of abandoned deployment scratch directories"
@@ -240,49 +387,176 @@ impl ScratchSweeper {
         })
     }
 
+    fn scratch_root(&self) -> PathBuf {
+        self.roots
+            .first()
+            .map(|root| root.path.clone())
+            .unwrap_or_default()
+    }
+
     /// Remove what is provably abandoned.
-    pub async fn sweep(&self) -> Result<SweepReport, SweepError> {
+    pub async fn sweep(&mut self) -> Result<SweepReport, SweepError> {
         if keep_deployment_temp_files() {
             return Ok(SweepReport::default());
         }
         let roots = self.roots.clone();
         let candidates = tokio::task::spawn_blocking(move || candidates(&roots)).await?;
+        self.seen
+            .retain(|path, _| candidates.iter().any(|candidate| candidate.path == *path));
         if candidates.is_empty() {
             return Ok(SweepReport::default());
         }
-        let mounts = self.mounts.inventory().await?;
-        let policy = Policy {
-            mounts,
-            locked_min_age: self.locked_min_age,
-            unlocked_min_age: self.unlocked_min_age,
-            file_owner: self.file_owner,
+
+        let grace = if candidates.iter().any(Candidate::is_legacy) {
+            let root = self.scratch_root();
+            let since = tokio::task::spawn_blocking(move || notice::cleanup_since(&root)).await??;
+            !is_older_than(since, self.ages.grace)
+        } else {
+            false
         };
-        // One blocking task, one directory at a time: this must not compete
-        // with deployments for disk or blocking threads.
-        Ok(tokio::task::spawn_blocking(move || {
-            let mut report = SweepReport::default();
-            for candidate in candidates {
-                match policy.remove_if_abandoned(&candidate) {
-                    Ok(bytes) => {
-                        tracing::info!(
-                            path = %candidate.path.display(),
-                            bytes,
-                            "Removed an abandoned deployment scratch directory"
-                        );
-                        report.removed.push(RemovedScratch {
-                            path: candidate.path,
-                            bytes,
-                        });
-                    }
-                    Err(reason) => report.kept.push((candidate.path, reason)),
+        let mut records = self.records_of(&candidates).await?;
+        let paths = candidates
+            .iter()
+            .map(|candidate| candidate.path.clone())
+            .collect::<Vec<_>>();
+        let proc_root = self.proc_root.clone();
+        let host_use =
+            Arc::new(tokio::task::spawn_blocking(move || HostUse::scan(&proc_root, &paths)).await?);
+
+        // One directory at a time: this must not compete with deployments for
+        // disk or blocking threads.
+        let mut report = SweepReport::default();
+        for candidate in candidates {
+            if let Some((until, reason)) = self
+                .seen
+                .get(&candidate.path)
+                .and_then(|seen| seen.kept_until.as_ref())
+            {
+                if Instant::now() < *until {
+                    report.kept.push((candidate.path, reason.clone()));
+                    continue;
                 }
             }
-            report
-        })
-        .await?)
+            // Asked again for each one: removing the one before may have
+            // taken minutes, in which a container can start.
+            let inventory = self.mounts.inventory().await?;
+            let policy = Policy {
+                mounts: inventory,
+                host_use: host_use.clone(),
+                record: records.remove(&candidate.path),
+                ages: self.ages,
+                grace,
+                directory_owner: self.directory_owner,
+                file_owner: self.file_owner,
+                seen: self
+                    .seen
+                    .get(&candidate.path)
+                    .and_then(|seen| Some((seen.fingerprint?, seen.since.elapsed()))),
+            };
+            let (candidate, outcome) = tokio::task::spawn_blocking(move || {
+                let outcome = policy.remove_if_abandoned(&candidate);
+                (candidate, outcome)
+            })
+            .await?;
+            match outcome.result {
+                Ok(()) => {
+                    let bytes = outcome.fingerprint.map_or(0, |print| print.bytes);
+                    tracing::info!(
+                        path = %candidate.path.display(),
+                        bytes,
+                        "Removed an abandoned deployment scratch directory"
+                    );
+                    self.seen.remove(&candidate.path);
+                    report.removed.push(RemovedScratch {
+                        path: candidate.path,
+                        bytes,
+                    });
+                    tokio::time::sleep(REMOVE_PAUSE).await;
+                }
+                Err(reason) => {
+                    self.remember(&candidate, outcome.fingerprint, &reason);
+                    report.kept.push((candidate.path, reason));
+                }
+            }
+        }
+        Ok(report)
     }
 
-    fn report(&mut self, report: &SweepReport) {
+    async fn records_of(
+        &self,
+        candidates: &[Candidate],
+    ) -> Result<HashMap<PathBuf, DeploymentRecord>, SweepError> {
+        let mut sources = Vec::new();
+        for candidate in candidates {
+            if candidate.kind == RootKind::LegacySources {
+                sources.push(candidate.path.clone());
+                // As it was recorded, if the temp directory is a link.
+                sources.push(candidate.unresolved.clone());
+            }
+        }
+        let uploaded = if sources.is_empty() {
+            HashMap::new()
+        } else {
+            self.records.by_uploaded_source(&sources).await?
+        };
+        let ids: HashMap<&Path, i32> = candidates
+            .iter()
+            .filter_map(|candidate| {
+                let id = candidate.deployment_id.or_else(|| {
+                    uploaded
+                        .get(&candidate.path)
+                        .or_else(|| uploaded.get(&candidate.unresolved))
+                        .copied()
+                })?;
+                Some((candidate.path.as_path(), id))
+            })
+            .collect();
+        let wanted: Vec<i32> = ids.values().copied().collect();
+        let records: HashMap<i32, DeploymentRecord> = self
+            .records
+            .by_id(&wanted)
+            .await?
+            .into_iter()
+            .map(|record| (record.deployment_id, record))
+            .collect();
+        Ok(ids
+            .into_iter()
+            .filter_map(|(path, id)| Some((path.to_path_buf(), records.get(&id)?.clone())))
+            .collect())
+    }
+
+    fn remember(
+        &mut self,
+        candidate: &Candidate,
+        fingerprint: Option<Fingerprint>,
+        reason: &KeptReason,
+    ) {
+        let seen = self
+            .seen
+            .entry(candidate.path.clone())
+            .or_insert_with(|| Seen {
+                legacy: candidate.is_legacy(),
+                fingerprint: None,
+                since: Instant::now(),
+                kept_until: None,
+                told: None,
+            });
+        if seen.fingerprint != fingerprint {
+            seen.fingerprint = fingerprint;
+            seen.since = Instant::now();
+        }
+        let settled = matches!(
+            reason,
+            KeptReason::NotOurs(_) | KeptReason::MayHoldData(_) | KeptReason::Unproven(_)
+        );
+        seen.kept_until = settled.then(|| (Instant::now() + self.ages.recheck, reason.clone()));
+    }
+
+    /// Log each kept directory once, and keep the list an operator reads.
+    async fn report(&mut self, report: &SweepReport) -> Result<(), SweepError> {
+        if keep_deployment_temp_files() {
+            return Ok(());
+        }
         if !report.removed.is_empty() {
             let bytes: u64 = report.removed.iter().map(|removed| removed.bytes).sum();
             tracing::info!(
@@ -292,43 +566,76 @@ impl ScratchSweeper {
                 "Removed abandoned deployment scratch directories"
             );
         }
+        let mut kept = Vec::new();
         for (path, reason) in &report.kept {
-            match reason {
-                KeptReason::RemoveFailed(error) => {
-                    if self.reported.insert(path.clone()) {
-                        tracing::warn!(
-                            path = %path.display(),
-                            error = %error,
-                            "Could not remove an abandoned deployment scratch directory; remove it \
-                             by hand (a container may have left files owned by another user in it)"
-                        );
-                    }
-                }
-                KeptReason::InUse
-                | KeptReason::Mounted
-                | KeptReason::Recent
-                | KeptReason::NotOurs
-                | KeptReason::Unproven(_) => tracing::debug!(
+            let Some(seen) = self.seen.get_mut(path) else {
+                continue;
+            };
+            let bytes = seen.fingerprint.map(|print| print.bytes);
+            let text = reason.to_string();
+            let telling = reason.needs_operator() || *reason == KeptReason::Grace;
+            if !telling {
+                tracing::debug!(
                     path = %path.display(),
-                    reason = ?reason,
+                    reason = %text,
                     "Left a deployment scratch directory alone"
-                ),
+                );
+            } else if seen.told.as_ref() != Some(&text) {
+                seen.told = Some(text.clone());
+                if *reason == KeptReason::Grace {
+                    tracing::warn!(
+                        path = %path.display(),
+                        bytes,
+                        grace_hours = self.ages.grace.as_secs() / 3600,
+                        "This directory from an older version of Temps will be checked again and \
+                         removed once the grace period after the upgrade is over; copy anything \
+                         you need out of it before"
+                    );
+                } else {
+                    tracing::warn!(
+                        path = %path.display(),
+                        bytes,
+                        reason = %text,
+                        "Keeping an abandoned deployment scratch directory; check it for data, \
+                         then remove it by hand (see kept-directories.json in the deployment \
+                         scratch directory)"
+                    );
+                }
             }
+            // A current directory that is in use, or will be looked at again
+            // within the hour, is nothing to tell.
+            if !seen.legacy && !reason.needs_operator() {
+                continue;
+            }
+            kept.push(KeptDirectory {
+                path: path.clone(),
+                bytes,
+                reason: text,
+            });
         }
-        let still_failing = report.kept.iter().map(|(path, _)| path);
-        self.reported = still_failing
-            .filter(|path| self.reported.contains(*path))
-            .cloned()
-            .collect();
+        let root = self.scratch_root();
+        tokio::task::spawn_blocking(move || notice::write_report(&root, &kept)).await?
     }
 }
 
 #[derive(Debug)]
 struct Candidate {
     path: PathBuf,
+    /// As spelled by the root, which may be a link.
+    unresolved: PathBuf,
     kind: RootKind,
+    deployment_id: Option<i32>,
     created_at_unix: Option<u64>,
     device: u64,
+}
+
+impl Candidate {
+    fn is_legacy(&self) -> bool {
+        match self.kind {
+            RootKind::Scratch => false,
+            RootKind::LegacyCheckouts | RootKind::LegacySources => true,
+        }
+    }
 }
 
 /// Directories with one of Temps' names, in roots that are safe to delete in.
@@ -360,13 +667,18 @@ fn candidates(roots: &[SweepRoot]) -> Vec<Candidate> {
         };
         for entry in entries.flatten() {
             let name = entry.file_name();
-            let Some(created_at_unix) = name.to_str().and_then(|name| root.kind.parse(name)) else {
+            let Some(parsed) = name.to_str().and_then(|name| root.kind.parse(name)) else {
                 continue;
             };
+            if found.len() >= MAX_CANDIDATES {
+                return found;
+            }
             found.push(Candidate {
                 path: entry.path(),
+                unresolved: root.path.join(&name),
                 kind: root.kind,
-                created_at_unix,
+                deployment_id: parsed.map(|parsed| parsed.deployment_id),
+                created_at_unix: parsed.map(|parsed| parsed.created_at_unix),
                 device: metadata.dev(),
             });
         }
@@ -388,70 +700,182 @@ fn effective_uid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
+/// What was decided about a directory, and what was found in it if it was
+/// read.
+struct Outcome {
+    result: Result<(), KeptReason>,
+    fingerprint: Option<Fingerprint>,
+}
+
 struct Policy {
     mounts: MountInventory,
-    locked_min_age: Duration,
-    unlocked_min_age: Duration,
+    host_use: Arc<HostUse>,
+    record: Option<DeploymentRecord>,
+    ages: Ages,
+    grace: bool,
+    directory_owner: u32,
     file_owner: u32,
+    /// What an earlier sweep found, and how long ago it first did.
+    seen: Option<(Fingerprint, Duration)>,
 }
 
 impl Policy {
-    /// Remove the candidate and return the bytes it occupied, or say why not.
-    fn remove_if_abandoned(&self, candidate: &Candidate) -> Result<u64, KeptReason> {
+    fn remove_if_abandoned(&self, candidate: &Candidate) -> Outcome {
+        let mut fingerprint = None;
+        let result = self.check_and_remove(candidate, &mut fingerprint);
+        // Its size is what makes a kept directory worth looking at.
+        if let (Err(reason), None) = (&result, &fingerprint) {
+            if reason.needs_operator() || *reason == KeptReason::Grace {
+                fingerprint = inspect(
+                    &candidate.path,
+                    &Expectation {
+                        device: candidate.device,
+                        owner: self.file_owner,
+                        deadline: None,
+                        generated: &[],
+                        top_level: None,
+                    },
+                )
+                .ok()
+                .map(|contents| contents.fingerprint);
+            }
+        }
+        Outcome {
+            result,
+            fingerprint,
+        }
+    }
+
+    fn check_and_remove(
+        &self,
+        candidate: &Candidate,
+        fingerprint: &mut Option<Fingerprint>,
+    ) -> Result<(), KeptReason> {
         let path = &candidate.path;
         let metadata = std::fs::symlink_metadata(path)
             .map_err(|error| KeptReason::Unproven(error.to_string()))?;
-        if !metadata.is_dir()
-            || metadata.uid() != effective_uid()
-            || metadata.dev() != candidate.device
-        {
-            return Err(KeptReason::NotOurs);
+        if !metadata.is_dir() {
+            return Err(KeptReason::NotOurs("it is not a directory".to_string()));
+        }
+        if metadata.uid() != self.directory_owner || metadata.dev() != candidate.device {
+            return Err(KeptReason::NotOurs(
+                "it belongs to another user or is another filesystem".to_string(),
+            ));
         }
         if self.is_mounted(path) {
             return Err(KeptReason::Mounted);
         }
         // Held until the directory is gone.
-        let lock = match candidate.kind {
-            RootKind::Scratch => lock_existing(path),
-            RootKind::LegacyCheckouts | RootKind::LegacySources => LockState::Missing,
+        let lock = if candidate.is_legacy() {
+            LockState::Missing
+        } else {
+            lock_existing(path)
         };
-        let min_age = match &lock {
-            LockState::Acquired(_) => self.locked_min_age,
+        let released = match &lock {
+            LockState::Acquired(_) => true,
             LockState::Held => return Err(KeptReason::InUse),
             LockState::Unknown(error) => return Err(KeptReason::Unproven(error.to_string())),
-            LockState::Missing => self.unlocked_min_age,
+            LockState::Missing => false,
         };
-        if candidate
-            .created_at_unix
-            .is_some_and(|created| !is_older_than(unix_time(created), min_age))
-        {
+        if let Some(why) = self.host_use.used_by(path) {
+            return Err(KeptReason::Used(why.to_string()));
+        }
+        let min_age = if released {
+            self.ages.locked
+        } else {
+            self.ages.unlocked
+        };
+        let created_at = candidate.created_at_unix.map(unix_time);
+        if created_at.is_some_and(|created| !is_older_than(created, min_age)) {
             return Err(KeptReason::Recent);
         }
-        let usage = usage(path, candidate.device, self.file_owner).map_err(|reason| {
-            match (reason, &lock) {
-                // Abandoned for sure, so an operator has to hear about it.
-                (KeptReason::Unproven(error), LockState::Acquired(_)) => {
-                    KeptReason::RemoveFailed(error)
-                }
-                (reason, _) => reason,
-            }
-        })?;
-        if matches!(lock, LockState::Missing) {
+        if !released {
             if matches!(self.mounts, MountInventory::NoDaemon) {
                 return Err(KeptReason::Unproven(
                     "this process has no Docker daemon to ask whether a container mounts it"
                         .to_string(),
                 ));
             }
-            if usage.has_other_owners {
-                return Err(KeptReason::NotOurs);
+            if let Some(why) = self.host_use.unknown_for(path) {
+                return Err(KeptReason::Unproven(why.to_string()));
             }
-            if !is_older_than(usage.last_change, min_age) {
+        }
+        let accounted = self.account_for(candidate, created_at, released)?;
+        let contents = inspect(
+            path,
+            &Expectation {
+                device: candidate.device,
+                owner: self.file_owner,
+                deadline: accounted.as_ref().map(|accounted| accounted.until),
+                generated: accounted
+                    .as_ref()
+                    .map_or(&[][..], |accounted| accounted.generated.as_slice()),
+                top_level: (candidate.kind == RootKind::LegacyCheckouts)
+                    .then_some(&["repository", "source.tar.gz"][..]),
+            },
+        )
+        .map_err(|reason| match reason {
+            // Abandoned for sure, only not removable.
+            KeptReason::Unproven(error) if released => KeptReason::RemoveFailed(error),
+            other => other,
+        })?;
+        *fingerprint = Some(contents.fingerprint);
+        if !released && !is_older_than(contents.fingerprint.last_change, min_age) {
+            return Err(KeptReason::Recent);
+        }
+        if !released || self.needs_content_proof() {
+            holds_nothing_else(&contents)?;
+        }
+        if !released {
+            // Evidence first, so that what stays is reported right away.
+            if self.grace {
+                return Err(KeptReason::Grace);
+            }
+            let unchanged = self.seen.is_some_and(|(seen, since)| {
+                seen == contents.fingerprint && since >= self.ages.observation
+            });
+            if !unchanged {
                 return Err(KeptReason::Recent);
             }
         }
-        remove_tree(path).map_err(|error| KeptReason::RemoveFailed(error.to_string()))?;
-        Ok(usage.bytes)
+        remove_tree(path).map_err(|error| KeptReason::RemoveFailed(error.to_string()))
+    }
+
+    /// What may be in the directory by the records of its deployment. Nothing
+    /// for a directory with a released lock whose contents need no proof.
+    fn account_for(
+        &self,
+        candidate: &Candidate,
+        created_at: Option<SystemTime>,
+        released: bool,
+    ) -> Result<Option<Accounted>, KeptReason> {
+        let Some(record) = &self.record else {
+            // The project was deleted. The lock says whose it was, so only
+            // its contents can speak for it.
+            return if released {
+                Ok(None)
+            } else {
+                Err(KeptReason::Unproven(
+                    "no deployment of this installation is known to have used it".to_string(),
+                ))
+            };
+        };
+        if released && !record.may_have_mounted() {
+            return Ok(None);
+        }
+        record
+            .account_for(&candidate.path, created_at)
+            .map(Some)
+            .map_err(|why| match why {
+                Unaccounted::Yet(why) => KeptReason::Waiting(why),
+                Unaccounted::Ever(why) => KeptReason::Unproven(why),
+            })
+    }
+
+    fn needs_content_proof(&self) -> bool {
+        self.record
+            .as_ref()
+            .is_none_or(DeploymentRecord::may_have_mounted)
     }
 
     fn is_mounted(&self, path: &Path) -> bool {
@@ -489,45 +913,31 @@ fn is_older_than(time: SystemTime, age: Duration) -> bool {
         .is_ok_and(|elapsed| elapsed >= age)
 }
 
-struct Usage {
-    bytes: u64,
-    last_change: SystemTime,
-    has_other_owners: bool,
-}
-
-/// Space the tree occupies, when anything in it last changed and whether
-/// anything in it is not owned by `uid`, without following links. Anything unreadable, or on another filesystem (a mount
-/// the removal would descend into), keeps the directory.
-fn usage(root: &Path, device: u64, uid: u32) -> Result<Usage, KeptReason> {
-    let unreadable = |path: &Path, error: std::io::Error| {
-        KeptReason::Unproven(format!("cannot read '{}': {error}", path.display()))
-    };
-    let mut bytes = 0_u64;
-    let mut last_change = SystemTime::UNIX_EPOCH;
-    let mut has_other_owners = false;
-    let mut pending = vec![root.to_path_buf()];
-    while let Some(path) = pending.pop() {
-        let metadata = std::fs::symlink_metadata(&path).map_err(|e| unreadable(&path, e))?;
-        if metadata.dev() != device {
-            return Err(KeptReason::NotOurs);
-        }
-        has_other_owners |= metadata.uid() != uid;
-        bytes = bytes.saturating_add(metadata.blocks().saturating_mul(512));
-        // The inode change time: unpacking an archive sets old mtimes.
-        for seconds in [metadata.ctime(), metadata.mtime()] {
-            last_change = last_change.max(unix_time(u64::try_from(seconds).unwrap_or(0)));
-        }
-        if metadata.is_dir() {
-            for entry in std::fs::read_dir(&path).map_err(|e| unreadable(&path, e))? {
-                pending.push(entry.map_err(|e| unreadable(&path, e))?.path());
-            }
+/// Whether the contents are nothing but what Temps put there.
+fn holds_nothing_else(contents: &Contents) -> Result<(), KeptReason> {
+    if let Some(path) = &contents.other_owner {
+        return Err(KeptReason::NotOurs(format!(
+            "'{}' belongs to another user",
+            path.display()
+        )));
+    }
+    for (found, what) in [
+        (&contents.data, "looks like a database's"),
+        (
+            &contents.changed,
+            "was written after Temps was done with it",
+        ),
+        (&contents.unusual, "is a socket, device, pipe or hard link"),
+        (&contents.unexpected, "is not something Temps creates"),
+    ] {
+        if let Some(path) = found {
+            return Err(KeptReason::MayHoldData(format!(
+                "'{}' {what}",
+                path.display()
+            )));
         }
     }
-    Ok(Usage {
-        bytes,
-        last_change,
-        has_other_owners,
-    })
+    Ok(())
 }
 
 #[cfg(test)]

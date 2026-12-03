@@ -632,6 +632,7 @@ impl TempsPlugin for DeploymentsPlugin {
                 Arc::new(crate::scratch::sweep::DockerContainerMounts::new(
                     docker_handle.clone(),
                 )),
+                Arc::new(crate::scratch::sweep::DatabaseRecords::new(db.clone())),
             )
             .spawn();
             // The cleanup scheduler prunes images, containers and build cache

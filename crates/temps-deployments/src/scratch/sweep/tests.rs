@@ -3,6 +3,7 @@
 
 use super::super::LOCK_FILE_NAME;
 use super::*;
+use chrono::{DateTime, Utc};
 use std::os::unix::fs::PermissionsExt;
 
 struct Mounts(Option<MountInventory>);
@@ -18,6 +19,82 @@ impl ContainerMounts for Mounts {
 
 fn mounting(sources: &[PathBuf]) -> Option<MountInventory> {
     Some(MountInventory::Known(sources.to_vec()))
+}
+
+/// What the database says; an error when it cannot be read.
+struct Records(Option<Vec<DeploymentRecord>>);
+
+#[async_trait]
+impl DeploymentRecords for Records {
+    async fn by_id(&self, ids: &[i32]) -> Result<Vec<DeploymentRecord>, SweepError> {
+        let Some(records) = &self.0 else {
+            return Err(sea_orm::DbErr::Custom("database is down".to_string()).into());
+        };
+        Ok(records
+            .iter()
+            .filter(|record| ids.contains(&record.deployment_id))
+            .cloned()
+            .collect())
+    }
+
+    async fn by_uploaded_source(
+        &self,
+        paths: &[PathBuf],
+    ) -> Result<HashMap<PathBuf, i32>, SweepError> {
+        Ok(self
+            .0
+            .iter()
+            .flatten()
+            .flat_map(|record| {
+                record
+                    .jobs
+                    .iter()
+                    .filter(|job| job.job_type == "PrepareSourceBundleJob")
+                    .filter_map(|job| Some((job.source_dir.clone()?, record.deployment_id)))
+            })
+            .filter(|(path, _)| paths.contains(path))
+            .collect())
+    }
+}
+
+fn job(job_type: &str) -> JobEvidence {
+    JobEvidence {
+        job_type: job_type.to_string(),
+        succeeded: true,
+        started_at: Some(DateTime::UNIX_EPOCH),
+        finished_at: Some(Utc::now() + chrono::Duration::hours(1)),
+        source_dir: None,
+        compose_path: None,
+        directory: None,
+    }
+}
+
+/// An ended deployment that fetched its source to `directory/repository` and
+/// then ran `job_types`. By default every change so far is accounted for.
+fn deployed(id: i32, directory: &Path, job_types: &[&str]) -> DeploymentRecord {
+    let mut download = job("DownloadRepoJob");
+    download.source_dir = Some(directory.join("repository"));
+    DeploymentRecord {
+        deployment_id: id,
+        created_at: DateTime::UNIX_EPOCH,
+        finished_at: Some(Utc::now() + chrono::Duration::hours(1)),
+        ended: true,
+        current: false,
+        jobs: std::iter::once(download)
+            .chain(job_types.iter().map(|name| job(name)))
+            .collect(),
+    }
+}
+
+fn built(id: i32, directory: &Path) -> DeploymentRecord {
+    deployed(id, directory, &["BuildImageJob", "DeployImageJob"])
+}
+
+/// A Compose deployment whose source was complete `ago`.
+fn composed(id: i32, directory: &Path, ago: chrono::Duration) -> DeploymentRecord {
+    let mut record = deployed(id, directory, &["DeployComposeJob"]);
+    record.jobs[0].finished_at = Some(Utc::now() - ago);
+    record
 }
 
 /// A data directory, a stand-in for `/tmp/temps-deployments` and one for the
@@ -53,13 +130,64 @@ impl Host {
         self.tmp.path().canonicalize().unwrap()
     }
 
+    /// Deployment 12 is known to have built from its usual directory, and
+    /// deployment 1 from any.
     fn sweeper(&self, mounts: Option<MountInventory>) -> ScratchSweeper {
-        let mut sweeper = ScratchSweeper::new(&self.scratch(), Arc::new(Mounts(mounts)));
+        let records = vec![
+            built(12, &self.legacy().join(OLD_NAME)),
+            deployed(1, Path::new("/elsewhere"), &["BuildImageJob"]),
+        ];
+        self.sweeper_with(mounts, Some(records))
+    }
+
+    fn sweeper_with(
+        &self,
+        mounts: Option<MountInventory>,
+        records: Option<Vec<DeploymentRecord>>,
+    ) -> ScratchSweeper {
+        let mut sweeper = ScratchSweeper::new(
+            &self.scratch(),
+            Arc::new(Mounts(mounts)),
+            Arc::new(Records(records)),
+        );
         sweeper.roots[1].path = self.legacy();
         sweeper.roots[2].path = self.sources();
-        sweeper.locked_min_age = Duration::ZERO;
-        sweeper.unlocked_min_age = Duration::ZERO;
+        sweeper.ages = Ages {
+            locked: Duration::ZERO,
+            unlocked: Duration::ZERO,
+            grace: Duration::ZERO,
+            observation: Duration::ZERO,
+            recheck: Duration::ZERO,
+        };
         sweeper
+    }
+
+    /// Sweep the directory named [`OLD_NAME`] with only `record` known, twice:
+    /// the first sweep only observes. `Ok` when it was removed.
+    async fn judge(&self, record: DeploymentRecord) -> Result<(), KeptReason> {
+        self.judge_with(record, |_| {}).await
+    }
+
+    async fn judge_with(
+        &self,
+        record: DeploymentRecord,
+        change: impl FnOnce(&mut ScratchSweeper),
+    ) -> Result<(), KeptReason> {
+        let path = self.legacy().join(OLD_NAME);
+        let mut sweeper = self.sweeper_with(mounting(&[]), Some(vec![record]));
+        change(&mut sweeper);
+        let report = sweep_twice(&mut sweeper).await;
+        match report.kept.iter().find(|(kept, _)| *kept == path) {
+            Some((_, reason)) => {
+                assert!(path.exists());
+                Err(reason.clone())
+            }
+            None => {
+                assert!(!path.exists(), "{report:?}");
+                assert_eq!(report.removed.len(), 1);
+                Ok(())
+            }
+        }
     }
 
     /// A scratch directory whose owner was killed.
@@ -69,6 +197,18 @@ impl Host {
         fill(&path);
         drop(dir.take());
         path
+    }
+}
+
+async fn sweep_twice(sweeper: &mut ScratchSweeper) -> SweepReport {
+    sweeper.sweep().await.unwrap();
+    sweeper.sweep().await.unwrap()
+}
+
+fn assert_holds_data(result: Result<(), KeptReason>, expected: &str) {
+    match result {
+        Err(KeptReason::MayHoldData(why)) => assert!(why.contains(expected), "{why}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -84,6 +224,11 @@ fn legacy_dir(root: &Path, name: &str) -> PathBuf {
 }
 
 const OLD_NAME: &str = "deployment-12-1700000000-0123456789ab";
+const OLD_SOURCE: &str = "uploaded-source-my-app-3f2504e0-4f89-41d3-9a0c-0305e82c3301";
+
+fn told(sweeper: &ScratchSweeper, path: &Path) -> Option<String> {
+    sweeper.seen.get(path)?.told.clone()
+}
 
 fn kept(report: &SweepReport, path: &Path) -> KeptReason {
     report
@@ -120,7 +265,7 @@ async fn leaves_a_recent_directory_to_a_later_sweep() {
     let host = Host::new();
     let orphan = host.orphan().await;
     let mut sweeper = host.sweeper(mounting(&[]));
-    sweeper.locked_min_age = LOCKED_MIN_AGE;
+    sweeper.ages.locked = LOCKED_MIN_AGE;
 
     let report = sweeper.sweep().await.unwrap();
     assert_eq!(kept(&report, &orphan), KeptReason::Recent);
@@ -132,13 +277,22 @@ async fn leaves_a_recent_directory_to_a_later_sweep() {
 async fn removes_untouched_leftovers_of_older_versions() {
     let host = Host::new();
     let with_nonce = legacy_dir(&host.legacy(), OLD_NAME);
-    let without_nonce = legacy_dir(&host.legacy(), "deployment-12-1700000000");
-    let source = legacy_dir(
-        &host.sources(),
-        "uploaded-source-my-app-3f2504e0-4f89-41d3-9a0c-0305e82c3301",
+    let without_nonce = legacy_dir(&host.legacy(), "deployment-13-1700000000");
+    let source = legacy_dir(&host.sources(), OLD_SOURCE);
+    std::fs::write(with_nonce.join("source.tar.gz"), "x").unwrap();
+    let mut uploaded = deployed(14, &source, &["BuildImageJob"]);
+    uploaded.jobs[0].job_type = "PrepareSourceBundleJob".to_string();
+    uploaded.jobs[0].source_dir = Some(source.clone());
+    let mut sweeper = host.sweeper_with(
+        mounting(&[]),
+        Some(vec![
+            built(12, &with_nonce),
+            built(13, &without_nonce),
+            uploaded,
+        ]),
     );
 
-    let report = host.sweeper(mounting(&[])).sweep().await.unwrap();
+    let report = sweep_twice(&mut sweeper).await;
 
     assert_eq!(report.removed.len(), 3, "{report:?}");
     for path in [with_nonce, without_nonce, source] {
@@ -154,16 +308,13 @@ async fn removes_untouched_leftovers_of_older_versions() {
 async fn leaves_legacy_directories_something_still_writes_to() {
     let host = Host::new();
     let active = legacy_dir(&host.legacy(), OLD_NAME);
-    let source = legacy_dir(
-        &host.sources(),
-        "uploaded-source-my-app-3f2504e0-4f89-41d3-9a0c-0305e82c3301",
-    );
+    let source = legacy_dir(&host.sources(), OLD_SOURCE);
     let mut sweeper = host.sweeper(mounting(&[]));
-    sweeper.unlocked_min_age = UNLOCKED_MIN_AGE;
+    sweeper.ages.unlocked = UNLOCKED_MIN_AGE;
 
-    let report = sweeper.sweep().await.unwrap();
+    let report = sweep_twice(&mut sweeper).await;
+    assert_eq!(kept(&report, &active), KeptReason::Recent);
     for path in [active, source] {
-        assert_eq!(kept(&report, &path), KeptReason::Recent);
         assert!(path.exists());
     }
 }
@@ -229,10 +380,8 @@ async fn mounts_outside_the_directory_do_not_keep_it() {
     let path = legacy_dir(&host.legacy(), OLD_NAME);
     let sibling = host.legacy().join(format!("{OLD_NAME}0"));
 
-    host.sweeper(mounting(&[PathBuf::from("/"), host.legacy(), sibling]))
-        .sweep()
-        .await
-        .unwrap();
+    let mut sweeper = host.sweeper(mounting(&[PathBuf::from("/"), host.legacy(), sibling]));
+    sweep_twice(&mut sweeper).await;
     assert!(!path.exists());
 }
 
@@ -313,8 +462,9 @@ async fn follows_no_links() {
     std::fs::write(&file, "x").unwrap();
 
     let report = host.sweeper(mounting(&[])).sweep().await.unwrap();
-    assert_eq!(kept(&report, &link), KeptReason::NotOurs);
-    assert_eq!(kept(&report, &file), KeptReason::NotOurs);
+    for path in [&link, &file] {
+        assert!(matches!(kept(&report, path), KeptReason::NotOurs(_)));
+    }
     assert!(outside.path().join("keep").exists());
 
     // Nor a root that is a link.
@@ -323,7 +473,7 @@ async fn follows_no_links() {
     std::fs::remove_dir(host.legacy()).unwrap();
     let victim = legacy_dir(outside.path(), OLD_NAME);
     std::os::unix::fs::symlink(outside.path(), host.legacy()).unwrap();
-    let report = host.sweeper(mounting(&[])).sweep().await.unwrap();
+    let report = sweep_twice(&mut host.sweeper(mounting(&[]))).await;
     assert!(report.removed.is_empty(), "{report:?}");
     assert!(victim.exists());
 }
@@ -334,13 +484,13 @@ async fn skips_a_root_other_users_can_rename_entries_of() {
     let host = Host::new();
     let path = legacy_dir(&host.legacy(), OLD_NAME);
     std::fs::set_permissions(host.legacy(), std::fs::Permissions::from_mode(0o777)).unwrap();
-    let report = host.sweeper(mounting(&[])).sweep().await.unwrap();
+    let report = sweep_twice(&mut host.sweeper(mounting(&[]))).await;
     assert!(report.removed.is_empty(), "{report:?}");
     assert!(path.exists());
 
     // The sticky bit, as on `/tmp`, takes that away.
     std::fs::set_permissions(host.legacy(), std::fs::Permissions::from_mode(0o1777)).unwrap();
-    host.sweeper(mounting(&[])).sweep().await.unwrap();
+    sweep_twice(&mut host.sweeper(mounting(&[]))).await;
     assert!(!path.exists());
 }
 
@@ -353,7 +503,12 @@ async fn the_keep_flag_disables_the_sweep() {
     unsafe {
         std::env::set_var("TEMPS_DEPLOYMENT_KEEP_TEMP_FILES", "1");
     }
-    let report = host.sweeper(mounting(&[])).sweep().await;
+    let mut sweeper = host.sweeper(mounting(&[]));
+    let report = sweeper.sweep().await;
+    if let Ok(report) = &report {
+        std::fs::write(host.scratch().path().join(notice::REPORT_FILE), "kept").unwrap();
+        sweeper.report(report).await.unwrap();
+    }
     // SAFETY: see above.
     unsafe {
         std::env::remove_var("TEMPS_DEPLOYMENT_KEEP_TEMP_FILES");
@@ -361,6 +516,7 @@ async fn the_keep_flag_disables_the_sweep() {
     let report = report.unwrap();
     assert!(report.removed.is_empty() && report.kept.is_empty());
     assert!(orphan.exists());
+    assert!(host.scratch().path().join(notice::REPORT_FILE).exists());
 }
 
 #[tokio::test]
@@ -383,15 +539,17 @@ async fn what_cannot_be_removed_is_reported_and_retried() {
         matches!(kept(&report, &orphan), KeptReason::RemoveFailed(_)),
         "{report:?}"
     );
-    sweeper.report(&report);
-    assert!(sweeper.reported.contains(&orphan));
+    sweeper.report(&report).await.unwrap();
+    assert!(told(&sweeper, &orphan)
+        .unwrap()
+        .contains("could not be removed"));
     assert!(orphan.join(LOCK_FILE_NAME).exists());
 
     std::fs::set_permissions(&sealed, std::fs::Permissions::from_mode(0o700)).unwrap();
     let report = sweeper.sweep().await.unwrap();
-    sweeper.report(&report);
+    sweeper.report(&report).await.unwrap();
     assert!(!orphan.exists());
-    assert!(sweeper.reported.is_empty());
+    assert!(sweeper.seen.is_empty());
 }
 
 #[test]
@@ -413,8 +571,387 @@ async fn leaves_legacy_directories_that_hold_files_of_another_user() {
 
     let report = sweeper.sweep().await.unwrap();
 
-    assert_eq!(kept(&report, &legacy), KeptReason::NotOurs);
+    assert!(matches!(kept(&report, &legacy), KeptReason::NotOurs(_)));
     assert!(legacy.exists());
     // Its lock proves this one abandoned, whatever wrote to it.
     assert!(!orphan.exists());
+}
+
+/// The case this must never get wrong: a database in a relative volume of a
+/// stack that was taken down, all of it owned by the user Temps runs as.
+#[tokio::test]
+#[serial_test::serial(deployment_temp_dir_env_var)]
+async fn never_removes_the_data_of_a_compose_stack_that_is_down() {
+    let hour = chrono::Duration::hours(1);
+    let host = Host::new();
+    let path = legacy_dir(&host.legacy(), OLD_NAME);
+    let data = path.join("repository/data");
+    std::fs::create_dir(&data).unwrap();
+    std::fs::write(data.join("PG_VERSION"), "17").unwrap();
+    // Whatever the times say (a clock that was set back).
+    let record = || composed(12, &path, -hour);
+    assert_holds_data(host.judge(record()).await, "PG_VERSION");
+
+    // A store that no name gives away, by the time it was written.
+    std::fs::rename(data.join("PG_VERSION"), data.join("00042")).unwrap();
+    assert_holds_data(
+        host.judge(composed(12, &path, hour)).await,
+        "was written after",
+    );
+    // The same tree would go if all of it had come with the source.
+    assert_eq!(host.judge(record()).await, Ok(()));
+}
+
+/// A stack with named volumes only leaves its checkout as Temps wrote it.
+#[tokio::test]
+#[serial_test::serial(deployment_temp_dir_env_var)]
+async fn removes_a_compose_checkout_with_nothing_but_temps_files_in_it() {
+    let host = Host::new();
+    let path = legacy_dir(&host.legacy(), OLD_NAME);
+    let source_complete = Utc::now();
+    std::thread::sleep(Duration::from_millis(50));
+    for name in [
+        "docker-compose.yml",
+        ".env.temps",
+        "docker-compose.temps-env.yml",
+        "docker-compose.temps-network.yml",
+    ] {
+        std::fs::write(path.join("repository").join(name), "x").unwrap();
+    }
+    // What Docker creates for a mount that stayed empty.
+    std::fs::create_dir(path.join("repository/data")).unwrap();
+    let mut record = composed(12, &path, chrono::Duration::zero());
+    record.jobs[0].finished_at = Some(source_complete);
+
+    // Applications keep settings in `.env`.
+    let settings = path.join("repository/.env");
+    std::fs::write(&settings, "x").unwrap();
+    assert_holds_data(host.judge(record.clone()).await, ".env");
+    std::fs::remove_file(&settings).unwrap();
+
+    assert_eq!(host.judge(record).await, Ok(()));
+}
+
+#[tokio::test]
+#[serial_test::serial(deployment_temp_dir_env_var)]
+async fn keeps_what_changed_after_a_build_deployment_ended() {
+    let host = Host::new();
+    let path = legacy_dir(&host.legacy(), OLD_NAME);
+    let mut record = built(12, &path);
+    record.finished_at = Some(Utc::now() - chrono::Duration::hours(1));
+    assert_holds_data(host.judge(record).await, "was written after");
+    assert_eq!(host.judge(built(12, &path)).await, Ok(()));
+}
+
+#[tokio::test]
+#[serial_test::serial(deployment_temp_dir_env_var)]
+async fn keeps_unexpected_contents_of_any_legacy_directory() {
+    let host = Host::new();
+    let path = legacy_dir(&host.legacy(), OLD_NAME);
+    let repository = path.join("repository");
+
+    let rescued = path.join("rescued");
+    std::fs::create_dir(&rescued).unwrap();
+    assert_holds_data(host.judge(built(12, &path)).await, "rescued");
+    std::fs::remove_dir(&rescued).unwrap();
+
+    let database = repository.join("app.sqlite3");
+    std::fs::write(&database, "x").unwrap();
+    assert_holds_data(host.judge(built(12, &path)).await, "app.sqlite3");
+    std::fs::remove_file(&database).unwrap();
+
+    let link = repository.join("second-name");
+    std::fs::hard_link(repository.join("blob"), &link).unwrap();
+    assert_holds_data(host.judge(built(12, &path)).await, "hard link");
+    std::fs::remove_file(&link).unwrap();
+
+    assert_eq!(host.judge(built(12, &path)).await, Ok(()));
+}
+
+/// A deleted project, another installation sharing `/tmp`, a new database.
+#[tokio::test]
+#[serial_test::serial(deployment_temp_dir_env_var)]
+async fn keeps_a_legacy_directory_no_deployment_accounts_for() {
+    let host = Host::new();
+    let path = legacy_dir(&host.legacy(), OLD_NAME);
+    for record in [
+        built(99, &path),
+        built(12, Path::new("/tmp/temps-deployments/another")),
+    ] {
+        assert!(matches!(
+            host.judge(record).await,
+            Err(KeptReason::Unproven(_))
+        ));
+    }
+    let mut serving = composed(12, &path, -chrono::Duration::hours(1));
+    serving.current = true;
+    assert!(matches!(
+        host.judge(serving).await,
+        Err(KeptReason::Waiting(_))
+    ));
+    let mut running = built(12, &path);
+    running.ended = false;
+    assert!(matches!(
+        host.judge(running).await,
+        Err(KeptReason::Waiting(_))
+    ));
+    assert_eq!(host.judge(built(12, &path)).await, Ok(()));
+}
+
+#[tokio::test]
+#[serial_test::serial(deployment_temp_dir_env_var)]
+async fn removes_nothing_when_the_records_cannot_be_read() {
+    let host = Host::new();
+    let orphan = host.orphan().await;
+    let legacy = legacy_dir(&host.legacy(), OLD_NAME);
+    let error = host
+        .sweeper_with(mounting(&[]), None)
+        .sweep()
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("deployment records"), "{error}");
+    assert!(orphan.exists() && legacy.exists());
+}
+
+/// Counted from the first start of this version, across restarts.
+#[tokio::test]
+#[serial_test::serial(deployment_temp_dir_env_var)]
+async fn an_operator_has_time_to_look_after_an_upgrade() {
+    let host = Host::new();
+    let path = legacy_dir(&host.legacy(), OLD_NAME);
+    let orphan = host.orphan().await;
+    let with_grace = |sweeper: &mut ScratchSweeper| sweeper.ages.grace = LEGACY_GRACE;
+    let record = || built(12, &path);
+
+    let mut sweeper = host.sweeper(mounting(&[]));
+    with_grace(&mut sweeper);
+    let report = sweep_twice(&mut sweeper).await;
+    assert_eq!(kept(&report, &path), KeptReason::Grace);
+    // This layout's own leftovers wait for nothing.
+    assert!(!orphan.exists());
+    // Announced, with its size.
+    sweeper.report(&report).await.unwrap();
+    assert!(told(&sweeper, &path).is_some());
+    let listed = std::fs::read_to_string(host.scratch().path().join(notice::REPORT_FILE)).unwrap();
+    assert!(
+        listed.contains(OLD_NAME) && !listed.contains("null"),
+        "{listed}"
+    );
+
+    let since = host.scratch().path().join(notice::SINCE_FILE);
+    let ago = |seconds: u64| {
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap();
+        std::fs::write(&since, (now.as_secs() - seconds).to_string()).unwrap();
+    };
+    ago(LEGACY_GRACE.as_secs() - 60);
+    assert_eq!(
+        host.judge_with(record(), with_grace).await,
+        Err(KeptReason::Grace)
+    );
+    // Nonsense, or a clock that was ahead: the time starts again.
+    for text in ["", "soon", "99999999999"] {
+        std::fs::write(&since, text).unwrap();
+        assert_eq!(
+            host.judge_with(record(), with_grace).await,
+            Err(KeptReason::Grace)
+        );
+        assert_ne!(std::fs::read_to_string(&since).unwrap(), text);
+    }
+    ago(LEGACY_GRACE.as_secs() + 60);
+    assert_eq!(host.judge_with(record(), with_grace).await, Ok(()));
+}
+
+/// Where the time cannot be recorded, it has not passed.
+#[tokio::test]
+#[serial_test::serial(deployment_temp_dir_env_var)]
+async fn removes_nothing_when_the_time_of_the_upgrade_cannot_be_recorded() {
+    let host = Host::new();
+    let path = legacy_dir(&host.legacy(), OLD_NAME);
+    std::fs::create_dir(host.scratch().path()).unwrap();
+    std::os::unix::fs::symlink(
+        "/etc/hostname",
+        host.scratch().path().join(notice::SINCE_FILE),
+    )
+    .unwrap();
+    let error = host.sweeper(mounting(&[])).sweep().await.unwrap_err();
+    assert!(matches!(error, SweepError::State { .. }), "{error}");
+    assert!(path.exists());
+}
+
+/// A wall clock that jumps ahead makes everything old at once.
+#[tokio::test]
+#[serial_test::serial(deployment_temp_dir_env_var)]
+async fn a_legacy_directory_must_be_seen_unchanged_first() {
+    let host = Host::new();
+    let path = legacy_dir(&host.legacy(), OLD_NAME);
+    let mut sweeper = host.sweeper(mounting(&[]));
+
+    let report = sweeper.sweep().await.unwrap();
+    assert_eq!(kept(&report, &path), KeptReason::Recent);
+    // Something changed in between, deep in the tree.
+    std::fs::write(path.join("repository/blob"), "other").unwrap();
+    let report = sweeper.sweep().await.unwrap();
+    assert_eq!(kept(&report, &path), KeptReason::Recent);
+
+    sweeper.ages.observation = MIN_OBSERVATION;
+    let report = sweeper.sweep().await.unwrap();
+    assert_eq!(kept(&report, &path), KeptReason::Recent);
+
+    sweeper.ages.observation = Duration::ZERO;
+    sweeper.sweep().await.unwrap();
+    assert!(!path.exists());
+}
+
+/// A killed Compose deployment leaves a directory that its containers wrote
+/// to; its lock says only that Temps is done with it.
+#[tokio::test]
+#[serial_test::serial(deployment_temp_dir_env_var)]
+async fn a_released_lock_does_not_make_compose_data_disposable() {
+    let hour = chrono::Duration::hours(1);
+    let host = Host::new();
+    let orphan = host.orphan().await;
+    let sweep = async |records: Vec<DeploymentRecord>| {
+        let mut sweeper = host.sweeper_with(mounting(&[]), Some(records));
+        sweeper.sweep().await.unwrap()
+    };
+
+    let report = sweep(vec![composed(1, &orphan, hour)]).await;
+    assert!(matches!(kept(&report, &orphan), KeptReason::MayHoldData(_)));
+    // The project is gone, and with it the record of what wrote there.
+    let database = orphan.join("repository/dump.rdb");
+    std::fs::write(&database, "x").unwrap();
+    let report = sweep(Vec::new()).await;
+    assert!(matches!(kept(&report, &orphan), KeptReason::MayHoldData(_)));
+    // A build's checkout has no such data, only fixtures.
+    let report = sweep(vec![deployed(1, &orphan, &["BuildImageJob"])]).await;
+    assert_eq!(report.removed.len(), 1);
+
+    let orphan = host.orphan().await;
+    let report = sweep(vec![composed(1, &orphan, -hour)]).await;
+    assert_eq!(report.removed.len(), 1, "{report:?}");
+    let orphan = host.orphan().await;
+    let report = sweep(Vec::new()).await;
+    assert_eq!(report.removed.len(), 1, "{report:?}");
+    assert!(!orphan.exists());
+}
+
+#[tokio::test]
+#[serial_test::serial(deployment_temp_dir_env_var)]
+async fn a_directory_a_process_uses_or_that_is_bind_mounted_is_kept() {
+    let host = Host::new();
+    let path = legacy_dir(&host.legacy(), OLD_NAME);
+    let orphan = host.orphan().await;
+    let proc = tempfile::tempdir().unwrap();
+    let process = proc.path().join("42");
+    std::fs::create_dir_all(process.join("fd")).unwrap();
+    std::fs::create_dir(proc.path().join("self")).unwrap();
+    let own = proc.path().join("self/mountinfo");
+    std::fs::write(&own, "25 1 8:1 / / rw - ext4 x rw\n").unwrap();
+    for (link, target) in [("3", &path), ("4", &orphan)] {
+        std::os::unix::fs::symlink(
+            target.join("repository/blob"),
+            process.join("fd").join(link),
+        )
+        .unwrap();
+    }
+    let mut sweeper = host.sweeper(mounting(&[]));
+    sweeper.proc_root = proc.path().to_path_buf();
+    let report = sweep_twice(&mut sweeper).await;
+    for path in [&path, &orphan] {
+        assert!(
+            matches!(kept(&report, path), KeptReason::Used(_)),
+            "{report:?}"
+        );
+    }
+
+    std::fs::remove_dir_all(&process).unwrap();
+    let bind = host.sources();
+    std::fs::write(
+        &own,
+        format!(
+            "25 1 8:1 / / rw - ext4 x rw\n26 25 8:1 /x {} rw - ext4 x rw\n",
+            bind.display()
+        ),
+    )
+    .unwrap();
+    let report = sweep_twice(&mut sweeper).await;
+    assert!(
+        matches!(kept(&report, &path), KeptReason::Unproven(_)),
+        "{report:?}"
+    );
+}
+
+/// Once, not every hour; and again when the reason changes.
+#[tokio::test]
+#[serial_test::serial(deployment_temp_dir_env_var)]
+async fn an_operator_is_told_what_is_kept_how_large_it_is_and_why() {
+    let host = Host::new();
+    let path = legacy_dir(&host.legacy(), OLD_NAME);
+    std::fs::write(path.join("repository/app.db"), "x").unwrap();
+    let mut sweeper = host.sweeper(mounting(&[]));
+    sweeper.ages.recheck = RECHECK_KEPT;
+    let listed = || std::fs::read(host.scratch().path().join(notice::REPORT_FILE));
+
+    for _ in 0..2 {
+        let report = sweeper.sweep().await.unwrap();
+        sweeper.report(&report).await.unwrap();
+        let reason = told(&sweeper, &path).unwrap();
+        assert!(reason.contains("app.db"), "{reason}");
+        let list: serde_json::Value = serde_json::from_slice(&listed().unwrap()).unwrap();
+        let entry = &list["directories"][0];
+        assert_eq!(entry["path"], path.to_str().unwrap());
+        assert_eq!(entry["reason"], reason);
+        assert!(entry["bytes"].as_u64().unwrap() >= 256 * 1024, "{entry}");
+    }
+    let mode = std::fs::metadata(host.scratch().path().join(notice::REPORT_FILE))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600);
+
+    // Read again only after a while.
+    std::fs::remove_file(path.join("repository/app.db")).unwrap();
+    let report = sweep_twice(&mut sweeper).await;
+    assert!(matches!(kept(&report, &path), KeptReason::MayHoldData(_)));
+    for seen in sweeper.seen.values_mut() {
+        seen.kept_until = None;
+    }
+    sweep_twice(&mut sweeper).await;
+    assert!(!path.exists());
+    sweeper.report(&SweepReport::default()).await.unwrap();
+    assert!(listed().is_err());
+}
+
+#[tokio::test]
+#[serial_test::serial(deployment_temp_dir_env_var)]
+async fn a_legacy_directory_in_use_is_listed_too() {
+    let host = Host::new();
+    let path = legacy_dir(&host.legacy(), OLD_NAME);
+    let orphan = host.orphan().await;
+    let mut sweeper = host.sweeper(mounting(&[path.clone(), orphan.clone()]));
+    let report = sweeper.sweep().await.unwrap();
+    sweeper.report(&report).await.unwrap();
+    let listed = std::fs::read_to_string(host.scratch().path().join(notice::REPORT_FILE)).unwrap();
+    assert!(
+        listed.contains(OLD_NAME) && listed.contains("container"),
+        "{listed}"
+    );
+    assert!(!listed.contains(orphan.to_str().unwrap()));
+}
+
+#[tokio::test]
+#[serial_test::serial(deployment_temp_dir_env_var)]
+async fn leaves_directories_of_another_user_alone() {
+    let host = Host::new();
+    let legacy = legacy_dir(&host.legacy(), OLD_NAME);
+    let orphan = host.orphan().await;
+    let mut sweeper = host.sweeper(mounting(&[]));
+    sweeper.directory_owner += 1;
+    let report = sweep_twice(&mut sweeper).await;
+    for path in [legacy, orphan] {
+        assert!(matches!(kept(&report, &path), KeptReason::NotOurs(_)));
+        assert!(path.exists());
+    }
 }

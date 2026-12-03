@@ -1,0 +1,249 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! What `/proc` says about who uses a directory. It sees what asking one
+//! Docker daemon cannot: containers of another engine, context or user, plain
+//! processes, and mounts below the directory.
+
+use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, BufReader};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+
+/// Longer than any line the kernel writes to `mountinfo`.
+const MAX_LINE: u64 = 64 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Mount {
+    device: String,
+    /// The directory of the filesystem that is mounted.
+    root: PathBuf,
+    mount_point: PathBuf,
+}
+
+/// `<id> <parent> <major:minor> <root> <mount point> <options>...`
+fn parse_mount(line: &[u8]) -> Option<Mount> {
+    let mut fields = line.split(|byte| *byte == b' ').skip(2);
+    let device = std::str::from_utf8(fields.next()?).ok()?.to_string();
+    let root = unescape(fields.next()?);
+    let mount_point = unescape(fields.next()?);
+    Some(Mount {
+        device,
+        root,
+        mount_point,
+    })
+}
+
+/// The kernel writes blanks and backslashes as `\` and three octal digits.
+fn unescape(field: &[u8]) -> PathBuf {
+    let mut bytes = Vec::with_capacity(field.len());
+    let mut rest = field;
+    while let Some((first, after)) = rest.split_first() {
+        let octal = after
+            .get(..3)
+            .filter(|_| *first == b'\\')
+            .and_then(|digits| std::str::from_utf8(digits).ok())
+            .and_then(|digits| u8::from_str_radix(digits, 8).ok());
+        match octal {
+            Some(byte) => {
+                bytes.push(byte);
+                rest = &after[3..];
+            }
+            None => {
+                bytes.push(*first);
+                rest = after;
+            }
+        }
+    }
+    PathBuf::from(std::ffi::OsString::from_vec(bytes))
+}
+
+fn read_mounts(path: &Path, mut each: impl FnMut(Mount)) -> std::io::Result<()> {
+    use std::io::Read;
+    let mut reader = BufReader::new(std::fs::File::open(path)?);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let mut bounded = reader.by_ref().take(MAX_LINE);
+        if bounded.read_until(b'\n', &mut line)? == 0 {
+            return Ok(());
+        }
+        if line.last() == Some(&b'\n') {
+            line.pop();
+        }
+        if let Some(mount) = parse_mount(&line) {
+            each(mount);
+        }
+    }
+}
+
+/// The directories to look for, keyed by how they are found.
+#[derive(Default)]
+struct Located {
+    paths: HashSet<PathBuf>,
+    /// Device, then path within that filesystem.
+    by_device: HashMap<String, HashMap<PathBuf, PathBuf>>,
+}
+
+/// Who uses any of a set of directories.
+#[derive(Debug, Default)]
+pub(super) struct HostUse {
+    /// Directory and what uses it.
+    used: HashMap<PathBuf, String>,
+    /// Directories whose use cannot be told.
+    unknown: HashMap<PathBuf, String>,
+}
+
+impl HostUse {
+    /// Look at every process. Without a `/proc` (macOS, for development)
+    /// there is nothing to see and no container shares this filesystem.
+    pub(super) fn scan(proc_root: &Path, directories: &[PathBuf]) -> Self {
+        let mut found = Self::default();
+        if directories.is_empty() || !proc_root.join("self/mountinfo").exists() {
+            if cfg!(target_os = "linux") {
+                found.all_unknown(directories, "/proc is not available");
+            }
+            return found;
+        }
+        let mut own = Vec::new();
+        if let Err(error) = read_mounts(&proc_root.join("self/mountinfo"), |mount| own.push(mount))
+        {
+            found.all_unknown(directories, &format!("cannot read the mounts: {error}"));
+            return found;
+        }
+
+        // Where each directory is on its filesystem, which is how a mount in
+        // another namespace names it.
+        let mut located = Located::default();
+        for directory in directories {
+            if let Some(below) = own
+                .iter()
+                .find(|mount| mount.mount_point.starts_with(directory))
+            {
+                found.used.insert(
+                    directory.clone(),
+                    format!("'{}' is a mount point", below.mount_point.display()),
+                );
+                continue;
+            }
+            // The last of equals hides the earlier ones.
+            let Some(mount) = own
+                .iter()
+                .filter(|mount| directory.starts_with(&mount.mount_point))
+                .max_by_key(|mount| mount.mount_point.components().count())
+            else {
+                found
+                    .unknown
+                    .insert(directory.clone(), "its mount is not listed".to_string());
+                continue;
+            };
+            if mount.root != Path::new("/") && mount.mount_point != Path::new("/") {
+                // A bind mount: a container runtime outside this mount
+                // namespace (Temps in a container, systemd's PrivateTmp)
+                // knows the directory under another path.
+                found.unknown.insert(
+                    directory.clone(),
+                    format!(
+                        "'{}' is a bind mount, so containers may know the directory under another \
+                         path",
+                        mount.mount_point.display()
+                    ),
+                );
+                continue;
+            }
+            if let Ok(relative) = directory.strip_prefix(&mount.mount_point) {
+                located.paths.insert(directory.clone());
+                located
+                    .by_device
+                    .entry(mount.device.clone())
+                    .or_default()
+                    .insert(mount.root.join(relative), directory.clone());
+            }
+        }
+        found.scan_processes(proc_root, &located);
+        found
+    }
+
+    fn scan_processes(&mut self, proc_root: &Path, located: &Located) {
+        if located.paths.is_empty() {
+            return;
+        }
+        let Ok(processes) = std::fs::read_dir(proc_root) else {
+            return;
+        };
+        let mut namespaces = HashSet::new();
+        for process in processes.flatten() {
+            let name = process.file_name();
+            if !name.as_bytes().iter().all(u8::is_ascii_digit) {
+                continue;
+            }
+            let process = process.path();
+            let pid = name.to_string_lossy();
+            for link in ["cwd", "root"] {
+                self.note_link(&process.join(link), &pid, located);
+            }
+            // Processes of other users can be read by root only. Their
+            // containers are covered by the Docker inventory.
+            for entry in std::fs::read_dir(process.join("fd"))
+                .into_iter()
+                .flatten()
+                .flatten()
+            {
+                self.note_link(&entry.path(), &pid, located);
+            }
+            let namespace = std::fs::metadata(process.join("ns/mnt")).map(|link| link.ino());
+            if namespace.is_ok_and(|namespace| !namespaces.insert(namespace)) {
+                continue;
+            }
+            // A process may end at any time; what is gone uses nothing.
+            let _ = read_mounts(&process.join("mountinfo"), |mount| {
+                let Some(directory) = located
+                    .by_device
+                    .get(&mount.device)
+                    .and_then(|paths| mount.root.ancestors().find_map(|path| paths.get(path)))
+                else {
+                    return;
+                };
+                self.used.entry(directory.clone()).or_insert_with(|| {
+                    format!(
+                        "process {pid} has it mounted at '{}'",
+                        mount.mount_point.display()
+                    )
+                });
+            });
+        }
+    }
+
+    fn note_link(&mut self, link: &Path, pid: &str, located: &Located) {
+        let Ok(target) = std::fs::read_link(link) else {
+            return;
+        };
+        if let Some(directory) = target
+            .ancestors()
+            .find(|path| located.paths.contains(*path))
+        {
+            self.used
+                .entry(directory.to_path_buf())
+                .or_insert_with(|| format!("process {pid} uses '{}'", target.display()));
+        }
+    }
+
+    fn all_unknown(&mut self, directories: &[PathBuf], why: &str) {
+        self.unknown = directories
+            .iter()
+            .map(|directory| (directory.clone(), why.to_string()))
+            .collect();
+    }
+
+    pub(super) fn used_by(&self, directory: &Path) -> Option<&str> {
+        self.used.get(directory).map(String::as_str)
+    }
+
+    pub(super) fn unknown_for(&self, directory: &Path) -> Option<&str> {
+        self.unknown.get(directory).map(String::as_str)
+    }
+}
+
+#[cfg(test)]
+mod tests;

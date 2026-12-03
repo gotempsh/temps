@@ -269,9 +269,9 @@ Worker nodes have no database to read the retention settings from, so they apply
 
 You can also run `docker system df` to see what is using space, and remove unused images. Do not remove images or volumes that belong to running deployments or managed services.
 
-Each deployment works in its own directory under `<data_dir>/deployment-scratch/`: the repository checkout or the uploaded source, the build context sent to Docker, and images on their way to another node. Temps removes it when the deployment ends. A directory that a killed or restarted server left behind is removed at the next start and every hour after that, unless a container still mounts something in it; the server log says what was removed and how large it was.
+Each deployment works in its own directory under `<data_dir>/deployment-scratch/`: the repository checkout or the uploaded source, the build context sent to Docker, and images on their way to another node. Temps removes it when the deployment ends. A directory that a killed or restarted server left behind is removed at the next start and every hour after that, unless something still uses it or a Compose stack may have written data to it. The server log says what was removed and how large it was.
 
-When debugging a build, `TEMPS_DEPLOYMENT_KEEP_TEMP_FILES` keeps these directories after each deployment. Unset it afterwards and restart Temps: with it set, nothing in there is ever cleaned up, and once it is unset the kept directories are removed.
+When debugging a build, `TEMPS_DEPLOYMENT_KEEP_TEMP_FILES` keeps these directories after each deployment. Unset it afterwards and restart Temps: with it set, nothing in there is ever cleaned up, and once it is unset the kept directories are removed like any other leftover.
 
 ### `/tmp` fills up, or memory use is high with nothing running {{ anchor: true, id: 'tmp' }}
 
@@ -279,23 +279,75 @@ Older versions of Temps put checkouts in `/tmp/temps-deployments/` and uploaded 
 
 ```bash
 findmnt /tmp                        # FSTYPE tmpfs: /tmp is in memory
-du -sh /tmp/temps-deployments/*
+sudo du -sh /tmp/temps-deployments/* /tmp/uploaded-source-* 2>/dev/null
 ```
 
-Upgrade Temps first. New deployments no longer use `/tmp`, and Temps removes what is left there once nothing in it has changed for 24 hours. It keeps a directory that a container mounts, or that holds files owned by another user: with versions before 0.1.0-beta.56, a Compose stack kept the data of relative volumes (`./data:/var/lib/...`) inside its checkout.
+Upgrade Temps. New deployments no longer use `/tmp`, and Temps removes what it can prove to be leftovers there. **Nothing in `/tmp` is removed in the first 24 hours after the first start of the new version.** In that time the server log names each directory it is going to remove, with its size.
 
-To remove one by hand sooner, or one that Temps keeps:
+#### Rescue data before you upgrade {{ anchor: true, id: 'rescue-tmp' }}
 
-1. Make sure no deployment is running.
-2. Check that no container, running or stopped, uses the directory. This must print nothing for it:
+Do this if you deploy Docker Compose stacks with relative volumes, such as `./data:/var/lib/postgresql/data`. Compose runs in the checkout, so such a volume can be a directory inside it: always in versions before 0.1.0-beta.56, and later when the directory exists in the repository. On a tmpfs, a restart of the server loses it whether you upgrade or not.
+
+1. List what containers use. Keep these directories for as long as the containers exist:
 
    ```bash
    docker ps -aq | xargs -r docker inspect \
      --format '{{.Name}}{{range .Mounts}} {{.Source}}{{end}}' | grep -E 'temps-deployments|uploaded-source'
    ```
 
-3. Look for data you want to keep, such as a database directory inside `repository/`.
-4. Delete that one directory, not all of `/tmp`.
+2. Find files that databases write:
+
+   ```bash
+   sudo find /tmp/temps-deployments /tmp/uploaded-source-* \( -name PG_VERSION -o -name ibdata1 \
+     -o -name mongod.lock -o -name 'WiredTiger*' -o -name '*.rdb' -o -name '*.aof' \
+     -o -name '*.sqlite*' -o -name '*.db' \) 2>/dev/null
+   ```
+
+3. Stop the stack, so that its files are complete, and copy the directory to disk, with its owners:
+
+   ```bash
+   sudo mkdir -p /var/backups/temps-rescue
+   sudo cp -a /tmp/temps-deployments/deployment-<id>-<time>/repository/data /var/backups/temps-rescue/
+   ```
+
+To make Temps remove nothing at all, start it with `TEMPS_DEPLOYMENT_KEEP_TEMP_FILES=1` until you are done.
+
+#### What Temps removes from `/tmp` {{ anchor: true, id: 'tmp-removed' }}
+
+Only a directory for which all of this holds:
+
+- It has exactly the name Temps gives one and belongs to the user Temps runs as.
+- No container, running or stopped, mounts anything in it, no process uses it, and nothing is mounted below it.
+- The database says that one deployment of this installation used it and that the deployment has ended. If that was a Compose stack, its environment serves another deployment now.
+- No file in it changed after the deployment ended. For a Compose stack: after its source was fetched, except for the Compose files Temps writes itself.
+- It holds no database files, sockets, devices, hard links, files of other users or entries Temps did not create.
+- Nothing in it changed for 24 hours.
+
+#### Directories Temps keeps {{ anchor: true, id: 'tmp-kept' }}
+
+Everything else is kept, and the server log says so once, with the path, the size and the reason. The current list is in a file in the data directory. It is absent when there is nothing to list:
+
+```bash
+sudo cat <data_dir>/deployment-scratch/kept-directories.json
+```
+
+| Reason | What to do |
+|--------|------------|
+| `a container, running or stopped, mounts it` | Move the data into a named volume, redeploy, and remove the old containers. |
+| `in use: ...` | Stop the process it names. |
+| `may hold data: ...` | Look at the file it names. Copy the data you need, then remove the directory. |
+| `not proven disposable: no deployment of this installation ...` | Its project was deleted, or another installation uses the same `/tmp`. Remove it if you recognise it. |
+| `not proven disposable: ...`, `not only Temps' own: ...` | The reason says what could not be checked. Look inside, then remove it. |
+| `still needed: ...` | Nothing: it is checked again every hour. |
+| `waiting before it is removed` | Nothing, or copy what you need: it goes after the 24 hours. |
+| `could not be removed: ...` | Remove it as root. |
+
+To remove one yourself, check it with steps 1 and 2 above, then delete that one directory, not all of `/tmp`:
+
+```bash
+sudo ls -la /tmp/temps-deployments/deployment-<id>-<time>/repository
+sudo rm -r --one-file-system /tmp/temps-deployments/deployment-<id>-<time>
+```
 
 ---
 

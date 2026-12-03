@@ -1,0 +1,108 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! What the sweep tells the operator: when the cleanup of old directories
+//! begins, and what is kept and why. Both are files in the scratch root,
+//! where they outlive the process.
+
+use super::SweepError;
+use serde::Serialize;
+use std::fs::OpenOptions;
+use std::io::{Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+/// When a version that removes old directories first ran here.
+pub(super) const SINCE_FILE: &str = "legacy-cleanup-since";
+
+/// What an operator reads to see what was kept.
+pub(super) const REPORT_FILE: &str = "kept-directories.json";
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub(super) struct KeptDirectory {
+    pub path: PathBuf,
+    /// Absent when it could not be measured.
+    pub bytes: Option<u64>,
+    pub reason: String,
+}
+
+#[derive(Serialize)]
+struct KeptReport<'a> {
+    updated_at: chrono::DateTime<chrono::Utc>,
+    note: &'static str,
+    directories: &'a [KeptDirectory],
+}
+
+/// When this installation first saw old directories, recorded now if it is
+/// the first time.
+pub(super) fn cleanup_since(root: &Path) -> Result<SystemTime, SweepError> {
+    let path = root.join(SINCE_FILE);
+    let failed = |source| SweepError::State {
+        path: path.display().to_string(),
+        source,
+    };
+    super::super::prepare_root(root)?;
+    let now = SystemTime::now();
+    let opened = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&path);
+    match opened {
+        Ok(file) => {
+            let mut text = String::new();
+            file.take(32).read_to_string(&mut text).map_err(failed)?;
+            let recorded = text.trim().parse().ok().and_then(|seconds| {
+                SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(seconds))
+            });
+            // Unreadable, or from a clock that was ahead: start again, later
+            // rather than sooner.
+            if let Some(recorded) = recorded.filter(|recorded| *recorded <= now) {
+                return Ok(recorded);
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(failed(error)),
+    }
+    let seconds = now
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs());
+    replace(&path, seconds.to_string().as_bytes()).map_err(failed)?;
+    Ok(now)
+}
+
+/// Write what is kept, or remove the file when nothing is.
+pub(super) fn write_report(root: &Path, kept: &[KeptDirectory]) -> Result<(), SweepError> {
+    let path = root.join(REPORT_FILE);
+    let failed = |source| SweepError::State {
+        path: path.display().to_string(),
+        source,
+    };
+    if kept.is_empty() {
+        return match std::fs::remove_file(&path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(failed(error)),
+            _ => Ok(()),
+        };
+    }
+    super::super::prepare_root(root)?;
+    let report = KeptReport {
+        updated_at: chrono::Utc::now(),
+        note: "Temps does not remove these directories. Check each for data, then remove it by \
+               hand: see 'Directories Temps keeps' in the troubleshooting reference.",
+        directories: kept,
+    };
+    let bytes = serde_json::to_vec_pretty(&report).map_err(|error| failed(error.into()))?;
+    replace(&path, &bytes).map_err(failed)
+}
+
+/// Replace a file in one step, so that it is never read half-written.
+fn replace(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let directory = path
+        .parent()
+        .ok_or_else(|| std::io::Error::other("it has no parent directory"))?;
+    // Created with mode 0600.
+    let mut file = tempfile::NamedTempFile::new_in(directory)?;
+    file.write_all(bytes)?;
+    file.persist(path)?;
+    Ok(())
+}
