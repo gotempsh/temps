@@ -4113,6 +4113,9 @@ fn template_service_selection_problem(
 }
 
 #[cfg(test)]
+mod deployment_config_tests;
+
+#[cfg(test)]
 mod tests {
     use super::{
         build_group_filter, canonicalize_template_upgrade_environment_variables,

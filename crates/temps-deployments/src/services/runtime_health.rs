@@ -4,6 +4,7 @@
 //! Durable runtime-health coordination. No probe execution occurs in a DB
 //! transaction or via interactive/deployment exec.
 
+use super::runtime_health_status::{StatusPolicy, Verdict, AGENT_UPDATE_REQUIRED};
 use super::DeploymentService;
 use chrono::{DateTime, Utc};
 #[cfg(test)]
@@ -73,9 +74,54 @@ pub struct EffectiveProbeRevision {
     pub recovery_threshold: u32,
     pub desired_replicas: u32,
     pub unavailable_reason: Option<String>,
+    /// The codes, classes and ranges an HTTP probe accepts; empty is the
+    /// default. Stored beside `configuration`, which the previous release
+    /// reads without unknown fields. `None` for a revision stored before this
+    /// setting existed, and for other kinds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted_statuses: Option<Vec<String>>,
 }
 
 impl EffectiveProbeRevision {
+    /// A stored revision: its `configuration` and `accepted_statuses` columns.
+    fn load(
+        configuration: serde_json::Value,
+        accepted_statuses: Option<serde_json::Value>,
+    ) -> Result<Self, serde_json::Error> {
+        let mut revision: Self = serde_json::from_value(configuration)?;
+        revision.accepted_statuses = accepted_statuses.map(serde_json::from_value).transpose()?;
+        Ok(revision)
+    }
+
+    /// What an HTTP probe accepts; `None` for other kinds, and for a stored
+    /// code that is not a status code.
+    fn status_policy(&self) -> Option<StatusPolicy> {
+        let Some(Probe::Http {
+            expected_status, ..
+        }) = &self.probe
+        else {
+            return None;
+        };
+        match &self.accepted_statuses {
+            Some(patterns) => StatusPolicy::parse(patterns).ok(),
+            // Nothing was configured, so this is the default of its time.
+            None if self.source == AUTOMATIC_SOURCE => Some(StatusPolicy::default()),
+            None => StatusPolicy::parse(&[expected_status.to_string()]).ok(),
+        }
+    }
+
+    /// The probe a node is given: an HTTP one always compares with a code
+    /// every node version takes, see [`StatusPolicy::reference`].
+    fn node_probe(&self) -> Option<Probe> {
+        match &self.probe {
+            Some(Probe::Http { path, .. }) => Some(Probe::Http {
+                path: path.clone(),
+                expected_status: self.status_policy()?.reference(),
+            }),
+            other => other.clone(),
+        }
+    }
+
     pub fn resolve(
         health: &HealthCheckConfig,
         port: Option<u16>,
@@ -84,13 +130,18 @@ impl EffectiveProbeRevision {
         replicas: u32,
     ) -> Self {
         let kind = health.kind(port.is_some()).to_string();
+        let statuses = StatusPolicy::parse(&health.accepted_status_patterns());
+        let accepted_statuses = match (&statuses, kind.as_str()) {
+            (Ok(policy), "http") => Some(policy.patterns()),
+            _ => None,
+        };
         let probe = match kind.as_str() {
             "process" => Some(Probe::Process {
                 stable_for_secs: health.stable_for,
             }),
             "http" => Some(Probe::Http {
                 path: path.unwrap_or(&health.path).to_string(),
-                expected_status: health.status,
+                expected_status: statuses.as_ref().map_or(200, StatusPolicy::reference),
             }),
             "tcp" => Some(Probe::Tcp {}),
             _ => None,
@@ -98,6 +149,7 @@ impl EffectiveProbeRevision {
         let unavailable_reason = if kind == "exec" {
             Some("runtime_exec_unavailable".into())
         } else if probe.is_none()
+            || statuses.is_err()
             || !(1..=30).contains(&health.timeout)
             || !(1..=3600).contains(&health.interval)
             || !(1..=1000).contains(&replicas)
@@ -116,8 +168,21 @@ impl EffectiveProbeRevision {
             recovery_threshold: 2,
             desired_replicas: replicas,
             unavailable_reason,
+            accepted_statuses,
         }
     }
+}
+
+/// `source` of a revision nothing was configured for.
+pub const AUTOMATIC_SOURCE: &str = "automatic";
+
+/// Check a health configuration before running a gate with it: its structure,
+/// and the syntax of the status codes its runtime probe accepts.
+pub fn validate_health(health: &HealthCheckConfig) -> Result<(), String> {
+    health.validate()?;
+    StatusPolicy::parse(&health.accepted_status_patterns())
+        .map(|_| ())
+        .map_err(|error| format!("health: {error}"))
 }
 
 /// Called by completion only after all container rows have been recorded. A
@@ -127,15 +192,19 @@ pub async fn save_revision(
     project_id: i32,
     environment_id: i32,
     deployment_id: i32,
-    configuration: EffectiveProbeRevision,
+    mut configuration: EffectiveProbeRevision,
 ) -> Result<(), RuntimeHealthError> {
+    let accepted = configuration
+        .accepted_statuses
+        .take()
+        .map(serde_json::Value::from);
     let encoded = serde_json::to_value(&configuration)
         .map_err(|_| RuntimeHealthError::Configuration { deployment_id })?;
     let transaction = db
         .begin()
         .await
         .map_err(|e| db_error("begin revision persistence", e))?;
-    transaction.execute(sql("INSERT INTO runtime_health_revisions(id,project_id,environment_id,deployment_id,configuration) SELECT $1,$2,$3,$4,$5 FROM deployments d WHERE d.id=$4 AND d.project_id=$2 AND d.environment_id=$3 ON CONFLICT(deployment_id) DO NOTHING", vec![Uuid::new_v4().into(),project_id.into(),environment_id.into(),deployment_id.into(),encoded.into()])).await.map_err(|e| db_error("persist effective revision", e))?;
+    transaction.execute(sql("INSERT INTO runtime_health_revisions(id,project_id,environment_id,deployment_id,configuration,accepted_statuses) SELECT $1,$2,$3,$4,$5,$6 FROM deployments d WHERE d.id=$4 AND d.project_id=$2 AND d.environment_id=$3 ON CONFLICT(deployment_id) DO NOTHING", vec![Uuid::new_v4().into(),project_id.into(),environment_id.into(),deployment_id.into(),encoded.into(),accepted.into()])).await.map_err(|e| db_error("persist effective revision", e))?;
     // Assignment IDs are generated by the application; no pgcrypto extension
     // or database administrator privilege is required by the migration.
     let containers = transaction.query_all(sql("SELECT c.id,c.node_id,r.id AS revision_id FROM deployment_containers c JOIN runtime_health_revisions r ON r.deployment_id=c.deployment_id WHERE c.deployment_id=$1 AND c.deleted_at IS NULL AND NOT EXISTS(SELECT 1 FROM runtime_health_assignments a WHERE a.container_record_id=c.id) ORDER BY c.id LIMIT 1000", vec![deployment_id.into()])).await.map_err(|e| db_error("load revision containers", e))?;
@@ -175,6 +244,7 @@ struct Placement {
     loaded_at: DateTime<Utc>,
     container_port: Option<i32>,
     configuration: serde_json::Value,
+    accepted_statuses: Option<serde_json::Value>,
     session: Option<Uuid>,
     lease_until: Option<DateTime<Utc>>,
     current: bool,
@@ -463,7 +533,7 @@ impl RuntimeHealthService {
         let term: i64 = lease
             .try_get("", "term")
             .map_err(|e| db_error("decode coordinator term", e))?;
-        let query = "SELECT a.*,clock_timestamp() AS loaded_at,r.project_id,r.environment_id,r.deployment_id,r.configuration,c.container_id,c.container_port, (a.retired_at IS NULL AND e.current_deployment_id=r.deployment_id AND d.state IN ('completed','deployed') AND c.deleted_at IS NULL AND NOT p.is_deleted AND c.node_id IS NOT DISTINCT FROM a.node_id) AS current, (COALESCE(h.enabled,TRUE) AND NOT COALESCE(h.paused,FALSE) AND NOT e.sleeping) AS monitoring, ((a.activated_at IS NOT NULL AND (e.current_deployment_id IS NULL OR EXISTS(SELECT 1 FROM deployments selected WHERE selected.id=e.current_deployment_id AND selected.state IN ('completed','deployed')))) OR d.state IN ('failed','cancelled','canceled','stopped') OR c.deleted_at IS NOT NULL OR p.is_deleted OR c.node_id IS DISTINCT FROM a.node_id) AS terminal, (h.environment_id IS NULL OR h.revision_id IS DISTINCT FROM r.id OR h.accounted_excluded IS DISTINCT FROM (NOT COALESCE(h.enabled,TRUE) OR COALESCE(h.paused,FALSE) OR e.sleeping) OR (h.state<>'unknown' AND h.valid_until<=clock_timestamp()) OR COALESCE(a.observed_at>h.accounted_at,FALSE)) AS accounting_due FROM runtime_health_assignments a JOIN runtime_health_revisions r ON r.id=a.revision_id JOIN deployment_containers c ON c.id=a.container_record_id JOIN environments e ON e.id=r.environment_id JOIN projects p ON p.id=r.project_id JOIN deployments d ON d.id=r.deployment_id LEFT JOIN runtime_health_environments h ON h.environment_id=e.id WHERE a.next_reconcile_at<=clock_timestamp() AND NOT EXISTS(SELECT 1 FROM jsonb_array_elements_text($2) blocked WHERE blocked.value::int=COALESCE(a.node_id,0)) ORDER BY a.next_reconcile_at,a.id LIMIT $1";
+        let query = "SELECT a.*,clock_timestamp() AS loaded_at,r.project_id,r.environment_id,r.deployment_id,r.configuration,r.accepted_statuses,c.container_id,c.container_port, (a.retired_at IS NULL AND e.current_deployment_id=r.deployment_id AND d.state IN ('completed','deployed') AND c.deleted_at IS NULL AND NOT p.is_deleted AND c.node_id IS NOT DISTINCT FROM a.node_id) AS current, (COALESCE(h.enabled,TRUE) AND NOT COALESCE(h.paused,FALSE) AND NOT e.sleeping) AS monitoring, ((a.activated_at IS NOT NULL AND (e.current_deployment_id IS NULL OR EXISTS(SELECT 1 FROM deployments selected WHERE selected.id=e.current_deployment_id AND selected.state IN ('completed','deployed')))) OR d.state IN ('failed','cancelled','canceled','stopped') OR c.deleted_at IS NOT NULL OR p.is_deleted OR c.node_id IS DISTINCT FROM a.node_id) AS terminal, (h.environment_id IS NULL OR h.revision_id IS DISTINCT FROM r.id OR h.accounted_excluded IS DISTINCT FROM (NOT COALESCE(h.enabled,TRUE) OR COALESCE(h.paused,FALSE) OR e.sleeping) OR (h.state<>'unknown' AND h.valid_until<=clock_timestamp()) OR COALESCE(a.observed_at>h.accounted_at,FALSE)) AS accounting_due FROM runtime_health_assignments a JOIN runtime_health_revisions r ON r.id=a.revision_id JOIN deployment_containers c ON c.id=a.container_record_id JOIN environments e ON e.id=r.environment_id JOIN projects p ON p.id=r.project_id JOIN deployments d ON d.id=r.deployment_id LEFT JOIN runtime_health_environments h ON h.environment_id=e.id WHERE a.next_reconcile_at<=clock_timestamp() AND NOT EXISTS(SELECT 1 FROM jsonb_array_elements_text($2) blocked WHERE blocked.value::int=COALESCE(a.node_id,0)) ORDER BY a.next_reconcile_at,a.id LIMIT $1";
         let blocked = serde_json::to_value(blocked)
             .map_err(|_| RuntimeHealthError::Configuration { deployment_id: 0 })?;
         let rows = Placement::find_by_statement(sql(
@@ -544,14 +614,17 @@ impl RuntimeHealthService {
                 self.db.execute(sql("UPDATE runtime_health_assignments SET lease_until=CASE WHEN $3 THEN clock_timestamp() ELSE lease_until END,next_reconcile_at=CASE WHEN $3 THEN 'infinity'::timestamptz ELSE clock_timestamp()+interval '5 seconds' END,valid_until=clock_timestamp(),state='unknown',reason='monitoring_inactive' WHERE id=$1 AND epoch=$2 AND EXISTS(SELECT 1 FROM runtime_health_coordinator WHERE owner=$4 AND term=$5 AND expires_at>clock_timestamp())",vec![row.id.into(),row.epoch.into(),quiescent.into(),self.coordinator.into(),term.into()])).await.map_err(|e| db_error("revoke inactive monitoring",e))?;
                 continue;
             }
-            let config: EffectiveProbeRevision = serde_json::from_value(row.configuration.clone())
-                .map_err(|_| RuntimeHealthError::Configuration {
-                    deployment_id: row.deployment_id,
-                })?;
+            let config = EffectiveProbeRevision::load(
+                row.configuration.clone(),
+                row.accepted_statuses.clone(),
+            )
+            .map_err(|_| RuntimeHealthError::Configuration {
+                deployment_id: row.deployment_id,
+            })?;
             if config.unavailable_reason.is_some() {
                 continue;
             }
-            let Some(probe) = config.probe.clone() else {
+            let Some(probe) = config.node_probe() else {
                 continue;
             };
             let needs_renewal = row.session != Some(identity.session)
@@ -692,10 +765,13 @@ impl RuntimeHealthService {
                 .iter()
                 .find(|row| row.id == observation.assignment_id)
                 .ok_or(RuntimeHealthError::StaleReport)?;
-            let config: EffectiveProbeRevision = serde_json::from_value(row.configuration.clone())
-                .map_err(|_| RuntimeHealthError::Configuration {
-                    deployment_id: row.deployment_id,
-                })?;
+            let config = EffectiveProbeRevision::load(
+                row.configuration.clone(),
+                row.accepted_statuses.clone(),
+            )
+            .map_err(|_| RuntimeHealthError::Configuration {
+                deployment_id: row.deployment_id,
+            })?;
             let freshness = config.interval_seconds * 3 + config.timeout_seconds;
             if !seen.insert(observation.assignment_id)
                 || observation.revision != row.revision_id
@@ -704,15 +780,21 @@ impl RuntimeHealthService {
                 || sample.age_ms >= freshness * 1000
                 || observation.sequence > i64::MAX as u64
                 || observation.epoch > i64::MAX as u64
+                || observation.http_status.is_some_and(|status| status > 999)
             {
                 return Err(RuntimeHealthError::StaleReport);
             }
+            let verdict = match config.status_policy() {
+                Some(policy) => policy.judge(&observation),
+                None => Verdict::reported(&observation),
+            };
             // Receipt starts coverage; age only shortens forward freshness.
             // All rows are validated before one atomic current/history write.
             validated.push(serde_json::json!({
                 "id":row.id,"revision":row.revision_id,"container_id":row.container_id,
                 "epoch":observation.epoch as i64,"sequence":observation.sequence as i64,
-                "state":observation.state,"reason":observation.reason,
+                "state":verdict.state,"reason":verdict.reason,
+                "http_status":verdict.http_status,"detail":verdict.detail,
                 "deadline": row.loaded_at + chrono::Duration::milliseconds((freshness * 1000 - sample.age_ms) as i64),
             }));
         }
@@ -723,6 +805,7 @@ impl RuntimeHealthService {
 WITH accepted AS (
  UPDATE runtime_health_assignments a SET
   state=sample.state,reason=sample.reason,last_sequence=sample.sequence,
+  http_status=sample.http_status,detail=sample.detail,
   observed_at=statement_timestamp(),
   valid_until=sample.deadline,
   failure_streak=CASE WHEN c.status IS NOT DISTINCT FROM 'stopped' THEN 0
@@ -731,7 +814,7 @@ WITH accepted AS (
   recovery_streak=CASE WHEN sample.state='healthy' THEN
    CASE WHEN a.valid_until>clock_timestamp() THEN LEAST(a.recovery_streak+1,1000) ELSE 1 END ELSE 0 END,
   unknown_since=CASE WHEN sample.state='unknown' THEN COALESCE(a.unknown_since,clock_timestamp()) ELSE NULL END
- FROM jsonb_to_recordset($1) AS sample(id uuid,revision uuid,container_id text,epoch bigint,sequence bigint,state text,reason text,deadline timestamptz),
+ FROM jsonb_to_recordset($1) AS sample(id uuid,revision uuid,container_id text,epoch bigint,sequence bigint,state text,reason text,http_status smallint,detail text,deadline timestamptz),
   runtime_health_revisions r,deployment_containers c,environments e,deployments d,projects p
  WHERE sample.deadline>clock_timestamp() AND a.id=sample.id AND a.session=$2 AND a.epoch=sample.epoch AND a.last_sequence<sample.sequence
   AND a.lease_until>clock_timestamp() AND a.retired_at IS NULL
@@ -796,8 +879,11 @@ pub struct RuntimeProbeDisplay {
     /// Path an HTTP probe requests, without its query string (a query can
     /// carry a token, so it is never returned). `None` unless `kind` is `http`.
     pub path: Option<String>,
-    /// Status an HTTP probe expects. `None` unless `kind` is `http`.
+    /// Status an HTTP probe expects, when it accepts exactly one code.
     pub expected_status: Option<u16>,
+    /// Codes, classes and ranges an HTTP probe accepts. Empty is the default,
+    /// any response below 500. `None` unless `kind` is `http`.
+    pub accepted_statuses: Option<Vec<String>>,
     pub interval_seconds: u64,
     pub timeout_seconds: u64,
     pub failure_threshold: u32,
@@ -809,19 +895,16 @@ pub struct RuntimeProbeDisplay {
 
 impl EffectiveProbeRevision {
     fn display(&self, required: u32) -> RuntimeProbeDisplay {
-        let (http_path, http_status) = match &self.probe {
-            Some(Probe::Http {
-                path,
-                expected_status,
-            }) => (
-                Some(path.split('?').next().unwrap_or("/").to_string()),
-                Some(*expected_status),
-            ),
-            _ => (None, None),
+        let policy = self.status_policy();
+        let http_path = match &self.probe {
+            Some(Probe::Http { path, .. }) => {
+                Some(path.split('?').next().unwrap_or("/").to_string())
+            }
+            _ => None,
         };
         let description = match &self.probe {
             Some(Probe::Process { stable_for_secs }) => format!("Container Running with unchanged restart count for {stable_for_secs}s. This does not check application progress."),
-            Some(Probe::Http { path, expected_status }) => format!("HTTP GET {} → {expected_status}", path.split('?').next().unwrap_or("/")),
+            Some(Probe::Http { path, expected_status }) => format!("HTTP GET {} → {}", path.split('?').next().unwrap_or("/"), policy.as_ref().map_or_else(|| expected_status.to_string(), StatusPolicy::describe)),
             Some(Probe::Tcp {}) => "Connect to the container's declared TCP port".into(),
             None => "Exec is checked at deployment only. Runtime exec is unavailable until non-destructive cleanup is supported. Command arguments are hidden.".into(),
         };
@@ -830,7 +913,8 @@ impl EffectiveProbeRevision {
             source: self.source.clone(),
             description,
             path: http_path,
-            expected_status: http_status,
+            expected_status: policy.as_ref().and_then(StatusPolicy::only_code),
+            accepted_statuses: policy.as_ref().map(StatusPolicy::patterns),
             interval_seconds: self.interval_seconds,
             timeout_seconds: self.timeout_seconds,
             failure_threshold: self.failure_threshold,
@@ -879,6 +963,11 @@ pub struct RuntimeReplicaHealth {
     pub replica_id: i32,
     pub state: String,
     pub reason: String,
+    /// Status code the latest accepted check was answered with.
+    pub http_status: Option<u16>,
+    /// The reason in words when it is the status code, for example
+    /// "HTTP 401, accepted 2xx".
+    pub detail: Option<String>,
     #[schema(value_type = Option<String>, format = DateTime)]
     pub checked_at: Option<DateTime<Utc>>,
 }
@@ -1069,6 +1158,7 @@ struct EnvironmentView {
     portless: Option<bool>,
     revision_id: Option<Uuid>,
     configuration: Option<serde_json::Value>,
+    accepted_statuses: Option<serde_json::Value>,
     enabled: Option<bool>,
     paused: Option<bool>,
     required_healthy: Option<i32>,
@@ -1088,10 +1178,10 @@ impl RuntimeHealthService {
         project_id: i32,
         environment_id: i32,
     ) -> Result<RuntimeHealthSummary, RuntimeHealthError> {
-        let view = EnvironmentView::find_by_statement(sql("SELECT e.sleeping,p.preset::text AS preset,(SELECT bool_and(c.container_port IS NULL) FROM deployment_containers c WHERE c.deployment_id=e.current_deployment_id AND c.deleted_at IS NULL) AS portless,r.id AS revision_id,r.configuration,h.enabled,h.paused,h.required_healthy,h.state,h.reason,h.valid_until,h.accounted_at,h.eligible_since,h.revision_id AS accounting_revision,(SELECT MIN(a.observed_at) FROM runtime_health_assignments a WHERE a.revision_id=h.revision_id AND a.observed_at>h.accounted_at) AS new_observation_at,clock_timestamp() AS now FROM environments e JOIN projects p ON p.id=e.project_id LEFT JOIN runtime_health_revisions r ON r.deployment_id=e.current_deployment_id LEFT JOIN runtime_health_environments h ON h.environment_id=e.id WHERE e.id=$1 AND e.project_id=$2 AND NOT p.is_deleted",vec![environment_id.into(),project_id.into()])).one(self.db.as_ref()).await.map_err(|e| db_error("read environment runtime health", e))?.ok_or(RuntimeHealthError::NotFound { project_id, environment_id })?;
+        let view = EnvironmentView::find_by_statement(sql("SELECT e.sleeping,p.preset::text AS preset,(SELECT bool_and(c.container_port IS NULL) FROM deployment_containers c WHERE c.deployment_id=e.current_deployment_id AND c.deleted_at IS NULL) AS portless,r.id AS revision_id,r.configuration,r.accepted_statuses,h.enabled,h.paused,h.required_healthy,h.state,h.reason,h.valid_until,h.accounted_at,h.eligible_since,h.revision_id AS accounting_revision,(SELECT MIN(a.observed_at) FROM runtime_health_assignments a WHERE a.revision_id=h.revision_id AND a.observed_at>h.accounted_at) AS new_observation_at,clock_timestamp() AS now FROM environments e JOIN projects p ON p.id=e.project_id LEFT JOIN runtime_health_revisions r ON r.deployment_id=e.current_deployment_id LEFT JOIN runtime_health_environments h ON h.environment_id=e.id WHERE e.id=$1 AND e.project_id=$2 AND NOT p.is_deleted",vec![environment_id.into(),project_id.into()])).one(self.db.as_ref()).await.map_err(|e| db_error("read environment runtime health", e))?.ok_or(RuntimeHealthError::NotFound { project_id, environment_id })?;
         let configuration = view
             .configuration
-            .map(serde_json::from_value::<EffectiveProbeRevision>)
+            .map(|stored| EffectiveProbeRevision::load(stored, view.accepted_statuses))
             .transpose()
             .map_err(|_| RuntimeHealthError::Configuration { deployment_id: 0 })?;
         let configured = configuration.is_some();
@@ -1141,7 +1231,7 @@ impl RuntimeHealthService {
         .to_string();
         let mut replicas = Vec::new();
         if let Some(revision) = view.revision_id {
-            let rows = self.db.query_all(sql("SELECT a.container_record_id,CASE WHEN a.valid_until>clock_timestamp() AND a.lease_until>clock_timestamp() AND c.deleted_at IS NULL AND c.node_id IS NOT DISTINCT FROM a.node_id THEN a.state ELSE 'unknown' END AS state,CASE WHEN a.state='unknown' OR (a.valid_until>clock_timestamp() AND a.lease_until>clock_timestamp()) THEN a.reason ELSE 'stale' END AS reason,a.observed_at FROM runtime_health_assignments a JOIN deployment_containers c ON c.id=a.container_record_id WHERE a.revision_id=$1 AND a.retired_at IS NULL ORDER BY a.container_record_id LIMIT 1000",vec![revision.into()])).await.map_err(|e| db_error("read runtime replicas", e))?;
+            let rows = self.db.query_all(sql("SELECT a.container_record_id,CASE WHEN a.valid_until>clock_timestamp() AND a.lease_until>clock_timestamp() AND c.deleted_at IS NULL AND c.node_id IS NOT DISTINCT FROM a.node_id THEN a.state ELSE 'unknown' END AS state,CASE WHEN a.state='unknown' OR (a.valid_until>clock_timestamp() AND a.lease_until>clock_timestamp()) THEN a.reason ELSE 'stale' END AS reason,CASE WHEN a.valid_until>clock_timestamp() AND a.lease_until>clock_timestamp() AND a.reason IN ('passed','http_status_mismatch') THEN a.http_status END AS http_status,CASE WHEN a.valid_until>clock_timestamp() AND a.lease_until>clock_timestamp() AND a.reason IN ('http_status_mismatch','agent_update_required') THEN a.detail END AS detail,a.observed_at FROM runtime_health_assignments a JOIN deployment_containers c ON c.id=a.container_record_id WHERE a.revision_id=$1 AND a.retired_at IS NULL ORDER BY a.container_record_id LIMIT 1000",vec![revision.into()])).await.map_err(|e| db_error("read runtime replicas", e))?;
             for row in rows {
                 replicas.push(RuntimeReplicaHealth {
                     replica_id: row
@@ -1158,6 +1248,19 @@ impl RuntimeHealthService {
                             .map_err(|e| db_error("decode replica reason", e))?
                     } else {
                         reason.clone()
+                    },
+                    http_status: if active {
+                        row.try_get::<Option<i16>>("", "http_status")
+                            .map_err(|e| db_error("decode replica status code", e))?
+                            .and_then(|status| u16::try_from(status).ok())
+                    } else {
+                        None
+                    },
+                    detail: if active {
+                        row.try_get("", "detail")
+                            .map_err(|e| db_error("decode replica detail", e))?
+                    } else {
+                        None
                     },
                     checked_at: row
                         .try_get("", "observed_at")
@@ -1367,8 +1470,12 @@ mod tests {
         let db = database.connection_arc();
         db.execute_unprepared("CREATE TABLE projects(id INTEGER PRIMARY KEY,preset TEXT NOT NULL,is_deleted BOOLEAN NOT NULL DEFAULT FALSE); CREATE TABLE environments(id INTEGER PRIMARY KEY,project_id INTEGER NOT NULL,current_deployment_id INTEGER,sleeping BOOLEAN NOT NULL DEFAULT FALSE,deleted_at TIMESTAMPTZ); CREATE TABLE deployments(id INTEGER PRIMARY KEY,project_id INTEGER NOT NULL,environment_id INTEGER NOT NULL,state TEXT NOT NULL); CREATE TABLE nodes(id INTEGER PRIMARY KEY); CREATE TABLE alarms(id INTEGER PRIMARY KEY,alarm_type TEXT,status TEXT,metadata JSONB,project_id INTEGER); CREATE TABLE deployment_containers(id INTEGER PRIMARY KEY,deployment_id INTEGER NOT NULL,container_id TEXT NOT NULL,container_port INTEGER,node_id INTEGER,deleted_at TIMESTAMPTZ,status TEXT); INSERT INTO projects(id,preset) VALUES(1,'dockerfile'); INSERT INTO environments(id,project_id,current_deployment_id) VALUES(2,1,3); INSERT INTO deployments VALUES(3,1,2,'completed'); INSERT INTO nodes VALUES(5),(6);").await?;
         db.execute(sql("INSERT INTO deployment_containers(id,deployment_id,container_id,container_port) VALUES(4,3,$1,NULL)",vec!["a".repeat(64).into()])).await?;
+        let manager = SchemaManager::new(db.as_ref());
         temps_migrations::RuntimeHealthMigration
-            .up(&SchemaManager::new(db.as_ref()))
+            .up(&manager)
+            .await?;
+        temps_migrations::RuntimeHealthStatusesMigration
+            .up(&manager)
             .await?;
         let service = RuntimeHealthService::new(
             db,
@@ -1395,7 +1502,7 @@ mod tests {
             .unwrap();
     }
     async fn placement(service: &RuntimeHealthService) -> Placement {
-        Placement::find_by_statement(sql("SELECT a.*,clock_timestamp() AS loaded_at,r.project_id,r.environment_id,r.deployment_id,r.configuration,c.container_id,c.container_port,TRUE AS current,TRUE AS monitoring,TRUE AS terminal,TRUE AS accounting_due FROM runtime_health_assignments a JOIN runtime_health_revisions r ON r.id=a.revision_id JOIN deployment_containers c ON c.id=a.container_record_id",vec![])).one(service.db.as_ref()).await.unwrap().unwrap()
+        Placement::find_by_statement(sql("SELECT a.*,clock_timestamp() AS loaded_at,r.project_id,r.environment_id,r.deployment_id,r.configuration,r.accepted_statuses,c.container_id,c.container_port,TRUE AS current,TRUE AS monitoring,TRUE AS terminal,TRUE AS accounting_due FROM runtime_health_assignments a JOIN runtime_health_revisions r ON r.id=a.revision_id JOIN deployment_containers c ON c.id=a.container_record_id",vec![])).one(service.db.as_ref()).await.unwrap().unwrap()
     }
     async fn grant(service: &RuntimeHealthService, row: &Placement, session: Uuid) -> i64 {
         let lease=service.db.query_one(sql("INSERT INTO runtime_health_coordinator(owner,expires_at) VALUES($1,clock_timestamp()+interval '1 hour') RETURNING term",vec![service.coordinator.into()])).await.unwrap().unwrap();
@@ -1412,6 +1519,7 @@ mod tests {
                 sequence,
                 state: HealthState::Healthy,
                 reason: HealthReason::Passed,
+                http_status: None,
             },
             age_ms: 0,
         }
@@ -1885,7 +1993,8 @@ mod tests {
         .display(1);
         assert_eq!(display.kind, "http");
         assert_eq!(display.path.as_deref(), Some("/api/healthz"));
-        assert_eq!(display.expected_status, Some(http.status));
+        assert_eq!(display.expected_status, None);
+        assert_eq!(display.accepted_statuses.as_deref(), Some(&[][..]));
         let json = serde_json::to_value(&display).unwrap();
         assert_eq!(json["path"], "/api/healthz");
         assert!(!json.to_string().contains("private-value"));
@@ -1895,7 +2004,314 @@ mod tests {
         assert_ne!(portless.kind, "http");
         assert_eq!(portless.path, None);
         assert_eq!(portless.expected_status, None);
+        assert_eq!(portless.accepted_statuses, None);
     }
+    fn http_health(statuses: &[&str]) -> HealthCheckConfig {
+        HealthCheckConfig {
+            probe_type: Some("http".into()),
+            accepted_statuses: statuses.iter().map(ToString::to_string).collect(),
+            ..Default::default()
+        }
+    }
+
+    fn http_config(health: &HealthCheckConfig, source: &str) -> EffectiveProbeRevision {
+        EffectiveProbeRevision::resolve(health, Some(8080), None, source, 1)
+    }
+
+    /// The configuration a release before `accepted_statuses` stored.
+    fn legacy(status: u16, source: &str) -> serde_json::Value {
+        let mut stored = serde_json::to_value(EffectiveProbeRevision {
+            accepted_statuses: None,
+            ..http_config(&HealthCheckConfig::default(), source)
+        })
+        .unwrap();
+        stored["probe"]["expected_status"] = status.into();
+        stored
+    }
+
+    fn answer(row: &Placement, sequence: u64, status: Option<u16>) -> TimedObservation {
+        let mut sample = sample(row, sequence);
+        if status != Some(200) {
+            sample.observation.state = HealthState::Unhealthy;
+            sample.observation.reason = HealthReason::HttpStatusMismatch;
+        }
+        sample.observation.http_status = status;
+        sample
+    }
+
+    #[test]
+    fn a_stored_code_keeps_meaning_exactly_that_code_and_only_unset_takes_the_default() {
+        for (status, source, accepted) in [
+            (200, "automatic", vec![]),
+            (200, "repository", vec!["200"]),
+            (200, "deployment_settings", vec!["200"]),
+            (204, "repository", vec!["204"]),
+            (404, "deployment_settings", vec!["404"]),
+        ] {
+            let revision = EffectiveProbeRevision::load(legacy(status, source), None).unwrap();
+            let display = revision.display(1);
+            assert_eq!(
+                display.accepted_statuses.as_deref(),
+                Some(&accepted.iter().map(ToString::to_string).collect::<Vec<_>>()[..]),
+                "{status} from {source}"
+            );
+            assert_eq!(
+                display.expected_status,
+                (!accepted.is_empty()).then_some(status),
+                "{status} from {source}"
+            );
+            // The node compares with a code every version takes.
+            let Some(Probe::Http {
+                expected_status, ..
+            }) = revision.node_probe()
+            else {
+                panic!("an HTTP probe");
+            };
+            assert_eq!(expected_status, if status == 204 { 204 } else { 200 });
+        }
+    }
+
+    #[test]
+    fn a_new_revision_records_what_was_configured() {
+        let status = |status| HealthCheckConfig {
+            status: Some(status),
+            ..http_health(&[])
+        };
+        for (health, accepted, only) in [
+            (HealthCheckConfig::default(), vec![], None),
+            (status(200), vec!["200"], Some(200)),
+            (status(204), vec!["204"], Some(204)),
+            (http_health(&["200"]), vec!["200"], Some(200)),
+            (
+                http_health(&["2xx", "401", "503"]),
+                vec!["2xx", "401", "503"],
+                None,
+            ),
+        ] {
+            let revision = http_config(&health, "repository");
+            assert_eq!(revision.unavailable_reason, None);
+            let display = revision.display(1);
+            assert_eq!(display.accepted_statuses.unwrap(), accepted);
+            assert_eq!(display.expected_status, only);
+        }
+        // Bad syntax that reached this point is never silently the default.
+        assert!(http_config(&http_health(&["6xx"]), "repository")
+            .unavailable_reason
+            .is_some());
+        assert!(validate_health(&http_health(&["6xx"]))
+            .unwrap_err()
+            .contains("6xx"));
+        assert!(validate_health(&http_health(&["2xx", "401"])).is_ok());
+    }
+
+    /// The previous binary refuses unknown keys in `configuration` and must
+    /// keep reading revisions this one stores.
+    #[tokio::test]
+    async fn the_accepted_codes_are_stored_beside_the_configuration(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (_database, service) = setup().await?;
+        let health = http_health(&["2xx", "401"]);
+        save_revision(
+            service.db.as_ref(),
+            1,
+            2,
+            3,
+            http_config(&health, "repository"),
+        )
+        .await?;
+        let row = placement(&service).await;
+        assert!(row.configuration.get("accepted_statuses").is_none());
+        assert_eq!(
+            row.accepted_statuses,
+            Some(serde_json::json!(["2xx", "401"]))
+        );
+        let probe = service.summary(1, 2).await?.probe.unwrap();
+        assert_eq!(probe.accepted_statuses.unwrap(), ["2xx", "401"]);
+        assert_eq!(probe.description, "HTTP GET / → 2xx, 401");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_control_plane_judges_the_reported_code_and_says_what_it_was(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        for (statuses, answered, state, detail) in [
+            (&[][..], 401, "healthy", None),
+            (&[][..], 404, "healthy", None),
+            (
+                &[][..],
+                503,
+                "unhealthy",
+                Some("HTTP 503, accepted any response below 500"),
+            ),
+            (
+                &["2xx"][..],
+                401,
+                "unhealthy",
+                Some("HTTP 401, accepted 2xx"),
+            ),
+            (&["2xx", "401"][..], 401, "healthy", None),
+            (
+                &["503"][..],
+                200,
+                "unhealthy",
+                Some("HTTP 200, accepted 503"),
+            ),
+        ] {
+            let (_database, service) = setup().await?;
+            save_revision(
+                service.db.as_ref(),
+                1,
+                2,
+                3,
+                http_config(&http_health(statuses), "repository"),
+            )
+            .await?;
+            let row = placement(&service).await;
+            let session = Uuid::new_v4();
+            let term = grant(&service, &row, session).await;
+            service
+                .accept(&row, session, answer(&row, 1, Some(answered)), term)
+                .await?;
+            service.account_environment(2, term).await?;
+            let summary = service.summary(1, 2).await?;
+            assert_eq!(summary.state, state, "{answered} with {statuses:?}");
+            let replica = &summary.replicas[0];
+            assert_eq!(replica.state, state);
+            assert_eq!(replica.http_status, Some(answered));
+            assert_eq!(replica.detail.as_deref(), detail);
+        }
+        Ok(())
+    }
+
+    /// A revision stored by the previous release, which had no list.
+    #[tokio::test]
+    async fn a_running_deployment_of_the_previous_release_keeps_its_meaning(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        for (status, source, answered, state) in [
+            (200, "automatic", 401, "healthy"),
+            (200, "repository", 401, "unhealthy"),
+            (204, "repository", 200, "unhealthy"),
+            (204, "repository", 204, "healthy"),
+        ] {
+            let (_database, service) = setup().await?;
+            service
+                .db
+                .execute(sql(
+                    "INSERT INTO runtime_health_revisions(id,project_id,environment_id,deployment_id,configuration) VALUES($1,1,2,3,$2)",
+                    vec![Uuid::new_v4().into(), legacy(status, source).into()],
+                ))
+                .await?;
+            // A retry records the assignments and leaves the revision alone.
+            save_revision(
+                service.db.as_ref(),
+                1,
+                2,
+                3,
+                http_config(&HealthCheckConfig::default(), source),
+            )
+            .await?;
+            let row = placement(&service).await;
+            assert_eq!(row.accepted_statuses, None);
+            let session = Uuid::new_v4();
+            let term = grant(&service, &row, session).await;
+            service
+                .accept(&row, session, answer(&row, 1, Some(answered)), term)
+                .await?;
+            service.account_environment(2, term).await?;
+            assert_eq!(
+                service.summary(1, 2).await?.state,
+                state,
+                "{answered} with {status} from {source}"
+            );
+        }
+        Ok(())
+    }
+
+    /// New control plane, old agent: it does not say which code was answered.
+    #[tokio::test]
+    async fn an_older_agent_leaves_an_undecidable_answer_unknown_and_says_why(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (_database, service) = setup().await?;
+        save_revision(
+            service.db.as_ref(),
+            1,
+            2,
+            3,
+            http_config(&http_health(&[]), "repository"),
+        )
+        .await?;
+        let row = placement(&service).await;
+        let session = Uuid::new_v4();
+        let term = grant(&service, &row, session).await;
+        service.db.execute_unprepared("UPDATE runtime_health_assignments SET activated_at=clock_timestamp()-interval '5 minutes'").await?;
+        for sequence in 1..=5 {
+            service
+                .accept(&row, session, answer(&row, sequence, None), term)
+                .await?;
+        }
+        service.account_environment(2, term).await?;
+        let summary = service.summary(1, 2).await?;
+        assert_eq!(summary.state, "unknown");
+        assert_eq!(summary.replicas[0].reason, AGENT_UPDATE_REQUIRED);
+        assert_eq!(summary.replicas[0].http_status, None);
+        assert_eq!(
+            summary.replicas[0].detail.as_deref(),
+            Some("HTTP status other than 200; the worker's agent must be updated to report which (accepted any response below 500)")
+        );
+        // Never a failed probe; after two minutes, lost monitoring.
+        service.stage_alarms(vec![row.id], term).await?;
+        assert_eq!(count(&service, "runtime_health_alarm_outbox").await, 0);
+        service.db.execute_unprepared("UPDATE runtime_health_assignments SET unknown_since=clock_timestamp()-interval '121 seconds'").await?;
+        service.stage_alarms(vec![row.id], term).await?;
+        let event = service
+            .db
+            .query_one(sql(
+                "SELECT event_type FROM runtime_health_alarm_outbox",
+                vec![],
+            ))
+            .await?
+            .unwrap();
+        assert_eq!(event.try_get::<String>("", "event_type")?, "fire_lost");
+        // The agent was updated.
+        service
+            .accept(&row, session, answer(&row, 6, Some(404)), term)
+            .await?;
+        service.account_environment(2, term).await?;
+        assert_eq!(service.summary(1, 2).await?.state, "healthy");
+        Ok(())
+    }
+
+    #[test]
+    fn an_alarm_names_the_code_only_when_it_is_the_reason() {
+        let delivery = |reason: &str, detail: Option<&str>| AlarmDelivery {
+            id: Uuid::nil(),
+            assignment_id: Uuid::nil(),
+            event_type: "fire_probe".into(),
+            project_id: None,
+            environment_id: None,
+            deployment_id: None,
+            container_record_id: None,
+            current: true,
+            alarm_state: None,
+            monitoring_lost: None,
+            reason: Some(reason.into()),
+            detail: detail.map(Into::into),
+        };
+        let failed = delivery("http_status_mismatch", Some("HTTP 401, accepted 2xx"));
+        assert!(failed
+            .message(true)
+            .ends_with("threshold. Last check: HTTP 401, accepted 2xx."));
+        assert!(!failed.message(false).contains("401"));
+        assert!(!delivery("connection_failed", None)
+            .message(true)
+            .contains("Last check"));
+        assert!(
+            delivery(AGENT_UPDATE_REQUIRED, Some("HTTP status other than 200"))
+                .message(false)
+                .ends_with("Last check: HTTP status other than 200.")
+        );
+    }
+
     #[tokio::test]
     async fn pause_closes_prior_coverage_and_rejects_fresh_samples_until_resumed(
     ) -> Result<(), Box<dyn std::error::Error>> {
@@ -2198,6 +2614,31 @@ struct AlarmDelivery {
     current: bool,
     alarm_state: Option<String>,
     monitoring_lost: Option<bool>,
+    reason: Option<String>,
+    detail: Option<String>,
+}
+
+impl AlarmDelivery {
+    /// What the latest check found, when the status code is the reason.
+    fn message(&self, probe: bool) -> String {
+        let detail = self.detail.as_deref().filter(|_| {
+            self.reason.as_deref()
+                == Some(if probe {
+                    "http_status_mismatch"
+                } else {
+                    AGENT_UPDATE_REQUIRED
+                })
+        });
+        let message = if probe {
+            "The assigned replica failed its authorized runtime probe for the configured failure threshold."
+        } else {
+            "Fresh authorized observations are unavailable. Application availability is unknown; the application has not been restarted or stopped."
+        };
+        match detail {
+            Some(detail) => format!("{message} Last check: {detail}."),
+            None => message.to_string(),
+        }
+    }
 }
 
 impl RuntimeHealthService {
@@ -2213,7 +2654,7 @@ impl RuntimeHealthService {
         }
         let ids = serde_json::to_value(ids)
             .map_err(|_| RuntimeHealthError::Configuration { deployment_id: 0 })?;
-        let rows=AlarmCandidate::find_by_statement(sql("SELECT a.id,r.configuration,a.state,COALESCE(a.valid_until>clock_timestamp() AND a.lease_until>clock_timestamp(),FALSE) AS fresh,((a.state='unknown' AND a.reason IN ('runtime_unavailable','unauthorized','endpoint_unavailable','identity_mismatch','cancelled','authorization_failed') AND a.unknown_since<clock_timestamp()-interval '120 seconds') OR COALESCE(LEAST(a.valid_until,a.lease_until),a.activated_at,a.created_at)<clock_timestamp()-interval '120 seconds') AS lost,(a.retired_at IS NOT NULL OR e.current_deployment_id IS DISTINCT FROM r.deployment_id OR d.state NOT IN ('completed','deployed') OR c.deleted_at IS NOT NULL OR c.status IS NOT DISTINCT FROM 'stopped' OR p.is_deleted OR NOT COALESCE(h.enabled,TRUE) OR COALESCE(h.paused,FALSE) OR e.sleeping OR r.configuration->>'unavailable_reason' IS NOT NULL) AS inactive,a.failure_streak,a.recovery_streak,a.alarm_state,a.monitoring_lost FROM runtime_health_assignments a JOIN runtime_health_revisions r ON r.id=a.revision_id JOIN deployment_containers c ON c.id=a.container_record_id JOIN environments e ON e.id=r.environment_id JOIN deployments d ON d.id=r.deployment_id JOIN projects p ON p.id=r.project_id LEFT JOIN runtime_health_environments h ON h.environment_id=e.id WHERE a.id IN (SELECT value::uuid FROM jsonb_array_elements_text($1)) ORDER BY a.id FOR UPDATE OF a",vec![ids.into()])).all(&transaction).await.map_err(|e| db_error("load runtime alarm transitions",e))?;
+        let rows=AlarmCandidate::find_by_statement(sql("SELECT a.id,r.configuration,a.state,COALESCE(a.valid_until>clock_timestamp() AND a.lease_until>clock_timestamp(),FALSE) AS fresh,((a.state='unknown' AND a.reason IN ('runtime_unavailable','unauthorized','endpoint_unavailable','identity_mismatch','cancelled','authorization_failed','agent_update_required') AND a.unknown_since<clock_timestamp()-interval '120 seconds') OR COALESCE(LEAST(a.valid_until,a.lease_until),a.activated_at,a.created_at)<clock_timestamp()-interval '120 seconds') AS lost,(a.retired_at IS NOT NULL OR e.current_deployment_id IS DISTINCT FROM r.deployment_id OR d.state NOT IN ('completed','deployed') OR c.deleted_at IS NOT NULL OR c.status IS NOT DISTINCT FROM 'stopped' OR p.is_deleted OR NOT COALESCE(h.enabled,TRUE) OR COALESCE(h.paused,FALSE) OR e.sleeping OR r.configuration->>'unavailable_reason' IS NOT NULL) AS inactive,a.failure_streak,a.recovery_streak,a.alarm_state,a.monitoring_lost FROM runtime_health_assignments a JOIN runtime_health_revisions r ON r.id=a.revision_id JOIN deployment_containers c ON c.id=a.container_record_id JOIN environments e ON e.id=r.environment_id JOIN deployments d ON d.id=r.deployment_id JOIN projects p ON p.id=r.project_id LEFT JOIN runtime_health_environments h ON h.environment_id=e.id WHERE a.id IN (SELECT value::uuid FROM jsonb_array_elements_text($1)) ORDER BY a.id FOR UPDATE OF a",vec![ids.into()])).all(&transaction).await.map_err(|e| db_error("load runtime alarm transitions",e))?;
         for row in rows {
             let config: EffectiveProbeRevision = serde_json::from_value(row.configuration)
                 .map_err(|_| RuntimeHealthError::Configuration { deployment_id: 0 })?;
@@ -2275,7 +2716,7 @@ impl RuntimeHealthService {
         let Some(alarms) = self.alarms.get() else {
             return Ok(());
         };
-        let events=AlarmDelivery::find_by_statement(sql("SELECT o.id,o.assignment_id,o.event_type,r.project_id,r.environment_id,r.deployment_id,a.container_record_id,COALESCE(a.retired_at IS NULL AND e.current_deployment_id=r.deployment_id AND d.state IN ('completed','deployed') AND c.deleted_at IS NULL AND c.status IS DISTINCT FROM 'stopped' AND NOT e.sleeping AND COALESCE(h.enabled,TRUE) AND NOT COALESCE(h.paused,FALSE),FALSE) AS current,a.alarm_state,a.monitoring_lost FROM runtime_health_alarm_outbox o LEFT JOIN runtime_health_assignments a ON a.id=o.assignment_id LEFT JOIN runtime_health_revisions r ON r.id=a.revision_id LEFT JOIN deployments d ON d.id=r.deployment_id LEFT JOIN environments e ON e.id=r.environment_id LEFT JOIN deployment_containers c ON c.id=a.container_record_id LEFT JOIN runtime_health_environments h ON h.environment_id=e.id WHERE o.delivered_at IS NULL AND o.ready_at<=clock_timestamp() AND EXISTS(SELECT 1 FROM runtime_health_coordinator WHERE owner=$1 AND term=$2 AND expires_at>clock_timestamp()) ORDER BY o.ready_at,o.id LIMIT 100",vec![self.coordinator.into(),term.into()])).all(self.db.as_ref()).await.map_err(|e| db_error("load runtime alarm outbox",e))?;
+        let events=AlarmDelivery::find_by_statement(sql("SELECT o.id,o.assignment_id,o.event_type,r.project_id,r.environment_id,r.deployment_id,a.container_record_id,COALESCE(a.retired_at IS NULL AND e.current_deployment_id=r.deployment_id AND d.state IN ('completed','deployed') AND c.deleted_at IS NULL AND c.status IS DISTINCT FROM 'stopped' AND NOT e.sleeping AND COALESCE(h.enabled,TRUE) AND NOT COALESCE(h.paused,FALSE),FALSE) AS current,a.alarm_state,a.monitoring_lost,a.reason,a.detail FROM runtime_health_alarm_outbox o LEFT JOIN runtime_health_assignments a ON a.id=o.assignment_id LEFT JOIN runtime_health_revisions r ON r.id=a.revision_id LEFT JOIN deployments d ON d.id=r.deployment_id LEFT JOIN environments e ON e.id=r.environment_id LEFT JOIN deployment_containers c ON c.id=a.container_record_id LEFT JOIN runtime_health_environments h ON h.environment_id=e.id WHERE o.delivered_at IS NULL AND o.ready_at<=clock_timestamp() AND EXISTS(SELECT 1 FROM runtime_health_coordinator WHERE owner=$1 AND term=$2 AND expires_at>clock_timestamp()) ORDER BY o.ready_at,o.id LIMIT 100",vec![self.coordinator.into(),term.into()])).all(self.db.as_ref()).await.map_err(|e| db_error("load runtime alarm outbox",e))?;
         for event in events {
             let probe = event.event_type.ends_with("probe");
             let alarm_type = if probe {
@@ -2297,7 +2738,7 @@ impl RuntimeHealthService {
                 if existing.is_some() {
                     Ok(())
                 } else {
-                    alarms.fire_runtime_alarm(FireAlarmRequest { project_id:event.project_id,environment_id:event.environment_id,deployment_id:event.deployment_id,container_id:event.container_record_id,service_id:None,alarm_type,severity:if probe { AlarmSeverity::Critical } else { AlarmSeverity::Warning },title:if probe { "Runtime health probe failed" } else { "Runtime health monitoring lost" }.into(),message:if probe { "The assigned replica failed its authorized runtime probe for the configured failure threshold." } else { "Fresh authorized observations are unavailable. Application availability is unknown; the application has not been restarted or stopped." }.into(),metadata:Some(serde_json::json!({"runtime_health_assignment":event.assignment_id,"runtime_health_event":event.id})) },event.assignment_id,event.id,self.coordinator,term).await.map(|_|())
+                    alarms.fire_runtime_alarm(FireAlarmRequest { project_id:event.project_id,environment_id:event.environment_id,deployment_id:event.deployment_id,container_id:event.container_record_id,service_id:None,alarm_type,severity:if probe { AlarmSeverity::Critical } else { AlarmSeverity::Warning },title:if probe { "Runtime health probe failed" } else { "Runtime health monitoring lost" }.into(),message:event.message(probe),metadata:Some(serde_json::json!({"runtime_health_assignment":event.assignment_id,"runtime_health_event":event.id})) },event.assignment_id,event.id,self.coordinator,term).await.map(|_|())
                 }
             } else if !firing && !should_fire {
                 alarms

@@ -40,8 +40,16 @@ pub enum ExecutionOwner {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Probe {
-    Process { stable_for_secs: u64 },
-    Http { path: String, expected_status: u16 },
+    Process {
+        stable_for_secs: u64,
+    },
+    Http {
+        path: String,
+        /// The code a host compares the answer with. A 2xx code, which every
+        /// version of the protocol accepts; what counts as healthy is wider
+        /// and is the control plane's decision ([`Observation::http_status`]).
+        expected_status: u16,
+    },
     Tcp {},
 }
 
@@ -233,6 +241,11 @@ pub struct Observation {
     pub sequence: u64,
     pub state: HealthState,
     pub reason: HealthReason,
+    /// The status code an HTTP probe was answered with. The control plane
+    /// decides from it whether the answer is healthy. `None` without an
+    /// answer, and from a host that predates the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]

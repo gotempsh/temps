@@ -321,15 +321,22 @@ Override the defaults in `.temps.yaml`:
 health:
   type: http
   path: /health
+  accepted_statuses: [2xx, 401]
 ```
 
 <Properties>
   <Property name="path" type="string">
     HTTP path to check. Defaults to `/`.
   </Property>
+  <Property name="accepted_statuses" type="list">
+    Status codes that count as healthy for the [checks after the deployment](#runtime-status-codes): codes (`401`), classes (`2xx`) and ranges (`200-299`), at most 10. Defaults to any response below 500.
+  </Property>
+  <Property name="status" type="number">
+    One exact status code. `status: 204` means the same as `accepted_statuses: [204]`; set one of them, not both.
+  </Property>
 </Properties>
 
-HTTP keeps the existing readiness rules above. Its retry cadence and accepted status codes are unchanged by selecting a probe type.
+HTTP keeps the existing readiness rules above. Its retry cadence and the status codes the deployment itself accepts are unchanged by selecting a probe type and by `accepted_statuses`.
 
 A minimal health endpoint:
 
@@ -416,6 +423,25 @@ Open **Monitoring → Uptime** to see the effective probe kind, source, timing, 
 
 Availability is `healthy / (healthy + unhealthy)` time. Coverage is `observed / eligible` time. Missing observations stay **unknown**, reducing coverage without becoming either success or outage. An environment with no observed time shows a dash for availability. Intentionally paused or sleeping time is excluded. Pause and resume controls are on the runtime health panel.
 
+#### Healthy status codes {{ anchor: true, id: 'runtime-status-codes' }}
+
+By default an HTTP probe is healthy on **any response below 500**: a redirect to a login, a `401` on an API or a `404` on `/` still means the application is running. That covers everything the deployment itself accepts (`2xx`, `3xx`, `404` and `405`), so a deployment that went live is not reported unhealthy for its status code alone. A `5xx` is never healthy unless you list it.
+
+To be stricter, or to accept a `5xx` on purpose, choose **Healthy status codes** next to the health probe in the deployment settings, or set `accepted_statuses` in `.temps.yaml` or through the [API](#configuring-probes-through-the-api). It applies from the next deployment on.
+
+| Choice | `accepted_statuses` | Healthy |
+| --- | --- | --- |
+| Any response below 500 (default) | `[]` or unset | 100–499 |
+| 2xx and 3xx | `["2xx", "3xx"]` | 200–399 |
+| Only 200 | `["200"]` | 200 |
+| Custom | for example `["200-204", "401"]` | the codes you list |
+
+Redirects are not followed: the code your application answers with is the one compared. A failure names it, in the replica's reason and in the alarm: `HTTP 401, accepted 2xx`.
+
+**Upgrading.** An exact `status` you set keeps meaning that code and nothing else. A check with no code set takes the default above, right away. The deployment settings page used to store `status: 200` on every save without showing it; the upgrade removes that value from project settings that match what the page stored, so those projects take the default from their next deployment on. Choose **Only 200** to have it back. An exact code in `.temps.yaml`, in an environment's settings, or recorded with a build you promote or roll back to is kept.
+
+**Workers on an older version.** A worker whose agent predates this setting does not report which code was answered. Its replicas are then only healthy or unhealthy when that is certain; otherwise they are **unknown** with the reason “agent update required”, and the monitoring warning is raised after two minutes. Update Temps on the worker to resolve it.
+
 A process probe confirms lifecycle stability, not useful application progress. Runtime exec is explicitly unavailable, with a link to choose process, HTTP or TCP. Exec argv and application output are not exposed in uptime details.
 
 The control plane coordinates policy and history; each worker runs its own bounded scheduler. A combined single-host installation embeds that scheduler in `temps serve`. A Docker-free control plane needs no local workloads or Docker socket. Separate worker agents require mTLS and current runtime-health support; legacy agents report unavailable rather than using plaintext or generic exec. A disconnected worker may finish its existing read-only execution lease for at most 120 seconds. Lease expiry never stops or restarts the application.
@@ -439,6 +465,16 @@ Co-located `temps serve` and `temps agent` processes sharing one Docker daemon a
   "health": { "type": "process", "stable_for": 15 }
 }
 ```
+
+The status codes an HTTP probe accepts are part of the same object:
+
+```json
+{
+  "health": { "type": "http", "path": "/ready", "accepted_statuses": ["2xx", "401"] }
+}
+```
+
+An entry that is not a code from 100 to 599, a class or a range, or a request with both `status` and `accepted_statuses`, is refused with `400`. `health` replaces the saved object, so send its other fields as well. `GET /api/projects/{project_id}/environments/{environment_id}/runtime-health` returns what the current deployment accepts as `probe.accepted_statuses` (empty is the default), and what each replica answered as `http_status` and `detail`.
 
 For project updates, send `"health": {}` to restore automatic probe selection and reset probe-specific fields. Omitting `health` or sending `"health": null` leaves the saved project probe unchanged.
 

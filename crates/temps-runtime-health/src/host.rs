@@ -82,6 +82,43 @@ pub struct ReportBatch {
     pub observations: Vec<TimedObservation>,
 }
 
+impl ReportBatch {
+    /// The batch as a control plane that predates
+    /// [`Observation::http_status`] reads it: it refuses unknown fields, so a
+    /// remote host leaves the field out unless the control plane asked for it.
+    pub fn without_http_status(mut self) -> Self {
+        for sample in &mut self.observations {
+            sample.observation.http_status = None;
+        }
+        self
+    }
+}
+
+/// The path and query a control plane requests a report at.
+pub const REPORT_PATH: &str = "/agent/runtime-health/report?http_status=true";
+
+/// Query of a report request. An agent that predates it ignores a query, so a
+/// control plane always sends it and reads a missing status as "not reported".
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct ReportQuery {
+    /// Include the status code HTTP probes were answered with.
+    #[serde(default)]
+    pub http_status: bool,
+}
+
+impl ReportQuery {
+    /// What of the batch its reader asked for. A control plane that predates
+    /// the status code refuses a report that carries one.
+    pub fn select(self, batch: ReportBatch) -> ReportBatch {
+        if self.http_status {
+            batch
+        } else {
+            batch.without_http_status()
+        }
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum HostError {
     #[error("Runtime health host journal operation {operation} failed: {source}")]
@@ -969,6 +1006,7 @@ mod worker_report_round_trip_tests {
             sequence: 3,
             state: crate::HealthState::Unhealthy,
             reason: crate::HealthReason::HttpStatusMismatch,
+            http_status: Some(401),
         };
         let report = ReportBatch {
             collection_epoch: 2,
@@ -988,5 +1026,106 @@ mod worker_report_round_trip_tests {
         let mut unexpected = serde_json::to_value(&report).unwrap();
         unexpected["body"] = serde_json::json!("forbidden response body");
         assert!(serde_json::from_value::<ReportBatch>(unexpected).is_err());
+    }
+    /// The report contract of releases without `http_status`, which refuse
+    /// unknown fields on both sides.
+    #[derive(Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct OldObservation {
+        assignment_id: Uuid,
+        revision: Uuid,
+        placement_generation: u64,
+        epoch: u64,
+        sequence: u64,
+        state: crate::HealthState,
+        reason: crate::HealthReason,
+    }
+    #[derive(Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct OldTimedObservation {
+        observation: OldObservation,
+        age_ms: u64,
+    }
+    #[derive(Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct OldReportBatch {
+        collection_epoch: u64,
+        session: Uuid,
+        challenge: Uuid,
+        observations: Vec<OldTimedObservation>,
+    }
+
+    fn batch() -> ReportBatch {
+        ReportBatch {
+            collection_epoch: 2,
+            session: Uuid::new_v4(),
+            challenge: Uuid::new_v4(),
+            observations: vec![TimedObservation {
+                observation: crate::Observation {
+                    assignment_id: Uuid::new_v4(),
+                    revision: Uuid::new_v4(),
+                    placement_generation: 1,
+                    epoch: 2,
+                    sequence: 3,
+                    state: crate::HealthState::Unhealthy,
+                    reason: crate::HealthReason::HttpStatusMismatch,
+                    http_status: Some(401),
+                },
+                age_ms: 20,
+            }],
+        }
+    }
+
+    /// New node, old control plane: it never asks for the status, and would
+    /// refuse the whole report if it were there.
+    #[test]
+    fn a_report_without_the_status_is_what_an_older_control_plane_reads() {
+        let full = serde_json::to_vec(&batch()).unwrap();
+        assert!(serde_json::from_slice::<OldReportBatch>(&full).is_err());
+        let reduced = serde_json::to_vec(&batch().without_http_status()).unwrap();
+        let decoded: OldReportBatch = serde_json::from_slice(&reduced).unwrap();
+        assert_eq!(
+            decoded.observations[0].observation.reason,
+            crate::HealthReason::HttpStatusMismatch
+        );
+    }
+
+    /// Old node, new control plane: the report reads, with no status.
+    #[test]
+    fn a_report_of_an_older_node_reads_without_a_status() {
+        let old = OldReportBatch {
+            collection_epoch: 2,
+            session: Uuid::new_v4(),
+            challenge: Uuid::new_v4(),
+            observations: vec![OldTimedObservation {
+                observation: OldObservation {
+                    assignment_id: Uuid::new_v4(),
+                    revision: Uuid::new_v4(),
+                    placement_generation: 1,
+                    epoch: 2,
+                    sequence: 3,
+                    state: crate::HealthState::Unhealthy,
+                    reason: crate::HealthReason::HttpStatusMismatch,
+                },
+                age_ms: 20,
+            }],
+        };
+        let decoded: ReportBatch =
+            serde_json::from_slice(&serde_json::to_vec(&old).unwrap()).unwrap();
+        assert_eq!(decoded.observations[0].observation.http_status, None);
+    }
+
+    /// The assignment a node is given has not changed shape, so every version
+    /// on either side reads it, and so does a journal left by either.
+    #[test]
+    fn an_http_probe_keeps_its_wire_shape() {
+        assert_eq!(
+            serde_json::to_value(crate::Probe::Http {
+                path: "/ready".into(),
+                expected_status: 200,
+            })
+            .unwrap(),
+            serde_json::json!({"type":"http","path":"/ready","expected_status":200})
+        );
     }
 }

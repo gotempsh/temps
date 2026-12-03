@@ -29,7 +29,7 @@ fn resolve_reused_health(
             .or_else(|| project.and_then(|config| config.health.clone()))
     };
     if let Some(health) = &health {
-        health.validate().map_err(|reason| {
+        crate::services::runtime_health::validate_health(health).map_err(|reason| {
             DeploymentError::InvalidInput(format!(
                 "Cannot reuse image health configuration: {reason}"
             ))
@@ -927,6 +927,8 @@ mod tests {
         for health in [
             serde_json::json!({"type":"typo"}),
             serde_json::json!({"type":"exec","command":[]}),
+            serde_json::json!({"accepted_statuses":["6xx"]}),
+            serde_json::json!({"status":200,"accepted_statuses":["2xx"]}),
             serde_json::json!("malformed"),
         ] {
             assert!(resolve_reused_health(
@@ -935,6 +937,41 @@ mod tests {
                 Some(&project)
             )
             .is_err());
+        }
+    }
+
+    /// A promoted or rolled-back image keeps the codes it was built with: the
+    /// exact one an older build recorded, or its list.
+    #[test]
+    fn health_probe_reuse_keeps_the_accepted_status_codes() {
+        use temps_core::repo_config::HealthCheckConfig;
+        use temps_entities::deployment_config::DeploymentConfig;
+        let project = DeploymentConfig {
+            health: Some(HealthCheckConfig {
+                accepted_statuses: vec!["2xx".into(), "401".into()],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        for (recorded, patterns) in [
+            (
+                Some(serde_json::json!({"path":"/ready","status":200})),
+                vec!["200"],
+            ),
+            (Some(serde_json::json!({"status":204})), vec!["204"]),
+            (
+                Some(serde_json::json!({"accepted_statuses":["2xx","503"]})),
+                vec!["2xx", "503"],
+            ),
+            (Some(serde_json::json!({"path":"/ready"})), vec![]),
+            // Nothing recorded with the build: the target's own setting.
+            (None, vec!["2xx", "401"]),
+        ] {
+            let outputs = recorded.map(|health| serde_json::json!({ "health": health }));
+            let health = resolve_reused_health(outputs.as_ref(), None, Some(&project))
+                .unwrap()
+                .unwrap();
+            assert_eq!(health.accepted_status_patterns(), patterns);
         }
     }
 

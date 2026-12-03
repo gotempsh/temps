@@ -76,7 +76,7 @@ The built image is started as a Docker container with:
 
 ### 4. Health check
 
-Temps sends HTTP requests to the container to verify it started successfully. The container must respond with a 2xx status code. Health checks retry with exponential backoff to handle slow startup times.
+Temps sends HTTP requests to the container to verify it started successfully. The container must respond with a 2xx, 3xx, 404 or 405 status code. Health checks retry with exponential backoff to handle slow startup times.
 
 ### 5. Route traffic
 

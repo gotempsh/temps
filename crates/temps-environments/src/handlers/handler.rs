@@ -1625,6 +1625,9 @@ fn settings_change_granted_runtime(settings: &UpdateEnvironmentSettingsRequest) 
     request_body = UpdateEnvironmentSettingsRequest,
     responses(
         (status = 200, description = "Environment settings updated successfully", body = EnvironmentResponse),
+        (status = 400, description = "Invalid environment settings"),
+        (status = 401, description = "Unauthorized"),
+        (status = 403, description = "Forbidden"),
         (status = 404, description = "Project or environment not found"),
         (status = 500, description = "Internal server error")
     ),
@@ -4153,6 +4156,190 @@ mod tests {
             .await
             .unwrap()
             .id
+        }
+
+        async fn insert_environment(test_db: &TestDatabase, project_id: i32) -> i32 {
+            temps_entities::environments::ActiveModel {
+                project_id: Set(project_id),
+                name: Set("Production".to_string()),
+                slug: Set("production".to_string()),
+                subdomain: Set("shop-production".to_string()),
+                host: Set(String::new()),
+                upstreams: Set(Default::default()),
+                ..Default::default()
+            }
+            .insert(test_db.connection())
+            .await
+            .unwrap()
+            .id
+        }
+
+        /// `PUT .../settings` with a `health` override.
+        async fn put_health(
+            app: axum::Router,
+            project_id: i32,
+            env_id: i32,
+            health: serde_json::Value,
+            auth: Option<temps_auth::AuthContext>,
+        ) -> (StatusCode, HeaderMap, serde_json::Value) {
+            let mut request = Request::builder()
+                .method("PUT")
+                .uri(format!(
+                    "/projects/{project_id}/environments/{env_id}/settings"
+                ))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "health": health }).to_string(),
+                ))
+                .unwrap();
+            request.extensions_mut().insert(RequestMetadata {
+                ip_address: "127.0.0.1".to_string(),
+                user_agent: "health-test".to_string(),
+                headers: HeaderMap::new(),
+                visitor_id_cookie: None,
+                session_id_cookie: None,
+                base_url: "https://cp.example.test".to_string(),
+                scheme: "https".to_string(),
+                host: "cp.example.test".to_string(),
+                is_secure: true,
+            });
+            if let Some(auth) = auth {
+                request.extensions_mut().insert(auth);
+            }
+            let response = app.oneshot(request).await.unwrap();
+            let status = response.status();
+            let headers = response.headers().clone();
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+            (status, headers, body)
+        }
+
+        #[tokio::test]
+        async fn health_status_codes_need_write_access_to_that_project() {
+            let audit = Arc::new(RecordingAuditLogger::default());
+            let health = || serde_json::json!({ "accepted_statuses": ["2xx"] });
+            let scoped = |project_id| {
+                let user = test_auth_context(temps_auth::Role::User).user.unwrap();
+                temps_auth::AuthContext::new_api_key(
+                    user,
+                    Some(temps_auth::Role::User),
+                    None,
+                    "key".to_string(),
+                    1,
+                )
+                .with_api_key_scope(Some(temps_auth::context::ApiKeyScope {
+                    project_id,
+                    environment_id: None,
+                }))
+            };
+            for (auth, checker, expected) in [
+                (None, None, StatusCode::UNAUTHORIZED),
+                (
+                    Some(test_auth_context(temps_auth::Role::Reader)),
+                    None,
+                    StatusCode::FORBIDDEN,
+                ),
+                (
+                    Some(test_auth_context(temps_auth::Role::User)),
+                    Some(checker(Ok(Some(project_viewer())))),
+                    StatusCode::FORBIDDEN,
+                ),
+                (Some(scoped(4)), None, StatusCode::FORBIDDEN),
+            ] {
+                let (status, headers, _) = put_health(
+                    app(untouchable_db(), audit.clone(), checker),
+                    3,
+                    9,
+                    health(),
+                    auth,
+                )
+                .await;
+                assert_eq!(status, expected);
+                if status == StatusCode::FORBIDDEN {
+                    assert!(is_problem(&headers));
+                }
+            }
+            assert!(audit.serialized_operations.lock().unwrap().is_empty());
+        }
+
+        #[tokio::test]
+        async fn health_status_codes_are_validated_stored_canonically_and_audited() {
+            let Some(test_db) = test_database().await else {
+                return;
+            };
+            let project_id = insert_project(&test_db).await;
+            let env_id = insert_environment(&test_db, project_id).await;
+            let audit = Arc::new(RecordingAuditLogger::default());
+            let app = app(test_db.connection_arc(), audit.clone(), None);
+            let writer = || Some(test_auth_context(temps_auth::Role::User));
+
+            for (health, reason) in [
+                (serde_json::json!({ "accepted_statuses": ["6xx"] }), "6xx"),
+                (serde_json::json!({ "accepted_statuses": ["ok"] }), "ok"),
+                (
+                    serde_json::json!({ "accepted_statuses": ["400-200"] }),
+                    "400-200",
+                ),
+                (
+                    serde_json::json!({ "status": 200, "accepted_statuses": ["2xx"] }),
+                    "not both",
+                ),
+                (serde_json::json!({ "status": 999 }), "100"),
+                (
+                    serde_json::json!({ "accepted_statuses":
+                        (200..211).map(|code| code.to_string()).collect::<Vec<_>>() }),
+                    "10",
+                ),
+            ] {
+                let (status, headers, body) =
+                    put_health(app.clone(), project_id, env_id, health.clone(), writer()).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{health}: {body}");
+                assert!(is_problem(&headers), "{health}");
+                let detail = body["detail"].as_str().unwrap_or_default();
+                assert!(detail.contains(reason), "{health}: {detail}");
+            }
+            assert!(audit.serialized_operations.lock().unwrap().is_empty());
+
+            // Numbers and text, in any case, read back in one form.
+            let (status, _, body) = put_health(
+                app.clone(),
+                project_id,
+                env_id,
+                serde_json::json!({ "path": "/ready", "accepted_statuses": ["2XX", 401] }),
+                writer(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let health = &body["deployment_config"]["health"];
+            assert_eq!(
+                health["accepted_statuses"],
+                serde_json::json!(["2xx", "401"])
+            );
+            assert!(health.get("status").is_none(), "{health}");
+            {
+                let records = audit.serialized_operations.lock().unwrap();
+                assert_eq!(records.len(), 1);
+                assert_eq!(records[0].0, "ENVIRONMENT_SETTINGS_UPDATED");
+                let record: serde_json::Value = serde_json::from_str(&records[0].1).unwrap();
+                assert_eq!(record["environment_id"], env_id);
+                assert_eq!(record["updated_settings"]["health_updated"], true);
+            }
+
+            // One exact code is still one exact code.
+            let (status, _, body) = put_health(
+                app,
+                project_id,
+                env_id,
+                serde_json::json!({ "status": 204 }),
+                writer(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let health = &body["deployment_config"]["health"];
+            assert_eq!(health["status"], 204);
+            assert!(health.get("accepted_statuses").is_none(), "{health}");
         }
 
         async fn insert_variable(test_db: &TestDatabase, project_id: i32, is_secret: bool) -> i32 {

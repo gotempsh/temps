@@ -439,7 +439,7 @@ Update deployment configuration (resources, replicas)
 | `--cpu-request <n>` | CPU reserved per container, in microcores | - | No |
 | `--memory-request <n>` | Memory reserved per container, in MB | - | No |
 | `--exposed-port <n>` | Port the container listens on | - | No |
-| `--health <json>` | Health check settings as JSON, e.g. {"path":"/healthz"} (JSON) | - | No |
+| `--health <json>` | Health check settings as JSON, e.g. {"path":"/healthz","accepted_statuses":["2xx","401"]}; without accepted_statuses any response below 500 is healthy (JSON) | - | No |
 | `--health-check-timeout-seconds <n>` | Seconds (30-3600) a new deployment's containers get to become ready | - | No |
 | `--stop-timeout-seconds <n>` | Seconds (1-3600) the previous deployment gets to finish in-flight requests | - | No |
 | `--load-balancing <json>` | Load balancing settings as JSON (JSON) | - | No |

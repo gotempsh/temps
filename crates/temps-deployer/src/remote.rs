@@ -790,12 +790,12 @@ impl RemoteNodeDeployer {
         {
             return Err(DeployerError::NetworkError("Runtime health requires a mutually authenticated worker and a supported protocol action".into()));
         }
-        let url = format!(
-            "{}/agent/runtime-health{}{}",
-            self.agent_url.trim_end_matches('/'),
-            if action.is_empty() { "" } else { "/" },
-            action
-        );
+        let path = match action {
+            // Agents that predate the query ignore it and report no status.
+            "report" => temps_runtime_health::host::REPORT_PATH,
+            _ => "/agent/runtime-health",
+        };
+        let url = format!("{}{path}", self.agent_url.trim_end_matches('/'));
         let builder = if let Some(body) = body {
             self.client.post(url).json(body)
         } else {

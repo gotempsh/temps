@@ -238,7 +238,7 @@ After the container starts, Temps waits up to **300 seconds** for it to become h
 
 **Which port is used.** Temps sets `PORT` to the port configured for the environment or project. If none is configured, it uses the port declared by `EXPOSE` in the image, and otherwise `3000`. The log says which one it chose (`Detected EXPOSE directive in image: port <n>`).
 
-**Changing the health check path.** Set `health.path` in `.temps.yaml`, or pass a path when deploying an image. The other keys under `health` in `.temps.yaml` (`interval`, `timeout`, `retries`, `status`) are parsed but do not currently change how deployments are checked.
+**Changing the health check path.** Set `health.path` in `.temps.yaml`, or pass a path when deploying an image. The other keys under `health` in `.temps.yaml` (`interval`, `timeout`, `retries`, `status`, `accepted_statuses`) do not change how a deployment is checked. `interval`, `timeout` and the status codes apply to the [checks after it](/docs/docker-containers#runtime-status-codes).
 
 ### Mark Deployment Complete
 

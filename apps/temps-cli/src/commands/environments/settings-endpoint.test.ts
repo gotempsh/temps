@@ -11,7 +11,7 @@ describe('environments settings', () => {
       registerEnvironmentsEndpoints,
       [
         'environments', 'settings', '3', '-p', '7', '--on-demand', '--idle-timeout-seconds', '600', '--target-nodes', '4', '--target-nodes', '5',
-        '--shield-mode', 'selective', '--shield-exempt-paths', '/api/*', '--no-protected', '--health', '{"path":"/healthz"}', '--json',
+        '--shield-mode', 'selective', '--shield-exempt-paths', '/api/*', '--no-protected', '--health', '{"path":"/healthz","accepted_statuses":["2xx","401"]}', '--json',
       ],
       { 'PUT /projects/7/environments/3/settings': { id: 3 } },
     )
@@ -23,7 +23,7 @@ describe('environments settings', () => {
       shield_mode: 'selective',
       shield_exempt_paths: ['/api/*'],
       protected: false,
-      health: { path: '/healthz' },
+      health: { path: '/healthz', accepted_statuses: ['2xx', '401'] },
     })
   })
 

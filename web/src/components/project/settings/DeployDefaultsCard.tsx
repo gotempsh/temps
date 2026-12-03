@@ -37,10 +37,13 @@ import { useState, type FormEvent, type ReactNode } from 'react'
 import { useForm, useFormState, useWatch } from 'react-hook-form'
 import { toast } from 'sonner'
 import { z } from 'zod'
+import { HealthAcceptedStatusesField } from './HealthAcceptedStatusesField'
 import {
+  acceptedStatusValues,
   configuredProbeType,
   healthProbeFormSchema,
   healthConfigFromForm,
+  mayProbeHttp,
 } from './health-probe'
 import {
   DEFAULT_STOP_TIMEOUT_SECONDS,
@@ -111,6 +114,8 @@ const GROUP_FIELDS: Record<Group, (keyof FormValues)[]> = {
     'port',
     'probeType',
     'healthPath',
+    'acceptedPreset',
+    'acceptedCustom',
     'stableFor',
     'probeTimeout',
     'probeInterval',
@@ -188,6 +193,7 @@ export function DeployDefaultsCard({
         project.deployment_config?.health?.command ?? []
       ),
       healthPath: project.deployment_config?.health?.path ?? '/',
+      ...acceptedStatusValues(project.deployment_config?.health),
       buildLocation:
         project?.deployment_config?.buildLocation ?? 'control_plane',
     },
@@ -490,6 +496,7 @@ export function DeployDefaultsCard({
                   )}
                 />
               )}
+              {mayProbeHttp(probeType) && <HealthAcceptedStatusesField />}
               {(probeType === 'process' || probeType === 'auto') && (
                 <FormField
                   control={form.control}

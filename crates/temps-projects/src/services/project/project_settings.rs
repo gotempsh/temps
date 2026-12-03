@@ -7,6 +7,7 @@
 use super::*;
 use temps_config::deployment_config::DeploymentConfigExt;
 use temps_presets::stored_preset::StoredPresetConfigExt;
+use temps_uptime_probe::spec::AcceptedStatuses;
 
 /// A project update does not change its storage links, so it cannot change
 /// their variable aliases either: refuse them instead of answering success
@@ -1338,7 +1339,14 @@ impl ProjectService {
             deployment_config.stop_timeout_seconds = Some(stop_timeout_seconds);
         }
 
-        if let Some(health) = config.health {
+        if let Some(mut health) = config.health {
+            health.accepted_statuses = AcceptedStatuses::parse(&health.accepted_statuses)
+                .map_err(|error| {
+                    ProjectError::InvalidInput(format!(
+                        "Invalid deployment config: health: {error}"
+                    ))
+                })?
+                .patterns();
             deployment_config.health = Some(health);
         }
 

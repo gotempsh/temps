@@ -120,6 +120,7 @@ pub(crate) mod deployment_commit;
 pub use temps_ci_tokens::services::ci_dispatch;
 
 pub mod runtime_health;
+mod runtime_health_status;
 
 pub mod executor_endpoints;
 pub use executor_endpoints::DeploymentExecutorEndpoints;

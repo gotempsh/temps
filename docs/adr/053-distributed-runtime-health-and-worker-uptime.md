@@ -382,6 +382,17 @@ alert after a grace period; it must not create a false application-recovery
 event. Emit deduplicated transitions through the existing alarm/status event
 pipeline. No probe failure triggers automatic restart, rollback or reschedule.
 
+**Which HTTP status is healthy is the control plane's decision, not the
+node's.** The node compares the answer with one 2xx reference code, as it always
+has, and reports the code (`Observation.http_status`); the control plane judges
+it against the revision's accepted list (`runtime_health_revisions.accepted_statuses`,
+empty meaning any response below 500). Assignments and the node's journal
+therefore do not change shape with the setting. The code is only sent to a
+control plane that asks for it (`/agent/runtime-health/report?http_status=true`),
+because an older one refuses unknown fields. Without it, from an older agent, an
+answer other than the reference code is unhealthy only when the reference is the
+one code accepted, and otherwise `unknown` (`agent_update_required`).
+
 ### 8. Keep results and probe details safe and discoverable
 
 Ordinary health responses contain a typed outcome, exit code where applicable,

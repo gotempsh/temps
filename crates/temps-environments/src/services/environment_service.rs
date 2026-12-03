@@ -15,6 +15,7 @@ use temps_core::{
     EnvironmentCreatedJob, EnvironmentDeletedJob, Job, JobQueue, PublicHostnameStrategy,
 };
 use temps_entities::{domain_delivery_bindings, environment_domains, environments, projects};
+use temps_uptime_probe::spec::AcceptedStatuses;
 use thiserror::Error;
 use tracing::{info, warn};
 
@@ -1244,7 +1245,16 @@ impl EnvironmentService {
             deployment_config.max_concurrent_connections = max_concurrent_connections;
         }
 
-        if let Some(health) = settings.health {
+        if let Some(mut health) = settings.health {
+            if let Some(health) = &mut health {
+                health.accepted_statuses = AcceptedStatuses::parse(&health.accepted_statuses)
+                    .map_err(|error| {
+                        EnvironmentError::InvalidInput(format!(
+                            "Invalid deployment config: health: {error}"
+                        ))
+                    })?
+                    .patterns();
+            }
             deployment_config.health = health;
         }
         if let Some(timeout) = settings.health_check_timeout_seconds {

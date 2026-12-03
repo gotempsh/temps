@@ -15,6 +15,7 @@ homepage.workspace = true
 temps-auth = { path = "../temps-auth" }
 temps-config = { path = "../temps-config" }
 temps-core = { path = "../temps-core" }
+temps-uptime-probe = { path = "../temps-uptime-probe" }
 rand = { workspace = true }
 base64 = { workspace = true }
 temps-database = { path = "../temps-database" }

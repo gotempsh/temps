@@ -302,9 +302,22 @@ pub struct HealthCheckConfig {
     /// HTTP path for health checks
     pub path: String,
 
-    /// Expected HTTP status code (default: 200)
-    #[serde(default = "default_health_status")]
-    pub status: u16,
+    /// The one HTTP status code the runtime probe counts as healthy. Set this
+    /// or `accepted_statuses`, not both; unset accepts what
+    /// `accepted_statuses` says. The deployment gate does not use it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+
+    /// HTTP status codes the runtime probe counts as healthy: codes (`401`),
+    /// classes (`2xx`) and inclusive ranges (`200-299`), at most 10. Empty is
+    /// the default, any response below 500; `["200"]` accepts only 200. The
+    /// deployment gate does not use it.
+    #[serde(
+        deserialize_with = "deserialize_status_list",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    #[schema(value_type = Vec<String>, max_items = 10, example = json!(["2xx", "401"]))]
+    pub accepted_statuses: Vec<String>,
 
     /// Interval between health checks in seconds (default: 30)
     #[serde(default = "default_health_interval")]
@@ -326,7 +339,8 @@ impl Default for HealthCheckConfig {
             stable_for: 15,
             command: Vec::new(),
             path: "/".to_string(),
-            status: default_health_status(),
+            status: None,
+            accepted_statuses: Vec::new(),
             interval: default_health_interval(),
             timeout: default_health_timeout(),
             retries: default_health_retries(),
@@ -375,12 +389,50 @@ impl HealthCheckConfig {
         if self.kind(true) == "http" && !self.path.starts_with('/') {
             return Err("health.path must start with '/'".to_string());
         }
+        if let Some(status) = self.status {
+            if !(100..=599).contains(&status) {
+                return Err(format!(
+                    "health.status must be an HTTP status code (100-599), got {status}"
+                ));
+            }
+            if !self.accepted_statuses.is_empty() {
+                return Err("Set health.status or health.accepted_statuses, not both".to_string());
+            }
+        }
         Ok(())
+    }
+
+    /// The codes, classes and ranges the runtime probe accepts, as configured:
+    /// an explicit `status` is exactly that code, and empty is the default.
+    /// Their syntax is checked by `temps_uptime_probe::spec::AcceptedStatuses`.
+    pub fn accepted_status_patterns(&self) -> Vec<String> {
+        match self.status {
+            Some(status) => vec![status.to_string()],
+            None => self.accepted_statuses.clone(),
+        }
     }
 }
 
-fn default_health_status() -> u16 {
-    200
+/// A list of status patterns. A bare code may be a number, as people write
+/// one in YAML (`[200, 2xx]`); `null` is an empty list.
+fn deserialize_status_list<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Pattern {
+        Code(u16),
+        Text(String),
+    }
+    Ok(Option::<Vec<Pattern>>::deserialize(deserializer)?
+        .unwrap_or_default()
+        .into_iter()
+        .map(|pattern| match pattern {
+            Pattern::Code(code) => code.to_string(),
+            Pattern::Text(text) => text,
+        })
+        .collect())
 }
 
 fn default_health_interval() -> u64 {
@@ -1240,7 +1292,7 @@ health:
         // Verify health check
         let health = config.health.as_ref().unwrap();
         assert_eq!(health.path, "/health");
-        assert_eq!(health.status, 200);
+        assert_eq!(health.status, Some(200));
         assert_eq!(health.interval, 30);
         assert_eq!(health.timeout, 5);
         assert_eq!(health.retries, 3);
@@ -1387,7 +1439,7 @@ health:
         let config = TempsConfig::from_yaml(yaml).unwrap();
         let health = config.health.as_ref().unwrap();
         assert_eq!(health.path, "/health");
-        assert_eq!(health.status, 200); // default
+        assert_eq!(health.status, None); // the default: any response below 500
         assert_eq!(health.interval, 30); // default
         assert_eq!(health.timeout, 5); // default
         assert_eq!(health.retries, 3); // default
@@ -1960,6 +2012,53 @@ mod health_probe_tests {
         let legacy: HealthCheckConfig = yaml_serde::from_str("path: /ready").unwrap();
         assert_eq!(legacy.kind(true), "http");
         assert_eq!(legacy.path, "/ready");
+    }
+
+    /// Only a `status` the author wrote is a status: an unset one is not
+    /// stored as 200, so it takes the default.
+    #[test]
+    fn health_probe_status_codes_keep_unset_apart_from_explicit() {
+        let parse = |yaml: &str| yaml_serde::from_str::<HealthCheckConfig>(yaml).unwrap();
+        let unset = parse("path: /ready");
+        assert_eq!(unset.status, None);
+        assert!(unset.accepted_status_patterns().is_empty());
+        let stored = serde_json::to_value(&unset).unwrap();
+        assert!(stored.get("status").is_none(), "{stored}");
+        assert!(stored.get("accepted_statuses").is_none(), "{stored}");
+
+        for code in [200u16, 204, 401] {
+            let explicit = parse(&format!("status: {code}"));
+            assert_eq!(explicit.accepted_status_patterns(), [code.to_string()]);
+            let stored = serde_json::to_value(&explicit).unwrap();
+            assert_eq!(stored["status"], code);
+            assert_eq!(
+                serde_json::from_value::<HealthCheckConfig>(stored).unwrap(),
+                explicit
+            );
+        }
+
+        let list = parse("accepted_statuses: [2xx, 401, 500-503]");
+        assert_eq!(list.accepted_status_patterns(), ["2xx", "401", "500-503"]);
+        assert!(list.validate().is_ok());
+        assert_eq!(
+            parse("status: null\naccepted_statuses: null"),
+            HealthCheckConfig::default()
+        );
+    }
+
+    #[test]
+    fn health_probe_status_codes_reject_contradictions_and_impossible_codes() {
+        for (yaml, expected) in [
+            ("status: 200\naccepted_statuses: [2xx]", "not both"),
+            ("status: 99", "100-599"),
+            ("status: 600", "100-599"),
+        ] {
+            let error = yaml_serde::from_str::<HealthCheckConfig>(yaml)
+                .unwrap()
+                .validate()
+                .unwrap_err();
+            assert!(error.contains(expected), "{yaml}: {error}");
+        }
     }
 
     #[test]

@@ -8,7 +8,7 @@ use crate::{
     AgentConfig,
 };
 use axum::{
-    extract::State,
+    extract::{Query, State},
     http::StatusCode,
     middleware,
     routing::{get, post},
@@ -18,7 +18,8 @@ use std::sync::Arc;
 use temps_authz::permission_guard;
 use temps_core::problemdetails::{self, Problem};
 use temps_runtime_health::host::{
-    HostError, HostIdentity, LeaseRequest, ProbeHost, ReportBatch, ReportRequest, RevokeRequest,
+    HostError, HostIdentity, LeaseRequest, ProbeHost, ReportBatch, ReportQuery, ReportRequest,
+    RevokeRequest,
 };
 use tokio::sync::OnceCell;
 use utoipa::OpenApi;
@@ -153,18 +154,20 @@ async fn revoke(
     Ok(StatusCode::NO_CONTENT)
 }
 
-#[utoipa::path(post, path = "/agent/runtime-health/report", tag = "Runtime health", request_body = ReportRequest, responses((status = 200, body = ReportBatch), (status = 400, description = "Invalid bounded request"), (status = 401, description = "Node authentication required"), (status = 409, description = "Stale session"), (status = 503, description = "Host unavailable")), security(("bearer_auth" = [])))]
+#[utoipa::path(post, path = "/agent/runtime-health/report", tag = "Runtime health", params(ReportQuery), request_body = ReportRequest, responses((status = 200, body = ReportBatch), (status = 400, description = "Invalid bounded request"), (status = 401, description = "Node authentication required"), (status = 409, description = "Stale session"), (status = 503, description = "Host unavailable")), security(("bearer_auth" = [])))]
 async fn report(
     RequireAgentAuth(auth): RequireAgentAuth,
     State(slot): State<HostSlot>,
+    Query(query): Query<ReportQuery>,
     Json(request): Json<ReportRequest>,
 ) -> Result<Json<ReportBatch>, Problem> {
     permission_guard!(auth, DeploymentsRead);
-    slot.get()
+    let batch = slot
+        .get()
         .ok_or_else(unavailable)?
         .report(request)
-        .map(Json)
-        .map_err(host_error)
+        .map_err(host_error)?;
+    Ok(Json(query.select(batch)))
 }
 
 #[derive(OpenApi)]
@@ -220,6 +223,47 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    /// New agent, old control plane and the reverse: the status code is in the
+    /// report only for a control plane that asked for it.
+    #[test]
+    fn only_a_control_plane_that_asks_gets_the_status_code() {
+        use temps_runtime_health::{
+            host::{TimedObservation, REPORT_PATH},
+            HealthReason, HealthState, Observation,
+        };
+        let batch = ReportBatch {
+            collection_epoch: 1,
+            session: uuid::Uuid::nil(),
+            challenge: uuid::Uuid::nil(),
+            observations: vec![TimedObservation {
+                observation: Observation {
+                    assignment_id: uuid::Uuid::nil(),
+                    revision: uuid::Uuid::nil(),
+                    placement_generation: 1,
+                    epoch: 1,
+                    sequence: 1,
+                    state: HealthState::Unhealthy,
+                    reason: HealthReason::HttpStatusMismatch,
+                    http_status: Some(401),
+                },
+                age_ms: 0,
+            }],
+        };
+        for (uri, expected) in [
+            (REPORT_PATH, Some(401)),
+            ("/agent/runtime-health/report", None),
+            ("/agent/runtime-health/report?http_status=false", None),
+            ("/agent/runtime-health/report?other=1", None),
+        ] {
+            let Query(query) = Query::<ReportQuery>::try_from_uri(&uri.parse().unwrap()).unwrap();
+            let sent = query.select(batch.clone());
+            assert_eq!(
+                sent.observations[0].observation.http_status, expected,
+                "{uri}"
+            );
+        }
     }
 
     #[tokio::test]

@@ -2,6 +2,14 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import type { HealthCheckConfig } from '@/api/client'
+import {
+  ACCEPTED_PRESETS,
+  acceptedStatusesProblem,
+  patternsOf,
+  presetOf,
+  splitAcceptedStatuses,
+  type AcceptedPreset,
+} from '@/lib/accepted-statuses'
 import { z } from 'zod'
 
 /** Parse an exec argument vector without interpreting shell syntax. */
@@ -37,6 +45,30 @@ export function configuredProbeType(
   }
 }
 
+/**
+ * The form values of a stored health check's accepted codes. `status` is the
+ * one exact code older configurations and API callers store.
+ */
+export function acceptedStatusValues(
+  health: HealthCheckConfig | null | undefined
+): { acceptedPreset: AcceptedPreset; acceptedCustom: string } {
+  const listed = health?.accepted_statuses ?? []
+  const patterns =
+    listed.length === 0 && health?.status != null
+      ? [String(health.status)]
+      : listed
+  const preset = presetOf(patterns)
+  return {
+    acceptedPreset: preset,
+    acceptedCustom: preset === 'custom' ? patterns.join(', ') : '',
+  }
+}
+
+/** Whether a probe may be an HTTP one: an automatic probe is, with a port. */
+export function mayProbeHttp(type: ProbeType): boolean {
+  return type === 'http' || type === 'auto'
+}
+
 /** Hidden controls retain their values when the selected probe changes. */
 export const healthProbeFormSchema = z
   .object({
@@ -46,6 +78,8 @@ export const healthProbeFormSchema = z
     probeInterval: z.number().or(z.nan()),
     probeCommand: z.string(),
     healthPath: z.string(),
+    acceptedPreset: z.enum(ACCEPTED_PRESETS),
+    acceptedCustom: z.string(),
   })
   .superRefine((values, ctx) => {
     const range = (
@@ -77,6 +111,17 @@ export const healthProbeFormSchema = z
         message: 'Path must start with /',
       })
     }
+    if (mayProbeHttp(values.probeType) && values.acceptedPreset === 'custom') {
+      const problem = acceptedStatusesProblem(
+        splitAcceptedStatuses(values.acceptedCustom)
+      )
+      if (problem)
+        ctx.addIssue({
+          code: 'custom',
+          path: ['acceptedCustom'],
+          message: problem,
+        })
+    }
     if (
       values.probeType === 'exec' &&
       !parseHealthCommand(values.probeCommand)
@@ -90,8 +135,10 @@ export const healthProbeFormSchema = z
     }
   })
 
+export type HealthProbeFormValues = z.infer<typeof healthProbeFormSchema>
+
 export function healthConfigFromForm(
-  values: z.infer<typeof healthProbeFormSchema>
+  values: HealthProbeFormValues
 ): HealthCheckConfig {
   const timed = values.probeType === 'tcp' || values.probeType === 'exec'
   return {
@@ -111,7 +158,9 @@ export function healthConfigFromForm(
       (values.probeType === 'auto' && values.healthPath.startsWith('/'))
         ? values.healthPath
         : '/',
-    status: 200,
+    accepted_statuses: mayProbeHttp(values.probeType)
+      ? patternsOf(values.acceptedPreset, values.acceptedCustom)
+      : [],
     retries: 3,
   }
 }

@@ -974,6 +974,47 @@ mod tests {
         assert_eq!(legacy.stop_timeout_seconds, None);
     }
 
+    /// An environment's health check replaces the project's as a whole, so the
+    /// codes one of them accepts never mix with the other's exact code.
+    #[test]
+    fn accepted_statuses_of_an_environment_replace_the_projects() {
+        use temps_core::repo_config::HealthCheckConfig;
+        let config = |status, accepted: &[&str]| DeploymentConfig {
+            health: Some(HealthCheckConfig {
+                status,
+                accepted_statuses: accepted.iter().map(ToString::to_string).collect(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let inherit = DeploymentConfig::default();
+        let (exact, list, unset) = (
+            config(Some(204), &[]),
+            config(None, &["2xx", "401"]),
+            config(None, &[]),
+        );
+        for (project, environment, expected) in [
+            (&exact, &inherit, vec!["204"]),
+            (&list, &inherit, vec!["2xx", "401"]),
+            (&exact, &list, vec!["2xx", "401"]),
+            (&list, &exact, vec!["204"]),
+            (&exact, &unset, vec![]),
+        ] {
+            let merged = project.merge(environment);
+            assert!(merged.validate().is_ok());
+            assert_eq!(merged.health.unwrap().accepted_status_patterns(), expected);
+        }
+        let both = config(Some(200), &["2xx"]);
+        assert!(both.validate().unwrap_err().contains("not both"));
+
+        // As stored by a release that always wrote the code.
+        let stored: DeploymentConfig = serde_json::from_value(serde_json::json!({
+            "health": { "path": "/", "status": 200, "interval": 30, "timeout": 5, "retries": 3 }
+        }))
+        .unwrap();
+        assert_eq!(stored.health.unwrap().accepted_status_patterns(), ["200"]);
+    }
+
     #[test]
     fn health_check_timeout_defaults_validates_and_merges() {
         let project = DeploymentConfig::default();

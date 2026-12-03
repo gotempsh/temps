@@ -385,7 +385,7 @@ impl DeployImageJob {
         let health = repository_health
             .or_else(|| self.config.health.clone())
             .unwrap_or_default();
-        health.validate().map_err(|reason| {
+        crate::services::runtime_health::validate_health(&health).map_err(|reason| {
             WorkflowError::JobValidationFailed(format!(
                 "Invalid health probe for deployment {}: {reason}",
                 context.deployment_id

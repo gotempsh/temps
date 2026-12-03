@@ -11,11 +11,14 @@ use tokio::{
 /// bounded informational headers and a fixed-size final status line. It follows
 /// no redirect and never captures response bodies. `dialer` opens the
 /// connection (the inspector's route to the endpoint), inside the deadline.
+/// `http_status` receives the final status code an HTTP probe was answered
+/// with, whatever the verdict.
 pub(crate) async fn network_probe(
     probe: &Probe,
     snapshot: &RuntimeSnapshot,
     deadline: Instant,
     dialer: &dyn ProbeDialer,
+    http_status: &mut Option<u16>,
 ) -> Result<(), HealthReason> {
     if Instant::now() >= deadline {
         return Err(HealthReason::ProbeTimeout);
@@ -57,6 +60,7 @@ pub(crate) async fn network_probe(
                 // together. Headers are scanned, never accumulated in memory.
                 let mut response = BufReader::with_capacity(256, stream);
                 let status = read_final_status(&mut response).await?;
+                *http_status = Some(status);
                 if status == *expected_status {
                     Ok(())
                 } else {
@@ -110,9 +114,9 @@ async fn read_final_status(reader: &mut (impl AsyncRead + Unpin)) -> Result<u16,
         if !(100..200).contains(&status) {
             return Ok(status);
         }
-        // An upgrade changes protocols, so there is no final HTTP health result.
+        // An upgrade changes protocols: nothing follows it, so it is the answer.
         if status == 101 {
-            return Err(HealthReason::HttpStatusMismatch);
+            return Ok(status);
         }
         if informational == MAX_INFORMATIONAL_RESPONSES {
             return Err(HealthReason::InvalidHttpResponse);
@@ -141,9 +145,14 @@ fn parse_status(line: &[u8]) -> Result<u16, HealthReason> {
     {
         return Err(HealthReason::InvalidHttpResponse);
     }
-    Ok(u16::from(line[9] - b'0') * 100
+    let status = u16::from(line[9] - b'0') * 100
         + u16::from(line[10] - b'0') * 10
-        + u16::from(line[11] - b'0'))
+        + u16::from(line[11] - b'0');
+    // Below 100 is no status code, and must not read as "below 500".
+    if status < 100 {
+        return Err(HealthReason::InvalidHttpResponse);
+    }
+    Ok(status)
 }
 
 #[cfg(test)]
@@ -152,6 +161,10 @@ mod tests {
     use tokio::net::TcpListener;
 
     async fn response_result(parts: Vec<Vec<u8>>) -> Result<(), HealthReason> {
+        response_outcome(parts).await.0
+    }
+
+    async fn response_outcome(parts: Vec<Vec<u8>>) -> (Result<(), HealthReason>, Option<u16>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
@@ -173,6 +186,7 @@ mod tests {
             started_at: "runtime-start-1".into(),
             endpoint: Some(endpoint),
         };
+        let mut http_status = None;
         let result = network_probe(
             &Probe::Http {
                 path: "/ready".into(),
@@ -181,10 +195,37 @@ mod tests {
             &snapshot,
             Instant::now() + Duration::from_secs(1),
             &crate::TcpDialer,
+            &mut http_status,
         )
         .await;
         server.await.unwrap();
-        result
+        (result, http_status)
+    }
+
+    /// The answered code is reported whatever the host compares it with, so
+    /// the control plane can decide. A line without a code reports none.
+    #[tokio::test]
+    async fn the_answered_status_is_reported_with_either_verdict() {
+        for (status, result) in [
+            (200, Ok(())),
+            (204, Err(HealthReason::HttpStatusMismatch)),
+            (101, Err(HealthReason::HttpStatusMismatch)),
+            (302, Err(HealthReason::HttpStatusMismatch)),
+            (401, Err(HealthReason::HttpStatusMismatch)),
+            (503, Err(HealthReason::HttpStatusMismatch)),
+        ] {
+            let answer = format!("HTTP/1.1 {status} Any\r\nContent-Length: 0\r\n\r\n");
+            assert_eq!(
+                response_outcome(vec![answer.into_bytes()]).await,
+                (result, Some(status))
+            );
+        }
+        for answer in ["HTTP/1.1 042 Any\r\n\r\n", "not http at all\r\n\r\n"] {
+            assert_eq!(
+                response_outcome(vec![answer.as_bytes().to_vec()]).await,
+                (Err(HealthReason::InvalidHttpResponse), None)
+            );
+        }
     }
 
     #[tokio::test]
@@ -315,11 +356,11 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(1);
         let snapshot = snapshot_at(endpoint);
         assert_eq!(
-            network_probe(&http, &snapshot, deadline, &dialer).await,
+            network_probe(&http, &snapshot, deadline, &dialer, &mut None).await,
             Ok(())
         );
         assert_eq!(
-            network_probe(&Probe::Tcp {}, &snapshot, deadline, &dialer).await,
+            network_probe(&Probe::Tcp {}, &snapshot, deadline, &dialer, &mut None).await,
             Ok(())
         );
         assert_eq!(*dialer.dialed.lock().unwrap(), vec![endpoint, endpoint]);
@@ -343,17 +384,19 @@ mod tests {
         };
         for probe in [&Probe::Tcp {}, &http] {
             assert_eq!(
-                network_probe(probe, &snapshot, deadline, &refused).await,
+                network_probe(probe, &snapshot, deadline, &refused, &mut None).await,
                 Err(HealthReason::ConnectionFailed)
             );
         }
         assert_eq!(
-            network_probe(&Probe::Tcp {}, &snapshot, deadline, &closed).await,
+            network_probe(&Probe::Tcp {}, &snapshot, deadline, &closed, &mut None).await,
             Err(HealthReason::ConnectionFailed)
         );
-        assert!(network_probe(&http, &snapshot, deadline, &closed)
-            .await
-            .is_err());
+        assert!(
+            network_probe(&http, &snapshot, deadline, &closed, &mut None)
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -383,6 +426,7 @@ mod tests {
             &snapshot,
             Instant::now() + Duration::from_millis(100),
             &crate::TcpDialer,
+            &mut None,
         )
         .await;
         server.abort();

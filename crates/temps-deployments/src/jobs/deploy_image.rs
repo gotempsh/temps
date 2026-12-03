@@ -1213,7 +1213,7 @@ struct ReadinessProbeState {
     last_was_request_error: bool,
 }
 
-fn http_probe_status_is_healthy(status: reqwest::StatusCode) -> bool {
+pub(crate) fn http_probe_status_is_healthy(status: reqwest::StatusCode) -> bool {
     status.is_success() || status.is_redirection() || matches!(status.as_u16(), 404 | 405)
 }
 
@@ -1322,7 +1322,7 @@ async fn wait_for_non_http_probe_observing(
     job_log: Option<(&DeployImageJob, &WorkflowContext)>,
     observed_exit_code: &mut Option<i32>,
 ) -> Result<(), WorkflowError> {
-    health.validate().map_err(|reason| {
+    crate::services::runtime_health::validate_health(health).map_err(|reason| {
         WorkflowError::JobValidationFailed(format!(
             "Invalid probe for container {container_id}: {reason}"
         ))
@@ -4355,7 +4355,7 @@ impl WorkflowTask for DeployImageJob {
         } else if self.config.health.is_some() {
             "deployment_settings"
         } else {
-            "automatic"
+            crate::services::runtime_health::AUTOMATIC_SOURCE
         };
         let effective_probe = repository_probe
             .or_else(|| self.config.health.clone())

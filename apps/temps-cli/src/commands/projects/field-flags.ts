@@ -90,7 +90,7 @@ export const DEPLOYMENT_CONFIG_EXTRA = fieldFlags<NonNullable<UpdateProjectDeplo
   cpuRequest: { kind: 'int', help: 'CPU reserved per container, in microcores' },
   memoryRequest: { kind: 'int', help: 'Memory reserved per container, in MB' },
   exposedPort: { kind: 'int', help: 'Port the container listens on' },
-  health: { kind: 'json', help: 'Health check settings as JSON, e.g. {"path":"/healthz"}' },
+  health: { kind: 'json', help: 'Health check settings as JSON, e.g. {"path":"/healthz","accepted_statuses":["2xx","401"]}; without accepted_statuses any response below 500 is healthy' },
   healthCheckTimeoutSeconds: { kind: 'int', help: "Seconds (30-3600) a new deployment's containers get to become ready" },
   stopTimeoutSeconds: { kind: 'int', help: "Seconds (1-3600) the previous deployment gets to finish in-flight requests" },
   loadBalancing: { kind: 'json', help: 'Load balancing settings as JSON' },

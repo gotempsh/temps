@@ -273,7 +273,13 @@ fn runtime_monitor_status(
     })
 }
 
-fn worker_failure_detail(reason: &str) -> &'static str {
+/// Why a worker's container is unhealthy, in words. `reason` is the machine
+/// code, or what the runtime probe said about the HTTP status it was answered
+/// with ("HTTP 503, accepted any response below 500").
+fn worker_failure_detail(reason: &str) -> String {
+    if reason.starts_with("HTTP ") {
+        return format!("The worker's container health check got {reason}.");
+    }
     match reason {
         "http_status_mismatch" => "The worker received an unexpected HTTP status.",
         "connection_failed" => "The worker could not connect to the container's declared port.",
@@ -281,6 +287,7 @@ fn worker_failure_detail(reason: &str) -> &'static str {
         "not_running" => "The worker reports that the container is not running.",
         _ => "The worker's container health check failed.",
     }
+    .to_string()
 }
 
 fn is_managed_monitor_unique_violation(error: &DbErr) -> bool {
@@ -1074,7 +1081,9 @@ impl MonitorService {
                                 OR c.deleted_at IS NOT NULL OR c.status = 'stopped'
                                 OR c.node_id IS DISTINCT FROM a.node_id))
                         THEN h.state ELSE 'unknown' END AS state,
-                    (SELECT MIN(a.reason) FROM runtime_health_assignments a
+                    (SELECT MIN(CASE a.reason WHEN 'http_status_mismatch'
+                            THEN COALESCE(a.detail, a.reason) ELSE a.reason END)
+                        FROM runtime_health_assignments a
                         WHERE a.revision_id = r.id AND a.retired_at IS NULL
                           AND a.state = 'unhealthy' AND a.valid_until > NOW()
                           AND a.lease_until > NOW()) AS reason
@@ -1130,11 +1139,7 @@ impl MonitorService {
                         r.runtime_unhealthy,
                     )
                     .map(str::to_string),
-                    runtime_reason: r
-                        .runtime_reason
-                        .as_deref()
-                        .map(worker_failure_detail)
-                        .map(str::to_string),
+                    runtime_reason: r.runtime_reason.as_deref().map(worker_failure_detail),
                 },
             );
         }
@@ -4265,6 +4270,23 @@ mod tests {
             health.runtime_reason.as_deref(),
             Some("The worker reports that the container is not running.")
         );
+        // The code, and what would have been accepted. A row stored before the
+        // code was recorded has neither.
+        for (detail, expected) in [
+            (
+                "'HTTP 503, accepted any response below 500'",
+                "The worker's container health check got HTTP 503, accepted any response below 500.",
+            ),
+            ("NULL", "The worker received an unexpected HTTP status."),
+        ] {
+            sql(format!(
+                "UPDATE runtime_health_assignments \
+                 SET reason = 'http_status_mismatch', detail = {detail}"
+            ))
+            .await;
+            let health = project_health(&service, project_id).await;
+            assert_eq!(health.runtime_reason.as_deref(), Some(expected));
+        }
 
         // An expired observation is not evidence of anything.
         sql(

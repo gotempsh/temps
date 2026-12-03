@@ -3,6 +3,7 @@
 
 import { describe, expect, test } from 'bun:test'
 import {
+  acceptedStatusValues,
   parseHealthCommand,
   healthProbeFormSchema,
   healthConfigFromForm,
@@ -40,6 +41,8 @@ describe('switching health probe controls', () => {
     probeInterval: NaN,
     probeCommand: '',
     healthPath: '/',
+    acceptedPreset: 'default' as const,
+    acceptedCustom: '',
   }
   test('a cleared TCP timeout does not block HTTP and is normalized before saving', () => {
     expect(healthProbeFormSchema.safeParse(values).success).toBe(true)
@@ -72,5 +75,36 @@ describe('switching health probe controls', () => {
         probeInterval: 1,
       }).success
     ).toBe(false)
+  })
+  test('a list left behind by another probe type blocks nothing and is not sent', () => {
+    const custom = {
+      ...values,
+      acceptedPreset: 'custom' as const,
+      acceptedCustom: 'nonsense',
+    }
+    expect(healthProbeFormSchema.safeParse(custom).success).toBe(false)
+    const process = { ...custom, probeType: 'process' as const }
+    expect(healthProbeFormSchema.safeParse(process).success).toBe(true)
+    expect(healthConfigFromForm(process).accepted_statuses).toEqual([])
+  })
+})
+
+describe('accepted status codes', () => {
+  test('a stored list or exact code becomes a preset or a custom list', () => {
+    for (const [health, acceptedPreset, acceptedCustom] of [
+      [null, 'default', ''],
+      [{}, 'default', ''],
+      [{ accepted_statuses: [] }, 'default', ''],
+      [{ status: 200 }, 'only200', ''],
+      [{ status: 204 }, 'custom', '204'],
+      [{ accepted_statuses: ['3xx', '2xx'] }, 'success', ''],
+      [{ accepted_statuses: ['2xx', '401'] }, 'custom', '2xx, 401'],
+    ] as const) {
+      expect(
+        acceptedStatusValues(
+          health as Parameters<typeof acceptedStatusValues>[0]
+        )
+      ).toEqual({ acceptedPreset, acceptedCustom })
+    }
   })
 })

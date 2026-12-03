@@ -27,6 +27,13 @@ export function runtimeHealthExplanation(
     return 'Monitoring is paused. This time is excluded from uptime. A worker that cannot receive revocation may finish its existing read-only lease, for at most 120 seconds.'
   if (health.reason === 'sleeping')
     return 'This environment is sleeping intentionally. Sleeping time is excluded from uptime.'
+  if (
+    health.state === 'unknown' &&
+    health.replicas.some(
+      (replica) => replica.reason === 'agent_update_required'
+    )
+  )
+    return 'The worker’s agent is too old to report which status code the application answered, so its health cannot be told. Update Temps on that worker.'
   if (health.state === 'unknown')
     return 'Fresh authorized observations are missing or the process is stabilizing. Unknown time reduces coverage and is not counted as an outage or a success. Check the assigned worker connection, mTLS enrollment and probe settings.'
   return undefined

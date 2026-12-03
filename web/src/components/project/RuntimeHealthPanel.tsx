@@ -252,8 +252,8 @@ export function RuntimeHealthPanel({ project, environment }: Props) {
                             variant="dot"
                           />
                         </TableCell>
-                        <TableCell>
-                          {replica.reason.replace(/_/g, ' ')}
+                        <TableCell className="[overflow-wrap:anywhere]">
+                          {replica.detail ?? replica.reason.replace(/_/g, ' ')}
                         </TableCell>
                         <TableCell>
                           {replica.checked_at

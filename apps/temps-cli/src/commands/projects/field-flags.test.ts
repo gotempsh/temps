@@ -49,12 +49,12 @@ describe('projects request fields', () => {
   test('config sends deployment settings without asking anything', async () => {
     const run = await runWithApi(
       registerProjectsCommands,
-      ['projects', 'config', '-p', 'web', '--exposed-port', '8080', '--build-location', 'node', '--health', '{"path":"/healthz"}', '--json'],
+      ['projects', 'config', '-p', 'web', '--exposed-port', '8080', '--build-location', 'node', '--health', '{"path":"/healthz","accepted_statuses":["200"]}', '--json'],
       { ...lookup, 'PATCH /projects/7/deployment-config': {} },
       { stdin: '' },
     )
     expect(run.error).toBeUndefined()
-    expect(run.bodies[0]?.body).toEqual({ exposedPort: 8080, buildLocation: 'node', health: { path: '/healthz' } })
+    expect(run.bodies[0]?.body).toEqual({ exposedPort: 8080, buildLocation: 'node', health: { path: '/healthz', accepted_statuses: ['200'] } })
   })
 
   test('an invalid value fails before any request', async () => {

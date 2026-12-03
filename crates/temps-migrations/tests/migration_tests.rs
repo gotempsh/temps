@@ -11954,3 +11954,132 @@ async fn test_status_monitor_accepted_statuses_default_and_reverse() -> anyhow::
     Migrator::up(&db, None).await?;
     Ok(())
 }
+
+/// A TimescaleDB with every migration applied, or `None` without Docker.
+async fn runtime_health_status_database() -> anyhow::Result<
+    Option<(
+        testcontainers::ContainerAsync<GenericImage>,
+        DatabaseConnection,
+    )>,
+> {
+    if external_db_configured() {
+        return Ok(None);
+    }
+    let container = match GenericImage::new("timescale/timescaledb-ha", "pg18")
+        .with_wait_for(postgres_ready_wait_for())
+        .with_env_var("POSTGRES_DB", "postgres")
+        .with_env_var("POSTGRES_USER", "postgres")
+        .with_env_var("POSTGRES_PASSWORD", "postgres")
+        .with_env_var("POSTGRES_HOST_AUTH_METHOD", "trust")
+        .with_cmd(vec![
+            "postgres",
+            "-c",
+            "timescaledb.max_background_workers=0",
+        ])
+        .with_startup_timeout(CONTAINER_STARTUP_TIMEOUT)
+        .with_test_labels()
+        .start()
+        .await
+    {
+        Ok(container) => container,
+        Err(error) => {
+            if !temps_test_utils::docker_available().await {
+                eprintln!("Skipping runtime health status migration test: Docker unavailable");
+                return Ok(None);
+            }
+            return Err(error.into());
+        }
+    };
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+    Migrator::up(&db, None).await?;
+    Ok(Some((container, db)))
+}
+
+/// A revision the previous release stored has no list and stays immutable,
+/// what it stored is untouched, the previous binary's inserts still work, and
+/// `down` drops the columns.
+#[tokio::test]
+async fn test_runtime_health_statuses_default_and_reverse() -> anyhow::Result<()> {
+    const MIGRATION: &str = "m20261203_000002_runtime_health_statuses";
+    const COLUMNS: [(&str, &str); 3] = [
+        ("runtime_health_revisions", "accepted_statuses"),
+        ("runtime_health_assignments", "http_status"),
+        ("runtime_health_assignments", "detail"),
+    ];
+    const REVISION: &str = "00000000-0000-4000-8000-000000000001";
+    let Some((_container, db)) = runtime_health_status_database().await? else {
+        return Ok(());
+    };
+    Migrator::down(&db, Some(steps_back_to(MIGRATION))).await?;
+    for (table, column) in COLUMNS {
+        assert!(
+            !column_exists(&db, table, column).await?,
+            "{table}.{column}"
+        );
+    }
+    let configuration = r#"{"kind":"http","probe":{"type":"http","path":"/","expected_status":204},"source":"repository"}"#;
+    // As the previous binary writes it, before and after.
+    let insert = |id: &str, deployment: i32| {
+        format!(
+            "INSERT INTO deployments (id, project_id, environment_id, slug, state, metadata, created_at, updated_at) \
+             VALUES ({deployment}, 1, 2, 'sample-{deployment}', 'completed', '{{}}', now(), now()); \
+             INSERT INTO runtime_health_revisions (id, deployment_id, environment_id, project_id, configuration) \
+             VALUES ('{id}', {deployment}, 2, 1, '{configuration}');"
+        )
+    };
+    db.execute_unprepared(&format!(
+        "INSERT INTO projects (id, name, slug, repo_name, repo_owner, directory, main_branch, preset, created_at, updated_at) \
+         VALUES (1, 'Sample site', 'sample-site', 'sample', 'example', '/', 'main', 'static', now(), now()); \
+         INSERT INTO environments (id, project_id, name, slug, subdomain, host, upstreams, created_at, updated_at) \
+         VALUES (2, 1, 'Production', 'production', 'sample', '', '[]', now(), now()); {}",
+        insert(REVISION, 3)
+    ))
+    .await?;
+
+    Migrator::up(&db, None).await?;
+    db.execute_unprepared(&insert("00000000-0000-4000-8000-000000000002", 4))
+        .await?;
+    let rows = db
+        .query_all(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT accepted_statuses IS NULL AS unset, configuration FROM runtime_health_revisions",
+        ))
+        .await?;
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        assert!(row.try_get::<bool>("", "unset")?);
+        let stored: sea_orm::JsonValue = row.try_get("", "configuration")?;
+        assert_eq!(stored["probe"]["expected_status"], 204);
+    }
+    for (statement, reason) in [
+        (
+            "UPDATE runtime_health_revisions SET accepted_statuses = '[]'",
+            "a stored revision is immutable",
+        ),
+        (
+            "INSERT INTO runtime_health_revisions (id, deployment_id, environment_id, project_id, configuration, accepted_statuses) \
+             SELECT gen_random_uuid(), 3, 2, 1, '{}', '\"2xx\"'",
+            "the list is a list",
+        ),
+    ] {
+        assert!(db.execute_unprepared(statement).await.is_err(), "{reason}");
+    }
+
+    Migrator::down(&db, Some(steps_back_to(MIGRATION))).await?;
+    for (table, column) in COLUMNS {
+        assert!(
+            !column_exists(&db, table, column).await?,
+            "{table}.{column} after down"
+        );
+    }
+    // And up again, with the rows that exist by now.
+    Migrator::up(&db, None).await?;
+    for (table, column) in COLUMNS {
+        assert!(column_exists(&db, table, column).await?, "{table}.{column}");
+    }
+    Ok(())
+}

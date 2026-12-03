@@ -93,4 +93,20 @@ describe('runtime health display', () => {
     const unconfigured = { ...health('not_configured'), configured: false }
     expect(runtimeHealthExplanation(unconfigured)).toContain('Redeploy')
   })
+  test('an agent too old to report the status code says what to update', () => {
+    const replica = {
+      replica_id: 1,
+      state: 'unknown',
+      reason: 'agent_update_required',
+      http_status: null,
+      detail: null,
+      checked_at: null,
+    }
+    expect(
+      runtimeHealthExplanation({
+        ...health('insufficient_fresh_observations'),
+        replicas: [replica],
+      })
+    ).toContain('Update Temps on that worker')
+  })
 })

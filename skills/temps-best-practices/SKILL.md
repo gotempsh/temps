@@ -25,7 +25,7 @@ health:
   path: /healthz
 ```
 
-Use `health.path`; do not rely on the currently parsed-but-unapplied `status`, `interval`, `timeout`, or `retries` fields. If OpenTelemetry server tracing is enabled, exclude the exact health path from incoming spans and routine access-log/request-metric noise. Keep the route, `.temps.yaml`, and filters synchronized.
+Use `health.path`; `status`, `accepted_statuses`, `interval`, `timeout`, and `retries` do not change the readiness check. `accepted_statuses` (for example `[2xx, 401]`) sets which codes the checks after a deployment treat as healthy; unset means any response below 500. If OpenTelemetry server tracing is enabled, exclude the exact health path from incoming spans and routine access-log/request-metric noise. Keep the route, `.temps.yaml`, and filters synchronized.
 
 Image and static deployments cannot read `.temps.yaml`; set the same route through their deployment `health_check_path` / CLI `--health-check-path` override instead.
 

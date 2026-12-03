@@ -225,7 +225,7 @@ export function registerEnvironmentsEndpoints(program: Command): void {
       on_demand: { kind: 'bool', help: "Start containers on the first request and stop them when idle" },
       idle_timeout_seconds: { kind: 'int', help: "Idle seconds (60-86400) before an on-demand environment stops" },
       wake_timeout_seconds: { kind: 'int', help: "Seconds (5-120) to wait for an on-demand environment to wake" },
-      health: { kind: 'json', help: 'Health check settings as JSON, e.g. {"path":"/healthz"}' },
+      health: { kind: 'json', help: 'Health check settings as JSON, e.g. {"path":"/healthz","accepted_statuses":["2xx","401"]}; without accepted_statuses any response below 500 is healthy' },
       health_check_timeout_seconds: { kind: 'int', help: "Seconds (30-3600) a new deployment's containers get to become ready" },
       stop_timeout_seconds: { kind: 'int', help: "Seconds (1-3600) the previous deployment gets to finish in-flight requests" },
       load_balancing: { kind: 'json', help: "Load balancing settings as JSON" },

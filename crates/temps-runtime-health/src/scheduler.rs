@@ -183,6 +183,7 @@ impl ProbeEngine {
                 entry,
                 HealthState::Unknown,
                 HealthReason::LeaseExpired,
+                None,
             ));
         }
         match &entry.last {
@@ -193,6 +194,7 @@ impl ProbeEngine {
                 entry,
                 HealthState::Unknown,
                 HealthReason::Stale,
+                None,
             )),
         }
     }
@@ -218,7 +220,12 @@ impl ProbeEngine {
                     entry.stable = None;
                     entry.last = Some((
                         now,
-                        observation(entry, HealthState::Unknown, HealthReason::LeaseExpired),
+                        observation(
+                            entry,
+                            HealthState::Unknown,
+                            HealthReason::LeaseExpired,
+                            None,
+                        ),
                     ));
                     // Expired entries remain bounded and inspectable, but never reschedule.
                     entry.phase = Phase::Ready;
@@ -256,7 +263,12 @@ impl ProbeEngine {
                     entry.stable = None;
                     entry.last = Some((
                         now,
-                        observation(entry, HealthState::Unknown, HealthReason::LeaseExpired),
+                        observation(
+                            entry,
+                            HealthState::Unknown,
+                            HealthReason::LeaseExpired,
+                            None,
+                        ),
                     ));
                     continue;
                 }
@@ -289,25 +301,32 @@ impl ProbeEngine {
     async fn run_attempt(&self, mut attempt: Attempt) -> Observation {
         let now = Instant::now();
         if now >= attempt.expires_at {
-            return attempt.finish(HealthState::Unknown, HealthReason::LeaseExpired, None);
+            return attempt.finish(HealthState::Unknown, HealthReason::LeaseExpired, None, None);
         }
         let assignment = &attempt.assignment;
         let deadline = (now + Duration::from_secs(assignment.timeout_secs)).min(attempt.expires_at);
         let _permit = match timeout_at(deadline, self.inspector.admit(assignment)).await {
             Ok(Ok(permit)) => permit,
             Ok(Err(InspectFailure::Unauthorized)) => {
-                return attempt.finish(HealthState::Unknown, HealthReason::Unauthorized, None);
+                return attempt.finish(
+                    HealthState::Unknown,
+                    HealthReason::Unauthorized,
+                    None,
+                    None,
+                );
             }
             Ok(Err(InspectFailure::Unavailable)) | Err(_) => {
                 return attempt.finish(
                     HealthState::Unknown,
                     HealthReason::RuntimeUnavailable,
                     None,
+                    None,
                 );
             }
         };
         let checked = timeout_at(deadline, self.inspector.inspect(assignment)).await;
         let mut stable = None;
+        let mut http_status = None;
         let (health, reason) = match checked {
             Err(_) => (HealthState::Unknown, HealthReason::RuntimeUnavailable),
             Ok(Err(InspectFailure::Unavailable)) => {
@@ -362,6 +381,7 @@ impl ProbeEngine {
                     &snapshot,
                     deadline,
                     self.inspector.dialer(),
+                    &mut http_status,
                 )
                 .await
                 {
@@ -373,7 +393,7 @@ impl ProbeEngine {
                 },
             },
         };
-        attempt.finish(health, reason, stable)
+        attempt.finish(health, reason, stable, http_status)
     }
 }
 
@@ -385,7 +405,12 @@ fn validate_lease(id: Uuid, expiry: Instant) -> Result<(), EngineError> {
     Ok(())
 }
 
-fn observation(entry: &Entry, state: HealthState, reason: HealthReason) -> Observation {
+fn observation(
+    entry: &Entry,
+    state: HealthState,
+    reason: HealthReason,
+    http_status: Option<u16>,
+) -> Observation {
     Observation {
         assignment_id: entry.assignment.id,
         revision: entry.assignment.revision,
@@ -394,6 +419,7 @@ fn observation(entry: &Entry, state: HealthState, reason: HealthReason) -> Obser
         sequence: entry.sequence,
         state,
         reason,
+        http_status,
     }
 }
 
@@ -414,6 +440,7 @@ impl Attempt {
         health: HealthState,
         reason: HealthReason,
         stable: Option<Stability>,
+        http_status: Option<u16>,
     ) -> Observation {
         let mut state = self.state.lock();
         let now = Instant::now();
@@ -429,15 +456,16 @@ impl Attempt {
                     sequence: 0,
                     state: HealthState::Unknown,
                     reason: HealthReason::IdentityMismatch,
+                    http_status: None,
                 }
             }
         };
-        let (health, reason) = if now >= self.expires_at.min(entry.expires_at) {
-            (HealthState::Unknown, HealthReason::LeaseExpired)
+        let (health, reason, http_status) = if now >= self.expires_at.min(entry.expires_at) {
+            (HealthState::Unknown, HealthReason::LeaseExpired, None)
         } else {
-            (health, reason)
+            (health, reason, http_status)
         };
-        let report = observation(entry, health, reason);
+        let report = observation(entry, health, reason, http_status);
         entry.last = Some((now, report.clone()));
         entry.stable = if (health == HealthState::Unhealthy && reason != HealthReason::Restarted)
             || reason == HealthReason::LeaseExpired
@@ -459,7 +487,7 @@ impl Attempt {
 impl Drop for Attempt {
     fn drop(&mut self) {
         if !self.completed {
-            self.finish(HealthState::Unknown, HealthReason::Cancelled, None);
+            self.finish(HealthState::Unknown, HealthReason::Cancelled, None, None);
         }
     }
 }
@@ -944,6 +972,7 @@ mod tests {
             .await;
             let report = engine.run_due().await.remove(0);
             assert_eq!(report.reason, expected);
+            assert_eq!(report.http_status, Some(status));
             assert_eq!(report.sequence, 1);
             assert_eq!(engine.current(assignment.id).unwrap(), report);
             assert!(!serde_json::to_string(&report)
