@@ -93,6 +93,9 @@ test('is never blank while the new project is being looked up', () => {
   expect(view.getByRole('status').textContent).toBe(
     'Opening your new service...'
   )
+  // Placeholders of the result, not a spinner.
+  expect(view.container.querySelector('.animate-pulse')).not.toBeNull()
+  expect(view.container.querySelector('.animate-spin')).toBeNull()
 })
 
 test('a running import is completed', () => {

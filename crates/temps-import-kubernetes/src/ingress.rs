@@ -103,26 +103,37 @@ fn class_name<'a>(ingress: &'a Ingress, spec: &'a IngressSpec) -> Option<&'a str
 /// Classes can be different controllers, each with its own address, so their
 /// routes for one host are not one routing table: which of them the host's
 /// public DNS reaches is not known here. A host that they route differently
-/// becomes a single undetermined route.
+/// becomes a single undetermined route; one whose routes are the same in every
+/// class keeps them.
 fn without_ambiguous_classes(routes: Vec<ClassRoute<'_>>) -> Vec<DomainRoute> {
+    let mut by_host: HashMap<&str, Vec<&ClassRoute>> = HashMap::new();
+    for route in &routes {
+        by_host.entry(&route.route.host).or_default().push(route);
+    }
     let mut ambiguous: HashMap<String, String> = HashMap::new();
-    for ClassRoute { route, .. } in &routes {
-        if ambiguous.contains_key(&route.host) {
-            continue;
-        }
-        let of_host = || routes.iter().filter(|other| other.route.host == route.host);
-        let classes: BTreeSet<&str> = of_host()
-            .map(|other| other.class.unwrap_or("the default class"))
-            .collect();
-        let picked = of_host()
+    for (host, of_host) in by_host {
+        let classes: BTreeSet<Option<&str>> = of_host.iter().map(|other| other.class).collect();
+        let agree = of_host.iter().all(|expected| {
+            classes.iter().all(|class| {
+                of_host
+                    .iter()
+                    .any(|other| other.class == *class && other.route == expected.route)
+            })
+        });
+        let picked = of_host
+            .iter()
             .filter(|other| other.route.target == RouteTarget::Picked)
             .count();
-        if classes.len() > 1 && picked > 0 && picked < of_host().count() {
+        if !agree && picked > 0 && picked < of_host.len() {
+            let names: BTreeSet<&str> = classes
+                .into_iter()
+                .map(|class| class.unwrap_or("the default class"))
+                .collect();
             ambiguous.insert(
-                route.host.clone(),
+                host.to_string(),
                 format!(
                     "Ingresses of several classes ({}) route it, and not all to this workload, so which one serves its traffic could not be determined",
-                    classes.into_iter().collect::<Vec<_>>().join(", ")
+                    names.into_iter().collect::<Vec<_>>().join(", ")
                 ),
             );
         }
@@ -130,6 +141,8 @@ fn without_ambiguous_classes(routes: Vec<ClassRoute<'_>>) -> Vec<DomainRoute> {
     let mut resolved: Vec<DomainRoute> = Vec::new();
     for ClassRoute { route, .. } in routes {
         match ambiguous.get(&route.host) {
+            // Classes that agree name each route once per class.
+            None if resolved.contains(&route) => {}
             None => resolved.push(route),
             Some(_) if resolved.iter().any(|seen| seen.host == route.host) => {}
             Some(why) => resolved.push(DomainRoute::new(
@@ -566,6 +579,36 @@ mod tests {
         ]);
         assert_eq!(planned, vec!["example.com"]);
         assert_eq!(excluded[0].belongs_to.as_deref(), Some("admin"));
+    }
+
+    #[test]
+    fn classes_with_the_same_routes_keep_them() {
+        let both = || {
+            ingress(&[
+                ("example.com", "/", "Prefix", "shop-svc"),
+                ("example.com", "/admin", "Prefix", "admin-svc"),
+            ])
+        };
+        for ingresses in [
+            vec![of_class(both(), "internal"), of_class(both(), "public")],
+            vec![both(), of_class(both(), "public")],
+        ] {
+            let (planned, excluded) = split_all(&ingresses);
+            assert_eq!(planned, vec!["example.com"]);
+            assert_eq!(excluded.len(), 1, "{excluded:?}");
+            assert_eq!(excluded[0].belongs_to.as_deref(), Some("admin"));
+        }
+
+        // The same owners on other paths are not the same routes.
+        let swapped = ingress(&[
+            ("example.com", "/", "Prefix", "admin-svc"),
+            ("example.com", "/admin", "Prefix", "shop-svc"),
+        ]);
+        let (planned, excluded) =
+            split_all(&[of_class(both(), "internal"), of_class(swapped, "public")]);
+        assert!(planned.is_empty());
+        assert_eq!(excluded.len(), 1, "{excluded:?}");
+        assert!(excluded[0].reason.contains("(internal, public)"));
     }
 
     #[test]
