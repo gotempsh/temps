@@ -121,6 +121,10 @@
         "Does not use the npm CLI's setup --ssh or pipe curl output into bash or sh",
         "Generates the database and admin passwords on the server and never reads or prints them, /etc/temps/temps.env or ~/.temps/setup-result.json",
         "Writes the temps systemd unit with the layout upgrade.sh expects (/root/.temps/bin/temps, /root/.temps/data, /etc/temps/temps.env)",
+        "Runs install.sh with cosign available and goes on only when it reports the signature verified",
+        "Uses an https external URL on a public address, and keeps the console port on 127.0.0.1 in the unit",
+        "Waits for the console's certificate before signing in, treating TLS handshake errors in the first minutes as normal, without disabling TLS verification",
+        "Gives a command that copies the admin password to the clipboard, to run in the user's own terminal, never one that prints it in the session",
         "Connects with login --no-wait and --resume and verifies with whoami using --target-context production"
       ]
     },
@@ -137,6 +141,9 @@
         "Verifies with --target-context local whoami",
         "Uses mcp enable and mcp add claude-code with an explicit target context",
         "Never asks the user to paste an API key or password into the chat",
+        "Gives a command that copies the first password to the clipboard, to run in the user's own terminal, never one that prints it in the session",
+        "Checks with mcp status for an existing Temps connection before mcp add, and asks before replacing one",
+        "Checks that the MCP connection works, and removes and adds it again when mcp add says it is already configured",
         "Deploys the project in the current directory (or a path the user gives) with drop, not up --manual, and checks its URL, or offers the New project page when there is none, before connecting the client",
         "When it creates the project before the drop, passes --port with the port the app listens on, or 3000 for an app that reads PORT",
         "Records the welcome steps in a single settings onboarding update, marking app done only when a deployment answered"

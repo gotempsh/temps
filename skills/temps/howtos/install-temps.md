@@ -9,7 +9,9 @@ already exists, skip to [Sign in](#sign-in), then
 On this computer one CLI command does the installation; on a server you run
 the steps below over SSH. Never pipe a downloaded script into a shell. This
 guide covers the whole journey on its own: the other pages it links to are for
-when something it does not cover comes up.
+when something it does not cover comes up. If you fetched it from
+`temps.sh/agent/guide`, follow it over the copy in an installed Temps skill,
+which can be older or have no install guide.
 
 ## 1. Go one step at a time
 
@@ -64,8 +66,8 @@ bunx @temps-sdk/cli@beta start --email "$admin_email" --json
 starts Temps in the background, signs the CLI in as the `local` context and
 installs this skill. Always pass `--json`: it reports the file that holds the
 first sign-in password (`credentials_file`), while the plain output prints the
-password itself. Tell the user to read it there (`~/.temps/local/state.json`);
-never open that file. `--email` only applies to a fresh install. A CLI before 0.2.0-beta.3 rejects `--email`: stop and tell the user rather
+password itself. Never open that file; the user gets the password as in
+[Hand over the password](#hand-over-the-password). `--email` only applies to a fresh install. A CLI before 0.2.0-beta.3 rejects `--email`: stop and tell the user rather
 than installing without their email (the admin would be `admin@localhost`). Running it again only starts what is stopped. Before it
 runs, tell the user it changes this computer: it pulls container images,
 creates a Docker volume and starts a background process. Read the options in
@@ -101,14 +103,25 @@ with `sudo -n`.
    `systemctl is-active temps`; whether `/etc/systemd/system/temps.service`,
    `/etc/temps/temps.env` and `/root/.temps/data/encryption_key` exist (never
    read them); `/root/.temps/bin/temps --version`; a `temps-timescaledb`
-   container. `BatchMode` never accepts an unknown host key: if SSH fails, tell
-   the user how to fix it (key login; a host key they check against the
-   provider's console by connecting once themselves; `ssh-keyscan` alone is
-   not verification) and wait.
+   container. If SSH fails, tell the user how to fix it and wait. Never accept,
+   add or remove a host key yourself; `ssh-keyscan` alone is not verification.
+   - Login refused: they set up key login.
+   - Unknown host key: they connect once themselves and compare the fingerprint
+     with the one in the provider's console.
+   - `REMOTE HOST IDENTIFICATION HAS CHANGED`: expected when the server was
+     rebuilt or its IP belonged to another one, and otherwise a sign that
+     someone is in between. Ask which. Give them the fingerprint and key type
+     from the warning, and have them run
+     `ssh-keygen -lf /etc/ssh/ssh_host_<type>_key.pub` in the provider's web
+     console. Only if both match do they run `ssh-keygen -R <host>` (or
+     `ssh-keygen -R '[<host>]:<port>'`) and connect once. If they differ, stop.
    - Temps already running: never reinstall it or change it. [Sign in](#sign-in)
      and go on to the [first project](#6-first-project). If
      `console.<server-ip-with-dashes>.sslip.io` is not its console, ask the user
-     for the address.
+     for the address. If `ss -ltn` shows port 8081 on an address other than
+     `127.0.0.1`, tell them the console also answers there over plain HTTP, and
+     offer, as a change of its own, to set `--console-address=127.0.0.1:8081` in
+     its unit and restart it.
    - Pieces of a failed attempt: say what you found and ask whether to reuse
      them (keep the database container and its volume) or start over with
      `undeploy.sh --purge-data` (downloaded to a file on the server, never
@@ -141,19 +154,25 @@ with `sudo -n`.
      ```sh
      set -e
      . /etc/os-release
-     if ! apt-cache show docker-compose-plugin >/dev/null 2>&1; then
-       apt-get update
+     apt-get update
+     if [ -z "$(apt-cache madison docker-compose-plugin)" ]; then
+       if apt-get update --print-uris | grep -q "//download[.]docker[.]com/"; then
+         echo "The Docker repository configured in /etc/apt could not be reached or does not offer docker-compose-plugin for this system." >&2
+         exit 1
+       fi
        apt-get install -y ca-certificates curl
        install -m 0755 -d /etc/apt/keyrings
        curl -fsSL "https://download.docker.com/linux/$ID/gpg" -o /etc/apt/keyrings/docker.asc
        chmod a+r /etc/apt/keyrings/docker.asc
        echo "deb [signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/$ID $VERSION_CODENAME stable" > /etc/apt/sources.list.d/docker.list
+       apt-get update
      fi
-     apt-get update
+     # "package-" removes it in the same step that installs the plugin.
+     old=
      for p in docker-compose docker-compose-v2; do
-       if dpkg -s "$p" >/dev/null 2>&1; then apt-get remove -y "$p"; fi
+       if dpkg -s "$p" >/dev/null 2>&1; then old="$old $p-"; fi
      done
-     apt-get install -y --no-install-recommends docker-compose-plugin
+     apt-get install -y --no-install-recommends docker-compose-plugin $old
      ```
 
    Go on only when `docker compose version` shows v2.35.0 or newer.
@@ -180,10 +199,28 @@ with `sudo -n`.
    (`docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}'`) and its
    published port, inside the remote script. Wait until
    `docker exec temps-timescaledb pg_isready -U temps` succeeds.
-4. **Binary.** Download `https://temps.sh/install.sh` to a file on the server
-   and run `bash <file> --channel <channel>` (or `bash <file> <version>`). It
-   verifies the release and installs, or replaces, `/root/.temps/bin/temps`.
-   Then `ln -sf /root/.temps/bin/temps /usr/local/bin/temps` and check
+4. **Binary.** `install.sh` installs, or replaces, `/root/.temps/bin/temps`.
+   Without `cosign` it checks only the download's checksum; with it, also that
+   Temps' release workflow published it. This script gives it a pinned `cosign`
+   for this step only (use `<version>` in place of `--channel <channel>` for a
+   version the user named):
+
+   ```sh
+   set -eu
+   case "$(uname -m)" in
+     x86_64) arch=amd64 sum=424e2c97d0b45fd7a6b608a87f090f35633f4c23ece5f092d48bba11aaf4bbfa ;;
+     *) arch=arm64 sum=ade83b7aac62e131cacfe96d958948b2150cc9efec46a570a2649b8e27dedad2 ;;
+   esac
+   dir=$(mktemp -d); trap 'rm -rf "$dir"' EXIT
+   curl -fsSL "https://github.com/sigstore/cosign/releases/download/v3.1.4/cosign-linux-$arch" -o "$dir/cosign"
+   echo "$sum  $dir/cosign" | sha256sum -c -
+   chmod +x "$dir/cosign"
+   curl -fsSL https://temps.sh/install.sh -o "$dir/install.sh"
+   PATH="$dir:$PATH" bash "$dir/install.sh" --channel <channel>
+   ```
+
+   Go on only if it printed `Signature verified (cosign)`; if it did not, show
+   the user what it printed and ask. Then `ln -sf /root/.temps/bin/temps /usr/local/bin/temps` and check
    `temps --version` shows the release you asked for: a binary an earlier
    attempt left on another channel makes the next step fail with exit code 2.
 5. **Configure.** With the server's `temps` binary (not the npm CLI):
@@ -193,11 +230,13 @@ with `sudo -n`.
    [ -s /root/.temps/admin-password ] || (umask 077; openssl rand -base64 18 > /root/.temps/admin-password)
    mkdir -p /root/.temps/data
    temps setup --auto --admin-email "$admin_email" --admin-password-file /root/.temps/admin-password \
-     --wildcard-domain "*.$domain" --external-url "http://console.$domain" \
+     --wildcard-domain "*.$domain" --external-url "https://console.$domain" \
      --server-ip "$server_ip" --letsencrypt-email "$admin_email" --data-dir /root/.temps/data
    ```
 
-   If it fails, report only the lines that say what failed.
+   On a private address use `http://console.$domain` as the external URL: its
+   scheme is the one Temps gives every app's URL. If it fails, report only the
+   lines that say what failed.
 6. **Service.** Write `/etc/systemd/system/temps.service`:
 
    ```ini
@@ -211,7 +250,7 @@ with `sudo -n`.
    User=root
    WorkingDirectory=/root/.temps
    EnvironmentFile=/etc/temps/temps.env
-   ExecStart=/root/.temps/bin/temps serve --address=0.0.0.0:80 --tls-address=0.0.0.0:443 --data-dir=/root/.temps/data --console-address=0.0.0.0:8081 --disable-https-redirect
+   ExecStart=/root/.temps/bin/temps serve --address=0.0.0.0:80 --tls-address=0.0.0.0:443 --data-dir=/root/.temps/data --console-address=127.0.0.1:8081
    Restart=always
    RestartSec=5
    LimitNOFILE=65535
@@ -222,24 +261,52 @@ with `sudo -n`.
    WantedBy=multi-user.target
    ```
 
-   Run `systemctl daemon-reload && systemctl enable --now temps` and wait up to a
-   minute for `curl -sf http://localhost:8081/readyz` to answer `ready` (other
+   Keep 8081 on `127.0.0.1`: the console is served through ports 80 and 443, and
+   on any other address it would also answer there over plain HTTP. Run
+   `systemctl daemon-reload && systemctl enable --now temps` and wait up to a
+   minute for `curl -sf http://127.0.0.1:8081/readyz` to answer `ready` (other
    paths on that port return the console's page for any URL, so they prove
    nothing). On a public address also check `journalctl -u temps -n 400` for
    `on-demand TLS enabled: certificate manager started`. If it is unhealthy,
    show the user the last 40 journal lines.
 
+7. **Certificate** (public address). The first HTTPS request starts issuing it,
+   so TLS handshake errors are normal for the first minute or two. Wait before
+   signing in; run it on the user's computer:
+
+   ```sh
+   curl -sS -o /dev/null --retry 30 --retry-delay 5 --retry-all-errors https://console.<domain>
+   ```
+
+   If that never succeeds, the usual cause is a firewall closing 80 or 443, or a
+   DNS record not pointing at the server; show the user what
+   `journalctl -u temps` says about the certificate. Never disable TLS
+   verification.
+
 The console is `https://console.<domain>` and apps are reachable at
-`https://<app>.<domain>` (`http://` for both on a private address). On a public
-address request the console until its certificate is issued before signing in:
-`curl -sS -o /dev/null --retry 12 --retry-delay 5 --retry-all-errors https://console.<domain>`.
-If that never succeeds, the usual cause is a firewall closing 80 or 443.
-Connect this computer as in [Sign in](#sign-in), using `--context production`.
-The server keeps the admin password in `/root/.temps/admin-password`: tell the
-user to read it there (`ssh <destination> cat /root/.temps/admin-password`).
-Never read, print or copy it, the database password or an API key, and never
-stop, replace or delete a service that already runs on the server without the
-user's yes.
+`https://<app>.<domain>` (`http://` for both on a private address).
+[Hand over the password](#hand-over-the-password), then connect this computer as
+in [Sign in](#sign-in), using `--context production`. Never read, print or copy
+the admin password, the database password or an API key, and never stop, replace
+or delete a service that already runs on the server without the user's yes.
+
+### Hand over the password
+
+The user needs the first password to approve the sign-in. Printing it here, or
+in a terminal you can read, puts it in this session, so give them one command
+that copies it to their clipboard, to run in a terminal window of their own (not
+here, and not with this tool's `!` prefix):
+
+```sh
+# a server (with `sudo cat` when the user is not root):
+ssh <destination> cat /root/.temps/admin-password | tr -d '\n' | pbcopy
+# this computer (`bun -p` without Node.js):
+node -p 'require(os.homedir() + "/.temps/local/state.json").adminPassword' | tr -d '\n' | pbcopy
+```
+
+`pbcopy` is macOS: use `wl-copy` or `xclip -selection clipboard` on Linux and
+`clip.exe` on WSL. On a server, tell them to change it in the console once they
+are in; the file then no longer holds their password.
 
 ## 4. A new server
 
@@ -258,8 +325,18 @@ bunx @temps-sdk/cli@beta --target-context "$context" whoami
 
 Use `local` for this computer and `production` for a server. Report
 the identity and console URL. Then request the console URL over HTTPS (HTTP for
-`local` and a private address) with a bounded retry, since the server's certificate is issued on the
-first request. Never disable TLS verification.
+`local` and a private address).
+
+On a server also check what Temps will call apps:
+
+```bash
+bunx @temps-sdk/cli@beta --target-context production settings fields preview_domain
+bunx @temps-sdk/cli@beta --target-context production settings fields external_url
+```
+
+They must be `<domain>` and the console URL. If one differs, tell the user both
+values and ask before correcting it with `settings set-preview-domain` or
+`settings set-external-url`.
 
 ## Sign in
 
@@ -284,14 +361,40 @@ chat.
 
 Only when the user asked for this or accepted the offer at the end of the
 [first project](#6-first-project): it changes the instance and restarts the
-client. Enable MCP once per instance (admin) and add it to the client in use:
+client. Enable MCP once per instance (admin) and see which clients already have
+a `temps` connection:
 
 ```bash
 bunx @temps-sdk/cli@beta --target-context "$context" mcp enable
+bunx @temps-sdk/cli@beta --target-context "$context" mcp status
+```
+
+If the client in use is already configured, its connection may be to another
+Temps instance, and most clients replace it without asking. Tell the user (for
+Claude Code, `claude mcp list` shows its address; never open another client's
+config file, which holds its key) and go on only if they agree to replace it.
+Then add it:
+
+```bash
 bunx @temps-sdk/cli@beta --target-context "$context" mcp add claude-code -y
 ```
 
-Without `-y` it stops at a prompt your shell cannot answer. `mcp add` accepts
+Without `-y` it stops at a prompt your shell cannot answer. A zero exit code
+does not prove the connection works:
+
+- **"already configured"**: the client kept the key of an earlier install, which
+  a reinstalled server rejects. Run `mcp remove claude-code`, then `mcp add`
+  again.
+- **Claude Code or Codex already has a `temps` server for another instance**: it
+  exits with an error. Once the user agreed to replace it, `mcp remove` it and
+  add it again.
+- **Check it.** For Claude Code, `claude mcp list` must show `temps` as
+  connected (not `claude mcp get`, which can print the key). Any other client
+  shows it after the restart: say it is not verified yet.
+- **Codex**: `mcp add codex` prints the new key, so the user runs it in a
+  terminal window of their own and follows what it says about the key.
+
+`mcp add` accepts
 `claude-code`, `claude-desktop`, `codex`, `cursor`, `vscode`, `windsurf` and
 `zed`. It creates a scoped, read-only key unless the user asks
 for write tools. Tell the user to restart the client afterwards. For Claude
@@ -307,9 +410,8 @@ server answers. Go straight on from the install, without a round of
 questions about the console's welcome steps: the install already covered the
 machine and the address.
 
-1. Tell the user, in a few lines: the console URL, where to find the first
-   password (`~/.temps/local/state.json` for `start`;
-   `/root/.temps/admin-password` on a server), and where apps will be
+1. Tell the user, in a few lines: the console URL, how to copy the first
+   password ([Hand over the password](#hand-over-the-password)), and where apps will be
    reachable (this computer only for `start`; `https://<app>.<domain>` on a
    server, `http://` on a private address).
 2. Deploy their project. Use the one in the current directory when there is
@@ -319,7 +421,8 @@ machine and the address.
      has no Git provider connected yet, so deploy it from local files with
      `drop`: it uploads the source (without `.git`, `node_modules` or `.env`
      files), the server detects the framework from the files and builds it
-     there, so this computer needs no Docker even for a server install.
+     there, so this computer needs no Docker even for a server install, only
+     the `zip` command.
 
      ```bash
      bunx @temps-sdk/cli@beta --target-context "$context" drop "$project_dir" --name "$project_name"
@@ -369,15 +472,18 @@ machine and the address.
    - **Nothing to deploy yet.** Offer the console's New project page
      (`<console URL>/projects/new`): templates, a Git repository after they
      connect a provider, or a Docker image. Do not invent a sample app.
-   Report the URL `drop` prints as `Domain` and request it with a bounded retry;
-   a CLI exit code alone is not proof the app answers. A host with no deployment
+   Request the URL `drop` prints as `Domain` with the same retries as the
+   console's certificate: a new app's first HTTPS requests can fail the TLS
+   handshake while its own is issued. On a public address use and report
+   `https://` even if `drop` printed `http://`.
+   A CLI exit code alone is not proof the app answers. A host with no deployment
    can answer 200 with the Temps console, so check the body is the app's own
    page (not `<title>Temps</title>`).
 3. Offer, once, to connect Temps to the AI tool in use, following
    [Connect the AI client](#connect-the-ai-client). Do it last: the tool has
    to restart to load it, which ends this session. Skip it when the user
-   declines; this session already works through the CLI. If you are following
-   this guide without the Temps skill installed, add it in the same step
+   declines; this session already works through the CLI. In the same step
+   install the Temps skill, or update an older copy of it
    (`npx skills add gotempsh/temps --skill temps -g -y`, instruction files only),
    so the next session knows how to deploy to this instance.
 4. Once the user has answered step 3, record the result so the console's
