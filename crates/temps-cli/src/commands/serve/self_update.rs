@@ -597,7 +597,11 @@ impl SelfUpdater for BinarySelfUpdater {
         let current_version = current_version_tag();
         let (channel, _) = resolve_channel(channel.as_deref(), &current_version);
 
-        let ChannelCheck { release, verdict } = tokio::time::timeout(
+        let ChannelCheck {
+            release,
+            verdict,
+            security_update,
+        } = tokio::time::timeout(
             CHECK_NOW_TIMEOUT,
             check_release_channel(channel, &current_version),
         )
@@ -614,7 +618,7 @@ impl SelfUpdater for BinarySelfUpdater {
         let update_available = verdict == UpdateVerdict::Available;
         if update_available {
             self.update_status.set(AvailableUpdate {
-                security_update: release.is_security_update_when_newer(&current_version),
+                security_update,
                 current_version: current_version.clone(),
                 latest_version: release.tag_name.clone(),
                 channel: channel.as_str().to_string(),

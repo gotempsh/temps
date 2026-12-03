@@ -356,7 +356,16 @@ where
                 }
                 if let Some((lower, upper)) = range.trim().split_once("..") {
                     let (lower, upper) = (lower.trim(), upper.trim());
-                    if version_sort_key(lower).is_some() && is_semver_newer(upper, lower) {
+                    // Across release lines the tags alone may not order the
+                    // bounds; only a range known to be empty is dropped.
+                    let empty = matches!(
+                        order_tags(lower, upper, &OrderingEvidence::default()),
+                        Some(order) if order.is_le()
+                    );
+                    if version_sort_key(lower).is_some()
+                        && version_sort_key(upper).is_some()
+                        && !empty
+                    {
                         metadata
                             .affected_ranges
                             .push((lower.to_string(), upper.to_string()));
@@ -368,27 +377,66 @@ where
     Ok(metadata)
 }
 
-impl GitHubRelease {
-    pub fn is_security_update_for(&self, current: &str) -> bool {
-        is_newer_version(&self.tag_name, current) && self.is_security_update_when_newer(current)
+/// When each published release was published, to order a security range's
+/// bounds against a build on the other release line.
+#[derive(Debug, Default)]
+struct ReleaseDates(Vec<(VersionSortKey, chrono::DateTime<chrono::Utc>)>);
+
+impl ReleaseDates {
+    fn of(releases: &[GitHubRelease]) -> Self {
+        Self(
+            releases
+                .iter()
+                .filter(|release| !release.draft)
+                .filter_map(|release| version_sort_key(&release.tag_name).zip(release.published_at))
+                .collect(),
+        )
     }
 
-    /// [`Self::is_security_update_for`] for a release the caller already
-    /// established is newer than `current`, possibly by evidence the tags
-    /// alone do not carry (a beta newer than a running nightly).
-    pub(crate) fn is_security_update_when_newer(&self, current: &str) -> bool {
-        if self.security.ranges_present {
-            let own_key = version_sort_key(&self.tag_name);
-            // A lower bound on the other release line cannot always be ordered
-            // against `current`, and then does not exclude it. That this
-            // release contains the fix is claimed only when semver says so.
-            return self.security.affected_ranges.iter().any(|(lower, upper)| {
-                !is_newer_version(lower, current)
-                    && (version_sort_key(upper) == own_key || is_semver_newer(upper, current))
-                    && !is_semver_newer(upper, &self.tag_name)
-            });
+    fn published_at(&self, key: &VersionSortKey) -> Option<chrono::DateTime<chrono::Utc>> {
+        self.0
+            .iter()
+            .find(|(release, _)| release == key)
+            .map(|(_, published_at)| *published_at)
+    }
+
+    /// Order `candidate` against `reference`; `None` when nothing known can.
+    fn order(&self, candidate: &str, reference: &str) -> Option<std::cmp::Ordering> {
+        let evidence = OrderingEvidence {
+            ancestry: None,
+            current_published_at: self.published_at(&version_sort_key(reference)?),
+            latest_published_at: self.published_at(&version_sort_key(candidate)?),
+        };
+        order_tags(reference, candidate, &evidence)
+    }
+}
+
+impl GitHubRelease {
+    /// Does this release, which the caller established is newer than
+    /// `current`, fix a vulnerability `current` has? A range bound on the
+    /// other release line is ordered by `dates`. One that cannot be ordered
+    /// does not exclude `current`: a needless security notice is better than
+    /// a missing one. That this release contains the fix is claimed only when
+    /// it is known to be at or past the range's end.
+    fn is_security_update_when_newer(&self, current: &str, dates: &ReleaseDates) -> bool {
+        use std::cmp::Ordering;
+
+        if !self.security.ranges_present {
+            return self.is_security_release();
         }
-        self.is_security_release()
+        let own_key = version_sort_key(&self.tag_name);
+        self.security.affected_ranges.iter().any(|(lower, upper)| {
+            let fixed_here = version_sort_key(upper) == own_key;
+            let started = dates.order(lower, current) != Some(Ordering::Greater);
+            let not_fixed_yet =
+                fixed_here || !matches!(dates.order(upper, current), Some(o) if o.is_le());
+            let contains_fix = fixed_here
+                || match dates.order(upper, &self.tag_name) {
+                    Some(order) => order.is_le(),
+                    None => !is_semver_newer(upper, &self.tag_name),
+                };
+            started && not_fixed_yet && contains_fix
+        })
     }
 
     pub fn is_security_release(&self) -> bool {
@@ -1160,8 +1208,8 @@ pub(crate) fn is_newer_version(candidate: &str, current: &str) -> bool {
     update_verdict(current, candidate) == UpdateVerdict::Available
 }
 
-/// Plain semver precedence, also across release lines. Only for the ranges in
-/// a release's security metadata, whose bounds have no evidence to order by.
+/// Plain semver precedence, also across release lines. Only for a security
+/// range bound that nothing else can order against the release carrying it.
 fn is_semver_newer(candidate: &str, current: &str) -> bool {
     match (version_sort_key(candidate), version_sort_key(current)) {
         (Some(candidate), Some(current)) => candidate > current,
@@ -1213,22 +1261,30 @@ pub(crate) fn update_verdict_with(
     if current.trim() == latest.trim() {
         return UpdateVerdict::UpToDate;
     }
-    let (Some(latest_key), Some(current_key)) =
-        (version_sort_key(latest), version_sort_key(current))
-    else {
+    if version_sort_key(latest).is_none() || version_sort_key(current).is_none() {
         return UpdateVerdict::Incomparable;
-    };
-    let order = if ReleaseLine::of(current) == ReleaseLine::of(latest) {
-        Some(latest_key.cmp(&current_key))
-    } else {
-        release_order::cross_line_order(current, latest, current_key.0, latest_key.0, evidence)
-    };
-    match order {
+    }
+    match order_tags(current, latest, evidence) {
         Some(std::cmp::Ordering::Greater) => UpdateVerdict::Available,
         Some(std::cmp::Ordering::Less) => UpdateVerdict::AheadOfChannel,
         Some(std::cmp::Ordering::Equal) => UpdateVerdict::UpToDate,
         None => UpdateVerdict::Undetermined,
     }
+}
+
+/// Order `latest` against `current`: semver within a release line, `evidence`
+/// across lines. `None` when a tag is not a version or nothing orders them.
+fn order_tags(
+    current: &str,
+    latest: &str,
+    evidence: &OrderingEvidence,
+) -> Option<std::cmp::Ordering> {
+    let latest_key = version_sort_key(latest)?;
+    let current_key = version_sort_key(current)?;
+    if ReleaseLine::of(current) == ReleaseLine::of(latest) {
+        return Some(latest_key.cmp(&current_key));
+    }
+    release_order::cross_line_order(current, latest, current_key.0, latest_key.0, evidence)
 }
 
 impl UpdateVerdict {
@@ -1295,7 +1351,11 @@ pub async fn check_for_newer_release(configured_channel: Option<&str>) -> Option
         .and_then(UpgradeChannel::from_setting)
         .unwrap_or_else(|| UpgradeChannel::for_installed_version(&current_version));
 
-    let ChannelCheck { release, verdict } = match tokio::time::timeout(
+    let ChannelCheck {
+        release,
+        verdict,
+        security_update,
+    } = match tokio::time::timeout(
         UPDATE_CHECK_TIMEOUT,
         check_release_channel(channel, &current_version),
     )
@@ -1322,7 +1382,7 @@ pub async fn check_for_newer_release(configured_channel: Option<&str>) -> Option
 
     if verdict == UpdateVerdict::Available {
         Some(UpdateNotice {
-            security_update: release.is_security_update_when_newer(&current_version),
+            security_update,
             current_version,
             latest_version: release.tag_name,
             channel,
@@ -1434,6 +1494,8 @@ async fn fetch_latest_release_in_channel_from(
 pub(crate) struct ChannelCheck {
     pub(crate) release: GitHubRelease,
     pub(crate) verdict: UpdateVerdict,
+    /// The release is an update and fixes a vulnerability the running build has.
+    pub(crate) security_update: bool,
 }
 
 /// Fetch the newest installable release on `channel` and decide whether it is
@@ -1477,6 +1539,7 @@ async fn check_release_channel_from(
         .iter()
         .find(|release| release.tag_name == current_version.trim())
         .and_then(|release| release.published_at);
+    let dates = ReleaseDates::of(&releases);
     let release = pick_latest_installable(releases, channel, target)?;
 
     let cross_line = version_sort_key(current_version).is_some()
@@ -1488,6 +1551,7 @@ async fn check_release_channel_from(
         return Ok(ChannelCheck {
             release,
             verdict: UpdateVerdict::Undetermined,
+            security_update: false,
         });
     }
 
@@ -1513,7 +1577,13 @@ async fn check_release_channel_from(
         };
     }
     let verdict = update_verdict_with(current_version, &release.tag_name, &evidence);
-    Ok(ChannelCheck { release, verdict })
+    let security_update = verdict == UpdateVerdict::Available
+        && release.is_security_update_when_newer(current_version, &dates);
+    Ok(ChannelCheck {
+        release,
+        verdict,
+        security_update,
+    })
 }
 
 fn pick_latest_installable(

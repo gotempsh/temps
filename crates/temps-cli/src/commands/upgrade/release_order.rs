@@ -17,8 +17,9 @@
 //!    `0.1.5`, whatever their dates). The reverse proves nothing: a nightly
 //!    takes its core from `main`, which a patch cut from a release branch
 //!    does not bump;
-//! 3. build time: the GitHub release's publish time, or for a nightly whose
-//!    release is not in the list, the build date in its tag;
+//! 3. build time: the build date in a nightly's tag, the publish time of a cut.
+//!    A nightly's publish time is not used: a failed release build is re-run
+//!    for the same tag, sometimes a day later;
 //! 4. a cut with the higher core version, when the build times cannot tell.
 //!
 //! Without any of them the order is undetermined: nothing is offered, and
@@ -172,7 +173,7 @@ fn order_without_ancestry(
     by_time.or((core_order != Ordering::Equal).then_some(core_order))
 }
 
-/// When a build was made, as precisely as the checker knows it.
+/// When a build was made, as precisely as the checker can rely on.
 #[derive(Debug, Clone, Copy)]
 enum BuildTime {
     Exact(DateTime<Utc>),
@@ -182,9 +183,9 @@ enum BuildTime {
 
 impl BuildTime {
     fn of(tag: &str, published_at: Option<DateTime<Utc>>) -> Option<Self> {
-        published_at
-            .map(Self::Exact)
-            .or_else(|| nightly_build_date(tag).map(Self::Day))
+        nightly_build_date(tag)
+            .map(Self::Day)
+            .or_else(|| published_at.map(Self::Exact))
     }
 
     fn day(self) -> NaiveDate {
@@ -536,11 +537,12 @@ mod tests {
     }
 
     #[test]
-    fn publish_times_order_without_ancestry() {
+    fn a_nightly_is_dated_by_its_tag_not_by_its_publish_time() {
+        // Built on 11-28, its release build re-run and published on 12-02.
         let evidence = OrderingEvidence {
             ancestry: None,
-            current_published_at: at("2026-11-28T04:10:00Z"),
-            latest_published_at: at("2026-11-28T16:00:00Z"),
+            current_published_at: at("2026-12-02T11:56:24Z"),
+            latest_published_at: at("2026-12-01T22:05:26Z"),
         };
         assert_eq!(
             cross_line_order(
@@ -555,7 +557,7 @@ mod tests {
     }
 
     #[test]
-    fn nightly_tag_date_stands_in_for_a_missing_release() {
+    fn a_nightly_and_a_cut_from_the_same_day_cannot_be_ordered_by_time() {
         let later_day = OrderingEvidence {
             latest_published_at: at("2026-12-01T09:00:00Z"),
             ..OrderingEvidence::default()
@@ -570,7 +572,7 @@ mod tests {
             ),
             Some(Ordering::Greater)
         );
-        // Same UTC day, the nightly known only by its date: cannot tell.
+        // Same UTC day: a tag's date says no more than that.
         let same_day = OrderingEvidence {
             latest_published_at: at("2026-11-28T09:00:00Z"),
             ..OrderingEvidence::default()
