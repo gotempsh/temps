@@ -773,20 +773,17 @@ impl WorkflowPlanner {
                         // public URL would point it at itself, it reports to the
                         // internal URL. The browser variable below keeps the
                         // public one.
-                        let server_dsn = match self
-                            .config_service
-                            .workload_error_reporting_base_url()
-                            .await
-                        {
-                            Ok(server_base) if server_base != base_url => {
-                                temps_error_tracking::sentry::build_dsn(
-                                    &server_base,
-                                    &project_dsn.public_key,
-                                    project.id,
-                                )
-                            }
-                            _ => project_dsn.dsn.clone(),
-                        };
+                        let server_dsn =
+                            match self.config_service.workload_reporting_base_url().await {
+                                Ok(server_base) if server_base != base_url => {
+                                    temps_error_tracking::sentry::build_dsn(
+                                        &server_base,
+                                        &project_dsn.public_key,
+                                        project.id,
+                                    )
+                                }
+                                _ => project_dsn.dsn.clone(),
+                            };
                         env_vars_map.insert("SENTRY_DSN".to_string(), server_dsn);
 
                         let sentry_tunnel =
@@ -918,10 +915,9 @@ impl WorkflowPlanner {
         // without any manual configuration. Uses the same deployment token for auth.
         // See: https://opentelemetry.io/docs/specs/otel/configuration/sdk-environment-variables/
         if let Some(api_url) = env_vars_map.get("TEMPS_API_URL").cloned() {
-            // TEMPS_API_URL is "{base}/api", OTLP endpoint is "{base}/api/otel"
             env_vars_map.insert(
                 "OTEL_EXPORTER_OTLP_ENDPOINT".to_string(),
-                format!("{}/otel", api_url),
+                super::env_resolver::otlp_endpoint(&self.config_service, &api_url).await,
             );
             env_vars_map.insert(
                 "OTEL_EXPORTER_OTLP_PROTOCOL".to_string(),
@@ -3107,7 +3103,7 @@ fn authority_host(address: &str) -> std::borrow::Cow<'_, str> {
 /// Point the control-plane addresses a deployment received at
 /// `private_address` for a replica running on a worker node.
 ///
-/// `TEMPS_API_URL`, the OTLP endpoint derived from it and the server-side
+/// `TEMPS_API_URL`, the OTLP endpoint and the server-side
 /// `SENTRY_DSN` are each rewritten when their host is a local-only name for
 /// the control plane (a loopback address, or the container-host name chosen
 /// when no reachable external URL exists). Reachable public URLs, including

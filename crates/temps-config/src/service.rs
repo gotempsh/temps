@@ -1484,7 +1484,7 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
     }
 
     /// Base URL a deployed container calls Temps on: `TEMPS_API_URL` (with
-    /// `/api`) and its telemetry endpoint. No trailing slash.
+    /// `/api`). No trailing slash.
     ///
     /// The external URL when containers can reach it. When it is unset, or
     /// names the machine itself (`localhost`, a `localho.st` name), it would
@@ -1498,13 +1498,16 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
             .0)
     }
 
-    /// Base URL of the error-reporting DSN a deployed container's own server
-    /// code reports to (`SENTRY_DSN`): the public ingress URL when containers
-    /// can reach it, the internal URL when it is unset or names the machine
-    /// itself. Browser bundles keep the public ingress URL
+    /// Base URL a deployed container's own server code reports to: its
+    /// telemetry endpoint (`OTEL_EXPORTER_OTLP_ENDPOINT`) and its
+    /// error-reporting DSN (`SENTRY_DSN`). The public ingress URL when it is
+    /// set, else the external URL, else the internal URL when that is unset or
+    /// names the machine itself. The external URL may be a private address for
+    /// operators, which containers cannot connect to; a public ingress is
+    /// there to be reported to. Browser bundles keep the public ingress URL
     /// ([`Self::get_public_ingress_url`]): a browser runs outside the
     /// container.
-    pub async fn workload_error_reporting_base_url(&self) -> Result<String, ConfigServiceError> {
+    pub async fn workload_reporting_base_url(&self) -> Result<String, ConfigServiceError> {
         let settings = self.get_settings().await?;
         let configured = settings.configured_public_ingress_url();
         Ok(self
@@ -7701,11 +7704,11 @@ mod tests {
         }
     }
 
-    /// The server-side error-reporting DSN follows the public ingress URL,
-    /// and falls back to the internal URL only when that would point a
+    /// Telemetry and the server-side error-reporting DSN follow the public
+    /// ingress URL, and fall back to the internal URL only when that would point a
     /// container at itself.
     #[tokio::test]
-    async fn workload_error_reporting_base_url_replaces_only_unreachable_addresses() {
+    async fn workload_reporting_base_url_replaces_only_unreachable_addresses() {
         let internal = "http://host.docker.internal:3000".to_string();
         let cases = [
             (None, None, internal.clone()),
@@ -7720,6 +7723,12 @@ mod tests {
                 None,
                 "https://console.example.com".to_string(),
             ),
+            // A console only operators reach, with a public ingress.
+            (
+                Some("https://console.internal.example:8443"),
+                Some("https://hooks.example.com"),
+                "https://hooks.example.com".to_string(),
+            ),
         ];
         for (external, ingress, expected) in cases {
             let db = MockDatabase::new(DatabaseBackend::Postgres)
@@ -7728,7 +7737,7 @@ mod tests {
             let svc = ConfigService::new(test_config(), Arc::new(db));
 
             assert_eq!(
-                svc.workload_error_reporting_base_url().await.expect("base"),
+                svc.workload_reporting_base_url().await.expect("base"),
                 expected,
                 "external {external:?}, ingress {ingress:?}"
             );

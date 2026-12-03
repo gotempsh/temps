@@ -145,7 +145,8 @@ Each URL Temps emits is classified by **who will request it**:
 |---|---|---|
 | A third-party machine, or an end user's mail client/browser that is not an operator | `get_public_ingress_url()` | tracking pixel/click, SES/SNS, git webhooks, GitHub App manifest `hook_attributes.url`, revenue webhooks, agent webhook trigger, Sentry DSN and OTLP endpoint for browser SDKs |
 | An operator's browser | `external_url` | links in notification emails ("view deployment"), OAuth/OIDC redirect URIs (browser-driven, so they work against a private console) |
-| A workload container on the cluster | `internal_url` (unchanged) | server-side OTLP push, `TEMPS_API_URL` |
+| A workload container calling the Temps API | `external_url`, or `internal_url` when that names the machine itself | `TEMPS_API_URL` |
+| A workload container reporting to Temps | `get_public_ingress_url()`, or `internal_url` when that names the machine itself | server-side OTLP push, server-side Sentry DSN |
 
 - Every row in the first group switches to the new getter.
 - The console UI stops deriving callback URLs from `window.location.origin`.
