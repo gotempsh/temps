@@ -22,7 +22,7 @@ pub struct UnroutedHostSettings {
     /// Further hostnames under the application domain that keep reaching
     /// Temps while `block` is on, e.g. an extra address workers use. Exact
     /// names, without scheme or port.
-    #[schema(example = json!(["temps-workers.apps.example.com"]))]
+    #[schema(max_items = 100, example = json!(["temps-workers.apps.example.com"]))]
     pub allowed_hosts: Vec<String>,
 }
 
@@ -212,6 +212,17 @@ mod tests {
         let empty: AppSettings = serde_json::from_value(serde_json::json!({})).unwrap();
         assert_eq!(empty.unrouted_hosts, UnroutedHostSettings::default());
         assert!(UnroutedHostSettings::default().block);
+    }
+
+    #[test]
+    fn the_schema_states_the_host_limit() {
+        let schema =
+            serde_json::to_value(<UnroutedHostSettings as utoipa::PartialSchema>::schema())
+                .unwrap();
+        assert_eq!(
+            schema["properties"]["allowed_hosts"]["maxItems"],
+            MAX_UNROUTED_ALLOWED_HOSTS
+        );
     }
 
     #[test]
