@@ -7,10 +7,13 @@
 //! workload when its backend Service selects that workload's pods. Anything
 //! that cannot be followed to a workload is reported as such, never assumed.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use temps_import_types::{DomainRoute, RouteTarget};
 
-use crate::model::{Ingress, IngressBackend, Service};
+use crate::model::{Ingress, IngressBackend, IngressSpec, Service};
+
+/// Annotation that named the class before `spec.ingressClassName` existed.
+const LEGACY_CLASS_ANNOTATION: &str = "kubernetes.io/ingress.class";
 
 /// A workload of the namespace, as a Service selector sees it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,11 +32,12 @@ pub(crate) fn ingress_routes(
     services: Option<&[Service]>,
     workloads: &[SelectableWorkload],
 ) -> Vec<DomainRoute> {
-    let mut routes: Vec<DomainRoute> = Vec::new();
+    let mut routes: Vec<ClassRoute> = Vec::new();
     // What an Ingress's default backend would serve of each host.
-    let mut fallbacks: Vec<DomainRoute> = Vec::new();
+    let mut fallbacks: Vec<ClassRoute> = Vec::new();
     for ingress in ingresses {
         let Some(spec) = &ingress.spec else { continue };
+        let class = class_name(ingress, spec);
         for rule in &spec.rules {
             let Some(host) = rule.host.as_deref().filter(|host| !host.is_empty()) else {
                 continue;
@@ -44,31 +48,98 @@ pub(crate) fn ingress_routes(
                 .map(|http| http.paths.as_slice())
                 .unwrap_or_default();
             for path in paths {
-                routes.push(DomainRoute::new(
-                    host,
-                    &route_path(path.path.as_deref(), path.path_type.as_deref()),
-                    backend_target(Some(&path.backend), services, workloads),
-                ));
+                routes.push(ClassRoute {
+                    class,
+                    route: DomainRoute::new(
+                        host,
+                        &route_path(path.path.as_deref(), path.path_type.as_deref()),
+                        backend_target(Some(&path.backend), services, workloads),
+                    ),
+                });
             }
             // The default backend gets whatever no path matches; without paths
             // that is everything.
             if paths.is_empty() || spec.default_backend.is_some() {
-                fallbacks.push(DomainRoute::new(
-                    host,
-                    "/",
-                    backend_target(spec.default_backend.as_ref(), services, workloads),
-                ));
+                fallbacks.push(ClassRoute {
+                    class,
+                    route: DomainRoute::new(
+                        host,
+                        "/",
+                        backend_target(spec.default_backend.as_ref(), services, workloads),
+                    ),
+                });
             }
         }
     }
-    // A rule for `/` in any Ingress leaves nothing of its host to the fallback.
+    // A rule for `/` leaves nothing of its host to the fallback of any Ingress
+    // the same controller serves.
     fallbacks.retain(|fallback| {
-        !routes
-            .iter()
-            .any(|route| route.host == fallback.host && route.is_root())
+        !routes.iter().any(|root| {
+            root.class == fallback.class
+                && root.route.host == fallback.route.host
+                && root.route.is_root()
+        })
     });
     routes.extend(fallbacks);
-    routes
+    without_ambiguous_classes(routes)
+}
+
+/// A route and the class of the Ingress it comes from.
+struct ClassRoute<'a> {
+    class: Option<&'a str>,
+    route: DomainRoute,
+}
+
+fn class_name<'a>(ingress: &'a Ingress, spec: &'a IngressSpec) -> Option<&'a str> {
+    spec.ingress_class_name.as_deref().or_else(|| {
+        ingress
+            .metadata
+            .annotations
+            .get(LEGACY_CLASS_ANNOTATION)
+            .map(String::as_str)
+    })
+}
+
+/// Classes can be different controllers, each with its own address, so their
+/// routes for one host are not one routing table: which of them the host's
+/// public DNS reaches is not known here. A host that they route differently
+/// becomes a single undetermined route.
+fn without_ambiguous_classes(routes: Vec<ClassRoute<'_>>) -> Vec<DomainRoute> {
+    let mut ambiguous: HashMap<String, String> = HashMap::new();
+    for ClassRoute { route, .. } in &routes {
+        if ambiguous.contains_key(&route.host) {
+            continue;
+        }
+        let of_host = || routes.iter().filter(|other| other.route.host == route.host);
+        let classes: BTreeSet<&str> = of_host()
+            .map(|other| other.class.unwrap_or("the default class"))
+            .collect();
+        let picked = of_host()
+            .filter(|other| other.route.target == RouteTarget::Picked)
+            .count();
+        if classes.len() > 1 && picked > 0 && picked < of_host().count() {
+            ambiguous.insert(
+                route.host.clone(),
+                format!(
+                    "Ingresses of several classes ({}) route it, and not all to this workload, so which one serves its traffic could not be determined",
+                    classes.into_iter().collect::<Vec<_>>().join(", ")
+                ),
+            );
+        }
+    }
+    let mut resolved: Vec<DomainRoute> = Vec::new();
+    for ClassRoute { route, .. } in routes {
+        match ambiguous.get(&route.host) {
+            None => resolved.push(route),
+            Some(_) if resolved.iter().any(|seen| seen.host == route.host) => {}
+            Some(why) => resolved.push(DomainRoute::new(
+                route.host,
+                "/",
+                RouteTarget::Unknown(why.clone()),
+            )),
+        }
+    }
+    resolved
 }
 
 /// The path prefix of a rule, `/` when it covers the whole host. The wildcard
@@ -408,6 +479,103 @@ mod tests {
         ];
         let routes = ingress_routes(&ingresses, Some(&services()), &workloads());
         assert!(split_domain_routes(&routes).0.is_empty());
+    }
+
+    /// Split the routes of several Ingresses.
+    fn split_all(ingresses: &[Ingress]) -> (Vec<String>, Vec<temps_import_types::ExcludedDomain>) {
+        split_domain_routes(&ingress_routes(ingresses, Some(&services()), &workloads()))
+    }
+
+    fn of_class(mut ingress: Ingress, class: &str) -> Ingress {
+        if let Some(spec) = ingress.spec.as_mut() {
+            spec.ingress_class_name = Some(class.to_string());
+        }
+        ingress
+    }
+
+    fn of_legacy_class(mut ingress: Ingress, class: &str) -> Ingress {
+        ingress
+            .metadata
+            .annotations
+            .insert(LEGACY_CLASS_ANNOTATION.to_string(), class.to_string());
+        ingress
+    }
+
+    #[test]
+    fn the_class_is_read_from_the_spec() {
+        let ingress: Ingress = serde_json::from_value(serde_json::json!({
+            "metadata": { "name": "main" },
+            "spec": { "ingressClassName": "public", "rules": [] }
+        }))
+        .unwrap();
+        let spec = ingress.spec.as_ref().unwrap();
+        assert_eq!(class_name(&ingress, spec), Some("public"));
+    }
+
+    #[test]
+    fn a_host_that_classes_route_differently_is_not_planned() {
+        let shop = || ingress(&[("example.com", "/", "Prefix", "shop-svc")]);
+        let admin = || ingress(&[("example.com", "/", "Prefix", "admin-svc")]);
+        for (ingresses, named) in [
+            (
+                [of_class(shop(), "internal"), of_class(admin(), "public")],
+                "(internal, public)",
+            ),
+            (
+                [
+                    of_legacy_class(shop(), "internal"),
+                    of_class(admin(), "public"),
+                ],
+                "(internal, public)",
+            ),
+            (
+                [shop(), of_class(admin(), "public")],
+                "(public, the default class)",
+            ),
+        ] {
+            let (planned, excluded) = split_all(&ingresses);
+            assert!(planned.is_empty(), "{named}");
+            assert_eq!(excluded.len(), 1, "{named}");
+            assert_eq!(excluded[0].belongs_to, None);
+            assert!(excluded[0].reason.contains(named), "{}", excluded[0].reason);
+        }
+    }
+
+    #[test]
+    fn several_classes_are_no_problem_when_they_agree() {
+        let shop = || ingress(&[("example.com", "/", "Prefix", "shop-svc")]);
+        let (planned, excluded) =
+            split_all(&[of_class(shop(), "internal"), of_class(shop(), "public")]);
+        assert_eq!(planned, vec!["example.com"]);
+        assert!(excluded.is_empty());
+
+        // Only other workloads: each is still named.
+        let admin = || ingress(&[("example.com", "/", "Prefix", "admin-svc")]);
+        let (planned, excluded) =
+            split_all(&[of_class(admin(), "internal"), of_class(admin(), "public")]);
+        assert!(planned.is_empty());
+        assert_eq!(excluded[0].belongs_to.as_deref(), Some("admin"));
+
+        // One class spelled in both ways is one class.
+        let (planned, excluded) = split_all(&[
+            of_class(shop(), "public"),
+            of_legacy_class(
+                ingress(&[("example.com", "/admin", "Prefix", "admin-svc")]),
+                "public",
+            ),
+        ]);
+        assert_eq!(planned, vec!["example.com"]);
+        assert_eq!(excluded[0].belongs_to.as_deref(), Some("admin"));
+    }
+
+    #[test]
+    fn a_root_rule_of_another_class_does_not_cover_a_default_backend() {
+        let root = ingress(&[("example.com", "/", "Prefix", "shop-svc")]);
+        let fallback = with_default_backend("example.com", "/api", "admin-svc");
+        let (planned, excluded) =
+            split_all(&[of_class(root, "internal"), of_class(fallback, "public")]);
+        assert!(planned.is_empty());
+        assert!(excluded[0].reason.contains("(internal, public)"));
     }
 
     #[test]

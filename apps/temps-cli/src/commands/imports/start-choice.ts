@@ -10,7 +10,7 @@ import { info, warning } from '../../ui/output.js'
 import type { ImportPlan } from '../../api/types.gen.js'
 
 /** Help text of the flag, shared by every command that executes an import. */
-export const NO_START_HELP = 'Import without starting the application: no container runs and automatic deploys are off'
+export const NO_START_HELP = 'Import without starting the application: no application container runs and automatic deploys are off'
 
 /**
  * Servers that understand `start: false` put the notice on every plan. One
@@ -30,7 +30,7 @@ const GENERIC_NOTICE =
 
 export function startMessage(start: boolean, plan: Pick<ImportPlan, 'start_notice'> | null | undefined): string {
   if (!start) {
-    return 'The application will be imported without starting it: no container runs, and automatic deploys are off, so a Git push does not start it either.'
+    return 'The application will be imported without starting it: no application container runs, and automatic deploys are off, so a Git push does not start it either.'
   }
   return plan?.start_notice || GENERIC_NOTICE
 }

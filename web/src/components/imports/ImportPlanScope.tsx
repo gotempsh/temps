@@ -41,7 +41,7 @@ export function StartChoice({
         <p>
           {start
             ? notice || START_FALLBACK
-            : 'Everything else in the plan is created. No container runs, and automatic deploys are off, so a Git push does not start it either.'}
+            : 'Everything else in the plan is created. No application container runs, and automatic deploys are off, so a Git push does not start it either.'}
         </p>
         <div className="flex items-center gap-2">
           <Checkbox

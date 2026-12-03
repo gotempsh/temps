@@ -222,7 +222,7 @@ fn not_started_step(
     previous_steps: &[temps_import_types::StepResult],
 ) -> temps_import_types::StepResult {
     let mut message = String::from(
-        "Imported and not started, as requested: no container is running and nothing was deployed.",
+        "Imported and not started, as requested: no application container is running and nothing was deployed.",
     );
     let failed = previous_steps.iter().filter(|step| !step.success).count();
     if failed > 0 {

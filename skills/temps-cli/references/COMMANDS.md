@@ -16633,7 +16633,7 @@ Guided end-to-end migration: discover, plan, review, and execute
 | `--preset <preset>` | Build preset (defaults to "nixpacks" for git sources, "dockerfile" otherwise) | - | No |
 | `--directory <dir>` | Project subdirectory | `.` | No |
 | `--branch <branch>` | Branch to deploy | `main` | No |
-| `--no-start` | Import without starting the application: no container runs and automatic deploys are off | - | No |
+| `--no-start` | Import without starting the application: no application container runs and automatic deploys are off | - | No |
 | `--dry-run` | Plan only — do not create or deploy anything | - | No |
 | `-y, --yes` | Skip the confirmation prompt (for automation) | - | No |
 | `--name-pattern <value>` | Only workloads whose name matches this glob or pattern | - | No |
@@ -16659,7 +16659,7 @@ Execute a previously created import plan by session ID
 | `--preset <preset>` | Build preset | `nixpacks` | No |
 | `--directory <dir>` | Project subdirectory | `.` | No |
 | `--branch <branch>` | Branch to deploy | `main` | No |
-| `--no-start` | Import without starting the application: no container runs and automatic deploys are off | - | No |
+| `--no-start` | Import without starting the application: no application container runs and automatic deploys are off | - | No |
 | `--dry-run` | Plan only — do not create or deploy anything | - | No |
 | `-y, --yes` | Skip the confirmation prompt (for automation) | - | No |
 

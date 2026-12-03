@@ -38,7 +38,7 @@ export function displayExecuteResult(result: ExecuteImportResponse, options: { d
   } else if (result.status === 'completed') {
     success('Import completed — the app is live and verified as responding.')
   } else if (result.status === 'imported-not-started') {
-    success('Imported, not started — no container is running.')
+    success('Imported, not started — no application container is running.')
     const failed = result.step_results.filter((step) => !step.success).length
     if (failed > 0) {
       info(`${failed} step(s) above did not succeed. Resolve them before starting the application.`)

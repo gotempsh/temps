@@ -86,6 +86,15 @@ test('a failed import is shown as failed with the step that failed', () => {
   expect(view.getByText('(Failed)')).toBeTruthy()
 })
 
+test('is never blank while the new project is being looked up', () => {
+  const view = render(
+    <ImportResult result={undefined} onOpenProject={() => {}} />
+  )
+  expect(view.getByRole('status').textContent).toBe(
+    'Opening your new service...'
+  )
+})
+
 test('a running import is completed', () => {
   const view = render(
     <ImportResult

@@ -35539,7 +35539,7 @@
           },
           "start": {
             "default": true,
-            "description": "Whether to start the application once it is imported. Defaults to\n`true`. With `false` everything else in the plan still happens\n(project, environment, variables, services, domains, and the data that\ncan be copied), but no container starts, and automatic deploys are off\nuntil someone turns them on.",
+            "description": "Whether to start the application once it is imported. Defaults to\n`true`. With `false` everything else in the plan still happens\n(project, environment, variables, services, domains, and the data that\ncan be copied), but no application container starts, and automatic\ndeploys are off until someone turns them on.",
             "type": [
               "boolean",
               "null"

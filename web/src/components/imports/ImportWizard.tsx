@@ -1340,12 +1340,12 @@ export function ImportWizard({
         )
 
       case 'execute':
-        return executeImportMut.data ? (
+        return (
           <ImportResult
             result={executeImportMut.data}
             onOpenProject={openProject}
           />
-        ) : null
+        )
 
       default:
         return null

@@ -123,8 +123,8 @@ pub struct ExecuteImportRequest {
     /// Whether to start the application once it is imported. Defaults to
     /// `true`. With `false` everything else in the plan still happens
     /// (project, environment, variables, services, domains, and the data that
-    /// can be copied), but no container starts, and automatic deploys are off
-    /// until someone turns them on.
+    /// can be copied), but no application container starts, and automatic
+    /// deploys are off until someone turns them on.
     #[serde(default)]
     #[schema(default = true)]
     pub start: Option<bool>,

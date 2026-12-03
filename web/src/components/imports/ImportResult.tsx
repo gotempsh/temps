@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { AlertCircle, CheckCircle2, CirclePause } from 'lucide-react'
+import { AlertCircle, CheckCircle2, CirclePause, Loader2 } from 'lucide-react'
 import type { ExecuteImportResponse } from '@/api/client/types.gen'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
@@ -13,12 +13,27 @@ import {
 } from './import-outcome'
 
 interface ImportResultProps {
-  result: ExecuteImportResponse
+  /** Not known yet while the new project is being looked up. */
+  result: ExecuteImportResponse | undefined
   onOpenProject: (projectId: number) => void
 }
 
 /** How an executed import ended, and what to do next. */
 export function ImportResult({ result, onOpenProject }: ImportResultProps) {
+  if (!result) {
+    return (
+      <div
+        className="flex items-center justify-center gap-3 py-12"
+        role="status"
+      >
+        <Loader2
+          className="h-6 w-6 animate-spin text-primary"
+          aria-hidden="true"
+        />
+        <p className="text-lg font-medium">Opening your new service...</p>
+      </div>
+    )
+  }
   const outcome = importOutcome(result.status)
   const steps = result.step_results
   const projectId = result.project_id
