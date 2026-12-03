@@ -100,6 +100,11 @@ pub fn build_router(
         config.compose_data_dir(),
         network.host_bind_address.clone(),
     ));
+    // Tests build the router outside a runtime.
+    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+        let compose_state = compose_state.clone();
+        runtime.spawn(async move { compose_state.warn_about_removed_checkouts().await });
+    }
     let state = Arc::new(AgentState {
         container_deployer,
         service_runtime: engines.service_runtime,

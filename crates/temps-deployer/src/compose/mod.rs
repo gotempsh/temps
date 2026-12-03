@@ -13,6 +13,8 @@
 //! - `support`: detecting a usable Compose v2 on the host
 //! - `lifecycle`: prepare, pull, deploy, teardown, destroy and stop
 //! - `exec`: running `docker compose` commands with bounded, redacted output
+//! - `bind_sources`: giving what containers mount from the repository a place
+//!   that outlives the deployment checkout
 //! - `secrets`: materialising per-service secret files and their override
 //! - `files`: writing the compose files and env files Temps generates
 //! - `resolve`: resolving and checking the effective configuration, and
@@ -25,6 +27,7 @@
 //! - `readiness`: waiting for services and verifying the started containers
 //! - `diagnostics`: redacting values and classifying `compose config` failures
 
+mod bind_sources;
 mod diagnostics;
 mod exec;
 mod files;

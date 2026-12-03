@@ -1,0 +1,681 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Persistent storage of writable volumes, and the rule for putting
+//! repository content into it.
+//!
+//! Temps records the content it last wrote for each file. On the next
+//! deployment a file that still has exactly that content belongs to the
+//! repository and follows it; anything else belongs to the application. The
+//! outcome for one repository file is:
+//!
+//! | In storage | Result |
+//! |---|---|
+//! | absent, never written by Temps | written |
+//! | absent, written by Temps before | left absent (the application deleted it) |
+//! | same as what Temps last wrote | replaced when the repository changed it |
+//! | anything else | kept; a warning when the repository changed it |
+//!
+//! Files that left the repository stay. Nothing here deletes application data.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{OsStr, OsString};
+use std::fs;
+use std::io::{self, Read, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+
+use nix::fcntl::{Flock, FlockArg};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use super::super::ComposeError;
+use super::nofollow::{Dir, Entry, Kind};
+use super::previous::PreviousSource;
+use super::{storage_error, Disposition, Seed};
+
+/// Files whose names a warning lists before summarizing the rest.
+const MAX_LISTED_FILES: usize = 5;
+
+/// What Temps wrote into one storage directory.
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub(super) struct Record {
+    /// The source as written in the Compose file, for operators reading this.
+    #[serde(default)]
+    source: String,
+    /// Directories created, by path relative to the storage directory.
+    #[serde(default)]
+    directories: BTreeSet<String>,
+    /// Files and links written. A source that is itself a file is keyed `""`.
+    #[serde(default)]
+    files: BTreeMap<String, Written>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Written {
+    /// `file:<sha-256>` or `link:<target>`.
+    content: String,
+    mode: u32,
+}
+
+fn record_path(records: &Path, name: &str) -> PathBuf {
+    records.join(format!("{name}.json"))
+}
+
+fn read_record(records: &Path, name: &str) -> Result<Option<Record>, ComposeError> {
+    let path = record_path(records, name);
+    match fs::read(&path) {
+        Ok(encoded) => serde_json::from_slice(&encoded)
+            .map(Some)
+            .map_err(|error| storage_error(&path, error)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(storage_error(&path, error)),
+    }
+}
+
+fn write_record(records: &Path, name: &str, record: &Record) -> Result<(), ComposeError> {
+    write_json(records, &record_path(records, name), record)
+}
+
+fn write_json(records: &Path, path: &Path, value: &impl Serialize) -> Result<(), ComposeError> {
+    let write = || -> io::Result<()> {
+        fs::create_dir_all(records)?;
+        let encoded = serde_json::to_vec(value).map_err(io::Error::other)?;
+        let mut file = tempfile::NamedTempFile::new_in(records)?;
+        file.write_all(&encoded)?;
+        file.as_file().sync_all()?;
+        file.persist(path).map_err(|error| error.error)?;
+        Ok(())
+    };
+    write().map_err(|error| storage_error(path, error))
+}
+
+/// Where a volume's previous files are, until they have been copied. The
+/// containers that mounted them are gone once the previous stack has stopped,
+/// so without this an interrupted deployment's retry could not find them.
+fn pending_path(records: &Path, name: &str) -> PathBuf {
+    records.join(format!("{name}.previous.json"))
+}
+
+pub(super) fn read_pending(
+    records: &Path,
+    name: &str,
+) -> Result<Option<PreviousSource>, ComposeError> {
+    let path = pending_path(records, name);
+    match fs::read(&path) {
+        Ok(encoded) => serde_json::from_slice(&encoded)
+            .map(Some)
+            .map_err(|error| storage_error(&path, error)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(storage_error(&path, error)),
+    }
+}
+
+pub(super) fn write_pending(
+    records: &Path,
+    name: &str,
+    previous: &PreviousSource,
+) -> Result<(), ComposeError> {
+    write_json(records, &pending_path(records, name), previous)
+}
+
+pub(super) fn clear_pending(records: &Path, name: &str) -> Result<(), ComposeError> {
+    let path = pending_path(records, name);
+    match fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(storage_error(&path, error)),
+    }
+}
+
+/// Hold a project's storage until the returned file is dropped. Applying seeds
+/// cannot be cancelled, so a deployment that was cancelled meanwhile may still
+/// be copying when the next one gets here.
+pub(super) fn lock(records: &Path) -> Result<Flock<fs::File>, ComposeError> {
+    let path = records.join(".lock");
+    let open = || -> io::Result<fs::File> {
+        fs::create_dir_all(records)?;
+        fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+    };
+    let file = open().map_err(|error| storage_error(&path, error))?;
+    Flock::lock(file, FlockArg::LockExclusive)
+        .map_err(|(_, error)| storage_error(&path, format!("cannot lock it: {error}")))
+}
+
+/// Decide where one source lives. `in_checkout` is whether this deployment's
+/// repository has it and `read_only` whether every service mounts it so.
+pub(super) fn disposition(
+    binds: &Path,
+    records: &Path,
+    name: &str,
+    in_checkout: bool,
+    read_only: bool,
+    is_file_reference: bool,
+    label: &str,
+) -> Result<(Disposition, Option<String>), ComposeError> {
+    if !in_checkout {
+        // Storage assigned earlier is kept whatever happened to the
+        // repository path, as is the storage of a path that never had one.
+        return Ok((Disposition::Persistent, None));
+    }
+    // Compose reads a config or secret from the repository at every deploy;
+    // it never was storage.
+    if is_file_reference && read_only {
+        return Ok((Disposition::Generation, None));
+    }
+    let storage = binds.join(name);
+    let metadata = match fs::symlink_metadata(&storage) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let disposition = if read_only {
+                Disposition::Generation
+            } else {
+                Disposition::Seeded
+            };
+            return Ok((disposition, None));
+        }
+        Err(error) => return Err(storage_error(&storage, error)),
+    };
+    let empty = metadata.is_dir() && is_empty_dir(&storage)?;
+    let Some(record) = read_record(records, name)? else {
+        // Assigned while the path was not in the repository: what is in it
+        // came from the application.
+        if empty {
+            let disposition = if read_only {
+                Disposition::Generation
+            } else {
+                Disposition::Seeded
+            };
+            return Ok((disposition, None));
+        }
+        return Ok((
+            Disposition::Persistent,
+            Some(format!(
+                "{label} keeps the data it stored before the repository contained that path, so \
+                 the repository's content for it is not used. To use it, mount it from another \
+                 path, or move the data out of {}",
+                storage.display()
+            )),
+        ));
+    };
+    if !read_only {
+        return Ok((Disposition::Seeded, None));
+    }
+    // Every service mounts it read-only now. A per-deployment copy is exact,
+    // unless the storage holds something the repository does not.
+    if holds_application_data(&storage, &record)? {
+        return Ok((
+            Disposition::Persistent,
+            Some(format!(
+                "{label} is now mounted read-only, but an earlier deployment wrote data to it, so \
+                 that data stays mounted instead of the repository's content. To use the \
+                 repository's content, move the data out of {}",
+                storage.display()
+            )),
+        ));
+    }
+    Ok((Disposition::Generation, None))
+}
+
+fn is_empty_dir(path: &Path) -> Result<bool, ComposeError> {
+    let mut entries = fs::read_dir(path).map_err(|error| storage_error(path, error))?;
+    Ok(entries.next().is_none())
+}
+
+/// Whether the storage holds anything Temps did not write. What cannot be
+/// read counts as application data.
+fn holds_application_data(storage: &Path, record: &Record) -> Result<bool, ComposeError> {
+    let (Some(parent), Some(name)) = (storage.parent(), storage.file_name()) else {
+        return Ok(true);
+    };
+    let parent = Dir::open(parent).map_err(|error| storage_error(storage, error))?;
+    let Ok(Some(entry)) = parent.entry(name) else {
+        return Ok(true);
+    };
+    if entry.kind != Kind::Directory {
+        return Ok(!unchanged(&parent, name, "", &entry, record));
+    }
+    let Ok(dir) = parent.open_dir(name) else {
+        return Ok(true);
+    };
+    Ok(dir_holds_application_data(&dir, "", record))
+}
+
+fn dir_holds_application_data(dir: &Dir, relative: &str, record: &Record) -> bool {
+    let Ok(names) = dir.names() else {
+        return true;
+    };
+    names.iter().any(|name| {
+        let Some(path) = join(relative, name) else {
+            return true;
+        };
+        match dir.entry(name) {
+            Ok(Some(entry)) if entry.kind == Kind::Directory => {
+                !record.directories.contains(&path)
+                    || match dir.open_dir(name) {
+                        Ok(child) => dir_holds_application_data(&child, &path, record),
+                        Err(_) => true,
+                    }
+            }
+            Ok(Some(entry)) => !unchanged(dir, name, &path, &entry, record),
+            Ok(None) => false,
+            Err(_) => true,
+        }
+    })
+}
+
+/// Whether an entry still is exactly what Temps last wrote.
+fn unchanged(dir: &Dir, name: &OsStr, relative: &str, entry: &Entry, record: &Record) -> bool {
+    record.files.get(relative).is_some_and(|written| {
+        stored_content(dir, name, entry).is_ok_and(|content| content == written.content)
+    })
+}
+
+fn join(relative: &str, name: &OsStr) -> Option<String> {
+    let name = name.to_str()?;
+    Some(if relative.is_empty() {
+        name.to_string()
+    } else {
+        format!("{relative}/{name}")
+    })
+}
+
+fn hash(mut reader: impl Read) -> io::Result<String> {
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0_u8; 64 * 1024];
+    loop {
+        let count = reader.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        hasher.update(&buffer[..count]);
+    }
+    let digest: String = hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    Ok(format!("file:{digest}"))
+}
+
+fn link_content(target: &OsStr) -> String {
+    format!("link:{}", String::from_utf8_lossy(target.as_bytes()))
+}
+
+fn stored_content(dir: &Dir, name: &OsStr, entry: &Entry) -> io::Result<String> {
+    match entry.kind {
+        Kind::File => hash(dir.open_file(name)?),
+        Kind::Link => Ok(link_content(&dir.read_link(name)?)),
+        Kind::Directory | Kind::Other => Err(io::Error::other("neither a file nor a link")),
+    }
+}
+
+fn staged_content(path: &Path, metadata: &fs::Metadata) -> io::Result<Written> {
+    let mode = metadata.permissions().mode() & 0o777;
+    let content = if metadata.file_type().is_symlink() {
+        link_content(fs::read_link(path)?.as_os_str())
+    } else {
+        hash(fs::File::open(path)?)?
+    };
+    Ok(Written { content, mode })
+}
+
+/// Put one source's repository content into its storage. Returns warnings for
+/// the deployment log.
+pub(super) fn apply_seed(
+    binds: &Path,
+    records: &Path,
+    staged_root: &Path,
+    seed: &Seed,
+) -> Result<Vec<String>, ComposeError> {
+    let storage = binds.join(&seed.storage);
+    let staged = staged_root.join(&seed.storage);
+    let staged_metadata =
+        fs::symlink_metadata(&staged).map_err(|error| storage_error(&staged, error))?;
+    fs::create_dir_all(binds).map_err(|error| storage_error(binds, error))?;
+    let parent = Dir::open(binds).map_err(|error| storage_error(binds, error))?;
+    let name = OsString::from(&seed.storage);
+    let existing = parent
+        .entry(&name)
+        .map_err(|error| storage_error(&storage, error))?;
+
+    // Storage that is gone was removed by the operator (or never existed), so
+    // an old record says nothing about the new one. Recorded before anything
+    // is created, so an interrupted first write is recognized as ours.
+    let mut record = match existing {
+        Some(_) => read_record(records, &seed.storage)?.unwrap_or_default(),
+        None => Record::default(),
+    };
+    record.source = seed.written.clone();
+    write_record(records, &seed.storage, &record)?;
+
+    let mut merge = Merge {
+        record,
+        kept: Vec::new(),
+        denied: Vec::new(),
+        staged_is_root: seed.storage == super::ComposeExecutor::stable_bind_name("."),
+        binds: binds.to_path_buf(),
+    };
+    let result = if staged_metadata.is_dir() {
+        merge.source_dir(&parent, &name, existing, &staged, &staged_metadata, seed)
+    } else {
+        merge.source_file(&parent, &name, existing, &staged, &staged_metadata, seed)
+    };
+    // Whatever was applied is recorded even when a later file failed, so a
+    // retry does not mistake it for application data.
+    write_record(records, &seed.storage, &merge.record)?;
+    result.map_err(|error| {
+        storage_error(
+            &storage,
+            format!(
+                "failed to store the repository content of volume '{}': {error}",
+                seed.written
+            ),
+        )
+    })?;
+    clear_pending(records, &seed.storage)?;
+    Ok(merge.warnings(seed, &storage))
+}
+
+/// The first few of `paths`; `""` is the source itself.
+fn list(paths: &[String], source: &str) -> String {
+    let mut listed: Vec<&str> = paths
+        .iter()
+        .take(MAX_LISTED_FILES)
+        .map(|path| if path.is_empty() { source } else { path })
+        .collect();
+    let rest = format!("and {} more", paths.len().saturating_sub(MAX_LISTED_FILES));
+    if paths.len() > MAX_LISTED_FILES {
+        listed.push(&rest);
+    }
+    listed.join(", ")
+}
+
+struct Merge {
+    record: Record,
+    /// Files the repository changed but the application owns.
+    kept: Vec<String>,
+    /// Files and directories the application closed to Temps.
+    denied: Vec<String>,
+    staged_is_root: bool,
+    binds: PathBuf,
+}
+
+impl Merge {
+    fn warnings(&self, seed: &Seed, storage: &Path) -> Vec<String> {
+        let mut warnings = Vec::new();
+        if !self.kept.is_empty() {
+            warnings.push(format!(
+                "volume '{}' keeps what the application did to {} (changed or deleted it): the \
+                 repository changed it too, and Temps never overwrites what an application wrote. Mount \
+                 repository-owned files read-only (':ro') to always get the repository's version, \
+                 or delete {} to start again from the repository",
+                seed.written,
+                list(&self.kept, &seed.written),
+                storage.display()
+            ));
+        }
+        if !self.denied.is_empty() {
+            warnings.push(format!(
+                "volume '{}' was not updated from the repository at {}: the application changed \
+                 the permissions there and Temps may not write to it. Mount repository-owned \
+                 files read-only (':ro') to always get the repository's version",
+                seed.written,
+                list(&self.denied, &seed.written),
+            ));
+        }
+        warnings
+    }
+
+    /// Note a path Temps may not touch, and carry on with the rest.
+    fn tolerate_denied(&mut self, path: &str, result: io::Result<()>) -> io::Result<()> {
+        match result {
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                self.denied.push(path.to_string());
+                Ok(())
+            }
+            result => result,
+        }
+    }
+
+    fn source_file(
+        &mut self,
+        parent: &Dir,
+        name: &OsStr,
+        existing: Option<Entry>,
+        staged: &Path,
+        staged_metadata: &fs::Metadata,
+        seed: &Seed,
+    ) -> io::Result<()> {
+        if existing.is_some_and(|entry| entry.kind == Kind::Directory) {
+            // A directory holds this name because the path was not in the
+            // repository before (or was a directory then). Only an empty one
+            // can make way for the file.
+            let dir = parent.open_dir(name)?;
+            if !dir.names()?.is_empty() {
+                self.kept.push(String::new());
+                return Ok(());
+            }
+            parent.remove_empty_dir(name)?;
+        } else if existing.is_none() {
+            if let Some(previous) = &seed.previous {
+                previous.copy_file_into(parent, name)?;
+            }
+        }
+        let result = self.leaf(parent, name, "", staged, staged_metadata);
+        self.tolerate_denied("", result)
+    }
+
+    fn source_dir(
+        &mut self,
+        parent: &Dir,
+        name: &OsStr,
+        existing: Option<Entry>,
+        staged: &Path,
+        staged_metadata: &fs::Metadata,
+        seed: &Seed,
+    ) -> io::Result<()> {
+        let mode = staged_metadata.permissions().mode() & 0o777;
+        let dir = match existing {
+            Some(entry) if entry.kind == Kind::Directory => match parent.open_dir(name) {
+                Ok(dir) => dir,
+                Err(error) => return self.tolerate_denied("", Err(error)),
+            },
+            Some(_) => {
+                self.kept.push(String::new());
+                return Ok(());
+            }
+            None => match &seed.previous {
+                Some(previous) => self.adopt_dir(parent, name, mode, staged, previous)?,
+                None => parent.create_dir(name, mode)?,
+            },
+        };
+        let result = self.dir(&dir, "", staged);
+        self.tolerate_denied("", result)
+    }
+
+    /// Create the storage with the previous stack's files in it. They are
+    /// copied under another name first, so storage that exists is complete.
+    fn adopt_dir(
+        &self,
+        parent: &Dir,
+        name: &OsStr,
+        mode: u32,
+        staged: &Path,
+        previous: &PreviousSource,
+    ) -> io::Result<Dir> {
+        let mut partial = name.to_os_string();
+        partial.push(".incomplete");
+        // An interrupted copy. Nothing ever mounts it, and the original is
+        // where it was.
+        match fs::remove_dir_all(self.binds.join(&partial)) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            Ok(()) | Err(_) => {}
+        }
+        let dir = parent.create_dir(&partial, mode)?;
+        previous.copy_dir_into(&dir, staged, self.staged_is_root)?;
+        parent.rename(&partial, name)?;
+        Ok(dir)
+    }
+
+    fn dir(&mut self, dir: &Dir, relative: &str, staged: &Path) -> io::Result<()> {
+        let mut names: Vec<OsString> = fs::read_dir(staged)?
+            .map(|entry| entry.map(|entry| entry.file_name()))
+            .collect::<io::Result<_>>()?;
+        names.sort();
+        for name in names {
+            let Some(path) = join(relative, &name) else {
+                return Err(io::Error::other("a file name is not valid UTF-8"));
+            };
+            let staged = staged.join(&name);
+            let metadata = fs::symlink_metadata(&staged)?;
+            if !metadata.is_dir() {
+                let result = self.leaf(dir, &name, &path, &staged, &metadata);
+                self.tolerate_denied(&path, result)?;
+                continue;
+            }
+            let child = match dir.entry(&name)? {
+                None if self.record.directories.contains(&path) => continue,
+                None => dir.create_dir(&name, metadata.permissions().mode() & 0o777),
+                Some(entry) if entry.kind == Kind::Directory => dir.open_dir(&name),
+                Some(_) => {
+                    self.kept.push(path);
+                    continue;
+                }
+            };
+            let result = match child {
+                Ok(child) => {
+                    self.record.directories.insert(path.clone());
+                    self.dir(&child, &path, &staged)
+                }
+                Err(error) => Err(error),
+            };
+            self.tolerate_denied(&path, result)?;
+        }
+        Ok(())
+    }
+
+    /// Apply the rule in the module documentation to one file or link.
+    fn leaf(
+        &mut self,
+        dir: &Dir,
+        name: &OsStr,
+        relative: &str,
+        staged: &Path,
+        staged_metadata: &fs::Metadata,
+    ) -> io::Result<()> {
+        let new = staged_content(staged, staged_metadata)?;
+        let recorded = self.record.files.get(relative).cloned();
+        if recorded.as_ref() == Some(&new) {
+            // The repository has nothing new to say about it.
+            return Ok(());
+        }
+        let Some(entry) = dir.entry(name)? else {
+            match recorded {
+                // The application deleted it.
+                Some(_) => self.kept.push(relative.to_string()),
+                None => {
+                    write_leaf(dir, name, staged, &new, None)?;
+                    self.record.files.insert(relative.to_string(), new);
+                }
+            }
+            return Ok(());
+        };
+        // A file Temps may not read is the application's, and is reported by
+        // the caller.
+        let current = match stored_content(dir, name, &entry) {
+            Ok(current) => Some(current),
+            Err(_) if matches!(entry.kind, Kind::Directory | Kind::Other) => None,
+            Err(error) => return Err(error),
+        };
+        if current.as_deref() == Some(new.content.as_str()) {
+            // A mode the repository changed follows it while the application
+            // has not changed it either.
+            let mode_follows = recorded
+                .as_ref()
+                .is_some_and(|recorded| recorded.mode == entry.mode && recorded.mode != new.mode);
+            if mode_follows && entry.kind == Kind::File {
+                dir.open_file(name)?
+                    .set_permissions(fs::Permissions::from_mode(new.mode))?;
+            }
+            self.record.files.insert(relative.to_string(), new);
+            return Ok(());
+        }
+        let untouched = recorded
+            .as_ref()
+            .is_some_and(|recorded| current.as_deref() == Some(recorded.content.as_str()));
+        if untouched && !has_journal(dir, name)? {
+            write_leaf(dir, name, staged, &new, Some(&entry))?;
+            self.record.files.insert(relative.to_string(), new);
+            return Ok(());
+        }
+        let repository_changed = recorded
+            .as_ref()
+            .is_none_or(|recorded| recorded.content != new.content);
+        if repository_changed {
+            self.kept.push(relative.to_string());
+        }
+        if recorded.is_none() {
+            // The repository's version as first seen, so only a later change
+            // to it is reported again.
+            self.record.files.insert(relative.to_string(), new);
+        }
+        Ok(())
+    }
+}
+
+/// Whether a database may hold changes to this file in a journal next to it.
+/// Replacing the file under its journal would corrupt it.
+fn has_journal(dir: &Dir, name: &OsStr) -> io::Result<bool> {
+    for suffix in ["-wal", "-journal"] {
+        let mut journal = name.to_os_string();
+        journal.push(suffix);
+        if dir
+            .entry(&journal)?
+            .is_some_and(|entry| entry.size > 0 || entry.kind != Kind::File)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Write a file or link under a temporary name and move it into place, so a
+/// container never sees half of it. A replaced file keeps its owner.
+fn write_leaf(
+    dir: &Dir,
+    name: &OsStr,
+    staged: &Path,
+    written: &Written,
+    replaced: Option<&Entry>,
+) -> io::Result<()> {
+    let temporary = OsString::from(format!(".temps-seed-{}", uuid::Uuid::new_v4().simple()));
+    let write = || -> io::Result<()> {
+        if written.content.starts_with("link:") {
+            dir.create_link(fs::read_link(staged)?.as_os_str(), &temporary)?;
+        } else {
+            let mut source = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(nix::libc::O_NOFOLLOW)
+                .open(staged)?;
+            let mut file = dir.create_file(&temporary)?;
+            io::copy(&mut source, &mut file)?;
+            if let Some(replaced) = replaced {
+                let _ = std::os::unix::fs::fchown(&file, Some(replaced.uid), Some(replaced.gid));
+            }
+            file.set_permissions(fs::Permissions::from_mode(written.mode))?;
+            file.sync_all()?;
+        }
+        dir.rename(&temporary, name)
+    };
+    let result = write();
+    if result.is_err() {
+        let _ = dir.remove(&temporary);
+    }
+    result
+}

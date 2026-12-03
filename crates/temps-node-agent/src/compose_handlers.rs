@@ -9,8 +9,13 @@
 //!
 //! - `<data dir>/compose-stacks/<project>/<generation>/source` — the
 //!   repository checkout a generation runs from. Compose resolves build
-//!   contexts and bind mounts that exist in the repository against it, so the
-//!   generation that last started is kept until the next one starts.
+//!   contexts against it, and lifecycle commands run from it, so the generation
+//!   that last started is kept until the next one starts. Containers do not
+//!   mount it: the executor moves what they mount to
+//!   `<data dir>/compose-files` and `<data dir>/compose/<project>/binds`.
+//! - `<data dir>/compose-stacks/<project>/<generation>/volumes-moved` — marks
+//!   a generation prepared by an agent that does so. One without it was mounted
+//!   by its containers and may hold data they wrote, so it is never removed.
 //! - `<data dir>/compose-stacks/<project>/current` — that generation's name.
 //! - Prepared generations, in memory, until they are started or discarded.
 //!   An agent restart forgets them; the control plane's deploy then fails
@@ -178,6 +183,11 @@ impl ComposeHostState {
         self.stacks_dir(project).join(generation)
     }
 
+    /// Present when containers of the generation mount nothing in its checkout.
+    fn volumes_moved_marker(generation_dir: &Path) -> PathBuf {
+        generation_dir.join("volumes-moved")
+    }
+
     fn current_marker(&self, project: &str) -> PathBuf {
         self.stacks_dir(project).join("current")
     }
@@ -232,6 +242,14 @@ impl ComposeHostState {
                 .with_published_host_ip(address)
                 .map_err(|error| AgentComposeError::Invalid(error.to_string())),
             None => Ok(executor),
+        }
+    }
+
+    /// Log the services whose volumes are in a checkout that is gone.
+    pub async fn warn_about_removed_checkouts(&self) {
+        // An agent without Docker runs no stacks.
+        if let Ok(executor) = self.executor() {
+            executor.warn_about_removed_checkouts().await;
         }
     }
 
@@ -424,6 +442,16 @@ impl ComposeHostState {
             let name = entry.file_name().to_string_lossy().to_string();
             let is_generation = entry.file_type().await.is_ok_and(|kind| kind.is_dir());
             if is_generation && name != generation && !still_prepared.contains(&name) {
+                if !Self::volumes_moved_marker(&entry.path()).exists() {
+                    tracing::warn!(
+                        project = %project,
+                        generation = %name,
+                        path = %entry.path().display(),
+                        "Keeping the checkout of a Compose generation whose containers mounted \
+                         it: it may hold data they wrote. Remove it once nothing in it is needed"
+                    );
+                    continue;
+                }
                 if let Err(error) = tokio::fs::remove_dir_all(entry.path()).await {
                     tracing::warn!(
                         project = %project,
@@ -602,6 +630,13 @@ pub async fn prepare(
                 generation_dir.display()
             ))
         })?;
+    let marker = ComposeHostState::volumes_moved_marker(&generation_dir);
+    tokio::fs::write(&marker, b"").await.map_err(|error| {
+        AgentComposeError::Storage(format!(
+            "Cannot create {} for project '{project}': {error}",
+            marker.display()
+        ))
+    })?;
 
     let repo_dir = if spec.has_stack {
         match receive_stack(&mut multipart, &generation_dir).await {
@@ -1140,8 +1175,9 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let state = state(data.path());
         for generation in ["deployment-1-a", "deployment-2-b", "deployment-3-c"] {
-            std::fs::create_dir_all(state.generation_dir("temps-1-2", generation).join("source"))
-                .unwrap();
+            let dir = state.generation_dir("temps-1-2", generation);
+            std::fs::create_dir_all(dir.join("source")).unwrap();
+            std::fs::write(ComposeHostState::volumes_moved_marker(&dir), b"").unwrap();
         }
         state.promote("temps-1-2", "deployment-2-b").await.unwrap();
         assert!(!state.generation_dir("temps-1-2", "deployment-1-a").exists());
@@ -1160,6 +1196,30 @@ mod tests {
             .remove_unused_generation("temps-1-2", "deployment-3-c")
             .await;
         assert!(!state.generation_dir("temps-1-2", "deployment-3-c").exists());
+    }
+
+    /// Agents from before volumes moved out of the checkout let containers
+    /// write to it, so upgrading must not remove what they wrote.
+    #[tokio::test]
+    async fn a_checkout_containers_wrote_to_is_never_removed() {
+        let data = tempfile::tempdir().unwrap();
+        let state = state(data.path());
+        let written = state
+            .generation_dir("temps-1-2", "deployment-1-a")
+            .join("source/data/written-by-the-app");
+        std::fs::create_dir_all(written.parent().unwrap()).unwrap();
+        std::fs::write(&written, "kept").unwrap();
+        state.promote("temps-1-2", "deployment-1-a").await.unwrap();
+
+        for generation in ["deployment-2-b", "deployment-3-c"] {
+            let dir = state.generation_dir("temps-1-2", generation);
+            std::fs::create_dir_all(dir.join("source")).unwrap();
+            std::fs::write(ComposeHostState::volumes_moved_marker(&dir), b"").unwrap();
+            state.promote("temps-1-2", generation).await.unwrap();
+        }
+
+        assert_eq!(std::fs::read_to_string(&written).unwrap(), "kept");
+        assert!(!state.generation_dir("temps-1-2", "deployment-2-b").exists());
     }
 
     /// Without Docker the agent refuses with a reason instead of failing

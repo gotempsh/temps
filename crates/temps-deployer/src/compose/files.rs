@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use temps_entities::compose_security::ComposeSecurityCheck as PolicyCheck;
 
+use super::bind_sources::set_volume_source;
 use super::{
     ComposeDeployRequest, ComposeError, ComposeExecutor, CONTAINER_SECRETS_DIR,
     TEMPS_SECRETS_OVERRIDE,
@@ -221,11 +222,27 @@ impl ComposeExecutor {
         } else {
             request.compose_content.clone()
         };
-        let compose_to_write = Self::rewrite_missing_relative_bind_mounts(
-            &compose_to_write,
-            compose_path.parent().unwrap_or(project_dir),
-            &self.project_dir(&request.project_name).join("binds"),
-        )?;
+        // A checkout is deleted when the deployment ends; a stack written to
+        // the data directory runs from a directory that stays.
+        let compose_to_write = if request.repo_dir.is_some() {
+            let (content, warnings) = self
+                .move_bind_sources_out_of_checkout(
+                    project_dir,
+                    compose_file,
+                    request,
+                    &compose_to_write,
+                    secret_generation,
+                )
+                .await?;
+            Self::report_bind_warnings(request, &warnings).await;
+            content
+        } else {
+            Self::rewrite_missing_relative_bind_mounts(
+                &compose_to_write,
+                compose_path.parent().unwrap_or(project_dir),
+                &self.project_dir(&request.project_name).join("binds"),
+            )?
+        };
         let compose_to_write = Self::rebind_loopback_published_ports(
             &compose_to_write,
             self.published_host_ip,
@@ -677,27 +694,8 @@ impl ComposeExecutor {
                         ),
                     }
                 })?;
-                let stable_source = stable_source.to_string_lossy().to_string();
-
-                if let Some(short) = entry.as_str() {
-                    let mut parts = short.splitn(3, ':');
-                    let _ = parts.next();
-                    let Some(target) = parts.next() else {
-                        continue;
-                    };
-                    let mode = parts.next();
-                    *entry = YamlValue::String(match mode {
-                        Some(mode) => format!("{stable_source}:{target}:{mode}"),
-                        None => format!("{stable_source}:{target}"),
-                    });
-                    changed = true;
-                } else if let Some(mapping) = entry.as_mapping_mut() {
-                    mapping.insert(
-                        YamlValue::String("source".to_string()),
-                        YamlValue::String(stable_source),
-                    );
-                    changed = true;
-                }
+                set_volume_source(entry, stable_source.to_string_lossy().to_string());
+                changed = true;
             }
         }
 
@@ -711,7 +709,8 @@ impl ComposeExecutor {
         }
     }
 
-    fn stable_bind_name(relative_source: &str) -> String {
+    /// Directory name of one relative source under the project's `binds`.
+    pub(super) fn stable_bind_name(relative_source: &str) -> String {
         // FNV-1a is used only for a compact deterministic directory suffix,
         // not for a security boundary. The readable prefix helps operators
         // identify storage on self-hosted installations.

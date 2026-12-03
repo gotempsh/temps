@@ -1,0 +1,899 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Tests for [`super`] that need no Docker daemon.
+
+use super::capture::{copy_checkout_content, require_free_space, CaptureBudget};
+use super::previous::is_checkout_path;
+use super::storage::{apply_seed, disposition, read_pending, write_pending};
+use super::*;
+use crate::compose::test_support::{disabled_executor, executor_with_checks_disabled};
+use std::collections::HashMap;
+use std::fs;
+use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+use temps_entities::compose_security::ComposeSecurityCheck;
+
+const PROJECT: &str = "temps-1-2";
+
+/// One project on a host: its data directory and the checkout of the
+/// deployment being prepared.
+struct Host {
+    data: tempfile::TempDir,
+    executor: ComposeExecutor,
+    deployments: std::cell::Cell<u32>,
+}
+
+impl Host {
+    fn new() -> Self {
+        let data = tempfile::tempdir().unwrap();
+        let executor = disabled_executor(data.path().to_path_buf());
+        Self {
+            data,
+            executor,
+            deployments: std::cell::Cell::new(0),
+        }
+    }
+
+    fn checkout(files: &[(&str, &str)]) -> tempfile::TempDir {
+        let checkout = tempfile::tempdir().unwrap();
+        for (path, content) in files {
+            let path = checkout.path().join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, content).unwrap();
+        }
+        checkout
+    }
+
+    fn request(compose: &str, checkout: &Path) -> ComposeDeployRequest {
+        let mut request =
+            crate::compose::test_support::secrets_test_request(PROJECT, compose, HashMap::new());
+        request.repo_dir = Some(checkout.to_path_buf());
+        request
+    }
+
+    async fn prepare(
+        &self,
+        compose: &str,
+        checkout: &Path,
+    ) -> Result<(YamlValue, Vec<String>, String), ComposeError> {
+        self.deployments.set(self.deployments.get() + 1);
+        let generation = format!("deployment-{}-a", self.deployments.get());
+        let (content, warnings) = self
+            .executor
+            .move_bind_sources_out_of_checkout(
+                checkout,
+                "docker-compose.yml",
+                &Self::request(compose, checkout),
+                compose,
+                &generation,
+            )
+            .await?;
+        Ok((
+            yaml_serde::from_str(&content).unwrap(),
+            warnings,
+            generation,
+        ))
+    }
+
+    /// Prepare, start and drop the checkout. Returns the model and warnings.
+    async fn deploy(&self, compose: &str, files: &[(&str, &str)]) -> (YamlValue, Vec<String>) {
+        let checkout = Self::checkout(files);
+        let (model, mut warnings, generation) =
+            self.prepare(compose, checkout.path()).await.unwrap();
+        warnings.extend(
+            self.executor
+                .apply_bind_seeds(PROJECT, &generation)
+                .await
+                .unwrap(),
+        );
+        checkout.close().unwrap();
+        (model, warnings)
+    }
+
+    fn binds(&self) -> PathBuf {
+        self.executor.binds_dir(PROJECT)
+    }
+}
+
+fn volumes(entries: &[&str]) -> String {
+    let mut compose = "services:\n  app:\n    image: alpine\n    volumes:\n".to_string();
+    for entry in entries {
+        compose.push_str(&format!("      - {entry}\n"));
+    }
+    compose
+}
+
+/// The host path the first volume of `app` is mounted from.
+fn source(model: &YamlValue, index: usize) -> PathBuf {
+    let entry = &model["services"]["app"]["volumes"][index];
+    let source = ComposeExecutor::volume_source(entry).unwrap();
+    PathBuf::from(source)
+}
+
+fn read(path: PathBuf) -> String {
+    fs::read_to_string(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
+}
+
+#[tokio::test]
+async fn read_only_content_is_copied_for_each_deployment() {
+    let host = Host::new();
+    let compose = volumes(&["./config:/etc/app:ro", "./app.conf:/etc/app.conf:ro,z"]);
+
+    let (first, warnings) = host
+        .deploy(&compose, &[("config/sub/a", "v1"), ("app.conf", "v1")])
+        .await;
+    let (second, _) = host
+        .deploy(&compose, &[("config/sub/a", "v2"), ("app.conf", "v2")])
+        .await;
+
+    assert_eq!(warnings, Vec::<String>::new());
+    // Both deployments' containers see their own content, with the options
+    // the author wrote.
+    assert_eq!(read(source(&first, 0).join("sub/a")), "v1");
+    assert_eq!(read(source(&second, 0).join("sub/a")), "v2");
+    assert_eq!(read(source(&first, 1)), "v1");
+    assert_eq!(read(source(&second, 1)), "v2");
+    let entry = second["services"]["app"]["volumes"][1].as_str().unwrap();
+    assert!(entry.ends_with(":/etc/app.conf:ro,z"), "{entry}");
+    assert!(source(&first, 0).starts_with(host.data.path().join(COMPOSE_FILES_DIR)));
+    assert!(!host.binds().exists());
+}
+
+#[tokio::test]
+async fn long_syntax_and_every_service_decide_what_is_writable() {
+    let host = Host::new();
+    let compose = "services:\n  app:\n    image: alpine\n    volumes:\n      - type: bind\n        source: ./shared\n        target: /shared\n        read_only: true\n      - type: bind\n        source: ./static\n        target: /static\n        read_only: true\n  writer:\n    image: alpine\n    volumes:\n      - ./shared/:/out\n";
+
+    let (model, _) = host
+        .deploy(compose, &[("shared/a", "v1"), ("static/b", "v1")])
+        .await;
+
+    let shared = model["services"]["app"]["volumes"][0]["source"]
+        .as_str()
+        .unwrap();
+    // One service writes to it, so both mount the same persistent storage.
+    assert!(
+        model["services"]["writer"]["volumes"][0]
+            .as_str()
+            .unwrap()
+            .starts_with(&format!("{shared}:")),
+        "{model:?}"
+    );
+    assert!(Path::new(shared).starts_with(host.binds()));
+    assert_eq!(read(Path::new(shared).join("a")), "v1");
+    let read_only = model["services"]["app"]["volumes"][1]["source"]
+        .as_str()
+        .unwrap();
+    assert!(Path::new(read_only).starts_with(host.data.path().join(COMPOSE_FILES_DIR)));
+}
+
+#[tokio::test]
+async fn configs_and_secrets_follow_the_deployment() {
+    let host = Host::new();
+    let compose = "services:\n  app:\n    image: alpine\n    configs: [c]\n    secrets: [s]\nconfigs:\n  c:\n    file: ./c.conf\n  inline:\n    content: text\nsecrets:\n  s:\n    file: keys/s.txt\n";
+
+    let (first, _) = host
+        .deploy(compose, &[("c.conf", "v1"), ("keys/s.txt", "s1")])
+        .await;
+    let (second, _) = host
+        .deploy(compose, &[("c.conf", "v2"), ("keys/s.txt", "s2")])
+        .await;
+
+    let file = |model: &YamlValue, section: &str, name: &str| {
+        read(PathBuf::from(
+            model[section][name]["file"].as_str().unwrap().to_string(),
+        ))
+    };
+    assert_eq!(file(&first, "configs", "c"), "v1");
+    assert_eq!(file(&second, "configs", "c"), "v2");
+    assert_eq!(file(&first, "secrets", "s"), "s1");
+    assert_eq!(file(&second, "secrets", "s"), "s2");
+    assert_eq!(
+        second["configs"]["inline"]["content"].as_str(),
+        Some("text")
+    );
+}
+
+/// The rule for writable volumes, file by file.
+#[tokio::test]
+async fn repository_content_never_replaces_what_the_application_wrote() {
+    let host = Host::new();
+    let compose = volumes(&["./data:/data"]);
+    let (model, _) = host
+        .deploy(
+            &compose,
+            &[
+                ("data/unchanged", "v1"),
+                ("data/modified", "v1"),
+                ("data/deleted", "v1"),
+                ("data/left-the-repository", "v1"),
+                ("data/sub/nested", "v1"),
+            ],
+        )
+        .await;
+    let data = source(&model, 0);
+    fs::write(data.join("created"), "app").unwrap();
+    fs::write(data.join("modified"), "app").unwrap();
+    fs::write(data.join("sub/created"), "app").unwrap();
+    fs::remove_file(data.join("deleted")).unwrap();
+
+    let (model, warnings) = host
+        .deploy(
+            &compose,
+            &[
+                ("data/unchanged", "v2"),
+                ("data/modified", "v2"),
+                ("data/deleted", "v2"),
+                ("data/new", "v2"),
+                ("data/created", "v2"),
+                ("data/sub/nested", "v2"),
+            ],
+        )
+        .await;
+
+    assert_eq!(source(&model, 0), data);
+    assert_eq!(read(data.join("unchanged")), "v2");
+    assert_eq!(read(data.join("new")), "v2");
+    assert_eq!(read(data.join("sub/nested")), "v2");
+    assert_eq!(read(data.join("modified")), "app");
+    assert_eq!(read(data.join("created")), "app");
+    assert_eq!(read(data.join("sub/created")), "app");
+    assert_eq!(read(data.join("left-the-repository")), "v1");
+    assert!(!data.join("deleted").exists());
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    for name in ["modified", "deleted", "created"] {
+        assert!(warnings[0].contains(name), "{warnings:?}");
+    }
+    assert!(!warnings[0].contains("unchanged"), "{warnings:?}");
+}
+
+#[tokio::test]
+async fn rolling_back_restores_repository_files_and_keeps_application_data() {
+    let host = Host::new();
+    let compose = volumes(&["./data:/data"]);
+    let (model, _) = host.deploy(&compose, &[("data/app.conf", "v1")]).await;
+    let data = source(&model, 0);
+    fs::write(data.join("database"), "rows").unwrap();
+    host.deploy(&compose, &[("data/app.conf", "v2")]).await;
+    assert_eq!(read(data.join("app.conf")), "v2");
+
+    let (_, warnings) = host.deploy(&compose, &[("data/app.conf", "v1")]).await;
+
+    assert_eq!(read(data.join("app.conf")), "v1");
+    assert_eq!(read(data.join("database")), "rows");
+    assert_eq!(warnings, Vec::<String>::new());
+}
+
+/// Preparing happens while the previous stack still serves, and may fail.
+#[tokio::test]
+async fn preparing_changes_nothing_the_running_stack_mounts() {
+    let host = Host::new();
+    let compose = volumes(&["./data:/data", "./config:/config:ro"]);
+    let (model, _) = host
+        .deploy(&compose, &[("data/a", "v1"), ("config/a", "v1")])
+        .await;
+
+    let checkout = Host::checkout(&[("data/a", "v2"), ("config/a", "v2"), ("data/b", "v2")]);
+    let (_, _, generation) = host.prepare(&compose, checkout.path()).await.unwrap();
+
+    assert_eq!(read(source(&model, 0).join("a")), "v1");
+    assert!(!source(&model, 0).join("b").exists());
+    assert_eq!(read(source(&model, 1).join("a")), "v1");
+
+    // A candidate that never starts leaves nothing but its own directory.
+    host.executor
+        .apply_bind_seeds(PROJECT, "deployment-without-mounts")
+        .await
+        .unwrap();
+    assert_eq!(read(source(&model, 0).join("a")), "v1");
+    assert!(host
+        .executor
+        .file_generation_dir(PROJECT, &generation)
+        .exists());
+}
+
+#[tokio::test]
+async fn a_single_writable_file_follows_the_same_rule() {
+    let host = Host::new();
+    let compose = volumes(&["./app.conf:/etc/app.conf"]);
+    let (model, _) = host.deploy(&compose, &[("app.conf", "v1")]).await;
+    let file = source(&model, 0);
+    assert_eq!(read(file.clone()), "v1");
+
+    let (model, _) = host.deploy(&compose, &[("app.conf", "v2")]).await;
+    assert_eq!(source(&model, 0), file);
+    assert_eq!(read(file.clone()), "v2");
+
+    fs::write(&file, "app").unwrap();
+    let (_, warnings) = host.deploy(&compose, &[("app.conf", "v3")]).await;
+    assert_eq!(read(file), "app");
+    assert!(warnings[0].contains("./app.conf"), "{warnings:?}");
+}
+
+/// A path the repository does not have keeps the storage earlier versions gave
+/// it, and gaining one later never mixes repository files into the data.
+#[tokio::test]
+async fn storage_of_untracked_paths_is_kept_and_not_seeded() {
+    let host = Host::new();
+    let compose = volumes(&["./data:/data"]);
+    let (model, warnings) = host.deploy(&compose, &[]).await;
+    let data = source(&model, 0);
+    assert!(warnings.is_empty());
+    assert!(data.is_dir());
+    fs::write(data.join("database"), "rows").unwrap();
+
+    let (model, warnings) = host.deploy(&compose, &[("data/seed", "v1")]).await;
+
+    assert_eq!(source(&model, 0), data);
+    assert_eq!(read(data.join("database")), "rows");
+    assert!(!data.join("seed").exists());
+    assert!(warnings[0].contains("./data"), "{warnings:?}");
+}
+
+#[tokio::test]
+async fn an_empty_untracked_directory_takes_the_repository_content() {
+    let host = Host::new();
+    let compose = volumes(&["./app.conf:/etc/app.conf"]);
+    let (model, _) = host.deploy(&compose, &[]).await;
+    assert!(source(&model, 0).is_dir());
+
+    let (model, _) = host.deploy(&compose, &[("app.conf", "v1")]).await;
+
+    assert_eq!(read(source(&model, 0)), "v1");
+}
+
+#[tokio::test]
+async fn a_path_that_left_the_repository_keeps_its_storage() {
+    let host = Host::new();
+    let compose = volumes(&["./data:/data"]);
+    let (model, _) = host.deploy(&compose, &[("data/.gitkeep", "")]).await;
+    let data = source(&model, 0);
+    fs::write(data.join("database"), "rows").unwrap();
+
+    let (model, _) = host.deploy(&compose, &[]).await;
+
+    assert_eq!(source(&model, 0), data);
+    assert_eq!(read(data.join("database")), "rows");
+}
+
+#[tokio::test]
+async fn a_volume_made_read_only_is_exact_unless_the_application_wrote_to_it() {
+    let host = Host::new();
+    let writable = volumes(&["./a:/a", "./b:/b"]);
+    let read_only = volumes(&["./a:/a:ro", "./b:/b:ro"]);
+    let (model, _) = host
+        .deploy(&writable, &[("a/f", "v1"), ("b/f", "v1")])
+        .await;
+    fs::write(source(&model, 1).join("database"), "rows").unwrap();
+
+    let (after, warnings) = host
+        .deploy(&read_only, &[("a/f", "v2"), ("b/f", "v2")])
+        .await;
+
+    assert!(source(&after, 0).starts_with(host.data.path().join(COMPOSE_FILES_DIR)));
+    assert_eq!(read(source(&after, 0).join("f")), "v2");
+    assert_eq!(source(&after, 1), source(&model, 1));
+    assert_eq!(read(source(&after, 1).join("database")), "rows");
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("./b"), "{warnings:?}");
+}
+
+/// A database file that only looks unchanged because its changes are still in
+/// its journal.
+#[tokio::test]
+async fn a_database_with_a_journal_is_not_replaced() {
+    let host = Host::new();
+    let compose = volumes(&["./data:/data"]);
+    let (model, _) = host.deploy(&compose, &[("data/app.db", "v1")]).await;
+    let data = source(&model, 0);
+    fs::write(data.join("app.db-wal"), "pending").unwrap();
+
+    let (_, warnings) = host.deploy(&compose, &[("data/app.db", "v2")]).await;
+
+    assert_eq!(read(data.join("app.db")), "v1");
+    assert!(warnings[0].contains("app.db"), "{warnings:?}");
+}
+
+#[tokio::test]
+async fn modes_and_owners_survive() {
+    let host = Host::new();
+    let compose = volumes(&["./bin:/bin2", "./ro:/ro:ro"]);
+    let checkout = Host::checkout(&[("bin/run.sh", "v1"), ("ro/run.sh", "v1")]);
+    for file in ["bin/run.sh", "ro/run.sh"] {
+        fs::set_permissions(
+            checkout.path().join(file),
+            fs::Permissions::from_mode(0o4751),
+        )
+        .unwrap();
+    }
+    let (model, _, generation) = host.prepare(&compose, checkout.path()).await.unwrap();
+    host.executor
+        .apply_bind_seeds(PROJECT, &generation)
+        .await
+        .unwrap();
+
+    for index in [0, 1] {
+        let metadata = fs::metadata(source(&model, index).join("run.sh")).unwrap();
+        assert_eq!(metadata.mode() & 0o7777, 0o751);
+    }
+
+    // The application's own mode survives a content update from the
+    // repository only through its owner; the repository's mode follows.
+    fs::write(checkout.path().join("bin/run.sh"), "v2").unwrap();
+    fs::set_permissions(
+        checkout.path().join("bin/run.sh"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    let (model, _, generation) = host.prepare(&compose, checkout.path()).await.unwrap();
+    host.executor
+        .apply_bind_seeds(PROJECT, &generation)
+        .await
+        .unwrap();
+    let metadata = fs::metadata(source(&model, 0).join("run.sh")).unwrap();
+    assert_eq!(metadata.mode() & 0o7777, 0o755);
+}
+
+/// Other users of the host cannot read the copies through the data directory.
+#[tokio::test]
+async fn copies_are_private_to_temps_on_the_host() {
+    let host = Host::new();
+    host.deploy(&volumes(&["./c:/c:ro"]), &[("c/a", "v1")])
+        .await;
+    for dir in [
+        host.data.path().join(COMPOSE_FILES_DIR),
+        host.executor.compose_files_dir(PROJECT),
+    ] {
+        assert_eq!(fs::metadata(dir).unwrap().mode() & 0o777, 0o700);
+    }
+}
+
+#[tokio::test]
+async fn mounting_the_whole_checkout_leaves_out_git_and_temps_files() {
+    let host = Host::new();
+    let (model, _) = host
+        .deploy(
+            &volumes(&[".:/app"]),
+            &[
+                (".git/config", "credentials"),
+                (".env.temps", "SECRET=1"),
+                ("docker-compose.temps-env.yml", "services: {}"),
+                (".temps-compose-sources-x/a", "x"),
+                ("docker-compose.yml", "services: {}"),
+                ("src/.git", "gitdir: elsewhere"),
+                ("src/main", "v1"),
+            ],
+        )
+        .await;
+    let app = source(&model, 0);
+    let mut names: Vec<_> = fs::read_dir(&app)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(names, vec!["docker-compose.yml", "src"]);
+    assert_eq!(read(app.join("src/main")), "v1");
+}
+
+// --- Confinement -----------------------------------------------------------
+
+#[tokio::test]
+async fn a_source_that_leaves_the_checkout_is_refused() {
+    let outside = tempfile::tempdir().unwrap();
+    fs::write(outside.path().join("host-file"), "host").unwrap();
+    for entry in ["./link:/a", "./link:/a:ro", "./link/host-file:/a:ro"] {
+        let host = Host::new();
+        let checkout = Host::checkout(&[("README", "x")]);
+        symlink(outside.path(), checkout.path().join("link")).unwrap();
+
+        let error = host
+            .prepare(&volumes(&[entry]), checkout.path())
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(error, ComposeError::SecurityPolicyViolation { .. }),
+            "{error}"
+        );
+        assert!(!host.data.path().join(COMPOSE_FILES_DIR).exists());
+    }
+    for section in ["configs", "secrets"] {
+        let host = Host::new();
+        let checkout = Host::checkout(&[("README", "x")]);
+        symlink(
+            outside.path().join("host-file"),
+            checkout.path().join("link"),
+        )
+        .unwrap();
+        let compose = format!("services: {{}}\n{section}:\n  c:\n    file: ./link\n");
+        let error = host.prepare(&compose, checkout.path()).await.unwrap_err();
+        assert!(
+            matches!(error, ComposeError::SecurityPolicyViolation { .. }),
+            "{error}"
+        );
+    }
+}
+
+/// Links inside a mounted directory are resolved by the container, so the host
+/// never reads what they point to.
+#[tokio::test]
+async fn links_inside_a_source_are_copied_as_links() {
+    let host = Host::new();
+    let outside = tempfile::tempdir().unwrap();
+    fs::write(outside.path().join("host-file"), "host").unwrap();
+    for (entry, dir) in [("./a:/a:ro", "a"), ("./b:/b", "b")] {
+        let checkout = Host::checkout(&[("a/x", "v1"), ("b/x", "v1")]);
+        symlink(
+            outside.path().join("host-file"),
+            checkout.path().join(dir).join("link"),
+        )
+        .unwrap();
+        let (model, _, generation) = host
+            .prepare(&volumes(&[entry]), checkout.path())
+            .await
+            .unwrap();
+        host.executor
+            .apply_bind_seeds(PROJECT, &generation)
+            .await
+            .unwrap();
+        let link = source(&model, 0).join("link");
+        assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+    }
+}
+
+/// A container owns everything in its volume, so it can leave a link to a host
+/// path where Temps is about to write.
+#[tokio::test]
+async fn a_link_left_by_a_container_is_never_followed() {
+    let host = Host::new();
+    let compose = volumes(&["./data:/data"]);
+    let (model, _) = host
+        .deploy(&compose, &[("data/sub/a", "v1"), ("data/b", "v1")])
+        .await;
+    let data = source(&model, 0);
+    let victim = tempfile::tempdir().unwrap();
+    fs::write(victim.path().join("a"), "host").unwrap();
+    fs::remove_dir_all(data.join("sub")).unwrap();
+    symlink(victim.path(), data.join("sub")).unwrap();
+    fs::remove_file(data.join("b")).unwrap();
+    symlink(victim.path().join("a"), data.join("b")).unwrap();
+
+    let (_, warnings) = host
+        .deploy(
+            &compose,
+            &[
+                ("data/sub/a", "v2"),
+                ("data/sub/new", "v2"),
+                ("data/b", "v2"),
+            ],
+        )
+        .await;
+
+    assert_eq!(read(victim.path().join("a")), "host");
+    assert!(!victim.path().join("new").exists());
+    assert_eq!(fs::read_dir(victim.path()).unwrap().count(), 1);
+    assert!(warnings[0].contains("sub"), "{warnings:?}");
+}
+
+/// Sources inside one another never share storage: Docker follows a link a
+/// container left in place of another service's mount source.
+#[tokio::test]
+async fn nested_sources_have_separate_storage_and_say_so() {
+    let host = Host::new();
+    let compose = "services:\n  app:\n    image: alpine\n    volumes:\n      - ./public:/public\n  web:\n    image: alpine\n    volumes:\n      - ./public/uploads:/uploads\n";
+    let (model, warnings) = host.deploy(compose, &[("public/uploads/a", "v1")]).await;
+    let outer = source(&model, 0);
+    let inner = model["services"]["web"]["volumes"][0].as_str().unwrap();
+    assert!(!inner.starts_with(&*outer.to_string_lossy()));
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.contains("./public/uploads")),
+        "{warnings:?}"
+    );
+
+    // One service mounting both never sees the outer copy of the inner path.
+    let host = Host::new();
+    let (_, warnings) = host
+        .deploy(
+            &volumes(&[".:/app", "./data:/app/data"]),
+            &[("data/a", "v1")],
+        )
+        .await;
+    assert_eq!(warnings, Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn host_paths_an_administrator_allowed_are_left_alone() {
+    let data = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let checkout = Host::checkout(&[("deploy/docker-compose.yml", ""), ("config/a", "v1")]);
+    symlink(outside.path(), checkout.path().join("link")).unwrap();
+    let executor = ComposeExecutor {
+        data_dir: data.path().to_path_buf(),
+        ..executor_with_checks_disabled(&[
+            ComposeSecurityCheck::BindMounts,
+            ComposeSecurityCheck::VolumeHostPaths,
+        ])
+    };
+    let compose = "services:\n  app:\n    image: alpine\n    volumes:\n      - /srv/data:/a\n      - ../link:/b\n      - ../config:/c:ro\n      - named:/d\nvolumes:\n  named:\n    driver_opts:\n      type: none\n      o: bind\n      device: ../config\n";
+    let mut request = Host::request(compose, checkout.path());
+    request.compose_path = Some("deploy/docker-compose.yml".to_string());
+
+    let (content, _) = executor
+        .move_bind_sources_out_of_checkout(
+            checkout.path(),
+            "deploy/docker-compose.yml",
+            &request,
+            compose,
+            "deployment-1-a",
+        )
+        .await
+        .unwrap();
+    executor
+        .apply_bind_seeds(PROJECT, "deployment-1-a")
+        .await
+        .unwrap();
+
+    let model: YamlValue = yaml_serde::from_str(&content).unwrap();
+    let entry = |index: usize| model["services"]["app"]["volumes"][index].as_str().unwrap();
+    assert_eq!(entry(0), "/srv/data:/a");
+    assert_eq!(entry(1), "../link:/b");
+    assert_eq!(entry(3), "named:/d");
+    // Inside the checkout, although outside the Compose file's directory: it
+    // would vanish with the checkout, so it is moved like any other. The named
+    // volume can write to it, so both use its persistent storage.
+    let device = model["volumes"]["named"]["driver_opts"]["device"]
+        .as_str()
+        .unwrap();
+    assert!(Path::new(device).starts_with(executor.binds_dir(PROJECT)));
+    assert_eq!(entry(2), format!("{device}:/c:ro"));
+    assert_eq!(read(Path::new(device).join("a")), "v1");
+}
+
+// --- Limits ----------------------------------------------------------------
+
+#[test]
+fn copies_are_bounded() {
+    let checkout = Host::checkout(&[("data/a", "0123456789"), ("data/b", "0123456789")]);
+    let to = tempfile::tempdir().unwrap();
+    for (bytes, entries, expected) in [(15, 100, "MiB"), (1000, 2, "more than 2 files")] {
+        let error = copy_checkout_content(
+            checkout.path(),
+            &checkout.path().join("data"),
+            &to.path().join(format!("{bytes}")),
+            "volume './data' of service 'app'",
+            &mut CaptureBudget::new(bytes, entries),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains(expected), "{error}");
+        assert!(error.contains("./data"), "{error}");
+    }
+    assert!(require_free_space(to.path(), 1).is_ok());
+    let error = require_free_space(&to.path().join("absent/dir"), u64::MAX / 2)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("disk space"), "{error}");
+}
+
+#[tokio::test]
+async fn special_files_refuse_the_deployment_before_anything_is_replaced() {
+    let host = Host::new();
+    let checkout = Host::checkout(&[("data/a", "v1")]);
+    nix::unistd::mkfifo(
+        &checkout.path().join("data/pipe"),
+        nix::sys::stat::Mode::S_IRWXU,
+    )
+    .unwrap();
+    let error = host
+        .prepare(&volumes(&["./data:/data"]), checkout.path())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("data/pipe"), "{error}");
+    assert!(!host.binds().exists());
+    assert!(!host
+        .executor
+        .file_generation_dir(PROJECT, "deployment-1-a")
+        .exists());
+}
+
+// --- Stacks from before volumes moved out of the checkout --------------------
+
+#[test]
+fn only_paths_in_a_checkout_count_as_previous() {
+    for path in [
+        "/tmp/temps-deployments/deployment-1-x/repository/data",
+        "/srv/temps/deployment-scratch/deployment-1-x/repository/data",
+        "/srv/temps/compose-stacks/temps-1-2/deployment-1-a/source/data",
+        "/tmp/uploaded-source-web-1234/data",
+    ] {
+        assert!(is_checkout_path(Path::new(path)), "{path}");
+    }
+    for path in [
+        "/srv/temps/compose/temps-1-2/binds/data-0123",
+        "/srv/temps/compose-files/temps-1-2/deployment-1-a/files/config-0123",
+        "/srv/data",
+        "/var/run/docker.sock",
+    ] {
+        assert!(!is_checkout_path(Path::new(path)), "{path}");
+    }
+}
+
+fn seed_from(previous: &Path, created: i64) -> Seed {
+    let previous = serde_json::from_value(serde_json::json!({
+        "path": previous,
+        "created": created,
+    }))
+    .unwrap();
+    Seed {
+        written: "./data".to_string(),
+        storage: "data-0123".to_string(),
+        previous: Some(previous),
+    }
+}
+
+fn set_modified(path: PathBuf, seconds: u64) {
+    fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds))
+        .unwrap();
+}
+
+/// What the running stack's checkout still holds is carried over: everything
+/// the application wrote, and nothing it merely got from the repository.
+#[test]
+fn data_left_in_a_previous_checkout_is_copied_and_never_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = Host::checkout(&[
+        ("data/database", "rows"),
+        ("data/seed", "v1"),
+        ("data/edited", "app"),
+        ("data/sub/upload", "file"),
+        ("data/.env.temps", "the application's own file"),
+    ]);
+    for name in ["database", "seed", "sub/upload", ".env.temps"] {
+        set_modified(old.path().join("data").join(name), 1_000);
+    }
+    set_modified(old.path().join("data/edited"), 3_000);
+    symlink("database", old.path().join("data/link")).unwrap();
+    let staged = Host::checkout(&[
+        ("data-0123/seed", "v2"),
+        ("data-0123/edited", "v2"),
+        ("data-0123/new", "v2"),
+    ]);
+    let binds = dir.path().join("binds");
+    let records = dir.path().join("records");
+
+    let warnings = apply_seed(
+        &binds,
+        &records,
+        staged.path(),
+        &seed_from(&old.path().join("data"), 2_000),
+    )
+    .unwrap();
+
+    let data = binds.join("data-0123");
+    assert_eq!(read(data.join("database")), "rows");
+    assert_eq!(read(data.join("sub/upload")), "file");
+    assert_eq!(read(data.join("edited")), "app");
+    assert_eq!(read(data.join("seed")), "v2");
+    assert_eq!(read(data.join("new")), "v2");
+    assert_eq!(read(data.join(".env.temps")), "the application's own file");
+    assert_eq!(
+        fs::read_link(data.join("link")).unwrap(),
+        Path::new("database")
+    );
+    assert!(warnings[0].contains("edited"), "{warnings:?}");
+    assert_eq!(read(old.path().join("data/database")), "rows");
+    assert_eq!(read(old.path().join("data/seed")), "v1");
+}
+
+/// The candidate is refused while the running stack still serves, rather than
+/// started without data that is right there.
+#[test]
+fn previous_data_that_cannot_be_copied_refuses_the_deployment() {
+    let old = Host::checkout(&[("data/database", "0123456789")]);
+    let seed = seed_from(&old.path().join("data"), 0);
+    let previous = seed.previous.unwrap();
+    let error = previous
+        .check_readable(
+            "./data",
+            Path::new("/srv/binds/data-0123"),
+            &mut CaptureBudget::new(5, 100),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("./data"), "{error}");
+    assert!(error.contains("/srv/binds/data-0123"), "{error}");
+
+    if !nix::unistd::Uid::effective().is_root() {
+        fs::set_permissions(
+            old.path().join("data/database"),
+            fs::Permissions::from_mode(0o000),
+        )
+        .unwrap();
+        let error = previous
+            .check_readable(
+                "./data",
+                Path::new("/srv/binds/data-0123"),
+                &mut CaptureBudget::for_previous_stack(),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("database"), "{error}");
+    }
+    assert!(
+        previous
+            .check_readable(
+                "./data",
+                Path::new("/srv/binds/data-0123"),
+                &mut CaptureBudget::new(u64::MAX, 100),
+            )
+            .is_ok()
+            == nix::unistd::Uid::effective().is_root()
+    );
+}
+
+/// An interrupted first write is recognized as Temps' own on the next attempt.
+#[test]
+fn an_interrupted_first_write_is_completed() {
+    let dir = tempfile::tempdir().unwrap();
+    let staged = Host::checkout(&[("data-0123/a", "v1"), ("data-0123/b", "v1")]);
+    let binds = dir.path().join("binds");
+    let records = dir.path().join("records");
+    let seed = Seed {
+        written: "./data".to_string(),
+        storage: "data-0123".to_string(),
+        previous: None,
+    };
+    fs::create_dir_all(binds.join("data-0123")).unwrap();
+    fs::create_dir_all(&records).unwrap();
+    fs::write(records.join("data-0123.json"), "{}").unwrap();
+    fs::write(binds.join("data-0123/a"), "v1").unwrap();
+
+    let warnings = apply_seed(&binds, &records, staged.path(), &seed).unwrap();
+
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(read(binds.join("data-0123/b")), "v1");
+    let (next, _) =
+        disposition(&binds, &records, "data-0123", true, true, false, "volume").unwrap();
+    assert_eq!(next, Disposition::Generation);
+}
+
+/// The process can die after the previous stack stopped. Its containers are
+/// gone by then, so the retry learns from the record where their files are, and
+/// never takes half a copy for the whole.
+#[tokio::test]
+async fn an_interrupted_copy_of_previous_data_starts_over() {
+    let host = Host::new();
+    let old = Host::checkout(&[("data/a", "app"), ("data/b", "app")]);
+    let seed = seed_from(&old.path().join("data"), 0);
+    let name = ComposeExecutor::stable_bind_name("data");
+    let records = host.executor.bind_records_dir(PROJECT);
+    write_pending(&records, &name, &seed.previous.unwrap()).unwrap();
+    let partial = host.binds().join(format!("{name}.incomplete"));
+    fs::create_dir_all(&partial).unwrap();
+    fs::write(partial.join("a"), "ap").unwrap();
+
+    let (model, warnings) = host
+        .deploy(&volumes(&["./data:/data"]), &[("data/a", "v2")])
+        .await;
+
+    let data = source(&model, 0);
+    assert_eq!(read(data.join("a")), "app");
+    assert_eq!(read(data.join("b")), "app");
+    assert!(!partial.exists());
+    assert!(warnings[0].contains("original"), "{warnings:?}");
+    assert!(read_pending(&records, &name).unwrap().is_none());
+
+    // Copied once: what the application removes afterwards stays removed.
+    fs::remove_file(data.join("b")).unwrap();
+    host.deploy(&volumes(&["./data:/data"]), &[("data/a", "v3")])
+        .await;
+    assert!(!data.join("b").exists());
+    assert_eq!(read(old.path().join("data/b")), "app");
+}

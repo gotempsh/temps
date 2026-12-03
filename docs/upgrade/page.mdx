@@ -28,6 +28,23 @@ Challenge solver assets use neutral paths and module names, but retain required
 copyright and license notices. The setting removes routine response branding;
 it does not guarantee that the platform cannot be identified.
 
+## Docker Compose paths mounted from the repository
+
+Earlier versions mounted a Compose path that is in the repository, such as
+`./config:/etc/app`, from the deployment checkout, which is deleted when the
+deployment ends. After upgrading, **redeploy the Compose environments** named in
+the startup warnings ("mounts the checkout of an earlier deployment"): the
+redeploy stores their volumes outside the checkout and copies whatever files are
+still there. Until then, a restart of those containers fails or gives them an
+empty directory. Nothing is redeployed or deleted for you.
+
+If you go back to an earlier version afterwards, redeploying with it mounts
+read-only paths from the checkout again. Writable directories keep their stored
+data but no longer follow the repository, and a stack that mounts a writable
+single file from the repository fails to deploy.
+
+---
+
 ## Before you upgrade
 
 Check what you are running:

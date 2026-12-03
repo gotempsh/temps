@@ -302,6 +302,14 @@ impl ComposeExecutor {
             has_materialized_secrets,
         } = prepared;
 
+        // The previous stack has stopped, so its writable volumes can take
+        // this deployment's repository content before anything uses them.
+        let warnings = self
+            .apply_bind_seeds(&project_name, &secret_generation)
+            .await
+            .map_err(|error| Box::new(ComposeDeployFailure::without_containers(error)))?;
+        Self::report_bind_warnings(request, &warnings).await;
+
         // Ensure the shared Temps network exists before `up` attaches every
         // service to it (docker-compose.temps-network.yml, written above) —
         // this is the same network Temps-managed external services and
@@ -429,6 +437,9 @@ impl ComposeExecutor {
             );
         }
 
+        self.prune_file_generations_or_defer(&project_name, Some(&secret_generation))
+            .await;
+
         info!(
             project = %project_name,
             services = containers.len(),
@@ -525,7 +536,12 @@ impl ComposeExecutor {
                 return Ok(());
             }
             debug!(project = %project_name, "Project directory does not exist, removing the project's containers by label");
-            return self.remove_labeled_containers(project_name).await;
+            self.remove_labeled_containers(project_name).await?;
+            if remove_secrets {
+                self.prune_file_generations_or_defer(project_name, None)
+                    .await;
+            }
+            return Ok(());
         }
 
         // Fail before spawning `docker compose down` -- a control-plane
@@ -536,6 +552,18 @@ impl ComposeExecutor {
         let compose_file = compose_path
             .map(ToString::to_string)
             .unwrap_or_else(|| self.find_compose_file(&project_dir));
+
+        if repo_dir.is_none() && !project_dir.join(&compose_file).exists() {
+            // The directory is only there for the stack's volumes: a stack
+            // from a checkout never writes its Compose file to it.
+            debug!(project = %project_name, "The project directory has no Compose file, removing the project's containers by label");
+            self.remove_labeled_containers(project_name).await?;
+            if remove_secrets {
+                self.prune_file_generations_or_defer(project_name, None)
+                    .await;
+            }
+            return Ok(());
+        }
 
         // down WITHOUT --volumes: removes containers and networks, keeps volumes
         let mut command = isolated_docker_command();
@@ -558,6 +586,11 @@ impl ComposeExecutor {
                 project: project_name.to_string(),
                 reason: format!("docker compose down failed with status {}", output.status),
             });
+        }
+
+        if remove_secrets {
+            self.prune_file_generations_or_defer(project_name, None)
+                .await;
         }
 
         info!(project = %project_name, "Compose stack torn down (volumes preserved)");
@@ -619,6 +652,8 @@ impl ComposeExecutor {
         }
 
         self.destroy_labeled_resources(project_name).await?;
+        self.prune_file_generations_or_defer(project_name, None)
+            .await;
 
         info!(project = %project_name, "Compose stack destroyed (volumes removed)");
         Ok(())

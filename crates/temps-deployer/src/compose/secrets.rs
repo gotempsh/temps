@@ -435,16 +435,18 @@ impl ComposeExecutor {
         }
     }
 
-    /// Remove only one not-yet-promoted secret generation. This is used when
-    /// preparation fails or is cancelled while the previous stack is still
-    /// serving; deleting the whole project directory would invalidate the
-    /// bind mounts of that live stack.
+    /// Remove only one not-yet-promoted secret generation, and the repository
+    /// files copied for it. This is used when preparation fails or is
+    /// cancelled while the previous stack is still serving; deleting the whole
+    /// project directory would invalidate the bind mounts of that live stack.
     pub async fn cleanup_secret_generation(
         &self,
         project_name: &str,
         generation: &str,
     ) -> Result<(), ComposeError> {
         Self::validate_service_dir_name(generation)?;
+        self.discard_file_generation_or_defer(project_name, generation)
+            .await;
         let dir = self.secret_generation_dir(project_name, generation);
         match tokio::fs::remove_dir_all(&dir).await {
             Ok(()) => Ok(()),
