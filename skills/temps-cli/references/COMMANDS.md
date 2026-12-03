@@ -21125,6 +21125,7 @@ Manage revenue integrations and import historical data
 
 **Subcommands:**
 
+- `connect` - Connect a payment provider: get its webhook URL and events, then save the signing secret
 - `import` - Import historical revenue data from a CSV export
 - `recent-events` - Recent ingested events for the activity feed
 - `list-integrations` - List revenue integrations for a project
@@ -21134,7 +21135,7 @@ Manage revenue integrations and import historical data
 - `import-invoices-csv` - Import a Stripe invoices CSV export
 - `import-subscriptions-csv` - Import a Stripe subscriptions CSV export
 - `rotate-token` - Rotate the webhook path token
-- `update-secret` - Replace the stored signing secret without rotating the webhook URL
+- `update-secret` - Set or replace the signing secret without rotating the webhook URL
 - `metrics-customers` - New + churned customers per bucket
 - `metrics-mrr` - Bucketed MRR timeseries for the revenue chart
 - `metrics-summary` - Current MRR / ARR / churn / ARPU for a project, in one currency
@@ -21142,6 +21143,18 @@ Manage revenue integrations and import historical data
 - `metrics-global-mrr` - Org-wide MRR total, summed across every project in the install
 - `metrics-global-summary` - Org-wide revenue summary: MRR, paid cash (30d + all-time), refunds, active subscriptions/customers, and..
 - `list-providers` - List registered providers (what the UI needs to render the "Connect" dropdown + its wizard instructions)
+
+### `revenue connect`
+
+Connect a payment provider: get its webhook URL and events, then save the signing secret
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
+| `--provider <name>` | Provider name, e.g. stripe (default: the only one available) | - | No |
+| `--json` | Output the integration, its webhook URL and events as JSON; never asks for the secret | - | No |
 
 ### `revenue import`
 
@@ -21214,8 +21227,8 @@ Create a new revenue integration
 |------|-------------|---------|----------|
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
 | `--provider <value>` | Registered provider name, e.g. "stripe" [required] | - | No |
-| `--signing-secret-stdin` | Signing secret from the provider's dashboard [required] (read from stdin) | - | No |
-| `--signing-secret-file <path>` | Signing secret from the provider's dashboard [required] (read from a file) | - | No |
+| `--signing-secret-stdin` | Signing secret from the provider's dashboard; leave it out to get the webhook URL first and set it with update-secret (read from stdin) | - | No |
+| `--signing-secret-file <path>` | Signing secret from the provider's dashboard; leave it out to get the webhook URL first and set it with update-secret (read from a file) | - | No |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -21295,7 +21308,7 @@ Rotate the webhook path token
 
 ### `revenue update-secret`
 
-Replace the stored signing secret without rotating the webhook URL
+Set or replace the signing secret without rotating the webhook URL
 
 **Usage:** `revenue update-secret <integration-id> [options]`
 

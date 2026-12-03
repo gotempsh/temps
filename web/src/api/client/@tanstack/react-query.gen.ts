@@ -26703,6 +26703,11 @@ export const revenueListIntegrationsOptions = (options: Options<RevenueListInteg
 /**
  * Create a new revenue integration. Response contains the generated
  * webhook path that the user must paste into their provider's dashboard.
+ *
+ * Providers issue the signing secret only once an endpoint with that URL
+ * exists, so `signing_secret` may be left out and set afterwards with
+ * `update-secret`. Repeating a create without a secret while the integration
+ * is still waiting for one returns it (200) instead of failing.
  */
 export const revenueCreateIntegrationMutation = (options?: Partial<Options<RevenueCreateIntegrationData>>): UseMutationOptions<RevenueCreateIntegrationResponse, DefaultError, Options<RevenueCreateIntegrationData>> => {
     const mutationOptions: UseMutationOptions<RevenueCreateIntegrationResponse, DefaultError, Options<RevenueCreateIntegrationData>> = {
@@ -26814,8 +26819,9 @@ export const revenueRotateTokenMutation = (options?: Partial<Options<RevenueRota
 };
 
 /**
- * Replace the stored signing secret without rotating the webhook URL.
- * Use this after rotating the secret in the provider's dashboard.
+ * Set the signing secret without rotating the webhook URL: the first one of
+ * an integration created without it, or a replacement after rotating it in
+ * the provider's dashboard.
  */
 export const revenueUpdateSecretMutation = (options?: Partial<Options<RevenueUpdateSecretData>>): UseMutationOptions<RevenueUpdateSecretResponse, DefaultError, Options<RevenueUpdateSecretData>> => {
     const mutationOptions: UseMutationOptions<RevenueUpdateSecretResponse, DefaultError, Options<RevenueUpdateSecretData>> = {

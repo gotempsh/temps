@@ -221,7 +221,9 @@ jobs:
           python3 .github/scripts/test-ci-disk-guard.py
 
       - name: Test musl build cache pruning
-        run: python3 .github/scripts/test-prune-cargo-build-cache.py
+        run: |
+          python3 .github/scripts/test-prune-cargo-build-cache.py
+          python3 .github/scripts/test-prune-superseded-caches.py
 
       - name: Verify pinned agent SDK and daemon build inputs
         run: python3 tools/sandbox-runtime/test_build_inputs.py
@@ -416,8 +418,16 @@ jobs:
     # bump) on top of that, and pull requests never save the cache, so every
     # push pays it again. One such run needed 93.5 minutes and was cancelled
     # by the old 100 minute ceiling in the same second cargo finished, before
-    # the artifact upload. 130 leaves room for that case.
-    timeout-minutes: 130
+    # the artifact upload.
+    #
+    # With no cache at all, a build reached only temps-cli, the last crate,
+    # after 116 minutes: four of the five such builds on `main` in November
+    # and December 2026 ran into a 130 minute ceiling. GitHub cancels a job at
+    # its ceiling, so it never saved the cache and the next run started from
+    # nothing too. The build step therefore has its own, lower ceiling
+    # (`timeout-minutes` below): reaching it fails the job instead, and leaves
+    # time to save what was compiled. This one covers setup and both saves.
+    timeout-minutes: 250
     steps:
       - name: Checkout code
         uses: actions/checkout@v7.0.1
@@ -534,7 +544,10 @@ jobs:
         with:
           path: ci-build-cache
           key: temps-musl-fast-${{ hashFiles('Cargo.lock', 'Dockerfile') }}
+          # First what a failed build of this same lockfile left behind: it was
+          # built on top of the newest complete entry, if there was one.
           restore-keys: |
+            temps-musl-partial-${{ hashFiles('Cargo.lock', 'Dockerfile') }}-
             temps-musl-fast-
 
       # Build the CAPTCHA from source before embedding it in the application.
@@ -557,9 +570,11 @@ jobs:
       # the prune step below keys on.
       - name: Build temps binary in toolchain container
         if: steps.binary-source.outputs.reused-from == ''
+        id: musl-build
+        timeout-minutes: 200
         run: |
           mkdir -p ci-build-cache/target ci-build-cache/cargo-registry ci-prebuilt
-          docker run --rm \
+          docker run --rm --name temps-musl-build \
             --volume "$PWD":/build --workdir /build \
             --volume "$PWD/ci-build-cache/target":/build/target \
             --volume "$PWD/ci-build-cache/cargo-registry":/usr/local/cargo/registry \
@@ -630,6 +645,29 @@ jobs:
         with:
           path: ci-build-cache
           key: temps-musl-fast-${{ hashFiles('Cargo.lock', 'Dockerfile') }}
+
+      # A build that fails or runs out of time must not leave the next run to
+      # start from nothing. Cargo recompiles whatever was interrupted, so the
+      # directory is usable as it is, but the container outlives the step that
+      # timed out and still writes to it, and its files belong to root. Skipped
+      # when the job is cancelled: GitHub allows too little time to save then.
+      - name: Stop the unfinished build
+        id: musl-partial
+        if: steps.binary-source.outputs.reused-from == '' && failure() && steps.musl-build.outcome == 'failure' && github.ref == 'refs/heads/main' && steps.musl-cache.outputs.cache-hit != 'true'
+        run: |
+          docker rm --force temps-musl-build >/dev/null 2>&1 || true
+          sudo chown -R "$(id -u):$(id -g)" ci-build-cache
+          echo "::warning::The musl build did not finish; saving what it compiled for the next run."
+
+      # A key of its own per run: an entry is never replaced, and the complete
+      # key has to stay free for the build that finishes.
+      # prune-superseded-caches.py deletes it once there is something newer.
+      - name: Save the unfinished build for the next run
+        if: steps.binary-source.outputs.reused-from == '' && failure() && steps.musl-partial.outcome == 'success'
+        uses: actions/cache/save@v6
+        with:
+          path: ci-build-cache
+          key: temps-musl-partial-${{ hashFiles('Cargo.lock', 'Dockerfile') }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Upload temps binary
         uses: actions/upload-artifact@v7

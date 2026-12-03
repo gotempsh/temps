@@ -310,11 +310,25 @@ pub enum ProviderError {
     #[error("Signature verification failed")]
     InvalidSignature,
 
+    /// The caller passed an empty (or whitespace-only) signing secret. An
+    /// empty HMAC key proves nothing, so a provider must refuse it instead
+    /// of verifying.
+    #[error("Refusing to verify a webhook signature with an empty signing secret")]
+    EmptySigningSecret,
+
     #[error("Webhook timestamp outside the allowed tolerance")]
     ReplayExpired,
 
     #[error("Malformed webhook payload: {reason}")]
     MalformedPayload { reason: String },
+}
+
+/// Refuse a signing secret that would authenticate anybody.
+pub(crate) fn require_signing_secret(signing_secret: &str) -> Result<(), ProviderError> {
+    if signing_secret.trim().is_empty() {
+        return Err(ProviderError::EmptySigningSecret);
+    }
+    Ok(())
 }
 
 /// Each concrete provider implements this.
@@ -332,6 +346,10 @@ pub trait RevenueProvider: Send + Sync {
     /// Verifies the signature and parses the raw body into zero or more
     /// normalized events. Unknown event types are filtered out (returned
     /// as an empty list, not an error).
+    ///
+    /// Implementations must return [`ProviderError::EmptySigningSecret`] for
+    /// an empty or whitespace-only `signing_secret` (see
+    /// [`require_signing_secret`]) before computing anything with it.
     fn verify_and_parse(
         &self,
         headers: &HeaderMap,
