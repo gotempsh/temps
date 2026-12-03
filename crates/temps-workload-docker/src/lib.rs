@@ -159,6 +159,32 @@ fn deployment_host_gateway(spec: &InstanceSpec, attach: &Attachments) -> Option<
     }
 }
 
+/// Whether the daemon can resolve `host-gateway` in a host entry.
+///
+/// Docker takes that address from its default `bridge` network. With the
+/// network disabled (`"bridge": "none"`) and no `host-gateway-ip` set, a
+/// container or BuildKit build carrying the entry fails with "unable to
+/// derive the IP value for host-gateway", so callers leave the entry out.
+/// Only a definite "no such network" says so; any other failure to ask keeps
+/// the entry. Docker does not report `host-gateway-ip`, so a daemon that sets
+/// it and disables the network is treated as unable to resolve the name.
+pub async fn host_gateway_resolves(docker: &Docker) -> bool {
+    match docker
+        .inspect_network(
+            "bridge",
+            None::<bollard::query_parameters::InspectNetworkOptions>,
+        )
+        .await
+    {
+        Ok(_) => true,
+        Err(e) if is_not_found(&e) => false,
+        Err(e) => {
+            tracing::debug!(error = %e, "could not inspect Docker's default bridge network; keeping the host-gateway entry");
+            true
+        }
+    }
+}
+
 /// The container-create request for `spec`.
 ///
 /// `binds` are the caller's host-local binds (the secrets directory, the
@@ -427,6 +453,37 @@ impl DockerDriver {
             .await
     }
 
+    /// Removes the host-gateway entry on a daemon that cannot resolve it:
+    /// the container would be created and then refuse to start.
+    async fn drop_unresolvable_host_gateway(
+        &self,
+        spec: &InstanceSpec,
+        body: &mut ContainerCreateBody,
+    ) {
+        let Some(host) = body.host_config.as_mut() else {
+            return;
+        };
+        let Some(hosts) = host.extra_hosts.as_mut() else {
+            return;
+        };
+        if !hosts.iter().any(|entry| entry == DEPLOYMENT_HOST_GATEWAY)
+            || host_gateway_resolves(&self.docker).await
+        {
+            return;
+        }
+        hosts.retain(|entry| entry != DEPLOYMENT_HOST_GATEWAY);
+        if hosts.is_empty() {
+            host.extra_hosts = None;
+        }
+        tracing::warn!(
+            instance = %spec.name,
+            "Docker's default bridge network is disabled on this host, so host.docker.internal \
+             is not mapped in the container: an app that calls the Temps API on that name will \
+             not reach it. Set an external URL the containers can reach, or enable Docker's \
+             default bridge network"
+        );
+    }
+
     async fn create_from_body(
         &self,
         spec: &InstanceSpec,
@@ -452,6 +509,7 @@ impl DockerDriver {
                 host.cgroup_parent = Some(temps_workload::labels::workload_slice(subject));
             }
         }
+        self.drop_unresolvable_host_gateway(spec, &mut body).await;
         let mut options = CreateContainerOptionsBuilder::new().name(&spec.name);
         if let Some(platform) = &spec.platform {
             options = options.platform(platform);
@@ -1002,6 +1060,84 @@ mod tests {
         shared.network.primary = Some("container:sidecar".into());
         let body = container_create_body(&spec(), &shared, vec![]);
         assert_eq!(body.host_config.expect("host config").extra_hosts, None);
+    }
+
+    /// Creates `spec` against a daemon answering the default bridge network
+    /// inspect as given, and returns the request's `ExtraHosts` and how often
+    /// the network was inspected.
+    async fn extra_hosts_created(
+        spec: &InstanceSpec,
+        bridge: Option<(u16, serde_json::Value)>,
+    ) -> (serde_json::Value, usize) {
+        use temps_docker_capture::{FakeDocker, Method};
+
+        let fake = FakeDocker::start().await.unwrap();
+        fake.allow_create(&spec.name);
+        if let Some((status, body)) = bridge {
+            fake.respond(Method::GET, "/networks/bridge", status, body);
+        }
+        DockerDriver::new(fake.docker())
+            .create(spec, &attach())
+            .await
+            .unwrap();
+        let creates = fake.creates();
+        assert_eq!(creates.len(), 1);
+        let inspects = fake
+            .calls()
+            .iter()
+            .filter(|call| call.path == "/networks/bridge")
+            .count();
+        (
+            creates[0].body["HostConfig"]["ExtraHosts"].clone(),
+            inspects,
+        )
+    }
+
+    /// With `"bridge": "none"` Docker refuses to start a container carrying
+    /// the entry, so every deployment would fail.
+    #[tokio::test]
+    async fn the_host_gateway_is_left_out_when_the_default_bridge_is_disabled() {
+        let absent = Some((
+            404,
+            serde_json::json!({ "message": "network bridge not found" }),
+        ));
+        for security in [SecurityProfile::Trusted, SecurityProfile::HostPrivileged] {
+            let mut deployment = spec();
+            deployment.security = security;
+            let (hosts, inspects) = extra_hosts_created(&deployment, absent.clone()).await;
+            assert_eq!(hosts, serde_json::Value::Null, "{security:?}");
+            assert_eq!(inspects, 1, "{security:?}");
+        }
+    }
+
+    /// Only a definite "no such network" drops the entry.
+    #[tokio::test]
+    async fn the_host_gateway_is_kept_when_the_default_bridge_is_there_or_unknown() {
+        for bridge in [
+            None,
+            Some((500, serde_json::json!({ "message": "daemon is busy" }))),
+            Some((403, serde_json::json!({ "message": "not allowed" }))),
+            Some((200, serde_json::json!([]))),
+        ] {
+            let (hosts, _) = extra_hosts_created(&spec(), bridge.clone()).await;
+            assert_eq!(
+                hosts,
+                serde_json::json!([DEPLOYMENT_HOST_GATEWAY]),
+                "{bridge:?}"
+            );
+        }
+    }
+
+    /// Nothing to resolve means nothing to ask the daemon.
+    #[tokio::test]
+    async fn a_container_without_the_host_gateway_never_inspects_the_bridge() {
+        for security in [SecurityProfile::Untrusted, SecurityProfile::Data] {
+            let mut other = spec();
+            other.security = security;
+            let (hosts, inspects) = extra_hosts_created(&other, None).await;
+            assert_eq!(hosts, serde_json::Value::Null, "{security:?}");
+            assert_eq!(inspects, 0, "{security:?}");
+        }
     }
 
     #[test]

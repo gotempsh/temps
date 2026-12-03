@@ -28,7 +28,7 @@ use std::sync::Arc;
 use std::time::Instant;
 use tempfile::TempDir;
 use tokio::io::AsyncWriteExt;
-use tracing::{debug, error, info};
+use tracing::{debug, error, info, warn};
 
 /// Write the build context under `root` into `archive` the way the Docker
 /// CLI sends it: paths the Dockerfile's ignore rules exclude are left out,
@@ -602,7 +602,7 @@ impl ImageBuilder for DockerRuntime {
             buildargs: Some(build_args),
             cachefrom: Some(request.cache_from.clone()),
             labels: Some(labels),
-            extrahosts: Some(BUILD_EXTRA_HOSTS.to_string()),
+            extrahosts: build_extra_hosts(&self.docker, &request.image_name).await,
             networkmode: if self.use_buildkit {
                 // BuildKit only supports "default", "host", or "none"
                 Some("host".to_string())
@@ -844,7 +844,7 @@ impl ImageBuilder for DockerRuntime {
             buildargs: Some(build_args),
             cachefrom: Some(request.cache_from.clone()),
             labels: Some(labels),
-            extrahosts: Some(BUILD_EXTRA_HOSTS.to_string()),
+            extrahosts: build_extra_hosts(&self.docker, &request.image_name).await,
             networkmode: if self.use_buildkit {
                 // BuildKit only supports "default", "host", or "none"
                 Some("default".to_string())
@@ -1435,3 +1435,18 @@ mod tests;
 /// resolves that name on its own only on Docker Desktop, so it is mapped to
 /// the host gateway here, as it is for deployed containers.
 const BUILD_EXTRA_HOSTS: &str = "host.docker.internal:host-gateway";
+
+/// The build's extra hosts, or none on a daemon that cannot resolve the host
+/// gateway: BuildKit fails the whole build there.
+async fn build_extra_hosts(docker: &Docker, image_name: &str) -> Option<String> {
+    if temps_workload_docker::host_gateway_resolves(docker).await {
+        return Some(BUILD_EXTRA_HOSTS.to_string());
+    }
+    warn!(
+        image = %image_name,
+        "Docker's default bridge network is disabled on this host, so host.docker.internal is \
+         not mapped in the build: a build step that calls the Temps API on that name will not \
+         reach it. Set an external URL builds can reach, or enable Docker's default bridge network"
+    );
+    None
+}
