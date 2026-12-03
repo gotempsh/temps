@@ -12,6 +12,33 @@ use std::path::Path;
 pub use super::git_provider::PullRequest;
 pub use super::git_provider::{ScopedTokenGrant, ScopedTokenOp};
 
+/// Typed clone URL validation causes shared by deployment and write errors.
+#[derive(Debug, thiserror::Error)]
+pub enum CloneUrlValidationError {
+    #[error(
+        "it is not an absolute https:// URL; local paths and SCP-style addresses are never cloned"
+    )]
+    NotAbsolute,
+    #[error("it contains backslashes, whitespace, or control characters that Git may interpret differently")]
+    AmbiguousSyntax,
+    #[error("it is not a valid URL: {0}")]
+    Parse(#[from] url::ParseError),
+    #[error("it embeds credentials; Git credentials belong to the connection")]
+    EmbeddedCredentials,
+    #[error(
+        "it uses http://, which is only accepted for the provider's own configured http:// address"
+    )]
+    HttpOutsideProvider,
+    #[error("its scheme '{scheme}' is not allowed; only https:// is cloned")]
+    UnsupportedScheme { scheme: String },
+    #[error("it has no host")]
+    MissingHost,
+    #[error("its address is not allowed: {0}")]
+    AddressPolicy(#[from] temps_core::url_validation::UrlValidationError),
+    #[error("clone URL DNS validation timed out after 10 seconds")]
+    DnsTimeout(#[source] tokio::time::error::Elapsed),
+}
+
 /// Error type for GitProviderManager operations
 #[derive(Debug, thiserror::Error)]
 pub enum GitProviderManagerError {
@@ -29,6 +56,16 @@ pub enum GitProviderManagerError {
     CloneError(String),
     #[error("Directory not empty: {0}")]
     DirectoryNotEmpty(String),
+    /// The provider returned a clone URL Temps refuses to clone: a local path,
+    /// a non-HTTPS transport, embedded credentials or an internal address.
+    #[error("Refusing to clone repository '{repository}' for git connection {connection_id}: the provider returned clone URL '{url}', and {source}")]
+    UnsafeCloneUrl {
+        connection_id: i32,
+        repository: String,
+        url: String,
+        #[source]
+        source: CloneUrlValidationError,
+    },
     #[error(
         "Provider does not support scoped per-op tokens for connection {connection_id}: {reason}"
     )]

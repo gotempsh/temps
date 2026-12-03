@@ -26,6 +26,7 @@ use tokio::sync::RwLock;
 use tracing::{debug, error, info, warn};
 
 mod branch_lookup;
+mod clone_url_guard;
 mod connections;
 mod credentials;
 mod error;
