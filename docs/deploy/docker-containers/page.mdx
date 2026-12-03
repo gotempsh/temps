@@ -416,6 +416,8 @@ Open **Monitoring → Uptime** to see the effective probe kind, source, timing, 
 
 Availability is `healthy / (healthy + unhealthy)` time. Coverage is `observed / eligible` time. Missing observations stay **unknown**, reducing coverage without becoming either success or outage. An environment with no observed time shows a dash for availability. Intentionally paused or sleeping time is excluded. Pause and resume controls are on the runtime health panel.
 
+An HTTP probe is healthy on any answer below 500, including redirects and `4xx`. A `5xx`, a refused connection or a timeout is unhealthy. Setting `health.status` in `.temps.yaml` to a `2xx` code other than 200 makes the probe require exactly that code. Any other value, including the default 200, counts as no choice. To check for exactly 200, use an uptime monitor. A worker agent that has not been updated yet still requires 200.
+
 A process probe confirms lifecycle stability, not useful application progress. Runtime exec is explicitly unavailable, with a link to choose process, HTTP or TCP. Exec argv and application output are not exposed in uptime details.
 
 The control plane coordinates policy and history; each worker runs its own bounded scheduler. A combined single-host installation embeds that scheduler in `temps serve`. A Docker-free control plane needs no local workloads or Docker socket. Separate worker agents require mTLS and current runtime-health support; legacy agents report unavailable rather than using plaintext or generic exec. A disconnected worker may finish its existing read-only execution lease for at most 120 seconds. Lease expiry never stops or restarts the application.
