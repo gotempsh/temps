@@ -1,0 +1,35 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+import type { ExecuteImportResponse, StepResult } from '@/api/client/types.gen'
+
+export type ImportOutcome = 'running' | 'not-started' | 'failed'
+
+/**
+ * What an executed import ended as. Only `completed` means the application
+ * was started and answered; anything this build does not know counts as
+ * failed, so it is never shown as a success.
+ */
+export function importOutcome(
+  status: ExecuteImportResponse['status']
+): ImportOutcome {
+  if (status === 'completed') return 'running'
+  if (status === 'imported-not-started') return 'not-started'
+  return 'failed'
+}
+
+export const OUTCOME_TITLES: Record<ImportOutcome, string> = {
+  running: 'Import completed',
+  'not-started': 'Imported, not started',
+  failed: 'Import failed',
+}
+
+/**
+ * Steps worth reading once the import ended: what failed, and how to start an
+ * application that was not started.
+ */
+export function stepsToRead(steps: StepResult[]): StepResult[] {
+  return steps.filter(
+    (step) => !step.success || step.step_id === 'start-application'
+  )
+}

@@ -16804,6 +16804,26 @@ export type EvictionUnconfirmedContainer = {
     sandbox_id: string;
 };
 
+/**
+ * A domain found next to the imported workload that is **not** planned for
+ * its project, because it serves a different workload or because what it
+ * serves could not be determined.
+ */
+export type ExcludedDomain = {
+    /**
+     * The workload it routes to on the source platform, when known
+     */
+    belongs_to?: string | null;
+    /**
+     * Full domain name
+     */
+    domain: string;
+    /**
+     * Why it is not planned for this project
+     */
+    reason: string;
+};
+
 export type ExecBody = {
     cmd: Array<string>;
     cwd?: string | null;
@@ -16850,6 +16870,13 @@ export type ExecuteImportRequest = {
      * Session ID from plan creation
      */
     session_id: string;
+    /**
+     * Whether to start the application once it is imported. Defaults to
+     * `true`. With `false` the project, environment, variables, services,
+     * data copy and domains are created but no container starts, and
+     * automatic deploys are off until someone turns them on.
+     */
+    start?: boolean | null;
 };
 
 /**
@@ -20743,7 +20770,7 @@ export type ImportEmailDomainRequest = {
 /**
  * Import execution status
  */
-export type ImportExecutionStatus = 'pending' | 'inprogress' | 'completed' | 'failed';
+export type ImportExecutionStatus = 'pending' | 'inprogress' | 'completed' | 'imported-not-started' | 'failed';
 
 /**
  * Request to import a Docker container as a managed service
@@ -20850,7 +20877,11 @@ export type ImportOutcomeResponse = {
  */
 export type ImportPlan = {
     /**
-     * Additional deployments (workers, cron jobs, etc.)
+     * Configuration of the sibling workloads found next to the imported one.
+     *
+     * Informational only: executing the plan creates `deployment` and nothing
+     * from this list. [`Self::not_imported`] names each sibling and says how
+     * to move it. Kept for clients that already read it.
      */
     additional_deployments?: Array<DeploymentConfiguration>;
     cost_analysis?: CostAnalysis | null;
@@ -20867,9 +20898,17 @@ export type ImportPlan = {
      */
     environment: EnvironmentConfiguration;
     /**
+     * Domains found on the source that are not planned for this project
+     */
+    excluded_domains?: Array<ExcludedDomain>;
+    /**
      * Plan metadata
      */
     metadata: PlanMetadata;
+    /**
+     * Sibling workloads that are not imported, by name
+     */
+    not_imported?: Array<NotImportedWorkload>;
     /**
      * Project configuration
      */
@@ -20888,6 +20927,11 @@ export type ImportPlan = {
      * Source workload / project ID in the source system
      */
     source_id: string;
+    /**
+     * What starting the application means, shown before execution. Executing
+     * without starting it (`start: false`) avoids it.
+     */
+    start_notice?: string | null;
     /**
      * Ordered list of migration steps that will be executed.
      *
@@ -25857,6 +25901,30 @@ export type NodeStateStatusResponse = {
      * holds back, in milliseconds (an old open transaction holds it).
      */
     watermark_lag_ms: number;
+};
+
+/**
+ * A workload next to the imported one on the source platform that executing
+ * the plan does **not** create.
+ */
+export type NotImportedWorkload = {
+    /**
+     * What to do to move it
+     */
+    how_to_move: string;
+    /**
+     * Name on the source platform
+     */
+    name: string;
+    /**
+     * Why it is not imported
+     */
+    reason: string;
+    /**
+     * Workload ID to pick in a second import, when the source lists this
+     * workload on its own
+     */
+    workload_id?: string | null;
 };
 
 /**

@@ -5,6 +5,7 @@
  * Import plan display — renders a `CreatePlanResponse` (real ImportPlan +
  * ValidationReport from the temps-import backend) in a readable, colorful
  * format: summary, risk, warnings, services with data implications, domains,
+ * what the import leaves out (sibling workloads, their domains),
  * environment variables (secrets already masked server-side), manual
  * actions, unsupported features, and cost analysis when present.
  */
@@ -22,6 +23,8 @@ import type {
   ManualAction,
   UnsupportedFeature,
   CostAnalysis,
+  NotImportedWorkload,
+  ExcludedDomain,
 } from '../../api/types.gen.js'
 
 export function riskBadge(risk: RiskLevel): string {
@@ -92,6 +95,14 @@ export function displayImportPlan(plan: ImportPlan, validation: ValidationReport
     displayDomains(plan.domains)
   }
 
+  if (plan.not_imported && plan.not_imported.length > 0) {
+    displayNotImported(plan.not_imported)
+  }
+
+  if (plan.excluded_domains && plan.excluded_domains.length > 0) {
+    displayExcludedDomains(plan.excluded_domains)
+  }
+
   displayEnvVars(plan.deployment.env_vars)
 
   if (plan.cost_analysis) {
@@ -157,6 +168,29 @@ function displayDomains(domains: DomainPlan[]): void {
     { header: 'Detail', accessor: (d) => d.replacement ?? d.action_description, color: (v) => colors.muted(v) },
   ]
   printTable(domains, columns, { style: 'minimal' })
+}
+
+function displayNotImported(workloads: NotImportedWorkload[]): void {
+  newline()
+  header(`${icons.cross} Not Imported (${workloads.length})`)
+  console.log(`  ${colors.muted(`${workloads[0]?.reason}.`)}`)
+  for (const workload of workloads) {
+    console.log(
+      `  ${chalk.yellow('NOT IMPORTED')} ${colors.bold(workload.name)}${
+        workload.workload_id ? ` ${colors.muted(`(${workload.workload_id})`)}` : ''
+      }`,
+    )
+    console.log(`    ${colors.muted(icons.arrow)} ${colors.muted(workload.how_to_move)}`)
+  }
+}
+
+function displayExcludedDomains(domains: ExcludedDomain[]): void {
+  newline()
+  header(`${icons.globe} Domains Left Out (${domains.length})`)
+  for (const domain of domains) {
+    console.log(`  ${colors.bold(domain.domain)}`)
+    console.log(`    ${colors.muted(`${domain.reason}.`)}`)
+  }
 }
 
 function displayEnvVars(envVars: EnvironmentVariable[]): void {

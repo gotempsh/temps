@@ -16,6 +16,9 @@ import type {
   CreatePlanResponse,
   RepositoryResponse,
 } from '@/api/client/types.gen'
+import { LeftOut, StartChoice } from '@/components/imports/ImportPlanScope'
+import { ImportResult } from '@/components/imports/ImportResult'
+import { importOutcome } from '@/components/imports/import-outcome'
 import { SourceLogo } from '@/components/imports/SourceLogo'
 import { BranchSelector } from '@/components/deployments/BranchSelector'
 import { RepositorySelector } from '@/components/repository/RepositorySelector'
@@ -125,7 +128,7 @@ const SOURCE_CREDENTIALS: Record<
   kamal: {
     fields: ['deploy_yml'],
     tokenHelp:
-      'Paste your config/deploy.yml. Kamal has no server to connect to — the file is the source of truth. Secrets listed under env.secret import as empty placeholders (their values live in .kamal/secrets), and ERB templating must be resolved first with "kamal config".',
+      'Paste your config/deploy.yml. Kamal has no server to connect to — the file is the source of truth. Secrets listed under env.secret are not created (their values live in .kamal/secrets), and ERB templating must be resolved first with "kamal config".',
   },
   kubernetes: {
     fields: ['kubeconfig'],
@@ -166,8 +169,8 @@ const STEP_CONFIG = {
     icon: FileCode,
   },
   execute: {
-    title: 'Executing import',
-    description: 'Creating your service',
+    title: 'Import result',
+    description: 'How the import ended',
     icon: Package,
   },
 }
@@ -203,6 +206,9 @@ export function ImportWizard({
   const [projectName, setProjectName] = useState<string>('')
   const [importPlan, setImportPlan] = useState<CreatePlanResponse | null>(null)
   const [sessionId, setSessionId] = useState<string | null>(null)
+  // Whether executing the import starts the application. Kept when a plan is
+  // rebuilt: having asked not to start it must not be undone by going back.
+  const [startApplication, setStartApplication] = useState(true)
 
   // Workload filtering state
   const [workloadSearchTerm, setWorkloadSearchTerm] = useState('')
@@ -412,6 +418,21 @@ export function ImportWizard({
     },
   })
 
+  const openProject = async (projectId: number) => {
+    try {
+      // Fetch the project to get the slug
+      const { data: project } = await getProject({ path: { id: projectId } })
+      navigate(project ? `/projects/${project.slug}` : '/projects')
+    } catch {
+      toast.error('Failed to fetch service details', {
+        description: 'Redirecting to projects list...',
+      })
+      setTimeout(() => {
+        navigate('/projects')
+      }, 1500)
+    }
+  }
+
   // Execute import mutation - synchronous execution
   const executeImportMut = useMutation({
     ...executeImportMutation(),
@@ -419,32 +440,20 @@ export function ImportWizard({
       errorTitle: 'Failed to execute import',
     },
     onSuccess: async (data) => {
-      // Import is synchronous, so we get the result immediately
-      if (data.project_id) {
-        toast.success('Import completed successfully!', {
-          description: 'Navigating to your new service...',
+      // Import is synchronous, so this is the final result. Only a running
+      // application is a finished migration: the others stay on the result,
+      // which says what to do next.
+      setCurrentStep('execute')
+      const outcome = importOutcome(data.status)
+      if (outcome === 'running' && data.project_id) {
+        toast.success('Import completed', {
+          description: 'Opening your new service...',
         })
-
-        try {
-          // Fetch the project to get the slug
-          const { data: project } = await getProject({
-            path: { id: data.project_id },
-          })
-
-          if (project) {
-            navigate(`/projects/${project.slug}`)
-          } else {
-            navigate('/projects')
-          }
-        } catch {
-          toast.error('Failed to fetch service details', {
-            description: 'Redirecting to projects list...',
-          })
-          // Fallback: navigate to projects list if we can't get the project
-          setTimeout(() => {
-            navigate('/projects')
-          }, 1500)
-        }
+        await openProject(data.project_id)
+      } else if (outcome === 'not-started') {
+        toast.success('Imported, not started')
+      } else {
+        toast.error('Import failed')
       }
     },
     onError: (error: any) => {
@@ -563,6 +572,7 @@ export function ImportWizard({
         main_branch: selectedBranch,
         project_name: projectName,
         dry_run: false,
+        start: startApplication,
       },
     })
   }
@@ -1181,9 +1191,18 @@ export function ImportWizard({
                   </Alert>
                 )}
 
+                <StartChoice
+                  notice={importPlan.plan.start_notice}
+                  start={startApplication}
+                  onStartChange={setStartApplication}
+                />
+
                 <Card>
                   <CardHeader>
                     <CardTitle>Service configuration</CardTitle>
+                    <CardDescription>
+                      {importPlan.plan.summary.headline}
+                    </CardDescription>
                   </CardHeader>
                   <CardContent className="space-y-3">
                     <div className="grid grid-cols-2 gap-2 text-sm">
@@ -1243,6 +1262,8 @@ export function ImportWizard({
                     </div>
                   </CardContent>
                 </Card>
+
+                <LeftOut plan={importPlan.plan} />
 
                 {importPlan.plan.deployment.env_vars &&
                   Object.keys(importPlan.plan.deployment.env_vars).length >
@@ -1314,85 +1335,12 @@ export function ImportWizard({
         )
 
       case 'execute':
-        return (
-          <div className="space-y-4">
-            <div className="flex flex-col items-center justify-center py-12">
-              {executeImportMut.isPending ? (
-                <>
-                  <Loader2 className="h-12 w-12 animate-spin text-primary mb-4" />
-                  <p className="text-lg font-medium">Executing Import...</p>
-                  <p className="text-sm text-muted-foreground">
-                    Please wait while we create your service...
-                  </p>
-                </>
-              ) : executeImportMut.isSuccess ? (
-                <>
-                  <CheckCircle2 className="h-12 w-12 text-green-500 mb-4" />
-                  <p className="text-lg font-medium">Import Completed!</p>
-                  <p className="text-sm text-muted-foreground">
-                    Redirecting to your service...
-                  </p>
-                </>
-              ) : executeImportMut.isError ? (
-                <>
-                  <AlertCircle className="h-12 w-12 text-destructive mb-4" />
-                  <p className="text-lg font-medium">Import Failed</p>
-                  <p className="text-sm text-muted-foreground">
-                    {(executeImportMut.error as any)?.detail ||
-                      'An error occurred'}
-                  </p>
-                </>
-              ) : null}
-            </div>
-
-            {executeImportMut.data && (
-              <Card>
-                <CardHeader>
-                  <CardTitle>Import results</CardTitle>
-                </CardHeader>
-                <CardContent className="space-y-2">
-                  <div className="grid grid-cols-2 gap-2 text-sm">
-                    <div className="text-muted-foreground">Status:</div>
-                    <div>
-                      <Badge variant="default">Completed</Badge>
-                    </div>
-
-                    {executeImportMut.data.project_id && (
-                      <>
-                        <div className="text-muted-foreground">Service ID:</div>
-                        <div className="font-medium">
-                          {executeImportMut.data.project_id}
-                        </div>
-                      </>
-                    )}
-
-                    {executeImportMut.data.deployment_id && (
-                      <>
-                        <div className="text-muted-foreground">
-                          Deployment ID:
-                        </div>
-                        <div className="font-medium">
-                          {executeImportMut.data.deployment_id}
-                        </div>
-                      </>
-                    )}
-
-                    {executeImportMut.data.environment_id && (
-                      <>
-                        <div className="text-muted-foreground">
-                          Environment ID:
-                        </div>
-                        <div className="font-medium">
-                          {executeImportMut.data.environment_id}
-                        </div>
-                      </>
-                    )}
-                  </div>
-                </CardContent>
-              </Card>
-            )}
-          </div>
-        )
+        return executeImportMut.data ? (
+          <ImportResult
+            result={executeImportMut.data}
+            onOpenProject={openProject}
+          />
+        ) : null
 
       default:
         return null
@@ -1480,7 +1428,12 @@ export function ImportWizard({
               {currentStep === 'discover-workloads' && 'Continue'}
               {currentStep === 'select-repository' && 'Configure Service'}
               {currentStep === 'configure-project' && 'Create Plan'}
-              {currentStep === 'review-plan' && 'Execute Import'}
+              {currentStep === 'review-plan' &&
+                (executeImportMut.isPending
+                  ? 'Importing...'
+                  : startApplication
+                    ? 'Import and start'
+                    : 'Import only')}
               <ArrowRight className="h-4 w-4 ml-2" />
             </Button>
           )}
