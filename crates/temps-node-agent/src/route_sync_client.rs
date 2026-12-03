@@ -356,9 +356,8 @@ impl RouteSyncClient {
         // exactly this ACK. If it fails again, routes must still arrive: skip
         // the long-poll and fetch the current snapshot at once (`since=0`
         // always answers immediately), then fail the round so the loop backs
-        // off and resends the ACK. A refused node is cleared by that same
-        // snapshot request, whatever error it answers: the control plane
-        // already refused this node on the ACK.
+        // off and resends the ACK. A refused ACK has already stopped this
+        // node's public traffic, whatever that request answers.
         let pending_ack = self.ack_if_pending().await.err();
         if let Some(error) = &pending_ack {
             warn!(error = %error, "route ACK not accepted; fetching routes without waiting");
@@ -389,9 +388,7 @@ impl RouteSyncClient {
             let refused = pending_ack.as_ref().is_some_and(|error| error.refused)
                 || crate::control_plane_answer::is_rejection(resp.status(), resp.headers());
             if refused {
-                self.store
-                    .apply_public_snapshot(PublicIngressSnapshot::default());
-                crate::public_ingress_manager::apply_listen(None);
+                self.stop_public_traffic();
             }
             return Err(TickError {
                 message: format!("CP returned {} for {url}", resp.status()),
@@ -523,6 +520,15 @@ impl RouteSyncClient {
         Ok(())
     }
 
+    /// Drop every public route and certificate and close the listeners: the
+    /// control plane does not accept this node. A later accepted snapshot
+    /// brings them back.
+    fn stop_public_traffic(&self) {
+        self.store
+            .apply_public_snapshot(PublicIngressSnapshot::default());
+        crate::public_ingress_manager::apply_listen(None);
+    }
+
     async fn ack_if_pending(&self) -> Result<(), TickError> {
         let applied = self.store.current_generation();
         // Generation 0 is an empty store: nothing has been applied yet.
@@ -547,9 +553,13 @@ impl RouteSyncClient {
             .await
             .map_err(|e| format!("POST {url}: {e}"))?;
         if !resp.status().is_success() {
+            let refused = crate::control_plane_answer::is_rejection(resp.status(), resp.headers());
+            if refused {
+                self.stop_public_traffic();
+            }
             return Err(TickError {
                 message: format!("CP returned {} for {url}", resp.status()),
-                refused: crate::control_plane_answer::is_rejection(resp.status(), resp.headers()),
+                refused,
             });
         }
         self.last_acked
@@ -1466,16 +1476,22 @@ mod tests {
         server.abort();
     }
 
-    /// The API refusing the ACK is the control plane refusing the node, even
-    /// when a proxy answers the snapshot request that follows with a page.
+    /// The API refusing the ACK is the control plane refusing the node,
+    /// whatever the snapshot request that follows answers: a proxy's page, an
+    /// unreadable body, or nothing.
     #[tokio::test]
-    async fn a_refused_ack_clears_routes_when_the_snapshot_answers_a_404_page() {
+    async fn a_refused_ack_clears_routes_whatever_the_snapshot_answers() {
         let _health_guard = health_test_lock().lock().await;
         let _ = rustls::crypto::ring::default_provider().install_default();
-        for (ack, refused) in [
-            (StatusCode::UNAUTHORIZED, true),
-            (StatusCode::FORBIDDEN, true),
-            (StatusCode::SERVICE_UNAVAILABLE, false),
+        let page = || Some((StatusCode::NOT_FOUND, "text/html", "<!doctype html>"));
+        let unreadable = || Some((StatusCode::OK, "application/json", "not json"));
+        for (ack, snapshot, refused) in [
+            (StatusCode::UNAUTHORIZED, page(), true),
+            (StatusCode::FORBIDDEN, page(), true),
+            (StatusCode::UNAUTHORIZED, unreadable(), true),
+            (StatusCode::UNAUTHORIZED, None, true),
+            (StatusCode::SERVICE_UNAVAILABLE, page(), false),
+            (StatusCode::SERVICE_UNAVAILABLE, unreadable(), false),
         ] {
             let listener = TcpListener::bind("127.0.0.1:0")
                 .await
@@ -1486,10 +1502,16 @@ mod tests {
                     "/api/internal/nodes/{node_id}/routes/ack",
                     axum::routing::post(move || async move { ack }),
                 )
-                .fallback(|| async {
+                .fallback(move || async move {
+                    let Some((status, content_type, body)) = snapshot else {
+                        // No answer: the client's request fails in transport.
+                        std::future::pending::<()>().await;
+                        unreachable!("the snapshot request is never answered");
+                    };
                     (
-                        StatusCode::NOT_FOUND,
-                        axum::response::Html("<!doctype html><title>404</title>"),
+                        status,
+                        [(axum::http::header::CONTENT_TYPE, content_type)],
+                        body,
                     )
                 });
             let server = tokio::spawn(async move { axum::serve(listener, app).await });
@@ -1507,18 +1529,22 @@ mod tests {
             )
             .expect("create route sync client");
 
-            let error = client.tick_once().await.expect_err("a 404 fails the round");
+            match tokio::time::timeout(Duration::from_secs(2), client.tick_once()).await {
+                Ok(result) => {
+                    result.expect_err("the round fails");
+                }
+                Err(_) => assert!(snapshot.is_none(), "only an unanswered request hangs"),
+            }
 
-            assert_eq!(error.refused, refused, "{ack}: {error}");
             assert_eq!(
                 store.lookup_public("app.example.test").is_some(),
                 !refused,
-                "{ack}: routes"
+                "{ack} {snapshot:?}: routes"
             );
             assert_eq!(
                 store.lookup_public_tls_key("app.example.test").is_some(),
                 !refused,
-                "{ack}: certificates"
+                "{ack} {snapshot:?}: certificates"
             );
             server.abort();
         }
