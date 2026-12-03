@@ -1393,7 +1393,8 @@ tears the whole thing down at the end. It does NOT accept `--url`/
     restarted safely:
     - add `temps.sh/role=dedicated` to the worker's `/root/.temps/agent.json`
       labels and `docker restart` it; wait until `GET /internal/nodes`
-      reports the label on a fresh heartbeat, then reactivate the worker.
+      reports it in `reported_labels` on a fresh heartbeat while `labels` is
+      unchanged, approve the request, then reactivate the worker.
     - an **unpinned** application with 2 replicas and anti-affinity: both
       replicas must be on the control plane's `docker ps` and none on the
       worker's (without the role, anti-affinity would put one replica on the
