@@ -661,7 +661,7 @@ export function MonitorDetail({ project }: MonitorDetailProps) {
                       className={`h-3 w-3 rounded-sm ${BUCKET_TONE_CLASS[tone]}`}
                     />
                     <span>
-                      {tone === 'unknown' ? 'No checks' : CHECK_LABEL[tone]}
+                      {tone === 'unknown' ? 'Not verified' : CHECK_LABEL[tone]}
                     </span>
                   </li>
                 ))}

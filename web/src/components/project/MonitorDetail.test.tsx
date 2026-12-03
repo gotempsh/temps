@@ -209,7 +209,7 @@ test('the timeline says what each hour found, successful checks included', async
   })
   expect(degraded.querySelector('[data-tone="operational"]')).toBeNull()
   // The legend names what a check found, as the columns split.
-  for (const label of ['Successful', 'Degraded', 'Failed', 'No checks'])
+  for (const label of ['Successful', 'Degraded', 'Failed', 'Not verified'])
     expect(screen.getAllByText(label).length).toBeGreaterThan(0)
 })
 

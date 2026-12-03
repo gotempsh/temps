@@ -24,8 +24,8 @@ use temps_core::uptime_monitor_ip_access::is_monitor_ip_block_message;
 /// keeps 90 days. An older incident cannot be judged, so it stays open.
 const HISTORY_DAYS: i64 = 85;
 
-/// The distinct failing messages read of one incident. More than this many is
-/// not an outage of one kind.
+/// The distinct failing messages read of one monitor, the latest first. An
+/// incident with more than these since it opened is not an outage of one kind.
 const MAX_MESSAGES: usize = 200;
 
 /// Messages of a check Temps could not run, as recorded when that counted as
@@ -119,22 +119,24 @@ struct Failure {
     last_at: DateTime<Utc>,
 }
 
+/// Whether `failures`, the latest [`MAX_MESSAGES`] there are, hold every one
+/// since `start`: what was left out was last seen no later than the last read.
+fn reach_back_to(failures: &[Failure], start: DateTime<Utc>) -> bool {
+    failures.len() < MAX_MESSAGES || failures.last().is_some_and(|oldest| oldest.last_at < start)
+}
+
 /// Whether what opened `opened`, and every failing check since, said nothing
-/// about the application. `failures` covers at least that time.
-fn was_never_shown_down(
-    opened: &Opened,
-    failures: &Option<Vec<Failure>>,
-    refused: Option<u16>,
-) -> bool {
+/// about the application. `failures` are the latest, the last seen first.
+fn was_never_shown_down(opened: &Opened, failures: &[Failure], refused: Option<u16>) -> bool {
     let says_nothing = |message: &Option<String>| {
         message
             .as_deref()
             .is_some_and(|message| says_nothing_of_the_application(message, refused))
     };
-    let Some(failures) = failures else {
-        return false;
-    };
-    if !opened.has_a_history() || !says_nothing(&opened.message) {
+    if !opened.has_a_history()
+        || !says_nothing(&opened.message)
+        || !reach_back_to(failures, opened.history_start())
+    {
         return false;
     }
     let mut since = failures
@@ -287,33 +289,31 @@ impl OutageDetectionService {
     }
 
     /// The messages of the failing checks since the oldest of `opened` that
-    /// can be judged, in one query however many there are. `None` when there
-    /// are more kinds of them than one outage has.
+    /// can be judged, the last seen first, in one query however many are open.
     async fn failures_since_the_oldest(
         &self,
         monitor_id: i32,
         opened: impl Iterator<Item = &Opened>,
-    ) -> Result<Option<Vec<Failure>>, OutageError> {
+    ) -> Result<Vec<Failure>, OutageError> {
         let Some(oldest) = opened
             .filter(|opened| opened.has_a_history())
             .map(Opened::history_start)
             .min()
         else {
-            return Ok(Some(Vec::new()));
+            return Ok(Vec::new());
         };
-        let failures = Failure::find_by_statement(Statement::from_sql_and_values(
+        Ok(Failure::find_by_statement(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
             format!(
                 "SELECT error_message, MAX(checked_at) AS last_at FROM status_checks \
                  WHERE monitor_id = $1 AND checked_at >= $2 \
                    AND status NOT IN ('operational', 'unknown', 'no_address') \
-                 GROUP BY error_message LIMIT {MAX_MESSAGES}"
+                 GROUP BY error_message ORDER BY last_at DESC LIMIT {MAX_MESSAGES}"
             ),
             [monitor_id.into(), oldest.into()],
         ))
         .all(self.db.as_ref())
-        .await?;
-        Ok((failures.len() < MAX_MESSAGES).then_some(failures))
+        .await?)
     }
 
     /// Resolve one incident, if it is still untouched, and say why in its
@@ -409,6 +409,24 @@ mod tests {
         ] {
             assert_eq!(refused_status(reason), expected, "{reason}");
         }
+    }
+
+    #[test]
+    fn a_full_read_reaches_back_only_past_its_last_message() {
+        let now = Utc::now();
+        let mut failures: Vec<Failure> = (0..MAX_MESSAGES as i64)
+            .map(|minutes| Failure {
+                error_message: None,
+                last_at: now - Duration::minutes(minutes),
+            })
+            .collect();
+        let oldest = now - Duration::minutes(MAX_MESSAGES as i64 - 1);
+        assert!(reach_back_to(&failures, oldest + Duration::seconds(1)));
+        assert!(!reach_back_to(&failures, oldest));
+        assert!(!reach_back_to(&failures, oldest - Duration::days(1)));
+        failures.pop();
+        assert!(reach_back_to(&failures, oldest - Duration::days(1)));
+        assert!(reach_back_to(&[], now));
     }
 
     #[test]
