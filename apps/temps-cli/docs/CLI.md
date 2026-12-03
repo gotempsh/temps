@@ -2,7 +2,7 @@
 
 > Auto-generated documentation for the Temps CLI.
 >
-> Generated on: 2026-12-01
+> Generated on: 2026-12-03
 
 ## Installation
 
@@ -3836,6 +3836,7 @@ Create a new monitor for a project
 | `-i, --interval <seconds>` | Check interval in seconds (60, 300, 600, 900, 1800) | - | No |
 | `--check-path <path>` | HTTP health-check path (must start with "/", e.g. /api/healthz). Defaults to "/" for HTTP monitors. | - | No |
 | `--environment-id <id>` | Environment ID (default: 0 for production) | - | No |
+| `--accepted-statuses <codes>` | HTTP codes counted as healthy, e.g. 200 or 2xx,3xx or 200-299,401 (default: any response below 500) | - | No |
 | `-y, --yes` | Skip confirmation prompts (for automation) | - | No |
 
 ### `monitors add-target`

@@ -18,6 +18,10 @@ pub struct Model {
     pub status: String, // operational, degraded, down
     pub response_time_ms: Option<i32>,
     pub error_message: Option<String>,
+    /// The HTTP status the application answered. `None` when it did not
+    /// answer (no connection, or Temps answered itself) and for rows written
+    /// before the column existed.
+    pub http_status: Option<i16>,
     pub created_at: DBDateTime,
 }
 

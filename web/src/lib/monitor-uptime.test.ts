@@ -78,7 +78,7 @@ describe('bucketSummary', () => {
   })
 
   test('a bucket nothing checked says so', () => {
-    expect(bucketSummary([])).toBe('No checks')
+    expect(bucketSummary([])).toBe('Not verified')
   })
 })
 
@@ -136,7 +136,7 @@ describe('unknownTimeNote', () => {
   test('flags a three-hour gap in a day', () => {
     expect(
       unknownTimeNote({ monitored_seconds: 75_600, unknown_seconds: 10_800 })
-    ).toBe('No checks for 3h (12.5% of the range)')
+    ).toBe('Not verified for 3h (12.5% of the range)')
   })
 
   test('stays quiet when the range was monitored', () => {
@@ -151,7 +151,7 @@ describe('unknownTimeNote', () => {
   test('a range nothing checked is the whole range', () => {
     expect(
       unknownTimeNote({ monitored_seconds: 0, unknown_seconds: 86_400 })
-    ).toBe('No checks for 24h (the whole range)')
+    ).toBe('Not verified for 24h (the whole range)')
   })
 })
 

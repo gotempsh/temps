@@ -342,6 +342,7 @@ async fn fixture() -> Option<Fx> {
                 environment_id,
                 check_interval_seconds: Some(60),
                 check_path: Some("/healthz".to_string()),
+                accepted_statuses: None,
             },
         )
         .await

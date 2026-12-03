@@ -130,6 +130,7 @@ use markdown::{
 use policy::{evaluate_request_policy, AccessRequest, IP_DENY_LOG_LIMITER};
 pub(crate) use policy::{legacy_ip_gate_denies, normalize_client_ip};
 use security_headers::{mark_served_by_proxy, strip_proxy_owned_response_headers};
+use temps_core::probe_auth::ResponseSource;
 use timeouts::{
     control_plane_address, resolve_customer_io_timeout, upstream_io_timeout, TimeoutTrafficKind,
 };
@@ -1015,6 +1016,54 @@ impl LoadBalancer {
             response.insert_header("Cache-Control", "private, no-store")?;
         }
         Ok(())
+    }
+
+    /// Tell a signed probe, and nobody else, what answered it. A monitor must
+    /// not take a page Temps served itself for its application.
+    fn mark_response_source(
+        &self,
+        session: &PingoraSession,
+        response: &mut ResponseHeader,
+        source: ResponseSource,
+    ) -> Result<()> {
+        if self.authenticated_probe(session) {
+            response.insert_header(
+                temps_core::probe_auth::RESPONSE_SOURCE_HEADER,
+                source.as_str(),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// What a sign-in or password page in front of `project_ctx` tells a signed
+    /// probe. Such a page answers the same whether or not the application
+    /// behind it is alive, so the monitor is told what the route already knows.
+    fn gate_source(project_ctx: &ProjectContext, gate: ResponseSource) -> ResponseSource {
+        if project_ctx.upstream_unavailable {
+            ResponseSource::NoBackend
+        } else {
+            gate
+        }
+    }
+
+    /// What the upstream of this request is: the routed application, or one
+    /// of Temps' own listeners. The listeners are fixed addresses, so this
+    /// holds however the peer was chosen.
+    fn upstream_source(&self, ctx: &ProxyContext) -> ResponseSource {
+        let Some(upstream) = ctx.upstream_host.as_deref() else {
+            return ResponseSource::Platform;
+        };
+        let console = upstream == self.upstream_resolver.console_address()
+            || self.upstream_resolver.console_ingress_address() == Some(upstream)
+            || (ctx.project.is_none() && crate::services::is_internal_dns_sync_path(&ctx.path));
+        if !console && ctx.preview_route.is_none() {
+            return ResponseSource::Application;
+        }
+        if ctx.project.is_some() || ctx.preview_route.is_some() || ctx.status_page_host {
+            ResponseSource::Platform
+        } else {
+            ResponseSource::NoRoute
+        }
     }
 
     /// Enable forwarded client IPs only for an explicitly configured local proxy.
@@ -2110,6 +2159,7 @@ impl LoadBalancer {
         response.insert_header("Content-Length", body.len().to_string())?;
         response.insert_header("Cache-Control", "no-store")?;
         response.insert_header("X-Request-ID", &ctx.request_id)?;
+        self.mark_response_source(session, &mut response, ResponseSource::Shield)?;
         if let Some(verdict) = ctx
             .shield_header
             .filter(|_| self.expose_platform_identity())
@@ -3864,6 +3914,11 @@ impl ProxyHttp for LoadBalancer {
                         let mut response = ResponseHeader::build(StatusCode::FORBIDDEN, None)?;
                         response.insert_header("Content-Type", "text/plain")?;
                         response.insert_header("X-Blocked-Reason", "IP address blocked")?;
+                        self.mark_response_source(
+                            session,
+                            &mut response,
+                            ResponseSource::AccessRules,
+                        )?;
 
                         session
                             .write_response_header(Box::new(response), true)
@@ -4062,6 +4117,7 @@ impl ProxyHttp for LoadBalancer {
         if self.expose_probe_markers(session) {
             upstream_response.insert_header("X-Temps-Proxy-Probe-Capable", "1")?;
         }
+        self.mark_response_source(session, upstream_response, self.upstream_source(ctx))?;
 
         // First upstream header = backend latency (connect + upstream time).
         if ctx.upstream_response_time_ms.is_none() {

@@ -197,6 +197,23 @@ describe('projectHealthIndicator', () => {
     expect(indicator.detail).toContain('nobody can reach this environment yet')
   })
 
+  test('a monitor that could not verify the application is neither up nor down', () => {
+    const quiet = projectHealthIndicator({
+      health: summary({ status: 'unknown', total_requests: 0 }),
+      monitor: { status: 'unknown' },
+    })
+    expect(quiet.tone).toBe('idle')
+    expect(quiet.label).toBe('Unverified')
+    expect(quiet.detail).toContain('Open Monitors')
+
+    // Real traffic is the better answer when there is some.
+    const busy = projectHealthIndicator({
+      health: summary(),
+      monitor: { status: 'unknown' },
+    })
+    expect(busy.tone).toBe('healthy')
+  })
+
   test('falls back to traffic when the project has no monitors', () => {
     expect(
       projectHealthIndicator({

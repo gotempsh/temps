@@ -145,6 +145,11 @@ impl LoadBalancer {
                         );
                         let contract = static_not_found_contract(&ctx.method);
                         let mut resp = ResponseHeader::build(contract.status, None)?;
+                        self.mark_response_source(
+                            session,
+                            &mut resp,
+                            ResponseSource::NoStaticFile,
+                        )?;
                         resp.insert_header(header::CONTENT_TYPE, contract.content_type)?;
                         resp.insert_header(
                             header::CONTENT_LENGTH,

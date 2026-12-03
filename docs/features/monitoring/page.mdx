@@ -284,6 +284,51 @@ def health():
 
 ---
 
+## Uptime monitors of your environments {{ anchor: true, id: 'environment-monitors' }}
+
+Temps checks each deployed environment's address with a `GET` and records what answered. Open your project, then **Monitoring → Uptime**, and pick a monitor. Its page shows the status, **why** it has it, and the code a healthy application returns when it is not a `2xx`.
+
+| Status | Means |
+| --- | --- |
+| **Operational** | Your application answered with a status you count as healthy. A non-2xx one is named: "Operational, returning HTTP 401". |
+| **Degraded** | Your application answered a status below 500 that you do not count as healthy ("HTTP 404, expected 200"), or Temps routes the address to nothing. |
+| **Major outage** | Your application answered a `5xx` you do not count as healthy, or nothing answered: the connection failed or timed out. |
+| **Unverified** | Temps could not check the application itself, and says why. It is not counted as up or down: uptime, alarms, incidents, the project's health and status pages ignore it. |
+
+### Healthy status codes
+
+By default **any response below 500** is healthy: a redirect to a login, a `401` on an API or a `404` on `/` still means the application is running. To be stricter, open the monitor and change **Healthy status codes**, next to its path:
+
+- **Any response below 500** (default)
+- **2xx and 3xx**
+- **Only 200**
+- **Custom**: up to 10 codes (`401`), classes (`2xx`) and ranges (`200-299`). A list may include a `5xx`; the console warns, because an outage that shows up as that code is then not reported.
+
+When a check fails because of its code, **Accept HTTP 404** on the same page adds it to the list. The setting is kept across deployments, and a change applies from the next check on; checks already recorded keep their status.
+
+```bash
+# Only 200; then 2xx, 3xx and 401; then back to the default
+temps monitors update 31 --accepted-statuses 200
+temps monitors update 31 --accepted-statuses 2xx --accepted-statuses 3xx --accepted-statuses 401
+temps monitors update 31 --set 'accepted_statuses=[]'
+```
+
+`accepted_statuses` on `POST /api/projects/{project_id}/monitors` and `PATCH /api/monitors/{monitor_id}` is the same setting; an empty list is the default.
+
+### What is checked
+
+- **Redirects are not followed.** A `301` is judged as a `301`, so **Only 200** does not accept it. The redirect Temps itself makes from HTTP to HTTPS is not your application's answer: the check repeats over HTTPS and judges that.
+- **Refusals Temps makes are not your application's.** An IP access rule, Shield, a rate limit, an edge rule or an access-rules refusal is **Unverified**, whatever its code, and the page says which. For an IP rule it offers **Allow monitor**. An address with no route, or a static site with no file at the path, is **Degraded**. A `5xx` page of Temps ("no healthy container") is a **Major outage**, even when the list accepts that code.
+- **Addresses published through a CDN or tunnel.** A check that leaves the server cannot prove who wrote a `4xx`; before accepting one, Temps asks its own proxy and reports **Unverified** if the proxy says it answered. A `4xx` from the CDN itself counts as the application's. The same question is asked about an answer that may be Temps' password page or sign-in. A `5xx` from a CDN, `520`–`530` included, stays an outage unless the list names that exact code.
+- **Password pages and sign-ins of Temps.** The page you put in front of an environment is what visitors are meant to meet, so when it answers normally the monitor is **Operational** and says that the application behind it was not checked. It is judged by the list like any answer: **Only 200** accepts the password page and reports a sign-in redirect as "HTTP 303 from Temps' sign-in, expected 200". Checks never get past the page. What Temps already knows still counts: when the environment has no running container that can be reached, or the runtime health checks of every container of the deployment say that it is stopped, refuses connections or does not answer in time, the monitor is a **Major outage**. An application that runs but is broken behind the page (it answers `500`, say) cannot be seen this way.
+- **An older proxy.** Until a proxy that runs separately is upgraded, a `4xx` it relays cannot be told from one it made, and is **Unverified**.
+
+### Incidents
+
+A failing check opens an incident and an alarm, and the next operational one resolves them, also when Temps was restarted or upgraded in between and whichever deployment was current then. You get one notification for it. An **Unverified** check opens and resolves nothing, with one exception: an incident or alarm that an earlier version opened only because Temps refused the check, or could not run it, is resolved as "Temps could not verify this application; it was not shown to be down". If any check since failed for another reason (a `5xx`, a timeout, a refused connection, DNS), it stays open until an operational check. Neither that exception nor a restart ever touches an incident you created, retitled or posted an update to.
+
+---
+
 ## Monitor URLs, ports, certificates and DNS outside Temps {{ anchor: true, id: 'target-monitors' }}
 
 An uptime monitor does not need a Temps environment. Point one at a third-party API, a site hosted elsewhere, a database port or a domain, and it records uptime, opens incidents, sends your alert notifications and can be shown on a [status page](/docs/status-pages) like any other monitor.
