@@ -64,6 +64,38 @@ test.each(['container_exited', 'out_of_memory'] as const)(
   }
 )
 
+test('shows the whole refusal of a Compose stack with files in a checkout, commands included', () => {
+  const client = new QueryClient({
+    defaultOptions: { queries: { staleTime: Infinity } },
+  })
+  client.setQueryData(['lastSuccessfulDeployment', 1, 2, 3], null)
+  const command =
+    "cp -a -- '/data/old checkout/it'\\''s' '/data/new.copy-1' && mv -- '/data/new.copy-1' '/data/new'"
+  const deployment = {
+    id: 3,
+    project_id: 1,
+    environment_id: 2,
+    status: 'failed',
+    cancelled_reason: `Compose prepare/pull failed: Compose volumes of project 'temps-1-2' must be copied first: ${'the running stack stores files there. '.repeat(20)}\n\n  docker stop app-1\n\n  ${command}`,
+    failure: {
+      code: 'compose_volumes_in_checkout',
+      stage: 'deploy',
+      title: 'Volume data must be copied first',
+      remediation: 'Run the commands in the error below.',
+      classifier_version: 10,
+    },
+  } as DeploymentResponse
+  const screen = render(
+    <QueryClientProvider client={client}>
+      <MemoryRouter>
+        <CancelledReason deployment={deployment} projectSlug="app" />
+      </MemoryRouter>
+    </QueryClientProvider>
+  )
+  expect(screen.getByText(/docker stop app-1/).textContent).toContain(command)
+  expect(screen.getByText(/Run the commands in the error below/)).toBeTruthy()
+})
+
 test("a collapse on one deployment does not hide the next deployment's startup error", () => {
   const client = new QueryClient({
     defaultOptions: { queries: { staleTime: Infinity } },

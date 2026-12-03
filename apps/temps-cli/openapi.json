@@ -25134,6 +25134,7 @@
           "build_node_unreachable",
           "static_deploy_failed",
           "entrypoint_needs_capability",
+          "compose_volumes_in_checkout",
           "unknown"
         ],
         "type": "string"
