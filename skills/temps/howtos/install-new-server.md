@@ -193,15 +193,17 @@ that an Elastic IP keeps it.
 
 ### Google Cloud
 
-Check: `gcloud auth list` and `gcloud projects list`. Ask which project, and pass it
-on every command. The CLI shows no prices: link the price page. `<user>` is a login
-name you choose, such as `temps-admin`; `<keys file>` is a new file in a temporary
-directory with one line, `<user>:` followed by the content of `<key.pub>`.
+Check: `gcloud auth list`, then `gcloud projects list --account <account>`. Ask which
+account and which project, and pass both on every command: the active account can
+differ between your shell and the user's. The CLI shows no prices: link the price
+page. `<user>` is a login name you choose, such as `temps-admin`; `<keys file>` is a
+new file in a temporary directory with one line, `<user>:` followed by the content of
+`<key.pub>`.
 
 ```sh
-gcloud compute firewall-rules create <name> --project <project> --network default --direction INGRESS --allow tcp:22,tcp:80,tcp:443 --source-ranges 0.0.0.0/0 --target-tags <name>
-gcloud compute instances create <name> --project <project> --zone <zone> --machine-type <plan> --image-family ubuntu-2404-lts-amd64 --image-project ubuntu-os-cloud --boot-disk-size 40GB --boot-disk-type pd-balanced --tags <name> --no-service-account --no-scopes --metadata-from-file ssh-keys=<keys file>
-gcloud compute instances describe <name> --project <project> --zone <zone> --format 'value(networkInterfaces[0].accessConfigs[0].natIP)'
+gcloud compute firewall-rules create <name> --account <account> --project <project> --network default --direction INGRESS --allow tcp:22,tcp:80,tcp:443 --source-ranges 0.0.0.0/0 --target-tags <name>
+gcloud compute instances create <name> --account <account> --project <project> --zone <zone> --machine-type <plan> --image-family ubuntu-2404-lts-amd64 --image-project ubuntu-os-cloud --boot-disk-size 40GB --boot-disk-type pd-balanced --tags <name> --no-service-account --no-scopes --metadata-from-file ssh-keys=<keys file>
+gcloud compute instances describe <name> --account <account> --project <project> --zone <zone> --format 'value(networkInterfaces[0].accessConfigs[0].natIP)'
 ```
 
 If it asks to enable the Compute Engine API or billing, the user does that. The
@@ -210,19 +212,19 @@ address can change when the instance is stopped: say so.
 Where the project or organization uses OS Login, the server ignores that key and
 `<user>` does not exist. Never turn OS Login off. The user decides whether to add the
 key to their OS Login profile, which lets it into every server they may log in to;
-if so, they run this in their own terminal, and need the role
-`roles/compute.osAdminLogin` for `sudo`.
+if so, they run this in their own terminal, with that account signed in there too. It
+needs the role `roles/compute.osAdminLogin` for `sudo`.
 
 **The user runs:**
 
 ```bash person-runs
-gcloud compute os-login ssh-keys add --key-file <key.pub>
+gcloud compute os-login ssh-keys add --account <account> --key-file <key.pub>
 ```
 
 Then `<user>` is the name this prints, here and in every later step:
 
 ```sh
-gcloud compute os-login describe-profile --format 'value(posixAccounts[0].username)'
+gcloud compute os-login describe-profile --account <account> --format 'value(posixAccounts[0].username)'
 ```
 
 ### Azure
@@ -309,7 +311,7 @@ fingerprint from the provider where the CLI can; it takes a minute or two to app
 | Provider | Fingerprints |
 |---|---|
 | AWS EC2 | `aws --profile <profile> --region <region> ec2 get-console-output --instance-id <instance id> --latest --query Output --output text` (`--latest` needs a Nitro plan, such as `t3`) |
-| Google Cloud | `gcloud compute instances get-serial-port-output <name> --project <project> --zone <zone>` |
+| Google Cloud | `gcloud compute instances get-serial-port-output <name> --account <account> --project <project> --zone <zone>` |
 | Azure | `az vm boot-diagnostics get-boot-log -g <name> -n <name>` |
 | Others | The user reads them in the server's console in the provider's web interface: Ubuntu prints them on its first start. |
 
