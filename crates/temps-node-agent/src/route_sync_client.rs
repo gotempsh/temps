@@ -357,7 +357,8 @@ impl RouteSyncClient {
         // the long-poll and fetch the current snapshot at once (`since=0`
         // always answers immediately), then fail the round so the loop backs
         // off and resends the ACK. A refused node is cleared by that same
-        // snapshot request.
+        // snapshot request, whatever error it answers: the control plane
+        // already refused this node on the ACK.
         let pending_ack = self.ack_if_pending().await.err();
         if let Some(error) = &pending_ack {
             warn!(error = %error, "route ACK not accepted; fetching routes without waiting");
@@ -385,7 +386,8 @@ impl RouteSyncClient {
             .map_err(|e| format!("GET {url}: {e}"))?;
 
         if !resp.status().is_success() {
-            let refused = crate::control_plane_answer::is_rejection(resp.status(), resp.headers());
+            let refused = pending_ack.as_ref().is_some_and(|error| error.refused)
+                || crate::control_plane_answer::is_rejection(resp.status(), resp.headers());
             if refused {
                 self.store
                     .apply_public_snapshot(PublicIngressSnapshot::default());
@@ -514,14 +516,14 @@ impl RouteSyncClient {
             if self.last_acked.load(std::sync::atomic::Ordering::Acquire)
                 != self.store.current_generation()
             {
-                return Err(error.into());
+                return Err(error);
             }
         }
 
         Ok(())
     }
 
-    async fn ack_if_pending(&self) -> Result<(), String> {
+    async fn ack_if_pending(&self) -> Result<(), TickError> {
         let applied = self.store.current_generation();
         // Generation 0 is an empty store: nothing has been applied yet.
         if applied == 0 || applied == self.last_acked.load(std::sync::atomic::Ordering::Acquire) {
@@ -530,7 +532,7 @@ impl RouteSyncClient {
         self.ack(applied).await
     }
 
-    async fn ack(&self, applied_generation: u64) -> Result<(), String> {
+    async fn ack(&self, applied_generation: u64) -> Result<(), TickError> {
         let url = format!(
             "{}/api/internal/nodes/{}/routes/ack",
             self.control_plane_url, self.node_id
@@ -545,7 +547,10 @@ impl RouteSyncClient {
             .await
             .map_err(|e| format!("POST {url}: {e}"))?;
         if !resp.status().is_success() {
-            return Err(format!("CP returned {} for {url}", resp.status()));
+            return Err(TickError {
+                message: format!("CP returned {} for {url}", resp.status()),
+                refused: crate::control_plane_answer::is_rejection(resp.status(), resp.headers()),
+            });
         }
         self.last_acked
             .store(applied_generation, std::sync::atomic::Ordering::Release);
@@ -1459,6 +1464,64 @@ mod tests {
         assert!(store.lookup_public("app.example.test").is_none());
         assert!(store.lookup_public_tls_key("app.example.test").is_none());
         server.abort();
+    }
+
+    /// The API refusing the ACK is the control plane refusing the node, even
+    /// when a proxy answers the snapshot request that follows with a page.
+    #[tokio::test]
+    async fn a_refused_ack_clears_routes_when_the_snapshot_answers_a_404_page() {
+        let _health_guard = health_test_lock().lock().await;
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        for (ack, refused) in [
+            (StatusCode::UNAUTHORIZED, true),
+            (StatusCode::FORBIDDEN, true),
+            (StatusCode::SERVICE_UNAVAILABLE, false),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind control plane fixture");
+            let address = listener.local_addr().expect("read fixture address");
+            let app = axum::Router::new()
+                .route(
+                    "/api/internal/nodes/{node_id}/routes/ack",
+                    axum::routing::post(move || async move { ack }),
+                )
+                .fallback(|| async {
+                    (
+                        StatusCode::NOT_FOUND,
+                        axum::response::Html("<!doctype html><title>404</title>"),
+                    )
+                });
+            let server = tokio::spawn(async move { axum::serve(listener, app).await });
+            let snapshot_dir = TempDir::new().expect("create route snapshot directory");
+            let store = Arc::new(RouteStore::new(snapshot_dir.path().join("routes.json")));
+            store.configure_public_tls(PRIVATE_KEY_B64.to_string());
+            store.apply_snapshot(7, vec![route("internal.temps.local")]);
+            store.apply_public_snapshot(valid_tls_snapshot("app.example.test"));
+            let client = RouteSyncClient::new(
+                format!("http://{address}"),
+                7,
+                "test-token".to_string(),
+                Arc::clone(&store),
+                Arc::new(Notify::new()),
+            )
+            .expect("create route sync client");
+
+            let error = client.tick_once().await.expect_err("a 404 fails the round");
+
+            assert_eq!(error.refused, refused, "{ack}: {error}");
+            assert_eq!(
+                store.lookup_public("app.example.test").is_some(),
+                !refused,
+                "{ack}: routes"
+            );
+            assert_eq!(
+                store.lookup_public_tls_key("app.example.test").is_some(),
+                !refused,
+                "{ack}: certificates"
+            );
+            server.abort();
+        }
     }
 
     /// A 404 page from whatever stands in front of the control plane is an

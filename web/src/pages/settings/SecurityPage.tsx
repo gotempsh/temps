@@ -13,6 +13,7 @@ import { parseHostnames, validateHostnames } from '@/lib/hostname-list'
 import { validateLoopbackJa4Header } from '@/lib/loopback-ja4-header'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { SettingsSection } from '@/components/ui/settings-section'
+import { Checkbox } from '@/components/ui/checkbox'
 import { Input } from '@/components/ui/input'
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
@@ -266,19 +267,20 @@ export function SecurityPage() {
           icon={Globe}
         >
           <div className="space-y-3">
-            <div className="flex items-center justify-between gap-4">
-              <Label htmlFor="block-unrouted-hosts">
-                Answer 404 on unused app hostnames
-              </Label>
-              <Switch
+            <div className="flex items-center gap-2">
+              <Checkbox
                 id="block-unrouted-hosts"
                 checked={blockUnroutedHosts}
+                disabled={isSubmitting}
                 onCheckedChange={(checked) =>
-                  setValue('block_unrouted_hosts', checked, {
+                  setValue('block_unrouted_hosts', checked === true, {
                     shouldDirty: true,
                   })
                 }
               />
+              <Label htmlFor="block-unrouted-hosts">
+                Answer 404 on unused app hostnames
+              </Label>
             </div>
             <p className="text-sm text-muted-foreground">
               When off, every unused hostname under{' '}
@@ -296,6 +298,8 @@ export function SecurityPage() {
               rows={3}
               className="font-mono text-sm"
               placeholder="temps-workers.apps.example.com"
+              // Not `disabled`, which would leave the field out of the form.
+              readOnly={isSubmitting}
               aria-invalid={
                 errors.unrouted_allowed_hosts_text ? true : undefined
               }

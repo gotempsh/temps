@@ -14,8 +14,13 @@ export function parseHostnames(text: string): string[] {
     .filter((entry) => entry.length > 0)
 }
 
+/** A hostname as the server stores it. */
+function normalizeHostname(entry: string): string {
+  return entry.trim().replace(/\.+$/, '').toLowerCase()
+}
+
 function isHostname(entry: string): boolean {
-  const host = entry.replace(/\.+$/, '')
+  const host = normalizeHostname(entry)
   return (
     host.length <= 253 &&
     host
@@ -28,16 +33,18 @@ const hostnameListSchema = z
   .string()
   .transform(parseHostnames)
   .superRefine((hosts, context) => {
+    // The server drops repeated names before it counts them.
+    const distinct = new Set(hosts.map(normalizeHostname)).size
     const invalid = hosts.find((host) => !isHostname(host))
     if (invalid !== undefined) {
       context.addIssue({
         code: 'custom',
         message: `"${invalid}" is not a hostname. Leave out the scheme, port and path, and do not use wildcards.`,
       })
-    } else if (hosts.length > MAX_HOSTS) {
+    } else if (distinct > MAX_HOSTS) {
       context.addIssue({
         code: 'custom',
-        message: `At most ${MAX_HOSTS} hostnames are allowed`,
+        message: `${distinct} hostnames are listed; at most ${MAX_HOSTS} are allowed`,
       })
     }
   })

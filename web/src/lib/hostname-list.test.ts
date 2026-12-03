@@ -39,5 +39,9 @@ test('refuses more hostnames than the server accepts', () => {
       '\n'
     )
   expect(validateHostnames(hosts(100))).toBe(true)
-  expect(validateHostnames(hosts(101))).toContain('100')
+  expect(validateHostnames(hosts(101))).toBe(
+    '101 hostnames are listed; at most 100 are allowed'
+  )
+  // A repeated name counts once, as the server stores it.
+  expect(validateHostnames(`${hosts(100)}\nH0.Example.com.`)).toBe(true)
 })

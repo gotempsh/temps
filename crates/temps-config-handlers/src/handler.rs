@@ -3902,7 +3902,6 @@ async fn update_settings(
     authorize_bulk_activation_guard_change(&auth, previous_bulk_guards, next_bulk_guards)?;
 
     let previous_expose_platform_identity = stored_settings.expose_platform_identity();
-    let previous_unrouted_hosts = stored_settings.unrouted_hosts.clone();
     let previous_trust_loopback_forwarded_ip = stored_settings.trust_loopback_forwarded_ip();
     let previous_public_ingress_url = stored_settings.public_ingress_url.clone();
 
@@ -4110,7 +4109,6 @@ async fn update_settings(
             .value("field", "unrouted_hosts.allowed_hosts")
             .build()
     })?;
-    let next_unrouted_hosts = settings.unrouted_hosts.clone();
 
     let next_expose_platform_identity = settings.expose_platform_identity();
     let next_trust_loopback_forwarded_ip = settings.trust_loopback_forwarded_ip();
@@ -4277,10 +4275,10 @@ async fn update_settings(
                     );
                 }
             }
-            if next_unrouted_hosts != previous_unrouted_hosts {
+            if saved.unrouted_hosts != saved.previous_unrouted_hosts {
                 info!(
-                    block = next_unrouted_hosts.block,
-                    allowed_hosts = ?next_unrouted_hosts.allowed_hosts,
+                    block = saved.unrouted_hosts.block,
+                    allowed_hosts = ?saved.unrouted_hosts.allowed_hosts,
                     "Unrouted application host setting changed"
                 );
                 let unrouted_hosts_audit = UnroutedHostsUpdatedAudit {
@@ -4289,8 +4287,8 @@ async fn update_settings(
                         ip_address: Some(metadata.ip_address.clone()),
                         user_agent: metadata.user_agent.clone(),
                     },
-                    previous: previous_unrouted_hosts,
-                    new: next_unrouted_hosts,
+                    previous: saved.previous_unrouted_hosts,
+                    new: saved.unrouted_hosts,
                 };
                 if let Err(e) = app_state
                     .audit_service
