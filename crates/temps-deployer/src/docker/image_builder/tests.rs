@@ -1093,7 +1093,7 @@ fn every_build_maps_the_container_host_name_to_the_host_gateway() {
     assert!(builds > 0, "the builder constructs build options");
     assert_eq!(
         source
-            .matches("extrahosts: build_extra_hosts(&self.docker, &request.image_name).await,")
+            .matches("extrahosts: build_extra_hosts(&docker, &request.image_name).await,")
             .count(),
         builds,
         "each build sets the extra host"

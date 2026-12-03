@@ -591,6 +591,7 @@ impl ImageBuilder for DockerRuntime {
         );
 
         let labels = image_labels(&request);
+        let docker = self.require_docker_for_build()?;
         let build_options = bollard::query_parameters::BuildImageOptions {
             dockerfile: request
                 .dockerfile_path
@@ -602,7 +603,7 @@ impl ImageBuilder for DockerRuntime {
             buildargs: Some(build_args),
             cachefrom: Some(request.cache_from.clone()),
             labels: Some(labels),
-            extrahosts: build_extra_hosts(&self.docker, &request.image_name).await,
+            extrahosts: build_extra_hosts(&docker, &request.image_name).await,
             networkmode: if self.use_buildkit {
                 // BuildKit only supports "default", "host", or "none"
                 Some("host".to_string())
@@ -639,7 +640,6 @@ impl ImageBuilder for DockerRuntime {
             .await
             .map_err(BuilderError::IoError)?;
 
-        let docker = self.require_docker_for_build()?;
         let build_start = self.sample_build_start();
         let mut build_stream = docker.build_image(
             build_options,
@@ -833,6 +833,7 @@ impl ImageBuilder for DockerRuntime {
 
         let labels = image_labels(&request);
 
+        let docker = self.require_docker_for_build()?;
         let build_options = bollard::query_parameters::BuildImageOptions {
             dockerfile: request
                 .dockerfile_path
@@ -844,7 +845,7 @@ impl ImageBuilder for DockerRuntime {
             buildargs: Some(build_args),
             cachefrom: Some(request.cache_from.clone()),
             labels: Some(labels),
-            extrahosts: build_extra_hosts(&self.docker, &request.image_name).await,
+            extrahosts: build_extra_hosts(&docker, &request.image_name).await,
             networkmode: if self.use_buildkit {
                 // BuildKit only supports "default", "host", or "none"
                 Some("default".to_string())
@@ -882,7 +883,6 @@ impl ImageBuilder for DockerRuntime {
             .map_err(BuilderError::IoError)?;
 
         // Execute build using Bollard
-        let docker = self.require_docker_for_build()?;
         let build_start = self.sample_build_start();
         let mut build_stream = docker.build_image(
             build_options,
