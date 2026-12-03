@@ -54,9 +54,32 @@ test('the warning opens a guide with the detected version and copyable update an
   const dialog = view.getByRole('dialog', { name: 'Update Docker Compose' })
   expect(dialog.textContent).toContain('v2.32.4')
   expect(dialog.textContent).toContain('v2.35.0 or newer')
-  expect(dialog.textContent).toContain(
-    'sudo apt-get update && sudo apt-get install docker-compose-plugin'
-  )
+  // Distribution repositories do not have the plugin: the command adds Docker's
+  // first, so it works on a host with only the distribution's Docker.
+  const command = dialog.textContent ?? ''
+  expect(
+    command.indexOf('https://download.docker.com/linux/$ID')
+  ).toBeGreaterThan(-1)
+  expect(
+    command.indexOf(
+      'apt-get install -y --no-install-recommends docker-compose-plugin'
+    )
+  ).toBeGreaterThan(command.indexOf('https://download.docker.com/linux/$ID'))
+  // The lists are refreshed before the check, and a Docker source that is
+  // already there is never added twice: two keys for one repository break apt.
+  // apt says which sources are active: files can be backups or disabled.
+  const check = command.indexOf('apt-cache madison docker-compose-plugin')
+  expect(check).toBeGreaterThan(command.indexOf('apt-get update'))
+  expect(command.indexOf('download[.]docker[.]com')).toBeGreaterThan(check)
+  expect(
+    command.indexOf('> /etc/apt/sources.list.d/docker.list')
+  ).toBeGreaterThan(command.indexOf('download[.]docker[.]com'))
+  expect(command).toContain('apt-get update --print-uris | grep -q')
+  expect(command).not.toContain('grep -r')
+  // The old package goes in the transaction that installs the plugin, so a
+  // failed download leaves it in place.
+  expect(command).not.toContain('apt-get remove')
+  expect(command).toContain('docker-compose-plugin $old')
   expect(dialog.textContent).toContain('docker compose version')
   expect(dialog.textContent).toContain('same user')
   expect(dialog.textContent).toContain('Restart Temps')
@@ -79,8 +102,15 @@ test('switching installation changes the instructions without offering host pack
 
   fireEvent.click(view.getByRole('button', { name: 'Fedora / RHEL' }))
   expect(dialog.textContent).toContain(
-    'sudo dnf install --refresh docker-compose-plugin'
+    'https://download.docker.com/linux/$os/docker-ce.repo'
   )
+  expect(dialog.textContent).toContain(
+    'dnf install -y --refresh --setopt=install_weak_deps=False docker-compose-plugin'
+  )
+  expect(dialog.textContent).toContain(
+    'dnf swap -y --refresh --setopt=install_weak_deps=False docker-compose docker-compose-plugin'
+  )
+  expect(dialog.textContent).not.toContain('dnf remove')
   expect(dialog.textContent).not.toContain('apt-get')
 
   fireEvent.click(view.getByRole('button', { name: 'Docker Desktop' }))
@@ -104,6 +134,8 @@ test('a missing CLI still offers installation help and uses the server minimum v
     problem: null,
     minimum_version: '2.40.0',
   })
+  expect(view.getByText('Docker Compose is not available')).toBeTruthy()
+  expect(view.queryByText('Docker Compose needs an upgrade')).toBeNull()
   fireEvent.click(view.getByRole('button', { name: 'Update Docker Compose' }))
   expect(view.getByRole('dialog').textContent).toContain('v2.40.0 or newer')
   expect(view.getByRole('dialog').textContent).not.toContain('Detected version')

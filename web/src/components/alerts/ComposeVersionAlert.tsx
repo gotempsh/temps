@@ -40,7 +40,11 @@ export function ComposeVersionAlert() {
     <div className="flex items-center gap-2 border-b border-orange-200 bg-orange-50/60 px-4 py-1.5 text-sm text-orange-800 dark:border-orange-900/50 dark:bg-orange-950/20 dark:text-orange-200">
       <TriangleAlert className="h-4 w-4 shrink-0 text-orange-600 dark:text-orange-400" />
       <p className="min-w-0 flex-1 truncate" title={warning}>
-        <span className="font-medium">Docker Compose needs an upgrade</span>
+        <span className="font-medium">
+          {data?.available
+            ? 'Docker Compose needs an upgrade'
+            : 'Docker Compose is not available'}
+        </span>
         <span className="hidden sm:inline"> — {warning}</span>
       </p>
       <ComposeUpgradeHelp
