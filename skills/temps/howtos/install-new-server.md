@@ -200,6 +200,14 @@ page. `<user>` is a login name you choose, such as `temps-admin`; `<keys file>` 
 new file in a temporary directory with one line, `<user>:` followed by the content of
 `<key.pub>`.
 
+The firewall rule reaches every server with the tag `<name>`. First check that none
+has it. If this prints anything, or fails, do not create the rule: choose another
+`<name>`, or show the user the error.
+
+```sh
+gcloud compute instances list --account <account> --project <project> --filter 'tags.items=<name>' --format 'value(name)'
+```
+
 ```sh
 gcloud compute firewall-rules create <name> --account <account> --project <project> --network default --direction INGRESS --allow tcp:22,tcp:80,tcp:443 --source-ranges 0.0.0.0/0 --target-tags <name>
 gcloud compute instances create <name> --account <account> --project <project> --zone <zone> --machine-type <plan> --image-family ubuntu-2404-lts-amd64 --image-project ubuntu-os-cloud --boot-disk-size 40GB --boot-disk-type pd-balanced --tags <name> --no-service-account --no-scopes --metadata-from-file ssh-keys=<keys file>
