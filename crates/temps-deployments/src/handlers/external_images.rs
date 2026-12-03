@@ -150,6 +150,7 @@ pub async fn push_external_image(
     // Create external image
     let image = ExternalImage {
         id: Uuid::new_v4().to_string(),
+        project_id,
         image_ref: req.image_ref.clone(),
         digest: None,
         size: None,
@@ -216,7 +217,7 @@ pub async fn list_external_images(
 
     debug!("Listing external images for project {}", project_id);
 
-    let images = state.external_deployment_manager.list_images();
+    let images = state.external_deployment_manager.list_images(project_id);
     let responses: Vec<PushedExternalImageResponse> = images
         .into_iter()
         .map(PushedExternalImageResponse::from)
@@ -253,11 +254,16 @@ pub async fn get_external_image(
         image_id, project_id
     );
 
-    match state.external_deployment_manager.get_image(&image_id) {
+    match state
+        .external_deployment_manager
+        .get_image(project_id, &image_id)
+    {
         Some(image) => Ok(Json(PushedExternalImageResponse::from(image))),
         None => Err(problemdetails::new(StatusCode::NOT_FOUND)
             .with_title("Image Not Found")
-            .with_detail(format!("Image {} not found", image_id))),
+            .with_detail(format!(
+                "Image {image_id} not found in project {project_id}"
+            ))),
     }
 }
 

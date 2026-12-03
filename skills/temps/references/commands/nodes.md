@@ -13,6 +13,7 @@ Apply [the CLI runtime and safety contract](../cli-runtime.md) before executing 
 - [`nodes resources`](#nodes-resources)
 - [`nodes state-status`](#nodes-state-status)
 - [`nodes show`](#nodes-show)
+- [`nodes approve-labels`](#nodes-approve-labels)
 - [`nodes containers`](#nodes-containers)
 - [`nodes drain`](#nodes-drain)
 - [`nodes undrain`](#nodes-undrain)
@@ -34,6 +35,7 @@ Worker nodes and workload placement
 - `resources` - What the scheduler keeps for the OS and Temps on a node, and whether a placement that does not fit the remaining capacity is refused
 - `state-status` - Show the workload plane's desired-state stream: whether it runs here, its lag and counters
 - `show` - Show one node: status, addresses, labels and capacity
+- `approve-labels` - Approve the scheduling labels a worker asks for (it asks with `temps agent labels`)
 - `containers` - List the containers running on a node
 - `drain` - Stop scheduling on a node and move its replicas elsewhere (redeploys the affected environments)
 - `undrain` - Let a drained node accept new deployments again
@@ -161,6 +163,8 @@ Pair nodes this control plane dials: for a control plane nodes cannot reach (a l
 #### `nodes pair create`
 
 Start pairing the node at --address. Prints the one command to run on it; the control plane then dials it on the mesh port until it answers (30 minutes)
+
+**Run by the person, not the agent.** It prints a credential, or a link that leads to one, which belongs in their own terminal and never in an agent session.
 
 **Options:**
 
@@ -305,6 +309,19 @@ Show one node: status, addresses, labels and capacity
 |------|-------------|---------|----------|
 | `--json` | Output in JSON format | - | No |
 
+### `nodes approve-labels`
+
+Approve the scheduling labels a worker asks for (it asks with `temps agent labels`)
+
+**Usage:** `nodes approve-labels <node-id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-y, --yes` | Approve whatever it asks for now, without showing it first | - | No |
+| `--json` | Output in JSON format | - | No |
+
 ### `nodes containers`
 
 List the containers running on a node
@@ -346,6 +363,8 @@ Let a drained node accept new deployments again
 ### `nodes remove` (alias: `rm`)
 
 Remove a drained node from the cluster and from every placement that targets it
+
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
 
 **Usage:** `nodes remove <node-id> [options]`
 

@@ -127,7 +127,8 @@ export function EdgeCacheCard({ node }: { node: NodeInfoResponse }) {
               This worker is not an edge. An edge sits near visitors, answers
               what apps mark cacheable from memory, fetches each new
               deployment&apos;s assets before anyone asks, and runs no
-              applications. To make it one, run on the worker:
+              applications. To make it one, run on the worker, then approve the
+              labels under Scheduling:
             </p>
             <Command value={EDGE_ROLE_COMMAND} />
           </>

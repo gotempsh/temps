@@ -6,9 +6,9 @@ import type { UserResponse } from '@/api/client/types.gen'
 import { AuthContext } from '@/contexts/AuthContext-shared'
 import { BreadcrumbProvider } from '@/contexts/BreadcrumbContext'
 import { installBrowserWindow } from '@/test/dom'
-import { mockApi } from '@/test/fetch-mock'
+import { jsonResponse, mockApi } from '@/test/fetch-mock'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { cleanup, render } from '@testing-library/react'
+import { cleanup, fireEvent, render, waitFor } from '@testing-library/react'
 import { MemoryRouter } from 'react-router'
 import { Welcome } from './Welcome'
 
@@ -57,6 +57,68 @@ test('a non-admin on /welcome is told setup is for administrators, not left load
     expect(view.queryByRole('button', { name: 'Skip setup' })).toBeNull()
     // Nothing is asked of the server on the administrator's behalf.
     expect(api.calls).toEqual([])
+  } finally {
+    api.restore()
+  }
+})
+
+test('the reach step waits for the settings, and starts from the domain they serve', async () => {
+  let answerSettings: (response: Response) => void = () => {}
+  const api = mockApi({
+    'GET /settings/onboarding': () => jsonResponse({ done: [], later: [] }),
+    'GET /platform/host-facts': () =>
+      jsonResponse({
+        public_ip: '203.0.113.7',
+        inbound: { checked: false },
+        tailscale: { running: false },
+      }),
+    'GET /settings': () =>
+      new Promise<Response>((resolve) => {
+        answerSettings = resolve
+      }),
+  })
+  try {
+    const view = render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <MemoryRouter initialEntries={['/welcome?step=reach']}>
+          <AuthContext.Provider
+            value={{
+              user: user('admin'),
+              isLoading: false,
+              error: null,
+              logout: async () => {},
+              refetch: () => {},
+            }}
+          >
+            <BreadcrumbProvider>
+              <Welcome />
+            </BreadcrumbProvider>
+          </AuthContext.Provider>
+        </MemoryRouter>
+      </QueryClientProvider>
+    )
+    await view.findByRole('status', { name: 'Reading this machine' })
+    await waitFor(() =>
+      expect(api.calls).toContainEqual({ method: 'GET', path: '/settings' })
+    )
+    expect(view.queryByText('Who should reach your apps?')).toBeNull()
+    answerSettings(
+      jsonResponse({
+        preview_domain: '203-0-113-7.sslip.io',
+        on_demand_tls: { enabled: true },
+      })
+    )
+    await view.findByText('Who should reach your apps?')
+    fireEvent.click(view.getByRole('button', { name: 'Continue' }))
+    expect(
+      view
+        .getByRole('radio', { name: /Open ports 80 and 443/ })
+        .getAttribute('aria-checked')
+    ).toBe('true')
   } finally {
     api.restore()
   }

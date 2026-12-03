@@ -238,6 +238,7 @@ pub(super) const EXCLUDED: &[(&str, &[&str])] = &[
             "WireguardMeshDisable",
             "WireguardMeshEnable",
             "WireguardMeshHubSet",
+            "admin_approve_node_labels",
             "admin_attach_environment_volume",
             "admin_check_node_public_ingress",
             "admin_create_environment_volume",

@@ -399,6 +399,7 @@ impl GitProviderManager {
         let mut fetch_callbacks = RemoteCallbacks::new();
         fetch_callbacks.transfer_progress(|_| !cancellation.is_cancelled());
         let mut fetch_options = FetchOptions::new();
+        fetch_options.follow_redirects(git2::RemoteRedirect::None);
         fetch_options.remote_callbacks(fetch_callbacks);
         let cloned = RepoBuilder::new()
             .bare(true)
@@ -552,6 +553,7 @@ impl GitProviderManager {
             Ok(())
         });
         let mut push_options = PushOptions::new();
+        push_options.follow_redirects(git2::RemoteRedirect::None);
         push_options.remote_callbacks(callbacks);
 
         let refspec = format!("{local_ref}:{local_ref}");
@@ -588,6 +590,108 @@ impl GitProviderManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn commit_clone_refuses_cross_host_redirect() {
+        let mut origin = mockito::Server::new();
+        let mut internal = mockito::Server::new();
+        let forbidden = internal
+            .mock("GET", mockito::Matcher::Any)
+            .expect(0)
+            .with_status(403)
+            .create();
+        let redirect = origin
+            .mock("GET", mockito::Matcher::Any)
+            .with_status(302)
+            .with_header(
+                "location",
+                &format!(
+                    "{}/repository.git/info/refs",
+                    internal.url().replace("127.0.0.1", "localhost")
+                ),
+            )
+            .expect(1)
+            .create();
+        let error = push_to(
+            &format!("{}/repository.git", origin.url()),
+            "main",
+            vec![("README.md".to_string(), b"content".to_vec())],
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("clone the repository"),
+            "{error}"
+        );
+        assert!(error.to_string().contains("cannot redirect"), "{error}");
+        redirect.assert();
+        forbidden.assert();
+    }
+
+    #[test]
+    fn commit_push_refuses_cross_host_redirect_after_cloning() {
+        let (_bare, remote_url) = bare_remote();
+        // Serve a real empty repository advertisement so the production
+        // commit path completes its clone and reaches the receive-pack request.
+        let advertised = std::process::Command::new("git")
+            .args([
+                "upload-pack",
+                "--stateless-rpc",
+                "--advertise-refs",
+                &remote_url,
+            ])
+            .output()
+            .unwrap();
+        assert!(advertised.status.success());
+        let mut body = b"001e# service=git-upload-pack\n0000".to_vec();
+        body.extend(advertised.stdout);
+        let mut origin = mockito::Server::new();
+        let mut internal = mockito::Server::new();
+        let cloned = origin
+            .mock("GET", "/repository.git/info/refs")
+            .match_query(mockito::Matcher::UrlEncoded(
+                "service".to_string(),
+                "git-upload-pack".to_string(),
+            ))
+            .with_header(
+                "content-type",
+                "application/x-git-upload-pack-advertisement",
+            )
+            .with_body(body)
+            .expect(1)
+            .create();
+        let forbidden = internal
+            .mock("GET", mockito::Matcher::Any)
+            .expect(0)
+            .with_status(403)
+            .create();
+        let redirect = origin
+            .mock("GET", "/repository.git/info/refs")
+            .match_query(mockito::Matcher::UrlEncoded(
+                "service".to_string(),
+                "git-receive-pack".to_string(),
+            ))
+            .with_status(302)
+            .with_header(
+                "location",
+                &format!(
+                    "{}/repository.git/info/refs",
+                    internal.url().replace("127.0.0.1", "localhost")
+                ),
+            )
+            .expect(1)
+            .create();
+        let error = push_to(
+            &format!("{}/repository.git", origin.url()),
+            "main",
+            vec![("README.md".to_string(), b"content".to_vec())],
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("push to the remote"), "{error}");
+        assert!(error.to_string().contains("cannot redirect"), "{error}");
+        cloned.assert();
+        redirect.assert();
+        forbidden.assert();
+    }
 
     fn bare_remote() -> (tempfile::TempDir, String) {
         let dir = tempfile::tempdir().expect("temp dir");

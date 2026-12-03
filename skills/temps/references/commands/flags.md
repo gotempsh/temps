@@ -154,6 +154,8 @@ Replace the rules of a flag in one environment, from a JSON array (or @path to a
 
 Remove every rule of a flag in one environment
 
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
+
 **Usage:** `flags rules clear <key> [options]`
 
 **Options:**
@@ -210,6 +212,8 @@ Set a flag value in one environment
 
 Clear a flag override so the environment inherits the default
 
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
+
 **Usage:** `flags clear <key> [options]`
 
 **Options:**
@@ -260,6 +264,8 @@ Restore an archived flag
 ### `flags archive`
 
 Archive a flag (callers fall back to their own default)
+
+**With `--purge`, run by the person, not the agent.** It then removes or overwrites what is there. Follow the rules for destructive operations, and never add a flag that skips a confirmation.
 
 **Usage:** `flags archive <key> [options]`
 

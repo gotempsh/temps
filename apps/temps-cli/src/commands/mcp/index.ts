@@ -15,8 +15,9 @@ import { withSpinner } from '../../ui/spinner.js'
 import { printTable, type TableColumn } from '../../ui/table.js'
 import { CLIENT_ADAPTERS, getClientAdapter, getPluginClientAdapter, listClientIds } from './clients/index.js'
 import { TOKEN_ENV_VAR as CODEX_TOKEN_ENV_VAR } from './clients/codex.js'
+import type { InstallResult, McpClientAdapter, McpServerEntry } from './clients/base.js'
 import { buildMcpUrl, isValidGroupKey, parseMcpUrl, TOOL_GROUPS } from './groups.js'
-import { probeMcpEndpoint } from './probe.js'
+import { checkMcpKey, probeMcpEndpoint } from './probe.js'
 import {
   isPluginMcpUrl,
   PLUGIN_CLIENT_IDS,
@@ -655,7 +656,17 @@ async function addAction(clientArg: string | undefined, options: AddOptions): Pr
     throw error
   })
   if (!installed) return
-  const { scope, earlier, before, recorded, result } = installed
+  const { scope, earlier, before, recorded } = installed
+  let result = installed.result
+  if (result.success && result.alreadyInstalled) {
+    // The app kept its entry, and with it the key that entry sends.
+    result = await replaceRejectedKey(adapter, { url, apiKey: key, bridge }, before, mintedKey).catch(
+      async (error: unknown) => {
+        if (mintedKeyId !== undefined) await deleteMintedKey(mintedKeyId)
+        throw error
+      },
+    )
+  }
   if (!result.success) {
     warning(`Failed to configure ${adapter.label}: ${result.reason}`)
     if (mintedKeyId !== undefined) await deleteMintedKey(mintedKeyId)
@@ -754,6 +765,73 @@ async function addAction(clientArg: string | undefined, options: AddOptions): Pr
       )
     }
   }
+}
+
+/**
+ * The key an app's entry sends. Codex keeps an HTTP entry's key in the
+ * user's shell, so it is the one this shell exports, if any.
+ */
+function sentKey(adapter: McpClientAdapter, installed: string | undefined, entry: McpServerEntry): string | undefined {
+  if (installed !== undefined || adapter.id !== 'codex' || entry.bridge) return installed
+  return process.env[CODEX_TOKEN_ENV_VAR]?.trim().replace(/^Bearer\s+/i, '') || undefined
+}
+
+/**
+ * The app already has the entry asked for, with the key it was given then.
+ * A key the instance no longer accepts (deleted, expired, or from before it
+ * was set up again) leaves the app connected to nothing, so the entry is
+ * replaced with one that sends the key asked for now. A key that works, or
+ * that cannot be checked, is left alone; the latter is said.
+ */
+async function replaceRejectedKey(
+  adapter: McpClientAdapter,
+  entry: McpServerEntry,
+  installed: string | undefined,
+  minted: boolean,
+): Promise<InstallResult> {
+  const kept: InstallResult = { success: true, alreadyInstalled: true }
+  const again = `run temps mcp remove ${adapter.id}, then this again`
+  const sends = sentKey(adapter, installed, entry)
+  if (sends === undefined) {
+    warning(
+      adapter.id === 'codex' && !entry.bridge
+        ? `Whether Temps accepts the API key Codex sends was not checked: ${CODEX_TOKEN_ENV_VAR} is not set in this shell.`
+        : `Whether Temps accepts the API key ${adapter.label} sends was not checked: it could not be read. If ${adapter.label} cannot connect, ${again}.`,
+    )
+    return kept
+  }
+  const check = await checkMcpKey(entry.url, sends)
+  if (check.state === 'accepted') return kept
+  if (check.state === 'unknown') {
+    warning(
+      `Whether Temps accepts the API key ${adapter.label} sends was not checked: ${check.reason}. If ${adapter.label} cannot connect, ${again}.`,
+    )
+    return kept
+  }
+  // A key just made here is good; one the user supplied may be the same one,
+  // or another the instance does not accept either.
+  if (sends === entry.apiKey || (!minted && (await checkMcpKey(entry.url, entry.apiKey)).state !== 'accepted')) {
+    return {
+      success: false,
+      reason: `it is set up with an API key Temps no longer accepts, and the one given was not accepted either. Run this again without --api-key and let it make a new one.`,
+    }
+  }
+  // Another mcp add may have replaced the entry meanwhile: its key stays.
+  const now = sentKey(adapter, await adapter.installedApiKey().catch(() => undefined), entry)
+  if (now !== sends) {
+    return { success: false, reason: 'its configuration changed while it was being checked. Run this again.' }
+  }
+  warning(`Temps no longer accepts the API key ${adapter.label} was set up with, so its entry is replaced.`)
+  const removed = await adapter.removeServer()
+  if (!removed.success) return removed
+  const added = await adapter.addServer(entry)
+  if (!added.success) {
+    return {
+      success: false,
+      reason: `${added.reason} Its old entry, whose API key Temps no longer accepts, was removed; run this again.`,
+    }
+  }
+  return added
 }
 
 /**

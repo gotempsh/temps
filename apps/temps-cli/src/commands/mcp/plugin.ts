@@ -7,7 +7,7 @@
  */
 
 import { randomBytes } from 'node:crypto'
-import type { McpProbeResult } from './probe.js'
+import { postInitialize, type McpProbeResult } from './probe.js'
 
 /** Apps that can keep a second server's key out of the user's shell profile. */
 export const PLUGIN_CLIENT_IDS = ['claude-code', 'claude-desktop', 'cursor', 'vscode', 'windsurf', 'zed'] as const
@@ -68,22 +68,7 @@ const MAX_PROBE_BYTES = 64 * 1024
  */
 export async function probePluginMcp(url: string, apiKey: string, timeoutMs = 10_000): Promise<McpProbeResult> {
   try {
-    const response = await fetch(url, {
-      method: 'POST',
-      redirect: 'error',
-      signal: AbortSignal.timeout(timeoutMs),
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        'Content-Type': 'application/json',
-        Accept: 'application/json, text/event-stream',
-      },
-      body: JSON.stringify({
-        jsonrpc: '2.0',
-        id: 1,
-        method: 'initialize',
-        params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'temps-cli', version: '1' } },
-      }),
-    })
+    const response = await postInitialize(url, apiKey, timeoutMs)
     if (!response.ok) {
       await response.body?.cancel().catch(() => undefined)
       return { supported: false, reason: `the plugin's MCP endpoint answered ${response.status}` }

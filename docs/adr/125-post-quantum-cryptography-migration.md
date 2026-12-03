@@ -3,7 +3,7 @@ SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 SPDX-License-Identifier: MIT OR Apache-2.0
 -->
 
-# ADR-124: Post-quantum cryptography migration
+# ADR-125: Post-quantum cryptography migration
 
 **Status:** Proposed — D1 implemented
 **Date:** 2026-12-03

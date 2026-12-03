@@ -94,26 +94,32 @@ pub async fn stream_structured_output(
     // Deployment-token callers share the project's gateway rate limit and
     // budget; other principals pass through.
     crate::handlers::gateway::enforce_project_limits(&state, &auth, false).await?;
+    let limits = auth
+        .is_deployment_token()
+        .then_some(state.limits_service.as_ref());
 
     authorize_structured_purpose(state.db.as_ref(), project_id, &request.purpose).await?;
     apply_summary_preference(&state, &mut request).await?;
 
     let stream = state
         .structured_output_service
-        .stream(StructuredOutputRequest {
-            project_id,
-            purpose: request.purpose,
-            prompt: request.prompt,
-            schema: request.schema,
-            provider_key_id: request.provider_key_id,
-            model: request.model,
-            thinking_level: request.thinking_level,
-            requester_id: auth.user_id_opt(),
-            token_id: auth.deployment_token_info().map(|token| token.token_id),
-            cache_key: request.cache_key,
-            cache_ttl_seconds: request.cache_ttl_seconds,
-            refresh: request.refresh,
-        })
+        .stream_within_budget(
+            StructuredOutputRequest {
+                project_id,
+                purpose: request.purpose,
+                prompt: request.prompt,
+                schema: request.schema,
+                provider_key_id: request.provider_key_id,
+                model: request.model,
+                thinking_level: request.thinking_level,
+                requester_id: auth.user_id_opt(),
+                token_id: auth.deployment_token_info().map(|token| token.token_id),
+                cache_key: request.cache_key,
+                cache_ttl_seconds: request.cache_ttl_seconds,
+                refresh: request.refresh,
+            },
+            limits,
+        )
         .await
         .map_err(structured_output_problem)?;
 
@@ -252,5 +258,6 @@ fn structured_output_problem(error: StructuredOutputError) -> Problem {
                 .with_title("AI Request Rate Limited")
                 .with_detail(error.to_string())
         }
+        StructuredOutputError::Budget(error) => Problem::from(error),
     }
 }

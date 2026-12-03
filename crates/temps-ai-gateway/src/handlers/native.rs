@@ -32,7 +32,7 @@ use crate::error::AiGatewayError;
 use crate::handlers::gateway::{
     credential_type_str, enforce_project_limits, error_to_response, extract_ai_context,
     extract_byok, log_failed_request, provider_error_to_response, reject_deployment_token_base_url,
-    wrap_stream_with_usage_tracking, FailedRequest,
+    reserve_project_budget, settle, wrap_stream_with_usage_tracking, FailedRequest,
 };
 use crate::handlers::types::AiGatewayAppState;
 use crate::native_types::*;
@@ -392,11 +392,19 @@ async fn create_response(
         Ok(byok) => byok,
         Err(error) => return Ok(error_to_response(error).into_response()),
     };
-    if let Err(limit_error) =
-        enforce_project_limits(&app_state, &auth, byok.is_caller_funded()).await
+    let reservation = match reserve_project_budget(
+        &app_state,
+        &auth,
+        &byok,
+        &request.model,
+        &request,
+        true,
+    )
+    .await
     {
-        return Ok(error_to_response(limit_error).into_response());
-    }
+        Ok(reservation) => reservation,
+        Err(limit_error) => return Ok(error_to_response(limit_error).into_response()),
+    };
     let ai_context = extract_ai_context(&headers).attributed_to(&auth);
     let start = Instant::now();
     let user_id = auth.user_id_opt();
@@ -448,7 +456,7 @@ async fn create_response(
                 let usage_service = app_state.usage_service.clone();
                 let model = model.clone();
                 tokio::spawn(async move {
-                    if let Err(log_error) = usage_service
+                    match usage_service
                         .log_usage_with_context(
                             user_id,
                             provider_id,
@@ -465,7 +473,10 @@ async fn create_response(
                         )
                         .await
                     {
-                        error!(error = %log_error, "Failed to log AI Responses usage");
+                        Ok(cost) => settle(reservation, cost),
+                        Err(log_error) => {
+                            error!(error = %log_error, "Failed to log AI Responses usage");
+                        }
                     }
                 });
             }
@@ -500,6 +511,7 @@ async fn create_response(
                 is_byok,
                 ai_context,
                 UsageKind::Responses,
+                reservation,
             );
             let response = Response::builder()
                 .status(StatusCode::OK)

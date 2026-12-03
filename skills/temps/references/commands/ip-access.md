@@ -74,6 +74,8 @@ Update an IP access control rule
 
 Delete an IP access control rule
 
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
+
 **Options:**
 
 | Flag | Description | Default | Required |
@@ -136,6 +138,8 @@ Replace the IP access list. A list that would lock out this machine needs --ackn
 #### `ip-access project clear`
 
 Remove the list (an environment then follows the project list)
+
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
 
 **Options:**
 
@@ -215,6 +219,8 @@ Check which Cloudflare Access permissions a pasted token has: Access: Apps and P
 #### `ip-access sessions delete-provider`
 
 Delete a saved Cloudflare Access token
+
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
 
 **Usage:** `ip-access sessions delete-provider <provider-id> [options]`
 

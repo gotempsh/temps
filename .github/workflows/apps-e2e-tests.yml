@@ -148,10 +148,10 @@ jobs:
         if: matrix.shard == 'services' || matrix.shard == 'recovery'
         run: .github/scripts/ensure-default-redis-image.sh
 
-      - name: Test recovery scenario contracts
+      - name: Test scenario contracts
         if: matrix.shard == 'recovery'
         working-directory: apps/temps-e2e
-        run: bun test src/commands/postgres-cross-server-recovery-scenario.test.ts src/lib/mariadb-image.test.ts src/lib/mongosh.test.ts
+        run: bun test src/commands/postgres-cross-server-recovery-scenario.test.ts src/lib/mariadb-image.test.ts src/lib/mongosh.test.ts src/lib/flows.test.ts
 
       - name: Prepare Temps instance
         # Authenticate public GitHub API requests made by the git-deploy

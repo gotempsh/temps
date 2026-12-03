@@ -66,6 +66,9 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  # Same CARGO_* and RUST_* variables as release.yml: the cargo cache it reads
+  # from this workflow is keyed on them.
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
   RUST_BACKTRACE: 1
 
 permissions:
@@ -121,7 +124,8 @@ jobs:
       - name: Cache cargo deps
         uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
         with:
-          key: sandbox-image-builder
+          # Read by release.yml's `prepare-sandbox-context`.
+          shared-key: sandbox-image-builder
 
       - name: Build helpers (print_dockerfile + print_bundle)
         # Single source of truth: same examples the runtime ships use of.

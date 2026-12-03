@@ -43,7 +43,7 @@ Create a template: every service (an app, what `projects` manages), the database
 | `--standalone` | Create a one-service template without a project (group); the default for one service | - | No |
 | `--name <service=name...>` | Name a created service; a one-service template also takes a bare name | - | No |
 | `--env <[service:]KEY=VALUE...>` | Set a variable; prefix the service when the template cannot tell | - | No |
-| `--secret <[service:]KEY=VALUE...>` | Set a secret variable (write-only once stored); the value is visible in shell history, so prefer --secret-file | - | No |
+| `--secret <[service:]KEY=VALUE...>` | Set a secret variable (write-only once stored); the value is visible in shell history, so prefer --secret-file (a secret: agents use `--secret-file`, never this flag) | - | No |
 | `--secret-file <[service:]KEY=PATH...>` | Set a secret variable from a file, byte-for-byte (PATH - reads stdin) | - | No |
 | `--trim-trailing-newline` | Drop exactly one trailing newline from each --secret-file value | - | No |
 | `--database <type=new\|type=new:name\|type=id...>` | Create or link each database the template needs (default: create) | - | No |

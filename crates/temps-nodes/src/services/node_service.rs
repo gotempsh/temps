@@ -340,6 +340,12 @@ pub enum NodeError {
     #[error(transparent)]
     StaleRevision(#[from] temps_core::revision::StaleRevision),
 
+    #[error(
+        "Node '{node_name}' (id {node_id}) no longer asks for these labels; reload it to see \
+         what it asks for now"
+    )]
+    LabelRequestChanged { node_id: i32, node_name: String },
+
     #[error("Node '{name}' already exists")]
     AlreadyExists { name: String },
 
@@ -741,6 +747,28 @@ pub struct ArchitectureChange {
     pub to: String,
 }
 
+/// What a heartbeat changed, or asks to change, that decides where work is placed. Reported by the
+/// node itself, so the caller audits it.
+#[derive(Debug, Clone, Default)]
+pub struct HeartbeatChanges {
+    pub architecture: Option<ArchitectureChange>,
+    /// The change of labels the node newly asks for (ADR-124). `None` when it
+    /// asks for none, or for the one already waiting.
+    pub label_request: Option<super::node_label_changes::NodeLabelChanges>,
+    /// The labels the node reports are not the ones it has: an operator has to
+    /// approve them first.
+    pub labels_pending: bool,
+    /// Why the labels the node reports are not kept for approval.
+    pub labels_refused: Option<String>,
+}
+
+/// A node whose label request was approved, and what that changed.
+#[derive(Debug, Clone)]
+pub struct ApprovedLabels {
+    pub node: nodes::Model,
+    pub changes: super::node_label_changes::NodeLabelChanges,
+}
+
 /// Most container overlay addresses one heartbeat may carry; matches the
 /// agent's own bound.
 pub const MAX_REPORTED_OVERLAY_ADDRESSES: usize = 4096;
@@ -749,7 +777,8 @@ pub const MAX_REPORTED_OVERLAY_ADDRESSES: usize = 4096;
 #[derive(Debug, Clone)]
 pub struct HeartbeatRequest {
     pub capacity: serde_json::Value,
-    /// Updated labels from the agent (allows runtime label changes without re-registration).
+    /// The labels the agent reports. Others than the node's own are only a
+    /// request (ADR-124).
     pub labels: Option<serde_json::Value>,
     /// Container platform reported by the agent (`linux/amd64`, `linux/arm64`).
     /// `None` from a pre-multi-arch agent; in that case the stored value is
@@ -1803,7 +1832,9 @@ impl NodeService {
             active.private_address = Set(request.private_address);
             active.public_endpoint = Set(request.public_endpoint);
             active.wg_public_key = Set(request.wg_public_key);
+            // Authorized by the token that let it join again.
             active.labels = Set(request.labels);
+            active.reported_labels = Set(None);
             active.edge_public_key = Set(request.edge_public_key);
             // Only overwrite a known architecture when the agent actually
             // reported one — a pre-multi-arch agent re-joining must not wipe
@@ -1859,16 +1890,16 @@ impl NodeService {
     /// Update a node's heartbeat timestamp and capacity metrics.
     /// Record a heartbeat.
     ///
-    /// Returns the architecture transition when the node reported a platform
-    /// different from the stored one (`None` on the left the first time it
-    /// reports at all). The caller audits it: the field decides where images
-    /// are placed and is supplied by the node itself, so a change is a
-    /// security-relevant event, not just a log line.
+    /// Returns what the node changed about itself that decides placement: its
+    /// platform (`from` is `None` the first time it reports one), and the labels
+    /// it asks for, which only [`Self::approve_labels`] gives it. The node
+    /// supplies both, so a change is a security-relevant event, not just a log
+    /// line, and the caller audits it.
     pub async fn heartbeat(
         &self,
         node_id: i32,
         request: HeartbeatRequest,
-    ) -> Result<Option<ArchitectureChange>, NodeError> {
+    ) -> Result<HeartbeatChanges, NodeError> {
         if let Some(ingress) = request.public_ingress.as_ref() {
             ingress.validate()?;
         }
@@ -1930,9 +1961,6 @@ impl NodeService {
         // The outage is over: re-arm failover for the next one.
         if node.failover_at.is_some() {
             active.failover_at = Set(None);
-        }
-        if let Some(labels) = request.labels {
-            active.labels = Set(labels);
         }
         // Same rule as registration: absent means "not reported", not "unset".
         let mut architecture_change = None;
@@ -2057,20 +2085,61 @@ impl NodeService {
             occupied_changed = node.occupied_ranges.as_ref() != Some(&value);
             active.occupied_ranges = Set(Some(value));
         }
-        match ready_cidr {
-            // The ready status and the subnet it was reported on commit
-            // together: a pool change that saw "ready" without the applied
-            // subnet would treat a running overlay as never applied and move
-            // it.
-            Some(cidr) => {
-                let txn = self.db.begin().await?;
-                write_heartbeat(&txn, node_id, active, recovering).await?;
-                // Only while it is still this node's allocation: a pool
-                // change or a remediation may have re-assigned it after this
-                // agent applied it. Recording the old subnet as ready then
-                // would let the next pool change treat the new one as free.
-                // The update above holds this row locked until commit, and
-                // the pool change locks it too, so the two cannot interleave.
+        let mut label_request = None;
+        let mut labels_pending = false;
+        let mut labels_refused = None;
+        if request.labels.is_none() && ready_cidr.is_none() {
+            write_heartbeat(self.db.as_ref(), node_id, active, recovering).await?;
+        } else {
+            // One transaction: a request the caller audits is never stored by
+            // a heartbeat that then fails.
+            let txn = self.db.begin().await?;
+            if let Some(labels) = request.labels {
+                use super::node_label_changes::{label_report, LabelReport};
+                // Compared under the row's lock, so an approval or an
+                // overlapping heartbeat is never undone by an older read.
+                let stored = nodes::Entity::find_by_id(node_id)
+                    .lock_exclusive()
+                    .one(&txn)
+                    .await?
+                    .ok_or(NodeError::NotFoundById { node_id })?;
+                let waiting =
+                    match label_report(&stored.labels, stored.reported_labels.as_ref(), &labels) {
+                        LabelReport::Current => None,
+                        LabelReport::Waiting => Some(labels),
+                        LabelReport::Requested(changes) => {
+                            label_request = Some(changes);
+                            Some(labels)
+                        }
+                        LabelReport::Refused(reason) => {
+                            tracing::warn!(
+                                node_id,
+                                node_name = %stored.name,
+                                %reason,
+                                "ignoring the labels a node reports"
+                            );
+                            labels_refused = Some(reason);
+                            None
+                        }
+                    };
+                labels_pending = waiting.is_some();
+                if stored.reported_labels != waiting {
+                    active.reported_labels = Set(waiting);
+                }
+            }
+            write_heartbeat(&txn, node_id, active, recovering).await?;
+            if let Some(cidr) = ready_cidr {
+                // The ready status and the subnet it was reported on commit
+                // together: a pool change that saw "ready" without the applied
+                // subnet would treat a running overlay as never applied and move
+                // it.
+                //
+                // Only while it is still this node's allocation: a pool change or
+                // a remediation may have re-assigned it after this agent applied
+                // it. Recording the old subnet as ready then would let the next
+                // pool change treat the new one as free. The update above holds
+                // this row locked until commit, and the pool change locks it too,
+                // so the two cannot interleave.
                 nodes::Entity::update_many()
                     .col_expr(
                         nodes::Column::OverlayReadyCidr,
@@ -2080,17 +2149,53 @@ impl NodeService {
                     .filter(nodes::Column::ComputeCidr.eq(cidr))
                     .exec(&txn)
                     .await?;
-                txn.commit().await?;
             }
-            None => {
-                write_heartbeat(self.db.as_ref(), node_id, active, recovering).await?;
-            }
+            txn.commit().await?;
         }
         if occupied_changed {
             self.remediate_overlay_allocation(node_id).await;
         }
+        Ok(HeartbeatChanges {
+            architecture: architecture_change,
+            label_request,
+            labels_pending,
+            labels_refused,
+        })
+    }
 
-        Ok(architecture_change)
+    /// Give a node the labels it asks for. `labels` is what the operator
+    /// approved: a node that asks for anything else by now is refused, so what
+    /// is approved is what was shown.
+    pub async fn approve_labels(
+        &self,
+        node_id: i32,
+        labels: &serde_json::Value,
+    ) -> Result<ApprovedLabels, NodeError> {
+        let txn = self.db.begin().await?;
+        let node = nodes::Entity::find_by_id(node_id)
+            .lock_exclusive()
+            .one(&txn)
+            .await?
+            .ok_or(NodeError::NotFoundById { node_id })?;
+        if node.reported_labels.as_ref() != Some(labels) {
+            return Err(NodeError::LabelRequestChanged {
+                node_id,
+                node_name: node.name,
+            });
+        }
+        let changes = super::node_label_changes::node_label_changes(&node.labels, labels);
+        let mut active: nodes::ActiveModel = node.into();
+        active.labels = Set(labels.clone());
+        active.reported_labels = Set(None);
+        let node = active.update(&txn).await?;
+        txn.commit().await?;
+        tracing::info!(
+            node_id,
+            node_name = %node.name,
+            changes = changes.changes.len() + changes.omitted,
+            "Node labels approved"
+        );
+        Ok(ApprovedLabels { node, changes })
     }
 
     /// Store a node's occupied ranges reported at registration (ADR 056).
@@ -4511,6 +4616,7 @@ mod tests {
             overlay_ready_cidr: None,
             overlay_remediation: None,
             overlay_network_name: None,
+            reported_labels: None,
             overlay_vxlan_vni: None,
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
@@ -8500,6 +8606,282 @@ mod tests {
             service.heartbeat(42, request).await,
             Err(NodeError::Validation { .. })
         ));
+    }
+
+    fn label_heartbeat(labels: serde_json::Value) -> HeartbeatRequest {
+        HeartbeatRequest {
+            deployments_without_resolver: None,
+            capacity: serde_json::json!({}),
+            labels: Some(labels),
+            architecture: None,
+            dns_resolver: None,
+            docker_socket_projects: None,
+            overlay: None,
+            occupied_ranges: None,
+            overlay_vxlan_vni: None,
+            public_ingress: None,
+        }
+    }
+
+    /// Beat once reporting `reported`, as a node that has `labels` and waits
+    /// for `waiting` once its row is locked. Returns what the heartbeat changed
+    /// and the statements run.
+    async fn heartbeat_reporting(
+        reported: serde_json::Value,
+        labels: serde_json::Value,
+        waiting: Option<serde_json::Value>,
+    ) -> (HeartbeatChanges, Vec<String>) {
+        let node = sample_node();
+        let node_id = node.id;
+        let mut locked_node = node.clone();
+        locked_node.labels = labels;
+        locked_node.reported_labels = waiting;
+        // Read when the heartbeat starts, locked, then returned by its write.
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![node.clone()], vec![locked_node], vec![node]])
+                .into_connection(),
+        );
+        let service = NodeService::new(db.clone());
+        let changes = service
+            .heartbeat(node_id, label_heartbeat(reported))
+            .await
+            .unwrap();
+        drop(service);
+        let statements = Arc::try_unwrap(db)
+            .unwrap()
+            .into_transaction_log()
+            .iter()
+            .flat_map(|transaction| transaction.statements())
+            .map(|statement| statement.sql.clone())
+            .collect();
+        (changes, statements)
+    }
+
+    fn writes(statements: &[String], column: &str) -> bool {
+        statements.iter().any(|sql| {
+            sql.starts_with("UPDATE")
+                && sql
+                    .split("RETURNING")
+                    .next()
+                    .is_some_and(|set| set.contains(&format!("\"{column}\" =")))
+        })
+    }
+
+    #[tokio::test]
+    async fn a_heartbeat_with_the_nodes_labels_asks_for_nothing() {
+        let labels = serde_json::json!({ "region": "eu" });
+        let (changes, statements) = heartbeat_reporting(labels.clone(), labels.clone(), None).await;
+        assert_eq!(changes.label_request, None);
+        assert!(!changes.labels_pending);
+        assert!(!writes(&statements, "labels"), "{statements:?}");
+        assert!(!writes(&statements, "reported_labels"), "{statements:?}");
+    }
+
+    /// A worker, or whoever holds its token, must not
+    /// decide what may be placed on it by reporting labels.
+    #[tokio::test]
+    async fn a_heartbeat_never_changes_the_nodes_labels() {
+        for (reported, labels) in [
+            (
+                serde_json::json!({ "tier": "secret", "temps.sh/role": "builder" }),
+                serde_json::json!({}),
+            ),
+            // Leaving a role would let unpinned work onto the node.
+            (
+                serde_json::json!({}),
+                serde_json::json!({ "temps.sh/role": "dedicated" }),
+            ),
+        ] {
+            let (changes, statements) =
+                heartbeat_reporting(reported.clone(), labels.clone(), None).await;
+            assert_eq!(
+                changes.label_request,
+                Some(crate::services::node_label_changes::node_label_changes(
+                    &labels, &reported
+                ))
+            );
+            assert!(changes.labels_pending);
+            assert!(!writes(&statements, "labels"), "{statements:?}");
+            assert!(writes(&statements, "reported_labels"), "{statements:?}");
+            assert!(
+                statements.iter().any(|sql| sql.contains("FOR UPDATE")),
+                "{statements:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_request_already_waiting_is_neither_stored_nor_audited_again() {
+        let reported = serde_json::json!({ "region": "us" });
+        let (changes, statements) = heartbeat_reporting(
+            reported.clone(),
+            serde_json::json!({ "region": "eu" }),
+            Some(reported),
+        )
+        .await;
+        assert_eq!(changes.label_request, None);
+        assert!(changes.labels_pending);
+        assert!(!writes(&statements, "reported_labels"), "{statements:?}");
+    }
+
+    #[tokio::test]
+    async fn reporting_the_nodes_labels_again_withdraws_the_request() {
+        let labels = serde_json::json!({ "region": "eu" });
+        let (changes, statements) = heartbeat_reporting(
+            labels.clone(),
+            labels,
+            Some(serde_json::json!({ "region": "us" })),
+        )
+        .await;
+        assert_eq!(changes.label_request, None);
+        assert!(!changes.labels_pending);
+        assert!(writes(&statements, "reported_labels"), "{statements:?}");
+    }
+
+    #[tokio::test]
+    async fn labels_too_large_to_approve_are_not_kept() {
+        let (changes, statements) = heartbeat_reporting(
+            serde_json::json!({ "k": "v".repeat(1_000) }),
+            serde_json::json!({}),
+            None,
+        )
+        .await;
+        assert_eq!(changes.label_request, None);
+        assert!(!changes.labels_pending);
+        assert!(changes
+            .labels_refused
+            .is_some_and(|reason| reason.contains("longer")));
+        assert!(!writes(&statements, "reported_labels"), "{statements:?}");
+    }
+
+    /// A heartbeat that fails leaves no request behind: it would never be
+    /// audited, since a retry finds it already waiting.
+    #[tokio::test]
+    async fn a_failed_heartbeat_commits_no_label_request() {
+        let mut node = sample_node();
+        node.labels = serde_json::json!({ "region": "eu" });
+        let node_id = node.id;
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![node.clone()], vec![node]])
+                .append_query_errors([sea_orm::DbErr::Custom("down".to_string())])
+                .into_connection(),
+        );
+        let service = NodeService::new(db.clone());
+        let result = service
+            .heartbeat(
+                node_id,
+                label_heartbeat(serde_json::json!({ "region": "us" })),
+            )
+            .await;
+        assert!(matches!(result, Err(NodeError::Database(_))));
+        drop(service);
+        let log = format!("{:?}", Arc::try_unwrap(db).unwrap().into_transaction_log());
+        assert!(log.contains("ROLLBACK"), "{log}");
+        assert!(!log.contains("COMMIT"), "{log}");
+    }
+
+    #[tokio::test]
+    async fn only_the_labels_the_node_asks_for_can_be_approved() {
+        let shown = serde_json::json!({ "region": "us" });
+        for waiting in [None, Some(serde_json::json!({ "tier": "secret" }))] {
+            let mut node = sample_node();
+            node.reported_labels = waiting;
+            let service = NodeService::new(Arc::new(
+                MockDatabase::new(DatabaseBackend::Postgres)
+                    .append_query_results([vec![node]])
+                    .into_connection(),
+            ));
+            assert!(matches!(
+                service.approve_labels(1, &shown).await,
+                Err(NodeError::LabelRequestChanged { node_id: 1, .. })
+            ));
+        }
+
+        let service = NodeService::new(Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([Vec::<nodes::Model>::new()])
+                .into_connection(),
+        ));
+        assert!(matches!(
+            service.approve_labels(9, &shown).await,
+            Err(NodeError::NotFoundById { node_id: 9 })
+        ));
+    }
+
+    /// Against a real database: what a node reports, its approval, and its
+    /// next heartbeat.
+    #[tokio::test]
+    async fn approved_labels_take_effect_and_a_rejoin_replaces_them() {
+        let Some(test_db) = migrated_test_db().await else {
+            return;
+        };
+        let service = NodeService::new(test_db.connection_arc());
+        let registration = |labels: serde_json::Value| RegisterNodeRequest {
+            name: "worker-labels".to_string(),
+            token_hash: "hash".to_string(),
+            token_encrypted: None,
+            address: "https://203.0.113.50:3100".to_string(),
+            private_address: "10.100.0.50".to_string(),
+            public_endpoint: None,
+            wg_public_key: None,
+            role: "worker".to_string(),
+            labels,
+            edge_public_key: None,
+            architecture: None,
+            prior_token_hash: None,
+        };
+        let joined = serde_json::json!({ "region": "eu" });
+        let wanted = serde_json::json!({ "region": "eu", "temps.sh/role": "dedicated" });
+        let node_id = service
+            .register(registration(joined.clone()))
+            .await
+            .unwrap()
+            .id;
+
+        let changes = service
+            .heartbeat(node_id, label_heartbeat(wanted.clone()))
+            .await
+            .unwrap();
+        assert!(changes.labels_pending);
+        assert_eq!(changes.label_request.unwrap().changes.len(), 1);
+        let node = service.get_by_id(node_id).await.unwrap();
+        assert_eq!(node.labels, joined);
+        assert_eq!(node.reported_labels, Some(wanted.clone()));
+
+        // Still asking: stored once.
+        let again = service
+            .heartbeat(node_id, label_heartbeat(wanted.clone()))
+            .await
+            .unwrap();
+        assert!(again.labels_pending && again.label_request.is_none());
+
+        assert!(matches!(
+            service.approve_labels(node_id, &joined).await,
+            Err(NodeError::LabelRequestChanged { .. })
+        ));
+        let approved = service.approve_labels(node_id, &wanted).await.unwrap();
+        assert_eq!(approved.changes.changes[0].key, "temps.sh/role");
+        assert_eq!(approved.node.labels, wanted);
+        assert_eq!(approved.node.reported_labels, None);
+        let settled = service
+            .heartbeat(node_id, label_heartbeat(wanted.clone()))
+            .await
+            .unwrap();
+        assert!(!settled.labels_pending);
+        assert_eq!(service.get_by_id(node_id).await.unwrap().labels, wanted);
+
+        service
+            .heartbeat(node_id, label_heartbeat(serde_json::json!({})))
+            .await
+            .unwrap();
+        let rejoined = service
+            .register(registration(joined.clone()))
+            .await
+            .unwrap();
+        assert_eq!(rejoined.labels, joined);
+        assert_eq!(rejoined.reported_labels, None);
     }
 
     /// #1384: a failover that leaves replicas elsewhere records the ones it

@@ -66,19 +66,19 @@ Add a new notification provider
 |------|-------------|---------|----------|
 | `-t, --type <type>` | Provider type (slack, email, webhook, telegram) | - | No |
 | `-n, --name <name>` | Provider name | - | No |
-| `-w, --webhook-url <url>` | Webhook URL (for slack) | - | No |
+| `-w, --webhook-url <url>` | Webhook URL (for slack) (a secret: agents use `--webhook-url-file` or `--webhook-url-stdin`, never this flag) | - | No |
 | `-c, --channel <channel>` | Channel name (for slack, optional) | - | No |
 | `--smtp-host <host>` | SMTP host (for email) | - | No |
 | `--smtp-port <port>` | SMTP port (for email) | - | No |
 | `--username <username>` | SMTP username (for email) | - | No |
-| `--password <password>` | SMTP password (for email) | - | No |
+| `--password <password>` | SMTP password (for email) (a secret: agents use `--password-file` or `--password-stdin`, never this flag) | - | No |
 | `--from-address <address>` | From email address (for email) | - | No |
 | `--from-name <name>` | From display name (for email, optional) | - | No |
 | `--to-addresses <addresses>` | Comma-separated recipient addresses (for email) | - | No |
 | `--url <url>` | Webhook URL (for webhook) | - | No |
 | `--method <method>` | HTTP method: POST, PUT, PATCH (for webhook, default: POST) | - | No |
 | `--header <header>` | Request header "Name: value" (for webhook, repeatable) | - | No |
-| `--bot-token <token>` | Bot token from @BotFather (for telegram) | - | No |
+| `--bot-token <token>` | Bot token from @BotFather (for telegram) (a secret: agents use `--bot-token-file` or `--bot-token-stdin`, never this flag) | - | No |
 | `--chat-id <id>` | Chat ID, e.g. -1001234567890 or @channelname (for telegram) | - | No |
 | `--topic-id <id>` | Forum topic ID (for telegram, optional) | - | No |
 | `-y, --yes` | Skip confirmation prompts (for automation) | - | No |
@@ -101,19 +101,19 @@ Update a notification provider
 | `--id <id>` | Provider ID | - | Yes |
 | `-n, --name <name>` | New provider name | - | No |
 | `--enabled <enabled>` | Enable or disable (true/false) | - | No |
-| `-w, --webhook-url <url>` | Webhook URL (for slack) | - | No |
+| `-w, --webhook-url <url>` | Webhook URL (for slack) (a secret: agents use `--webhook-url-file` or `--webhook-url-stdin`, never this flag) | - | No |
 | `-c, --channel <channel>` | Channel name (for slack) | - | No |
 | `--smtp-host <host>` | SMTP host (for email) | - | No |
 | `--smtp-port <port>` | SMTP port (for email) | - | No |
 | `--username <username>` | SMTP username (for email) | - | No |
-| `--password <password>` | SMTP password (for email) | - | No |
+| `--password <password>` | SMTP password (for email) (a secret: agents use `--password-file` or `--password-stdin`, never this flag) | - | No |
 | `--from-address <address>` | From email address (for email) | - | No |
 | `--from-name <name>` | From display name (for email) | - | No |
 | `--to-addresses <addresses>` | Comma-separated recipient addresses (for email) | - | No |
 | `--url <url>` | Webhook URL (for webhook) | - | No |
 | `--method <method>` | HTTP method: POST, PUT, PATCH (for webhook) | - | No |
 | `--header <header>` | Request header "Name: value" (for webhook, repeatable; replaces the stored headers) | - | No |
-| `--bot-token <token>` | Bot token from @BotFather (for telegram) | - | No |
+| `--bot-token <token>` | Bot token from @BotFather (for telegram) (a secret: agents use `--bot-token-file` or `--bot-token-stdin`, never this flag) | - | No |
 | `--chat-id <id>` | Chat ID, e.g. -1001234567890 or @channelname (for telegram) | - | No |
 | `--topic-id <id>` | Forum topic ID (for telegram; empty string clears it) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -162,6 +162,8 @@ Show notification provider details
 ### `notifications remove` (alias: `rm`)
 
 Remove a notification provider
+
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
 
 **Options:**
 
@@ -253,6 +255,8 @@ Update a notification route
 #### `notifications routes remove` (alias: `rm`)
 
 Remove a notification route
+
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
 
 **Options:**
 
@@ -372,6 +376,8 @@ Update a Webhook notification provider
 ### `notifications reveal-provider-config`
 
 Reveal notification provider config
+
+**Run by the person, not the agent.** It prints a credential, or a link that leads to one, which belongs in their own terminal and never in an agent session.
 
 **Usage:** `notifications reveal-provider-config <id> <field> [options]`
 

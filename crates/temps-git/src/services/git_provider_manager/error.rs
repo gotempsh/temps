@@ -98,6 +98,17 @@ pub enum GitProviderManagerError {
         reason: String,
     },
 
+    /// The provider returned a clone URL Temps refuses to clone: a local path,
+    /// a non-HTTPS transport, embedded credentials or an internal address.
+    #[error("Refusing to clone repository '{repository}' for git connection {connection_id}: the provider returned clone URL '{url}', and {source}")]
+    UnsafeCloneUrl {
+        connection_id: i32,
+        repository: String,
+        url: String,
+        #[source]
+        source: crate::services::git_provider_manager_trait::CloneUrlValidationError,
+    },
+
     #[error("Queue error: {0}")]
     QueueError(String),
 

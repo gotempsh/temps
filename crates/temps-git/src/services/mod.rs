@@ -3,6 +3,7 @@
 
 pub mod bitbucket_provider;
 pub mod cache;
+mod clone_redirect;
 pub mod connection_health;
 pub mod generic_provider;
 pub mod git_ops;

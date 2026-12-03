@@ -97,6 +97,25 @@ describe('generateDocs', () => {
     expect(await readFile(output, 'utf8')).toBe(await readFile(committedReference, 'utf8'))
   })
 
+  test('puts safety notes in the agent reference and leaves the page for people as it is', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'temps-cli-docs-'))
+    tempDirs.push(directory)
+    const markdown = join(directory, 'COMMANDS.md')
+    const mdx = join(directory, 'page.mdx')
+
+    await generateDocs({ format: 'markdown', output: markdown })
+    await generateDocs({ format: 'mdx', output: mdx })
+
+    const reference = await readFile(markdown, 'utf8')
+    const start = reference.indexOf('### `services import-data`\n')
+    const section = reference.slice(start, reference.indexOf('\n### ', start + 1))
+    expect(section).toContain('**With `--replace`, run by the person, not the agent.**')
+    expect(section).toContain('(a secret: agents use `--source-url-env`, never this flag)')
+    const page = await readFile(mdx, 'utf8')
+    expect(page).not.toContain('run by the person')
+    expect(page).not.toContain('a secret: agents use')
+  })
+
   test('pins examples to the dist-tag that publishes the CLI version', async () => {
     const { npmChannel } = await import('./docs.js')
     expect(npmChannel('0.1.38')).toBe('latest')

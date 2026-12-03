@@ -26,7 +26,8 @@ use tracing::{error, info, warn};
 use utoipa::{OpenApi, ToSchema};
 
 use crate::handlers::audit::{
-    NodeArchitectureChangedAudit, NodePublicIngressChangedAudit, NodeRemovalAudit,
+    NodeArchitectureChangedAudit, NodeLabelsRequestedAudit, NodePublicIngressChangedAudit,
+    NodeRemovalAudit,
 };
 use crate::handlers::types::NodeAdminState;
 use crate::services::cluster_dns::{
@@ -312,7 +313,8 @@ pub struct RegisterNodeResponse {
 pub struct HeartbeatApiRequest {
     /// Resource capacity/usage info as JSON (cpu_usage, memory_usage, etc.)
     pub capacity: Option<serde_json::Value>,
-    /// Updated node labels for scheduling (allows runtime label changes).
+    /// The node's scheduling labels. Others than its own are only a request
+    /// (ADR-124).
     pub labels: Option<serde_json::Value>,
     /// Container inventory for reconciliation (sent on first heartbeat after agent startup).
     /// Each entry has `container_id` and `container_name` of temps-managed containers.
@@ -485,6 +487,14 @@ pub struct HeartbeatResponse {
     /// still succeeds, so a failed ingest never costs the node its liveness.
     /// Absent from older servers, which agents read as `false`.
     pub instances_accepted: bool,
+    /// Whether the labels in this heartbeat are not the node's own: they are
+    /// used only once an operator approves them (ADR-124). Absent from older
+    /// servers, which apply what a heartbeat reports.
+    pub labels_pending: bool,
+    /// Why the labels in this heartbeat are not kept for approval. Absent when
+    /// they are.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub labels_refused: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, ToSchema)]
@@ -496,6 +506,11 @@ pub struct NodeInfoResponse {
     pub role: String,
     pub status: String,
     pub labels: serde_json::Value,
+    /// Labels the node asks for instead of `labels`, unused until they are
+    /// approved (`POST /internal/nodes/{node_id}/labels/approve`). `None` when
+    /// it asks for none.
+    #[serde(default)]
+    pub reported_labels: Option<serde_json::Value>,
     /// Resource capacity/usage metrics from the latest heartbeat
     pub capacity: serde_json::Value,
     pub build_limits: temps_deployer::build_protocol::BuildLimits,
@@ -814,6 +829,7 @@ pub struct ClusterDnsStatusResponse {
         admin_undrain_node,
         admin_remove_node,
         admin_drain_status,
+        crate::handlers::node_labels::approve_node_labels,
         admin_set_node_public_ingress,
         crate::handlers::node_public_ingress::get_public_ingress_settings,
         crate::handlers::node_public_ingress::update_public_ingress_settings,
@@ -911,6 +927,8 @@ pub struct ClusterDnsStatusResponse {
         crate::handlers::node_ssh::CreateSshEnrollmentRequest,
         crate::handlers::node_ssh::NodeSshEnrollmentResponse,
         crate::handlers::node_ssh::NodeSshEnrollmentListResponse,
+        crate::handlers::node_labels::ApproveNodeLabelsRequest,
+        crate::handlers::node_labels::ApproveNodeLabelsResponse,
         SetNodePublicIngressRequest,
         SetNodePublicIngressResponse,
         crate::handlers::node_public_ingress::PublicIngressSettings,
@@ -973,6 +991,10 @@ pub fn configure_admin_routes() -> Router<Arc<NodeAdminState>> {
         .route(
             "/internal/nodes/{node_id}/containers",
             get(admin_list_node_containers),
+        )
+        .route(
+            "/internal/nodes/{node_id}/labels/approve",
+            post(crate::handlers::node_labels::approve_node_labels),
         )
         .route(
             "/internal/nodes/{node_id}/public-ingress",
@@ -2645,7 +2667,7 @@ async fn node_heartbeat(
         overlay_vxlan_vni: reported_vxlan_vni(node_id, request.overlay_vxlan_vni),
     };
 
-    let architecture_change = app_state
+    let changes = app_state
         .node_service
         .heartbeat(node_id, heartbeat)
         .await
@@ -2697,7 +2719,7 @@ async fn node_heartbeat(
     // later — a repointed daemon, or something impersonating the node. The
     // heartbeat is unauthenticated in the user sense (a node token, not a
     // session), hence no user context.
-    if let Some(change) = architecture_change {
+    if let Some(change) = changes.architecture {
         let audit = NodeArchitectureChangedAudit {
             context: AuditContext {
                 // No user: this is a node authenticating with its own token,
@@ -2718,6 +2740,30 @@ async fn node_heartbeat(
         };
         if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
             error!("Failed to create audit log: {}", e);
+        }
+    }
+
+    // Labels decide placement, so other labels are only a request (ADR-124).
+    if let Some(labels) = changes.label_request {
+        info!(
+            node_id,
+            node_name = %node.name,
+            changes = labels.changes.len() + labels.omitted,
+            "Node asks for other scheduling labels"
+        );
+        let audit = NodeLabelsRequestedAudit {
+            context: AuditContext {
+                user_id: 0,
+                ip_address: Some(addr.ip().to_string()),
+                user_agent: format!("temps-agent/node-{node_id}"),
+            },
+            node_id,
+            node_name: node.name.clone(),
+            changes: labels.changes,
+            omitted: labels.omitted,
+        };
+        if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
+            error!(node_id, "Failed to create audit log: {}", e);
         }
     }
 
@@ -2782,6 +2828,8 @@ async fn node_heartbeat(
         status: "ok".to_string(),
         message: "Heartbeat received".to_string(),
         instances_accepted,
+        labels_pending: changes.labels_pending,
+        labels_refused: changes.labels_refused,
     }))
 }
 
@@ -2924,6 +2972,7 @@ fn control_plane_node_response(app_state: &NodeAdminState) -> NodeInfoResponse {
         role: "control-plane".to_string(),
         status: "active".to_string(),
         labels: serde_json::json!({}),
+        reported_labels: None,
         capacity,
         // The control plane is a scheduling target like any node, so it must
         // advertise the platform its own Docker daemon runs — otherwise the
@@ -3016,6 +3065,7 @@ async fn admin_list_nodes(
             role: n.role,
             status: n.status,
             labels: n.labels,
+            reported_labels: n.reported_labels,
             capacity: n.capacity,
             build_limits_revision: crate::services::node_service::build_limits_revision(
                 n.build_limits.as_ref(),
@@ -3117,6 +3167,7 @@ async fn admin_get_node(
         role: node.role,
         status: node.status,
         labels: node.labels,
+        reported_labels: node.reported_labels,
         capacity: node.capacity,
         build_limits_revision: crate::services::node_service::build_limits_revision(
             node.build_limits.as_ref(),
@@ -4543,6 +4594,9 @@ impl From<NodeError> for Problem {
                     .with_value("node_name", node_name.clone())
                     .with_value("placements", placements)
             }
+            NodeError::LabelRequestChanged { .. } => problemdetails::new(StatusCode::CONFLICT)
+                .with_title("Label Request Changed")
+                .with_detail(error.to_string()),
             NodeError::NotFound { ref name } => problemdetails::new(StatusCode::NOT_FOUND)
                 .with_title("Node Not Found")
                 .with_detail(format!("Node '{}' not found", name)),
@@ -5462,6 +5516,7 @@ mod tests {
             overlay_ready_cidr: None,
             overlay_remediation: None,
             overlay_network_name: None,
+            reported_labels: None,
             overlay_vxlan_vni: None,
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
@@ -5650,6 +5705,22 @@ mod tests {
         encryption_service: Arc<temps_core::EncryptionService>,
         test_db_for_enrollment: Arc<sea_orm::DatabaseConnection>,
     ) -> axum::Router {
+        make_app_with_audit(
+            db,
+            config_service,
+            encryption_service,
+            test_db_for_enrollment,
+            Arc::new(RecordingAuditLogger::default()),
+        )
+    }
+
+    fn make_app_with_audit(
+        db: Arc<sea_orm::DatabaseConnection>,
+        config_service: Arc<temps_config::ConfigService>,
+        encryption_service: Arc<temps_core::EncryptionService>,
+        test_db_for_enrollment: Arc<sea_orm::DatabaseConnection>,
+        audit_service: Arc<RecordingAuditLogger>,
+    ) -> axum::Router {
         let node_service = Arc::new(NodeService::new(db.clone()));
         let app_state = Arc::new(NodeAppState {
             node_service,
@@ -5663,7 +5734,7 @@ mod tests {
                 test_db_for_enrollment,
             )),
             alarm_service: None,
-            audit_service: Arc::new(RecordingAuditLogger::default()),
+            audit_service,
             metrics_store: None,
         });
         // The production router is served with connect info; tests use `oneshot`
@@ -6920,6 +6991,74 @@ mod tests {
             .unwrap();
 
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    /// The audit operations one heartbeat from a node carrying `stored` labels
+    /// and reporting `reported` (`None`: reports no labels) leaves behind.
+    async fn heartbeat_label_audits(
+        stored: serde_json::Value,
+        reported: Option<serde_json::Value>,
+    ) -> Vec<String> {
+        let mut node = sample_node();
+        node.token_hash = sha256_hex("test-token");
+        node.labels = stored;
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            // The token check, the heartbeat's read, its locked read when labels
+            // are reported, and its write.
+            .append_query_results((0..4).map(|_| vec![node.clone()]))
+            .into_connection();
+        let audit = Arc::new(RecordingAuditLogger::default());
+        let app = make_app_with_audit(
+            Arc::new(db),
+            config_service_with(AppSettings::default()),
+            Arc::new(
+                temps_core::EncryptionService::new("01234567890123456789012345678901").unwrap(),
+            ),
+            Arc::new(MockDatabase::new(DatabaseBackend::Postgres).into_connection()),
+            audit.clone(),
+        );
+        let mut body = serde_json::json!({ "capacity": {} });
+        if let Some(reported) = reported {
+            body["labels"] = reported;
+        }
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/internal/nodes/1/heartbeat")
+                    .header("content-type", "application/json")
+                    .header("authorization", "Bearer test-token")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let operations = audit.operations.lock().unwrap().clone();
+        operations
+    }
+
+    #[tokio::test]
+    async fn a_heartbeat_that_asks_for_other_labels_is_audited() {
+        assert_eq!(
+            heartbeat_label_audits(
+                serde_json::json!({ "region": "eu" }),
+                Some(serde_json::json!({ "region": "eu", "temps.sh/role": "builder" })),
+            )
+            .await,
+            ["NODE_LABELS_REQUESTED"]
+        );
+    }
+
+    /// Every heartbeat carries the labels, so only a change may be recorded.
+    #[tokio::test]
+    async fn a_heartbeat_with_the_same_or_no_labels_is_not_audited() {
+        let stored = serde_json::json!({ "region": "eu" });
+        for reported in [Some(stored.clone()), None] {
+            assert!(heartbeat_label_audits(stored.clone(), reported)
+                .await
+                .is_empty());
+        }
     }
 
     fn running_report(instance_id: i64) -> temps_workload::stream::InstanceReport {

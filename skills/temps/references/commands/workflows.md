@@ -193,6 +193,8 @@ retry a run
 
 delete a run
 
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
+
 **Usage:** `workflows delete <run-id> [options]`
 
 **Options:**
@@ -265,6 +267,8 @@ Forward preview-environment invocations to a local SDK server
 
 Revoke workflow credential
 
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
+
 **Usage:** `workflows revoke-credential <environment-id> [options]`
 
 **Options:**
@@ -291,6 +295,8 @@ Get workflow credential
 ### `workflows issue-credential`
 
 Issue workflow credential
+
+**Run by the person, not the agent.** It prints a credential, or a link that leads to one, which belongs in their own terminal and never in an agent session.
 
 **Usage:** `workflows issue-credential <environment-id> [options]`
 
@@ -337,6 +343,8 @@ Create workflow grant
 ### `workflows revoke-grant`
 
 Revoke workflow grant
+
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
 
 **Usage:** `workflows revoke-grant <environment-id> <grant-id> [options]`
 
@@ -433,6 +441,8 @@ List workflow project keys
 ### `workflows shred-key`
 
 Shred workflow project key
+
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
 
 **Usage:** `workflows shred-key <key-id> [options]`
 
