@@ -17,28 +17,14 @@ fn job(job_type: &str) -> JobEvidence {
     JobEvidence {
         job_type: job_type.to_string(),
         succeeded: true,
-        started_at: Some(at(200)),
-        finished_at: Some(at(300)),
         source_dir: None,
-        compose_path: None,
-        directory: None,
     }
 }
 
 fn download() -> JobEvidence {
     JobEvidence {
-        started_at: Some(at(100)),
-        finished_at: Some(at(150)),
         source_dir: Some(Path::new(DIRECTORY).join("repository")),
         ..job(DOWNLOAD_JOB)
-    }
-}
-
-fn compose() -> JobEvidence {
-    JobEvidence {
-        compose_path: Some("deploy/stack.yml".to_string()),
-        directory: Some("./apps/web".to_string()),
-        ..job(COMPOSE_JOB)
     }
 }
 
@@ -48,12 +34,11 @@ fn record(jobs: Vec<JobEvidence>) -> DeploymentRecord {
         created_at: at(90),
         finished_at: Some(at(400)),
         ended: true,
-        current: false,
         jobs,
     }
 }
 
-fn account(record: &DeploymentRecord) -> Result<Accounted, Unaccounted> {
+fn account(record: &DeploymentRecord) -> Result<SystemTime, Unaccounted> {
     record.account_for(Path::new(DIRECTORY), created())
 }
 
@@ -71,55 +56,25 @@ fn a_build_accounts_for_everything_until_it_ended() {
         job("BuildImageJob"),
         job("DeployImageJob"),
     ]);
-    assert_eq!(
-        account(&record),
-        Ok(Accounted {
-            until: at(400).into(),
-            generated: Vec::new(),
-        })
-    );
+    assert_eq!(account(&record), Ok(at(400).into()));
 }
 
-/// Services may write from then on.
+/// Whether it started or not, and whatever else the deployment did. Any job
+/// this version does not know may give containers the checkout, too.
 #[test]
-fn compose_accounts_for_the_source_and_the_files_temps_writes() {
-    let accounted = account(&record(vec![download(), compose()])).unwrap();
-    assert_eq!(accounted.until, SystemTime::from(at(150)));
-    let base = Path::new(DIRECTORY).join("repository/apps/web");
-    for name in [
-        ".env.temps",
-        "deploy/stack.yml",
-        "docker-compose.temps-network.yml",
-        "docker-compose.temps-secrets.yml",
-    ] {
-        assert!(accounted.generated.contains(&base.join(name)), "{name}");
+fn a_deployment_that_may_have_run_compose_never_accounts_for_its_directory() {
+    for name in ["DeployComposeJob", "DeployFromAPlugin"] {
+        let mut failed = download();
+        failed.succeeded = false;
+        failed.source_dir = None;
+        for jobs in [
+            vec![download(), job(name)],
+            vec![download(), job("BuildImageJob"), job(name)],
+            vec![failed, job(name)],
+        ] {
+            never(&record(jobs), name);
+        }
     }
-    // Applications keep settings there.
-    assert!(!accounted.generated.contains(&base.join(".env")));
-}
-
-#[test]
-fn a_compose_path_that_leaves_the_checkout_is_not_generated() {
-    let mut job = compose();
-    job.compose_path = Some("../../data".to_string());
-    let accounted = account(&record(vec![download(), job])).unwrap();
-    assert!(accounted
-        .generated
-        .iter()
-        .all(|path| path.ends_with(".env.temps")
-            || path.to_string_lossy().contains("docker-compose.temps-")));
-    let mut job = compose();
-    job.directory = Some("/srv".to_string());
-    let accounted = account(&record(vec![download(), job])).unwrap();
-    assert_eq!(accounted.generated, Vec::<PathBuf>::new());
-}
-
-/// Any job this version does not know may give containers the checkout.
-#[test]
-fn an_unknown_job_counts_as_compose() {
-    let record = record(vec![download(), job("DeployFromAPlugin")]);
-    assert!(record.may_have_mounted());
-    never(&record, "DeployFromAPlugin");
 }
 
 #[test]
@@ -135,7 +90,7 @@ fn every_job_of_the_planner_is_known() {
         };
         seen += 1;
         assert!(
-            name == COMPOSE_JOB || JOBS_WITHOUT_MOUNTS.contains(&name),
+            name == "DeployComposeJob" || JOBS_WITHOUT_MOUNTS.contains(&name),
             "{name} is planned but not classified here"
         );
     }
@@ -143,20 +98,14 @@ fn every_job_of_the_planner_is_known() {
 }
 
 #[test]
-fn a_deployment_that_has_not_ended_or_still_serves_is_not_accounted_for_yet() {
+fn a_deployment_that_has_not_ended_does_not_account_for_anything_yet() {
     let mut running = record(vec![download()]);
     running.ended = false;
     let mut unfinished = record(vec![download()]);
     unfinished.finished_at = None;
-    let mut serving = record(vec![download(), compose()]);
-    serving.current = true;
-    for record in [running, unfinished, serving] {
+    for record in [running, unfinished] {
         assert!(matches!(account(&record), Err(Unaccounted::Yet(_))));
     }
-    // A build's checkout is no part of what serves.
-    let mut serving = record(vec![download(), job("DeployImageJob")]);
-    serving.current = true;
-    assert!(account(&serving).is_ok());
 }
 
 /// Another installation sharing `/tmp`, or a database that was set up again,
@@ -193,15 +142,12 @@ fn a_deployment_that_used_another_directory_does_not_account_for_this_one() {
 }
 
 #[test]
-fn a_failed_download_accounts_for_its_directory_unless_compose_started() {
+fn a_failed_download_accounts_for_its_directory() {
     let mut failed = download();
     failed.succeeded = false;
     failed.source_dir = None;
-    let mut planned = compose();
-    planned.started_at = None;
-    let accounted = account(&record(vec![failed.clone(), planned])).unwrap();
-    assert_eq!(accounted.until, SystemTime::from(at(150)));
-    never(&record(vec![failed, compose()]), "may have used it");
+    let record = record(vec![failed, job("BuildImageJob")]);
+    assert_eq!(account(&record), Ok(at(400).into()));
 }
 
 #[test]
@@ -209,9 +155,6 @@ fn missing_records_account_for_nothing() {
     never(&record(Vec::new()), "no record");
     never(&record(vec![job("BuildImageJob")]), "fetched its source");
     never(&record(vec![download(), download()]), "fetched its source");
-    let mut unknown_end = download();
-    unknown_end.finished_at = None;
-    never(&record(vec![unknown_end, compose()]), "not recorded when");
 }
 
 /// Uploaded source has no deployment in its name, only in the job's record.
@@ -221,25 +164,20 @@ fn uploaded_source_is_accounted_for_by_its_recorded_path_alone() {
     let mut source = download();
     source.job_type = SOURCE_JOB.to_string();
     source.source_dir = Some(directory.to_path_buf());
-    let mut stack = compose();
-    stack.compose_path = None;
-    stack.directory = None;
-    let accounted = record(vec![source.clone(), stack])
-        .account_for(directory, None)
-        .unwrap();
-    assert!(accounted
-        .generated
-        .contains(&directory.join("docker-compose.yml")));
-
-    source.source_dir = None;
-    source.succeeded = false;
-    assert!(record(vec![source]).account_for(directory, None).is_err());
+    let built = record(vec![source.clone(), job("BuildImageJob")]);
+    assert_eq!(built.account_for(directory, None), Ok(at(400).into()));
+    for recorded in [None, Some(PathBuf::from("/tmp"))] {
+        source.source_dir = recorded;
+        source.succeeded = false;
+        let record = record(vec![source.clone()]);
+        assert!(record.account_for(directory, None).is_err());
+    }
 }
 
 mod database {
     use super::*;
     use sea_orm::{ActiveModelTrait, Set};
-    use temps_entities::{preset::Preset, projects, upstream_config::UpstreamList};
+    use temps_entities::{environments, preset::Preset, projects, upstream_config::UpstreamList};
     use temps_test_utils::TestDatabase;
 
     async fn deployed(db: &DbConnection) -> deployments::Model {
@@ -268,7 +206,7 @@ mod database {
         .insert(db)
         .await
         .unwrap();
-        let deployment = deployments::ActiveModel {
+        deployments::ActiveModel {
             project_id: Set(project.id),
             environment_id: Set(environment.id),
             slug: Set("example-1".to_string()),
@@ -279,14 +217,10 @@ mod database {
         }
         .insert(db)
         .await
-        .unwrap();
-        let mut active: environments::ActiveModel = environment.into();
-        active.current_deployment_id = Set(Some(deployment.id));
-        active.update(db).await.unwrap();
-        deployment
+        .unwrap()
     }
 
-    /// The real queries: JSON paths, states, and who serves what.
+    /// The real queries: JSON paths and states.
     #[tokio::test]
     async fn records_are_read_from_the_database() {
         if !temps_test_utils::external_database_configured()
@@ -298,17 +232,12 @@ mod database {
         let test = TestDatabase::with_migrations().await.unwrap();
         let db = test.connection_arc();
         let deployment = deployed(db.as_ref()).await;
-        for (index, (job_type, config, outputs)) in [
+        for (index, (job_type, outputs)) in [
             (
                 SOURCE_JOB,
-                None,
                 Some(serde_json::json!({ "repo_dir": DIRECTORY })),
             ),
-            (
-                COMPOSE_JOB,
-                Some(serde_json::json!({ "compose_path": "c.yml", "directory": "./app" })),
-                None,
-            ),
+            ("DeployComposeJob", None),
         ]
         .into_iter()
         .enumerate()
@@ -320,9 +249,6 @@ mod database {
                 name: Set(job_type.to_string()),
                 status: Set(JobStatus::Success),
                 log_id: Set(format!("log-{index}")),
-                started_at: Set(Some(at(100))),
-                finished_at: Set(Some(at(150))),
-                job_config: Set(config),
                 outputs: Set(outputs),
                 ..Default::default()
             }
@@ -339,7 +265,7 @@ mod database {
         let [record] = found.as_slice() else {
             panic!("{found:?}");
         };
-        assert!(record.ended && record.current);
+        assert!(record.ended);
         assert_eq!(record.finished_at, Some(at(400)));
         let source = record
             .jobs
@@ -348,15 +274,7 @@ mod database {
             .unwrap();
         assert!(source.succeeded);
         assert_eq!(source.source_dir.as_deref(), Some(Path::new(DIRECTORY)));
-        assert_eq!(source.finished_at, Some(at(150)));
-        let stack = record
-            .jobs
-            .iter()
-            .find(|job| job.job_type == COMPOSE_JOB)
-            .unwrap();
-        assert_eq!(stack.compose_path.as_deref(), Some("c.yml"));
-        assert_eq!(stack.directory.as_deref(), Some("./app"));
-        assert!(record.may_have_mounted());
+        assert_eq!(record.jobs.len(), 2);
 
         let wanted = [PathBuf::from(DIRECTORY), PathBuf::from("/tmp/other")];
         let uploaded = records.by_uploaded_source(&wanted).await.unwrap();

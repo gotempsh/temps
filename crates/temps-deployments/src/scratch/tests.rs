@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use super::*;
+use std::time::Duration;
 
 fn mode(path: &Path) -> u32 {
     std::fs::symlink_metadata(path)
@@ -36,7 +37,7 @@ async fn directories_are_private_and_under_the_data_directory() {
     assert_eq!(mode(dir.path()), 0o700);
     assert_eq!(mode(&dir.path().join(LOCK_FILE_NAME)), 0o600);
     let name = dir.path().file_name().unwrap().to_str().unwrap();
-    assert_eq!(DirName::parse(name).unwrap().deployment_id, 7);
+    assert!(name.starts_with("deployment-7-"), "{name}");
 }
 
 #[tokio::test]
@@ -160,7 +161,8 @@ async fn a_failed_removal_keeps_the_lock_file_and_releases_the_lock() {
         "{error}"
     );
     assert!(!dir.path().join("removable").exists(), "the rest is freed");
-    assert!(matches!(lock_existing(dir.path()), LockState::Acquired(_)));
+    let lock = File::open(dir.path().join(LOCK_FILE_NAME)).unwrap();
+    assert!(lock.try_lock().is_ok());
     std::fs::set_permissions(&sealed, std::fs::Permissions::from_mode(0o700)).unwrap();
 }
 
@@ -215,102 +217,95 @@ async fn the_lock_is_held_exactly_as_long_as_the_directory_is_in_use() {
         .create(1)
         .await
         .unwrap();
-    assert!(matches!(lock_existing(dir.path()), LockState::Held));
+    let lock = File::open(dir.path().join(LOCK_FILE_NAME)).unwrap();
+    assert!(matches!(lock.try_lock(), Err(TryLockError::WouldBlock)));
 
     // What a killed process leaves: the directory without its owner.
     let held = dir.take().unwrap();
     drop(held);
-    assert!(matches!(lock_existing(dir.path()), LockState::Acquired(_)));
+    assert!(lock.try_lock().is_ok());
 }
 
-#[test]
-fn a_lock_that_is_a_link_is_not_followed() {
-    let dir = tempfile::tempdir().unwrap();
-    assert!(matches!(lock_existing(dir.path()), LockState::Missing));
-    let target = dir.path().join("target");
-    std::fs::write(&target, "").unwrap();
-    std::os::unix::fs::symlink(&target, dir.path().join(LOCK_FILE_NAME)).unwrap();
-    assert!(matches!(lock_existing(dir.path()), LockState::Unknown(_)));
-}
-
-#[test]
-fn only_scratch_directories_of_the_root_are_removed() {
-    let root = tempfile::tempdir().unwrap();
-    let nested = root.path().join("deployment-1-1700000000-0123456789ab");
-    std::fs::create_dir_all(nested.join("deployment-2-1700000000-0123456789ab")).unwrap();
-    std::fs::create_dir(root.path().join("plugins")).unwrap();
-    let elsewhere = tempfile::tempdir().unwrap();
-    let outside = elsewhere
-        .path()
-        .join("deployment-3-1700000000-0123456789ab");
-    std::fs::create_dir(&outside).unwrap();
-
-    for path in [
-        root.path().to_path_buf(),
-        root.path().join("plugins"),
-        root.path().join("deployment-1"),
-        root.path().join("deployment-1-1700000000-0123456789ab/.."),
-        nested.join("deployment-2-1700000000-0123456789ab"),
-        outside.clone(),
-    ] {
-        let error = remove_scratch_dir(root.path(), &path).unwrap_err();
-        assert!(
-            matches!(error, ScratchError::OutsideRoot { .. }),
-            "{}: {error}",
-            path.display()
-        );
-    }
-    assert!(nested.join("deployment-2-1700000000-0123456789ab").exists());
-    assert!(outside.exists());
-
-    remove_scratch_dir(root.path(), &nested).unwrap();
-    assert!(!nested.exists());
-    remove_scratch_dir(root.path(), &nested).unwrap();
-}
-
-#[test]
-fn directory_names_are_matched_exactly() {
-    let parsed = DirName::parse("deployment-42-1700000000-0123456789ab").unwrap();
-    assert_eq!(
-        (parsed.deployment_id, parsed.created_at_unix),
-        (42, 1_700_000_000)
-    );
-    // Before the nonce was added.
-    assert!(DirName::parse("deployment-42-1700000000").is_some());
-
-    for name in [
-        "",
-        "deployment-",
-        "deployment-42",
-        "deployment-42-",
-        "deployment-42-1700000000-",
-        "deployment-42-1700000000-0123456789a",
-        "deployment-42-1700000000-0123456789abc",
-        "deployment-42-1700000000-0123456789AB",
-        "deployment-42-1700000000-0123456789ab-x",
-        "deployment-042-1700000000",
-        "deployment-+42-1700000000",
-        "deployment--42-1700000000",
-        "deployment-42-17000000x0",
-        "deployment-99999999999-1700000000",
-        "my-deployment-42-1700000000",
-        "deployment-42-1700000000 ",
-    ] {
-        assert!(DirName::parse(name).is_none(), "{name:?}");
+/// Whatever is in the place of the directory, or of the root, by the time the
+/// deployment ends.
+#[tokio::test]
+#[serial_test::serial(deployment_temp_dir_env_var)]
+async fn only_the_directory_that_was_created_is_removed() {
+    for link in [true, false] {
+        for swap_root in [true, false] {
+            let data = tempfile::tempdir().unwrap();
+            let outside = tempfile::tempdir().unwrap();
+            let root = DeploymentScratchRoot::new(data.path());
+            let dir = root.create(1).await.unwrap();
+            let (created, name) = (dir.path(), dir.path().file_name().unwrap());
+            std::fs::create_dir(outside.path().join(name)).unwrap();
+            for directory in [outside.path().to_path_buf(), outside.path().join(name)] {
+                std::fs::write(directory.join("keep"), "x").unwrap();
+            }
+            let swapped = if swap_root {
+                created.parent().unwrap()
+            } else {
+                created
+            };
+            std::fs::rename(swapped, data.path().join("moved")).unwrap();
+            if link {
+                std::os::unix::fs::symlink(outside.path(), swapped).unwrap();
+            } else {
+                std::fs::create_dir_all(created).unwrap();
+                std::fs::write(created.join("keep"), "x").unwrap();
+            }
+            let error = dir.remove().await.unwrap_err();
+            let expected = matches!(
+                error,
+                ScratchError::Replaced { .. } | ScratchError::Remove { .. }
+            );
+            assert!(expected, "{error}");
+            assert!(outside.path().join("keep").exists());
+            assert!(outside.path().join(name).join("keep").exists());
+            assert!(link || created.join("keep").exists());
+            assert!(data.path().join("moved").exists());
+        }
     }
 }
 
-#[test]
-fn a_link_in_place_of_the_directory_is_not_followed() {
-    let outside = tempfile::tempdir().unwrap();
-    std::fs::write(outside.path().join("keep"), "x").unwrap();
+/// Not even the right directory, once it is in another root.
+#[tokio::test]
+#[serial_test::serial(deployment_temp_dir_env_var)]
+async fn nothing_is_removed_from_another_root() {
     let data = tempfile::tempdir().unwrap();
-    let link = data.path().join("deployment-1-1700000000-0123456789ab");
-    std::os::unix::fs::symlink(outside.path(), &link).unwrap();
-    let error = remove_tree(&link).unwrap_err();
-    assert_eq!(error.kind(), std::io::ErrorKind::NotADirectory);
-    let error = remove_scratch_dir(data.path(), &link).unwrap_err();
-    assert!(matches!(error, ScratchError::Remove { .. }), "{error}");
-    assert!(outside.path().join("keep").exists());
-    assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+    let root = DeploymentScratchRoot::new(data.path());
+    let dir = root.create(1).await.unwrap();
+    let moved = data.path().join("moved");
+    std::fs::rename(root.path(), &moved).unwrap();
+    std::fs::create_dir(root.path()).unwrap();
+    std::fs::rename(moved.join(dir.path().file_name().unwrap()), dir.path()).unwrap();
+    let error = dir.remove().await.unwrap_err();
+    assert!(matches!(error, ScratchError::Replaced { .. }), "{error}");
+    assert!(dir.path().exists());
+}
+
+#[tokio::test]
+#[serial_test::serial(deployment_temp_dir_env_var)]
+async fn a_directory_that_is_gone_is_removed() {
+    let data = tempfile::tempdir().unwrap();
+    let root = DeploymentScratchRoot::new(data.path());
+    let dir = root.create(1).await.unwrap();
+    std::fs::remove_dir_all(dir.path()).unwrap();
+    dir.remove().await.unwrap();
+    let dir = root.create(1).await.unwrap();
+    std::fs::remove_dir_all(root.path()).unwrap();
+    dir.remove().await.unwrap();
+}
+
+#[test]
+fn nothing_is_removed_by_path() {
+    let here = include_str!("mod.rs");
+    for word in [
+        "fs::remove_dir",
+        "fs::remove_file",
+        "remove_dir_all",
+        "remove_tree",
+    ] {
+        assert!(!here.contains(word), "mod.rs has '{word}'");
+    }
 }

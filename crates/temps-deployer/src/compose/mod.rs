@@ -42,7 +42,7 @@ mod test_support;
 
 pub use diagnostics::{redact_variable_text, SubstitutedValues};
 pub use exec::{ComposeOutputCallback, ComposeOutputSink};
-pub use files::{EnvFilePlan, EnvFileSource, RESERVED_GENERATED_COMPOSE_FILES};
+pub use files::{EnvFilePlan, EnvFileSource};
 pub use normalize::ComposeRewrite;
 pub use resolve::{CheckedComposeConfiguration, ComposeCheckInput, ResolvedComposeConfiguration};
 pub use support::{

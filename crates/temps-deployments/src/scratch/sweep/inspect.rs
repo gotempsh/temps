@@ -4,10 +4,9 @@
 //! What an abandoned directory holds, read without following links and
 //! without opening or executing anything in it.
 
+use super::super::fs_at::{Dir, Entry, Identity, Kind};
 use super::KeptReason;
-use std::fs::ReadDir;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -40,7 +39,7 @@ pub(super) struct Contents {
     pub unusual: Option<PathBuf>,
     /// A file that databases and similar stores create.
     pub data: Option<PathBuf>,
-    /// A file or link, not one of `generated`, that changed after `deadline`.
+    /// A file or link that changed after `deadline`.
     pub changed: Option<PathBuf>,
     /// Something at the top that no version of Temps puts there.
     pub unexpected: Option<PathBuf>,
@@ -48,25 +47,37 @@ pub(super) struct Contents {
 
 /// What to compare a tree with.
 pub(super) struct Expectation<'a> {
-    pub device: u64,
     pub owner: u32,
     /// Nothing may have changed later than this. Without it nothing counts
     /// as changed.
     pub deadline: Option<SystemTime>,
-    /// Files Temps itself writes after the deadline.
-    pub generated: &'a [PathBuf],
     /// Names allowed at the top; `None` allows any.
     pub top_level: Option<&'a [&'a str]>,
 }
 
-/// Walk the tree at `root`. Anything unreadable, or on another filesystem (a
-/// mount that removal would descend into), is an error.
-pub(super) fn inspect(root: &Path, expected: &Expectation<'_>) -> Result<Contents, KeptReason> {
-    inspect_bounded(root, expected, MAX_ENTRIES)
+impl Expectation<'_> {
+    pub fn owned_by(owner: u32) -> Self {
+        Self {
+            owner,
+            deadline: None,
+            top_level: None,
+        }
+    }
+}
+
+/// Walk the tree of `root`, which is at `path`. Anything unreadable, or on
+/// another filesystem or mount, is an error.
+pub(super) fn inspect(
+    root: Dir,
+    path: &Path,
+    expected: &Expectation<'_>,
+) -> Result<Contents, KeptReason> {
+    inspect_bounded(root, path, expected, MAX_ENTRIES)
 }
 
 pub(super) fn inspect_bounded(
-    root: &Path,
+    root: Dir,
+    path: &Path,
     expected: &Expectation<'_>,
     max_entries: u64,
 ) -> Result<Contents, KeptReason> {
@@ -82,39 +93,50 @@ pub(super) fn inspect_bounded(
         changed: None,
         unexpected: None,
     };
-    let mut open: Vec<Open> = Vec::new();
-    visit(root, expected, &mut contents)?;
-    open.push(Open {
-        path: root.to_path_buf(),
-        entries: read_dir(root)?,
+    let mount = root.identity();
+    let top = root.entry();
+    visit(path, top, &mount, expected, &mut contents)?;
+    let mut open = vec![Open {
+        path: path.to_path_buf(),
+        directory: root,
         late: false,
-    });
+    }];
     while let Some(Open {
-        path: directory,
-        entries,
+        path: directory_path,
+        directory,
         late,
     }) = open.last_mut()
     {
         let in_late = *late;
-        let Some(entry) = entries.next() else {
+        let Some(name) = directory.next_name() else {
             open.pop();
             continue;
         };
-        let entry = entry.map_err(|error| unreadable(directory, &error))?;
-        let path = entry.path();
+        let name = name.map_err(|error| unreadable(directory_path, &error))?;
+        let path = directory_path.join(&name);
+        let entry = directory
+            .stat(&name)
+            .map_err(|error| unreadable(&path, &error))?;
+        let is_late = visit(&path, &entry, &mount, expected, &mut contents)?;
+        let is_directory = entry.kind == Kind::Directory;
+        if in_late && !is_directory {
+            contents.changed.get_or_insert_with(|| path.clone());
+        }
+        let child = if is_directory {
+            let opened = directory.open_entry(&name, &entry);
+            Some(opened.map_err(|error| unreadable(&path, &error))?)
+        } else {
+            None
+        };
         if open.len() == 1 {
             let expected_name = expected.top_level.is_none_or(|names| {
                 names
                     .iter()
-                    .any(|name| entry.file_name().as_bytes() == name.as_bytes())
+                    .any(|known| name.as_bytes() == known.as_bytes())
             });
             if !expected_name {
                 contents.unexpected.get_or_insert_with(|| path.clone());
             }
-        }
-        let visited = visit(&path, expected, &mut contents)?;
-        if in_late && !visited.is_dir {
-            contents.changed.get_or_insert_with(|| path.clone());
         }
         if contents.fingerprint.entries > max_entries {
             return Err(KeptReason::Unproven(format!(
@@ -124,22 +146,16 @@ pub(super) fn inspect_bounded(
         if contents.fingerprint.entries.is_multiple_of(PAUSE_EVERY) {
             std::thread::sleep(PAUSE);
         }
-        if visited.is_dir {
+        if let Some(directory) = child {
             if open.len() >= MAX_DEPTH {
                 return Err(KeptReason::Unproven(format!(
                     "it is nested more than {MAX_DEPTH} directories deep"
                 )));
             }
-            let entries = read_dir(&path)?;
-            // Adding a generated file changed the directory it is in.
-            let generated_into = expected
-                .generated
-                .iter()
-                .any(|file| file.parent() == Some(path.as_path()));
             open.push(Open {
-                late: in_late || (visited.late && !generated_into),
+                late: in_late || is_late,
                 path,
-                entries,
+                directory,
             });
         }
     }
@@ -148,85 +164,68 @@ pub(super) fn inspect_bounded(
 
 struct Open {
     path: PathBuf,
-    entries: ReadDir,
+    directory: Dir,
     /// It, or a directory it is in, changed after the deadline. Files moved in
     /// with a directory keep their own times, so nothing in it is accounted
     /// for. An empty one holds nothing.
     late: bool,
 }
 
-struct Visited {
-    is_dir: bool,
-    late: bool,
-}
-
-/// Record one entry.
+/// Record one entry, and tell whether it changed after the deadline.
 fn visit(
     path: &Path,
+    entry: &Entry,
+    mount: &Identity,
     expected: &Expectation<'_>,
     contents: &mut Contents,
-) -> Result<Visited, KeptReason> {
-    let metadata = std::fs::symlink_metadata(path).map_err(|error| unreadable(path, &error))?;
-    if metadata.dev() != expected.device {
+) -> Result<bool, KeptReason> {
+    if !entry.identity.shares_mount_with(mount) {
         return Err(KeptReason::NotOurs(format!(
-            "'{}' is on another filesystem",
+            "'{}' is on another filesystem or mount",
             path.display()
         )));
     }
-    let kind = metadata.file_type();
     // The inode change time cannot be set by unpacking an archive, `touch`
     // or a restore; the modification time can be ahead of it.
-    let changed = timestamp(metadata.ctime(), metadata.ctime_nsec());
-    let modified = timestamp(metadata.mtime(), metadata.mtime_nsec());
     let fingerprint = &mut contents.fingerprint;
     fingerprint.entries += 1;
-    fingerprint.bytes = fingerprint
-        .bytes
-        .saturating_add(metadata.blocks().saturating_mul(512));
-    fingerprint.last_change = fingerprint.last_change.max(changed).max(modified);
+    fingerprint.bytes = fingerprint.bytes.saturating_add(entry.bytes);
+    fingerprint.last_change = fingerprint
+        .last_change
+        .max(entry.changed)
+        .max(entry.modified);
 
-    if metadata.uid() != expected.owner {
+    if entry.owner != expected.owner {
         contents.other_owner.get_or_insert_with(|| path.into());
     }
-    let late = expected.deadline.is_some_and(|deadline| changed > deadline);
-    if kind.is_dir() {
+    let late = expected
+        .deadline
+        .is_some_and(|deadline| entry.changed > deadline);
+    if entry.kind == Kind::Directory {
         if is_data_directory(path) {
             contents.data.get_or_insert_with(|| path.into());
         }
-        return Ok(Visited { is_dir: true, late });
+        return Ok(late);
     }
-    let usual = kind.is_symlink() || (kind.is_file() && metadata.nlink() == 1);
+    let usual = match entry.kind {
+        Kind::Link => true,
+        Kind::File => entry.links == 1,
+        Kind::Directory | Kind::Other => false,
+    };
     if !usual {
         contents.unusual.get_or_insert_with(|| path.into());
     }
     if is_data_file(path) {
         contents.data.get_or_insert_with(|| path.into());
     }
-    if late && !expected.generated.iter().any(|allowed| allowed == path) {
+    if late {
         contents.changed.get_or_insert_with(|| path.into());
     }
-    Ok(Visited {
-        is_dir: false,
-        late,
-    })
-}
-
-fn read_dir(path: &Path) -> Result<ReadDir, KeptReason> {
-    std::fs::read_dir(path).map_err(|error| unreadable(path, &error))
+    Ok(late)
 }
 
 fn unreadable(path: &Path, error: &std::io::Error) -> KeptReason {
     KeptReason::Unproven(format!("cannot read '{}': {error}", path.display()))
-}
-
-fn timestamp(seconds: i64, nanoseconds: i64) -> SystemTime {
-    let since_epoch = Duration::new(
-        u64::try_from(seconds).unwrap_or(0),
-        u32::try_from(nanoseconds).unwrap_or(0),
-    );
-    SystemTime::UNIX_EPOCH
-        .checked_add(since_epoch)
-        .unwrap_or_else(SystemTime::now)
 }
 
 /// Names that databases, queues and similar stores give their own files. A

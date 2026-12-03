@@ -269,9 +269,9 @@ Worker nodes have no database to read the retention settings from, so they apply
 
 You can also run `docker system df` to see what is using space, and remove unused images. Do not remove images or volumes that belong to running deployments or managed services.
 
-Each deployment works in its own directory under `<data_dir>/deployment-scratch/`: the repository checkout or the uploaded source, the build context sent to Docker, and images on their way to another node. Temps removes it when the deployment ends. A directory that a killed or restarted server left behind is removed at the next start and every hour after that, unless something still uses it or a Compose stack may have written data to it. The server log says what was removed and how large it was.
+Each deployment works in its own directory under `<data_dir>/deployment-scratch/`: the repository checkout or the uploaded source, the build context sent to Docker, and images on their way to another node. Temps removes it when the deployment ends. A directory that a killed server left behind is not removed by Temps. The server log names it once, with its size, and it is listed in [`kept-directories.json`](#tmp-kept) until you remove it: nothing in `deployment-scratch` is removed but by the deployment that created it.
 
-When debugging a build, `TEMPS_DEPLOYMENT_KEEP_TEMP_FILES` keeps the checkout or extracted source of each deployment; build contexts and image transfers are still removed. Unset it afterwards and restart Temps: with it set, leftovers are never cleaned up, and once it is unset the kept directories are handled like any other leftover.
+When debugging a build, `TEMPS_DEPLOYMENT_KEEP_TEMP_FILES` keeps the checkout or extracted source of each deployment; build contexts and image transfers are still removed. Unset it afterwards and restart Temps. The kept directories are then listed like any other leftover, for you to remove.
 
 ### `/tmp` fills up, or memory use is high with nothing running {{ anchor: true, id: 'tmp' }}
 
@@ -282,11 +282,11 @@ findmnt /tmp                        # FSTYPE tmpfs: /tmp is in memory
 sudo du -sh /tmp/temps-deployments/* /tmp/uploaded-source-* 2>/dev/null
 ```
 
-Upgrade Temps. New deployments no longer use `/tmp`, and Temps removes what it can prove to be leftovers there. **Nothing in `/tmp` is removed in the first 24 hours after the first start of the new version.** In that time the server log names the directories that qualify for removal, with their size. One that changed recently is not named and can qualify later, so follow the steps below instead of waiting for the log.
+Upgrade Temps. Checkouts, uploaded source, image transfers and the build contexts of the server no longer use `/tmp`. Builds on worker nodes still write their context to the temp directory of the worker, and it is freed when the build ends. A Temps that runs as root removes what it can prove to be leftovers there. **Nothing in `/tmp` is removed in the first 24 hours after the first start of the new version.** In that time the server log names the directories that qualify for removal, with their size. One that changed recently is not named and can qualify later, so follow the steps below instead of waiting for the log.
 
 #### Rescue data before you upgrade {{ anchor: true, id: 'rescue-tmp' }}
 
-Do this if you deploy Docker Compose stacks with relative volumes, such as `./data:/var/lib/postgresql/data`. Compose runs in the checkout, so such a volume can be a directory inside it: always in versions before 0.1.0-beta.56, and later when the directory exists in the repository. On a tmpfs, a reboot of the host loses it whether you upgrade or not.
+Do this if you deploy Docker Compose stacks with relative volumes, such as `./data:/var/lib/postgresql/data`. Compose runs in the checkout, so such a volume can be a directory inside it: always in versions before 0.1.0-beta.56, and later when the directory exists in the repository. Temps never removes a directory of a deployment that ran or may have run Compose, but on a tmpfs a reboot of the host loses it whether you upgrade or not.
 
 1. List what containers use. Keep these directories for as long as the containers exist:
 
@@ -315,18 +315,21 @@ To make Temps remove nothing at all, start it with `TEMPS_DEPLOYMENT_KEEP_TEMP_F
 
 #### What Temps removes from `/tmp` {{ anchor: true, id: 'tmp-removed' }}
 
-Only a directory for which all of this holds:
+Only directories with exactly the names older versions gave them, directly in one of two places: `/tmp/temps-deployments/deployment-<id>-<time>` (with or without a suffix of 12 digits and letters) and `/tmp/uploaded-source-<project>-<uuid>`. Both places are fixed in the program. The data directory, `TMPDIR`, settings and the database do not change where it removes anything, and it never removes `/tmp`, `/tmp/temps-deployments` or anything outside them.
 
-- It has exactly the name Temps gives one and belongs to the user Temps runs as.
-- No container, running or stopped, mounts anything in it, no process uses it, and nothing is mounted below it. Only root can see what the processes of other users use, so a Temps that runs as another user removes nothing from `/tmp`.
-- The database says that one deployment of this installation used it and that the deployment has ended. If that was a Compose stack, its environment serves another deployment now.
-- No file in it changed or was moved in after the deployment ended. For a Compose stack: after its source was fetched, except for the Compose files Temps writes itself.
-- It holds no database files, sockets, devices, hard links, files of other users or entries Temps did not create.
+A directory is removed only if all of this holds:
+
+- Temps runs as root on Linux, and root owns `/tmp`, the directory and everything in it. Neither `/tmp` nor `/tmp/temps-deployments` is a link, and other users cannot rename what is in them. Temps removes nothing if `/tmp` is a bind mount or is also mounted elsewhere (a container, systemd's `PrivateTmp`), or on kernels before 5.8, which do not tell mounts apart. A filesystem or bind mount inside the directory keeps it.
+- The database says that one deployment of this installation used it, and that deployment has ended. **It neither ran nor may have run Docker Compose.**
+- No container, running or stopped, mounts anything in it and no process uses it. Temps asks its own Docker daemon and looks at every process.
+- No file in it changed or was moved in after the deployment ended, and it holds no database files, sockets, devices, hard links or entries Temps did not create.
 - Nothing in it changed for 24 hours.
+
+What remains is the moment between the last of these checks and the removal, at most 2 seconds and normally milliseconds. A process of root that begins to write into a directory unchanged for 24 hours in that moment can lose what it writes.
 
 #### Directories Temps keeps {{ anchor: true, id: 'tmp-kept' }}
 
-Everything else is kept, and the server log says so once, with the path, the size and the reason. What it kept when it last looked (`updated_at`) is in a file in the data directory, including directories that are still in use. It is absent when there is nothing to list:
+Everything else is kept, and the server log says so once, with the path, the size and the reason. What it kept when it last looked (`updated_at`) is in a file in the data directory, including directories that are still in use. It is absent until there is something to list:
 
 ```bash
 data_dir=~/.temps   # or your TEMPS_DATA_DIR
@@ -338,21 +341,43 @@ sudo cat "$data_dir/deployment-scratch/kept-directories.json"
 | `a container, running or stopped, mounts it` | Move the data into a named volume, redeploy, and remove the old containers. |
 | `in use: ...` | Stop the process it names. |
 | `may hold data: ...` | Look at the file it names. Copy the data you need, then remove the directory. |
-| `not proven disposable: no deployment of this installation ...` | Its project was deleted, or another installation uses the same `/tmp`. Remove it if you recognise it. |
-| `not proven disposable: cannot tell what process ...` | Temps does not run as root. Check as below, then remove it. |
+| `left behind by a Temps process that was killed ...` | Look inside, then remove it. A Compose stack may have its data there: check it as below first. |
+| `not proven disposable: deployment ... ran or may have run 'DeployComposeJob' ...` | It may hold the only copy of an application's data. Copy the data you need, then remove it. |
+| `not proven disposable: no deployment of this installation ...` | Its project was deleted, or another installation uses the same `/tmp`. Copy the data you need, then remove it if you recognise it. |
+| `not proven disposable: Temps does not run as root ...`, `... cannot tell what process ...` | Check it as below, then remove it. |
 | `not proven disposable: ...`, `not only Temps' own: ...` | The reason says what could not be checked. Look inside, then remove it. |
-| `still needed: ...` | Nothing: it is checked again every hour. |
+| `not decided yet: ...` | Nothing: it is checked again every hour. |
 | `waiting before it is removed` | Nothing, or copy what you need: it goes after the 24 hours. |
 | `could not be removed: ...` | Remove it as root. |
 
-To remove one yourself, check it with steps 1 and 2 above. Then check that nothing is mounted in it and that no process uses it. A bind mount can be on the same filesystem, where `--one-file-system` does not stop at it. Stop if one of these prints something:
+To remove one yourself, check it with steps 1 and 2 above. Then check, as root on the host, that no process has anything in it open or mounted:
 
 ```bash
 dir=/tmp/temps-deployments/deployment-12-1700000000   # the one to remove
-findmnt -rno TARGET | grep -F "$dir"
-sudo grep -lF "${dir#/tmp}" /proc/[0-9]*/mountinfo 2>/dev/null
-sudo lsof +D "$dir" 2>/dev/null
+sudo bash -s -- "$dir" <<'EOF'
+dir=$(realpath -e -- "$1") || exit 1
+name=${dir##*/} used=0 failed=0
+for p in /proc/[0-9]*; do
+  # A process that has ended uses nothing.
+  case $(awk '/^State:/ { print $2 }' "$p/status" 2>/dev/null) in ''|Z|X) continue ;; esac
+  for link in "$p/cwd" "$p/root" "$p"/fd/*; do
+    if target=$(readlink -- "$link"); then
+      case $target in "$dir"|"$dir"/*) echo "IN USE: $link -> $target"; used=1 ;; esac
+    elif [ -L "$link" ]; then
+      echo "CANNOT READ: $link"; failed=1
+    fi
+  done
+  if mounts=$(cat "$p/mountinfo" 2>/dev/null); then
+    case $mounts in *"$name"*) echo "MOUNTED: see $p/mountinfo"; used=1 ;; esac
+  elif [ -d "$p" ]; then
+    echo "CANNOT READ: $p/mountinfo"; failed=1
+  fi
+done
+if [ $used = 0 ] && [ $failed = 0 ]; then echo "NOT IN USE: $dir"; fi
+EOF
 ```
+
+Go on only if it prints `NOT IN USE` and nothing else. With `CANNOT READ`, or if it prints nothing, it is not known whether the directory is in use: leave it. A bind mount can be on the same filesystem, where `--one-file-system` below does not stop at it.
 
 Look inside, then delete that one directory, not all of `/tmp`:
 

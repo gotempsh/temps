@@ -28,6 +28,7 @@ impl Proc {
         std::fs::create_dir_all(path.join("ns")).unwrap();
         std::fs::write(path.join("ns/mnt"), "").unwrap();
         std::fs::write(path.join("mountinfo"), mounts).unwrap();
+        let _ = symlink("/", path.join("root"));
         path
     }
 
@@ -63,6 +64,7 @@ fn open_files_and_working_directories_count() {
     for link in ["cwd", "root", "fd/9"] {
         let proc = Proc::new(HOST_MOUNTS);
         let process = proc.process("41", HOST_MOUNTS);
+        let _ = std::fs::remove_file(process.join(link));
         symlink(format!("{DIRECTORY}/repository/data"), process.join(link)).unwrap();
         let used = proc.used_by().expect(link);
         assert!(used.contains("41"), "{used}");
@@ -124,53 +126,19 @@ fn below_a_bind_mount_nothing_is_known() {
 }
 
 #[test]
-fn without_proc_nothing_is_known_on_linux() {
+fn without_proc_nothing_is_known() {
     let empty = tempfile::tempdir().unwrap();
     let found = HostUse::scan(empty.path(), &[PathBuf::from(DIRECTORY)]);
-    assert_eq!(
-        found.unknown_for(Path::new(DIRECTORY)).is_some(),
-        cfg!(target_os = "linux")
-    );
-}
-
-/// The sweep's own lock is not a use; any other file of this process is, and
-/// so is the lock in any other process.
-#[test]
-fn only_the_lock_this_process_holds_does_not_count() {
-    for (pid, file, counts) in [
-        ("41", LOCK_FILE_NAME, false),
-        ("41", "repository/file", true),
-        ("41", "repository/.temps-scratch.lock", true),
-        ("42", LOCK_FILE_NAME, true),
-    ] {
-        let proc = Proc(tempfile::tempdir().unwrap());
-        proc.process("41", HOST_MOUNTS);
-        symlink("41", proc.0.path().join("self")).unwrap();
-        let process = proc.process(pid, HOST_MOUNTS);
-        symlink(format!("{DIRECTORY}/{file}"), process.join("fd/3")).unwrap();
-        assert_eq!(proc.used_by().is_some(), counts, "{pid} {file}");
-    }
-    // Being in the directory counts for this process too.
-    let proc = Proc(tempfile::tempdir().unwrap());
-    let process = proc.process("41", HOST_MOUNTS);
-    symlink("41", proc.0.path().join("self")).unwrap();
-    symlink(format!("{DIRECTORY}/{LOCK_FILE_NAME}"), process.join("cwd")).unwrap();
-    assert!(proc.used_by().is_some());
+    assert!(found.unknown_for(Path::new(DIRECTORY)).is_some());
 }
 
 /// The real thing: this process holds a file open.
-#[cfg(target_os = "linux")]
 #[test]
 fn the_real_proc_shows_an_open_file() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().canonicalize().unwrap();
     let scan = || HostUse::scan(Path::new("/proc"), std::slice::from_ref(&path));
     assert_eq!(scan().used_by(&path), None);
-    // Kernel threads and root's own processes.
-    let is_root = std::fs::metadata("/proc/self").unwrap().uid() == 0;
-    if !is_root {
-        assert!(scan().unknown_for(&path).is_some());
-    }
     let _open = std::fs::File::create(path.join("file")).unwrap();
     assert!(scan().used_by(&path).is_some());
 }
@@ -232,4 +200,42 @@ fn an_unreadable_process_does_not_hide_the_mounts_of_its_namespace() {
         .unwrap();
     std::fs::remove_file(first.path().join("mountinfo")).unwrap();
     assert!(proc.used_by().is_some());
+}
+
+/// One that was read first may list no mounts at all.
+#[test]
+fn a_process_with_another_root_does_not_speak_for_its_namespace() {
+    let proc = Proc::new(HOST_MOUNTS);
+    let mounts = "90 80 0:33 /temps-deployments/deployment-12-1700000000 /x rw - tmpfs x rw\n";
+    for pid in ["41", "42"] {
+        let namespace = proc.process(pid, mounts).join("ns/mnt");
+        if pid == "42" {
+            std::fs::remove_file(&namespace).unwrap();
+            std::fs::hard_link(proc.0.path().join("41/ns/mnt"), &namespace).unwrap();
+        }
+    }
+    let first = std::fs::read_dir(proc.0.path())
+        .unwrap()
+        .flatten()
+        .find(|entry| ["41", "42"].iter().any(|pid| entry.file_name() == *pid))
+        .unwrap()
+        .path();
+    let jail = tempfile::tempdir().unwrap();
+    std::fs::write(first.join("mountinfo"), "").unwrap();
+    std::fs::remove_file(first.join("root")).unwrap();
+    symlink(jail.path(), first.join("root")).unwrap();
+    assert!(proc.used_by().is_some());
+}
+
+/// Not known under which other path, but plainly used under this one.
+#[test]
+fn a_file_open_below_a_bind_mount_counts() {
+    let proc = Proc::new(
+        "25 1 0:50 / / rw - overlay overlay rw\n30 25 8:1 /tmp /tmp rw - ext4 /dev/sda1 rw\n",
+    );
+    assert_eq!(proc.used_by(), None);
+    let process = proc.process("41", "");
+    symlink(format!("{DIRECTORY}/file"), process.join("fd/3")).unwrap();
+    assert!(proc.used_by().is_some());
+    assert!(proc.unknown().is_some());
 }

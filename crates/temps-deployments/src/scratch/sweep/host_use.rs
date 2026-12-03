@@ -5,7 +5,6 @@
 //! Docker daemon cannot: containers of another engine, context or user, plain
 //! processes, and mounts below the directory.
 
-use super::super::LOCK_FILE_NAME;
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -16,20 +15,24 @@ use std::path::{Path, PathBuf};
 const MAX_LINE: u64 = 64 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Mount {
-    device: String,
+pub(super) struct Mount {
+    pub id: u64,
+    pub device: String,
     /// The directory of the filesystem that is mounted.
-    root: PathBuf,
-    mount_point: PathBuf,
+    pub root: PathBuf,
+    pub mount_point: PathBuf,
 }
 
 /// `<id> <parent> <major:minor> <root> <mount point> <options>...`
 fn parse_mount(line: &[u8]) -> Option<Mount> {
-    let mut fields = line.split(|byte| *byte == b' ').skip(2);
+    let mut fields = line.split(|byte| *byte == b' ');
+    let id = std::str::from_utf8(fields.next()?).ok()?.parse().ok()?;
+    fields.next();
     let device = std::str::from_utf8(fields.next()?).ok()?.to_string();
     let root = unescape(fields.next()?);
     let mount_point = unescape(fields.next()?);
     Some(Mount {
+        id,
         device,
         root,
         mount_point,
@@ -60,7 +63,7 @@ fn unescape(field: &[u8]) -> PathBuf {
     PathBuf::from(std::ffi::OsString::from_vec(bytes))
 }
 
-fn read_mounts(path: &Path, mut each: impl FnMut(Mount)) -> std::io::Result<()> {
+pub(super) fn read_mounts(path: &Path, mut each: impl FnMut(Mount)) -> std::io::Result<()> {
     use std::io::Read;
     let mut reader = BufReader::new(std::fs::File::open(path)?);
     let mut line = Vec::new();
@@ -97,14 +100,10 @@ pub(super) struct HostUse {
 }
 
 impl HostUse {
-    /// Look at every process. Without a `/proc` (macOS, for development)
-    /// there is nothing to see and no container shares this filesystem.
+    /// Look at every process.
     pub(super) fn scan(proc_root: &Path, directories: &[PathBuf]) -> Self {
         let mut found = Self::default();
-        if directories.is_empty() || !proc_root.join("self/mountinfo").exists() {
-            if cfg!(target_os = "linux") {
-                found.all_unknown(directories, "/proc is not available");
-            }
+        if directories.is_empty() {
             return found;
         }
         let mut own = Vec::new();
@@ -139,6 +138,14 @@ impl HostUse {
                     .insert(directory.clone(), "its mount is not listed".to_string());
                 continue;
             };
+            if let Ok(relative) = directory.strip_prefix(&mount.mount_point) {
+                located.paths.insert(directory.clone());
+                located
+                    .by_device
+                    .entry(mount.device.clone())
+                    .or_default()
+                    .insert(mount.root.join(relative), directory.clone());
+            }
             if mount.root != Path::new("/") && mount.mount_point != Path::new("/") {
                 // A bind mount: a container runtime outside this mount
                 // namespace (Temps in a container, systemd's PrivateTmp)
@@ -151,15 +158,6 @@ impl HostUse {
                         mount.mount_point.display()
                     ),
                 );
-                continue;
-            }
-            if let Ok(relative) = directory.strip_prefix(&mount.mount_point) {
-                located.paths.insert(directory.clone());
-                located
-                    .by_device
-                    .entry(mount.device.clone())
-                    .or_default()
-                    .insert(mount.root.join(relative), directory.clone());
             }
         }
         found.scan_processes(proc_root, &located);
@@ -182,25 +180,32 @@ impl HostUse {
                 return;
             }
         };
-        let this_process = std::fs::read_link(proc_root.join("self")).ok();
         let mut namespaces = HashSet::new();
-        for process in processes.flatten() {
+        for process in processes {
+            let process = match process {
+                Ok(process) => process,
+                Err(error) => {
+                    blind.get_or_insert_with(|| format!("cannot read /proc: {error}"));
+                    continue;
+                }
+            };
             let name = process.file_name();
             if !name.as_bytes().iter().all(u8::is_ascii_digit) {
                 continue;
             }
             let process = process.path();
-            let is_this = this_process.as_deref() == Some(Path::new(&name));
             let pid = name.to_string_lossy();
             for link in ["cwd", "root"] {
-                if let Err(error) = self.note_link(&process.join(link), &pid, false, located) {
+                if let Err(error) = self.note_link(&process.join(link), &pid, located) {
                     blind.get_or_insert_with(|| cannot_read(&pid, link, &error));
                 }
             }
             match std::fs::read_dir(process.join("fd")) {
                 Ok(entries) => {
-                    for entry in entries.flatten() {
-                        if let Err(error) = self.note_link(&entry.path(), &pid, is_this, located) {
+                    for entry in entries {
+                        let noted =
+                            entry.and_then(|entry| self.note_link(&entry.path(), &pid, located));
+                        if let Err(error) = noted.or_else(unless_gone) {
                             blind.get_or_insert_with(|| cannot_read(&pid, "fd", &error));
                         }
                     }
@@ -210,9 +215,13 @@ impl HostUse {
                     blind.get_or_insert_with(|| cannot_read(&pid, "fd", &error));
                 }
             }
+            // A process lists no mounts outside its root directory.
             let namespace = std::fs::metadata(process.join("ns/mnt"))
-                .ok()
-                .map(|link| link.ino());
+                .and_then(|namespace| {
+                    let root = std::fs::metadata(process.join("root"))?;
+                    Ok((namespace.ino(), root.dev(), root.ino()))
+                })
+                .ok();
             if namespace.is_some_and(|namespace| namespaces.contains(&namespace)) {
                 continue;
             }
@@ -254,15 +263,7 @@ impl HostUse {
         }
     }
 
-    /// The sweep holds the lock of a directory it is about to remove, which
-    /// nobody else can then, so its own (`own_lock_is_fine`) is no use of it.
-    fn note_link(
-        &mut self,
-        link: &Path,
-        pid: &str,
-        own_lock_is_fine: bool,
-        located: &Located,
-    ) -> std::io::Result<()> {
+    fn note_link(&mut self, link: &Path, pid: &str, located: &Located) -> std::io::Result<()> {
         let target = match std::fs::read_link(link) {
             Ok(target) => target,
             Err(error) if is_gone(&error) => return Ok(()),
@@ -272,9 +273,6 @@ impl HostUse {
             .ancestors()
             .find(|path| located.paths.contains(*path))
         {
-            if own_lock_is_fine && target == directory.join(LOCK_FILE_NAME) {
-                return Ok(());
-            }
             self.used
                 .entry(directory.to_path_buf())
                 .or_insert_with(|| format!("process {pid} uses '{}'", target.display()));
@@ -305,6 +303,14 @@ fn is_gone(error: &std::io::Error) -> bool {
         || [libc::ESRCH, libc::EINVAL]
             .into_iter()
             .any(|code| error.raw_os_error() == Some(code))
+}
+
+fn unless_gone(error: std::io::Error) -> std::io::Result<()> {
+    if is_gone(&error) {
+        Ok(())
+    } else {
+        Err(error)
+    }
 }
 
 fn cannot_read(pid: &str, what: &str, error: &std::io::Error) -> String {

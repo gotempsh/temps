@@ -57,9 +57,12 @@ pub(super) fn cleanup_since(root: &Path, now: SystemTime) -> Result<SystemTime, 
             let recorded = text.trim().parse().ok().and_then(|seconds| {
                 SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(seconds))
             });
-            // Unreadable, or from a clock that was ahead: start again, later
-            // rather than sooner.
-            if let Some(recorded) = recorded.filter(|recorded| *recorded <= now) {
+            // Unreadable, or not from a clock that was right: start again,
+            // later rather than sooner.
+            let floor = SystemTime::UNIX_EPOCH + Duration::from_secs(EARLIEST_CLOCK);
+            if let Some(recorded) =
+                recorded.filter(|recorded| *recorded >= floor && *recorded <= now)
+            {
                 return Ok(recorded);
             }
         }
@@ -77,18 +80,15 @@ pub(super) fn cleanup_since(root: &Path, now: SystemTime) -> Result<SystemTime, 
     Ok(now)
 }
 
-/// Write what is kept, or remove the file when nothing is.
+/// Write what is kept. Nothing, only where something was written before.
 pub(super) fn write_report(root: &Path, kept: &[KeptDirectory]) -> Result<(), SweepError> {
     let path = root.join(REPORT_FILE);
     let failed = |source| SweepError::State {
         path: path.display().to_string(),
         source,
     };
-    if kept.is_empty() {
-        return match std::fs::remove_file(&path) {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(failed(error)),
-            _ => Ok(()),
-        };
+    if kept.is_empty() && std::fs::symlink_metadata(&path).is_err() {
+        return Ok(());
     }
     super::super::prepare_root(root)?;
     let report = KeptReport {

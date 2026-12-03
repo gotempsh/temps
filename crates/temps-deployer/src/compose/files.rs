@@ -36,7 +36,7 @@ use yaml_serde::Value;
 /// when labels exist and was therefore reachable. One refactor making the
 /// secrets override conditional would have reopened the escape, so the lists
 /// are now the same list.
-pub const RESERVED_GENERATED_COMPOSE_FILES: &[&str] = &[
+pub(crate) const RESERVED_GENERATED_COMPOSE_FILES: &[&str] = &[
     "docker-compose.temps-env.yml",
     "docker-compose.temps-network.yml",
     "docker-compose.temps-override.yml",

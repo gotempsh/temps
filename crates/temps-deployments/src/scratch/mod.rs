@@ -10,18 +10,24 @@
 //!
 //! A [`DeploymentScratchDir`] is owned by the job that created it, not found
 //! again through the workflow context: whatever path a workflow leaves by, the
-//! directory is removed when the job cleans up or is dropped. What a killed
-//! process leaves behind is removed by the [`sweep`].
+//! directory is removed when the job cleans up or is dropped, and nothing in
+//! its place. What a killed process leaves behind is reported by the sweep.
 
+mod fs_at;
+/// Only on Linux: elsewhere there is nothing to tell who uses a directory.
+#[cfg(target_os = "linux")]
 pub mod sweep;
 
+use fs_at::{Dir, Identity, Removal};
+use rustix::fs::Mode;
 use serde::Serialize;
+use std::ffi::{OsStr, OsString};
 use std::fs::{DirBuilder, File, OpenOptions, TryLockError};
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 use thiserror::Error;
 
 /// Directory under the data directory that holds every scratch directory.
@@ -31,9 +37,6 @@ pub use temps_deployer::SCRATCH_DIR_NAME;
 /// process that can see the directory can tell an abandoned one from a live
 /// one. The kernel releases it when the owner dies, however it dies.
 pub(crate) const LOCK_FILE_NAME: &str = ".temps-scratch.lock";
-
-const REMOVE_ATTEMPTS: u32 = 3;
-const REMOVE_RETRY_DELAY: Duration = Duration::from_millis(200);
 
 #[derive(Debug, Error)]
 pub enum ScratchError {
@@ -58,8 +61,8 @@ pub enum ScratchError {
     #[error("The system clock is before 1970, so no scratch directory can be named for deployment {deployment_id}")]
     ClockBeforeEpoch { deployment_id: i32 },
 
-    #[error("Refusing to remove '{path}': it is not a deployment scratch directory of '{root}'")]
-    OutsideRoot { path: String, root: String },
+    #[error("Refusing to remove '{path}': it is not the deployment scratch directory that was created there")]
+    Replaced { path: String },
 
     #[error("Failed to remove deployment scratch directory '{path}': {source}")]
     Remove {
@@ -83,7 +86,7 @@ pub enum ScratchError {
 /// reference.
 ///
 /// It disables cleanup on every path, including successful deployments and
-/// the sweep of abandoned directories, so leaving it set fills the disk. The
+/// the sweep of old directories in `/tmp`, so leaving it set fills the disk. The
 /// first check emits a one-time warning so an operator who set it for a debug
 /// session and forgot to unset it sees it in the server logs, not only in a
 /// single deployment's log.
@@ -177,37 +180,50 @@ fn create_dir(
     // Deployment ID and second alone are not unique: two processes sharing
     // the data directory can start the same deployment ID in one second.
     let nonce = uuid::Uuid::new_v4().simple().to_string();
-    let path = root.join(format!(
+    let name = OsString::from(format!(
         "deployment-{deployment_id}-{created_at}-{}",
         &nonce[..12]
     ));
+    let path = root.join(&name);
     let create_error = |source| ScratchError::Create {
         deployment_id,
         path: path.display().to_string(),
         source,
     };
-    DirBuilder::new()
-        .mode(0o700)
-        .create(&path)
+    let root_dir = Dir::open_path(&root).map_err(create_error)?;
+    root_dir
+        .create_dir(&name, Mode::RWXU)
         .map_err(create_error)?;
-    let lock = match lock_new_dir(&path, deployment_id) {
-        Ok(lock) => lock,
+    let prepared = root_dir
+        .open(&name)
+        .and_then(|created| Ok((created.identity(), lock_new_dir(&path, deployment_id)?)));
+    let (identity, lock) = match prepared {
+        Ok(prepared) => prepared,
         Err(source) => {
-            let error = create_error(source);
-            if let Err(cleanup) = std::fs::remove_dir_all(&path) {
+            // Nothing but the lock can be in it.
+            let lock = OsStr::new(LOCK_FILE_NAME);
+            let _ = root_dir.open(&name).and_then(|dir| dir.remove_file(lock));
+            if let Err(cleanup) = root_dir.remove_dir(&name) {
                 tracing::warn!(
                     path = %path.display(),
                     error = %cleanup,
                     "Failed to remove a scratch directory that could not be prepared"
                 );
             }
-            return Err(error);
+            return Err(create_error(source));
         }
     };
     Ok(DeploymentScratchDir {
         path: path.clone(),
         keep,
-        held: Mutex::new(Some(Held { root, path, lock })),
+        held: Mutex::new(Some(Held {
+            root,
+            root_identity: root_dir.identity(),
+            name,
+            path,
+            identity,
+            lock,
+        })),
     })
 }
 
@@ -255,12 +271,12 @@ fn lock_new_dir(path: &Path, deployment_id: i32) -> std::io::Result<File> {
             ));
         }
         // A filesystem without `flock` (some network mounts). The sweep
-        // cannot take the lock either, so it leaves the directory alone.
+        // cannot tell either whether the directory is in use.
         tracing::warn!(
             path = %path.display(),
             error = %error,
-            "Could not lock a deployment scratch directory; if this process is killed, the \
-             directory has to be removed by hand"
+            "Could not lock a deployment scratch directory, so it cannot be told whether it is \
+             in use"
         );
     }
     let info = serde_json::to_vec(&LockInfo {
@@ -275,7 +291,10 @@ fn lock_new_dir(path: &Path, deployment_id: i32) -> std::io::Result<File> {
 #[derive(Debug)]
 struct Held {
     root: PathBuf,
+    root_identity: Identity,
+    name: OsString,
     path: PathBuf,
+    identity: Identity,
     lock: File,
 }
 
@@ -357,155 +376,56 @@ impl Drop for DeploymentScratchDir {
 }
 
 impl Held {
+    /// Remove the directory this process created, and nothing in its place.
     fn remove(self) -> Result<(), ScratchError> {
-        let removed = remove_scratch_dir(&self.root, &self.path);
-        // The lock must outlive the directory: with it released, the sweep
-        // may start on the same one.
+        let removed = self.remove_created();
+        // The lock must outlive the directory: it tells that it is in use.
         drop(self.lock);
         removed
     }
-}
 
-/// Remove `path`, which must be a scratch directory directly under `root`.
-///
-/// Checked here rather than trusted at each call site, so a caller that
-/// builds the wrong path (a bad join, a variable mix-up) cannot turn into a
-/// silent `rm -rf` of something that is not a scratch directory.
-pub(crate) fn remove_scratch_dir(root: &Path, path: &Path) -> Result<(), ScratchError> {
-    let is_scratch_dir = path.parent() == Some(root)
-        && path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| DirName::parse(name).is_some());
-    if !is_scratch_dir {
-        return Err(ScratchError::OutsideRoot {
-            path: path.display().to_string(),
-            root: root.display().to_string(),
-        });
-    }
-    remove_tree(path).map_err(|source| ScratchError::Remove {
-        path: path.display().to_string(),
-        source,
-    })
-}
-
-/// Remove a directory tree, making read-only directories writable and
-/// retrying while something is still writing to it.
-pub(crate) fn remove_tree(path: &Path) -> std::io::Result<()> {
-    let mut attempt = 1;
-    loop {
-        let error = match remove_once(path) {
-            Ok(()) => return Ok(()),
+    fn remove_created(&self) -> Result<(), ScratchError> {
+        let failed = |source| ScratchError::Remove {
+            path: self.path.display().to_string(),
+            source,
+        };
+        let replaced = || ScratchError::Replaced {
+            path: self.path.display().to_string(),
+        };
+        let root = match Dir::open_path(&self.root) {
+            Ok(root) => root,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => error,
+            Err(error) => return Err(failed(error)),
         };
-        if attempt >= REMOVE_ATTEMPTS {
-            return Err(error);
+        if root.identity() != self.root_identity {
+            return Err(replaced());
         }
-        attempt += 1;
-        match error.kind() {
-            std::io::ErrorKind::PermissionDenied => make_directories_writable(path),
-            std::io::ErrorKind::DirectoryNotEmpty => std::thread::sleep(REMOVE_RETRY_DELAY),
-            _ => return Err(error),
-        }
-    }
-}
-
-/// Remove everything that can be removed and report the first failure. The
-/// lock file goes last: without it, a directory that could only be removed
-/// in part would no longer be recognised as an abandoned one.
-fn remove_once(path: &Path) -> std::io::Result<()> {
-    if !std::fs::symlink_metadata(path)?.is_dir() {
-        return Err(std::io::ErrorKind::NotADirectory.into());
-    }
-    let mut failed = None;
-    for entry in std::fs::read_dir(path)? {
-        let entry = entry?;
-        if entry.file_name() == LOCK_FILE_NAME {
-            continue;
-        }
-        let result = match entry.file_type() {
-            Ok(kind) if kind.is_dir() => std::fs::remove_dir_all(entry.path()),
-            Ok(_) => std::fs::remove_file(entry.path()),
-            Err(error) => Err(error),
+        let entry = match root.stat(&self.name) {
+            Ok(entry) => entry,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(failed(error)),
         };
-        match result {
+        if entry.identity != self.identity {
+            return Err(replaced());
+        }
+        let mut created = root.open_entry(&self.name, &entry).map_err(failed)?;
+        // The lock file goes last: without it, a directory that could only be
+        // removed in part would no longer be recognised as a scratch one.
+        let lock = OsStr::new(LOCK_FILE_NAME);
+        created
+            .remove_contents(&Removal {
+                owner: None,
+                best_effort: true,
+                keep: Some(lock),
+            })
+            .map_err(failed)?;
+        match created.remove_file(lock) {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                failed.get_or_insert(error);
+                return Err(failed(error))
             }
             _ => {}
         }
-    }
-    if let Some(error) = failed {
-        return Err(error);
-    }
-    match std::fs::remove_file(path.join(LOCK_FILE_NAME)) {
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
-        _ => {}
-    }
-    std::fs::remove_dir(path)
-}
-
-/// Give the owner full access to every directory of the tree that can be
-/// opened. Only ever adds owner bits, on descriptors opened without following
-/// a link; what cannot be changed is reported by the removal that follows.
-fn make_directories_writable(path: &Path) {
-    let mut pending = vec![path.to_path_buf()];
-    while let Some(directory) = pending.pop() {
-        let opened = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
-            .open(&directory);
-        let Ok(opened) = opened else { continue };
-        if let Ok(metadata) = opened.metadata() {
-            let mode = metadata.permissions().mode() & 0o7777;
-            if mode & 0o700 != 0o700 {
-                let _ = opened.set_permissions(std::fs::Permissions::from_mode(mode | 0o700));
-            }
-        }
-        let Ok(entries) = std::fs::read_dir(&directory) else {
-            continue;
-        };
-        pending.extend(
-            entries
-                .flatten()
-                .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-                .map(|entry| entry.path()),
-        );
-    }
-}
-
-/// A scratch directory's parsed name: `deployment-<id>-<unix seconds>-<nonce>`.
-/// Versions that kept checkouts in `/tmp` first left out the nonce.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct DirName {
-    pub deployment_id: i32,
-    pub created_at_unix: u64,
-}
-
-impl DirName {
-    pub(crate) fn parse(name: &str) -> Option<Self> {
-        fn number<T: std::str::FromStr + std::fmt::Display>(part: &str) -> Option<T> {
-            let value: T = part.parse().ok()?;
-            // Only the exact spelling the creator wrote: no sign, no zeros.
-            (value.to_string() == part).then_some(value)
-        }
-        let mut parts = name.strip_prefix("deployment-")?.split('-');
-        let deployment_id = number(parts.next()?)?;
-        let created_at_unix = number(parts.next()?)?;
-        if let Some(nonce) = parts.next() {
-            let is_nonce = nonce.len() == 12
-                && nonce
-                    .bytes()
-                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
-            if !is_nonce || parts.next().is_some() {
-                return None;
-            }
-        }
-        Some(Self {
-            deployment_id,
-            created_at_unix,
-        })
+        root.remove_dir(&self.name).map_err(failed)
     }
 }
 
@@ -531,42 +451,6 @@ impl ScratchSlot {
             Some(dir) => dir.remove().await,
             None => Ok(()),
         }
-    }
-}
-
-/// Whether the lock of the scratch directory at `path` is held.
-#[derive(Debug)]
-pub(crate) enum LockState {
-    /// Nobody holds it; now this process does, until the file is dropped.
-    Acquired(#[allow(dead_code, reason = "held for its lock, never read")] File),
-    Held,
-    /// The directory carries no lock file.
-    Missing,
-    /// Whether it is held cannot be told.
-    Unknown(std::io::Error),
-}
-
-pub(crate) fn lock_existing(path: &Path) -> LockState {
-    let opened = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path.join(LOCK_FILE_NAME));
-    let file = match opened {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return LockState::Missing,
-        Err(error) => return LockState::Unknown(error),
-    };
-    match file.metadata() {
-        Ok(metadata) if metadata.is_file() => {}
-        Ok(_) => {
-            return LockState::Unknown(std::io::Error::other("the lock is not a regular file"))
-        }
-        Err(error) => return LockState::Unknown(error),
-    }
-    match file.try_lock() {
-        Ok(()) => LockState::Acquired(file),
-        Err(TryLockError::WouldBlock) => LockState::Held,
-        Err(TryLockError::Error(error)) => LockState::Unknown(error),
     }
 }
 

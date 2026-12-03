@@ -625,8 +625,9 @@ impl TempsPlugin for DeploymentsPlugin {
                 .with_config_service(config_service.clone())
                 .with_orphan_sweeper(orphan_sweeper),
             );
-            // Checkouts a killed process left behind. In the background: the
-            // first sweep may delete gigabytes and must not delay startup.
+            // Checkouts that older versions left in /tmp. In the background:
+            // the first sweep may delete gigabytes and must not delay startup.
+            #[cfg(target_os = "linux")]
             crate::scratch::sweep::ScratchSweeper::new(
                 &crate::scratch::DeploymentScratchRoot::new(&config_service.data_dir()),
                 Arc::new(crate::scratch::sweep::DockerContainerMounts::new(

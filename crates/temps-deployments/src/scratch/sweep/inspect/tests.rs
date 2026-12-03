@@ -5,13 +5,11 @@ use super::*;
 
 fn expectation(root: &Path) -> Expectation<'static> {
     let metadata = std::fs::metadata(root).unwrap();
-    Expectation {
-        device: metadata.dev(),
-        owner: metadata.uid(),
-        deadline: None,
-        generated: &[],
-        top_level: None,
-    }
+    Expectation::owned_by(std::os::unix::fs::MetadataExt::uid(&metadata))
+}
+
+fn inspect(root: &Path, expected: &Expectation<'_>) -> Result<Contents, KeptReason> {
+    super::inspect(Dir::open_path(root).unwrap(), root, expected)
 }
 
 fn tree() -> tempfile::TempDir {
@@ -103,6 +101,12 @@ fn what_changed_after_the_deadline_is_found_even_with_an_old_modification_time()
         .unwrap()
         .set_modified(old)
         .unwrap();
+    for directory in ["repository/src", "repository", "."] {
+        std::fs::File::open(root.path().join(directory))
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+    }
     let mut expected = expectation(root.path());
 
     expected.deadline = Some(SystemTime::now() + Duration::from_secs(60));
@@ -111,36 +115,6 @@ fn what_changed_after_the_deadline_is_found_even_with_an_old_modification_time()
     expected.deadline = Some(SystemTime::now() - Duration::from_secs(60));
     let changed = inspect(root.path(), &expected).unwrap().changed;
     assert_eq!(changed, Some(file));
-
-    // By its own times, not by those of the directory it is in.
-    let source = root.path().join("repository/src");
-    expected.deadline = Some(old + Duration::from_secs(60));
-    let directories = [source.clone(), root.path().join("repository")];
-    let generated: Vec<_> = directories.iter().map(|dir| dir.join("x")).collect();
-    expected.generated = &generated;
-    let changed = inspect(root.path(), &expected).unwrap().changed;
-    assert_eq!(changed, Some(source.join("main.go")));
-}
-
-#[test]
-fn only_the_named_generated_files_may_change_after_the_deadline() {
-    let root = tempfile::tempdir().unwrap();
-    let generated = root.path().join("repository/.env.temps");
-    std::fs::create_dir(root.path().join("repository")).unwrap();
-    std::fs::write(&generated, "x").unwrap();
-    let allowed = [generated];
-    let mut expected = expectation(root.path());
-    expected.deadline = Some(SystemTime::UNIX_EPOCH);
-    expected.generated = &allowed;
-    // Nor does the directory they are written to.
-    assert_eq!(inspect(root.path(), &expected).unwrap().changed, None);
-
-    let other = root.path().join("repository/.env");
-    std::fs::write(&other, "x").unwrap();
-    assert_eq!(
-        inspect(root.path(), &expected).unwrap().changed,
-        Some(other)
-    );
 }
 
 #[test]
@@ -207,11 +181,15 @@ fn links_are_not_followed() {
 fn a_tree_too_large_or_too_deep_to_check_is_an_error() {
     let root = tree();
     let expected = expectation(root.path());
+    let bounded = |entries| {
+        let opened = Dir::open_path(root.path()).unwrap();
+        inspect_bounded(opened, root.path(), &expected, entries)
+    };
     assert!(matches!(
-        inspect_bounded(root.path(), &expected, 3),
+        bounded(3),
         Err(KeptReason::Unproven(why)) if why.contains("more than 3 entries")
     ));
-    assert!(inspect_bounded(root.path(), &expected, 4).is_ok());
+    assert!(bounded(4).is_ok());
 
     let mut deep = root.path().to_path_buf();
     for _ in 0..=MAX_DEPTH {
@@ -225,16 +203,9 @@ fn a_tree_too_large_or_too_deep_to_check_is_an_error() {
 }
 
 #[test]
-fn another_filesystem_or_an_unreadable_directory_is_an_error() {
+fn an_unreadable_directory_is_an_error() {
     use std::os::unix::fs::PermissionsExt;
     let root = tree();
-    let mut expected = expectation(root.path());
-    expected.device += 1;
-    assert!(matches!(
-        inspect(root.path(), &expected),
-        Err(KeptReason::NotOurs(_))
-    ));
-
     let sealed = root.path().join("repository/src");
     std::fs::set_permissions(&sealed, std::fs::Permissions::from_mode(0o000)).unwrap();
     if std::fs::read_dir(&sealed).is_err() {
@@ -244,6 +215,22 @@ fn another_filesystem_or_an_unreadable_directory_is_an_error() {
         ));
     }
     std::fs::set_permissions(&sealed, std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+/// A filesystem of its own, which every Linux process can see.
+#[test]
+fn another_filesystem_is_an_error() {
+    let outer = Dir::open_path(Path::new("/")).unwrap();
+    let proc = Dir::open_path(Path::new("/proc")).unwrap();
+    let mut contents = inspect(tree().path(), &Expectation::owned_by(0)).unwrap();
+    let visited = visit(
+        Path::new("/proc"),
+        proc.entry(),
+        &outer.identity(),
+        &Expectation::owned_by(0),
+        &mut contents,
+    );
+    assert!(matches!(visited, Err(KeptReason::NotOurs(_))));
 }
 
 /// Files that are moved along with their directory keep all their times.
@@ -261,19 +248,10 @@ fn what_is_in_a_directory_that_was_moved_in_counts_as_changed() {
     std::fs::rename(elsewhere.path().join("data"), &into).unwrap();
     let mut expected = expectation(root.path());
     expected.deadline = Some(deadline);
-    let file = into.join("base/16384");
     assert!(inspect(root.path(), &expected).unwrap().changed.is_some());
 
-    // Also next to the files Temps writes, whose directory changes with them.
-    let generated = [root.path().join("repository/.env.temps")];
-    expected.generated = &generated;
-    assert_eq!(
-        inspect(root.path(), &expected).unwrap().changed,
-        Some(file.clone())
-    );
-
     // An empty directory, as Docker makes for a mount, holds nothing.
-    std::fs::remove_dir_all(&into).unwrap();
-    std::fs::create_dir_all(&into).unwrap();
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(root.path().join("repository/data")).unwrap();
     assert_eq!(inspect(root.path(), &expected).unwrap().changed, None);
 }
