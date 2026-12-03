@@ -162,6 +162,10 @@ pub const NO_ADDRESS_CHECK_STATUS: &str = "no_address";
 /// The check's message says why.
 pub const UNVERIFIED_CHECK_STATUS: &str = "unknown";
 
+/// How the message of an unverified check begins when Temps answered it in the
+/// application's place; the status code it answered follows.
+pub const TEMPS_ANSWERED_PREFIX: &str = "Temps answered HTTP ";
+
 /// What an environment's address is right now.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct EnvironmentAddress {

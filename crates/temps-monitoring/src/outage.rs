@@ -27,6 +27,11 @@ use thiserror::Error;
 use tokio::sync::RwLock;
 use tracing::{debug, error, info, warn};
 
+mod open_outage;
+mod unverified;
+#[cfg(test)]
+mod upgrade_tests;
+
 /// Monitor status states
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MonitorStatus {
@@ -158,6 +163,9 @@ pub struct OutageDetectionService {
     job_queue: Option<Arc<dyn JobQueue>>,
     /// Cache of monitor states to detect transitions
     monitor_states: RwLock<HashMap<i32, MonitorState>>,
+    /// What was left open when each unverified monitor was last judged, so
+    /// its history is not read again on every check.
+    reviewed_unverified: RwLock<HashMap<i32, unverified::Reviewed>>,
     /// Number of consecutive failures before triggering alert
     failure_threshold: u32,
     /// Minimum time between alerts for same monitor (to avoid spam)
@@ -176,6 +184,7 @@ impl OutageDetectionService {
             alarm_service,
             job_queue: None,
             monitor_states: RwLock::new(HashMap::new()),
+            reviewed_unverified: RwLock::new(HashMap::new()),
             failure_threshold: 1, // Alert on first failure
             alert_cooldown: Duration::minutes(5),
         }
@@ -357,8 +366,18 @@ impl OutageDetectionService {
             return Ok(None);
         }
 
+        // Read before the lock: the first check of a monitor in this process
+        // is judged against what an earlier one left open. A failed read
+        // stores no state, so the next check tries again.
+        let seen = self.monitor_states.read().await.contains_key(&monitor_id);
+        let restored = if seen {
+            None
+        } else {
+            self.restore_state(&monitor, status).await?
+        };
+
         let mut states = self.monitor_states.write().await;
-        let previous_state = states.get(&monitor_id).cloned();
+        let previous_state = states.get(&monitor_id).cloned().or(restored);
 
         // Determine if this is a state transition
         let (_should_alert, event) = match &previous_state {
@@ -586,6 +605,8 @@ impl OutageDetectionService {
             if let Some(incident_id) = event.incident_id {
                 self.resolve_incident(incident_id).await?;
             }
+            self.resolve_open_incidents(event.project_id, event.monitor_id)
+                .await?;
             self.send_recovery_notification(event).await?;
 
             // Resolve outage alarms for this deployment
@@ -709,38 +730,6 @@ impl OutageDetectionService {
         if let Err(e) = self.alarm_service.fire_alarm(request).await {
             error!(
                 "Failed to fire outage alarm for monitor {}: {}",
-                event.monitor_id, e
-            );
-        }
-    }
-
-    /// Resolve outage alarms when the monitor recovers
-    async fn resolve_outage_alarm(&self, event: &OutageEvent) {
-        let environment_id = match event.environment_id {
-            Some(id) => id,
-            None => return,
-        };
-
-        let environment = match environments::Entity::find_by_id(environment_id)
-            .one(self.db.as_ref())
-            .await
-        {
-            Ok(Some(env)) => env,
-            _ => return,
-        };
-
-        let deployment_id = match environment.current_deployment_id {
-            Some(id) => id,
-            None => return,
-        };
-
-        if let Err(e) = self
-            .alarm_service
-            .resolve_alarms_by_type(event.project_id, deployment_id, AlarmType::Outage)
-            .await
-        {
-            error!(
-                "Failed to resolve outage alarms for monitor {}: {}",
                 event.monitor_id, e
             );
         }
@@ -886,10 +875,15 @@ impl OutageDetectionService {
             id: uuid::Uuid::new_v4().to_string(),
             title: format!("✅ {} is back online", event.monitor_name),
             message: format!(
-                "Monitor '{}' has recovered.\n\nPrevious status: {}\nCurrent status: {}",
+                "Monitor '{}' has recovered.\n\nPrevious status: {}\nCurrent status: {}{}",
                 event.monitor_name,
                 event.previous_status.as_str(),
-                event.current_status.as_str()
+                event.current_status.as_str(),
+                event
+                    .error_message
+                    .as_ref()
+                    .map(|note| format!("\n\n{note}"))
+                    .unwrap_or_default()
             ),
             notification_type: NotificationType::Info,
             priority: NotificationPriority::Normal,
@@ -930,6 +924,10 @@ impl OutageDetectionService {
 
         // Prune cached state for monitors that are no longer active
         let active_ids: std::collections::HashSet<i32> = monitors.iter().map(|m| m.id).collect();
+        self.reviewed_unverified
+            .write()
+            .await
+            .retain(|id, _| active_ids.contains(id));
         {
             let mut states = self.monitor_states.write().await;
             let before = states.len();
@@ -959,6 +957,8 @@ impl OutageDetectionService {
                 // about the application; read as a status it would be
                 // `operational`, which could resolve a real outage.
                 if says_nothing(&check.status) {
+                    self.review_unverified(monitor.id, &check.status, check.error_message)
+                        .await;
                     continue;
                 }
                 let status = MonitorStatus::from_str(&check.status);
@@ -1079,6 +1079,22 @@ WHERE NOT EXISTS (
         Ok(())
     }
 
+    /// After an unverified check, resolve what only such checks opened. Best
+    /// effort: a failure is logged and the next check tries again.
+    async fn review_unverified(&self, monitor_id: i32, status: &str, reason: Option<String>) {
+        if status != temps_core::environment_address::UNVERIFIED_CHECK_STATUS {
+            return;
+        }
+        let Some(reason) = reason else { return };
+        if let Err(error) = self.resolve_never_shown_down(monitor_id, &reason).await {
+            error!(
+                monitor_id,
+                %error,
+                "Failed to resolve what was open for an unverified monitor"
+            );
+        }
+    }
+
     /// Start event-driven outage detection by listening to StatusCheckCompleted jobs
     /// This is the primary method for detecting outages in real-time.
     pub async fn start_monitoring(self: Arc<Self>, mut job_receiver: Box<dyn JobReceiver>) {
@@ -1101,13 +1117,16 @@ WHERE NOT EXISTS (
                     // ADR 068 D4: nothing was probed because nobody can
                     // reach the environment, or Temps could not verify the
                     // application. Neither an outage nor a recovery: an open
-                    // incident stays as it was.
+                    // incident stays as it was, unless it was opened only by
+                    // checks that were no outage either.
                     if says_nothing(&job.status) {
                         debug!(
                             monitor_id = job.monitor_id,
                             status = %job.status,
                             "check says nothing about the application; outage state unchanged"
                         );
+                        self.review_unverified(job.monitor_id, &job.status, job.error_message)
+                            .await;
                         continue;
                     }
                     let status = MonitorStatus::from_str(&job.status);
@@ -1223,7 +1242,7 @@ pub(crate) mod tests {
         }
     }
 
-    struct NoopJobQueue;
+    pub(super) struct NoopJobQueue;
 
     #[async_trait]
     impl temps_core::JobQueue for NoopJobQueue {
@@ -1891,7 +1910,13 @@ pub(crate) mod tests {
             let log = Arc::try_unwrap(db)
                 .expect("only holder")
                 .into_transaction_log();
-            assert!(log.is_empty(), "{recorded}: {log:?}");
+            // An unverified check may look for what only such checks opened,
+            // which is `upgrade_tests`' subject; it writes nothing here.
+            let log = format!("{log:?}");
+            assert!(
+                !log.contains("INSERT") && !log.contains("UPDATE"),
+                "{recorded}: {log}"
+            );
         }
     }
 
@@ -2026,20 +2051,9 @@ pub(crate) mod tests {
     async fn test_resolve_outage_alarm_resolves_firing_alarms() {
         let alarm = make_alarm_model(1, "outage", "firing");
 
-        // Mock DB: environment lookup + find firing alarms + resolve each (find + update)
         let db = MockDatabase::new(DatabaseBackend::Postgres)
-            // Environment lookup for resolve_outage_alarm
-            .append_query_results(vec![vec![make_environment_model(1, Some(10))]])
-            // Find firing outage alarms
-            .append_query_results(vec![vec![alarm.clone()]])
-            // resolve_alarm: find by id
-            .append_query_results(vec![vec![alarm.clone()]])
-            // resolve_alarm: update
-            .append_query_results(vec![vec![alarm.clone()]])
-            .append_exec_results(vec![sea_orm::MockExecResult {
-                last_insert_id: 1,
-                rows_affected: 1,
-            }])
+            // The guarded UPDATE ... RETURNING
+            .append_query_results(vec![vec![alarm]])
             .into_connection();
 
         let db = Arc::new(db);
@@ -2058,39 +2072,14 @@ pub(crate) mod tests {
         let event = make_outage_event(Some(1), MonitorStatus::Operational, MonitorStatus::Down);
         service.resolve_outage_alarm(&event).await;
 
-        // Should send resolved notification + job
-        assert_eq!(notification_service.send_count(), 1);
+        // The recovery notification is the one message; the job still goes out.
+        assert_eq!(notification_service.send_count(), 0);
         assert_eq!(job_queue.send_count(), 1);
     }
 
     #[tokio::test]
-    async fn test_resolve_outage_alarm_skips_when_no_environment_id() {
-        let db = MockDatabase::new(DatabaseBackend::Postgres).into_connection();
-        let db = Arc::new(db);
-        let notification_service = Arc::new(TrackingNotificationService::new());
-        let job_queue = Arc::new(TrackingJobQueue::new());
-
-        let alarm_service = Arc::new(AlarmService::new(
-            db.clone(),
-            notification_service.clone(),
-            job_queue.clone(),
-        ));
-
-        let service =
-            OutageDetectionService::new(db, Arc::new(NoopNotificationService), alarm_service);
-
-        let event = make_outage_event(None, MonitorStatus::Operational, MonitorStatus::Down);
-        service.resolve_outage_alarm(&event).await;
-
-        assert_eq!(notification_service.send_count(), 0);
-        assert_eq!(job_queue.send_count(), 0);
-    }
-
-    #[tokio::test]
     async fn test_resolve_outage_alarm_noop_when_no_firing_alarms() {
-        // Mock DB: environment lookup + find firing alarms (empty)
         let db = MockDatabase::new(DatabaseBackend::Postgres)
-            .append_query_results(vec![vec![make_environment_model(1, Some(10))]])
             .append_query_results(vec![Vec::<temps_entities::alarms::Model>::new()])
             .into_connection();
 
@@ -2244,6 +2233,8 @@ pub(crate) mod tests {
             .append_query_results(vec![vec![make_deployment_model(10, "running")]])
             // process_check's maintenance gate: not in a window.
             .append_query_results(vec![vec![maintenance_row(false)]])
+            // Nothing was left open for it by an earlier process.
+            .append_query_results([Vec::<status_incidents::Model>::new()])
             // process_check resolves the project slug for the outage event
             // metadata before handing off to handle_outage_event.
             .append_query_results(vec![vec![make_project_model(1, "test-project")]])
@@ -2334,6 +2325,8 @@ pub(crate) mod tests {
             .append_query_results(vec![vec![make_deployment_model(10, "running")]])
             // process_check's maintenance gate: not in a window.
             .append_query_results(vec![vec![maintenance_row(false)]])
+            // Nothing was left open for it by an earlier process.
+            .append_query_results([Vec::<status_incidents::Model>::new()])
             // handle_outage_event's locked guard: still unpaused.
             .append_exec_results(vec![sea_orm::MockExecResult {
                 last_insert_id: 0,

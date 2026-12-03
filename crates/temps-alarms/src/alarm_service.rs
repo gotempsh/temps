@@ -32,8 +32,8 @@ mod summary;
 mod test_support;
 
 pub use auto_resolve::{
-    ClearedCondition, CONTAINER_LIFECYCLE_ALARM_TYPES, CONTAINER_RESOURCE_ALARM_TYPES,
-    MAX_REMOVED_CONTAINER_ALARMS_PER_SWEEP,
+    ClearedCondition, MonitorAlarmResolution, CONTAINER_LIFECYCLE_ALARM_TYPES,
+    CONTAINER_RESOURCE_ALARM_TYPES, MAX_REMOVED_CONTAINER_ALARMS_PER_SWEEP,
 };
 pub use summary::{AlarmAgeBuckets, AlarmSummary};
 

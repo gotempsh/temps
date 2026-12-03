@@ -50,6 +50,12 @@ pub const MAX_REMOVED_CONTAINER_ALARMS_PER_SWEEP: u64 = 500;
 
 /// `metadata.resolution` for an alarm whose condition went back to normal.
 const CONDITION_CLEARED: &str = "condition_cleared";
+/// `metadata.resolution` for an outage alarm of a monitor that checks its
+/// application as up again.
+const MONITOR_RECOVERED: &str = "monitor_recovered";
+/// `metadata.resolution` for an outage alarm that was raised while Temps could
+/// not tell how the application was.
+const COULD_NOT_VERIFY: &str = "could_not_verify";
 /// `metadata.resolution` for an alarm whose container no longer exists.
 const CONTAINER_REMOVED: &str = "container_removed";
 
@@ -78,6 +84,25 @@ fn resolve_with_reason(detail: &str) -> String {
          metadata = (CASE WHEN jsonb_typeof(metadata) = 'object' THEN metadata ELSE '{{}}'::jsonb END) \
              || jsonb_build_object('resolution', $1::text, 'resolution_detail', {detail})"
     )
+}
+
+/// Why a monitor's outage alarms stop being open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MonitorAlarmResolution {
+    /// A check found the application up.
+    Recovered,
+    /// The alarm was raised while Temps could not tell how the application
+    /// was; nothing showed it down, and nothing shows it up either.
+    CouldNotVerify,
+}
+
+impl MonitorAlarmResolution {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Recovered => MONITOR_RECOVERED,
+            Self::CouldNotVerify => COULD_NOT_VERIFY,
+        }
+    }
 }
 
 /// One condition the health monitor found cleared for a container: the
@@ -179,6 +204,71 @@ impl AlarmService {
         self.emit_resolved_jobs(&resolved).await;
         self.send_container_recovery_notification(container_id, &resolved)
             .await;
+        Ok(resolved.into_iter().map(|alarm| alarm.id).collect())
+    }
+
+    /// Resolve the open (firing or acknowledged) outage alarms of one uptime
+    /// monitor, whichever deployment was current when each was raised, or only
+    /// those of them in `only`.
+    ///
+    /// Emits an `AlarmResolved` job per alarm but no notification: the caller
+    /// sends the monitor's own, once.
+    pub async fn resolve_monitor_outage_alarms(
+        &self,
+        project_id: i32,
+        monitor_id: i32,
+        only: Option<&[i32]>,
+        reason: MonitorAlarmResolution,
+        detail: &str,
+    ) -> Result<Vec<i32>, AlarmError> {
+        let set = resolve_with_reason("$2::text");
+        let only_ids = match only {
+            Some(ids) => format!(
+                "AND id IN ({}) ",
+                ids.iter()
+                    .map(i32::to_string)
+                    .chain(["0".to_string()])
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            None => String::new(),
+        };
+        let sql = format!(
+            "UPDATE alarms SET {set} \
+             WHERE project_id = $3 \
+               AND status IN ('firing', 'acknowledged') \
+               AND alarm_type = $4 \
+               AND metadata->>'monitor_id' = $5 \
+               {only_ids}\
+             RETURNING *"
+        );
+        let mut resolved = alarms::Model::find_by_statement(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            sql,
+            [
+                reason.as_str().into(),
+                detail.into(),
+                project_id.into(),
+                AlarmType::Outage.as_str().into(),
+                monitor_id.to_string().into(),
+            ],
+        ))
+        .all(self.db.as_ref())
+        .await
+        .map_err(|e| AlarmError::Database {
+            operation: format!("resolve outage alarms of monitor {monitor_id}"),
+            reason: e.to_string(),
+        })?;
+        resolved.sort_by_key(|alarm| alarm.id);
+        if !resolved.is_empty() {
+            info!(
+                monitor_id,
+                resolved = resolved.len(),
+                resolution = reason.as_str(),
+                "Resolved outage alarms of a monitor"
+            );
+            self.emit_resolved_jobs(&resolved).await;
+        }
         Ok(resolved.into_iter().map(|alarm| alarm.id).collect())
     }
 
@@ -567,6 +657,74 @@ mod tests {
         );
         // No lifecycle alarm was open, so its reason is not claimed.
         assert!(!sent[0].message.contains("Stable"), "{}", sent[0].message);
+    }
+
+    #[tokio::test]
+    async fn a_monitors_outage_alarms_resolve_together_and_quietly() {
+        let Some(fx) = alarm_db("a_monitors_outage_alarms_resolve").await else {
+            return;
+        };
+        let fired = Utc::now() - Duration::days(2);
+        let of_monitor = |alarm: alarms::Model, monitor_id: i32| {
+            let db = fx.db.clone();
+            async move {
+                alarms::ActiveModel {
+                    id: Set(alarm.id),
+                    metadata: Set(Some(serde_json::json!({ "monitor_id": monitor_id }))),
+                    ..Default::default()
+                }
+                .update(db.as_ref())
+                .await
+                .unwrap()
+            }
+        };
+        let firing = of_monitor(fx.alarm(None, "outage", "firing", fired).await, 7).await;
+        // Raised for a deployment that is no longer the current one.
+        let old = of_monitor(fx.alarm(None, "outage", "acknowledged", fired).await, 7).await;
+        alarms::ActiveModel {
+            id: Set(old.id),
+            deployment_id: Set(None),
+            ..Default::default()
+        }
+        .update(fx.db.as_ref())
+        .await
+        .unwrap();
+        let other_monitor = of_monitor(fx.alarm(None, "outage", "firing", fired).await, 77).await;
+        let other_type = of_monitor(fx.alarm(None, "high_cpu", "firing", fired).await, 7).await;
+        let unnamed = fx.alarm(None, "outage", "firing", fired).await;
+
+        let resolve = || {
+            fx.service.resolve_monitor_outage_alarms(
+                fx.project_id,
+                7,
+                None,
+                MonitorAlarmResolution::CouldNotVerify,
+                "Not shown to be down.",
+            )
+        };
+        let none_chosen = fx
+            .service
+            .resolve_monitor_outage_alarms(
+                fx.project_id,
+                7,
+                Some(&[other_monitor.id]),
+                MonitorAlarmResolution::Recovered,
+                "Up again.",
+            )
+            .await
+            .unwrap();
+        assert!(none_chosen.is_empty());
+        assert_eq!(resolve().await.unwrap(), vec![firing.id, old.id]);
+        let metadata = fx.reload(firing.id).await.metadata.unwrap();
+        assert_eq!(metadata["monitor_id"], 7);
+        assert_eq!(metadata["resolution"], "could_not_verify");
+        assert_eq!(metadata["resolution_detail"], "Not shown to be down.");
+        for id in [other_monitor.id, other_type.id, unnamed.id] {
+            assert_eq!(fx.reload(id).await.status, "firing");
+        }
+        assert_eq!(fx.jobs.resolved(), 2);
+        assert!(fx.notifications.sent().is_empty());
+        assert!(resolve().await.unwrap().is_empty());
     }
 
     #[tokio::test]
