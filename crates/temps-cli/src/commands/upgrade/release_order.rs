@@ -25,7 +25,7 @@
 //! nothing is installed unless the operator pins the version.
 
 use std::cmp::Ordering;
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use chrono::{DateTime, NaiveDate, Utc};
@@ -220,11 +220,18 @@ struct CompareResponse {
     status: String,
 }
 
-/// The last pair compared and GitHub's answer. Two published tags never change
-/// their relation, so a server asks once per new release instead of on every
-/// check. One entry is enough: a server compares its own version with the
-/// newest release of the channel it tracks. Failures are not kept.
-static LAST_COMPARED: Mutex<Option<ComparedPair>> = Mutex::new(None);
+/// Asks GitHub how two release tags relate in commit history, and remembers
+/// the last answer. Two published tags never change their relation, so a
+/// server asks once per new release instead of on every check. One entry is
+/// enough: a server compares its own version with the newest release of the
+/// channel it tracks. Failures are not kept.
+pub(super) struct AncestryClient {
+    timeout: Duration,
+    last_compared: Mutex<Option<ComparedPair>>,
+}
+
+/// The process's client: every update check shares what it remembers.
+pub(super) static GITHUB_ANCESTRY: AncestryClient = AncestryClient::new(COMPARE_TIMEOUT);
 
 struct ComparedPair {
     releases_api: String,
@@ -239,39 +246,58 @@ impl ComparedPair {
     }
 }
 
-/// How `latest` relates to `current` in commit history, from GitHub's compare
-/// API. At most one call, bounded by `timeout` and [`COMPARE_BODY_LIMIT`], and
-/// none when this pair was the last one compared. `releases_api` is the
-/// repository's `.../releases` endpoint; the compare endpoint is its sibling.
-pub(super) async fn fetch_ancestry(
-    releases_api: &str,
-    current: &str,
-    latest: &str,
-    timeout: Duration,
-) -> anyhow::Result<Ancestry> {
-    let known = LAST_COMPARED
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .as_ref()
-        .filter(|pair| pair.is_for(releases_api, current, latest))
-        .map(|pair| pair.ancestry);
-    if let Some(ancestry) = known {
-        return Ok(ancestry);
+impl AncestryClient {
+    pub(super) const fn new(timeout: Duration) -> Self {
+        Self {
+            timeout,
+            last_compared: Mutex::new(None),
+        }
     }
-    let ancestry = tokio::time::timeout(timeout, request_ancestry(releases_api, current, latest))
+
+    /// How `latest` relates to `current`. At most one call, bounded by the
+    /// client's timeout and [`COMPARE_BODY_LIMIT`], and none when this pair
+    /// was the last one compared. `releases_api` is the repository's
+    /// `.../releases` endpoint; the compare endpoint is its sibling.
+    pub(super) async fn fetch(
+        &self,
+        releases_api: &str,
+        current: &str,
+        latest: &str,
+    ) -> anyhow::Result<Ancestry> {
+        if let Some(ancestry) = self.remembered(releases_api, current, latest) {
+            return Ok(ancestry);
+        }
+        let ancestry = tokio::time::timeout(
+            self.timeout,
+            request_ancestry(releases_api, current, latest),
+        )
         .await
         .map_err(|_| {
-            anyhow::anyhow!("Comparing {current} with {latest} timed out after {timeout:?}")
+            anyhow::anyhow!(
+                "Comparing {current} with {latest} timed out after {:?}",
+                self.timeout
+            )
         })??;
-    *LAST_COMPARED
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ComparedPair {
-        releases_api: releases_api.to_string(),
-        current: current.to_string(),
-        latest: latest.to_string(),
-        ancestry,
-    });
-    Ok(ancestry)
+        *self
+            .last_compared
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(ComparedPair {
+            releases_api: releases_api.to_string(),
+            current: current.to_string(),
+            latest: latest.to_string(),
+            ancestry,
+        });
+        Ok(ancestry)
+    }
+
+    fn remembered(&self, releases_api: &str, current: &str, latest: &str) -> Option<Ancestry> {
+        self.last_compared
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .filter(|pair| pair.is_for(releases_api, current, latest))
+            .map(|pair| pair.ancestry)
+    }
 }
 
 async fn request_ancestry(

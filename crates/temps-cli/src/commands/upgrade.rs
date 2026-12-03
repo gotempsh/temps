@@ -378,14 +378,13 @@ impl GitHubRelease {
     /// alone do not carry (a beta newer than a running nightly).
     pub(crate) fn is_security_update_when_newer(&self, current: &str) -> bool {
         if self.security.ranges_present {
-            // A bound on the other release line of the same core version
-            // cannot be placed against `current`. Err towards reporting the
-            // security fix, except where it would rank a bound below a
-            // nightly by its label alone.
+            // A lower bound on the other release line cannot always be ordered
+            // against `current`, and then does not exclude it. That this
+            // release contains the fix is claimed only when semver says so.
             return self.security.affected_ranges.iter().any(|(lower, upper)| {
                 !is_newer_version(lower, current)
                     && (upper == &self.tag_name || is_semver_newer(upper, current))
-                    && !is_newer_version(upper, &self.tag_name)
+                    && !is_semver_newer(upper, &self.tag_name)
             });
         }
         self.is_security_release()
@@ -1447,7 +1446,7 @@ pub(crate) async fn check_release_channel(
         current_version,
         GITHUB_RELEASES_API,
         &target,
-        release_order::COMPARE_TIMEOUT,
+        &release_order::GITHUB_ANCESTRY,
     )
     .await
 }
@@ -1457,7 +1456,7 @@ async fn check_release_channel_from(
     current_version: &str,
     releases_api: &str,
     target: &str,
-    compare_timeout: std::time::Duration,
+    ancestry_client: &release_order::AncestryClient,
 ) -> anyhow::Result<ChannelCheck> {
     let releases = fetch_all_releases(releases_api).await?;
     let current_published_at = releases
@@ -1475,13 +1474,9 @@ async fn check_release_channel_from(
     let comparable = version_sort_key(current_version).is_some()
         && version_sort_key(&release.tag_name).is_some();
     if comparable && release_order::needs_ancestry(current_version, &release.tag_name) {
-        evidence.ancestry = match release_order::fetch_ancestry(
-            releases_api,
-            current_version,
-            &release.tag_name,
-            compare_timeout,
-        )
-        .await
+        evidence.ancestry = match ancestry_client
+            .fetch(releases_api, current_version, &release.tag_name)
+            .await
         {
             Ok(ancestry) => Some(ancestry),
             Err(error) => {
@@ -5650,6 +5645,12 @@ mod tests {
         (format!("http://{address}/repo/releases"), server, queries)
     }
 
+    /// A client of the test's own: tests run in parallel, and the process's
+    /// client remembers only one pair.
+    fn ancestry_client() -> release_order::AncestryClient {
+        release_order::AncestryClient::new(release_order::COMPARE_TIMEOUT)
+    }
+
     #[tokio::test]
     async fn channel_check_orders_a_nightly_against_a_beta_by_ancestry() {
         // GitHub says the beta is behind the running nightly although it was
@@ -5660,7 +5661,7 @@ mod tests {
             "v0.1.0-nightly.20261128.4e35ef2b2",
             &releases_api,
             "test-target",
-            release_order::COMPARE_TIMEOUT,
+            &ancestry_client(),
         )
         .await
         .expect("channel check should succeed");
@@ -5688,7 +5689,7 @@ mod tests {
             "v0.1.0-nightly.20261128.4e35ef2b2",
             &releases_api,
             "test-target",
-            release_order::COMPARE_TIMEOUT,
+            &ancestry_client(),
         )
         .await
         .expect("channel check should succeed");
@@ -5706,7 +5707,7 @@ mod tests {
             "v0.1.0-beta.65",
             &releases_api,
             "test-target",
-            release_order::COMPARE_TIMEOUT,
+            &ancestry_client(),
         )
         .await
         .expect("channel check should succeed");
@@ -5719,13 +5720,14 @@ mod tests {
     #[tokio::test]
     async fn channel_check_asks_for_ancestry_once_per_pair() {
         let (releases_api, server, queries) = serve_nightly_and_beta(Some("ahead")).await;
+        let client = ancestry_client();
         for _ in 0..3 {
             let check = check_release_channel_from(
                 UpgradeChannel::Beta,
                 "v0.1.0-nightly.20261128.4e35ef2b2",
                 &releases_api,
                 "test-target",
-                release_order::COMPARE_TIMEOUT,
+                &client,
             )
             .await
             .expect("channel check should succeed");
@@ -5839,15 +5841,15 @@ mod tests {
                 std::time::Duration::from_secs(10)
             };
             let (compare_api, server) = serve_raw(response, hang).await;
-            let error = release_order::fetch_ancestry(
-                &compare_api,
-                "v0.1.0-nightly.20261128.4e35ef2b2",
-                "v0.1.0-beta.67",
-                timeout,
-            )
-            .await
-            .expect_err(case)
-            .to_string();
+            let error = release_order::AncestryClient::new(timeout)
+                .fetch(
+                    &compare_api,
+                    "v0.1.0-nightly.20261128.4e35ef2b2",
+                    "v0.1.0-beta.67",
+                )
+                .await
+                .expect_err(case)
+                .to_string();
             server.abort();
             assert!(error.contains(expected), "{case}: {error}");
         }

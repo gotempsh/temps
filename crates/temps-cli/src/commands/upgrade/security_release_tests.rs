@@ -96,3 +96,13 @@ fn a_security_range_may_start_at_a_nightly() {
     assert!(stable.is_security_update_when_newer("v0.1.0-nightly.20261128.4e35ef2b2"));
     assert!(!stable.is_security_update_when_newer("v0.1.0-nightly.20261031.bbbb2222"));
 }
+
+#[test]
+fn a_nightly_does_not_claim_a_fix_the_next_stable_release_makes() {
+    let nightly = release(
+        "v0.1.0-nightly.20261202.bbbb2222",
+        Some("<!-- temps-security-affects: v0.1.0-nightly.20261101.aaaa1111..v0.1.0 -->"),
+    );
+    assert!(!nightly.is_security_update_for("v0.1.0-nightly.20261128.cccc3333"));
+    assert!(!nightly.is_security_update_when_newer("v0.1.0-beta.65"));
+}
