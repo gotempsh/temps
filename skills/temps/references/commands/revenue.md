@@ -109,6 +109,8 @@ Create a new revenue integration
 
 Delete a revenue integration (permanent — use rotate_token to refresh credentials without breaking history)
 
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
+
 **Usage:** `revenue delete-integration <integration-id> [options]`
 
 **Options:**
@@ -164,6 +166,8 @@ Import a Stripe subscriptions CSV export
 ### `revenue rotate-token`
 
 Rotate the webhook path token
+
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
 
 **Usage:** `revenue rotate-token <integration-id> [options]`
 

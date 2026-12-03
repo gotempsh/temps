@@ -61,6 +61,8 @@ Update a funnel
 
 Delete a funnel
 
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
+
 **Options:**
 
 | Flag | Description | Default | Required |

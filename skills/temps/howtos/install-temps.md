@@ -19,7 +19,8 @@ Install first, then deploy the user's project. Do not open with a plan or a
 list of everything that will happen: say in a sentence what the next step
 does, do it, report the result in a line or two, and move on. Run the
 commands yourself; hand the user a command only when your shell cannot run
-it, and say why.
+it, or when it handles a password, signs them in or destroys something, and say
+why.
 
 Ask only for what you cannot work out, when the step that needs it comes up.
 When you have a tool for asking the user a question with choices (Claude Code's
@@ -122,10 +123,12 @@ with `sudo -n`.
      `127.0.0.1`, tell them the console also answers there over plain HTTP, and
      offer, as a change of its own, to set `--console-address=127.0.0.1:8081` in
      its unit and restart it.
-   - Pieces of a failed attempt: say what you found and ask whether to reuse
-     them (keep the database container and its volume) or start over with
-     `undeploy.sh --purge-data` (downloaded to a file on the server, never
-     piped), which deletes them.
+   - Pieces of a failed attempt: say what you found, propose to reuse them (keep
+     the database container and its volume), and go on once the user agrees. If
+     they want to start over instead, they run `undeploy.sh --purge-data`
+     themselves on the server (downloaded to a file, never piped). Tell them first
+     that it deletes the database and everything deployed there for good, and that
+     only they can know whether any of it is worth a backup. Never run it for them.
 
    Also note the server's public IP, and whether the address it will be reached
    at is private (`10.*`, `172.16-31.*`, `192.168.*`, `100.64-127.*`).
@@ -285,8 +288,8 @@ with `sudo -n`.
 
 The console is `https://console.<domain>` and apps are reachable at
 `https://<app>.<domain>` (`http://` for both on a private address).
-[Hand over the password](#hand-over-the-password), then connect this computer as
-in [Sign in](#sign-in), using `--context production`. Never read, print or copy
+[Hand over the password](#hand-over-the-password), then have the user connect this
+computer as in [Sign in](#sign-in), using `--context production`. Never read, print or copy
 the admin password, the database password or an API key, and never stop, replace
 or delete a service that already runs on the server without the user's yes.
 
@@ -340,22 +343,28 @@ values and ask before correcting it with `settings set-preview-domain` or
 
 ## Sign in
 
-For an instance that exists but has no CLI context yet, sign in with browser
-device authorization. Your shell usually returns output only when a command
-exits, so start the sign-in with `--no-wait`, give the user the approval link
-it prints, then wait for their approval with `--resume`:
+For an instance that exists but has no CLI context yet, the user signs in: it
+prints an approval link, and approving it creates a key with their whole role, so
+neither belongs in this session.
 
-```bash
-bunx @temps-sdk/cli@beta login "$console_url" --context "$context" --no-wait
-bunx @temps-sdk/cli@beta login --resume --context "$context"
+First run `context list --json`. If `$context` is there with another `url`, stop
+and tell the user, since signing in under that name would replace it: agree on
+another name, and never remove or switch their contexts. Then give them this, with
+the address and the name filled in, to run in a terminal window of their own (not
+here, and not with this tool's `!` prefix), in the same message as the password
+command when they need both:
+
+**The user runs:**
+
+```bash person-runs
+bunx @temps-sdk/cli@beta login https://console.example.com --context production
 ```
 
-`--resume` exits with code 2 while the request is not approved yet; run it
-again rather than starting a new sign-in. If the CLI rejects `--no-wait` (releases before
-0.2.0-beta.2), run `login` without it in a long-lived process instead and give
-the user the link it prints while it keeps waiting. A user message such as "approved" is
-a cue to resume, not proof of success. Never ask for an API key or password in
-chat.
+It opens their browser; where there is none it prints the link there. They check
+that the code on the approval page is the one in their terminal, then approve.
+When they say it is done, check with `whoami` as in [Verify](#5-verify): what they
+say is a cue to check, not proof. Never run `login` yourself, never ask for the
+link, a code, an API key or a password, and never read `~/.temps`.
 
 ## Connect the AI client
 
