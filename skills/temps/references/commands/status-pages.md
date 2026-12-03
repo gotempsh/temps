@@ -145,6 +145,8 @@ Unpublish; the public URL returns 404 immediately
 
 Replace the public URL; the old one stops working
 
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
+
 **Options:**
 
 | Flag | Description | Default | Required |
@@ -155,6 +157,8 @@ Replace the public URL; the old one stops working
 ### `status-pages delete` (alias: `rm`)
 
 Delete a status page; its public URL returns 404 immediately
+
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
 
 **Options:**
 
@@ -226,6 +230,8 @@ Renew the certificate; the current one keeps serving meanwhile (DNS-01: prints t
 #### `status-pages domains remove` (alias: `rm`)
 
 Detach a hostname; it answers 404 immediately and its certificate is deleted
+
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
 
 **Options:**
 
@@ -306,6 +312,8 @@ Export every subscriber as CSV (email,state,subscribed_at,confirmed_at)
 #### `status-pages subscribers delete` (alias: `rm`)
 
 Delete a subscriber; the address gets no more mail
+
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
 
 **Options:**
 
@@ -425,6 +433,8 @@ List the webhooks of a status page and how deliveries are going
 
 Add a webhook; its signing secret is printed once
 
+**Run by the person, not the agent.** It prints a credential, or a link that leads to one, which belongs in their own terminal and never in an agent session.
+
 **Options:**
 
 | Flag | Description | Default | Required |
@@ -451,6 +461,8 @@ Change the URL, or pause and resume deliveries
 #### `status-pages webhooks remove` (alias: `rm`)
 
 Delete a webhook; events waiting for it are dropped
+
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
 
 **Options:**
 

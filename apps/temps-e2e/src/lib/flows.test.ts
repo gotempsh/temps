@@ -2,11 +2,18 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { describe, expect, test } from 'bun:test'
+import { execFileSync } from 'node:child_process'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import {
+  assertNotConsoleFallback,
   isTerminalDeployStatus,
   lastDeploymentOf,
   pollUntil,
   waitForAppUnavailable,
+  waitForHttpReady,
+  waitForTlsAppReady,
 } from './flows.ts'
 
 describe('isTerminalDeployStatus', () => {
@@ -118,5 +125,122 @@ describe('waitForAppUnavailable', () => {
     await expect(
       waitForAppUnavailable({ url, timeoutMs: 200, intervalMs: 5 }),
     ).rejects.toThrow(/expected .*HTTP 503 without the Temps console HTML/)
+  })
+})
+
+describe('app readiness', () => {
+  const consoleHtml = '<!doctype html><html><head><title>Temps</title></head></html>'
+  // temps-proxy's branded_404 page, as an unrouted application host gets it.
+  const unroutedHtml =
+    '<!doctype html><html><head><title>404 — No deployment for this host · Temps</title></head></html>'
+  const app = { status: 200, body: 'app body' }
+  const unrouted = { status: 404, body: unroutedHtml }
+  const console200 = { status: 200, body: consoleHtml }
+
+  type Reply = { status: number; body: string }
+
+  /** Serves `replies` in order; the last one repeats. */
+  async function serving<T>(replies: Reply[], run: (url: string, requests: () => number) => Promise<T>): Promise<T> {
+    let requests = 0
+    const server = Bun.serve({
+      hostname: '127.0.0.1',
+      port: 0,
+      fetch() {
+        const reply = replies[Math.min(requests++, replies.length - 1)]!
+        return new Response(reply.body, { status: reply.status })
+      },
+    })
+    try {
+      return await run(server.url.href, () => requests)
+    } finally {
+      server.stop(true)
+    }
+  }
+
+  const checks = {
+    waitForHttpReady: async (url: string, expectedStatus?: number): Promise<void> => {
+      await waitForHttpReady({ url, expectedStatus, timeoutMs: 200, intervalMs: 5 })
+    },
+    assertNotConsoleFallback: (url: string, expectedStatus?: number) =>
+      assertNotConsoleFallback({ url, expectedStatus, timeoutMs: 200, intervalMs: 5 }),
+  }
+
+  for (const [name, check] of Object.entries(checks)) {
+    test(`${name} accepts the app`, async () => {
+      await serving([app], (url) => check(url))
+      await serving([{ status: 204, body: '' }], (url) => check(url, 204))
+    })
+
+    test(`${name} waits out the 404 of a route that has not propagated`, async () => {
+      await serving([unrouted, unrouted, app], async (url, requests) => {
+        await check(url)
+        expect(requests()).toBe(3)
+      })
+    })
+
+    for (const status of [401, 403, 404, 500, 503]) {
+      test(`${name} rejects HTTP ${status} as proof the app is serving`, async () => {
+        await serving([{ status, body: unroutedHtml }], async (url) => {
+          await expect(check(url)).rejects.toThrow(new RegExp(`${status}`))
+        })
+      })
+    }
+
+    test(`${name} accepts a 4xx only when the caller declares it`, async () => {
+      const notFound = { status: 404, body: 'app says no' }
+      await serving([notFound], (url) => check(url, 404))
+      await serving([app], async (url) => {
+        await expect(check(url, 404)).rejects.toThrow(/200/)
+      })
+    })
+  }
+
+  test('assertNotConsoleFallback rejects the console and names it', async () => {
+    await serving([console200], async (url) => {
+      await expect(checks.assertNotConsoleFallback(url)).rejects.toThrow(/Temps console fallback \(HTTP 200\)/)
+    })
+    await serving([unrouted], async (url) => {
+      await expect(checks.assertNotConsoleFallback(url)).rejects.toThrow(/an unexpected response \(HTTP 404\)/)
+    })
+  })
+
+  test('waitForTlsAppReady accepts only the app', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'temps-e2e-tls-'))
+    try {
+      execFileSync('openssl', [
+        'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1', '-subj', '/CN=localhost',
+        '-keyout', join(dir, 'key.pem'), '-out', join(dir, 'cert.pem'),
+      ], { stdio: 'ignore' })
+      const tls = {
+        key: readFileSync(join(dir, 'key.pem'), 'utf8'),
+        cert: readFileSync(join(dir, 'cert.pem'), 'utf8'),
+      }
+      const check = async (replies: Reply[], expectedStatus?: number) => {
+        let requests = 0
+        const server = Bun.serve({
+          hostname: '127.0.0.1',
+          port: 0,
+          tls,
+          fetch() {
+            const reply = replies[Math.min(requests++, replies.length - 1)]!
+            return new Response(reply.body, { status: reply.status })
+          },
+        })
+        try {
+          return await waitForTlsAppReady(
+            { host: '127.0.0.1', port: server.port!, sni: 'localhost', expectedStatus },
+            { timeoutMs: 300, intervalMs: 5 },
+          )
+        } finally {
+          server.stop(true)
+        }
+      }
+      expect((await check([unrouted, app])).status).toBe(200)
+      expect((await check([{ status: 404, body: 'app says no' }], 404)).status).toBe(404)
+      await expect(check([unrouted])).rejects.toThrow(/an unexpected response \(HTTP 404\)/)
+      await expect(check([console200])).rejects.toThrow(/Temps console fallback \(HTTP 200\)/)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 })

@@ -74,6 +74,8 @@ Show email domain details
 
 Remove an email domain
 
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
+
 **Options:**
 
 | Flag | Description | Default | Required |
@@ -164,6 +166,8 @@ Authorize a project to send through an email domain
 ### `email-domains revoke-project`
 
 Revoke a project's permission to send through an email domain
+
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
 
 **Options:**
 

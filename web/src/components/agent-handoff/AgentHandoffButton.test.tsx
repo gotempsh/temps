@@ -206,8 +206,9 @@ describe('AgentHandoffButton', () => {
     fireEvent.click(trigger())
     await settle()
 
-    const notice = screen.getByText(/The agent signs in as you\./)
+    const notice = screen.getByText(/The agent acts as you\./)
     const text = notice.textContent ?? ''
+    expect(text).toContain('a sign-in command to run in your own terminal')
     expect(text).toContain('a key with your whole role (admin) for 90 days')
     expect(text).toContain('It can do anything you can do here.')
     expect(text).toContain(

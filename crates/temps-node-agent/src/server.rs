@@ -604,14 +604,19 @@ struct HeartbeatAck {
     /// report is resent rather than silently dropped.
     #[serde(default)]
     instances_accepted: bool,
+    /// The labels sent are not the node's own until an operator approves them
+    /// (ADR-124). Absent from servers that apply what a heartbeat reports.
+    #[serde(default)]
+    labels_pending: bool,
+    /// Why the labels sent are not kept for approval either.
+    #[serde(default)]
+    labels_refused: Option<String>,
 }
 
-/// Whether a successful heartbeat's response says the instance reports it
-/// carried were recorded. Anything unreadable counts as not recorded.
-fn instance_reports_acknowledged(body: &[u8]) -> bool {
-    serde_json::from_slice::<HeartbeatAck>(body)
-        .map(|ack| ack.instances_accepted)
-        .unwrap_or(false)
+/// What a successful heartbeat's response says, or `None` for one that cannot
+/// be read: nothing it carried counts as recorded then.
+fn heartbeat_ack(body: &[u8]) -> Option<HeartbeatAck> {
+    serde_json::from_slice(body).ok()
 }
 
 /// Heartbeats between re-checks of an already-known container platform.
@@ -1053,22 +1058,23 @@ fn spawn_heartbeat_loop(
                         if body.get("containers").is_some() {
                             inventory_sent = true;
                         }
+                        let ack = match response.bytes().await {
+                            Ok(bytes) => heartbeat_ack(&bytes),
+                            Err(e) => {
+                                tracing::warn!(
+                                    node_id = node_id,
+                                    error = %e,
+                                    "Failed to read the heartbeat response; instance reports will be resent"
+                                );
+                                None
+                            }
+                        };
                         if let (Some(runtime), Some(_)) = (&node_runtime, body.get("instances")) {
                             // The runtime suppresses a report it believes
                             // delivered until it changes, so only a server
                             // that says it recorded them makes them sent;
                             // otherwise they ride the next beat again.
-                            let accepted = match response.bytes().await {
-                                Ok(bytes) => instance_reports_acknowledged(&bytes),
-                                Err(e) => {
-                                    tracing::warn!(
-                                        node_id = node_id,
-                                        error = %e,
-                                        "Failed to read the heartbeat response; instance reports will be resent"
-                                    );
-                                    false
-                                }
-                            };
+                            let accepted = ack.as_ref().is_some_and(|ack| ack.instances_accepted);
                             if accepted {
                                 runtime.mark_sent(&instance_reports);
                             } else {
@@ -1086,7 +1092,16 @@ fn spawn_heartbeat_loop(
                             addresses_sent = Some(addresses);
                             beats_since_addresses_sent = 0;
                         }
-                        accepted_labels.accepted(&labels).await;
+                        if let Some(ack) = &ack {
+                            if let Some(reason) = &ack.labels_refused {
+                                tracing::warn!(node_id, %reason, "the control plane refuses these labels");
+                            }
+                            let answer = crate::labels::LabelsAnswer {
+                                awaiting_approval: ack.labels_pending,
+                                refused: ack.labels_refused.clone(),
+                            };
+                            accepted_labels.accepted(&labels, answer).await;
+                        }
                         tracing::debug!(node_id = node_id, "Heartbeat sent to control plane");
                         break;
                     }
@@ -1707,7 +1722,28 @@ pub(crate) mod tests {
     use super::*;
 
     #[test]
+    fn labels_wait_for_approval_only_when_the_server_says_so() {
+        let pending = |body: &[u8]| heartbeat_ack(body).map(|ack| ack.labels_pending);
+        assert_eq!(
+            pending(br#"{"status":"ok","labels_pending":true}"#),
+            Some(true)
+        );
+        // A server that applies what a heartbeat reports.
+        assert_eq!(pending(br#"{"status":"ok"}"#), Some(false));
+        assert_eq!(pending(b"<html>bad gateway</html>"), None);
+
+        let refused = |body: &[u8]| heartbeat_ack(body).and_then(|ack| ack.labels_refused);
+        assert_eq!(refused(br#"{"labels_pending":true}"#), None);
+        assert_eq!(
+            refused(br#"{"labels_pending":false,"labels_refused":"too many"}"#).as_deref(),
+            Some("too many")
+        );
+    }
+
+    #[test]
     fn instance_reports_count_as_sent_only_when_the_server_recorded_them() {
+        let instance_reports_acknowledged =
+            |body: &[u8]| heartbeat_ack(body).is_some_and(|ack| ack.instances_accepted);
         assert!(instance_reports_acknowledged(
             br#"{"status":"ok","message":"Heartbeat received","instances_accepted":true}"#
         ));
@@ -1766,8 +1802,11 @@ pub(crate) mod tests {
             post(move |axum::Json(body): axum::Json<serde_json::Value>| {
                 let recorded = recorded.clone();
                 async move {
+                    // As a control plane whose operator has not approved the
+                    // dedicated role.
+                    let pending = body["labels"].get("temps.sh/role").is_some();
                     recorded.lock().unwrap().push(body);
-                    axum::Json(serde_json::json!({"status": "ok"}))
+                    axum::Json(serde_json::json!({"status": "ok", "labels_pending": pending}))
                 }
             }),
         );
@@ -1826,7 +1865,7 @@ pub(crate) mod tests {
                     }
                 })
                 .await
-                .expect("the control plane accepted these labels and the agent recorded them")
+                .expect("the control plane received these labels and the agent recorded them")
             }
         };
         accepted(serde_json::json!({"zone": "a"})).await;
@@ -1845,6 +1884,7 @@ pub(crate) mod tests {
         assert_eq!(beats.last().unwrap()["labels"], wanted);
         let status = crate::labels::read_status(dir.path()).unwrap();
         assert_eq!(status.origin, crate::labels::LabelsOrigin::AgentJson);
+        assert!(status.awaiting_approval);
         assert_eq!(status.node_id, 1);
         assert_eq!(status.control_plane_url.as_deref(), Some(url.as_str()));
     }

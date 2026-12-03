@@ -32,6 +32,8 @@ List deployment tokens for a project
 
 Create a new deployment token
 
+**Run by the person, not the agent.** It prints a credential, or a link that leads to one, which belongs in their own terminal and never in an agent session.
+
 **Options:**
 
 | Flag | Description | Default | Required |
@@ -57,6 +59,8 @@ Show deployment token details
 ### `tokens delete` (alias: `rm`)
 
 Delete a deployment token
+
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
 
 **Options:**
 
@@ -107,6 +111,8 @@ List all deployment tokens for a project
 
 Create a new deployment token for a project
 
+**Run by the person, not the agent.** It prints a credential, or a link that leads to one, which belongs in their own terminal and never in an agent session.
+
 **Options:**
 
 | Flag | Description | Default | Required |
@@ -124,6 +130,8 @@ Create a new deployment token for a project
 #### `tokens deployment delete`
 
 Delete a deployment token
+
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
 
 **Usage:** `tokens deployment delete <token-id> [options]`
 
@@ -171,6 +179,8 @@ Update a deployment token
 #### `tokens deployment rotate`
 
 Rotate a deployment token, invalidating its old secret and issuing a new one
+
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
 
 **Usage:** `tokens deployment rotate <token-id> [options]`
 

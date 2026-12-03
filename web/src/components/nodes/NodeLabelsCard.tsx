@@ -7,6 +7,7 @@ import { Badge } from '@/components/ui/badge'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { CopyButton } from '@/components/ui/copy-button'
 import { nodeRoleChangeCommand } from '@/lib/node-role'
+import { NodeLabelRequest } from './NodeLabelRequest'
 
 function labelEntries(labels: unknown): Array<[string, unknown]> {
   if (!labels || typeof labels !== 'object' || Array.isArray(labels)) return []
@@ -14,17 +15,22 @@ function labelEntries(labels: unknown): Array<[string, unknown]> {
 }
 
 /**
- * A node's scheduling labels, and how to change them. Labels are reported
- * by the worker itself (ADR-091), so the card shows the command to run on
- * the worker rather than an editor; it is shown even with no labels, so an
+ * A node's scheduling labels, and how to change them. A change starts on the
+ * worker (ADR-091) and is approved here (ADR-124), so the card shows the
+ * command to run rather than an editor; it is shown even with no labels, so an
  * operator looking for "make this node dedicated" finds it here.
  */
 export function NodeLabelsCard({
+  nodeId,
   labels,
+  requested,
   showChangeHint,
 }: {
+  nodeId: number
   labels: unknown
-  /** Workers report their own labels; other node kinds get no hint. */
+  /** The labels the node asks for instead, if any. */
+  requested: unknown
+  /** Workers ask for their own labels; other node kinds get no hint. */
   showChangeHint: boolean
 }) {
   const entries = labelEntries(labels)
@@ -55,12 +61,18 @@ export function NodeLabelsCard({
         ) : (
           <p className="text-xs text-muted-foreground">No labels.</p>
         )}
+        <NodeLabelRequest
+          nodeId={nodeId}
+          labels={labels}
+          requested={requested}
+        />
         {showChangeHint && (
           <div className="space-y-1.5">
             <p className="text-xs text-muted-foreground">
-              Change labels on the worker itself, as the user the agent runs as.
-              An agent of this release reports them within seconds; an older one
-              is restarted to pick them up. Check them with{' '}
+              Change labels on the worker itself, as the user the agent runs as,
+              then approve them here. An agent of this release reports them
+              within seconds; an older one is restarted to pick them up. Check
+              them with{' '}
               <code className="font-mono">temps agent labels list</code>.
             </p>
             <p className="text-xs text-muted-foreground">

@@ -142,8 +142,8 @@ function cliCommands(subject: HandoffSubject): HandoffCommand[] {
   const plan = planAgentHandoff({ origin: ORIGIN, cliVersion: '0.0.0', subject })
   return [
     plan.connect.check,
-    plan.connect.startLogin,
-    plan.connect.finishLogin,
+    plan.connect.contexts,
+    plan.connect.login,
     ...plan.read,
   ].filter((command) => command.program === 'cli')
 }
@@ -175,11 +175,11 @@ describe('the commands are the ones the prompt describes', () => {
   const resolved = (subject: HandoffSubject) =>
     cliCommands(subject).map((command) => resolveAgainstCli(program, command.args))
 
-  test('connects with whoami and the two halves of the browser sign-in', () => {
-    const [check, start, finish] = resolved(HANDOFF_SUBJECT_EXAMPLES.trace[0] as HandoffSubject)
+  test('checks with whoami and context list, and names the sign-in the person runs', () => {
+    const [check, contexts, login] = resolved(HANDOFF_SUBJECT_EXAMPLES.trace[0] as HandoffSubject)
     expect(check).toEqual({ path: 'whoami', flags: ['--json'], positionals: 0 })
-    expect(start).toEqual({ path: 'login', flags: ['--context', '--no-wait'], positionals: 1 })
-    expect(finish).toEqual({ path: 'login', flags: ['--context', '--resume'], positionals: 1 })
+    expect(contexts).toEqual({ path: 'context list', flags: ['--json'], positionals: 0 })
+    expect(login).toEqual({ path: 'login', flags: ['--context'], positionals: 1 })
   })
 
   test('reads with the commands each page maps to', () => {

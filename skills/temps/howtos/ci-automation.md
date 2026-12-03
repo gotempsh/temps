@@ -9,8 +9,9 @@ Use `@temps-sdk/cli@beta` and the runtime preflight from [the CLI runtime](../re
   mutation.
 - Record the CLI version and pin the runner version, source revision, project,
   environment, and context. Do not rely on ambient “current” state.
-- Separate destructive recovery/cleanup jobs from ordinary deployment jobs and
-  protect them with manual approval.
+- Keep destructive recovery/cleanup commands out of jobs you write. If the team
+  needs one, they add it themselves as a manual workflow with a required
+  reviewer and the exact target as an input.
 - Keep debug output off around auth and credential operations. Redact logs and
   retain non-secret deployment IDs/status as evidence.
 - After deployment, poll a bounded status endpoint and test the deployed health

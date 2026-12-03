@@ -98,6 +98,8 @@ Rename a project (group) or change its description
 
 Delete a project (group); its services keep running as standalone services
 
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
+
 **Usage:** `project-groups delete <group> [options]`
 
 **Options:**
@@ -121,6 +123,8 @@ Add services to a project (group), by slug or id as listed by `projects list`
 ### `project-groups remove`
 
 Remove a service (slug or id) from a project (group); it becomes a standalone service
+
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
 
 **Usage:** `project-groups remove <group> <service>`
 
@@ -241,6 +245,8 @@ Send requests under <prefix> on <source>'s domains to <target>, e.g. `routes add
 #### `project-groups routes remove` (alias: `rm`)
 
 Stop routing <prefix>; <source> serves it itself again
+
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
 
 **Usage:** `project-groups routes remove <group> <source> <prefix> [options]`
 
