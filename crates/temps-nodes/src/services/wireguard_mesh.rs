@@ -829,15 +829,17 @@ fn agent_api_check(
         Err(AgentProbeFailure::TimedOut) => (
             WireguardMeshCheckStatus::Fail,
             format!(
-                "connections from this server to {target} get no answer, so nothing can be \
-                 created on or changed on {name}; its heartbeats still arrive because they \
-                 go the other way"
+                "no connection to {target} within {secs} s over a live tunnel; while this \
+                 lasts nothing can be created on or changed on {name}",
+                secs = AGENT_PROBE_TIMEOUT.as_secs()
             ),
             Some(format!(
-                "A firewall on {name} drops them. The mesh's own rules accept this server's \
-                 connections, but a host firewall with a DROP policy (ufw, firewalld) filters \
-                 them first. Allow inbound traffic on the mesh interface on {name}, for \
-                 example `sudo ufw allow in on {MESH_INTERFACE}`, then check again."
+                "Connections to the agent go from this server to {name}, the opposite way \
+                 to its heartbeats, so a filter on that path drops them while the node looks \
+                 healthy. The mesh's own rules accept them; a host firewall on {name} with a \
+                 DROP policy (ufw, firewalld) is the usual cause. If one runs there, allow \
+                 inbound traffic on the mesh interface, for example \
+                 `sudo ufw allow in on {MESH_INTERFACE}`, then check again."
             )),
         ),
         Err(AgentProbeFailure::Refused) => (
