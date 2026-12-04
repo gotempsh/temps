@@ -706,3 +706,140 @@ async fn initialize_cluster_on_a_control_plane_server_does_not_require_docker() 
         "expected the role to be validated, got: {err:?}"
     );
 }
+
+fn overlay_node(id: i32, overlay: Option<&str>, resolver: Option<bool>) -> nodes::Model {
+    nodes::Model {
+        dns_resolver_running: resolver,
+        ..node_with_overlay(id, overlay, None)
+    }
+}
+
+#[test]
+fn cluster_member_fqdn_puts_the_monitor_at_ordinal_zero() {
+    assert_eq!(
+        cluster_member_fqdn("orders-db", 0),
+        "orders-db-0.orders-db.temps.local"
+    );
+    assert_eq!(
+        cluster_member_fqdn("orders-db", 2),
+        "orders-db-2.orders-db.temps.local"
+    );
+}
+
+/// Regression for a cluster whose monitor ran on the control plane and whose
+/// data members ran on two workers: the members were handed host addresses,
+/// which a container cannot reach across the mesh, and never registered.
+/// With every host's overlay and resolver up they use their overlay names.
+#[test]
+fn a_cluster_across_hosts_uses_overlay_names_when_every_host_can() {
+    let workers = [
+        overlay_node(1, Some("ready"), Some(true)),
+        overlay_node(2, Some("ready"), Some(true)),
+    ];
+    assert_eq!(
+        select_member_addressing(&[None, Some(1), Some(2)], &workers, true, true),
+        MemberAddressing::OverlayNames
+    );
+    // All on workers: the control plane's state does not matter.
+    assert_eq!(
+        select_member_addressing(&[Some(1), Some(2)], &workers, false, false),
+        MemberAddressing::OverlayNames
+    );
+}
+
+#[test]
+fn a_single_host_cluster_keeps_its_local_addressing() {
+    assert_eq!(
+        select_member_addressing(&[None, None, None], &[], false, false),
+        MemberAddressing::SingleHost
+    );
+    assert_eq!(
+        select_member_addressing(&[Some(3), Some(3)], &[], false, false),
+        MemberAddressing::SingleHost
+    );
+}
+
+#[test]
+fn host_addresses_are_the_fallback_and_say_which_host_lacks_what() {
+    let workers = [
+        overlay_node(1, Some("ready"), Some(true)),
+        overlay_node(2, None, Some(false)),
+    ];
+    let MemberAddressing::HostAddresses { reason } =
+        select_member_addressing(&[None, Some(1), Some(2)], &workers, false, true)
+    else {
+        panic!("a host without its overlay must not get overlay names");
+    };
+    assert!(
+        reason.contains("control plane's overlay is not ready"),
+        "{reason}"
+    );
+    assert!(
+        reason.contains(
+            "node 'worker-2' has not reported its overlay ready (status: never reported)"
+        ),
+        "{reason}"
+    );
+    assert!(
+        reason.contains("node 'worker-2' has not reported its DNS resolver running"),
+        "{reason}"
+    );
+    assert!(!reason.contains("worker-1"), "{reason}");
+
+    let MemberAddressing::HostAddresses { reason } =
+        select_member_addressing(&[None, Some(9)], &[], true, false)
+    else {
+        panic!("an unknown node must not get overlay names");
+    };
+    assert!(
+        reason.contains("cluster DNS resolver is not running"),
+        "{reason}"
+    );
+    assert!(reason.contains("node 9 has no record"), "{reason}");
+}
+
+/// `member_addressing` reads the workers and the control plane's overlay
+/// state, and the control plane's resolver from its DNS slot.
+#[tokio::test]
+async fn member_addressing_reads_nodes_overlay_state_and_the_resolver() {
+    let network = temps_entities::network_config::Model {
+        control_plane_overlay_ready: true,
+        ..network_config_row(true)
+    };
+    let db = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+        .append_query_results([vec![overlay_node(1, Some("ready"), Some(true))]])
+        .append_query_results([vec![network.clone()]])
+        .append_query_results([vec![overlay_node(1, Some("ready"), Some(true))]])
+        .append_query_results([vec![network]])
+        .into_connection();
+    let slot: temps_dns::OverlayDnsSlot = Arc::new(std::sync::RwLock::new(None));
+    let manager = mock_service_manager_with_db(Arc::new(db)).with_cluster_dns_slot(slot.clone());
+
+    // No resolver published yet: host addresses, naming why.
+    let addressing = manager
+        .member_addressing(&[None, Some(1)])
+        .await
+        .expect("addressing");
+    assert!(
+        matches!(&addressing, MemberAddressing::HostAddresses { reason } if reason.contains("DNS resolver")),
+        "{addressing:?}"
+    );
+
+    *slot.write().expect("slot") = Some("172.20.255.1".parse().expect("ip"));
+    assert_eq!(
+        manager
+            .member_addressing(&[None, Some(1)])
+            .await
+            .expect("addressing"),
+        MemberAddressing::OverlayNames
+    );
+
+    // A single host needs no query at all (the mock has none left).
+    assert_eq!(
+        manager
+            .member_addressing(&[None, None])
+            .await
+            .expect("addressing"),
+        MemberAddressing::SingleHost
+    );
+}

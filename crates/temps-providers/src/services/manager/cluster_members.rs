@@ -4,6 +4,7 @@
 //! Cluster membership: member queries, primary lookup, and adding, removing and
 //! promoting members.
 
+use super::cluster_provisioning::{cluster_member_fqdn, MemberAddressing};
 use crate::externalsvc::{
     postgres_cluster::PostgresClusterService, ClusterMemberSpec, ServiceConfig, ServiceType,
 };
@@ -675,6 +676,23 @@ impl ExternalServiceManager {
             .await?;
         Self::refuse_nodes_without_overlay(service_id, &placements, &candidates)?;
 
+        // A cluster that spans hosts once this member joins uses overlay
+        // names when every host involved can (see `select_member_addressing`)
+        // and the monitor is on the overlay itself, so its name resolves to
+        // an address the new member's container can reach.
+        let addressing = self.member_addressing(&placements).await?;
+        let use_overlay_names =
+            addressing == MemberAddressing::OverlayNames && monitor.compute_ip.is_some();
+        if let MemberAddressing::HostAddresses { reason } = &addressing {
+            warn!(
+                service_id,
+                cluster = %service.name,
+                reason = %reason,
+                "New cluster member cannot use overlay names; falling back to host addresses, \
+                 which containers may be unable to reach across the mesh"
+            );
+        }
+
         // What address should the member being added dial to reach the
         // monitor? NOT simply "whatever's in `monitor.hostname`": that
         // field only reflects the topology `has_remote_members` decided at
@@ -697,7 +715,9 @@ impl ExternalServiceManager {
         //   - both local: same Docker host, so whatever's already
         //     persisted (container name, or FQDN if the cluster happens to
         //     be DNS-enabled) resolves natively.
-        let monitor_hostname: String =
+        let monitor_hostname: String = if use_overlay_names {
+            cluster_member_fqdn(&service.name, monitor.ordinal)
+        } else {
             match Self::monitor_reachability_for_add(monitor.node_id, node_id) {
                 MonitorReachability::MonitorNode(nid) => {
                     let node = nodes::Entity::find_by_id(nid)
@@ -716,7 +736,8 @@ impl ExternalServiceManager {
                     .hostname
                     .clone()
                     .unwrap_or_else(|| format!("postgres-{}-monitor", service.name)),
-            };
+            }
+        };
         let monitor_port = monitor
             .port
             .and_then(|port| u16::try_from(port).ok())
@@ -759,7 +780,9 @@ impl ExternalServiceManager {
         // or by a release that only ever published on loopback — is not
         // reachable from a worker, and adding one would just produce a member
         // that never registers. Refuse up front with the reason.
-        if let (Some(address), Some(_)) = (control_plane_address, node_id) {
+        // Over the overlay the host address is not used, so it does not matter.
+        if let (Some(address), Some(_), false) = (control_plane_address, node_id, use_overlay_names)
+        {
             for local in existing_members.iter().filter(|m| m.node_id.is_none()) {
                 let Some(port) = local.port.and_then(|p| u16::try_from(p).ok()) else {
                     continue;
@@ -782,7 +805,9 @@ impl ExternalServiceManager {
             Some(_) => None,
         };
 
-        let hostname: Option<String> = if let Some(nid) = node_id {
+        let hostname: Option<String> = if use_overlay_names {
+            Some(cluster_member_fqdn(&service.name, next_ordinal))
+        } else if let Some(nid) = node_id {
             let node = nodes::Entity::find_by_id(nid)
                 .one(self.db.as_ref())
                 .await?
@@ -858,10 +883,7 @@ impl ExternalServiceManager {
             &cluster_auth,
         );
         let container_name = member_params.container_name.clone();
-        let member_fqdn = format!(
-            "{}-{}.{}.temps.local",
-            service.name, spec.ordinal, service.name
-        );
+        let member_fqdn = cluster_member_fqdn(&service.name, spec.ordinal);
 
         Ok(AddMemberPlan {
             service_id,
