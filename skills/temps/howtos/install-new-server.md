@@ -128,11 +128,13 @@ With the provider's CLI, in this order, `<name>` in every name or label:
    checks pass (such as OS Login on Google Cloud). Otherwise choose another `<name>`
    or stop and tell the user.
 2. **The key.** Add `<key.pub>` so that it reaches this server only.
-3. **The firewall.** Inbound TCP 22, 80 and 443 from anywhere, IPv4 and IPv6,
-   attached to this server alone. Where the provider makes none, say so in the offer.
+3. **The firewall.** Inbound TCP 22, 80 and 443 from anywhere, IPv4 and IPv6, for
+   this server alone. Where the provider attaches it to a server's ID, attach it
+   right after step 5, before connecting. Where the provider makes none, say so in
+   the offer.
 4. **The address**, where the provider's default one can change.
 5. **The server.** Ubuntu 24.04 x86_64, the approved plan, region and disk, the key,
-   the firewall and the address. Give it no cloud permissions (no service account,
+   the firewall (unless it is attached afterwards) and the address. Give it no cloud permissions (no service account,
    role or instance profile).
 6. **Wait** until it runs and has its public IPv4 address, then go to
    [Connect](#6-connect).
@@ -166,12 +168,20 @@ its address changes, and which login user its Ubuntu image has.
 | Hetzner Cloud | `hcloud context list`, then `hcloud server list` | `root` | A key already in the project is refused as a duplicate: use that one. A plan can be sold out in a location: make a new offer. |
 | DigitalOcean | `doctl account get` | `root` | A firewall is its own resource: attach it by the Droplet's ID. |
 | AWS EC2 | `aws configure list-profiles`; ask which, then `aws --profile <profile> sts get-caller-identity` | `ubuntu` | Pass `--profile` and `--region` on every command. The default address changes on stop and start: allocate an Elastic IP. `t2`, `t3`, `t3a` and `t4g` bill extra under sustained load unless created with `CpuCredits=standard`. Needs a default VPC: if there is none, stop and ask. Find the AMI with the SSM parameter `/aws/service/canonical/ubuntu/server/24.04/stable/current/amd64/hvm/ebs-gp3/ami-id`. Require IMDSv2. |
-| Google Cloud | `gcloud auth list`, then `gcloud projects list --account <account>`; ask which account and project | the one in the key's metadata, such as `temps-admin` | Pass `--account` and `--project` on every command. Before creating, read `gcloud compute project-info describe --account <account> --project <project> --format 'value(commonInstanceMetadata.items.filter(key:enable-oslogin).extract(value))'`: with OS Login (`TRUE`, or enforced by the organization) the key in the server's metadata is ignored. Never turn it off: the user decides whether to add the key to their own OS Login profile, which lets it into every server they may log in to, and the login user is then `gcloud compute os-login describe-profile --account <account> --format 'value(posixAccounts[0].username)'`. The firewall rule reaches every server with its tag: list servers with that tag first. The address changes on stop: reserve a static one. Create with `--no-service-account --no-scopes`. If it asks to enable the Compute Engine API or billing, the user does that. |
+| Google Cloud | `gcloud auth list`, then `gcloud projects list --account <account>`; ask which account and project | the one in the key's metadata, such as `temps-admin` | Pass `--account` and `--project` on every command. Before creating, read `gcloud compute project-info describe --account <account> --project <project> --format 'value(commonInstanceMetadata.items.filter(key:enable-oslogin).extract(value))'`: with OS Login (`TRUE`, or enforced by the organization) the key in the server's metadata is ignored. Never turn it off. The account then needs `sudo` through the role `roles/compute.osAdminLogin` (or Owner or Compute Admin): before the offer, check with the OS Login request below, and stop if it does not return the permission. The user decides whether to add the key to their own OS Login profile, which lets it into every server they may log in to, and the login user is then `gcloud compute os-login describe-profile --account <account> --format 'value(posixAccounts[0].username)'`. The firewall rule reaches every server with its tag: list servers with that tag first. The address changes on stop: reserve a static one. Create with `--no-service-account --no-scopes`. If it asks to enable the Compute Engine API or billing, the user does that. |
 | Azure | `az account show --query '{name:name,user:user.name}'`; ask whether that subscription is the one | the admin user you set | Everything goes in a new resource group named `<name>`, which is part of the offer. A Standard SKU public IP keeps its address. Enable boot diagnostics to read the fingerprints. |
 | OVHcloud | `ovhcloud cloud project list`; name the project | `ubuntu` | A VPS is usually cheaper and is ordered in the web console. Public Cloud makes no firewall: say so in the offer. |
 | Vultr | `vultr-cli account` | `root` | `instance create` and `instance get` print the root password: send the create's output to `/dev/null` and find the address with `instance list`. The Ubuntu 24.04 image is an ID from `vultr-cli os list`. |
 | Linode (Akamai) | `linode-cli account view --text --format company` | `root` | Pass the public key with `--authorized_keys`. If it insists on a root password, do not invent one: the user creates the server in the web console. |
 | Scaleway | `scw account project list`; name the project | `root` | A key added to the project reaches every server in it, also those already there after a restart: put it on this server only, as the tag that `awk '{print "AUTHORIZED_KEY=" $1 "_" $2}' <key.pub>` prints. Keys already in the project can log in too: say so. The default root disk is about 10 GB: ask for 40 GB of block storage, billed apart. |
+
+Google Cloud's OS Login check returns `{"permissions": ["compute.instances.osAdminLogin"]}`
+when the account can use `sudo` on the project's servers, and `{}` when not. As with
+the price, the token goes into the header and is never printed:
+
+```sh
+curl -fsS -X POST -H "Authorization: Bearer $(gcloud auth print-access-token --account <account>)" -H "Content-Type: application/json" -d '{"permissions":["compute.instances.osAdminLogin"]}' "https://cloudresourcemanager.googleapis.com/v1/projects/<project>:testIamPermissions"
+```
 
 ## 6. Connect
 
