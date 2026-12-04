@@ -56,9 +56,18 @@ Storage is named after the path as it is written in the Compose file. A differen
 
 Different paths have separate storage, even when one is inside the other. With `./public:/public` in one service and `./public/uploads:/uploads` in another, what one writes does not appear in the other; the deployment log warns about it. Mount the same path in both to share files.
 
+### If a deployment fails
+
+The running stack is stopped for the new one, but its containers are kept until Compose replaces them. When a deployment fails before that (stopping the stack fails, a volume cannot get its content, Compose cannot create a container, or it is cancelled), Temps puts the volumes back as they were and starts those same containers again. The failure reason says so.
+
+- If they cannot be started again, the failure reason says that the application is stopped, why, and the command that starts it (`docker start ...`). Nothing of the old stack is removed.
+- Once Compose has removed a container of the old stack, or started a new one, the old stack is not started again: its containers are gone, and the new version may already have changed the data. This is the case when one of several services was replaced and the next one cannot be created, when a container cannot start, or when the stack does not become ready. The failed stack is kept for its logs, as before, and the next deployment replaces it.
+- Containers that were stopped and started again may be given other ports on the host. Temps routes to the new ones.
+- A stack from an earlier version whose checkout is gone may not be able to start again, with or without a deployment: Docker refuses a mounted file that does not exist, and creates an empty directory for a mounted directory.
+
 ### If a deployment is interrupted
 
-A volume is replaced by renaming the new content into place after the old content was renamed aside, inside `binds/.temps-swap/`. The next deployment completes or undoes whatever was left half done before anything starts. The old content stays there as `*.old` until the next deployment, which reads it again and removes it only if it is still exactly what Temps once put there. In the unlikely case that something wrote to it meanwhile, it is kept as `*.kept-*` and the deployment log shows its path. Temps never deletes those.
+A volume is replaced by renaming the new content into place after the old content was renamed aside, inside `binds/.temps-swap/`. The next deployment completes or undoes whatever was left half done before anything starts. If Temps itself ends between stopping the old stack and starting the new one, the stack stays stopped until then, or until you start its containers. The old content stays there as `*.old` until the next deployment, which reads it again and removes it only if it is still exactly what Temps once put there. In the unlikely case that something wrote to it meanwhile, it is kept as `*.kept-*` and the deployment log shows its path. Temps never deletes those.
 
 ## Limits and cleanup
 
