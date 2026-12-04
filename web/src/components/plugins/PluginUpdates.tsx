@@ -9,16 +9,11 @@ import type {
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from '@/components/ui/dialog'
 import { useApprovePluginUpdate } from '@/hooks/usePlugins'
-import { pluginPermissionLabels } from '@/lib/plugin-grants'
+import {
+  pluginApiPermissionLabel,
+  pluginPermissionLabels,
+} from '@/lib/plugin-grants'
 import {
   addServiceFailure,
   pluginUpdateRequests,
@@ -33,7 +28,7 @@ import {
   ShieldCheck,
 } from 'lucide-react'
 import { imageWithContent } from '@/lib/plugin-image'
-import type { ReactNode } from 'react'
+import { useEffect, useRef, type ReactNode } from 'react'
 import { Link } from 'react-router'
 import { toast } from 'sonner'
 
@@ -129,6 +124,12 @@ export function PluginUpdateDifference({
   difference: AccessDifference
 }) {
   const requests = pluginUpdateRequests(difference)
+  const removed = [
+    ...difference.removed_permissions.map(
+      (permission) => pluginPermissionLabels[permission].label
+    ),
+    ...difference.removed_api_permissions.map(pluginApiPermissionLabel),
+  ]
   return (
     <div className="space-y-3 text-sm">
       {requests.length === 0 ? (
@@ -163,7 +164,9 @@ export function PluginUpdateDifference({
               </ul>
             </div>
           ))}
-          {difference.added_permissions.length > 0 && (
+          {difference.added_permissions.length +
+            difference.added_api_permissions.length >
+            0 && (
             <p className="text-muted-foreground">
               Approving does not allow new permissions. Choose them in
               Permissions afterwards.
@@ -171,13 +174,9 @@ export function PluginUpdateDifference({
           )}
         </div>
       )}
-      {difference.removed_permissions.length > 0 && (
+      {removed.length > 0 && (
         <p className="text-muted-foreground">
-          No longer asks for:{' '}
-          {difference.removed_permissions
-            .map((permission) => pluginPermissionLabels[permission].label)
-            .join(', ')}
-          .
+          No longer asks for: {removed.join(', ')}.
         </p>
       )}
     </div>
@@ -199,6 +198,15 @@ function useUpdateApproval({
 }: UpdateApproval) {
   const approve = useApprovePluginUpdate()
   const update = plugin?.pending_update
+  // An approval that ends after the reader left does not take them anywhere.
+  // Set in an effect so a remount in Strict Mode sets it again.
+  const mounted = useRef(false)
+  useEffect(() => {
+    mounted.current = true
+    return () => {
+      mounted.current = false
+    }
+  }, [])
   async function submit() {
     if (!plugin || !update) return
     try {
@@ -209,7 +217,8 @@ function useUpdateApproval({
       toast.success(
         `${approved.name} now runs deployment #${approved.deployment_id}.`
       )
-      onApproved?.(approved.name, approved.difference.asks_for_more)
+      if (mounted.current)
+        onApproved?.(approved.name, approved.difference.asks_for_more)
     } catch (error) {
       // Any other failure is shown by the app-wide mutation error handler
       // with the server's reason, and repeated next to the review.
@@ -324,61 +333,5 @@ export function PluginUpdatePanel({
         </div>
       </CardContent>
     </Card>
-  )
-}
-
-/**
- * Review the update of a plugin and approve it. Nothing is approved without
- * this review: closing it leaves the plugin on its approved build,
- * disconnected until that build runs again.
- */
-export function PluginUpdateDialog({
-  plugin,
-  open,
-  onOpenChange,
-  onSensitiveError,
-  onApproved,
-}: UpdateApproval & {
-  open: boolean
-  onOpenChange: (open: boolean) => void
-}) {
-  const approval = useUpdateApproval({
-    plugin,
-    onSensitiveError,
-    onApproved: (name, asksForMore) => {
-      onOpenChange(false)
-      onApproved?.(name, asksForMore)
-    },
-  })
-  const { approve } = approval
-  return (
-    <Dialog
-      open={open}
-      onOpenChange={(next) => {
-        if (!approve.isPending) {
-          approve.reset()
-          onOpenChange(next)
-        }
-      }}
-    >
-      <DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-xl">
-        <DialogHeader>
-          <DialogTitle>Update for {plugin?.name}</DialogTitle>
-          <DialogDescription>{UPDATE_WAITS}</DialogDescription>
-        </DialogHeader>
-        <PluginUpdateReview plugin={plugin} approval={approval} />
-        <DialogFooter>
-          <Button
-            type="button"
-            variant="outline"
-            disabled={approve.isPending}
-            onClick={() => onOpenChange(false)}
-          >
-            Not now
-          </Button>
-          <ApproveUpdateButton approval={approval} />
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
   )
 }

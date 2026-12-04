@@ -143,12 +143,13 @@ impl AuditOperation for SecretDeletedAudit {
 // ── Routes ───────────────────────────────────────────────────────────────────
 
 pub fn routes() -> Router<Arc<AppState>> {
-    Router::new()
+    let routes = Router::new()
         .route("/settings/secrets", get(list_secrets).post(upsert_secret))
         .route(
             "/settings/secrets/{name}",
             axum::routing::delete(delete_secret),
-        )
+        );
+    temps_authz::never_for_plugins(routes, "Secrets")
 }
 
 // ── Handlers ─────────────────────────────────────────────────────────────────

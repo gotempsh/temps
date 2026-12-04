@@ -684,7 +684,10 @@ pub fn configure_routes() -> Router<Arc<AppState>> {
             "/external-services/{id}/log-ingestion",
             get(get_service_log_ingestion).put(update_service_log_ingestion),
         )
-        .merge(super::query_handlers::configure_query_routes())
+        .merge(temps_auth::never_for_plugins(
+            super::query_handlers::configure_query_routes(),
+            "The contents of a database or bucket",
+        ))
         .merge(super::metrics_handlers::configure_metrics_routes())
 }
 
@@ -804,7 +807,7 @@ async fn resolve_external_service_list_scope(
     auth: &temps_auth::AuthContext,
     checker: Option<&dyn temps_core::ProjectAccessChecker>,
 ) -> Result<ExternalServiceListScope, Problem> {
-    if auth.is_admin() || auth.has_role(&temps_auth::Role::PlatformAdmin) {
+    if auth.bypasses_project_membership() {
         return Ok(ExternalServiceListScope::FleetWide);
     }
 
@@ -3233,7 +3236,7 @@ async fn list_service_projects(
     super::metrics_handlers::assert_service_owned_by_caller(id, &auth, &app_state).await?;
 
     let (page, page_size) = pagination.normalize();
-    let hidden_project_ids = if auth.is_admin() || auth.has_role(&temps_auth::Role::PlatformAdmin) {
+    let hidden_project_ids = if auth.bypasses_project_membership() {
         Vec::new()
     } else if let Some(checker) = app_state.project_access_checker.as_ref() {
         checker

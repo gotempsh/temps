@@ -404,19 +404,19 @@ impl ExternalPluginManager {
     pub(crate) async fn event_recipient(
         &self,
         plugin_name: &str,
-        event_type: &str,
+        event: &temps_plugin_protocol::PluginEvent,
     ) -> Option<String> {
         let plugins = self.plugins.read().await;
         let process = plugins.get(plugin_name)?;
         if !crate::event_listener::PluginEventListener::manifest_subscribes_to(
             &process.manifest,
-            event_type,
+            &event.event_type,
         ) {
             return None;
         }
         let channel = process.channel.as_ref()?;
         channel
-            .can_receive_events()
+            .can_receive_event(event.project_id)
             .await
             .then(|| channel.actor_id().to_string())
     }

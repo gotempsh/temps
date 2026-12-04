@@ -2030,7 +2030,11 @@ async fn an_event_starts_an_idle_plugin_only_when_it_may_receive_events() {
 
     // The plugin asks for events but no administrator granted them: an
     // event does not start it.
-    assert!(!manager.stopped_service_takes_events("reports").await);
+    assert!(
+        !manager
+            .stopped_service_takes_event("reports", Some(1))
+            .await
+    );
     PluginEventListener::deliver_to_plugins(&manager, &event).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(platform.waker.wakes.load(AtomicOrdering::SeqCst), 0);
@@ -2047,13 +2051,58 @@ async fn an_event_starts_an_idle_plugin_only_when_it_may_receive_events() {
         )
         .await
         .expect("grant events");
-    assert!(manager.stopped_service_takes_events("reports").await);
+    assert!(
+        manager
+            .stopped_service_takes_event("reports", Some(1))
+            .await
+    );
     PluginEventListener::deliver_to_plugins(&manager, &event).await;
     eventually("the started plugin is given the event", || async {
         second.events.load(AtomicOrdering::SeqCst) == 1
     })
     .await;
     assert_eq!(platform.waker.wakes.load(AtomicOrdering::SeqCst), 1);
+
+    // A second event of the same burst, whose task runs once the first one
+    // started the plugin, reaches it too, without starting it again.
+    assert!(
+        PluginEventListener::deliver_after_start(
+            manager.clone(),
+            "reports".to_string(),
+            event.clone()
+        )
+        .await
+    );
+    eventually("the second event of the burst is given to it", || async {
+        second.events.load(AtomicOrdering::SeqCst) == 2
+    })
+    .await;
+    assert_eq!(platform.waker.wakes.load(AtomicOrdering::SeqCst), 1);
+    // While it runs, its grant still decides.
+    PluginGrantService::new(platform.db())
+        .update("reports", PluginGrantConfig::default())
+        .await
+        .expect("revoke events");
+    assert!(
+        !PluginEventListener::deliver_after_start(
+            manager.clone(),
+            "reports".to_string(),
+            event.clone()
+        )
+        .await
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(second.events.load(AtomicOrdering::SeqCst), 2);
+    PluginGrantService::new(platform.db())
+        .update(
+            "reports",
+            PluginGrantConfig {
+                permissions: vec![PluginHostPermission::EventsRead],
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("grant events again");
 
     // A start that fails drops the event, and is not repeated for the next
     // one while it has just failed.
@@ -2065,6 +2114,33 @@ async fn an_event_starts_an_idle_plugin_only_when_it_may_receive_events() {
             .is_some_and(|status| status.state == ServicePluginState::Asleep)
     })
     .await;
+    // An event matched while it was granted, whose grant was taken away
+    // before the service was started for it, does not start it.
+    let granted = PluginGrantService::new(platform.db());
+    granted
+        .update("reports", PluginGrantConfig::default())
+        .await
+        .expect("revoke events");
+    assert!(
+        !PluginEventListener::deliver_after_start(
+            manager.clone(),
+            "reports".to_string(),
+            event.clone()
+        )
+        .await
+    );
+    assert_eq!(platform.waker.wakes.load(AtomicOrdering::SeqCst), 1);
+    granted
+        .update(
+            "reports",
+            PluginGrantConfig {
+                permissions: vec![PluginHostPermission::EventsRead],
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("grant events again");
+
     platform.waker.fail.store(true, AtomicOrdering::SeqCst);
     for _ in 0..2 {
         assert!(
@@ -2115,9 +2191,48 @@ async fn a_permission_a_build_dropped_is_not_back_when_a_later_build_asks_again(
     second
         .host_permissions
         .retain(|permission| *permission != PluginHostPermission::EventsRead);
+    // The same for a platform permission: the first build asked for two and
+    // the next one for one.
+    let mut first = first;
+    let api = |permission: &str| crate::grants::PluginPermissionScope {
+        permission: permission.into(),
+        project_ids: Some(vec![binding.project_id]),
+    };
+    first.api_permissions = ["vulnerability_scans:read", "emails:read"]
+        .map(|permission| temps_plugin_protocol::ApiPermissionRequest {
+            permission: permission.into(),
+            reason: "Reports on it".into(),
+        })
+        .to_vec();
+    second.api_permissions = vec![first.api_permissions[1].clone()];
+    grants
+        .bind_service("reports", binding, &first, "build-1", deployment_id)
+        .await
+        .expect("bind the build that asks for both");
+    grants
+        .update(
+            "reports",
+            PluginGrantConfig {
+                permissions: vec![PluginHostPermission::EventsRead],
+                api_permissions: Some(vec![api("vulnerability_scans:read"), api("emails:read")]),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("grant reads");
+    let granted_reads = || async {
+        grants
+            .get("reports")
+            .await
+            .expect("grants")
+            .config
+            .api_permissions
+            .expect("stored")
+    };
 
     // A build whose pin cannot be saved changes nothing: the approved build
-    // keeps what it was granted.
+    // keeps what it was granted, every entry and project of it.
+    let before = grants.get("reports").await.expect("grants");
     let nowhere = ServiceBinding {
         project_id: i32::MAX,
         ..binding
@@ -2140,6 +2255,14 @@ async fn a_permission_a_build_dropped_is_not_back_when_a_later_build_asks_again(
         vec![PluginHostPermission::EventsRead],
         "a binding that was not saved takes no permission away"
     );
+    assert_eq!(
+        granted_reads().await,
+        [api("vulnerability_scans:read"), api("emails:read")]
+    );
+    // The revision digests the whole stored grant, so it also catches a
+    // changed project of an entry, or a changed limit.
+    let after = grants.get("reports").await.expect("grants");
+    assert_eq!(after.revision, before.revision);
     grants
         .bind_service("reports", binding, &second, "build-2", deployment_id)
         .await
@@ -2154,6 +2277,20 @@ async fn a_permission_a_build_dropped_is_not_back_when_a_later_build_asks_again(
             .is_empty(),
         "the grant goes with the build that stopped asking for it"
     );
+    assert_eq!(granted_reads().await, [api("emails:read")]);
+
+    // A change checked against the first build and saved only now puts the
+    // dropped permission back into the stored grant.
+    grants
+        .update(
+            "reports",
+            PluginGrantConfig {
+                api_permissions: Some(vec![api("vulnerability_scans:read"), api("emails:read")]),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("a late save");
 
     // A later build asks again: it is approved, and still not allowed.
     grants
@@ -2170,6 +2307,7 @@ async fn a_permission_a_build_dropped_is_not_back_when_a_later_build_asks_again(
             .is_empty(),
         "asking again does not bring the old grant back"
     );
+    assert_eq!(granted_reads().await, [api("emails:read")]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2275,15 +2413,42 @@ async fn a_disabled_plugin_is_cut_off_at_once_and_stays_off_until_it_is_enabled(
     );
     assert!(PluginEventListener::deliver_over_http(&manager, &listed[0], &event).await);
     assert_eq!(plugin.events.load(AtomicOrdering::SeqCst), 2);
+    // A grant taken away after the event's plugins were listed, while it
+    // waited for its turn, applies to it.
+    grants
+        .update("reports", PluginGrantConfig::default())
+        .await
+        .expect("revoke events");
+    assert!(!PluginEventListener::deliver_to_target(&manager, &listed[0], &event).await);
+    assert_eq!(plugin.events.load(AtomicOrdering::SeqCst), 2);
+    grants
+        .update(
+            "reports",
+            PluginGrantConfig {
+                permissions: vec![PluginHostPermission::EventsRead],
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("grant events again");
+    assert!(PluginEventListener::deliver_to_target(&manager, &listed[0], &event).await);
+    eventually("the granted plugin is given the event again", || async {
+        plugin.events.load(AtomicOrdering::SeqCst) == 3
+    })
+    .await;
+    let of_type = |event_type: &str| temps_plugin_protocol::PluginEvent {
+        event_type: event_type.to_string(),
+        ..event.clone()
+    };
     // The plugin under a name answers for its own subscriptions: an event
     // matched against the manifest of one that held the name before is not
     // given to a plugin that never asked for that type.
     assert!(manager
-        .event_recipient("reports", "deployment.succeeded")
+        .event_recipient("reports", &of_type("deployment.succeeded"))
         .await
         .is_some());
     assert!(manager
-        .event_recipient("reports", "backup.completed")
+        .event_recipient("reports", &of_type("backup.completed"))
         .await
         .is_none());
     // The grant was checked against the plugin's actor. A plugin under the
@@ -2299,7 +2464,7 @@ async fn a_disabled_plugin_is_cut_off_at_once_and_stays_off_until_it_is_enabled(
             .await
     );
     assert!(!PluginEventListener::deliver_over_http(&manager, &replaced, &event).await);
-    assert_eq!(plugin.events.load(AtomicOrdering::SeqCst), 2);
+    assert_eq!(plugin.events.load(AtomicOrdering::SeqCst), 3);
 
     assert!(!manager.disable_service("absent").await, "no such plugin");
     assert!(manager.disable_service("reports").await);
@@ -2326,7 +2491,11 @@ async fn a_disabled_plugin_is_cut_off_at_once_and_stays_off_until_it_is_enabled(
     assert!(body.contains("Settings > Plugins"), "{body}");
 
     // No event reaches it or starts it, and it cannot be added again.
-    assert!(!manager.stopped_service_takes_events("reports").await);
+    assert!(
+        !manager
+            .stopped_service_takes_event("reports", Some(1))
+            .await
+    );
     PluginEventListener::deliver_to_plugins(&manager, &event).await;
     let error = manager
         .attach_service(binding, None)
@@ -2345,7 +2514,7 @@ async fn a_disabled_plugin_is_cut_off_at_once_and_stays_off_until_it_is_enabled(
             .map(|status| status.state),
         Some(ServicePluginState::Disabled)
     );
-    assert_eq!(plugin.events.load(AtomicOrdering::SeqCst), 2);
+    assert_eq!(plugin.events.load(AtomicOrdering::SeqCst), 3);
     assert_eq!(platform.waker.wakes.load(AtomicOrdering::SeqCst), 0);
 
     // A restarted Temps keeps it off, and keeps its routes.

@@ -118,7 +118,10 @@ impl TempsPlugin for ServiceAccessPlugin {
             project_access_checker,
         });
 
-        Some(PluginRoutes::new(configure_routes().with_state(app_state)))
+        Some(PluginRoutes::new(temps_authz::never_for_plugins(
+            configure_routes().with_state(app_state),
+            "Access to the network of a service",
+        )))
     }
 
     fn openapi_schema(&self) -> Option<OpenApi> {

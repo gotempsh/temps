@@ -3,7 +3,9 @@
 
 pub use super::api_key_scope::ApiKeyScope;
 use super::permissions::{Permission, Role};
+use super::plugin_delegation::PluginDelegation;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 use temps_entities::deployment_tokens::DeploymentTokenPermission;
 use temps_entities::users;
 use utoipa::ToSchema;
@@ -126,6 +128,10 @@ pub struct AuthContext {
     pub custom_permissions: Option<Vec<Permission>>, // Some for custom permissions
     /// Deployment token permissions (separate from user permissions)
     pub deployment_token_permissions: Option<Vec<DeploymentTokenPermission>>,
+    /// Set when a plugin makes this call within a narrowed grant. Never
+    /// serialized, and only [`AuthContext::delegated_to_plugin`] sets it.
+    #[serde(skip)]
+    delegation: Option<Arc<PluginDelegation>>,
 }
 
 // Schema version for OpenAPI documentation
@@ -149,6 +155,7 @@ impl AuthContext {
             effective_role: role,
             custom_permissions: None,
             deployment_token_permissions: None,
+            delegation: None,
         }
     }
 
@@ -166,6 +173,7 @@ impl AuthContext {
             effective_role: role,
             custom_permissions: None,
             deployment_token_permissions: None,
+            delegation: None,
         }
     }
 
@@ -176,6 +184,7 @@ impl AuthContext {
             effective_role: role,
             custom_permissions: None,
             deployment_token_permissions: None,
+            delegation: None,
         }
     }
 
@@ -199,6 +208,36 @@ impl AuthContext {
             effective_role: role.unwrap_or(Role::Custom),
             custom_permissions: permissions,
             deployment_token_permissions: None,
+            delegation: None,
+        }
+    }
+
+    /// The grant a plugin's call is confined to, when a plugin makes it.
+    pub(crate) fn delegation(&self) -> Option<&Arc<PluginDelegation>> {
+        self.delegation.as_ref()
+    }
+
+    /// A copy that can do only what `delegation` allows.
+    pub(crate) fn without_own_authority(&self, delegation: Arc<PluginDelegation>) -> Self {
+        let mut source = self.source.clone();
+        match &mut source {
+            AuthSource::Session { session_id, .. } => *session_id = None,
+            AuthSource::ApiKey {
+                role, permissions, ..
+            } => {
+                *role = None;
+                *permissions = Some(Vec::new());
+            }
+            AuthSource::DeploymentToken { permissions, .. } => permissions.clear(),
+            AuthSource::CliToken { .. } => {}
+        }
+        Self {
+            user: self.user.clone(),
+            source,
+            effective_role: Role::Custom,
+            custom_permissions: Some(Vec::new()),
+            deployment_token_permissions: None,
+            delegation: Some(delegation),
         }
     }
 
@@ -239,10 +278,16 @@ impl AuthContext {
             effective_role: Role::Custom, // Use Custom role for deployment tokens
             custom_permissions: None,
             deployment_token_permissions: Some(permissions),
+            delegation: None,
         }
     }
 
     pub fn has_permission(&self, permission: &Permission) -> bool {
+        // A plugin's call: what the person holds and the plugin was granted.
+        if let Some(delegation) = &self.delegation {
+            return delegation.has_permission(permission);
+        }
+
         // Deployment tokens are project-scoped machine credentials, not
         // control-plane principals. They may satisfy only the small set of
         // standard permissions that are explicitly mapped to deployment-token
@@ -368,7 +413,12 @@ impl AuthContext {
 
     /// Convert the authentication context into the stable principal shape used
     /// by sensitive-action policy implementations.
+    ///
+    /// A plugin's call has none: nobody is there to confirm the action.
     pub fn sensitive_action_principal(&self) -> Option<temps_core::SensitiveActionPrincipal> {
+        if self.is_plugin_delegated() {
+            return None;
+        }
         match &self.source {
             AuthSource::Session {
                 user,
@@ -477,13 +527,19 @@ impl AuthContext {
     /// Handlers should prefer the [`project_scope_guard!`] macro, which turns a
     /// failure into an RFC 7807 403 response.
     pub fn is_scoped_to_project(&self, project_id: i32) -> bool {
-        match self.project_id() {
+        let within_credential = match self.project_id() {
             // Scoped credential: must match its bound project exactly.
             Some(token_project_id) => token_project_id == project_id,
             // Unscoped credential (user/API key/CLI/session): no per-project
             // confinement at this layer.
             None => true,
-        }
+        };
+        // A plugin's call is confined to the projects it was granted as well.
+        within_credential
+            && self
+                .delegation
+                .as_ref()
+                .is_none_or(|delegation| delegation.enter_project(project_id))
     }
 }
 

@@ -2566,7 +2566,7 @@ async fn session_caller_may_access_linked_projects(
     project_ids: &[i32],
     checker: Option<&dyn temps_core::ProjectAccessChecker>,
 ) -> Result<(), Problem> {
-    if auth.is_admin() || auth.has_role(&temps_auth::Role::PlatformAdmin) {
+    if auth.bypasses_project_membership() {
         return Ok(());
     }
 
@@ -2592,7 +2592,7 @@ async fn session_caller_has_permission_on_linked_projects(
     checker: Option<&dyn temps_core::ProjectAccessChecker>,
     required: &Permission,
 ) -> Result<(), Problem> {
-    if auth.is_admin() || auth.has_role(&temps_auth::Role::PlatformAdmin) {
+    if auth.bypasses_project_membership() {
         return Ok(());
     }
 
@@ -2719,6 +2719,20 @@ fn deployment_visible_to_caller(
     }
 }
 
+/// A plugin reading a deployment reads the project it belongs to. Entering
+/// that project is what lets a grant limited to some projects allow the read,
+/// and it is refused when the grant does not cover the project. Nothing
+/// happens for a caller that is not a plugin.
+fn enter_deployment_project(
+    auth: &temps_auth::AuthContext,
+    project_id: i32,
+) -> Result<(), Problem> {
+    match auth.refuse_delegated_project(project_id) {
+        Some(refusal) => Err(refusal),
+        None => Ok(()),
+    }
+}
+
 /// Verify the caller is allowed to act on the given deployment.
 ///
 /// SECURITY(metrics-security-6): deployment metrics handlers take a deployment
@@ -2757,6 +2771,7 @@ async fn assert_deployment_owned_by_caller(
             .detail(format!("Deployment {} not found", deployment_id))
             .build());
     }
+    enter_deployment_project(auth, deployment.project_id)?;
 
     // Session/API-key/CLI caller: `deployment_visible_to_caller` only binds
     // deployment *tokens* to their project, so on its own it let any holder of
@@ -3423,6 +3438,69 @@ mod tests {
         )
         .await;
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn a_plugin_limited_to_some_projects_reads_a_deployment_of_one_of_them() {
+        let limited = || {
+            test_session_auth(temps_auth::Role::Admin).delegated_to_plugin(
+                [Permission::DeploymentsRead],
+                [(
+                    Permission::DeploymentsRead,
+                    temps_auth::GrantedProjects::Only([10].into_iter().collect()),
+                )],
+            )
+        };
+        // The deployment's project is entered, so the answer is tied to a
+        // granted project and may be handed to the plugin.
+        let (auth, delegation) = limited();
+        assert!(auth.has_permission(&Permission::DeploymentsRead));
+        assert!(enter_deployment_project(&auth, 10).is_ok());
+        assert!(delegation.verify().is_ok(), "{:?}", delegation.verify());
+
+        // A deployment of another project is refused, administrator or not.
+        let (auth, _) = limited();
+        assert!(auth.has_permission(&Permission::DeploymentsRead));
+        let problem = enter_deployment_project(&auth, 11).expect_err("not granted for 11");
+        assert_eq!(problem.into_response().status(), StatusCode::FORBIDDEN);
+
+        // Any other caller is not affected.
+        assert!(enter_deployment_project(&test_session_auth(temps_auth::Role::User), 11).is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_plugin_acting_for_an_administrator_keeps_the_membership_exemption() {
+        // A plugin's call carries no role of its own, so a check on the role
+        // alone refused an administrator's granted read for a missing team
+        // membership the administrator never needed.
+        let checker = TestProjectAccessChecker {
+            allowed_project_ids: vec![],
+            fail: false,
+        };
+        let (for_admin, _) = test_session_auth(temps_auth::Role::Admin).delegated_to_plugin(
+            [Permission::ExternalServicesRead],
+            [(
+                Permission::ExternalServicesRead,
+                temps_auth::GrantedProjects::All,
+            )],
+        );
+        let result =
+            session_caller_may_access_linked_projects(&for_admin, &[10, 11], Some(&checker)).await;
+        assert!(result.is_ok());
+
+        // It is the person behind the call who is exempt, not the plugin.
+        let (for_user, _) = test_session_auth(temps_auth::Role::User).delegated_to_plugin(
+            [Permission::ExternalServicesRead],
+            [(
+                Permission::ExternalServicesRead,
+                temps_auth::GrantedProjects::All,
+            )],
+        );
+        let problem =
+            session_caller_may_access_linked_projects(&for_user, &[10, 11], Some(&checker))
+                .await
+                .expect_err("a member without access to a linked project is refused");
+        assert_eq!(problem.into_response().status(), StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]

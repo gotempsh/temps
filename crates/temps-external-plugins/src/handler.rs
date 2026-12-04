@@ -28,6 +28,10 @@ use crate::service::ExternalPluginsError;
 use crate::service::ExternalPluginsService;
 use temps_plugin_protocol::channel::{PluginActorInfo, PluginAiCapability, PluginHostPermission};
 
+/// The problem type of a change refused because the grants changed since the
+/// `revision` it was decided on, so a client can offer to read them again.
+pub const PLUGIN_GRANTS_CHANGED: &str = "https://temps.sh/probs/plugin-grants-changed";
+
 fn grant_problem(error: crate::grants::GrantError) -> Problem {
     match error {
         crate::grants::GrantError::AiToolsPublication { .. } => {
@@ -51,6 +55,17 @@ fn grant_problem(error: crate::grants::GrantError) -> Problem {
                 .with_title("Plugin Actor Changed")
                 .with_detail(error.to_string())
         }
+        crate::grants::GrantError::Stale { .. } => {
+            temps_core::problemdetails::new(StatusCode::CONFLICT)
+                .with_type(PLUGIN_GRANTS_CHANGED)
+                .with_title("Plugin Grants Changed")
+                .with_detail(error.to_string())
+        }
+        crate::grants::GrantError::RevisionRequired { .. } => {
+            temps_core::problemdetails::new(StatusCode::BAD_REQUEST)
+                .with_title("Plugin Grants Revision Required")
+                .with_detail(error.to_string())
+        }
         crate::grants::GrantError::Database { .. } => {
             tracing::error!(error = %error, "Plugin grant database operation failed");
             temps_core::problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
@@ -65,6 +80,9 @@ fn grant_problem(error: crate::grants::GrantError) -> Problem {
 #[derive(Debug, Serialize, ToSchema)]
 pub struct PluginGrantsResponse {
     pub actor: PluginActorInfo,
+    /// Send it back with a change to refuse the change if the grants were
+    /// changed in the meantime.
+    pub revision: String,
     pub requested_permissions: Vec<PluginHostPermission>,
     pub permissions: Vec<PluginHostPermission>,
     pub ai: PluginAiCapability,
@@ -73,12 +91,126 @@ pub struct PluginGrantsResponse {
     /// The only projects those changes may touch. Absent: every project.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub write_project_ids: Option<Vec<i32>>,
+    /// The platform permissions the plugin asks to read with, what for, and
+    /// what an administrator granted of each.
+    pub api_permissions: Vec<PluginApiPermission>,
+    /// Limits of entries of `permissions` to some projects. One that is not
+    /// listed reaches every project.
+    pub permission_projects: Vec<crate::grants::PluginPermissionScope>,
+    /// The entries of `requested_permissions` that can be limited to some
+    /// projects.
+    pub limitable_permissions: Vec<PluginHostPermission>,
     /// Routes of the plugin that anyone can open without signing in.
     pub public_paths: Vec<String>,
     /// The platform events the plugin asks to receive.
     pub events: Vec<String>,
     /// What the plugin's container may connect to.
     pub outbound_network: PluginOutboundNetwork,
+}
+
+/// A change of a plugin's grants.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct PluginGrantsUpdate {
+    #[serde(flatten)]
+    pub config: crate::grants::PluginGrantConfig,
+    /// The `revision` the change was decided on. When given, the change is
+    /// refused with 409 if the grants were changed since, instead of undoing
+    /// that change. Required, or the change is refused with 400, when it
+    /// names any platform permission (a non-empty `api_permissions`), or
+    /// sends `permission_projects` at all, even an empty or unchanged list,
+    /// while `permissions` is not empty: a limit left out of that list is
+    /// removed, and its permission then reaches every project. Otherwise,
+    /// when absent, the change replaces whatever is granted.
+    #[serde(default)]
+    pub revision: Option<String>,
+}
+
+/// Whether a platform permission a plugin asks for can be granted.
+#[derive(Debug, Clone, Copy, Serialize, ToSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginApiPermissionKind {
+    /// Reads project data: for every project or for chosen ones.
+    PerProject,
+    /// Reads data of the whole installation: granted or not.
+    WholeInstallation,
+    /// No plugin can be granted it.
+    Never,
+    /// This Temps has no permission of that name.
+    Unknown,
+}
+
+/// A platform permission a plugin asks for, and what it was given of it.
+#[derive(Debug, Serialize, ToSchema, PartialEq, Eq)]
+pub struct PluginApiPermission {
+    /// The name of the permission, such as `vulnerability_scans:read`.
+    pub permission: String,
+    /// What the plugin says it needs it for.
+    pub reason: String,
+    pub kind: PluginApiPermissionKind,
+    /// Why it cannot be granted, when it cannot.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unavailable_reason: Option<String>,
+    pub granted: bool,
+    /// The only projects it reaches, when it is granted for some. Absent
+    /// while `granted`: every project.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_ids: Option<Vec<i32>>,
+}
+
+impl PluginApiPermission {
+    /// What `manifest` asks for, with what `config` gives of it.
+    fn all_of(
+        requests: &[temps_plugin_protocol::ApiPermissionRequest],
+        config: &crate::grants::PluginGrantConfig,
+    ) -> Vec<Self> {
+        use temps_auth::permissions::Permission;
+        use temps_auth::PluginReadAccess;
+
+        let mut seen = std::collections::HashSet::new();
+        requests
+            .iter()
+            .take(crate::channel::MAX_API_PERMISSION_REQUESTS)
+            .filter(|request| seen.insert(request.permission.as_str()))
+            .map(|request| {
+                let access = Permission::from_str(&request.permission)
+                    .map(|permission| permission.plugin_read_access());
+                let (kind, unavailable_reason) = match access {
+                    Some(PluginReadAccess::PerProject) => {
+                        (PluginApiPermissionKind::PerProject, None)
+                    }
+                    Some(PluginReadAccess::WholeInstance) => {
+                        (PluginApiPermissionKind::WholeInstallation, None)
+                    }
+                    Some(PluginReadAccess::Never(area)) => (
+                        PluginApiPermissionKind::Never,
+                        Some(format!("Never available to plugins: {area}")),
+                    ),
+                    Some(PluginReadAccess::NotARead) => (
+                        PluginApiPermissionKind::Never,
+                        Some("Only permissions to read can be granted this way".to_string()),
+                    ),
+                    None => (
+                        PluginApiPermissionKind::Unknown,
+                        Some("This version of Temps has no such permission".to_string()),
+                    ),
+                };
+                let grant = config
+                    .api_permissions
+                    .iter()
+                    .flatten()
+                    .find(|scope| scope.permission == request.permission)
+                    .filter(|_| unavailable_reason.is_none());
+                Self {
+                    permission: request.permission.chars().take(100).collect(),
+                    reason: request.reason.chars().take(300).collect(),
+                    kind,
+                    unavailable_reason,
+                    granted: grant.is_some(),
+                    project_ids: grant.and_then(|scope| scope.project_ids.clone()),
+                }
+            })
+            .collect()
+    }
 }
 
 /// What a plugin's container may connect to on the network.
@@ -170,14 +302,14 @@ async fn get_plugin_grants(
     put,
     path = "/x/plugins/{name}/grants",
     params(("name" = String, Path, description = "The plugin's name")),
-    request_body = crate::grants::PluginGrantConfig,
+    request_body = PluginGrantsUpdate,
     responses(
         (status = 200, description = "The permissions now in effect", body = PluginGrantsResponse),
-        (status = 400, description = "A permission the plugin did not ask for, or a scope that is not valid", body = temps_core::ProblemDetails),
+        (status = 400, description = "A permission the plugin did not ask for, a scope that is not valid, or a change granting platform permissions or changing project limits without the revision it was decided on", body = temps_core::ProblemDetails),
         (status = 401, description = "Unauthorized", body = temps_core::ProblemDetails),
         (status = 403, description = "Insufficient permissions", body = temps_core::ProblemDetails),
         (status = 404, description = "The plugin is not running or was never added", body = temps_core::ProblemDetails),
-        (status = 409, description = "The plugin was replaced while its permissions were being changed", body = temps_core::ProblemDetails),
+        (status = 409, description = "The plugin was replaced, or its permissions were changed since `revision`", body = temps_core::ProblemDetails),
         (status = 428, description = "Recent verification is required", body = temps_core::ProblemDetails),
         (status = 500, description = "The plugin's permissions could not be saved", body = temps_core::ProblemDetails),
     ),
@@ -188,7 +320,7 @@ async fn put_plugin_grants(
     State(state): State<ExternalPluginsAppState>,
     Extension(metadata): Extension<temps_core::RequestMetadata>,
     Path(name): Path<String>,
-    Json(config): Json<crate::grants::PluginGrantConfig>,
+    Json(PluginGrantsUpdate { config, revision }): Json<PluginGrantsUpdate>,
 ) -> Result<Json<PluginGrantsResponse>, Problem> {
     permission_guard!(auth, SystemAdmin);
     temps_auth::require_sensitive_action(
@@ -201,17 +333,22 @@ async fn put_plugin_grants(
     let requested = manifests
         .iter()
         .find(|manifest| manifest.name == name)
-        .map(|manifest| &manifest.host_permissions)
         .ok_or_else(|| {
             temps_core::problemdetails::new(StatusCode::NOT_FOUND)
                 .with_title("Plugin Not Found")
                 .with_detail(format!("Plugin '{name}' is not running"))
         })?;
-    if config
+    let undeclared = config
         .permissions
         .iter()
-        .any(|permission| !requested.contains(permission))
-    {
+        .any(|permission| !requested.host_permissions.contains(permission))
+        || config.api_permissions.iter().flatten().any(|scope| {
+            !requested
+                .api_permissions
+                .iter()
+                .any(|request| request.permission == scope.permission)
+        });
+    if undeclared {
         return Err(temps_core::problemdetails::new(StatusCode::BAD_REQUEST)
             .with_title("Undeclared Plugin Permission")
             .with_detail(
@@ -224,6 +361,20 @@ async fn put_plugin_grants(
         .await
         .map_err(grant_problem)?;
     let actor_id = old.actor.id.clone();
+    // Refused before it is audited as a change that would happen.
+    match revision.as_deref() {
+        Some(revision) if revision != old.revision => {
+            return Err(grant_problem(crate::grants::GrantError::Stale {
+                plugin_name: name.clone(),
+            }));
+        }
+        None if config.needs_revision() => {
+            return Err(grant_problem(crate::grants::GrantError::RevisionRequired {
+                plugin_name: name.clone(),
+            }));
+        }
+        _ => {}
+    }
     record_required_audit(
         &state,
         &PluginGrantChangeAudit {
@@ -236,7 +387,7 @@ async fn put_plugin_grants(
     .await?;
     state
         .service
-        .update_plugin_grants_for_actor(&name, &actor_id, config)
+        .update_plugin_grants_for_actor(&name, &actor_id, config, revision.as_deref())
         .await
         .map_err(grant_problem)?;
     record_audit(
@@ -272,10 +423,11 @@ async fn plugin_grants_response(
         .await
         .into_iter()
         .find(|manifest| manifest.name == name);
-    let (requested_permissions, public_paths, events) = manifest
+    let (requested_permissions, requested_api, public_paths, events) = manifest
         .map(|manifest| {
             (
                 manifest.host_permissions,
+                manifest.api_permissions,
                 manifest.public_paths,
                 manifest.events,
             )
@@ -288,6 +440,13 @@ async fn plugin_grants_response(
         .map_err(|error| service_problem(&error))?;
     let configured = state.service.manager().ai_available().await;
     Ok(PluginGrantsResponse {
+        revision: grants.revision,
+        api_permissions: PluginApiPermission::all_of(&requested_api, &grants.config),
+        permission_projects: grants.config.permission_projects.unwrap_or_default(),
+        limitable_permissions: crate::grants::LIMITABLE_PERMISSIONS
+            .into_iter()
+            .filter(|permission| requested_permissions.contains(permission))
+            .collect(),
         actor: grants.actor,
         requested_permissions,
         write_areas: grants.config.write_areas,
@@ -980,6 +1139,11 @@ pub fn configure_routes() -> Router<ExternalPluginsAppState> {
             services::PluginResourceLimitsResponse,
             crate::manager::ServicePluginState,
             crate::grants::PluginGrantConfig,
+            PluginGrantsUpdate,
+            crate::grants::PluginPermissionScope,
+            PluginApiPermission,
+            PluginApiPermissionKind,
+            temps_plugin_protocol::ApiPermissionRequest,
             PluginActorInfo,
             PluginAiCapability,
             PluginHostPermission,
@@ -1529,6 +1693,160 @@ mod tests {
         assert_eq!(error.status_code, StatusCode::FORBIDDEN);
     }
 
+    #[test]
+    fn what_a_plugin_asks_for_is_listed_with_what_can_be_given_of_it() {
+        let ask = |permission: &str| temps_plugin_protocol::ApiPermissionRequest {
+            permission: permission.into(),
+            reason: format!("needs {permission}"),
+        };
+        let listed = PluginApiPermission::all_of(
+            &[
+                ask("vulnerability_scans:read"),
+                // Asked for twice, listed once.
+                ask("vulnerability_scans:read"),
+                ask("domains:read"),
+                ask("api_keys:read"),
+                ask("projects:write"),
+                ask("weather:read"),
+            ],
+            &crate::grants::PluginGrantConfig {
+                api_permissions: Some(
+                    ["vulnerability_scans:read", "api_keys:read", "emails:read"]
+                        .into_iter()
+                        .map(|permission| crate::grants::PluginPermissionScope {
+                            permission: permission.into(),
+                            project_ids: Some(vec![7]),
+                        })
+                        .collect(),
+                ),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            listed
+                .iter()
+                .map(|entry| entry.permission.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "vulnerability_scans:read",
+                "domains:read",
+                "api_keys:read",
+                "projects:write",
+                "weather:read",
+            ]
+        );
+        assert_eq!(listed[0].kind, PluginApiPermissionKind::PerProject);
+        assert_eq!(listed[0].reason, "needs vulnerability_scans:read");
+        assert!(listed[0].granted);
+        assert_eq!(listed[0].project_ids, Some(vec![7]));
+        assert!(!listed[1].granted);
+        // One that cannot be given says why, and is never shown as given,
+        // even when a stored grant names it.
+        for (entry, kind, why) in [
+            (
+                &listed[2],
+                PluginApiPermissionKind::Never,
+                "Never available",
+            ),
+            (
+                &listed[3],
+                PluginApiPermissionKind::Never,
+                "Only permissions to read",
+            ),
+            (
+                &listed[4],
+                PluginApiPermissionKind::Unknown,
+                "no such permission",
+            ),
+        ] {
+            assert_eq!(entry.kind, kind, "{}", entry.permission);
+            assert!(!entry.granted && entry.project_ids.is_none());
+            assert!(entry
+                .unavailable_reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains(why)));
+        }
+    }
+
+    #[test]
+    fn a_change_decided_on_older_grants_is_a_typed_conflict() {
+        let problem = grant_problem(crate::grants::GrantError::Stale {
+            plugin_name: "reports".into(),
+        });
+        assert_eq!(problem.status_code, StatusCode::CONFLICT);
+        let body = serde_json::to_value(&problem.body).expect("problem body");
+        assert_eq!(body["type"], PLUGIN_GRANTS_CHANGED);
+        assert!(body["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.contains("changed since they were read")));
+    }
+
+    #[tokio::test]
+    async fn granting_platform_reads_needs_the_revision_it_was_decided_on() {
+        use crate::grants::{PluginGrantConfig, PluginPermissionScope};
+        let scope = || PluginPermissionScope {
+            permission: "deployments:read".into(),
+            project_ids: Some(vec![7]),
+        };
+        let reads = PluginGrantConfig {
+            api_permissions: Some(vec![scope()]),
+            ..Default::default()
+        };
+        let host = || vec![temps_plugin_protocol::channel::PluginHostPermission::DeploymentsRead];
+        let limits = PluginGrantConfig {
+            permissions: host(),
+            permission_projects: Some(vec![PluginPermissionScope {
+                permission: "deployments_read".into(),
+                project_ids: Some(vec![7]),
+            }]),
+            ..Default::default()
+        };
+        // An empty list removes every limit, so the permission it limited
+        // reaches every project again.
+        let unlimited = PluginGrantConfig {
+            permissions: host(),
+            permission_projects: Some(Vec::new()),
+            ..Default::default()
+        };
+        assert!(reads.needs_revision());
+        assert!(limits.needs_revision());
+        assert!(unlimited.needs_revision());
+        // Leaving them as they are puts nothing back, and neither does taking
+        // every permission away, whatever its limits were.
+        assert!(!PluginGrantConfig {
+            permissions: host(),
+            ..Default::default()
+        }
+        .needs_revision());
+        assert!(!PluginGrantConfig {
+            api_permissions: Some(Vec::new()),
+            permission_projects: Some(Vec::new()),
+            ..Default::default()
+        }
+        .needs_revision());
+
+        // Refused before anything is read or written.
+        let state = test_state();
+        for config in [reads, limits, unlimited] {
+            let error = state
+                .service
+                .update_plugin_grants_for_actor("reports", "actor", config, None)
+                .await
+                .expect_err("no revision");
+            assert!(
+                matches!(&error, crate::grants::GrantError::RevisionRequired { plugin_name } if plugin_name == "reports"),
+                "{error}"
+            );
+            let problem = grant_problem(error);
+            assert_eq!(problem.status_code, StatusCode::BAD_REQUEST);
+            let body = serde_json::to_value(&problem.body).expect("problem body");
+            assert_eq!(body["title"], "Plugin Grants Revision Required");
+            assert!(body["detail"]
+                .as_str()
+                .is_some_and(|detail| detail.contains("'reports'") && detail.contains("revision")));
+        }
+    }
+
     #[tokio::test]
     async fn plugin_grants_write_requires_recent_sensitive_verification() {
         let audit = Arc::new(RecordingAuditLogger::default());
@@ -1539,7 +1857,10 @@ mod tests {
             State(state),
             metadata(),
             Path("safe-plugin".to_string()),
-            Json(crate::grants::PluginGrantConfig::default()),
+            Json(PluginGrantsUpdate {
+                config: crate::grants::PluginGrantConfig::default(),
+                revision: None,
+            }),
         )
         .await
         .expect_err("grant mutation must require sensitive verification");

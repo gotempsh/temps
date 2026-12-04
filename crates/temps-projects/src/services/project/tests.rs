@@ -5435,16 +5435,81 @@ async fn a_new_undeployed_project_leads_the_newest_first_order() {
     let fresh = insert_search_test_project(db.as_ref(), "Fresh", "fresh").await;
 
     let (by_deployment, _) = service
-        .get_projects_paginated_filtered(1, 1, &[], None, None, ProjectOrder::LastDeployed)
+        .get_projects_paginated_filtered(
+            1,
+            1,
+            ProjectVisibility::default(),
+            None,
+            None,
+            ProjectOrder::LastDeployed,
+        )
         .await
         .unwrap();
     assert_eq!(by_deployment[0].id, deployed.id);
     let (newest, total) = service
-        .get_projects_paginated_filtered(1, 1, &[], None, None, ProjectOrder::Created)
+        .get_projects_paginated_filtered(
+            1,
+            1,
+            ProjectVisibility::default(),
+            None,
+            None,
+            ProjectOrder::Created,
+        )
         .await
         .unwrap();
     assert_eq!(total, 2);
     assert_eq!(newest[0].id, fresh.id);
+}
+
+/// A list limited to some projects must not give away how many others exist.
+#[tokio::test]
+async fn a_list_limited_to_some_projects_counts_and_pages_only_those() {
+    if !temps_test_utils::docker_available().await {
+        println!("Docker not available, skipping");
+        return;
+    }
+    let test_db = TestDatabase::with_migrations().await.unwrap();
+    let db = test_db.db.clone();
+    let service = create_test_services(db.clone(), Arc::new(MockJobQueue::new())).await;
+
+    let first = insert_search_test_project(db.as_ref(), "Alpha", "alpha").await;
+    insert_search_test_project(db.as_ref(), "Other one", "other-one").await;
+    let second = insert_search_test_project(db.as_ref(), "Beta", "beta").await;
+    let hidden = insert_search_test_project(db.as_ref(), "Hidden", "hidden").await;
+
+    let list = |page, only: Vec<i32>| {
+        let service = &service;
+        async move {
+            service
+                .get_projects_paginated_filtered(
+                    page,
+                    1,
+                    ProjectVisibility {
+                        hidden: &[hidden.id],
+                        only: Some(&only),
+                    },
+                    None,
+                    None,
+                    ProjectOrder::Created,
+                )
+                .await
+                .expect("limited list")
+        }
+    };
+
+    // Granting a project the caller may not see does not reveal it.
+    let granted = vec![first.id, second.id, hidden.id];
+    let mut seen = Vec::new();
+    for page in 1..=3 {
+        let (projects, total) = list(page, granted.clone()).await;
+        assert_eq!(total, 2);
+        seen.extend(projects.into_iter().map(|project| project.id));
+    }
+    assert_eq!(seen, vec![second.id, first.id]);
+
+    let (none, total) = list(1, Vec::new()).await;
+    assert!(none.is_empty());
+    assert_eq!(total, 0);
 }
 
 #[tokio::test]
@@ -8939,7 +9004,14 @@ async fn a_project_delete_that_keeps_meeting_deadlocks_removes_nothing_and_names
         "by slug"
     );
     let (listed, total) = service
-        .get_projects_paginated_filtered(1, 100, &[], None, None, Default::default())
+        .get_projects_paginated_filtered(
+            1,
+            100,
+            ProjectVisibility::default(),
+            None,
+            None,
+            Default::default(),
+        )
         .await
         .unwrap();
     assert!(

@@ -16,6 +16,7 @@
 //! Temps starts no plugin executable and no plugin container.
 
 pub mod actor;
+pub mod api_read;
 pub mod catalog;
 pub mod channel;
 pub mod endpoint;

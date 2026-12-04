@@ -18,11 +18,13 @@
 
 use std::sync::Arc;
 
+use crate::api_read::{access_for, ApiAccess, ReadAuthority};
 use crate::endpoint::PluginEndpoint;
-use crate::grants::{PluginGrantService, MAX_PROMPT_BYTES, MAX_SYSTEM_BYTES};
+use crate::grants::{PluginGrantService, PluginGrants, MAX_PROMPT_BYTES, MAX_SYSTEM_BYTES};
 use futures::stream::StreamExt;
 use futures::SinkExt;
 use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder};
+use temps_auth::GrantedProjects;
 use temps_plugin_protocol::channel::PluginHostPermission;
 use temps_plugin_protocol::channel::*;
 use temps_plugin_protocol::manifest::PluginCapability;
@@ -63,6 +65,33 @@ pub struct PluginChannel {
     host_permissions: Vec<PluginHostPermission>,
 }
 
+/// Most platform permissions one manifest can ask for. Far above the number
+/// there are; entries beyond it are ignored.
+pub(crate) const MAX_API_PERMISSION_REQUESTS: usize = 300;
+
+/// What an approved manifest asks to be allowed, as one channel enforces it.
+#[derive(Debug, Clone, Default)]
+pub struct RequestedAccess {
+    pub capabilities: Vec<PluginCapability>,
+    pub host_permissions: Vec<PluginHostPermission>,
+    pub api_permissions: Vec<temps_plugin_protocol::ApiPermissionRequest>,
+}
+
+impl RequestedAccess {
+    pub fn of(manifest: &temps_plugin_protocol::PluginManifest) -> Self {
+        Self {
+            capabilities: manifest.capabilities.clone(),
+            host_permissions: manifest.host_permissions.clone(),
+            api_permissions: manifest
+                .api_permissions
+                .iter()
+                .take(MAX_API_PERMISSION_REQUESTS)
+                .cloned()
+                .collect(),
+        }
+    }
+}
+
 impl PluginChannel {
     /// Open a WebSocket channel to a plugin, on its socket or service address.
     ///
@@ -74,8 +103,7 @@ impl PluginChannel {
         plugin_name: String,
         db: Arc<DatabaseConnection>,
         host_api: Arc<HostApiSlot>,
-        capabilities: Vec<PluginCapability>,
-        host_permissions: Vec<PluginHostPermission>,
+        requested: RequestedAccess,
         declared_events: Vec<temps_plugin_protocol::watch::PublishedEvent>,
         watch_ready: Arc<tokio::sync::Notify>,
         binary_sha256: String,
@@ -106,7 +134,7 @@ impl PluginChannel {
         let bound_actor_id = actor.id;
         let channel_actor_id = bound_actor_id.clone();
         let channel_grants = grant_service.clone();
-        let channel_permissions = host_permissions.clone();
+        let channel_permissions = requested.host_permissions.clone();
 
         // Connect to the plugin and upgrade to WebSocket. tokio-tungstenite
         // only dials TCP itself, so the handshake runs over the stream this
@@ -288,8 +316,7 @@ impl PluginChannel {
                             &reader_plugin_name,
                             &db,
                             &host_api,
-                            &capabilities,
-                            &host_permissions,
+                            &requested,
                             &declared_events,
                             &watch_ready,
                             &grant_service,
@@ -361,7 +388,8 @@ impl PluginChannel {
         &self.actor_id
     }
 
-    pub async fn can_receive_events(&self) -> bool {
+    /// Whether the plugin may be sent an event of `project_id` right now.
+    pub async fn can_receive_event(&self, project_id: Option<i32>) -> bool {
         self.grant_service
             .get(&self.plugin_name)
             .await
@@ -370,10 +398,7 @@ impl PluginChannel {
                     && self
                         .host_permissions
                         .contains(&PluginHostPermission::EventsRead)
-                    && grants
-                        .config
-                        .permissions
-                        .contains(&PluginHostPermission::EventsRead)
+                    && grants.config.delivers_event_of(project_id)
             })
     }
 
@@ -417,7 +442,14 @@ pub trait HostApiBridge: Send + Sync {
     ///
     /// The answer names that user, so a change the plugin makes can be
     /// recorded against both of them.
-    async fn call(&self, plugin: &str, call: ApiCall) -> Result<DelegatedCall, ChannelError>;
+    ///
+    /// `access` is what the call may use, decided before it gets here.
+    async fn call(
+        &self,
+        plugin: &str,
+        call: ApiCall,
+        access: ApiAccess,
+    ) -> Result<DelegatedCall, ChannelError>;
 }
 
 /// What the platform answered to a delegated call, and whom it was made as.
@@ -427,6 +459,19 @@ pub struct DelegatedCall {
     pub result: ApiCallResult,
     /// The user whose actor token authorised the call.
     pub acting_user_id: i32,
+    /// What a narrowed read used, when the call was one.
+    pub read: Option<DelegatedRead>,
+}
+
+/// What a read made with granted platform permissions used.
+#[derive(Debug, Clone)]
+pub struct DelegatedRead {
+    /// The permissions the handler's guards asked for and got.
+    pub permissions: Vec<String>,
+    /// The projects they let through.
+    pub project_ids: Vec<i32>,
+    /// Why the answer is withheld, when it is.
+    pub refused: Option<ChannelError>,
 }
 
 /// Late-bound holder for the [`HostApiBridge`].
@@ -448,12 +493,11 @@ pub type HostApiSlot = tokio::sync::RwLock<Option<Arc<dyn HostApiBridge>>>;
 /// not know cannot reach here at all — it fails to deserialize, and the
 /// reader loop answers `MethodNotFound`.
 #[allow(clippy::too_many_arguments)] // Dispatcher receives each independently-auditable authority source explicitly.
-async fn dispatch_request(
+pub(crate) async fn dispatch_request(
     plugin_name: &str,
     db: &DatabaseConnection,
     host_api: &HostApiSlot,
-    capabilities: &[PluginCapability],
-    host_permissions: &[PluginHostPermission],
+    requested: &RequestedAccess,
     declared_events: &[temps_plugin_protocol::watch::PublishedEvent],
     watch_ready: &tokio::sync::Notify,
     grants: &PluginGrantService,
@@ -488,8 +532,25 @@ async fn dispatch_request(
         );
     }
     let effective = |permission| {
-        host_permissions.contains(&permission) && current.config.permissions.contains(&permission)
+        requested.host_permissions.contains(&permission)
+            && current.config.permissions.contains(&permission)
     };
+    // How a read of the platform's API is made. Decided before the audit
+    // entry, so a refused one is recorded as denied.
+    let read_access = match &req.call {
+        PlatformCallRequest::ApiCall(call) if !call.method.is_mutating() => Some(access_for(
+            plugin_name,
+            call,
+            &ReadAuthority {
+                config: &current.config,
+                requested: &requested.api_permissions,
+                api_read: effective(PluginHostPermission::ApiRead)
+                    && requested.capabilities.contains(&PluginCapability::ApiRead),
+            },
+        )),
+        _ => None,
+    };
+    let narrowed = matches!(read_access, Some(Ok(ApiAccess::Granted(_))));
     let required_permission = match &req.call {
         PlatformCallRequest::GetProject(_) | PlatformCallRequest::ListProjects(_) => {
             Some(PluginHostPermission::ProjectsRead)
@@ -500,6 +561,8 @@ async fn dispatch_request(
         PlatformCallRequest::GetDeployment(_)
         | PlatformCallRequest::GetLastDeployment(_)
         | PlatformCallRequest::ListDeployments(_) => Some(PluginHostPermission::DeploymentsRead),
+        // The platform permissions the call turns out to need decide instead.
+        PlatformCallRequest::ApiCall(_) if narrowed => None,
         PlatformCallRequest::ApiCall(call) => Some(if call.method.is_mutating() {
             PluginHostPermission::ApiWrite
         } else {
@@ -521,7 +584,9 @@ async fn dispatch_request(
         }
         _ => None,
     };
-    let allowed = required_permission.is_none_or(effective) && scope_denial.is_none();
+    let read_refused = matches!(read_access, Some(Err(_)));
+    let allowed =
+        required_permission.is_none_or(effective) && scope_denial.is_none() && !read_refused;
     let Some(auditor) = audit_service.read().await.clone() else {
         return ChannelResponse::err(
             req.id,
@@ -539,6 +604,13 @@ async fn dispatch_request(
         request_id: req.id,
         permission: required_permission.map(|p| p.as_str().to_string()),
         outcome: if allowed { "allowed" } else { "denied" },
+        api_read: ApiReadAudit::of(&req.call).map(|entry| ApiReadAudit {
+            reason: match &read_access {
+                Some(Err(error)) => error.reason,
+                _ => None,
+            },
+            ..entry
+        }),
     };
     if auditor.create_audit_log(&audit).await.is_err() {
         return ChannelResponse::err(
@@ -548,85 +620,76 @@ async fn dispatch_request(
         );
     }
     let denied = |permission: PluginHostPermission| {
-        Err(ChannelError::new(
-            ChannelErrorCode::PermissionDenied,
+        ChannelError::denied(
+            if requested.host_permissions.contains(&permission) {
+                DenialReason::NotGranted
+            } else {
+                DenialReason::NotRequested
+            },
             format!(
                 "Plugin '{plugin_name}' lacks current '{}' permission",
                 permission.as_str()
             ),
-        ))
+        )
     };
     // Set once a delegated call reached the platform's handler: the user it
     // was made as and the status the handler answered.
     let mut delegated: Option<(i32, u16)> = None;
+    let mut api_read = ApiReadAudit::of(&req.call);
     let outcome = match &req.call {
-        PlatformCallRequest::GetProject(p) => {
-            if effective(PluginHostPermission::ProjectsRead) {
-                handle_get_project(db, p).await
-            } else {
-                denied(PluginHostPermission::ProjectsRead)
+        PlatformCallRequest::GetProject(_)
+        | PlatformCallRequest::ListProjects(_)
+        | PlatformCallRequest::GetEnvironment(_)
+        | PlatformCallRequest::ListEnvironments(_)
+        | PlatformCallRequest::GetDeployment(_)
+        | PlatformCallRequest::GetLastDeployment(_)
+        | PlatformCallRequest::ListDeployments(_) => match required_permission {
+            Some(permission) if effective(permission) => {
+                let reach = ReadReach {
+                    plugin_name,
+                    permission,
+                    projects: current.config.projects_of(permission),
+                };
+                handle_project_data(db, &req.call, &reach).await
             }
-        }
-        PlatformCallRequest::ListProjects(p) => {
-            if effective(PluginHostPermission::ProjectsRead) {
-                handle_list_projects(db, p).await
-            } else {
-                denied(PluginHostPermission::ProjectsRead)
-            }
-        }
-        PlatformCallRequest::GetEnvironment(p) => {
-            if effective(PluginHostPermission::EnvironmentsRead) {
-                handle_get_environment(db, p).await
-            } else {
-                denied(PluginHostPermission::EnvironmentsRead)
-            }
-        }
-        PlatformCallRequest::ListEnvironments(p) => {
-            if effective(PluginHostPermission::EnvironmentsRead) {
-                handle_list_environments(db, p).await
-            } else {
-                denied(PluginHostPermission::EnvironmentsRead)
-            }
-        }
-        PlatformCallRequest::GetDeployment(p) => {
-            if effective(PluginHostPermission::DeploymentsRead) {
-                handle_get_deployment(db, p).await
-            } else {
-                denied(PluginHostPermission::DeploymentsRead)
-            }
-        }
-        PlatformCallRequest::GetLastDeployment(p) => {
-            if effective(PluginHostPermission::DeploymentsRead) {
-                handle_get_last_deployment(db, p).await
-            } else {
-                denied(PluginHostPermission::DeploymentsRead)
-            }
-        }
-        PlatformCallRequest::ListDeployments(p) => {
-            if effective(PluginHostPermission::DeploymentsRead) {
-                handle_list_deployments(db, p).await
-            } else {
-                denied(PluginHostPermission::DeploymentsRead)
-            }
-        }
+            Some(permission) => Err(denied(permission)),
+            None => Err(ChannelError::new(
+                ChannelErrorCode::Internal,
+                "This call names no permission, so it was not run",
+            )),
+        },
         PlatformCallRequest::ApiCall(call) => {
             let permission = if call.method.is_mutating() {
                 PluginHostPermission::ApiWrite
             } else {
                 PluginHostPermission::ApiRead
             };
-            if let Some(denial) = scope_denial {
-                Err(denial)
-            } else if effective(permission) {
-                handle_api_call(plugin_name, host_api, capabilities, call.clone())
-                    .await
-                    .map(|answer| {
-                        delegated = Some((answer.acting_user_id, answer.result.status));
-                        PlatformCallResponse::ApiCall(answer.result)
-                    })
-            } else {
-                denied(permission)
-            }
+            let served = match (scope_denial, read_access) {
+                (Some(denial), _) | (None, Some(Err(denial))) => Err(denial),
+                (None, Some(Ok(access @ ApiAccess::Granted(_)))) => {
+                    call_host_api(plugin_name, host_api, call.clone(), access).await
+                }
+                (None, Some(Ok(ApiAccess::Caller)) | None) if effective(permission) => {
+                    handle_api_call(plugin_name, host_api, &requested.capabilities, call.clone())
+                        .await
+                }
+                (None, Some(Ok(ApiAccess::Caller)) | None) => Err(denied(permission)),
+            };
+            served.and_then(|answer| {
+                delegated = Some((answer.acting_user_id, answer.result.status));
+                if let Some(entry) = &mut api_read {
+                    entry.acting_user_id = Some(answer.acting_user_id);
+                }
+                if let (Some(entry), Some(read)) = (&mut api_read, answer.read) {
+                    entry.permissions = read.permissions;
+                    entry.project_ids = read.project_ids;
+                    if let Some(refused) = read.refused {
+                        entry.reason = refused.reason;
+                        return Err(refused);
+                    }
+                }
+                Ok(PlatformCallResponse::ApiCall(answer.result))
+            })
         }
         PlatformCallRequest::PublishWatchEvent(event) => {
             let valid = declared_events.iter().any(|decl| {
@@ -647,37 +710,15 @@ async fn dispatch_request(
             }
         }
         PlatformCallRequest::GetHostCapabilities(_) => {
-            let ai = ai_service.read().await.clone();
-            let configured = match ai {
-                Some(service) => service.is_available().await,
-                None => false,
-            };
             Ok(PlatformCallResponse::GetHostCapabilities(
-                HostCapabilities {
-                    actor: current.actor.clone(),
-                    permissions: current
-                        .config
-                        .permissions
-                        .into_iter()
-                        .filter(|p| host_permissions.contains(p))
-                        .collect(),
-                    ai: PluginAiCapability {
-                        configured,
-                        reason: (!configured)
-                            .then(|| "No host AI provider is configured".to_string()),
-                        setup_path: "/settings/ai-providers".into(),
-                        daily_call_limit: current.config.ai_daily_call_limit,
-                        max_output_tokens: current.config.ai_max_output_tokens,
-                        max_prompt_bytes: MAX_PROMPT_BYTES,
-                    },
-                },
+                host_capabilities(&current, requested, ai_service).await,
             ))
         }
         PlatformCallRequest::GenerateAi(request) => {
             if effective(PluginHostPermission::AiGenerate) {
                 handle_generate_ai(plugin_name, grants, &current, ai_service, request.clone()).await
             } else {
-                denied(PluginHostPermission::AiGenerate)
+                Err(denied(PluginHostPermission::AiGenerate))
             }
         }
     };
@@ -692,11 +733,15 @@ async fn dispatch_request(
             operation: req.call.method_name().to_string(),
             request_id: req.id,
             permission: required_permission.map(|permission| permission.as_str().to_string()),
-            outcome: if outcome.is_ok() {
-                "succeeded"
-            } else {
-                "failed"
+            outcome: match &outcome {
+                // The plugin is shown the status, and nothing was read.
+                Ok(_) if narrowed && delegated.is_some_and(|(_, status)| status >= 500) => "failed",
+                Ok(_) => "succeeded",
+                // Reached the platform and was refused there.
+                Err(error) if narrowed && error.reason.is_some() => "denied",
+                Err(_) => "failed",
             },
+            api_read,
         };
         if auditor.create_audit_log(&completion).await.is_err() {
             error!(plugin_actor_id = %current.actor.id, plugin = %plugin_name, request_id = req.id, "Plugin host operation outcome audit failed after execution");
@@ -733,6 +778,53 @@ async fn dispatch_request(
         Err(err) => ChannelResponse {
             id: req.id,
             outcome: CallOutcome::Err(err),
+        },
+    }
+}
+
+/// What the plugin may do right now: what its manifest asks for and an
+/// administrator granted.
+async fn host_capabilities(
+    current: &PluginGrants,
+    requested: &RequestedAccess,
+    ai_service: &tokio::sync::RwLock<Option<Arc<dyn temps_ai::AiService>>>,
+) -> HostCapabilities {
+    let ai = ai_service.read().await.clone();
+    let configured = match ai {
+        Some(service) => service.is_available().await,
+        None => false,
+    };
+    let config = &current.config;
+    HostCapabilities {
+        actor: current.actor.clone(),
+        permissions: config
+            .permissions
+            .iter()
+            .copied()
+            .filter(|permission| requested.host_permissions.contains(permission))
+            .collect(),
+        api_permissions: config
+            .api_permissions
+            .iter()
+            .flatten()
+            .filter(|scope| {
+                requested
+                    .api_permissions
+                    .iter()
+                    .any(|request| request.permission == scope.permission)
+            })
+            .map(|scope| ApiPermissionGrant {
+                permission: scope.permission.clone(),
+                project_ids: scope.project_ids.clone(),
+            })
+            .collect(),
+        ai: PluginAiCapability {
+            configured,
+            reason: (!configured).then(|| "No host AI provider is configured".to_string()),
+            setup_path: "/settings/ai-providers".into(),
+            daily_call_limit: config.ai_daily_call_limit,
+            max_output_tokens: config.ai_max_output_tokens,
+            max_prompt_bytes: MAX_PROMPT_BYTES,
         },
     }
 }
@@ -788,6 +880,50 @@ struct PluginHostOperationAudit {
     request_id: u64,
     permission: Option<String>,
     outcome: &'static str,
+    /// What was read, when the call read the platform's API.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    api_read: Option<ApiReadAudit>,
+}
+
+/// The part of an audit entry that says which API was read, as whom, and with
+/// which permissions.
+#[derive(serde::Serialize)]
+struct ApiReadAudit {
+    method: &'static str,
+    path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    acting_user_id: Option<i32>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    permissions: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    project_ids: Vec<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<DenialReason>,
+}
+
+impl ApiReadAudit {
+    /// The entry for `call`, when it reads the API. Without the query, which
+    /// may hold what somebody searched for, also when it was put in the path.
+    fn of(call: &PlatformCallRequest) -> Option<Self> {
+        match call {
+            PlatformCallRequest::ApiCall(call) if !call.method.is_mutating() => Some(Self {
+                method: call.method.as_str(),
+                path: call
+                    .path
+                    .split(['?', '#'])
+                    .next()
+                    .unwrap_or_default()
+                    .chars()
+                    .take(512)
+                    .collect(),
+                acting_user_id: None,
+                permissions: Vec::new(),
+                project_ids: Vec::new(),
+                reason: None,
+            }),
+            _ => None,
+        }
+    }
 }
 
 #[derive(serde::Serialize)]
@@ -940,6 +1076,16 @@ async fn handle_api_call(
         ));
     }
 
+    call_host_api(plugin_name, host_api, call, ApiAccess::Caller).await
+}
+
+/// Hand a call to the platform's router.
+async fn call_host_api(
+    plugin_name: &str,
+    host_api: &HostApiSlot,
+    call: ApiCall,
+    access: ApiAccess,
+) -> Result<DelegatedCall, ChannelError> {
     // Say which capability is missing rather than a bare "unavailable": an
     // operator running an embedding build that never wired the bridge has no
     // other way to find out why every plugin API call fails.
@@ -952,7 +1098,7 @@ async fn handle_api_call(
             ),
         ));
     };
-    api.call(plugin_name, call).await
+    api.call(plugin_name, call, access).await
 }
 
 async fn handle_generate_ai(
@@ -1085,6 +1231,67 @@ async fn handle_generate_ai(
 // once, instead of every handler re-implementing "missing required
 // parameter".
 
+/// The projects a host permission lets a plugin read.
+struct ReadReach<'a> {
+    plugin_name: &'a str,
+    permission: PluginHostPermission,
+    projects: GrantedProjects,
+}
+
+impl ReadReach<'_> {
+    /// Refuse data of a project the permission is not granted for.
+    fn admit(&self, project_id: i32) -> Result<(), ChannelError> {
+        if self.projects.contains(project_id) {
+            return Ok(());
+        }
+        Err(ChannelError::denied(
+            DenialReason::NotGrantedForProject,
+            format!(
+                "Plugin '{}' may not read this: '{}' is not granted for the project it belongs to",
+                self.plugin_name,
+                self.permission.as_str()
+            ),
+        ))
+    }
+}
+
+/// Serve a call that reads project data with a host permission, within the
+/// projects that permission reaches.
+async fn handle_project_data(
+    db: &DatabaseConnection,
+    call: &PlatformCallRequest,
+    reach: &ReadReach<'_>,
+) -> Result<PlatformCallResponse, ChannelError> {
+    match call {
+        PlatformCallRequest::GetProject(p) => {
+            reach.admit(p.project_id)?;
+            handle_get_project(db, p).await
+        }
+        PlatformCallRequest::ListProjects(p) => handle_list_projects(db, p, reach).await,
+        PlatformCallRequest::GetEnvironment(p) => handle_get_environment(db, p, reach).await,
+        PlatformCallRequest::ListEnvironments(p) => {
+            reach.admit(p.project_id)?;
+            handle_list_environments(db, p).await
+        }
+        PlatformCallRequest::GetDeployment(p) => handle_get_deployment(db, p, reach).await,
+        PlatformCallRequest::GetLastDeployment(p) => {
+            reach.admit(p.project_id)?;
+            handle_get_last_deployment(db, p).await
+        }
+        PlatformCallRequest::ListDeployments(p) => {
+            reach.admit(p.project_id)?;
+            handle_list_deployments(db, p).await
+        }
+        PlatformCallRequest::ApiCall(_)
+        | PlatformCallRequest::PublishWatchEvent(_)
+        | PlatformCallRequest::GetHostCapabilities(_)
+        | PlatformCallRequest::GenerateAi(_) => Err(ChannelError::new(
+            ChannelErrorCode::Internal,
+            "This call does not read project data",
+        )),
+    }
+}
+
 async fn handle_get_project(
     db: &DatabaseConnection,
     params: &GetProject,
@@ -1109,15 +1316,17 @@ async fn handle_get_project(
 async fn handle_list_projects(
     db: &DatabaseConnection,
     _params: &ListProjects,
+    reach: &ReadReach<'_>,
 ) -> Result<PlatformCallResponse, ChannelError> {
     use temps_entities::projects;
 
-    let projects = projects::Entity::find()
+    let mut query = projects::Entity::find()
         .filter(projects::Column::IsDeleted.eq(false))
-        .order_by_asc(projects::Column::Name)
-        .all(db)
-        .await
-        .map_err(|e| db_error("projects", e))?;
+        .order_by_asc(projects::Column::Name);
+    if let GrantedProjects::Only(only) = &reach.projects {
+        query = query.filter(projects::Column::Id.is_in(only.iter().copied()));
+    }
+    let projects = query.all(db).await.map_err(|e| db_error("projects", e))?;
 
     Ok(PlatformCallResponse::ListProjects(
         projects.iter().map(project_to_info).collect(),
@@ -1127,6 +1336,7 @@ async fn handle_list_projects(
 async fn handle_get_environment(
     db: &DatabaseConnection,
     params: &GetEnvironment,
+    reach: &ReadReach<'_>,
 ) -> Result<PlatformCallResponse, ChannelError> {
     use temps_entities::environments;
 
@@ -1142,6 +1352,7 @@ async fn handle_get_environment(
             )
         })?;
 
+    reach.admit(env.project_id)?;
     Ok(PlatformCallResponse::GetEnvironment(environment_to_info(
         &env,
     )))
@@ -1169,6 +1380,7 @@ async fn handle_list_environments(
 async fn handle_get_deployment(
     db: &DatabaseConnection,
     params: &GetDeployment,
+    reach: &ReadReach<'_>,
 ) -> Result<PlatformCallResponse, ChannelError> {
     use temps_entities::deployments;
 
@@ -1183,6 +1395,7 @@ async fn handle_get_deployment(
             )
         })?;
 
+    reach.admit(dep.project_id)?;
     Ok(PlatformCallResponse::GetDeployment(deployment_to_info(
         &dep,
     )))
@@ -1325,7 +1538,7 @@ fn deployment_to_info(d: &temps_entities::deployments::Model) -> DeploymentInfo 
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use async_trait::async_trait;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1781,7 +1994,16 @@ mod tests {
 
     #[async_trait]
     impl HostApiBridge for AnsweringApi {
-        async fn call(&self, _plugin: &str, _call: ApiCall) -> Result<DelegatedCall, ChannelError> {
+        async fn call(
+            &self,
+            _plugin: &str,
+            _call: ApiCall,
+            access: ApiAccess,
+        ) -> Result<DelegatedCall, ChannelError> {
+            assert!(
+                matches!(access, ApiAccess::Caller),
+                "a plugin that asks for no platform permission is served as before"
+            );
             self.calls.fetch_add(1, Ordering::SeqCst);
             Ok(DelegatedCall {
                 result: ApiCallResult {
@@ -1789,18 +2011,19 @@ mod tests {
                     body: JsonBody::from_raw("{}"),
                 },
                 acting_user_id: self.acting_user_id,
+                read: None,
             })
         }
     }
 
     /// Keeps what the dispatcher records: operation, user and the entry.
     #[derive(Default)]
-    struct RecordedAudit {
+    pub(crate) struct RecordedAudit {
         entries: std::sync::Mutex<Vec<(String, Option<i32>, serde_json::Value)>>,
     }
 
     impl RecordedAudit {
-        fn of(&self, operation: &str) -> Vec<(Option<i32>, serde_json::Value)> {
+        pub(crate) fn of(&self, operation: &str) -> Vec<(Option<i32>, serde_json::Value)> {
             self.entries
                 .lock()
                 .expect("audit lock")
@@ -1847,11 +2070,14 @@ mod tests {
                 "reports",
                 self.db.as_ref(),
                 &host_api,
-                &[PluginCapability::ApiRead, PluginCapability::ApiWrite],
-                &[
-                    PluginHostPermission::ApiRead,
-                    PluginHostPermission::ApiWrite,
-                ],
+                &RequestedAccess {
+                    capabilities: vec![PluginCapability::ApiRead, PluginCapability::ApiWrite],
+                    host_permissions: vec![
+                        PluginHostPermission::ApiRead,
+                        PluginHostPermission::ApiWrite,
+                    ],
+                    api_permissions: Vec::new(),
+                },
                 &[],
                 &tokio::sync::Notify::new(),
                 &self.grants,

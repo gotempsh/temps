@@ -13,6 +13,7 @@
  */
 
 import type {
+  ApiAnswer,
   ChannelMessage,
   ChannelRequest,
   ChannelResponse,
@@ -28,9 +29,12 @@ import {
   ChannelClosedError,
   ChannelTimeoutError,
   PlatformError,
+  PluginSdkError,
 } from "./errors.js";
 
 const DEFAULT_TIMEOUT_MS = 10_000;
+/** A little longer than the platform allows itself, so its answer wins. */
+const API_READ_TIMEOUT_MS = 35_000;
 
 /**
  * Minimal WebSocket-like interface accepted by TempsClient.
@@ -145,6 +149,67 @@ export class TempsClient {
     });
   }
 
+  /**
+   * Read any platform endpoint this plugin was granted, as the user who called
+   * the plugin.
+   *
+   * `path` is the one in the API reference, without `/api`. The manifest must
+   * request the permission the endpoint needs, an administrator must have
+   * granted it for the project, and the user must hold it too; a refusal
+   * rejects with a `PlatformError` whose `reason` says which is missing.
+   * `actorToken` is `extractAuthContext(req)?.actorToken`.
+   *
+   * @example
+   * ```ts
+   * const { status, body } = await ctx.temps.readApi<Scan>(
+   *   auth.actorToken,
+   *   "/deployments/90/vulnerability-scan",
+   * );
+   * ```
+   */
+  async readApi<T = unknown>(
+    actorToken: string,
+    path: string,
+    query?: Record<string, string | number | boolean | undefined>,
+  ): Promise<ApiAnswer<T>> {
+    const answer = await this.readApiText(actorToken, path, query);
+    if (!answer.body) return { status: answer.status, body: null as T };
+    try {
+      return { status: answer.status, body: JSON.parse(answer.body) as T };
+    } catch {
+      throw new PluginSdkError(
+        `GET ${path} answered with ${answer.body.length} characters that are not JSON; read it with readApiText`,
+      );
+    }
+  }
+
+  /**
+   * Read an endpoint that answers with text rather than JSON, such as a text
+   * blob, under the same rules as {@link readApi}. The body is returned as the
+   * platform sent it.
+   */
+  async readApiText(
+    actorToken: string,
+    path: string,
+    query?: Record<string, string | number | boolean | undefined>,
+  ): Promise<ApiAnswer<string>> {
+    const search = new URLSearchParams();
+    for (const [name, value] of Object.entries(query ?? {})) {
+      if (value !== undefined) search.set(name, String(value));
+    }
+    const answer = await this.request<{ status: number; body: string }>(
+      "api_call",
+      {
+        method: "GET",
+        path,
+        query: search.size > 0 ? search.toString() : undefined,
+        actor: actorToken,
+      },
+      API_READ_TIMEOUT_MS,
+    );
+    return { status: answer.status, body: answer.body };
+  }
+
   // -------------------------------------------------------------------------
   // Low-level request/response
   // -------------------------------------------------------------------------
@@ -248,7 +313,11 @@ export class TempsClient {
 
     if (msg.outcome && "err" in msg.outcome) {
       pending.reject(
-        new PlatformError(msg.outcome.err.code, msg.outcome.err.message),
+        new PlatformError(
+          msg.outcome.err.code,
+          msg.outcome.err.message,
+          msg.outcome.err.reason,
+        ),
       );
     } else if (
       msg.outcome &&

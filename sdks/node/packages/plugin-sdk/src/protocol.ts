@@ -24,6 +24,8 @@ export const HEADER_USER_EMAIL = "x-temps-user-email";
 export const HEADER_USER_ROLE = "x-temps-user-role";
 export const HEADER_REQUEST_ID = "x-temps-request-id";
 export const HEADER_AUTH_SIGNATURE = "x-temps-auth-signature";
+/** Lets the plugin act for the caller for a short while. Never log or store it. */
+export const HEADER_ACTOR_TOKEN = "x-temps-actor-token";
 
 /** WebSocket path for the bidirectional data channel. */
 export const PLUGIN_CHANNEL_PATH = "/_temps/channel";
@@ -95,6 +97,7 @@ export function extractAuthContext(
     userEmail: getHeader(req, HEADER_USER_EMAIL) ?? undefined,
     role,
     requestId,
+    actorToken: getHeader(req, HEADER_ACTOR_TOKEN),
   };
 }
 

@@ -64,6 +64,11 @@ export type AccessCapabilityState = 'available' | 'integration_unavailable';
  */
 export type AccessDifference = {
     /**
+     * Platform permissions the update newly asks to read with, and why.
+     * Approving the update does not grant them.
+     */
+    added_api_permissions: Array<ApiPermissionRequest>;
+    /**
      * Classes of delegated API calls the update newly intends to make.
      */
     added_capabilities: Array<PluginCapability>;
@@ -84,6 +89,11 @@ export type AccessDifference = {
      * Whether the update asks for anything the approved build did not.
      */
     asks_for_more: boolean;
+    /**
+     * Platform permissions the update no longer asks for. They are taken
+     * away when it is approved.
+     */
+    removed_api_permissions: Array<string>;
     /**
      * Permissions the update no longer asks for.
      */
@@ -2435,6 +2445,21 @@ export type ApiKeyResponse = {
      */
     project_id?: number | null;
     role_type: string;
+};
+
+/**
+ * A platform permission a plugin asks for.
+ */
+export type ApiPermissionRequest = {
+    /**
+     * The name of the permission, such as `vulnerability_scans:read`.
+     */
+    permission: string;
+    /**
+     * What the plugin needs it for, in a sentence. Shown to the
+     * administrator who decides.
+     */
+    reason?: string;
 };
 
 /**
@@ -28962,6 +28987,36 @@ export type PluginAiToolsResponse = {
 };
 
 /**
+ * A platform permission a plugin asks for, and what it was given of it.
+ */
+export type PluginApiPermission = {
+    granted: boolean;
+    kind: PluginApiPermissionKind;
+    /**
+     * The name of the permission, such as `vulnerability_scans:read`.
+     */
+    permission: string;
+    /**
+     * The only projects it reaches, when it is granted for some. Absent
+     * while `granted`: every project.
+     */
+    project_ids?: Array<number> | null;
+    /**
+     * What the plugin says it needs it for.
+     */
+    reason: string;
+    /**
+     * Why it cannot be granted, when it cannot.
+     */
+    unavailable_reason?: string | null;
+};
+
+/**
+ * Whether a platform permission a plugin asks for can be granted.
+ */
+export type PluginApiPermissionKind = 'per_project' | 'whole_installation' | 'never' | 'unknown';
+
+/**
  * What a plugin is allowed to do with the platform API over the channel.
  *
  * Coarse on purpose. Fine-grained authorization already exists in the
@@ -28974,6 +29029,17 @@ export type PluginCapability = 'api_read' | 'api_write';
 export type PluginGrantConfig = {
     ai_daily_call_limit: number;
     ai_max_output_tokens: number;
+    /**
+     * The platform read permissions granted, each with the projects it
+     * reaches. Absent in a request: keep what is granted.
+     */
+    api_permissions?: Array<PluginPermissionScope> | null;
+    /**
+     * Limits for entries of `permissions` that read project data. One that
+     * is not listed reaches every project. Absent in a request: keep the
+     * limits that are set.
+     */
+    permission_projects?: Array<PluginPermissionScope> | null;
     permissions: Array<PluginHostPermission>;
     /**
      * What a plugin granted `api_write` may change. Empty: nothing.
@@ -28993,19 +29059,39 @@ export type PluginGrantsResponse = {
     actor: PluginActorInfo;
     ai: PluginAiCapability;
     /**
+     * The platform permissions the plugin asks to read with, what for, and
+     * what an administrator granted of each.
+     */
+    api_permissions: Array<PluginApiPermission>;
+    /**
      * The platform events the plugin asks to receive.
      */
     events: Array<string>;
     /**
+     * The entries of `requested_permissions` that can be limited to some
+     * projects.
+     */
+    limitable_permissions: Array<PluginHostPermission>;
+    /**
      * What the plugin's container may connect to.
      */
     outbound_network: PluginOutboundNetwork;
+    /**
+     * Limits of entries of `permissions` to some projects. One that is not
+     * listed reaches every project.
+     */
+    permission_projects: Array<PluginPermissionScope>;
     permissions: Array<PluginHostPermission>;
     /**
      * Routes of the plugin that anyone can open without signing in.
      */
     public_paths: Array<string>;
     requested_permissions: Array<PluginHostPermission>;
+    /**
+     * Send it back with a change to refuse the change if the grants were
+     * changed in the meantime.
+     */
+    revision: string;
     /**
      * What a plugin granted `api_write` may change. Empty: nothing.
      */
@@ -29017,6 +29103,23 @@ export type PluginGrantsResponse = {
 };
 
 /**
+ * A change of a plugin's grants.
+ */
+export type PluginGrantsUpdate = PluginGrantConfig & {
+    /**
+     * The `revision` the change was decided on. When given, the change is
+     * refused with 409 if the grants were changed since, instead of undoing
+     * that change. Required, or the change is refused with 400, when it
+     * names any platform permission (a non-empty `api_permissions`), or
+     * sends `permission_projects` at all, even an empty or unchanged list,
+     * while `permissions` is not empty: a limit left out of that list is
+     * removed, and its permission then reaches every project. Otherwise,
+     * when absent, the change replaces whatever is granted.
+     */
+    revision?: string | null;
+};
+
+/**
  * Host-owned permissions granted to one durable external-plugin actor.
  */
 export type PluginHostPermission = 'ai_generate' | 'projects_read' | 'environments_read' | 'deployments_read' | 'api_read' | 'api_write' | 'events_read';
@@ -29025,6 +29128,18 @@ export type PluginHostPermission = 'ai_generate' | 'projects_read' | 'environmen
  * The complete plugin manifest — the handshake contract.
  */
 export type PluginManifest = {
+    /**
+     * Platform permissions the plugin wants to read with, each with the
+     * reason an administrator is shown.
+     *
+     * Any read permission of the platform can be named, so a plugin does not
+     * wait for a Temps release to read a new kind of data. These are requests
+     * too: nothing is readable until an administrator grants it, for every
+     * project or for chosen ones, and a call still runs with the permissions
+     * of the user it is made for. A name this platform does not know is shown
+     * as unavailable and changes nothing else.
+     */
+    api_permissions?: Array<ApiPermissionRequest>;
     /**
      * What this plugin may do with the platform's own API over the channel.
      *
@@ -29160,6 +29275,22 @@ export type PluginPageResponse = {
      * some hours and ends when the session does.
      */
     path: string;
+};
+
+/**
+ * The projects a permission reaches.
+ */
+export type PluginPermissionScope = {
+    /**
+     * The permission: a platform permission such as
+     * `vulnerability_scans:read`, or a host permission such as
+     * `projects_read`.
+     */
+    permission: string;
+    /**
+     * The only projects it reaches. Null: every project.
+     */
+    project_ids?: Array<number> | null;
 };
 
 /**
@@ -114595,7 +114726,7 @@ export type GetPluginGrantsResponses = {
 export type GetPluginGrantsResponse = GetPluginGrantsResponses[keyof GetPluginGrantsResponses];
 
 export type PutPluginGrantsData = {
-    body: PluginGrantConfig;
+    body: PluginGrantsUpdate;
     path: {
         /**
          * The plugin's name
@@ -114608,7 +114739,7 @@ export type PutPluginGrantsData = {
 
 export type PutPluginGrantsErrors = {
     /**
-     * A permission the plugin did not ask for, or a scope that is not valid
+     * A permission the plugin did not ask for, a scope that is not valid, or a change granting platform permissions or changing project limits without the revision it was decided on
      */
     400: ProblemDetails;
     /**
@@ -114624,7 +114755,7 @@ export type PutPluginGrantsErrors = {
      */
     404: ProblemDetails;
     /**
-     * The plugin was replaced while its permissions were being changed
+     * The plugin was replaced, or its permissions were changed since `revision`
      */
     409: ProblemDetails;
     /**

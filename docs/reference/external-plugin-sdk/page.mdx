@@ -14,6 +14,7 @@ export const sections = [
   { title: 'Call the platform API', id: 'call-platform-api' },
   { title: 'Background work', id: 'background-work' },
   { title: 'Declare capabilities', id: 'declare-capabilities' },
+  { title: 'Read other data', id: 'read-other-data' },
   { title: 'Public routes', id: 'public-routes' },
   { title: 'Available operations', id: 'available-operations' },
   { title: 'Compatibility and errors', id: 'compatibility-errors' },
@@ -271,6 +272,83 @@ service, and use caller-scoped API operations for everything else.
 
 ---
 
+## Read other data {{ anchor: true, id: 'read-other-data' }}
+
+`ApiRead` covers projects, environments and deployments. For anything else, ask for the platform permission the endpoint needs and say what you need it for. Any permission that only reads can be requested; see the API reference for which one an endpoint needs.
+
+```rust
+use temps_plugin_sdk::PluginManifest;
+
+let manifest = PluginManifest::builder("scan-report", "1.0.0")
+    .api_permission(
+        "vulnerability_scans:read",
+        "Lists the open findings of each service",
+    )
+    .build();
+```
+
+Asking grants nothing. An administrator opens **Settings → Plugins → Permissions** and, for each permission, leaves it off, allows it for all services, or chooses services. `temps plugin grants set scan-report --api vulnerability_scans:read=7,9` does the same from the CLI. A change applies to the next call.
+
+Read with any path of the API reference, without `/api`:
+
+```rust
+use temps_plugin_sdk::{AuthenticatedCaller, PluginContext, PluginSdkError};
+
+async fn scans(
+    ctx: &PluginContext,
+    caller: &AuthenticatedCaller,
+    project_id: i32,
+) -> Result<serde_json::Value, PluginSdkError> {
+    ctx.api_as_caller(caller)?
+        .get(
+            &format!("/projects/{project_id}/vulnerability-scans"),
+            &[("page_size", "100")],
+        )
+        .await
+}
+```
+
+An endpoint that answers with text rather than JSON, such as a text blob, is read with `get_text`, which returns the body as it came.
+
+The TypeScript SDK has `requestApiPermission` on the manifest builder, and `ctx.temps.readApi` and `ctx.temps.readApiText`; its README has the same example. The Python SDK speaks an earlier plugin protocol and does not offer this yet.
+
+A call reads what all of these allow: the manifest requests the permission, an administrator granted it for the project the data belongs to, and the caller holds it and has access to that project. A refusal says which one is missing, in `denial_reason()`:
+
+| Reason | Meaning |
+| --- | --- |
+| `NotRequested` | The manifest does not request the permission |
+| `NotGranted` | It is requested, and an administrator has not granted it |
+| `NotGrantedForProject` | It is granted, but not for the project this call reads |
+| `NeverDelegable` | No plugin can be granted this |
+| `CallerLacks` | The user the plugin acts for may not read it either |
+
+Handle a refusal as a normal state: access can be taken away at any time. `HostCapabilities::api_permissions` lists what is granted now, and where.
+
+While a permission is limited to some services, a list across all of them is refused unless it can be filtered, so that its totals reveal nothing. `GET /projects` is filtered; for other data, read per project. Permissions over things that belong to no project, such as `domains:read`, are granted or not.
+
+Some areas are never available: sign-in and accounts, teams and roles, API keys and tokens, plugins and their grants, other plugins' routes, secrets and plaintext values, container commands and sandboxes, the contents of databases and buckets, AI chats, the audit log, and control of the installation.
+
+Changes to data are unchanged: they need `ApiWrite` and the areas an administrator chose.
+
+`temps plugin dev` answers these reads from the `api` list of its fixtures file. It grants whatever the manifest requests and does not simulate grants per project:
+
+```json
+{
+  "version": 1,
+  "api": [
+    {
+      "permission": "vulnerability_scans:read",
+      "path": "/projects/1/vulnerability-scans",
+      "body": { "data": [], "total": 0, "page": 1, "page_size": 20 }
+    }
+  ]
+}
+```
+
+A plugin that requests permissions this way needs a Temps that knows them: an older Temps ignores the field and refuses the calls.
+
+---
+
 ## Publish events for chat watches {{ anchor: true, id: 'agent-watches' }}
 
 A plugin advertises watchable events in the startup manifest with `PluginManifestBuilder::published_event`. Each declaration names an event, describes its scalar attributes, and lists the fields an agent can match. The first filterable field identifies the resource whose access the plugin checks.
@@ -363,7 +441,8 @@ Treat these errors separately when presenting them to an operator:
 
 | Error | Meaning |
 | --- | --- |
-| `NoActor` | The request has no caller delegation, usually because it is public or the manifest declares no API capability |
+| `NoActor` | The request has no caller delegation, usually because it is public or the manifest asks for no API access |
+| `PlatformError` with `permission_denied` | Temps refused the call before or instead of answering it; `denial_reason()` says which step |
 | `ApiStatus` | Temps rejected the delegated API call; the error includes the HTTP status and Problem Details body |
 | `BodyTooLarge` | A multipart payload exceeds the platform channel limit |
 | `Deserialization` | The response no longer matches the SDK projection |

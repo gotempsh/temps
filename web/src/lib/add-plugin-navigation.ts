@@ -10,8 +10,18 @@ export interface PluginImageChoice {
 
 export const PLUGINS_URL = '/settings/plugins'
 export const ADD_PLUGIN_URL = '/settings/plugins/new'
-/** Where adding a plugin ends: the list it is now in. */
-export const ADDED_PLUGIN_URL = '/settings/plugins?tab=running'
+/** The list of the plugins that were added. */
+export const RUNNING_PLUGINS_URL = '/settings/plugins?tab=running'
+
+/** What a plugin asks for and what it is allowed. */
+export function pluginPermissionsUrl(name: string): string {
+  return `${PLUGINS_URL}/${encodeURIComponent(name)}/permissions`
+}
+
+/** The update a plugin waits for. */
+export function pluginUpdateUrl(name: string): string {
+  return `${PLUGINS_URL}/${encodeURIComponent(name)}/update`
+}
 
 // What one page hands the next travels in the navigation's state and not in
 // the address: a link from elsewhere cannot fill the form with an image.
@@ -34,15 +44,4 @@ export function offeredImage(state: unknown): PluginImageChoice | undefined {
   const name = field(offered, 'name')
   if (typeof image !== 'string') return undefined
   return { image, name: typeof name === 'string' ? name : undefined }
-}
-
-/** The state that asks the list for the permissions of a plugin just added. */
-export function addedPluginState(name: string) {
-  return { addedPlugin: name }
-}
-
-/** The plugin that was just added, or null. */
-export function addedPlugin(state: unknown): string | null {
-  const name = field(state, 'addedPlugin')
-  return typeof name === 'string' && name !== '' ? name : null
 }

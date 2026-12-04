@@ -3,7 +3,12 @@
 import { expect, test } from 'bun:test'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { PluginGrantFields } from './PluginGrantFields'
-import { emptyPluginGrants, pluginPermissionValues } from '@/lib/plugin-grants'
+import {
+  emptyPluginGrants,
+  pluginPermissionValues,
+  type PluginApiPermissionRequest,
+  type PluginGrantsValues,
+} from '@/lib/plugin-grants'
 
 test('permissions default to unchecked shared controls with explicit scope', () => {
   const markup = renderToStaticMarkup(
@@ -13,7 +18,7 @@ test('permissions default to unchecked shared controls with explicit scope', () 
     pluginPermissionValues.length
   )
   expect(markup).toContain('Permission requirements are not published')
-  expect(markup).toContain('across this instance')
+  expect(markup).toContain('Nothing is granted by default')
   expect(markup).not.toContain('AI calls per day')
 })
 
@@ -131,4 +136,99 @@ test('explicitly empty requirements mean no host permissions, not unknown requir
   expect(markup).toContain('No host API permissions requested')
   expect(markup).not.toContain('role="checkbox"')
   expect(markup).not.toContain('not published')
+})
+
+const scans: PluginApiPermissionRequest = {
+  permission: 'vulnerability_scans:read',
+  reason: 'Lists the open findings of each service',
+  kind: 'per_project',
+}
+
+const asked = (
+  apiRequests: PluginApiPermissionRequest[],
+  value: Partial<PluginGrantsValues> = {}
+) =>
+  renderToStaticMarkup(
+    <PluginGrantFields
+      value={{ ...emptyPluginGrants(), ...value }}
+      requested={value.permissions ?? []}
+      limitable={['projects_read']}
+      apiRequests={apiRequests}
+      services={[{ id: 7, name: 'storefront' }]}
+      onServicesSearch={() => {}}
+      onChange={() => {}}
+    />
+  )
+
+test('data a plugin asks to read is off, with its reason, until it is allowed', () => {
+  const markup = asked([scans])
+  expect(markup).toContain('Data it asks to read')
+  expect(markup).toContain('0 of 1 allowed')
+  expect(markup).toContain('Read vulnerability scans')
+  expect(markup).toContain('vulnerability_scans:read')
+  expect(markup).toContain('Lists the open findings of each service')
+  expect(markup).toMatch(/aria-checked="true"[^>]*>Off</)
+  expect(markup).toContain('All services')
+  expect(markup).toContain('Chosen services')
+  expect(markup).not.toContain('No host API permissions requested')
+})
+
+test('each permission says where it reaches, and different ones may differ', () => {
+  const emails = { ...scans, permission: 'emails:read', reason: '' }
+  const markup = asked([scans, emails], {
+    api_permissions: [
+      { permission: 'vulnerability_scans:read', project_ids: [7, 9] },
+      { permission: 'emails:read', project_ids: null },
+    ],
+  })
+  expect(markup).toContain('2 of 2 allowed')
+  expect(markup).toContain('2 services chosen.')
+  expect(markup).toMatch(/aria-checked="true"[^>]*>Chosen services</)
+  expect(markup).toMatch(/aria-checked="true"[^>]*>All services</)
+  // The list of services is opened where it is needed.
+  expect(markup).not.toContain('storefront')
+})
+
+test('what covers the whole installation cannot be limited, and what cannot be given says why', () => {
+  const markup = asked([
+    { ...scans, permission: 'domains:read', kind: 'whole_installation' },
+  ])
+  expect(markup).toContain('cannot be limited to some services')
+  expect(markup).toContain('Allowed')
+  expect(markup).not.toContain('Chosen services')
+
+  for (const [permission, kind, unavailable_reason] of [
+    ['api_keys:read', 'never', 'Never available to plugins: API keys'],
+    ['weather:read', 'unknown', 'This version of Temps has no such permission'],
+  ] as const) {
+    const refused = asked([{ ...scans, permission, kind, unavailable_reason }])
+    expect(refused).toContain('Not available')
+    expect(refused).toContain(unavailable_reason)
+    expect(refused).not.toContain('role="radiogroup"')
+  }
+})
+
+test('many requests can be searched, and few are not', () => {
+  const many = Array.from({ length: 12 }, (_, index) => ({
+    ...scans,
+    permission: `area_${index}:read`,
+  }))
+  expect(asked(many)).toContain('aria-label="Search permissions"')
+  expect(asked(many)).toContain('Read area 11')
+  expect(asked(many.slice(0, 3))).not.toContain('Search permissions')
+})
+
+test('a host permission that reads service data can be limited, once it is allowed', () => {
+  expect(asked([], { permissions: ['projects_read'] })).toMatch(
+    /aria-checked="true"[^>]*>All services</
+  )
+  const limited = asked([], {
+    permissions: ['projects_read'],
+    permission_projects: [{ permission: 'projects_read', project_ids: [7] }],
+  })
+  expect(limited).toContain('1 service chosen.')
+  expect(limited).not.toMatch(/>Off</)
+  expect(asked([], { permissions: ['ai_generate'] })).not.toContain(
+    'role="radiogroup"'
+  )
 })

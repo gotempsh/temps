@@ -13,7 +13,7 @@ import { join } from 'node:path'
 const SOURCES = [
   'ServicePlugins.tsx',
   'PluginImageForm.tsx',
-  'PluginPermissionsDialog.tsx',
+  '../../pages/settings/PluginPermissionsPage.tsx',
   '../../pages/settings/PluginsPage.tsx',
 ]
 

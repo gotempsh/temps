@@ -4,7 +4,11 @@ import type { Command } from "commander";
 import { requireAuth } from "../../config/store.js";
 import { client, setupClient, getErrorMessage } from "../../lib/api-client.js";
 import { PluginCommandError, pluginName } from "./grants.js";
-import type { PluginServicesResponse, ServicePlugin } from "./services.js";
+import type {
+  ApiPermissionRequest,
+  PluginServicesResponse,
+  ServicePlugin,
+} from "./services.js";
 
 /** The deployment an administrator reviewed, given on the command line. */
 export function reviewedDeployment(value: string | undefined): number {
@@ -20,7 +24,11 @@ interface ApprovedPluginUpdate {
   name: string;
   version: string;
   deployment_id: number;
-  difference: { asks_for_more: boolean; added_permissions: string[] };
+  difference: {
+    asks_for_more: boolean;
+    added_permissions: string[];
+    added_api_permissions?: ApiPermissionRequest[];
+  };
 }
 
 /**
@@ -66,6 +74,12 @@ export function updateLines(plugin: ServicePlugin): string[] {
   ];
   const asked: Array<[string, string[]]> = [
     ["New permissions it asks for", difference.added_permissions],
+    [
+      "New data it asks to read",
+      (difference.added_api_permissions ?? []).map(
+        (asked) => `${asked.permission} (${asked.reason})`,
+      ),
+    ],
     ["New kinds of API calls", difference.added_capabilities],
     ["New routes open without signing in", difference.added_public_paths],
     ["New events it listens for", difference.added_events],
@@ -76,14 +90,19 @@ export function updateLines(plugin: ServicePlugin): string[] {
     );
   for (const [title, items] of asked)
     if (items.length > 0) lines.push(`${title}: ${items.join(", ")}`);
-  if (difference.added_permissions.length > 0)
+  const removed = [
+    ...difference.removed_permissions,
+    ...(difference.removed_api_permissions ?? []),
+  ];
+  if (
+    difference.added_permissions.length > 0 ||
+    (difference.added_api_permissions ?? []).length > 0
+  )
     lines.push(
       "Approving does not allow new permissions; grant them afterwards with temps plugin grants set.",
     );
-  if (difference.removed_permissions.length > 0)
-    lines.push(
-      `No longer asks for: ${difference.removed_permissions.join(", ")}`,
-    );
+  if (removed.length > 0)
+    lines.push(`No longer asks for: ${removed.join(", ")}`);
   lines.push(
     `Approve: temps plugin approve-update ${plugin.name} --deployment ${update.deployment_id} --review ${update.review}`,
     "Or roll the service back to the approved deployment to keep that build.",
@@ -202,9 +221,15 @@ export function registerPluginUpdateCommands(plugin: Command) {
           console.log(
             `Plugin ${result.data.name} now runs deployment ${result.data.deployment_id} (version ${result.data.version}).`,
           );
-          if (result.data.difference.added_permissions.length > 0)
+          const added = [
+            ...result.data.difference.added_permissions,
+            ...(result.data.difference.added_api_permissions ?? []).map(
+              (asked) => asked.permission,
+            ),
+          ];
+          if (added.length > 0)
             console.log(
-              `It asks for new permissions that are still off: ${result.data.difference.added_permissions.join(", ")}. Grant them with temps plugin grants set ${result.data.name}.`,
+              `It asks for new permissions that are still off: ${added.join(", ")}. Grant them with temps plugin grants set ${result.data.name}.`,
             );
         } catch (error) {
           if (error instanceof PluginCommandError) throw error;

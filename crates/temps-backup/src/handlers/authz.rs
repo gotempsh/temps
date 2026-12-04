@@ -42,7 +42,7 @@ pub(crate) fn deployment_token_may_access(token_project_id: i32, project_ids: &[
 }
 
 fn caller_is_instance_admin(auth: &temps_auth::AuthContext) -> bool {
-    auth.is_admin() || auth.has_role(&temps_auth::Role::PlatformAdmin)
+    auth.bypasses_project_membership()
 }
 
 fn access_denied(what: &str, id: i32, operation: &str) -> Problem {
