@@ -122,6 +122,35 @@ test('when the monitor does not answer, a member is unknown rather than a replic
   expect(monitorView.status.label).toBe('Unreachable')
 })
 
+test('a failed refetch after a good report shows unknown, not the stale report', () => {
+  const stale = report([nodeHealth('postgres-orders-1')])
+  const view = describeClusterMember(dataNode(1), {
+    report: stale,
+    failed: true,
+  })
+  expect(view.status.label).toBe('Unknown')
+  expect(view.role.label).toBe('unknown role')
+  expect(view.registered).toBeUndefined()
+
+  const empty = describeClusterMember(dataNode(2), {
+    report: report([]),
+    failed: true,
+  })
+  expect(empty.status.label).toBe('Unknown')
+
+  const stopped = describeClusterMember(dataNode(1, 'failed'), {
+    report: stale,
+    failed: true,
+  })
+  expect(stopped.status.label).toBe('failed')
+
+  const monitorView = describeClusterMember(monitor, {
+    report: report([]),
+    failed: true,
+  })
+  expect(monitorView.status.label).toBe('Unknown')
+})
+
 test('a failed health request is unknown, not running', () => {
   const view = describeClusterMember(dataNode(1), { failed: true })
   expect(view.status.label).toBe('Unknown')

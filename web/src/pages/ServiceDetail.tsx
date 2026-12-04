@@ -1257,13 +1257,13 @@ export function ServiceDetail() {
                           !isLivePrimary &&
                           !wouldBreakQuorum &&
                           service.service.status === 'running'
-                        // Promote: any running data member that isn't
-                        // already the primary or the monitor. Backend
-                        // re-validates so this is purely UI courtesy.
+                        // Promote: a running data member the monitor
+                        // confirms is registered, and not already the
+                        // primary. Backend re-validates.
                         const promotable =
                           member.role !== 'monitor' &&
                           !isLivePrimary &&
-                          presentation.registered !== false &&
+                          presentation.registered === true &&
                           member.status === 'running' &&
                           service.service.status === 'running'
                         return (

@@ -113,7 +113,13 @@ export function describeClusterMember(
 
   if (member.role === 'monitor') {
     let status = containerStatus(member.status)
-    if (containerRunning && monitorError) {
+    if (containerRunning && health.failed) {
+      status = {
+        label: 'Unknown',
+        variant: 'secondary',
+        title: 'The cluster health check failed',
+      }
+    } else if (containerRunning && monitorError) {
       status = {
         label: 'Unreachable',
         variant: 'destructive',
@@ -123,6 +129,22 @@ export function describeClusterMember(
     return {
       role: { label: 'monitor', variant: 'secondary' },
       status,
+      registered: undefined,
+      isPrimary: false,
+    }
+  }
+
+  // A failed request may leave the last report in place: it is stale, so
+  // nothing in it is shown as current.
+  if (health.failed || monitorError) {
+    const reason = health.failed
+      ? 'The cluster health check failed'
+      : `The monitor does not answer: ${monitorError}`
+    return {
+      role: { ...UNKNOWN_ROLE, title: reason },
+      status: containerRunning
+        ? { label: 'Unknown', variant: 'secondary', title: reason }
+        : containerStatus(member.status),
       registered: undefined,
       isPrimary: false,
     }
@@ -160,20 +182,6 @@ export function describeClusterMember(
           }
         : containerStatus(member.status),
       registered: false,
-      isPrimary: false,
-    }
-  }
-
-  if (monitorError || health.failed) {
-    const reason = monitorError
-      ? `The monitor does not answer: ${monitorError}`
-      : 'The cluster health check failed'
-    return {
-      role: { ...UNKNOWN_ROLE, title: reason },
-      status: containerRunning
-        ? { label: 'Unknown', variant: 'secondary', title: reason }
-        : containerStatus(member.status),
-      registered: undefined,
       isPrimary: false,
     }
   }
