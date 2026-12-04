@@ -2949,6 +2949,11 @@ export type AppSettings = {
      * client IP headers. Stored in the settings row; empty trusts no extra peers.
      */
     trusted_proxy_cidrs?: Array<string>;
+    /**
+     * What a hostname under `preview_domain` that no application uses
+     * answers: a 404, or the console for the hosts listed here.
+     */
+    unrouted_hosts?: UnroutedHostSettings;
 };
 
 /**
@@ -3168,6 +3173,11 @@ export type AppSettingsResponse = {
      * Inbound proxy IP addresses/CIDRs trusted for forwarded client IP headers.
      */
     trusted_proxy_cidrs: Array<string>;
+    /**
+     * What a hostname under `preview_domain` that no application uses
+     * answers, and the hostnames that still reach Temps.
+     */
+    unrouted_hosts: UnroutedHostSettings;
 };
 
 export type AppStartWorkflowRunResponse = {
@@ -42130,6 +42140,27 @@ export type UnpricedModelReport = {
 };
 
 /**
+ * What the proxy does with a hostname under the application (preview) domain
+ * that routes to nothing.
+ */
+export type UnroutedHostSettings = {
+    /**
+     * Further hostnames under the application domain that keep reaching
+     * Temps while `block` is on, e.g. an extra address workers use. Exact
+     * names, without scheme or port.
+     */
+    allowed_hosts?: Array<string>;
+    /**
+     * Answer 404 on such a hostname instead of serving the Temps console
+     * and API on it. Temps' own hostnames (the console, internal and public
+     * ingress URLs, the domain's apex and the admin gate's allowed hosts)
+     * are never blocked. Takes effect once the external URL is set: until
+     * then any of these names may be the console's.
+     */
+    block?: boolean;
+};
+
+/**
  * A feature from the source platform that cannot be migrated
  */
 export type UnsupportedFeature = {
@@ -46825,6 +46856,11 @@ export type AppSettingsWritable = {
      * client IP headers. Stored in the settings row; empty trusts no extra peers.
      */
     trusted_proxy_cidrs?: Array<string>;
+    /**
+     * What a hostname under `preview_domain` that no application uses
+     * answers: a 404, or the console for the hosts listed here.
+     */
+    unrouted_hosts?: UnroutedHostSettings;
 };
 
 export type CiExecutorSettingsWritable = {

@@ -13,7 +13,7 @@ page of its own. Follow one row, in order, and open no other target's page:
 |---|---|---|---|
 | This computer | [install-local.md](install-local.md) (`https://temps.sh/agent/guide/local`) | [Verify](#verify) | [first-project.md](first-project.md) (`https://temps.sh/agent/guide/project`) |
 | An existing Linux server | [install-server.md](install-server.md) (`https://temps.sh/agent/guide/server`) | [Hand over the password](#hand-over-the-password), [Sign in](#sign-in), [Verify](#verify) | [first-project.md](first-project.md) (`https://temps.sh/agent/guide/project`) |
-| A new server | [A new server](#a-new-server), then as an existing one | | |
+| A new server, at any cloud provider | [install-new-server.md](install-new-server.md) (`https://temps.sh/agent/guide/new-server`) | As an existing Linux server, from its page on | |
 
 If you fetched this from `temps.sh/agent/guide`, fetch each page with
 `curl -fsSL <url>`, read it in full, and follow it over the copy in an
@@ -50,7 +50,9 @@ your multiple-choice question tool if you have one:
 
 1. Where: **this computer** (to try Temps; apps are reachable only from it), **an
    existing Linux server** they can SSH into (ask for `user@host` or an SSH
-   alias), or **a new server** that still has to be created.
+   alias), or **a new server**, which you help them create at a cloud provider
+   (Hetzner, DigitalOcean, OVHcloud, AWS, Google Cloud, Azure or another), and
+   which that provider bills.
 2. The email of their Temps admin account. Never invent one.
 
 Everything else waits for the step that needs it: the server's address (its one
@@ -63,14 +65,6 @@ Add no questions about observability, Git providers or backups.
 | SSH destination | `^([A-Za-z_][A-Za-z0-9_-]*@)?[A-Za-z0-9][A-Za-z0-9.-]*$` |
 | SSH port, key file | Digits; a path. They go on every `ssh` command as `-p`, `-i` |
 | Domain | `^[a-z0-9][a-z0-9.-]*\.[a-z]{2,}$` |
-
-## A new server
-
-Help the user pick a provider, region and size: Ubuntu 24.04 LTS, at least
-2 vCPU and a 4 GB plan, their SSH public key added at creation, and TCP 22, 80
-and 443 open. A server is billed. Create it only through a tool the user has
-authorized, and only after they approve the provider, region, size and price.
-Then go on with [install-server.md](install-server.md).
 
 ## Hand over the password
 
