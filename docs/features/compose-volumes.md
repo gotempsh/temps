@@ -63,7 +63,7 @@ The running stack is stopped for the new one, but its containers are kept until 
 - If they cannot be started again, or one of them ends within the first seconds, the failure reason says that the application is stopped, why, and the command that starts it (`docker start ...`). Nothing of the old stack is removed.
 - Once Compose has removed a container of the old stack, or started a new one, the old stack is not started again: its containers are gone, and the new version may already have changed the data. This is the case when one of several services was replaced and the next one cannot be created, when a container cannot start, or when the stack does not become ready. The failed stack is kept for its logs, as before, and the next deployment replaces it.
 - Containers that were stopped and started again may be given other ports on the host. Temps routes to the new ones.
-- A stack from an earlier version whose checkout is gone may not be able to start again, with or without a deployment: Docker refuses a mounted file that does not exist, and creates an empty directory for a mounted directory.
+- A container that mounts something from the checkout of an earlier version is not started when that is gone: Docker would refuse a missing file, and start it with an empty directory in place of a missing directory. The failure reason then says that the application is stopped and cannot be restarted as it was, and names the container and the path. It runs again once a deployment succeeds.
 
 ### If a deployment is interrupted
 

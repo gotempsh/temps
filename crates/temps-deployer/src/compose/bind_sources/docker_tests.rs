@@ -775,10 +775,14 @@ fn assert_data_untouched(checkout: &Path) {
 }
 
 fn old_checkout(scratch: &tempfile::TempDir) -> PathBuf {
-    scratch
-        .path()
-        .join("deployment-scratch/deployment-1/repository")
+    scratch.path().join(CHECKOUTS[0])
 }
+
+/// Where the control plane checks a repository out, and where it did before.
+const CHECKOUTS: [&str; 2] = [
+    "deployment-scratch/deployment-1-1-a/repository",
+    "temps-deployments/deployment-1-1-a",
+];
 
 /// Make the first content of `volume` impossible to put in its place.
 fn lose_staged_content(stack: &Stack, candidate: &Candidate, volume: &str) {
@@ -865,6 +869,52 @@ async fn a_volume_that_cannot_get_its_first_content_gives_the_stack_back() {
         stack.exec("app", "cat /data/database /one/f /two/f"),
         "rows\nv2v2"
     );
+}
+
+/// Wherever its checkout is. When that is gone, Docker would start it with an
+/// empty directory in its place.
+#[tokio::test]
+async fn a_stack_is_started_again_from_its_checkout_or_not_at_all() {
+    for checkout in CHECKOUTS {
+        let Some(stack) = Stack::new("checkout").await else {
+            return;
+        };
+        let scratch = tempfile::tempdir().unwrap();
+        let old = scratch.path().join(checkout);
+        let (compose, containers) = stack_from_a_checkout(&stack, &old).await;
+        let next = compose.replace("    volumes:\n", "    volumes:\n      - ./one:/one\n");
+        let files = [("one/f", "v2"), ("data/seed", "v2")];
+
+        let candidate = stack.prepare(&next, &files).await.unwrap();
+        lose_staged_content(&stack, &candidate, "one");
+        stack.stop_for(&candidate).await.unwrap();
+        let failure = stack.try_start(candidate).await.unwrap_err();
+        assert_eq!(failure.previous_stack, PreviousStack::StartedAgain);
+        assert_runs_as_before(&stack, &old, &containers);
+
+        // As the end of the workflow leaves it.
+        std::fs::remove_dir_all(scratch.path().join(checkout)).unwrap();
+        let candidate = stack.prepare(&next, &files).await.unwrap();
+        lose_staged_content(&stack, &candidate, "one");
+        stack.stop_for(&candidate).await.unwrap();
+        let failure = stack.try_start(candidate).await.unwrap_err();
+        let error = failure.error.to_string();
+        assert!(error.contains("The application is STOPPED"), "{error}");
+        assert!(error.contains("cannot be restarted"), "{error}");
+        let lost = format!("'/data' from {}", old.join("data").display());
+        assert!(error.contains(&lost), "{error}");
+        assert!(!error.contains("docker start"), "{error}");
+        // Nothing is made in its place, and nothing of it is removed.
+        assert!(!old.exists());
+        assert!(!containers.iter().any(|container| running(container)));
+        assert_eq!(
+            [stack.containers("db"), stack.containers("app")].concat(),
+            containers
+        );
+        // What was copied is what the next deployment has.
+        stack.try_deploy(&next, &files).await.unwrap();
+        assert_eq!(stack.exec("app", "cat /data/database /one/f"), "rows\nv2");
+    }
 }
 
 /// What cannot be put back for now still can be later, when nothing is left of
@@ -1317,13 +1367,17 @@ async fn a_volume_a_running_container_uses_is_not_replaced() {
 /// printed commands were run.
 #[tokio::test]
 async fn data_in_a_previous_checkout_is_refused_and_then_deployed() {
-    let Some(stack) = Stack::new("upgrade").await else {
-        return;
-    };
+    for checkout in CHECKOUTS {
+        let Some(stack) = Stack::new("upgrade").await else {
+            return;
+        };
+        refuse_and_then_deploy(&stack, checkout).await;
+    }
+}
+
+async fn refuse_and_then_deploy(stack: &Stack, checkout: &str) {
     let scratch = tempfile::tempdir().unwrap();
-    let old = scratch
-        .path()
-        .join("deployment-scratch/deployment-1/repository");
+    let old = scratch.path().join(checkout);
     let compose = |uploads: &str, left: &str| {
         service(&format!(
             "    volumes:\n      - ./data:/data\n      - ./app.db:/app.db\n      - ./uploads:/uploads{uploads}\n      - ./left:{left}\n      - ./config:/config:ro\n      - ./empty:/empty\n"

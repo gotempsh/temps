@@ -48,6 +48,7 @@ pub enum PreviousStack {
     /// It was stopped, and its containers run again.
     StartedAgain,
     /// It was stopped and could not be started again. Its containers are kept.
+    /// There is no command when it cannot run as it was any more.
     Stopped { reason: String, command: String },
 }
 
@@ -64,6 +65,11 @@ impl PreviousStack {
             Self::StartedAgain => {
                 Some("The previous stack was started again, with its data as it was".to_string())
             }
+            Self::Stopped { reason, command } if command.is_empty() => Some(format!(
+                "The application is STOPPED: its previous stack was stopped for this deployment \
+                 and cannot be restarted as it was ({reason}). Its containers were kept and no \
+                 data was deleted. It runs again once a deployment succeeds"
+            )),
             Self::Stopped { reason, command } => Some(format!(
                 "The application is STOPPED: its previous stack was stopped for this deployment \
                  and could not be started again ({reason}). Its containers were kept and no data \
@@ -256,17 +262,27 @@ impl ComposeExecutor {
         if stack.containers.is_empty() {
             return PreviousStack::Replaced;
         }
+        // Docker would start a container whose directory is gone, with an empty
+        // one that it makes where the checkout was.
+        let (lost, unknown) = match self.mounts_of_removed_checkouts(project_name).await {
+            Ok(lost) => (lost, None),
+            Err(error) => (BTreeMap::new(), Some(error)),
+        };
         // Dependencies first.
-        let order = || stack.running.iter().rev().flatten();
-        let command = format!(
-            "docker start {}",
-            order()
-                .map(|container| container.name.as_str())
-                .collect::<Vec<_>>()
-                .join(" ")
-        );
+        let order = || {
+            let running = stack.running.iter().rev().flatten();
+            running.filter(|container| !lost.contains_key(&container.name))
+        };
+        let startable: Vec<&str> = order().map(|container| container.name.as_str()).collect();
+        let command = match startable.as_slice() {
+            [] => String::new(),
+            names => format!("docker start {}", names.join(" ")),
+        };
         let stopped = |reason: String, command: String| PreviousStack::Stopped { reason, command };
         let nothing_ran = stack.running.is_empty();
+        if let Some(error) = unknown {
+            return stopped(error.to_string(), command);
+        }
         let candidates = match self.candidates_if_restorable(project_name, stack).await {
             Ok(Some(candidates)) => candidates,
             Ok(None) => return PreviousStack::Replaced,
@@ -292,6 +308,7 @@ impl ComposeExecutor {
                 .await
             {
                 let command = match undone.put_back {
+                    Some(put_back) if command.is_empty() => put_back,
                     Some(put_back) => format!("{put_back} && {command}"),
                     None => command,
                 };
@@ -309,7 +326,14 @@ impl ComposeExecutor {
         if nothing_ran {
             return PreviousStack::NotRunning;
         }
-        let mut failures = Vec::new();
+        let mut failures: Vec<String> = stack
+            .running
+            .iter()
+            .flatten()
+            .filter_map(|container| lost.get(&container.name))
+            .cloned()
+            .collect();
+        let lost_reasons = failures.len();
         let deadline = tokio::time::Instant::now() + HEALTH_TIMEOUT;
         for container in order() {
             for dependency in &container.after {
@@ -326,10 +350,11 @@ impl ComposeExecutor {
             }
         }
         if failures.is_empty() {
-            PreviousStack::StartedAgain
-        } else {
-            stopped(failures.join("; "), command)
+            return PreviousStack::StartedAgain;
         }
+        let only_lost = failures.len() == lost_reasons;
+        let command = if only_lost { String::new() } else { command };
+        stopped(failures.join("; "), command)
     }
 
     /// The containers of the new stack, if they can be given up for the old
@@ -742,6 +767,20 @@ mod tests {
             .describe()
             .unwrap()
             .contains("docker start"));
+    }
+
+    #[test]
+    fn a_stack_that_cannot_run_as_it_was_comes_without_a_command() {
+        let stopped = PreviousStack::Stopped {
+            reason: "'web-1' mounts '/data' from a checkout that is gone".to_string(),
+            command: String::new(),
+        };
+        let text = stopped.describe().unwrap();
+        assert!(text.contains("STOPPED"), "{text}");
+        assert!(text.contains("cannot be restarted"), "{text}");
+        assert!(text.contains("that is gone"), "{text}");
+        assert!(!text.contains("run this"), "{text}");
+        assert!(stopped.kept());
     }
 
     /// A worker from before this says nothing about it.

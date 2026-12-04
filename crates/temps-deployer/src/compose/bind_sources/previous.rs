@@ -506,6 +506,35 @@ impl ComposeExecutor {
         Ok(mounts)
     }
 
+    /// The project's containers that mount something from a checkout that is
+    /// gone, by name, each with what to tell the operator.
+    pub(in crate::compose) async fn mounts_of_removed_checkouts(
+        &self,
+        project_name: &str,
+    ) -> Result<BTreeMap<String, String>, ComposeError> {
+        let mut lost: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for mount in self.previous_checkout_mounts(project_name).await? {
+            if find(&mount.path) == Found::Gone {
+                lost.entry(mount.container).or_default().push(format!(
+                    "'{}' from {}",
+                    mount.target,
+                    mount.path.display()
+                ));
+            }
+        }
+        Ok(lost
+            .into_iter()
+            .map(|(container, mounts)| {
+                let reason = format!(
+                    "'{container}' mounts {}, in the checkout of an earlier deployment, which does \
+                     not exist any more",
+                    mounts.join(", ")
+                );
+                (container, reason)
+            })
+            .collect())
+    }
+
     /// Where the running stack can write, for every volume of a deployment
     /// whose storage has nothing in it. Returns those places, and what to tell
     /// the operator about the others.
