@@ -567,12 +567,42 @@ async fn one_volume_does_not_decide_for_another() {
     assert_eq!(warnings.len(), 1, "{warnings:?}");
 }
 
+/// A stack written in Temps can mount the directory the volumes are in.
+#[tokio::test]
+async fn links_among_the_volumes_lead_nowhere() {
+    for link in ["binds", "binds/.temps-swap"] {
+        let host = Host::new();
+        let compose = volumes(&["./data:/data"]);
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(outside.path().join("x.trash-0"), "rows").unwrap();
+        let project = host.executor.project_dir(PROJECT);
+        let link = project.join(link);
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(outside.path(), &link).unwrap();
+        let before = snapshot(outside.path());
+
+        let checkout = Host::checkout(&[("data/a", "v1")]);
+        let refused = match host.prepare(&compose, checkout.path()).await {
+            Ok((_, _, generation)) => {
+                host.executor.apply_bind_seeds(PROJECT, &generation).await
+            }
+            Err(error) => Err(error),
+        };
+
+        let error = refused.unwrap_err().to_string();
+        assert!(error.contains("symbolic link"), "{error}");
+        assert_eq!(snapshot(outside.path()), before);
+        // What Temps knows about them is not there.
+        assert!(!host.executor.volume_records_dir(PROJECT).starts_with(project));
+    }
+}
+
 /// Without knowing what Temps put there, nothing is Temps'.
 #[tokio::test]
 async fn a_missing_or_unreadable_record_leaves_the_volume() {
     let record_of = |host: &Host| {
         let name = ComposeExecutor::stable_bind_name("data");
-        let records = host.executor.project_dir(PROJECT).join("bind-records");
+        let records = host.executor.volume_records_dir(PROJECT);
         records.join(format!("{name}.json"))
     };
     let breakages: [fn(&Path); 4] = [
@@ -975,7 +1005,7 @@ async fn content_moved_aside_is_never_discarded_for_something_else() {
         fs::create_dir(&data).unwrap();
         fs::write(data.join("database"), "rows").unwrap();
         if !record {
-            let records = host.executor.project_dir(PROJECT).join("bind-records");
+            let records = host.executor.volume_records_dir(PROJECT);
             fs::remove_dir_all(records).unwrap();
         }
 
@@ -1951,7 +1981,7 @@ fn a_refusal_for_many_volumes_names_the_file_with_all_of_them() {
 
     assert!(refusal.len() < 128 * 1024, "{}", refusal.len());
     assert!(refusal.contains("more volumes"), "{refusal}");
-    let file = dir.path().join("volumes-to-copy.txt");
+    let file = dir.path().join("records/volumes-to-copy.txt");
     assert!(refusal.contains(file.to_str().unwrap()), "{refusal}");
     let everything = read(file.clone());
     assert_eq!(fs::metadata(&file).unwrap().mode() & 0o777, 0o600);
@@ -1982,7 +2012,7 @@ fn a_refusal_for_one_volume_in_many_places_is_bounded_too() {
         .collect();
     let refusal = refused(&places, &volumes).unwrap();
     assert!(refusal.len() < 128 * 1024, "{}", refusal.len());
-    let file = dir.path().join("volumes-to-copy.txt");
+    let file = dir.path().join("records/volumes-to-copy.txt");
     assert!(refusal.contains(file.to_str().unwrap()), "{refusal}");
     assert!(read(file).contains("in 500 places"));
 

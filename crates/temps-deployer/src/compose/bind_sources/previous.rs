@@ -25,7 +25,7 @@ use tracing::warn;
 
 use super::super::{ComposeError, ComposeExecutor, COMPOSE_PROJECT_LABEL};
 use super::nofollow::{Dir, Entry, Kind};
-use super::storage::Volumes;
+use super::storage::{create_private_dir, Volumes};
 
 /// How long listing containers may take before it is treated as failed.
 pub(in crate::compose) const CONTAINER_LIST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -33,8 +33,8 @@ pub(in crate::compose) const CONTAINER_LIST_TIMEOUT: Duration = Duration::from_s
 /// How much is said about volumes before the rest is only in a file.
 const MAX_DESCRIBED: usize = 64 * 1024;
 
-/// Where everything is said when it is more than that, next to the project's
-/// volumes.
+/// Where everything is said when it is more than that, next to what Temps knows
+/// about the project's volumes.
 pub(crate) const INSTRUCTIONS_FILE: &str = "volumes-to-copy.txt";
 
 /// A mount of the running stack whose source is in a checkout.
@@ -395,7 +395,7 @@ fn write_private(path: &Path, content: &str) -> io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+        create_private_dir(parent)?;
     }
     let mut file = std::fs::OpenOptions::new()
         .create(true)

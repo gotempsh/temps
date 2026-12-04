@@ -56,6 +56,8 @@ use super::{ComposeDeployRequest, ComposeError, ComposeExecutor};
 
 /// Where the per-deployment copies of read-only content live.
 pub(super) const COMPOSE_FILES_DIR: &str = "compose-files";
+/// In the data directory, with a directory for every project.
+pub(crate) const VOLUME_RECORDS_PATH: &str = "compose-files/.volumes";
 
 /// Written into a generation once its stack starts.
 const STARTED_MARKER: &str = "started";
@@ -213,10 +215,16 @@ impl ComposeExecutor {
             .map_err(|error| storage_error(&binds, error))
     }
 
+    /// What Temps knows about the project's volumes. Not next to them: a stack
+    /// written in Temps runs in the directory above and can mount all of it.
+    pub(super) fn volume_records_dir(&self, project_name: &str) -> PathBuf {
+        self.data_dir.join(VOLUME_RECORDS_PATH).join(project_name)
+    }
+
     fn volumes(&self, project_name: &str) -> Volumes {
         Volumes::new(
             self.binds_dir(project_name),
-            self.project_dir(project_name).join("bind-records"),
+            self.volume_records_dir(project_name),
         )
     }
 

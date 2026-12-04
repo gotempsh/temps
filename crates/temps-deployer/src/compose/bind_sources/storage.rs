@@ -119,10 +119,7 @@ impl Volumes {
 
     /// Where the commands that copy volumes are written when they are many.
     pub fn instructions(&self) -> PathBuf {
-        self.binds
-            .parent()
-            .unwrap_or(&self.binds)
-            .join(INSTRUCTIONS_FILE)
+        self.records.join(INSTRUCTIONS_FILE)
     }
 
     /// Whether the volume exists, whatever it is.
@@ -149,8 +146,14 @@ impl Volumes {
     /// Held while anything below is read or changed.
     pub fn lock(&self) -> Result<Flock<fs::File>, ComposeError> {
         let path = self.records.join(".lock");
+        // A container that mounts the directory they are in can put links there.
+        for dir in [self.binds.clone(), self.binds.join(SWAP_DIR)] {
+            if fs::symlink_metadata(&dir).is_ok_and(|found| found.is_symlink()) {
+                return Err(storage_error(&dir, "it is a symbolic link"));
+            }
+        }
         let open = || -> io::Result<fs::File> {
-            fs::create_dir_all(&self.records)?;
+            create_private_dir(&self.records)?;
             fs::OpenOptions::new()
                 .create(true)
                 .truncate(false)
@@ -625,7 +628,7 @@ impl Volumes {
         use std::io::Write;
         let temporary = path.with_extension("json.new");
         let write = || -> io::Result<()> {
-            fs::create_dir_all(&self.records)?;
+            create_private_dir(&self.records)?;
             let mut file = fs::File::create(&temporary)?;
             file.write_all(&serde_json::to_vec(value)?)?;
             file.sync_all()?;
@@ -640,6 +643,14 @@ impl Volumes {
 fn same(path: &Path, expected: &Fingerprint) -> bool {
     fingerprint::read(path, Limit::like(expected), Sync::No)
         .is_ok_and(|found| found.tree == expected.tree)
+}
+
+pub(super) fn create_private_dir(dir: &Path) -> io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
 }
 
 fn exists(path: &Path) -> io::Result<bool> {

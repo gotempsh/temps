@@ -97,7 +97,7 @@ Then deploy again, without starting the containers in between. What you copied i
 
 - This also happens to files that were never changed, because Temps does not guess which ones were.
 - If the files appear only after the deployment was prepared, the stack is stopped, checked and started again, and the deployment is refused in the same way.
-- If that is too much to show, the message names a file on that machine with all of the commands (`<data dir>/compose/<project>/volumes-to-copy.txt`).
+- If that is too much to show, the message names a file on that machine with all of the commands (`<data dir>/compose-files/.volumes/<project>/volumes-to-copy.txt`).
 - If the files of one volume are in more than one checkout directory, combine them in one and move the others away first. The message has the commands.
 - A symbolic link on the path, or something that cannot be read, is refused too. Temps proposes no copy through a link: look at what is there first.
 - A named volume created with a `device` in a checkout keeps that directory in Docker. The message has the commands to copy the files and remove the volume, which does not delete the directory.

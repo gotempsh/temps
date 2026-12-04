@@ -45,6 +45,7 @@ mod support;
 mod test_support;
 
 pub(crate) use bind_sources::previous::INSTRUCTIONS_FILE as VOLUME_INSTRUCTIONS_FILE;
+pub(crate) use bind_sources::VOLUME_RECORDS_PATH;
 pub use diagnostics::{redact_variable_text, SubstitutedValues};
 pub use exec::{ComposeOutputCallback, ComposeOutputSink};
 pub use files::{EnvFilePlan, EnvFileSource};

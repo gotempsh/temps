@@ -423,8 +423,9 @@ async fn problem_detail(response: reqwest::Response) -> String {
             }
             Ok(_) => {
                 return format!(
-                    "the worker's explanation is too long to show. It is in {} in the directory of \
-                     this stack, `compose/<project>` in the data directory of the worker",
+                    "the worker's explanation is too long to show. It is in {}/<project>/{} in the \
+                     data directory of the worker",
+                    crate::compose::VOLUME_RECORDS_PATH,
                     crate::compose::VOLUME_INSTRUCTIONS_FILE
                 )
             }
