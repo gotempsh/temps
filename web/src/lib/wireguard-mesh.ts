@@ -22,14 +22,44 @@ export type JoinPath = 'private' | 'internet'
  * is what a worker on another network can reach. The browser's own origin is
  * only a fallback — it is often `localhost` or an internal hostname, so the
  * caller is told when it is used.
+ *
+ * A configured `http://` URL is shown as `https://` when this console is
+ * served over HTTPS on the same host: a quick install stores `http://` while
+ * its console gets a certificate, and a join over plain HTTP would send the
+ * join token across the network in clear text.
  */
 export function joinUrl(
   mesh: Pick<WireguardMeshStatusResponse, 'join_url'> | undefined,
   browserOrigin: string
 ): { url: string; configured: boolean } {
   const configured = mesh?.join_url?.trim()
-  if (configured) return { url: configured, configured: true }
+  if (configured) {
+    return {
+      url: overHttpsLikeOrigin(configured, browserOrigin),
+      configured: true,
+    }
+  }
   return { url: browserOrigin, configured: false }
+}
+
+function overHttpsLikeOrigin(url: string, origin: string): string {
+  try {
+    const join = new URL(url)
+    const reached = new URL(origin)
+    if (
+      join.protocol === 'http:' &&
+      reached.protocol === 'https:' &&
+      join.hostname === reached.hostname
+    ) {
+      join.protocol = 'https:'
+      // An explicit `:80` belongs to the HTTP URL, not the HTTPS one.
+      if (join.port === '80') join.port = ''
+      return join.toString().replace(/\/$/, '')
+    }
+  } catch {
+    // Not a URL: show it as configured.
+  }
+  return url
 }
 
 export function joinCommand(

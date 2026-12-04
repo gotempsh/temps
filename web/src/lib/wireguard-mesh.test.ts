@@ -93,6 +93,28 @@ describe('join URL', () => {
     ).toEqual({ url: 'https://temps.example.com', configured: true })
   })
 
+  test('joins over HTTPS when this console is served over HTTPS on that host', () => {
+    expect(
+      joinUrl(
+        mesh({ join_url: 'http://console.example.com' }),
+        'https://console.example.com'
+      )
+    ).toEqual({ url: 'https://console.example.com', configured: true })
+    // Another host, or a console on plain HTTP: as configured.
+    expect(
+      joinUrl(
+        mesh({ join_url: 'http://console.example.com' }),
+        'https://other.example.com'
+      ).url
+    ).toBe('http://console.example.com')
+    expect(
+      joinUrl(
+        mesh({ join_url: 'http://console.example.com' }),
+        'http://console.example.com'
+      ).url
+    ).toBe('http://console.example.com')
+  })
+
   test('falls back to the browser origin and says so', () => {
     expect(joinUrl(mesh(), 'http://localhost:3000')).toEqual({
       url: 'http://localhost:3000',
