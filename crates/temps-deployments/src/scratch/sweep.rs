@@ -282,6 +282,41 @@ struct Seen {
     told: Option<(String, Option<Proof>)>,
 }
 
+impl Seen {
+    /// Tell an operator why it is kept, unless they were told already. The
+    /// time to look at what will be removed begins when they are told about
+    /// it, and again whenever what will be removed changes.
+    fn tell(&mut self, path: &Path, reason: &KeptReason, grace: Duration) {
+        let text = reason.to_string();
+        let grace_period = *reason == KeptReason::Grace;
+        let tell = (text.clone(), self.proof.filter(|_| grace_period));
+        if self.told.as_ref() == Some(&tell) {
+            return;
+        }
+        self.told = Some(tell);
+        if grace_period {
+            self.since = Instant::now();
+            tracing::warn!(
+                path = %path.display(),
+                bytes = self.bytes,
+                grace_hours = grace.as_secs() / 3600,
+                "This directory from an older version of Temps will be checked again once \
+                 Temps has run for the grace period, and removed if it is unchanged and \
+                 still holds nothing else; copy anything you need out of it before"
+            );
+        } else {
+            tracing::warn!(
+                path = %path.display(),
+                bytes = self.bytes,
+                reason = %text,
+                "Keeping an abandoned deployment directory. Do not remove it while it is in \
+                 use or its data is needed; what to do for this reason is under \
+                 'Directories Temps keeps' in the troubleshooting reference"
+            );
+        }
+    }
+}
+
 /// Minimum ages, replaced in tests.
 #[derive(Debug, Clone, Copy)]
 struct Ages {
@@ -394,7 +429,12 @@ impl ScratchSweeper {
                     continue;
                 }
             }
-            let proven = seen.and_then(|seen| Some((seen.proof?, seen.since.elapsed())));
+            // Only what an operator was told will be removed counts.
+            let proven = seen.and_then(|seen| {
+                let proof = seen.proof?;
+                let told = (KeptReason::Grace.to_string(), Some(proof));
+                (seen.told.as_ref() == Some(&told)).then(|| (proof, seen.since.elapsed()))
+            });
             let (found, result) = match (candidate.place, &facts) {
                 // Nothing is known of any, which speaks neither for nor
                 // against what was seen of this one.
@@ -553,6 +593,12 @@ impl ScratchSweeper {
         seen.bytes = found.bytes;
         let settled = reason.needs_operator() && !matches!(reason, KeptReason::RemoveFailed(_));
         seen.kept_until = settled.then(|| (Instant::now() + self.ages.recheck, reason.clone()));
+        // Here rather than in the report after the sweep: the time an operator
+        // has to look begins when they are told, however long the rest of the
+        // sweep takes, or if it never gets to the report.
+        if *reason == KeptReason::Grace {
+            seen.tell(path, reason, self.ages.grace);
+        }
     }
 
     /// Log each kept directory once, and keep the list an operator reads.
@@ -576,37 +622,14 @@ impl ScratchSweeper {
             };
             let bytes = seen.bytes;
             let text = reason.to_string();
-            let grace = *reason == KeptReason::Grace;
-            let telling = reason.needs_operator() || grace;
-            // What will be removed is told again when it is not the same.
-            let tell = (text.clone(), seen.proof.filter(|_| grace));
-            if !telling {
+            if reason.needs_operator() || *reason == KeptReason::Grace {
+                seen.tell(path, reason, self.ages.grace);
+            } else {
                 tracing::debug!(
                     path = %path.display(),
                     reason = %text,
                     "Left a deployment directory alone"
                 );
-            } else if seen.told.as_ref() != Some(&tell) {
-                seen.told = Some(tell);
-                if grace {
-                    tracing::warn!(
-                        path = %path.display(),
-                        bytes,
-                        grace_hours = self.ages.grace.as_secs() / 3600,
-                        "This directory from an older version of Temps will be checked again once \
-                         Temps has run for the grace period, and removed if it is unchanged and \
-                         still holds nothing else; copy anything you need out of it before"
-                    );
-                } else {
-                    tracing::warn!(
-                        path = %path.display(),
-                        bytes,
-                        reason = %text,
-                        "Keeping an abandoned deployment directory. Do not remove it while it is in \
-                         use or its data is needed; what to do for this reason is under \
-                         'Directories Temps keeps' in the troubleshooting reference"
-                    );
-                }
             }
             // A current directory that is in use, or will be looked at again
             // within the hour, is nothing to tell.

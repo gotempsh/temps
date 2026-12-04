@@ -892,6 +892,35 @@ async fn an_operator_is_told_again_when_what_will_be_removed_changes() {
     }
 }
 
+/// Not when the directory was first found to qualify: the rest of a sweep may
+/// take long, or never get to the report.
+#[tokio::test]
+#[serial_test::serial(deployment_temp_dir_env_var)]
+async fn the_time_to_look_begins_when_an_operator_is_told() {
+    let host = Host::new();
+    let path = legacy_dir(&host.legacy(), OLD_NAME);
+    let mut sweeper = host.sweeper(mounting(&[]));
+    sweeper.ages.grace = LEGACY_GRACE;
+    let report = sweep_twice(&mut sweeper).await;
+    assert_eq!(kept(&report, &path), KeptReason::Grace);
+    // Told by the sweep itself, before any report.
+    assert_eq!(told(&sweeper, &path), Some(KeptReason::Grace.to_string()));
+
+    let Some(long_ago) = Instant::now().checked_sub(LEGACY_GRACE) else {
+        println!("this host has not run for as long; skipping the rest");
+        return;
+    };
+    // Found to qualify long ago, but nobody was told.
+    let seen = sweeper.seen.get_mut(&path).unwrap();
+    seen.since = long_ago;
+    seen.told = None;
+    let report = sweeper.sweep().await.unwrap();
+    assert_eq!(kept(&report, &path), KeptReason::Grace);
+    assert!(path.exists());
+    assert!(told(&sweeper, &path).is_some());
+    assert!(sweeper.seen[&path].since.elapsed() < LEGACY_GRACE);
+}
+
 /// The time to look begins when there is something to look at, not while it
 /// is kept for another reason.
 #[tokio::test]
