@@ -15,8 +15,9 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
+use std::time::Duration;
 
-use bollard::models::{ContainerSummary, ContainerSummaryStateEnum as State};
+use bollard::models::{ContainerSummary, ContainerSummaryStateEnum as State, HealthStatusEnum};
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
@@ -26,6 +27,12 @@ use super::{ComposeError, ComposeExecutor, COMPOSE_PROJECT_LABEL};
 
 /// How long a container gets to stop, as `docker compose down` gives it.
 const STOP_TIMEOUT_SECONDS: i32 = 30;
+
+/// How long the containers others wait for get to become healthy again.
+const HEALTH_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// How long containers have to keep running to count as started again.
+const SETTLE_TIME: Duration = Duration::from_secs(3);
 
 const RECORDS_DIR: &str = ".stopped";
 
@@ -71,6 +78,18 @@ impl PreviousStack {
 struct StoppedContainer {
     id: String,
     name: String,
+    /// Not one that was only being restarted over and over.
+    ran: bool,
+    /// The containers that have to be healthy before it starts.
+    after: Vec<String>,
+}
+
+/// A volume a deployment is about to change.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct ChangedVolume {
+    pub(super) storage: String,
+    /// It did not exist.
+    pub(super) was_new: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -81,8 +100,8 @@ struct StoppedStack {
     containers: BTreeMap<String, BTreeMap<String, String>>,
     /// The running ones, in the order they are stopped: dependents first.
     running: Vec<Vec<StoppedContainer>>,
-    /// Once the volumes are about to be changed: those that did not exist.
-    new_volumes: Option<Vec<String>>,
+    /// Once they are about to be changed.
+    changed_volumes: Vec<ChangedVolume>,
 }
 
 impl ComposeExecutor {
@@ -139,7 +158,7 @@ impl ComposeExecutor {
                 .filter_map(|container| Some((container.id.clone()?, networks(container))))
                 .collect(),
             running: stop_order(&containers),
-            new_volumes: None,
+            changed_volumes: Vec::new(),
         };
         self.write_stopped(project_name, &stack).await?;
         let stopped = match self.stop_containers(project_name, &stack.running).await {
@@ -267,9 +286,9 @@ impl ComposeExecutor {
                 return stopped(reason, command);
             }
         }
-        if let Some(new_volumes) = &stack.new_volumes {
+        if !stack.changed_volumes.is_empty() {
             if let Err(undone) = self
-                .undo_bind_seeds(project_name, &stack.generation, new_volumes)
+                .undo_bind_seeds(project_name, &stack.changed_volumes)
                 .await
             {
                 let command = match undone.put_back {
@@ -279,7 +298,7 @@ impl ComposeExecutor {
                 return stopped(undone.error.to_string(), command);
             }
             let undone = StoppedStack {
-                new_volumes: None,
+                changed_volumes: Vec::new(),
                 ..stack.clone()
             };
             if let Err(error) = self.write_stopped(project_name, &undone).await {
@@ -291,9 +310,19 @@ impl ComposeExecutor {
             return PreviousStack::NotRunning;
         }
         let mut failures = Vec::new();
+        let deadline = tokio::time::Instant::now() + HEALTH_TIMEOUT;
         for container in order() {
+            for dependency in &container.after {
+                wait_until_healthy(&docker, dependency, deadline).await;
+            }
             if let Err(error) = docker.start_container(&container.id, None).await {
                 failures.push(format!("starting '{}': {error}", container.name));
+            }
+        }
+        if failures.is_empty() {
+            tokio::time::sleep(SETTLE_TIME).await;
+            for container in order().filter(|container| container.ran) {
+                failures.extend(why_not_running(&docker, container).await);
             }
         }
         if failures.is_empty() {
@@ -335,11 +364,11 @@ impl ComposeExecutor {
         &self,
         project_name: &str,
         generation: &str,
-        new_volumes: Vec<String>,
+        changed_volumes: Vec<ChangedVolume>,
     ) -> Result<(), ComposeError> {
         match self.read_stopped(project_name).await? {
             Some(mut stack) if stack.generation == generation => {
-                stack.new_volumes = Some(new_volumes);
+                stack.changed_volumes = changed_volumes;
                 self.write_stopped(project_name, &stack).await
             }
             _ => Ok(()),
@@ -510,15 +539,16 @@ fn stop_order(containers: &[ContainerSummary]) -> Vec<Vec<StoppedContainer>> {
             .cloned()
             .unwrap_or_default()
     };
+    // A state that is not known may be running.
+    let runs = |container: &ContainerSummary| {
+        !matches!(
+            container.state,
+            Some(State::EXITED | State::CREATED | State::DEAD | State::REMOVING)
+        )
+    };
     let mut left: Vec<(StoppedContainer, String, BTreeSet<String>)> = containers
         .iter()
-        .filter(|container| {
-            // A state that is not known may be running.
-            !matches!(
-                container.state,
-                Some(State::EXITED | State::CREATED | State::DEAD | State::REMOVING)
-            )
-        })
+        .filter(|container| runs(container))
         .filter_map(|container| {
             let id = container.id.clone()?;
             let name = container
@@ -528,13 +558,31 @@ fn stop_order(containers: &[ContainerSummary]) -> Vec<Vec<StoppedContainer>> {
                 .next()
                 .map_or(id.clone(), |name| name.trim_start_matches('/').to_string());
             // "db:service_healthy:true,cache:service_started:false"
-            let needs = label(container, "com.docker.compose.depends_on")
-                .split(',')
-                .filter_map(|entry| entry.split(':').next())
-                .map(str::to_string)
+            let dependencies = label(container, "com.docker.compose.depends_on");
+            let (mut needs, mut healthy) = (BTreeSet::new(), BTreeSet::new());
+            for entry in dependencies.split(',') {
+                let mut parts = entry.split(':');
+                let needed = parts.next().unwrap_or_default().to_string();
+                if parts.next() == Some("service_healthy") {
+                    healthy.insert(needed.clone());
+                }
+                needs.insert(needed);
+            }
+            let after = containers
+                .iter()
+                .filter(|other| {
+                    runs(other) && healthy.contains(&label(other, "com.docker.compose.service"))
+                })
+                .filter_map(|other| other.id.clone())
                 .collect();
             let service = label(container, "com.docker.compose.service");
-            Some((StoppedContainer { id, name }, service, needs))
+            let stopped = StoppedContainer {
+                id,
+                name,
+                ran: container.state == Some(State::RUNNING),
+                after,
+            };
+            Some((stopped, service, needs))
         })
         .collect();
     let mut levels = Vec::new();
@@ -555,6 +603,43 @@ fn stop_order(containers: &[ContainerSummary]) -> Vec<Vec<StoppedContainer>> {
         left = later;
     }
     levels
+}
+
+/// Wait for a container that was started again, but not for longer than it runs:
+/// what depends on it is started in any case, as after a restart of the host.
+async fn wait_until_healthy(docker: &bollard::Docker, id: &str, deadline: tokio::time::Instant) {
+    let healthy = async {
+        while let Ok(container) = docker.inspect_container(id, None).await {
+            let state = container.state.unwrap_or_default();
+            let health = state.health.and_then(|health| health.status);
+            let waiting = matches!(
+                health,
+                Some(HealthStatusEnum::STARTING | HealthStatusEnum::UNHEALTHY)
+            );
+            if !waiting || state.running != Some(true) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    };
+    if tokio::time::timeout_at(deadline, healthy).await.is_err() {
+        warn!(container = %id, "A container of the previous Compose stack is not healthy yet; what depends on it is started anyway");
+    }
+}
+
+async fn why_not_running(docker: &bollard::Docker, container: &StoppedContainer) -> Option<String> {
+    let state = match docker.inspect_container(&container.id, None).await {
+        Ok(found) => found.state.unwrap_or_default(),
+        Err(error) => return Some(format!("looking at '{}': {error}", container.name)),
+    };
+    if state.running == Some(true) && state.restarting != Some(true) {
+        return None;
+    }
+    Some(format!(
+        "'{}' was started, but ended with exit code {}",
+        container.name,
+        state.exit_code.unwrap_or_default()
+    ))
 }
 
 #[cfg(test)]
@@ -603,6 +688,28 @@ mod tests {
             ]),
             [vec!["proxy-1"], vec!["web-1"], vec!["db-1", "cache-1"]]
         );
+    }
+
+    #[test]
+    fn only_a_healthy_dependency_is_waited_for() {
+        let levels = stop_order(&[
+            container("db", State::RUNNING, ""),
+            container("cache", State::RUNNING, ""),
+            container("looping", State::RESTARTING, ""),
+            container(
+                "web",
+                State::RUNNING,
+                "db:service_healthy:true,cache:service_started:false",
+            ),
+        ]);
+        for container in levels.iter().flatten() {
+            let expected: &[&str] = match container.name.as_str() {
+                "web-1" => &["db-id"],
+                _ => &[],
+            };
+            assert_eq!(container.after, expected, "{}", container.name);
+            assert_eq!(container.ran, container.name != "looping-1");
+        }
     }
 
     #[test]

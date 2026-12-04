@@ -51,6 +51,7 @@ use self::capture::CaptureBudget;
 use self::previous::{refuse_old_places, NewVolume, OldPlace, StackState};
 use self::storage::Volumes;
 use super::diagnostics::{collect_redactable_values, redact_compose_text};
+use super::previous_stack::ChangedVolume;
 use super::{ComposeDeployRequest, ComposeError, ComposeExecutor};
 
 /// Where the per-deployment copies of read-only content live.
@@ -524,22 +525,23 @@ impl ComposeExecutor {
         }
         // Only once nothing of an earlier deployment is aside any more can what
         // is aside later be told to be this one's.
-        let (warnings, new) = blocking(&generation_dir, {
+        let (warnings, changed) = blocking(&generation_dir, {
             let (volumes, seeds) = (volumes.clone(), plan.seeds.clone());
             move || {
                 let _lock = volumes.lock()?;
                 let warnings = volumes.recover()?;
-                let mut new = Vec::new();
+                let mut changed = Vec::new();
                 for seed in &seeds {
-                    if !volumes.exists(&seed.storage)? {
-                        new.push(seed.storage.clone());
-                    }
+                    changed.push(ChangedVolume {
+                        storage: seed.storage.clone(),
+                        was_new: !volumes.exists(&seed.storage)?,
+                    });
                 }
-                Ok((warnings, new))
+                Ok((warnings, changed))
             }
         })
         .await?;
-        self.record_volume_changes(project_name, generation, new)
+        self.record_volume_changes(project_name, generation, changed)
             .await?;
         let warnings = blocking(&generation_dir, {
             let staged_root = staged_root.clone();
@@ -632,33 +634,23 @@ impl ComposeExecutor {
     }
 
     /// Take back what [`Self::apply_bind_seeds`] did, for a deployment that has
-    /// started nothing. `new` are the volumes that did not exist before.
+    /// started nothing. Needs none of that deployment's own files.
     pub(super) async fn undo_bind_seeds(
         &self,
         project_name: &str,
-        generation: &str,
-        new: &[String],
+        changed: &[ChangedVolume],
     ) -> Result<(), NotUndone> {
-        let generation_dir = self.file_generation_dir(project_name, generation);
-        let plan = match read_plan(&generation_dir).await {
-            Ok(Some(plan)) => plan,
-            Ok(None) => {
-                let error = storage_error(&generation_dir, "the plan for its volumes is missing");
-                return Err(NotUndone::from(error));
-            }
-            Err(error) => return Err(NotUndone::from(error)),
-        };
         let volumes = self.volumes(project_name);
-        let new = new.to_vec();
-        let failed = blocking(&generation_dir, move || {
+        let changed = changed.to_vec();
+        let failed = blocking(&self.data_dir.clone(), move || {
             let _lock = volumes.lock()?;
             let mut failed: Option<NotUndone> = None;
-            for seed in plan.seeds.iter().rev() {
-                let Err(error) = volumes.undo(&seed.storage, new.contains(&seed.storage)) else {
+            for volume in changed.iter().rev() {
+                let Err(error) = volumes.undo(&volume.storage, volume.was_new) else {
                     continue;
                 };
                 // Whatever else can be put back still is.
-                let put_back = volumes.put_back_command(&seed.storage);
+                let put_back = volumes.put_back_command(&volume.storage);
                 let earlier = failed.take().and_then(|failed| failed.put_back);
                 failed = Some(NotUndone {
                     error,
