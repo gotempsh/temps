@@ -14,6 +14,7 @@ pub use temps_nodes::cluster_ca;
 pub mod handlers;
 pub mod jobs;
 pub mod plugin;
+pub mod scratch;
 pub mod services;
 pub mod test_utils;
 pub mod utils;

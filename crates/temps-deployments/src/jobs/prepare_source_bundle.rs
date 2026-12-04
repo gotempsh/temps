@@ -3,6 +3,7 @@
 
 //! Prepare an uploaded source archive for the normal preset build pipeline.
 
+use crate::scratch::{DeploymentScratchRoot, ScratchSlot};
 use crate::workflow::JobResult;
 use crate::workflow::WorkflowContext;
 use crate::workflow::WorkflowError;
@@ -31,7 +32,9 @@ pub struct PrepareSourceBundleJob {
     job_id: String,
     archive_path: PathBuf,
     project_slug: String,
-    extraction_id: uuid::Uuid,
+    scratch_root: DeploymentScratchRoot,
+    /// Holds the extracted source until the workflow ends.
+    scratch: ScratchSlot,
     log_service: Option<Arc<LogService>>,
     log_id: Option<String>,
 }
@@ -42,19 +45,25 @@ impl std::fmt::Debug for PrepareSourceBundleJob {
             .field("job_id", &self.job_id)
             .field("archive_path", &self.archive_path)
             .field("project_slug", &self.project_slug)
-            .field("extraction_id", &self.extraction_id)
+            .field("scratch_root", &self.scratch_root)
             .field("log_id", &self.log_id)
             .finish_non_exhaustive()
     }
 }
 
 impl PrepareSourceBundleJob {
-    pub fn new(job_id: String, archive_path: PathBuf, project_slug: String) -> Self {
+    pub fn new(
+        job_id: String,
+        archive_path: PathBuf,
+        project_slug: String,
+        scratch_root: DeploymentScratchRoot,
+    ) -> Self {
         Self {
             job_id,
             archive_path,
             project_slug,
-            extraction_id: uuid::Uuid::new_v4(),
+            scratch_root,
+            scratch: ScratchSlot::default(),
             log_service: None,
             log_id: None,
         }
@@ -85,14 +94,6 @@ impl PrepareSourceBundleJob {
                 })?;
         }
         context.log(message).await
-    }
-
-    fn target_path(&self, context: &WorkflowContext) -> PathBuf {
-        let work_root = context.work_dir.clone().unwrap_or_else(std::env::temp_dir);
-        work_root.join(format!(
-            "uploaded-source-{}-{}",
-            self.project_slug, self.extraction_id
-        ))
     }
 
     fn validate_path(path: &Path) -> Result<(), WorkflowError> {
@@ -240,7 +241,9 @@ impl WorkflowTask for PrepareSourceBundleJob {
     }
 
     async fn execute(&self, mut context: WorkflowContext) -> Result<JobResult, WorkflowError> {
-        let target = self.target_path(&context);
+        let scratch = self.scratch_root.create(context.deployment_id).await?;
+        let target = scratch.path().join("repository");
+        self.scratch.set(scratch);
         let archive_path = self.archive_path.clone();
         let extraction_target = target.clone();
         let extraction_permit = super::acquire_archive_extraction_permit().await?;
@@ -298,14 +301,8 @@ impl WorkflowTask for PrepareSourceBundleJob {
         Ok(())
     }
 
-    async fn cleanup(&self, context: &WorkflowContext) -> Result<(), WorkflowError> {
-        let target = self.target_path(context);
-        match tokio::fs::remove_dir_all(&target).await {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(WorkflowError::IoError(error)),
-        }
-        Ok(())
+    async fn cleanup(&self, _context: &WorkflowContext) -> Result<(), WorkflowError> {
+        Ok(self.scratch.remove().await?)
     }
 
     fn cleanup_after_workflow(&self) -> bool {
@@ -417,6 +414,7 @@ mod tests {
     /// The deployment log is the only place the user sees what was left out
     /// of the build, so the line must reach the job's own log.
     #[tokio::test]
+    #[serial_test::serial(deployment_temp_dir_env_var)]
     async fn the_deployment_log_says_what_was_left_out() {
         let temporary = tempfile::tempdir().expect("tempdir");
         let archive_path = zip_with(
@@ -432,14 +430,14 @@ mod tests {
             "prepare_source_bundle".to_string(),
             archive_path,
             "app".to_string(),
+            DeploymentScratchRoot::new(temporary.path()),
         )
         .with_log_service(
             log_service.clone(),
             "deployment-1-job-prepare.log".to_string(),
         );
-        let mut context =
+        let context =
             WorkflowContext::new("run-1".to_string(), 1, 1, 1, Arc::new(DiscardingLogWriter));
-        context.work_dir = Some(temporary.path().join("work"));
 
         let result = job.execute(context).await.expect("extraction succeeds");
 
@@ -458,6 +456,53 @@ mod tests {
         );
         assert_eq!(line.level, LogLevel::Warning);
         job.cleanup(&result.context).await.expect("cleanup");
+    }
+
+    /// Up to 2 GiB, so it belongs on disk with the checkouts, and it must go
+    /// however the extraction ended.
+    #[tokio::test]
+    #[serial_test::serial(deployment_temp_dir_env_var)]
+    async fn the_source_is_extracted_to_scratch_space_and_removed() {
+        let temporary = tempfile::tempdir().expect("tempdir");
+        let scratch_root = DeploymentScratchRoot::new(temporary.path());
+        let scratch = temporary
+            .path()
+            .canonicalize()
+            .expect("data directory")
+            .join(crate::scratch::SCRATCH_DIR_NAME);
+        let entries = || fs::read_dir(&scratch).expect("scratch root").count();
+        for (files, extracts) in [
+            (&[("src/main.rs", "fn main() {}")][..], true),
+            (
+                &[("src/main.rs", "fn main() {}"), ("server.key", "x")],
+                false,
+            ),
+        ] {
+            let job = PrepareSourceBundleJob::new(
+                "prepare_source_bundle".to_string(),
+                zip_with(temporary.path(), files),
+                "app".to_string(),
+                scratch_root.clone(),
+            );
+            let context =
+                WorkflowContext::new("run-1".to_string(), 7, 1, 1, Arc::new(DiscardingLogWriter));
+
+            let result = job.execute(context.clone()).await;
+
+            assert_eq!(result.is_ok(), extracts);
+            assert_eq!(entries(), 1);
+            if let Ok(result) = result {
+                let repo_dir: String = result
+                    .context
+                    .get_output("prepare_source_bundle", "repo_dir")
+                    .expect("output")
+                    .expect("repo_dir");
+                assert!(Path::new(&repo_dir).starts_with(&scratch), "{repo_dir}");
+                assert!(Path::new(&repo_dir).join("src/main.rs").is_file());
+            }
+            job.cleanup(&context).await.expect("cleanup");
+            assert_eq!(entries(), 0);
+        }
     }
 
     #[test]

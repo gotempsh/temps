@@ -120,6 +120,9 @@ pub type SharedHostBindAddress = Arc<std::sync::RwLock<String>>;
 const FALLBACK_HOST_BIND_ADDRESS: &str = "127.0.0.1";
 
 pub struct DockerRuntime {
+    /// Where build contexts are written; the OS temp directory when unset.
+    /// See [`Self::with_scratch_dir`].
+    scratch_dir: Option<std::path::PathBuf>,
     /// The process-wide Docker client, which may be unavailable on a
     /// control-plane node that has no local daemon. All operations that
     /// require the daemon call [`Self::require_docker`] or

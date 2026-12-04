@@ -331,6 +331,9 @@ fn validate_job_creation() -> Result<(), String> {
         .repo_name("webapp".to_string())
         .git_provider_connection_id(1)
         .branch_ref("main".to_string())
+        .scratch_root(crate::scratch::DeploymentScratchRoot::new(
+            &std::env::temp_dir(),
+        ))
         .build(git_manager)
         .map_err(|e| format!("Failed to create download job: {}", e))?;
 
@@ -517,6 +520,9 @@ fn validate_workflow_builder_integration() -> Result<(), String> {
             .repo_name("webapp".to_string())
             .git_provider_connection_id(1)
             .branch_ref("main".to_string())
+            .scratch_root(crate::scratch::DeploymentScratchRoot::new(
+                &std::env::temp_dir(),
+            ))
             .build(git_manager)
             .map_err(|e| format!("Failed to create download job: {}", e))?,
     );

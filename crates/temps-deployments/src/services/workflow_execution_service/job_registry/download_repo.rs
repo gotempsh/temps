@@ -6,6 +6,7 @@
 use super::super::is_concrete_commit_ref;
 use super::{FromJobRecord, JobRecord, WorkflowExecutionError};
 use crate::jobs::{DownloadRepoBuilder, DownloadRepoJob};
+use crate::scratch::DeploymentScratchRoot;
 use async_trait::async_trait;
 
 #[async_trait]
@@ -100,7 +101,10 @@ impl FromJobRecord for DownloadRepoJob {
             .branch_ref(branch_ref)
             .log_id(db_job.log_id.clone())
             .log_service(service.log_service.clone())
-            .db(service.db.clone());
+            .db(service.db.clone())
+            .scratch_root(DeploymentScratchRoot::new(
+                &service.config_service.data_dir(),
+            ));
 
         // Add git_url for public repos
         if let Some(url) = git_url {
