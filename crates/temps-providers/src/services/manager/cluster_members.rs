@@ -580,6 +580,63 @@ impl ExternalServiceManager {
         })
     }
 
+    /// What address should the member being added dial to reach the
+    /// monitor? NOT simply "whatever's in `monitor.hostname`": that
+    /// field only reflects the topology `has_remote_members` decided at
+    /// the *cluster's* creation time (see `resolve_member_hostname`) and
+    /// is never retroactively recomputed — for a cluster created
+    /// all-local it stays the monitor's plain Docker container name
+    /// forever, even after this exact call adds the cluster's first
+    /// remote member. A plain container name only resolves via Docker's
+    /// embedded DNS on the monitor's own host, so trusting it blindly
+    /// here would hand a cross-host member an address it can never
+    /// reach.
+    ///
+    /// Derive reachability from the actual node topology of *this* add
+    /// instead — it can't go stale the way a persisted string can:
+    ///   - monitor is on a remote node: always need its real underlay
+    ///     address, regardless of where the new member lands.
+    ///   - monitor is local but the new member is remote: the new
+    ///     member needs this control-plane host's private IP, not the
+    ///     monitor's container name (unreachable from another host).
+    ///   - both local: same Docker host, so whatever's already
+    ///     persisted (container name, or FQDN if the cluster happens to
+    ///     be DNS-enabled) resolves natively.
+    ///
+    /// Over the overlay it is simply the monitor's overlay name.
+    async fn monitor_address_for_add(
+        &self,
+        service_name: &str,
+        monitor: &service_members::Model,
+        node_id: Option<i32>,
+        use_overlay_names: bool,
+    ) -> Result<String, ExternalServiceError> {
+        let address = if use_overlay_names {
+            cluster_member_fqdn(service_name, monitor.ordinal)
+        } else {
+            match Self::monitor_reachability_for_add(monitor.node_id, node_id) {
+                MonitorReachability::MonitorNode(nid) => {
+                    let node = nodes::Entity::find_by_id(nid)
+                        .one(self.db.as_ref())
+                        .await?
+                        .ok_or(ExternalServiceError::InternalError {
+                            reason: format!("Monitor's node {} not found", nid),
+                        })?;
+                    node.data_address().to_string()
+                }
+                MonitorReachability::LocalControlPlane => self
+                    .control_plane_member_address(service_name)
+                    .await?
+                    .to_string(),
+                MonitorReachability::SameHost => monitor
+                    .hostname
+                    .clone()
+                    .unwrap_or_else(|| format!("postgres-{}-monitor", service_name)),
+            }
+        };
+        Ok(address)
+    }
+
     /// Validate the add-member request and resolve everything needed by
     /// the background provisioner. Anything that should fail synchronously
     /// (returning a 400 to the user) belongs here.
@@ -693,51 +750,9 @@ impl ExternalServiceManager {
             );
         }
 
-        // What address should the member being added dial to reach the
-        // monitor? NOT simply "whatever's in `monitor.hostname`": that
-        // field only reflects the topology `has_remote_members` decided at
-        // the *cluster's* creation time (see `resolve_member_hostname`) and
-        // is never retroactively recomputed — for a cluster created
-        // all-local it stays the monitor's plain Docker container name
-        // forever, even after this exact call adds the cluster's first
-        // remote member. A plain container name only resolves via Docker's
-        // embedded DNS on the monitor's own host, so trusting it blindly
-        // here would hand a cross-host member an address it can never
-        // reach.
-        //
-        // Derive reachability from the actual node topology of *this* add
-        // instead — it can't go stale the way a persisted string can:
-        //   - monitor is on a remote node: always need its real underlay
-        //     address, regardless of where the new member lands.
-        //   - monitor is local but the new member is remote: the new
-        //     member needs this control-plane host's private IP, not the
-        //     monitor's container name (unreachable from another host).
-        //   - both local: same Docker host, so whatever's already
-        //     persisted (container name, or FQDN if the cluster happens to
-        //     be DNS-enabled) resolves natively.
-        let monitor_hostname: String = if use_overlay_names {
-            cluster_member_fqdn(&service.name, monitor.ordinal)
-        } else {
-            match Self::monitor_reachability_for_add(monitor.node_id, node_id) {
-                MonitorReachability::MonitorNode(nid) => {
-                    let node = nodes::Entity::find_by_id(nid)
-                        .one(self.db.as_ref())
-                        .await?
-                        .ok_or(ExternalServiceError::InternalError {
-                            reason: format!("Monitor's node {} not found", nid),
-                        })?;
-                    node.data_address().to_string()
-                }
-                MonitorReachability::LocalControlPlane => self
-                    .control_plane_member_address(&service.name)
-                    .await?
-                    .to_string(),
-                MonitorReachability::SameHost => monitor
-                    .hostname
-                    .clone()
-                    .unwrap_or_else(|| format!("postgres-{}-monitor", service.name)),
-            }
-        };
+        let monitor_hostname = self
+            .monitor_address_for_add(&service.name, monitor, node_id, use_overlay_names)
+            .await?;
         let monitor_port = monitor
             .port
             .and_then(|port| u16::try_from(port).ok())
