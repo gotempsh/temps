@@ -1935,6 +1935,48 @@ async fn public_ingest_paths_are_not_refused_on_an_unrouted_application_host() {
     .assert_forwarded("no_project");
 }
 
+/// A worker keeps the address it joined with, so its calls reach the control
+/// plane on an unrouted application host. The console does not.
+#[tokio::test]
+async fn worker_calls_are_not_refused_on_an_unrouted_application_host() {
+    let f = app_domain_fixture();
+    let host = "gone.apps.example.test";
+    for path in [
+        "/api/internal/nodes/register",
+        "/api/internal/nodes/7/heartbeat",
+        "/api/internal/nodes/7/dns/changes?since=2",
+    ] {
+        send(&f.lb, &get_on(host, path), CLEAN_IP)
+            .await
+            .assert_forwarded("no_project");
+    }
+    for path in [
+        "/api/internal/nodes",
+        "/api/internal/nodes/7",
+        "/api/internal/nodes/7/drain",
+        "/api/internal/nodes/7/heartbeat/..%2f..%2f..%2fusers",
+        "/api/users",
+    ] {
+        send(&f.lb, &get_on(host, path), CLEAN_IP)
+            .await
+            .assert_answered("unrouted_application_host", "404");
+    }
+}
+
+/// Skipping the unrouted-host check skips nothing else: the admin gate still
+/// decides who may reach a worker's route.
+#[tokio::test]
+async fn worker_calls_on_an_unrouted_application_host_meet_the_admin_gate() {
+    let lb = admin_gated(app_domain_fixture().lb);
+    send(
+        &lb,
+        &get_on("gone.apps.example.test", "/api/internal/nodes/7/heartbeat"),
+        CLEAN_IP,
+    )
+    .await
+    .assert_answered("admin_gate_denied", "404");
+}
+
 /// A routed application host is forwarded to its application.
 #[tokio::test]
 async fn a_routed_host_under_the_application_domain_is_forwarded() {

@@ -817,6 +817,11 @@ mod tests {
             "/api/internal/nodes/7/routes/snapshot",
             "/api/internal/nodes/7/routes/ack",
             "/api/internal/nodes/7/acme-challenge",
+            "/api/internal/nodes/7/ingress/connectors",
+            "/api/internal/nodes/7/ingress/status",
+            "/api/internal/nodes/7/ingress/prewarm/5",
+            "/api/internal/nodes/7/public-ingress/key",
+            "/api/internal/nodes/7/public-ingress/report",
             "/api/internal/nodes/7/network-policy",
             "/api/internal/nodes/7/egress-records",
             "/api/internal/nodes/7/dns/changes",
@@ -829,6 +834,8 @@ mod tests {
             "/api/internal/nodes/7/instances/3000000000/env",
         ] {
             assert!(is_node_route(allowed), "{allowed}");
+            // The proxy lets these through on an unused application hostname.
+            assert!(temps_proxy::is_worker_api_path(allowed), "{allowed}");
         }
         for denied in [
             // ADR-102: removed; a worker only receives scoped credentials.
