@@ -14,7 +14,7 @@ use axum::{
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use temps_authz::{permission_guard, project_access_guard, project_scope_guard, RequireAuth, Role};
+use temps_authz::{permission_guard, project_access_guard, project_scope_guard, RequireAuth};
 use temps_core::{
     error_builder::{bad_request, conflict, forbidden, internal_server_error, not_found},
     problemdetails::Problem,
@@ -462,7 +462,7 @@ async fn hidden_email_project_ids(
     state: &AppState,
     auth: &temps_authz::AuthContext,
 ) -> Result<Vec<i32>, Problem> {
-    if auth.is_admin() || auth.has_role(&Role::PlatformAdmin) {
+    if auth.bypasses_project_membership() {
         return Ok(Vec::new());
     }
     let (Some(checker), Some(user_id)) =
@@ -660,6 +660,7 @@ fn parse_json_map(value: serde_json::Value) -> Option<std::collections::HashMap<
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+    use temps_authz::Role;
 
     #[test]
     fn deployment_idempotency_key_is_required_and_bounded() {

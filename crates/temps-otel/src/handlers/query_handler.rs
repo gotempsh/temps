@@ -1981,7 +1981,7 @@ async fn readable_project_ids(
 ) -> std::collections::HashSet<i32> {
     let project_ids: std::collections::HashSet<i32> = project_ids.into_iter().collect();
 
-    if auth.is_admin() || auth.has_role(&temps_authz::Role::PlatformAdmin) {
+    if auth.bypasses_project_membership() {
         return project_ids;
     }
     let Some(checker) = state.project_access_checker.as_deref() else {

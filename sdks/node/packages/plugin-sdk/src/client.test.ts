@@ -211,6 +211,19 @@ describe("reading the platform's API", () => {
     client.close();
   });
 
+  it("reads a text answer as text, and says when a JSON read gets text", async () => {
+    const socket = new TestSocket();
+    const client = new TempsClient(socket);
+    const text = client.readApiText("actor-token", "/blob/7/notes.txt");
+    socket.reply(1, { status: 200, body: "line one\nline two" });
+    expect(await text).toEqual({ status: 200, body: "line one\nline two" });
+
+    const json = client.readApi("actor-token", "/blob/7/notes.txt");
+    socket.reply(2, { status: 200, body: "line one\nline two" });
+    await expect(json).rejects.toThrow("read it with readApiText");
+    client.close();
+  });
+
   it("says which step refused a read", async () => {
     const socket = new TestSocket();
     const client = new TempsClient(socket);

@@ -418,6 +418,16 @@ pub struct PlatformApi {
     actor: ActorToken,
 }
 
+/// A query string from name and value pairs, or `None` when there are none.
+fn encode_query(query: &[(&str, &str)]) -> Option<String> {
+    let query = query
+        .iter()
+        .map(|(name, value)| format!("{}={}", urlencode(name), urlencode(value)))
+        .collect::<Vec<_>>()
+        .join("&");
+    (!query.is_empty()).then_some(query)
+}
+
 impl PlatformApi {
     pub(crate) fn new(client: TempsClient, actor: ActorToken) -> Self {
         Self { client, actor }
@@ -469,18 +479,24 @@ impl PlatformApi {
         path: &str,
         query: &[(&str, &str)],
     ) -> Result<Res, PluginSdkError> {
-        let query = query
-            .iter()
-            .map(|(name, value)| format!("{}={}", urlencode(name), urlencode(value)))
-            .collect::<Vec<_>>()
-            .join("&");
-        self.send(
-            HttpMethod::Get,
-            path.to_string(),
-            (!query.is_empty()).then_some(query),
-            None,
-        )
-        .await
+        self.send(HttpMethod::Get, path.to_string(), encode_query(query), None)
+            .await
+    }
+
+    /// Read an endpoint that answers with text rather than JSON, such as a
+    /// text blob, under the same rules as [`PlatformApi::get`].
+    ///
+    /// The body is returned as the platform sent it. An endpoint whose answer
+    /// is not UTF-8 text cannot be read through a plugin.
+    pub async fn get_text(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+    ) -> Result<String, PluginSdkError> {
+        let result = self
+            .call(HttpMethod::Get, path.to_string(), encode_query(query), None)
+            .await?;
+        Ok(result.body.as_str().to_string())
     }
 
     /// Issue a request and decode the response body.
@@ -491,6 +507,23 @@ impl PlatformApi {
         query: Option<String>,
         body: Option<CallBody>,
     ) -> Result<Res, PluginSdkError> {
+        self.call(method, path, query, body)
+            .await?
+            .body
+            .decode()
+            .map_err(|e| PluginSdkError::Deserialization {
+                reason: e.to_string(),
+            })
+    }
+
+    /// Issue a request and return the successful answer as it came.
+    async fn call(
+        &self,
+        method: HttpMethod,
+        path: String,
+        query: Option<String>,
+        body: Option<CallBody>,
+    ) -> Result<ApiCallResult, PluginSdkError> {
         if let Some(body) = &body {
             // Checked here as well as on the platform so an oversized upload
             // fails before it is base64-encoded and pushed through a socket,
@@ -530,12 +563,7 @@ impl PlatformApi {
             });
         }
 
-        result
-            .body
-            .decode()
-            .map_err(|e| PluginSdkError::Deserialization {
-                reason: e.to_string(),
-            })
+        Ok(result)
     }
 
     /// Upload a static bundle (a `.tar.gz` of the built output) to a project.
@@ -743,6 +771,74 @@ define_api! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An endpoint that answers with text, such as a text blob, is read as it
+    /// came; the JSON read of the same answer says it is not JSON.
+    #[tokio::test]
+    async fn a_text_answer_is_read_as_text() {
+        use futures::{SinkExt, StreamExt};
+        use temps_plugin_protocol::channel::{
+            ChannelMessage, ChannelResponse, JsonBody, PlatformCallRequest, PlatformCallResponse,
+        };
+        use tokio_tungstenite::tungstenite::{protocol::Role, Message};
+        use tokio_tungstenite::WebSocketStream;
+
+        let (plugin_io, platform_io) = tokio::io::duplex(64 * 1024);
+        let plugin_ws = WebSocketStream::from_raw_socket(plugin_io, Role::Client, None).await;
+        let mut platform_ws =
+            WebSocketStream::from_raw_socket(platform_io, Role::Server, None).await;
+        let (client, _events) = TempsClient::from_ws(plugin_ws);
+        let platform = tokio::spawn(async move {
+            let mut paths = Vec::new();
+            for _ in 0..2 {
+                let Some(Ok(Message::Text(text))) = platform_ws.next().await else {
+                    panic!("the plugin's request never arrived");
+                };
+                let Ok(ChannelMessage::Request(request)) = serde_json::from_str(&text) else {
+                    panic!("not a request: {text}");
+                };
+                let PlatformCallRequest::ApiCall(call) = request.call else {
+                    panic!("not an API call");
+                };
+                paths.push((call.path, call.query));
+                let response = ChannelMessage::Response(ChannelResponse::ok(
+                    request.id,
+                    PlatformCallResponse::ApiCall(ApiCallResult {
+                        status: 200,
+                        body: JsonBody::from_raw("line one\nline two"),
+                    }),
+                ));
+                let frame = serde_json::to_string(&response).unwrap();
+                platform_ws.send(Message::Text(frame.into())).await.unwrap();
+            }
+            paths
+        });
+
+        let api = PlatformApi::new(client, ActorToken::new("signed-token"));
+        let text = api
+            .get_text("/blob/7/notes.txt", &[("download", "true")])
+            .await
+            .expect("a text answer is read");
+        assert_eq!(text, "line one\nline two");
+        let error = api
+            .get::<serde_json::Value>("/blob/7/notes.txt", &[])
+            .await
+            .expect_err("text is not JSON");
+        assert!(
+            matches!(error, PluginSdkError::Deserialization { .. }),
+            "{error}"
+        );
+        assert_eq!(
+            platform.await.unwrap(),
+            vec![
+                (
+                    "/blob/7/notes.txt".to_string(),
+                    Some("download=true".to_string())
+                ),
+                ("/blob/7/notes.txt".to_string(), None),
+            ]
+        );
+    }
 
     /// The table must not contain duplicates: two entries for one endpoint
     /// means one of them is dead and nobody would notice.

@@ -1354,7 +1354,7 @@ async fn require_projects_monitor_health_access(
 
     // Instance administrators retain the same bypass as the single-project
     // project access and permission guards.
-    if auth.is_admin() || auth.has_role(&temps_authz::permissions::Role::PlatformAdmin) {
+    if auth.bypasses_project_membership() {
         return Ok(());
     }
 

@@ -202,7 +202,7 @@ pub async fn list_email_domain_projects(
         .list_authorized_projects(id)
         .await
         .map_err(Problem::from)?;
-    if !(auth.is_admin() || auth.has_role(&Role::PlatformAdmin)) {
+    if !(auth.bypasses_project_membership()) {
         if let (Some(checker), Some(user_id)) =
             (state.project_access_checker.as_ref(), auth.user_id_opt())
         {

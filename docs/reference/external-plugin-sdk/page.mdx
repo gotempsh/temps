@@ -308,7 +308,9 @@ async fn scans(
 }
 ```
 
-The TypeScript SDK has `requestApiPermission` on the manifest builder and `ctx.temps.readApi`; its README has the same example. The Python SDK speaks an earlier plugin protocol and does not offer this yet.
+An endpoint that answers with text rather than JSON, such as a text blob, is read with `get_text`, which returns the body as it came.
+
+The TypeScript SDK has `requestApiPermission` on the manifest builder, and `ctx.temps.readApi` and `ctx.temps.readApiText`; its README has the same example. The Python SDK speaks an earlier plugin protocol and does not offer this yet.
 
 A call reads what all of these allow: the manifest requests the permission, an administrator granted it for the project the data belongs to, and the caller holds it and has access to that project. A refusal says which one is missing, in `denial_reason()`:
 

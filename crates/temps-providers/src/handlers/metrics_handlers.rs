@@ -2566,7 +2566,7 @@ async fn session_caller_may_access_linked_projects(
     project_ids: &[i32],
     checker: Option<&dyn temps_core::ProjectAccessChecker>,
 ) -> Result<(), Problem> {
-    if auth.is_admin() || auth.has_role(&temps_auth::Role::PlatformAdmin) {
+    if auth.bypasses_project_membership() {
         return Ok(());
     }
 
@@ -2592,7 +2592,7 @@ async fn session_caller_has_permission_on_linked_projects(
     checker: Option<&dyn temps_core::ProjectAccessChecker>,
     required: &Permission,
 ) -> Result<(), Problem> {
-    if auth.is_admin() || auth.has_role(&temps_auth::Role::PlatformAdmin) {
+    if auth.bypasses_project_membership() {
         return Ok(());
     }
 
@@ -3423,6 +3423,41 @@ mod tests {
         )
         .await;
         assert!(result.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_plugin_acting_for_an_administrator_keeps_the_membership_exemption() {
+        // A plugin's call carries no role of its own, so a check on the role
+        // alone refused an administrator's granted read for a missing team
+        // membership the administrator never needed.
+        let checker = TestProjectAccessChecker {
+            allowed_project_ids: vec![],
+            fail: false,
+        };
+        let (for_admin, _) = test_session_auth(temps_auth::Role::Admin).delegated_to_plugin(
+            [Permission::ExternalServicesRead],
+            [(
+                Permission::ExternalServicesRead,
+                temps_auth::GrantedProjects::All,
+            )],
+        );
+        let result =
+            session_caller_may_access_linked_projects(&for_admin, &[10, 11], Some(&checker)).await;
+        assert!(result.is_ok());
+
+        // It is the person behind the call who is exempt, not the plugin.
+        let (for_user, _) = test_session_auth(temps_auth::Role::User).delegated_to_plugin(
+            [Permission::ExternalServicesRead],
+            [(
+                Permission::ExternalServicesRead,
+                temps_auth::GrantedProjects::All,
+            )],
+        );
+        let problem =
+            session_caller_may_access_linked_projects(&for_user, &[10, 11], Some(&checker))
+                .await
+                .expect_err("a member without access to a linked project is refused");
+        assert_eq!(problem.into_response().status(), StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]

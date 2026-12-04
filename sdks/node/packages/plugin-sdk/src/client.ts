@@ -29,6 +29,7 @@ import {
   ChannelClosedError,
   ChannelTimeoutError,
   PlatformError,
+  PluginSdkError,
 } from "./errors.js";
 
 const DEFAULT_TIMEOUT_MS = 10_000;
@@ -171,6 +172,27 @@ export class TempsClient {
     path: string,
     query?: Record<string, string | number | boolean | undefined>,
   ): Promise<ApiAnswer<T>> {
+    const answer = await this.readApiText(actorToken, path, query);
+    if (!answer.body) return { status: answer.status, body: null as T };
+    try {
+      return { status: answer.status, body: JSON.parse(answer.body) as T };
+    } catch {
+      throw new PluginSdkError(
+        `GET ${path} answered with ${answer.body.length} characters that are not JSON; read it with readApiText`,
+      );
+    }
+  }
+
+  /**
+   * Read an endpoint that answers with text rather than JSON, such as a text
+   * blob, under the same rules as {@link readApi}. The body is returned as the
+   * platform sent it.
+   */
+  async readApiText(
+    actorToken: string,
+    path: string,
+    query?: Record<string, string | number | boolean | undefined>,
+  ): Promise<ApiAnswer<string>> {
     const search = new URLSearchParams();
     for (const [name, value] of Object.entries(query ?? {})) {
       if (value !== undefined) search.set(name, String(value));
@@ -185,10 +207,7 @@ export class TempsClient {
       },
       API_READ_TIMEOUT_MS,
     );
-    return {
-      status: answer.status,
-      body: (answer.body ? JSON.parse(answer.body) : null) as T,
-    };
+    return { status: answer.status, body: answer.body };
   }
 
   // -------------------------------------------------------------------------

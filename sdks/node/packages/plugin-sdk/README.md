@@ -89,6 +89,9 @@ runPlugin({
 });
 ```
 
+An endpoint that answers with text rather than JSON, such as a text blob, is read
+with `ctx.temps.readApiText`, which returns the body as it came.
+
 A read runs as the user who called the plugin, so it never shows more than that
 user may see. `(await ctx.permissions()).api_permissions` lists what is granted
 right now. Sign-in, accounts, credentials, sandboxes and other plugins can never

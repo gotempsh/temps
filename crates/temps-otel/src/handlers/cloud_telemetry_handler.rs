@@ -639,7 +639,7 @@ async fn hidden_project_ids(
     auth: &temps_authz::AuthContext,
     state: &OtelAppState,
 ) -> Result<std::collections::HashSet<i32>, Problem> {
-    if auth.is_admin() || auth.has_role(&temps_authz::Role::PlatformAdmin) {
+    if auth.bypasses_project_membership() {
         return Ok(std::collections::HashSet::new());
     }
     let (Some(checker), Some(user_id)) =

@@ -18,7 +18,7 @@ use tokio_stream::StreamExt;
 use utoipa::{OpenApi, ToSchema};
 
 use axum::Extension;
-use temps_authz::{permission_guard, project_access_guard, RequireAuth, Role};
+use temps_authz::{permission_guard, project_access_guard, RequireAuth};
 use temps_core::problemdetails;
 use temps_core::problemdetails::{Problem, ProblemDetails};
 use temps_core::RequestMetadata;
@@ -277,7 +277,7 @@ async fn guard_external_service_access(
         };
     }
     // Instance administrators are never restricted by team membership.
-    if auth.is_admin() || auth.has_role(&Role::PlatformAdmin) {
+    if auth.bypasses_project_membership() {
         return Ok(());
     }
     // Match database access: creators retain access to their standalone services.
@@ -1030,7 +1030,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_unparseable_window_bound_is_a_400_naming_the_value() {
+    async fn an_unparsable_window_bound_is_a_400_naming_the_value() {
         let err = parse_window_bound(Some("2026-11-29 21:36"), "start_time")
             .expect_err("a non-RFC-3339 timestamp must be rejected");
         let (status, body) = problem_parts(err).await;
@@ -2771,7 +2771,7 @@ mod tests {
         let admin = create_test_auth_context();
         let user = temps_authz::AuthContext::new_session(
             admin.require_user().unwrap().clone(),
-            Role::User,
+            temps_authz::Role::User,
         );
         let checker: Option<Arc<dyn temps_core::ProjectAccessChecker>> =
             Some(Arc::new(MockProjectAccessChecker { allowed: vec![7] }));
@@ -3411,7 +3411,7 @@ mod tests {
             "other-tenant",
         );
 
-        let member = build_test_server_with_role(ctx.app_state.clone(), Role::Reader);
+        let member = build_test_server_with_role(ctx.app_state.clone(), temps_authz::Role::Reader);
         let response = member.get("/logs/ingest-budget").await;
         assert_eq!(
             response.status_code(),
@@ -3430,7 +3430,8 @@ mod tests {
     #[tokio::test]
     async fn ingest_budget_requires_logs_read() {
         let ctx = create_test_context().await;
-        let server = build_test_server_with_role(ctx.app_state.clone(), Role::MetricsIngest);
+        let server =
+            build_test_server_with_role(ctx.app_state.clone(), temps_authz::Role::MetricsIngest);
         let response = server.get("/logs/ingest-budget").await;
         assert_eq!(
             response.status_code(),
