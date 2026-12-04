@@ -148,7 +148,7 @@ First see what SSH really connects to, which an SSH alias can change (with
 nothing):
 
 ```sh
-ssh -G -p <port> <destination> | grep -E '^(user|hostname|port|identityfile|certificatefile|proxyjump) '
+ssh -G -p <port> <destination> | grep -E '^(user|hostname|hostkeyalias|port|identityfile|certificatefile|proxyjump) '
 ```
 
 In this section and in [Close the public ports](#close-the-public-ports),
@@ -234,9 +234,11 @@ user's, as `-i <file>` or `-o CertificateFile=<file>`, as does `-i <key file>`
 where you used it.
 
 It is the same server with the same host key, under a new name. Show the user
-the fingerprint they accepted with `ssh-keygen -lF <ssh host>`
-(`'[<ssh host>]:<port>'` for a port other than 22). They connect once in their
-own terminal, accept only that fingerprint, and tell you:
+the fingerprint they accepted with `ssh-keygen -lF <host key name>`
+(`'[<host key name>]:<port>'` for a port other than 22), where `<host key name>`
+is the `hostkeyalias` printed above when there is one, since SSH stored the key
+under it, and `<ssh host>` otherwise. They connect once in their own terminal,
+accept only that fingerprint, and tell you:
 
 **The user runs:**
 
@@ -523,13 +525,15 @@ publishes its own on loopback only). Docker routes their traffic before ufw sees
 it, so the ufw rules below do not close them; a provider firewall does. Show the
 user each one: without a provider firewall the way to close it is to publish
 that container on `127.0.0.1` or `<private ip>` instead, a change to their
-container that is theirs to make. Add each one's host port to the checks below
-as `<published ports>`.
+container that is theirs to make. Add the host port of each one published over
+`tcp` to the checks below as `<published tcp ports>`. A `udp` one the check
+cannot test: the provider's rule for it must go too, and the user confirms that
+themselves.
 
 Then check from this computer, before anything is closed:
 
 ```sh
-for port in <port> 80 443 <published ports>; do nc -z -w 5 <public address> "$port" && echo "port_$port=open" || echo "port_$port=closed"; done
+for port in <port> 80 443 <published tcp ports>; do nc -z -w 5 <public address> "$port" && echo "port_$port=open" || echo "port_$port=closed"; done
 nc -z -w 5 <private ip> <port> && echo "private=reachable"
 ```
 
@@ -544,7 +548,7 @@ private network works:
 
 | The server has | They do |
 |---|---|
-| A firewall at the provider | Remove its inbound rules for TCP `<port>`, 80 and 443 (a server from [install-new-server.md](install-new-server.md) has exactly these). Tailscale needs no inbound port; another private network may need its own (WireGuard's UDP port), which stays. |
+| A firewall at the provider | Remove its inbound rules for TCP `<port>`, 80 and 443 (a server from [install-new-server.md](install-new-server.md) has exactly these), and those for the ports of the `published=` lines, `udp` ones included. Tailscale needs no inbound port; another private network may need its own (WireGuard's UDP port), which stays. |
 | None | Block SSH on the server itself, over the private network: the first command below with `ufw=inactive`, the second with `ufw=active`. Both keep the rules ufw already has, and put two in front of them: let in everything from `<private range>`, then deny SSH from anywhere else, on every interface, so it holds behind cloud NAT and on a server with several interfaces. With `private_range=unknown`, stop and ask the user for their network's range. |
 
 **The user runs:**
@@ -560,7 +564,9 @@ ssh -t -p <port> -i <key file> <destination> "sudo sh -c 'ufw prepend deny in to
 matches, and each `prepend` goes to the top, so the allow, added last, comes
 first. `default allow incoming` keeps the traffic between Docker's networks and
 the server, which a default deny would block. When they say it is done, run the
-same check again. Expect every port `closed` and `private=reachable`. Tell the user
+same check again. Expect every port `closed` and `private=reachable`; it tests
+TCP only, so ask them to confirm the rules for any published `udp` port are gone
+too. Tell the user
 that every device on that network can open Temps (on Tailscale they can narrow
 it with its access controls), and that to make an app public later without
 opening a port there are [tunnels](../references/commands/tunnels.md), which
