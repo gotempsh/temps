@@ -12,6 +12,8 @@
 //! restart.
 
 use std::sync::Arc;
+
+use futures::StreamExt;
 use std::time::SystemTime;
 
 use sea_orm::DatabaseConnection;
@@ -368,17 +370,27 @@ impl WireguardMeshService {
         // connections to its agent, so dial the agent the way every
         // operation does. Only over a live tunnel: otherwise the handshake
         // check already says what is wrong.
-        let agent_probes = futures::future::join_all(all_nodes.iter().zip(&connections).map(
-            |(node, connection)| async move {
-                if *connection != WireguardMeshNodeConnection::Connected {
-                    return None;
-                }
-                let target = agent_probe_target(&node.agent_endpoint().dial_url)?;
-                let result = probe_agent_api(&target).await;
-                Some((target, result))
-            },
-        ))
-        .await;
+        // At most AGENT_PROBE_CONCURRENCY at once, in node order: a large
+        // fleet costs time (bounded by the timeout per batch), not sockets.
+        let targets: Vec<Option<String>> = all_nodes
+            .iter()
+            .zip(&connections)
+            .map(|(node, connection)| {
+                (*connection == WireguardMeshNodeConnection::Connected)
+                    .then(|| agent_probe_target(&node.agent_endpoint().dial_url))
+                    .flatten()
+            })
+            .collect();
+        let agent_probes: Vec<Option<(String, Result<(), AgentProbeFailure>)>> =
+            futures::stream::iter(targets)
+                .map(|target| async move {
+                    let target = target?;
+                    let result = probe_agent_api(&target).await;
+                    Some((target, result))
+                })
+                .buffered(AGENT_PROBE_CONCURRENCY)
+                .collect()
+                .await;
         let nodes = all_nodes
             .into_iter()
             .zip(connections)
@@ -759,6 +771,9 @@ fn node_checks(
 /// How long the status waits for a node's agent to accept a connection. A
 /// dropped SYN never answers; this bounds the status call, not the agent.
 const AGENT_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// How many agents one status request dials at a time.
+const AGENT_PROBE_CONCURRENCY: usize = 8;
 
 /// Why this server could not open a connection to a node's agent.
 #[derive(Debug, Clone, PartialEq, Eq)]
