@@ -140,8 +140,8 @@ that network, `<private ip>`, and the user can close every public port at the
 end. When step 1 found no public address, ask the user whether the server has
 one at its provider anyway (cloud NAT, a floating IP): you may be reaching it
 over a private network. Only when they say it has none, skip
-[Close the public ports](#close-the-public-ports). Otherwise that address is
-`<public address>`, and its ports get closed as on any other server.
+[Close the public ports](#close-the-public-ports). Otherwise its ports get
+closed as on any other server.
 
 First see what SSH really connects to, which an SSH alias can change (with
 `-p <port>` only if the user gave it; this reads their config and changes
@@ -152,13 +152,13 @@ ssh -G -p <port> <destination> | grep -E '^(user|hostname|port|identityfile|cert
 ```
 
 In this section and in [Close the public ports](#close-the-public-ports),
-`user` is `<user>`, `hostname` is `<public address>` and `port` is `<port>`. Use
-`-i <key file>` where you used it; for an alias, with the `identityfile` it
-prints when that is not one of SSH's defaults (`~/.ssh/id_*`). A
-`certificatefile` it prints goes on every later command too, yours and the
-user's, as `-o CertificateFile=<file>`. A `proxyjump` means the alias reaches
-the server through another host: ask the user whether the private address needs
-it too, and if so add `-J <jump>` the same way.
+`user` is `<user>`, `hostname` is `<ssh host>` and `port` is `<port>`.
+`<public address>` is the server's public address: `<ssh host>` when that is
+public, otherwise the one the user named above. Keep the `identityfile` and
+`certificatefile` lines for [SSH over the private network](#ssh-over-the-private-network).
+A `proxyjump` means the alias reaches the server through another host: ask the
+user whether the private address needs it too, and if so add `-J <jump>` to
+every later command, yours and the user's.
 
 **Another private network.** It is already up: Temps does not install it. Show
 the user the server's addresses (`<ssh> 'ip -4 -br addr'`) and ask which one is
@@ -217,11 +217,24 @@ Changing where SSH listens is the user's, since a mistake locks them out.
 Otherwise this computer is not on that network: for Tailscale the user installs
 it here and signs in to the same account. Wait.
 
-**SSH over the private network.** Skip when `hostname` already is
-`<private ip>`. Otherwise it is the same server with the same host key, under a
-new name. Show the user the fingerprint they accepted with
-`ssh-keygen -lF <host>` (`'[<host>]:<port>'` for a port other than 22). They
-connect once in their own terminal, accept only that fingerprint, and tell you:
+### SSH over the private network
+
+Skip when `<ssh host>` already is `<private ip>`. Otherwise the new name has
+none of an alias's settings. See which keys SSH would use for it:
+
+```sh
+ssh -G -p <port> <user>@<private ip> | grep -E '^(identityfile|certificatefile) '
+```
+
+Each `identityfile` or `certificatefile` line printed for `<destination>` above
+but not here is the alias's own: it goes on every later command, yours and the
+user's, as `-i <file>` or `-o CertificateFile=<file>`, as does `-i <key file>`
+where you used it.
+
+It is the same server with the same host key, under a new name. Show the user
+the fingerprint they accepted with `ssh-keygen -lF <ssh host>`
+(`'[<ssh host>]:<port>'` for a port other than 22). They connect once in their
+own terminal, accept only that fingerprint, and tell you:
 
 **The user runs:**
 
@@ -485,6 +498,7 @@ else range=$(ip -4 route show dev "${iface:-lo}" scope link proto kernel | awk -
 fi
 echo "private_range=${range:-unknown}"
 echo "ufw=$(ufw status 2>/dev/null | head -n 1 | awk '{print $2}')"
+docker ps --format '{{.Names}}|{{.Ports}}' 2>/dev/null | awk -F'|' -v ts="$private:" '{ n = split($2, p, ", "); for (i = 1; i <= n; i++) if (p[i] ~ /->/ && p[i] !~ /^(127\.|\[::1\]:)/ && index(p[i], ts) != 1) print "published=" $1, p[i] }'
 ```
 
 Expect `proxy_80=ready` and `proxy_443=ready`: Temps still answers on the
@@ -499,13 +513,21 @@ network's own port (udp; `tailscaled` for Tailscale) and a DHCP client (udp,
 port 68). Any other one answers from the internet
 unless a firewall blocks it, and the outside check below cannot see UDP: show
 the user each one, and ask whether to stop that service or block its port with
-the same `ufw deny` rule as SSH, its port and protocol in place of `<port>` and
-`tcp`.
+the same `ufw prepend deny` rule as SSH, its port and protocol in place of
+`<port>` and `tcp`.
+
+`published=` lines are containers Docker publishes on a public address (Temps
+publishes its own on loopback only). Docker routes their traffic before ufw sees
+it, so the ufw rules below do not close them; a provider firewall does. Show the
+user each one: without a provider firewall the way to close it is to publish
+that container on `127.0.0.1` or `<private ip>` instead, a change to their
+container that is theirs to make. Add each one's host port to the checks below
+as `<published ports>`.
 
 Then check from this computer, before anything is closed:
 
 ```sh
-for port in <port> 80 443; do nc -z -w 5 <public address> "$port" && echo "port_$port=open" || echo "port_$port=closed"; done
+for port in <port> 80 443 <published ports>; do nc -z -w 5 <public address> "$port" && echo "port_$port=open" || echo "port_$port=closed"; done
 nc -z -w 5 <private ip> <port> && echo "private=reachable"
 ```
 
@@ -521,26 +543,26 @@ private network works:
 | The server has | They do |
 |---|---|
 | A firewall at the provider | Remove its inbound rules for TCP `<port>`, 80 and 443 (a server from [install-new-server.md](install-new-server.md) has exactly these). Tailscale needs no inbound port; another private network may need its own (WireGuard's UDP port), which stays. |
-| None | Block SSH on the server itself, over the private network: the first command below with `ufw=inactive`, the second with `ufw=active`, which keeps their rules. Both let in everything from `<private range>`, then deny SSH from anywhere else, on every interface, so it holds behind cloud NAT and on a server with several interfaces. With `private_range=unknown`, stop and ask the user for their network's range. |
+| None | Block SSH on the server itself, over the private network: the first command below with `ufw=inactive`, the second with `ufw=active`. Both keep the rules ufw already has, and put two in front of them: let in everything from `<private range>`, then deny SSH from anywhere else, on every interface, so it holds behind cloud NAT and on a server with several interfaces. With `private_range=unknown`, stop and ask the user for their network's range. |
 
 **The user runs:**
 
 ```bash person-runs
 # ufw=inactive
-ssh -t -p <port> -i <key file> <user>@<private ip> "sudo sh -c 'ufw default allow incoming && ufw allow in from <private range> && ufw deny in to any port <port> proto tcp && ufw enable'"
+ssh -t -p <port> -i <key file> <user>@<private ip> "sudo sh -c 'ufw default allow incoming && ufw prepend deny in to any port <port> proto tcp && ufw prepend allow in from <private range> && ufw enable'"
 # ufw=active
 ssh -t -p <port> -i <key file> <user>@<private ip> "sudo sh -c 'ufw prepend deny in to any port <port> proto tcp && ufw prepend allow in from <private range>'"
 ```
 
 `<private range>` is the one printed above. ufw applies the first rule that
-matches, so the allow must come before the deny. `default allow incoming` keeps
-the traffic between Docker's networks and the server, which a default deny would
-block; nothing else listens publicly. When they say it is done, run the same
-check again. Expect every port `closed` and `private=reachable`. Tell the user
+matches, and each `prepend` goes to the top, so the allow, added last, comes
+first. `default allow incoming` keeps the traffic between Docker's networks and
+the server, which a default deny would block. When they say it is done, run the
+same check again. Expect every port `closed` and `private=reachable`. Tell the user
 that every device on that network can open Temps (on Tailscale they can narrow
 it with its access controls), and that to make an app public later without
-opening a port there are [tunnels](../references/commands/tunnels.md), which need a DNS zone
-Temps manages.
+opening a port there are [tunnels](../references/commands/tunnels.md), which
+need a DNS zone Temps manages.
 
 ## Then
 

@@ -151,10 +151,10 @@ class ClosePublicPortsCheckTests(unittest.TestCase):
         self.addCleanup(self.sandbox.close)
         script = blocks(section("Close the public ports"), "sh")[0]
         self.assertIn('/dev/tcp/$private/', script)
-        # The proxy probe dials the private address; keep it on loopback so
-        # an unroutable test address cannot hang. Only the output format is
-        # asserted for it.
-        self.script = script.replace('/dev/tcp/$private/', '/dev/tcp/127.0.0.1/')
+        # The proxy probe dials the private address; point it at loopback
+        # (through a variable) so an unroutable test address cannot hang. Only
+        # the output format is asserted for it.
+        self.script = script.replace('/dev/tcp/$private/', '/dev/tcp/$probe_host/')
         write_stub(self.sandbox.bin, "ss", 'cat "$SS_OUTPUT"\n')
         write_stub(
             self.sandbox.bin,
@@ -169,15 +169,26 @@ class ClosePublicPortsCheckTests(unittest.TestCase):
             "ufw",
             '[ -n "$UFW_STATUS" ] || exit 127\necho "Status: $UFW_STATUS"\n',
         )
+        write_stub(self.sandbox.bin, "docker", 'cat "$DOCKER_PS"\n')
 
-    def check(self, private: str, ss: str, addr: str, route: str, ufw: str = "inactive"):
+    def check(
+        self,
+        private: str,
+        ss: str,
+        addr: str,
+        route: str,
+        ufw: str = "inactive",
+        docker: str = "",
+    ):
         result = self.sandbox.run(
             self.script,
             private=private,
+            probe_host="127.0.0.1",
             SS_OUTPUT=str(self.sandbox.file("ss.txt", ss)),
             IP_ADDR=str(self.sandbox.file("addr.txt", addr)),
             IP_ROUTE=str(self.sandbox.file("route.txt", route)),
             UFW_STATUS=ufw,
+            DOCKER_PS=str(self.sandbox.file("docker.txt", docker)),
         )
         values: dict[str, list[str]] = {}
         for line in result.stdout.splitlines():
@@ -210,6 +221,24 @@ class ClosePublicPortsCheckTests(unittest.TestCase):
         self.assertEqual(values["ufw"], ["inactive"])
         for port in ("80", "443"):
             self.assertRegex(values[f"proxy_{port}"][0], r"^(ready|failed)$")
+
+    def test_containers_published_on_a_public_address_are_listed(self):
+        # Docker routes these before ufw, so they must be named to the user.
+        result, values = self.check(
+            "10.0.0.5",
+            SS_SHARED_INTERFACE,
+            "2: eth0    inet 10.0.0.5/24 brd 10.0.0.255 scope global eth0\n",
+            "10.0.0.0/24 proto kernel scope link src 10.0.0.5\n",
+            docker="temps-timescaledb|127.0.0.1:5432->5432/tcp\n"
+            "web|0.0.0.0:8080->80/tcp, [::]:8080->80/tcp\n"
+            "cache|10.0.0.5:6379->6379/tcp, [::1]:6380->6379/tcp\n"
+            "worker|\n",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            values["published"],
+            ["web 0.0.0.0:8080->80/tcp", "web [::]:8080->80/tcp"],
+        )
 
     def test_tailscale_admits_the_whole_tailnet_range(self):
         result, values = self.check(
@@ -273,13 +302,18 @@ class ClosePublicPortsUfwTests(unittest.TestCase):
             for rule in rules:
                 self.assertNotRegex(rule, r"\bon\b", rule)
 
-    def test_inactive_ufw_allows_the_private_range_before_denying_ssh(self):
-        rules = self.commands["inactive"]
-        self.assertEqual(rules[0], "ufw default allow incoming")
-        allow = rules.index("ufw allow in from <private range>")
-        deny = rules.index("ufw deny in to any port <port> proto tcp")
-        self.assertLess(allow, deny, "ufw applies the first rule that matches")
-        self.assertEqual(rules[-1], "ufw enable")
+    def test_inactive_ufw_puts_both_rules_before_the_ones_it_keeps(self):
+        # An inactive ufw keeps its rules, and an older "allow 22" among them
+        # would otherwise match public SSH before the deny.
+        self.assertEqual(
+            self.commands["inactive"],
+            [
+                "ufw default allow incoming",
+                "ufw prepend deny in to any port <port> proto tcp",
+                "ufw prepend allow in from <private range>",
+                "ufw enable",
+            ],
+        )
 
     def test_active_ufw_ends_with_the_private_range_first(self):
         rules = self.commands["active"]
