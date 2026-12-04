@@ -15,6 +15,7 @@ import {
   deleteService,
   startService,
   stopService,
+  retryCluster,
   getServiceTypes,
   getServiceTypeParameters,
   listServiceProjects,
@@ -281,6 +282,11 @@ interface StartStopOptions {
   id: string
 }
 
+interface RetryOptions {
+  id: string
+  member?: string[]
+}
+
 interface ProjectsOptions {
   id: string
   json?: boolean
@@ -424,6 +430,18 @@ export function registerServicesCommands(program: Command): void {
     .description('Stop a running service')
     .requiredOption('--id <id>', 'Service ID')
     .action(stopServiceAction)
+
+  services
+    .command('retry')
+    .description('Retry creating a cluster service whose creation failed')
+    .requiredOption('--id <id>', 'Service ID')
+    .option(
+      '--member <role[@node]>',
+      'Members to create instead of the original ones: monitor, primary or replica, optionally on a node id (repeatable)',
+      collectSet,
+      [],
+    )
+    .action(retryServiceAction)
 
   const typesCmd = services
     .command('types')
@@ -727,7 +745,7 @@ async function listServicesAction(options: { json?: boolean }): Promise<void> {
     { header: 'Name', key: 'name', color: (v) => colors.bold(v) },
     { header: 'Type', accessor: (s) => SERVICE_TYPE_LABELS[s.service_type] || s.service_type },
     { header: 'Version', accessor: (s) => s.version || '-' },
-    { header: 'Status', key: 'status', color: (v) => statusBadge(v === 'running' ? 'active' : v === 'stopped' ? 'inactive' : 'pending') },
+    { header: 'Status', key: 'status', color: (v) => statusBadge(v) },
   ]
 
   printTable(services, columns, { style: 'minimal' })
@@ -979,7 +997,8 @@ async function showService(options: ShowOptions): Promise<void> {
   keyValue('ID', service.id)
   keyValue('Type', SERVICE_TYPE_LABELS[service.service_type] || service.service_type)
   keyValue('Version', service.version || 'N/A')
-  keyValue('Status', statusBadge(service.status === 'running' ? 'active' : service.status === 'stopped' ? 'inactive' : 'pending'))
+  keyValue('Status', statusBadge(service.status))
+  for (const line of failureHint(service)) info(line)
   if (service.connection_info) {
     keyValue('Connection', colors.muted(service.connection_info))
   }
@@ -1074,6 +1093,43 @@ async function startServiceAction(options: StartStopOptions): Promise<void> {
 
   success('Service started')
   info(`Run: temps services show --id ${options.id} to check the status`)
+}
+
+/**
+ * What a failed service says about its failure, and for a cluster how to
+ * retry it. The status itself is shown as the server reports it: `creating`
+ * and `failed` used to both read as "pending".
+ */
+export function failureHint(service: Pick<ExternalServiceInfo, 'id' | 'status' | 'error_message' | 'topology'>): string[] {
+  if (service.status !== 'failed') return []
+  const lines: string[] = []
+  if (service.error_message) lines.push(`Error: ${service.error_message}`)
+  if (service.topology === 'cluster') lines.push(`Run: temps services retry --id ${service.id} to create it again`)
+  return lines
+}
+
+async function retryServiceAction(options: RetryOptions): Promise<void> {
+  const id = parseIntegerFlag(options.id, '--id', 1)
+  // Checked before any request, like `create`.
+  const { members } = servicePlacement({ topology: 'cluster', member: options.member })
+
+  await requireAuth()
+  await setupClient()
+
+  await withSpinner('Retrying cluster creation...', async () => {
+    const { error } = await retryCluster({
+      client,
+      path: { id },
+      // Without members the server reuses the ones recorded for the service.
+      body: members && members.length > 0 ? { members } : {},
+    })
+    if (error) {
+      throw new Error(getErrorMessage(error))
+    }
+  })
+
+  success('Cluster creation restarted')
+  info(`Run: temps services show --id ${id} to follow it`)
 }
 
 async function stopServiceAction(options: StartStopOptions): Promise<void> {
@@ -1722,7 +1778,8 @@ async function connectAction(name: string, options: { project?: string; json?: b
   newline()
   header(`${icons.info} ${details.service.name}`)
   keyValue('Type', SERVICE_TYPE_LABELS[details.service.service_type] || details.service.service_type)
-  keyValue('Status', statusBadge(details.service.status === 'running' ? 'active' : 'inactive'))
+  keyValue('Status', statusBadge(details.service.status))
+  for (const line of failureHint(details.service)) info(line)
   if (details.service.version) {
     keyValue('Version', details.service.version)
   }

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { describe, expect, test } from 'bun:test'
-import { linkDatabaseFields, registerServicesCommands, servicePlacement } from './index.js'
+import { failureHint, linkDatabaseFields, registerServicesCommands, servicePlacement } from './index.js'
 import { restoreLocation } from './restore.js'
 import { runWithApi } from '../../lib/mock-api.js'
 
@@ -28,6 +28,58 @@ describe('services create placement', () => {
     expect(() => servicePlacement({ member: ['primary'] })).toThrow(/--member needs --topology cluster/)
     expect(() => servicePlacement({ topology: 'cluster', member: ['leader@1'] })).toThrow(/the role must be one of monitor, primary, replica/)
     expect(() => servicePlacement({ topology: 'cluster', member: ['primary@x'] })).toThrow(/--member primary@x/)
+  })
+})
+
+describe('a failed cluster', () => {
+  const failed = {
+    id: 9, name: 'orders-db', service_type: 'postgres', status: 'failed', topology: 'cluster',
+    error_message: "Failed to create cluster member 'postgres-orders-db-1' on node 1: agent unreachable",
+    created_at: '2026-12-04T13:30:00Z', updated_at: '2026-12-04T13:34:42Z',
+  }
+
+  test('services list and show say failed, with the error and how to retry', async () => {
+    const list = await runWithApi(registerServicesCommands, ['services', 'list'], {
+      'GET /external-services': [failed, { ...failed, id: 10, status: 'creating', error_message: null }],
+    })
+    expect(list.error).toBeUndefined()
+    expect(list.stdout).toContain('failed')
+    expect(list.stdout).toContain('creating')
+    expect(list.stdout).not.toContain('pending')
+
+    expect(failureHint(failed)).toEqual([
+      `Error: ${failed.error_message}`,
+      'Run: temps services retry --id 9 to create it again',
+    ])
+    expect(failureHint({ ...failed, topology: 'standalone' })).toEqual([`Error: ${failed.error_message}`])
+    expect(failureHint({ ...failed, status: 'creating' })).toEqual([])
+  })
+
+  test('services retry reuses the recorded members unless others are given', async () => {
+    const reuse = await runWithApi(registerServicesCommands, ['services', 'retry', '--id', '9'], {
+      'POST /external-services/9/retry': failed,
+    })
+    expect(reuse.error).toBeUndefined()
+    expect(reuse.requests).toEqual(['POST /external-services/9/retry'])
+    expect(reuse.bodies[0]?.body).toEqual({})
+
+    const moved = await runWithApi(
+      registerServicesCommands,
+      ['services', 'retry', '--id', '9', '--member', 'monitor', '--member', 'primary@3', '--member', 'replica@4'],
+      { 'POST /external-services/9/retry': failed },
+    )
+    expect(moved.error).toBeUndefined()
+    expect(moved.bodies[0]?.body).toEqual({
+      members: [{ role: 'monitor' }, { role: 'primary', node_id: 3 }, { role: 'replica', node_id: 4 }],
+    })
+  })
+
+  test('services retry checks its flags before any request', async () => {
+    for (const argv of [['--id', 'x'], ['--id', '9', '--member', 'leader']]) {
+      const run = await runWithApi(registerServicesCommands, ['services', 'retry', ...argv], {})
+      expect(run.requests).toEqual([])
+      expect(run.error ?? run.exitCode).toBeTruthy()
+    }
   })
 })
 
