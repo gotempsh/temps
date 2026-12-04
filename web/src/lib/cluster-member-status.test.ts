@@ -15,12 +15,14 @@ const monitor = {
   status: 'running',
   container_name: 'postgres-orders-monitor',
   live_state: null,
+  ordinal: 0,
 }
 const dataNode = (ordinal: number, status = 'running') => ({
   role: 'replica',
   status,
   container_name: `postgres-orders-${ordinal}`,
   live_state: null,
+  ordinal,
 })
 
 function nodeHealth(
@@ -81,6 +83,20 @@ test('a registered member shows the role and health the monitor reports', () => 
   expect(standby.role.label).toBe('replica')
   expect(standby.status.label).toBe('Degraded')
   expect(standby.isPrimary).toBe(false)
+})
+
+test('a member of an older cluster, registered as node-{ordinal}, is recognised', () => {
+  const view = describeClusterMember(dataNode(2), {
+    report: report([nodeHealth('node-2', { reported_state: 'secondary' })]),
+  })
+  expect(view.registered).toBe(true)
+  expect(view.role.label).toBe('replica')
+  expect(view.status.label).toBe('Healthy')
+
+  const other = describeClusterMember(dataNode(1), {
+    report: report([nodeHealth('node-2')]),
+  })
+  expect(other.registered).toBe(false)
 })
 
 test('a registered member the monitor stopped hearing from is unreachable', () => {

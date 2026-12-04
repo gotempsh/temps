@@ -48,8 +48,19 @@ export interface ClusterHealthInput {
 
 type Member = Pick<
   ServiceMemberInfo,
-  'role' | 'status' | 'container_name' | 'live_state'
+  'role' | 'status' | 'container_name' | 'live_state' | 'ordinal'
 >
+
+/**
+ * Whether the monitor's `nodename` is this member: its container name, or
+ * `node-{ordinal}` for clusters created before members registered under
+ * their container names.
+ */
+function isMemberNode(nodename: string, member: Member): boolean {
+  return (
+    nodename === member.container_name || nodename === `node-${member.ordinal}`
+  )
+}
 
 const BUCKET_STATUS: Record<MemberHealthBucket, MemberBadge> = {
   healthy: { label: 'Healthy', variant: 'default' },
@@ -117,8 +128,8 @@ export function describeClusterMember(
     }
   }
 
-  const entry = report?.members.find(
-    (candidate) => candidate.nodename === member.container_name
+  const entry = report?.members.find((candidate) =>
+    isMemberNode(candidate.nodename, member)
   )
 
   if (entry) {
