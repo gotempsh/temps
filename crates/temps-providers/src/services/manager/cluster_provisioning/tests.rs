@@ -765,12 +765,12 @@ fn a_cluster_across_hosts_uses_overlay_names_when_every_host_can() {
         overlay_node(2, Some("ready"), Some(true)),
     ];
     assert_eq!(
-        select_member_addressing(&[None, Some(1), Some(2)], &workers, true, true),
+        addressing_for(&[None, Some(1), Some(2)], &workers, true, true),
         MemberAddressing::OverlayNames
     );
     // All on workers: the control plane's state does not matter.
     assert_eq!(
-        select_member_addressing(&[Some(1), Some(2)], &workers, false, false),
+        addressing_for(&[Some(1), Some(2)], &workers, false, false),
         MemberAddressing::OverlayNames
     );
 }
@@ -778,11 +778,11 @@ fn a_cluster_across_hosts_uses_overlay_names_when_every_host_can() {
 #[test]
 fn a_single_host_cluster_keeps_its_local_addressing() {
     assert_eq!(
-        select_member_addressing(&[None, None, None], &[], false, false),
+        addressing_for(&[None, None, None], &[], false, false),
         MemberAddressing::SingleHost
     );
     assert_eq!(
-        select_member_addressing(&[Some(3), Some(3)], &[], false, false),
+        addressing_for(&[Some(3), Some(3)], &[], false, false),
         MemberAddressing::SingleHost
     );
 }
@@ -794,7 +794,7 @@ fn host_addresses_are_the_fallback_and_say_which_host_lacks_what() {
         overlay_node(2, None, Some(false)),
     ];
     let MemberAddressing::HostAddresses { reason } =
-        select_member_addressing(&[None, Some(1), Some(2)], &workers, false, true)
+        addressing_for(&[None, Some(1), Some(2)], &workers, false, true)
     else {
         panic!("a host without its overlay must not get overlay names");
     };
@@ -815,7 +815,7 @@ fn host_addresses_are_the_fallback_and_say_which_host_lacks_what() {
     assert!(!reason.contains("worker-1"), "{reason}");
 
     let MemberAddressing::HostAddresses { reason } =
-        select_member_addressing(&[None, Some(9)], &[], true, false)
+        addressing_for(&[None, Some(9)], &[], true, false)
     else {
         panic!("an unknown node must not get overlay names");
     };
@@ -870,4 +870,22 @@ async fn member_addressing_reads_nodes_overlay_state_and_the_resolver() {
             .expect("addressing"),
         MemberAddressing::SingleHost
     );
+}
+
+/// [`select_member_addressing`] for hosts in the given overlay state.
+fn addressing_for(
+    placements: &[Option<i32>],
+    nodes: &[nodes::Model],
+    control_plane_overlay_ready: bool,
+    control_plane_resolver_running: bool,
+) -> MemberAddressing {
+    select_member_addressing(
+        placements,
+        overlay_readiness_of(
+            placements,
+            nodes,
+            control_plane_overlay_ready,
+            control_plane_resolver_running,
+        ),
+    )
 }

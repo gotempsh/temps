@@ -5,7 +5,8 @@
 //! promoting members.
 
 use super::cluster_provisioning::{
-    cluster_member_fqdn, control_plane_address_for_members, MemberAddressing,
+    cluster_member_fqdn, control_plane_address_for_members, select_member_addressing,
+    MemberAddressing,
 };
 use crate::externalsvc::{
     postgres_cluster::PostgresClusterService, ClusterMemberSpec, ServiceConfig, ServiceType,
@@ -58,8 +59,13 @@ struct AddMemberPlan {
 /// - nothing registered, or the monitor did not answer: overlay names when
 ///   the existing members already span hosts with the monitor on the
 ///   overlay and every host can, host addressing otherwise.
+///
+/// `addressing` is what the hosts allow for a new cluster (one host needs
+/// nothing); `readiness` whether every host can serve overlay names however
+/// many there are, which a cluster already on overlay names always needs.
 fn add_uses_overlay_names(
     addressing: &MemberAddressing,
+    readiness: &MemberAddressing,
     existing_members: &[service_members::Model],
     registered_hosts: Option<&[String]>,
 ) -> Result<bool, String> {
@@ -69,12 +75,17 @@ fn add_uses_overlay_names(
             if !hosts.iter().any(|host| host.ends_with(".temps.local")) {
                 return Ok(false);
             }
-            match addressing {
+            match readiness {
+                MemberAddressing::OverlayNames => Ok(true),
                 MemberAddressing::HostAddresses { reason } => Err(format!(
                     "the cluster's members reach each other by their overlay names, and a \
                      member added now could not: {reason}"
                 )),
-                _ => Ok(true),
+                MemberAddressing::SingleHost => Err(
+                    "the cluster's members reach each other by their overlay names, and \
+                     whether this host can serve them is unknown"
+                        .to_string(),
+                ),
             }
         }
         _ => {
@@ -784,19 +795,21 @@ impl ExternalServiceManager {
             .await?;
         Self::refuse_nodes_without_overlay(service_id, &placements, &candidates)?;
 
-        let addressing = self.member_addressing(&placements).await?;
+        let readiness = self.overlay_readiness(&placements).await?;
+        let addressing = select_member_addressing(&placements, readiness.clone());
         // How the existing members registered, as the monitor holds it.
         let report = self.cluster_health(&service).await;
         let registered_hosts: Option<Vec<String>> = report
             .monitor_error
             .is_none()
             .then(|| report.members.iter().map(|m| m.nodehost.clone()).collect());
-        let use_overlay_names =
-            add_uses_overlay_names(&addressing, &existing_members, registered_hosts.as_deref())
-                .map_err(|reason| ExternalServiceError::ParameterValidationFailed {
-                    service_id,
-                    reason,
-                })?;
+        let use_overlay_names = add_uses_overlay_names(
+            &addressing,
+            &readiness,
+            &existing_members,
+            registered_hosts.as_deref(),
+        )
+        .map_err(|reason| ExternalServiceError::ParameterValidationFailed { service_id, reason })?;
         if let MemberAddressing::HostAddresses { reason } = &addressing {
             warn!(
                 service_id,
@@ -1142,8 +1155,8 @@ impl ExternalServiceManager {
         // Over the overlay the other members reach this one by its name only:
         // without an overlay address or its record it would never be reached.
         if plan.use_overlay_names && compute_ip.is_none() {
-            self.discard_member_container(&plan).await;
-            self.fail_member(
+            self.abandon_unreachable_member(
+                &plan,
                 member_id,
                 format!(
                     "cluster member '{}' did not get an address on the cross-node overlay, \
@@ -1189,8 +1202,8 @@ impl ExternalServiceManager {
                 .await
             {
                 if plan.use_overlay_names {
-                    self.discard_member_container(&plan).await;
-                    self.fail_member(
+                    self.abandon_unreachable_member(
+                        &plan,
                         member_id,
                         format!(
                             "could not publish the DNS name {} of cluster member '{}': {}",
@@ -1272,6 +1285,35 @@ impl ExternalServiceManager {
             .exec(self.db.as_ref())
             .await?;
         Ok(result.rows_affected > 0)
+    }
+
+    /// Undo an added member the others could never reach by its overlay
+    /// name. Its container starts before its name is published, so it may
+    /// already have registered with the monitor (under its container name),
+    /// and a registered node that never answers can wedge the cluster: the
+    /// container goes first, so nothing registers it again, then the
+    /// registration.
+    async fn abandon_unreachable_member(
+        &self,
+        plan: &AddMemberPlan,
+        member_id: i32,
+        reason: String,
+    ) {
+        self.discard_member_container(plan).await;
+        if let Err(e) = self
+            .drop_node_from_monitor(plan.service_id, &plan.container_name)
+            .await
+        {
+            warn!(
+                service_id = plan.service_id,
+                member_id,
+                node_name = %plan.container_name,
+                error = %e,
+                "Could not drop the abandoned cluster member from the monitor; \
+                 it may stay listed there until removed"
+            );
+        }
+        self.fail_member(member_id, reason).await;
     }
 
     /// Remove the container (and its data volume) that provisioning created

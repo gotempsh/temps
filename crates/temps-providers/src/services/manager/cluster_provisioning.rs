@@ -87,7 +87,7 @@ pub(super) enum MemberAddressing {
 }
 
 /// Decide how the members of a cluster placed on `placements` address each
-/// other. `nodes` holds the rows of the worker nodes in `placements`.
+/// other, given `readiness`, the hosts' [`overlay_readiness_of`].
 ///
 /// A cluster that spans hosts uses the members' overlay names whenever every
 /// host involved reports its overlay up and its resolver running. The host
@@ -99,14 +99,31 @@ pub(super) enum MemberAddressing {
 /// single data node register.
 pub(super) fn select_member_addressing(
     placements: &[Option<i32>],
+    readiness: MemberAddressing,
+) -> MemberAddressing {
+    if spans_one_host(placements) {
+        MemberAddressing::SingleHost
+    } else {
+        readiness
+    }
+}
+
+/// Every member in `placements` is on the same host.
+fn spans_one_host(placements: &[Option<i32>]) -> bool {
+    placements.iter().collect::<BTreeSet<_>>().len() <= 1
+}
+
+/// Whether every host in `placements` can serve overlay names, however many
+/// hosts there are: `OverlayNames`, or `HostAddresses` naming what is
+/// missing. `nodes` holds the rows of the worker nodes in `placements`. Never `SingleHost`. A cluster whose members registered by
+/// overlay names needs this even when all of them are on one host now.
+pub(super) fn overlay_readiness_of(
+    placements: &[Option<i32>],
     nodes: &[nodes::Model],
     control_plane_overlay_ready: bool,
     control_plane_resolver_running: bool,
 ) -> MemberAddressing {
     let hosts: BTreeSet<Option<i32>> = placements.iter().copied().collect();
-    if hosts.len() <= 1 {
-        return MemberAddressing::SingleHost;
-    }
     let mut missing: Vec<String> = Vec::new();
     for host in &hosts {
         match host {
@@ -158,10 +175,19 @@ impl ExternalServiceManager {
         &self,
         placements: &[Option<i32>],
     ) -> Result<MemberAddressing, ExternalServiceError> {
-        let hosts: BTreeSet<Option<i32>> = placements.iter().copied().collect();
-        if hosts.len() <= 1 {
+        if spans_one_host(placements) {
             return Ok(MemberAddressing::SingleHost);
         }
+        self.overlay_readiness(placements).await
+    }
+
+    /// [`overlay_readiness_of`] for `placements`, read from the nodes, the
+    /// control plane's network row and its resolver.
+    pub(super) async fn overlay_readiness(
+        &self,
+        placements: &[Option<i32>],
+    ) -> Result<MemberAddressing, ExternalServiceError> {
+        let hosts: BTreeSet<Option<i32>> = placements.iter().copied().collect();
         let node_ids: Vec<i32> = hosts.iter().flatten().copied().collect();
         let worker_nodes = if node_ids.is_empty() {
             Vec::new()
@@ -179,7 +205,7 @@ impl ExternalServiceManager {
         } else {
             false
         };
-        Ok(select_member_addressing(
+        Ok(overlay_readiness_of(
             placements,
             &worker_nodes,
             control_plane_overlay_ready,

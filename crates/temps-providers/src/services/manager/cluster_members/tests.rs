@@ -129,6 +129,7 @@ fn a_member_is_added_the_way_the_cluster_registered() {
         member("replica", Some(4), true),
     ];
     let overlay = MemberAddressing::OverlayNames;
+    let single = MemberAddressing::SingleHost;
     let not_ready = MemberAddressing::HostAddresses {
         reason: "node 'worker-2' has no cluster DNS resolver running".to_string(),
     };
@@ -142,38 +143,51 @@ fn a_member_is_added_the_way_the_cluster_registered() {
     // Registered by overlay names: kept even once every member is back on
     // one host (its only worker member was removed).
     assert_eq!(
-        add_uses_overlay_names(&overlay, &one_host, Some(&by_overlay)),
+        add_uses_overlay_names(&single, &overlay, &one_host, Some(&by_overlay)),
         Ok(true)
     );
     // ...and refused, with the reason, when the new member's host cannot.
-    let refused = add_uses_overlay_names(&not_ready, &across_hosts, Some(&by_overlay))
+    let refused = add_uses_overlay_names(&not_ready, &not_ready, &across_hosts, Some(&by_overlay))
         .expect_err("a member that cannot resolve the overlay names");
     assert!(
         refused.contains("no cluster DNS resolver running"),
         "{refused}"
     );
+    // Back on one host, that host must still serve the overlay names.
+    let refused = add_uses_overlay_names(&single, &not_ready, &one_host, Some(&by_overlay))
+        .expect_err("a single host without its resolver");
+    assert!(
+        refused.contains("no cluster DNS resolver running"),
+        "{refused}"
+    );
+    let refused = add_uses_overlay_names(&single, &single, &one_host, Some(&by_overlay))
+        .expect_err("overlay readiness unknown");
+    assert!(refused.contains("overlay names"), "{refused}");
 
     // Registered under container names (created on one host): host
     // addressing, with its reachability check, even across hosts now.
     assert_eq!(
-        add_uses_overlay_names(&overlay, &across_hosts, Some(&by_container)),
+        add_uses_overlay_names(&overlay, &overlay, &across_hosts, Some(&by_container)),
         Ok(false)
     );
 
     // The monitor did not answer: judged from the members.
     assert_eq!(
-        add_uses_overlay_names(&overlay, &across_hosts, None),
+        add_uses_overlay_names(&overlay, &overlay, &across_hosts, None),
         Ok(true)
     );
-    assert_eq!(add_uses_overlay_names(&overlay, &one_host, None), Ok(false));
     assert_eq!(
-        add_uses_overlay_names(&not_ready, &across_hosts, None),
+        add_uses_overlay_names(&single, &overlay, &one_host, None),
+        Ok(false)
+    );
+    assert_eq!(
+        add_uses_overlay_names(&not_ready, &not_ready, &across_hosts, None),
         Ok(false)
     );
     let mut monitor_off_overlay = across_hosts.clone();
     monitor_off_overlay[0].compute_ip = None;
     assert_eq!(
-        add_uses_overlay_names(&overlay, &monitor_off_overlay, Some(&[])),
+        add_uses_overlay_names(&overlay, &overlay, &monitor_off_overlay, Some(&[])),
         Ok(false)
     );
 }
