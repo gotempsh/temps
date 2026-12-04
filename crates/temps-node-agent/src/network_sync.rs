@@ -1319,6 +1319,11 @@ async fn poll_once(
         .map_err(|e| SyncError::Http(e.to_string()))?;
 
     let status = resp.status();
+    if crate::control_plane_answer::is_foreign_not_found(status, resp.headers()) {
+        return Err(SyncError::NotTheControlPlane {
+            url: url.to_string(),
+        });
+    }
     if !status.is_success() {
         let body = resp.text().await.unwrap_or_default();
         return Err(SyncError::HttpStatus { status, body });
@@ -2869,6 +2874,14 @@ pub enum SyncError {
         body: String,
     },
 
+    /// A 404 page from something in front of the control plane (a proxy that
+    /// does not route this hostname to it), which never saw the request.
+    #[error(
+        "{url} answered 404 with a page that is not the control plane's API: a proxy in front of \
+         it does not route this hostname to Temps. Check the control plane URL this node joined with"
+    )]
+    NotTheControlPlane { url: String },
+
     #[error("failed to parse peer list response: {0}")]
     Parse(String),
 
@@ -2897,10 +2910,11 @@ impl SyncError {
     /// The control plane could not be reached, or failed, as opposed to
     /// answering: a 4xx means it rejected this node (removed from the
     /// cluster, token revoked), and a rejected node must not bring its old
-    /// mesh back from the snapshot.
+    /// mesh back from the snapshot. A 404 page from a proxy in front of it
+    /// rejected nothing.
     fn control_plane_unreachable(&self) -> bool {
         match self {
-            SyncError::Http(_) => true,
+            SyncError::Http(_) | SyncError::NotTheControlPlane { .. } => true,
             SyncError::HttpStatus { status, .. } => status.is_server_error(),
             _ => false,
         }
@@ -3811,6 +3825,44 @@ mod tests {
             !status(401).control_plane_unreachable(),
             "a revoked token stays off the mesh"
         );
+    }
+
+    /// Serve `status` with `content_type` on every path.
+    async fn answering(
+        status: axum::http::StatusCode,
+        content_type: &'static str,
+    ) -> (String, tokio::task::JoinHandle<std::io::Result<()>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = axum::Router::new().fallback(move || async move {
+            (
+                status,
+                [(axum::http::header::CONTENT_TYPE, content_type)],
+                "{}",
+            )
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        (format!("http://{address}/network/peers"), server)
+    }
+
+    /// A proxy that stopped routing the control plane's hostname answers 404
+    /// with a page: a restarting agent restores its network (and with it the
+    /// node's DNS resolver) from the snapshot instead of staying without one.
+    #[tokio::test]
+    async fn a_404_page_from_a_proxy_restores_the_snapshot_and_a_404_from_the_api_does_not() {
+        let client = reqwest::Client::new();
+        let not_found = axum::http::StatusCode::NOT_FOUND;
+
+        let (url, server) = answering(not_found, "text/html; charset=utf-8").await;
+        let error = poll_once(&client, &url, "token").await.unwrap_err();
+        assert!(error.control_plane_unreachable(), "{error}");
+        assert!(error.to_string().contains(&url), "{error}");
+        server.abort();
+
+        let (url, server) = answering(not_found, "application/problem+json").await;
+        let error = poll_once(&client, &url, "token").await.unwrap_err();
+        assert!(!error.control_plane_unreachable(), "{error}");
+        server.abort();
     }
 
     #[test]

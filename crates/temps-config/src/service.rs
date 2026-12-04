@@ -79,6 +79,8 @@ pub struct SettingsUpdateResult {
     pub trusted_proxy_cidrs: Vec<String>,
     pub previous_trusted_private_networks: Vec<String>,
     pub trusted_private_networks: Vec<String>,
+    pub previous_unrouted_hosts: crate::UnroutedHostSettings,
+    pub unrouted_hosts: crate::UnroutedHostSettings,
     /// Revision of the saved settings, when the write carried a
     /// [`SettingsRevisionCheck`].
     pub revision: Option<String>,
@@ -2092,6 +2094,8 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
             trusted_proxy_cidrs: settings.trusted_proxy_cidrs.clone(),
             previous_trusted_private_networks: locked_settings.trusted_private_networks.clone(),
             trusted_private_networks: settings.trusted_private_networks.clone(),
+            previous_unrouted_hosts: locked_settings.unrouted_hosts.clone(),
+            unrouted_hosts: settings.unrouted_hosts.clone(),
             revision: None,
         };
         // Consent belongs to the SystemAdmin-only plugin endpoint. A generic
@@ -6759,6 +6763,40 @@ mod tests {
             );
             assert!(sql.contains("new-console"), "unrelated update lost: {sql}");
         }
+    }
+
+    /// A save merged onto an older read reports what it replaced in the
+    /// locked row, not what its caller read, so the audit names the host a
+    /// concurrent save added.
+    #[tokio::test]
+    async fn unrouted_hosts_are_reported_from_the_locked_row() {
+        let mut locked = settings_row("example.test");
+        locked.data["unrouted_hosts"] =
+            serde_json::json!({ "block": true, "allowed_hosts": ["workers.example.test"] });
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Sqlite)
+                .append_query_results(vec![vec![locked]; 4])
+                .append_exec_results([sea_orm::MockExecResult {
+                    last_insert_id: 1,
+                    rows_affected: 1,
+                }])
+                .into_connection(),
+        );
+        let service = ConfigService::new(test_config(), db);
+        let saved = service
+            .update_settings_with_proxy_intent(
+                AppSettings::default(),
+                GeoLicenseKeyIntent::Unchanged,
+                TrustedPrivateNetworksIntent::Unchanged,
+                TrustedProxyRangesIntent::Unchanged,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            saved.previous_unrouted_hosts.allowed_hosts,
+            ["workers.example.test"]
+        );
+        assert_eq!(saved.unrouted_hosts, crate::UnroutedHostSettings::default());
     }
 
     #[tokio::test]

@@ -111,7 +111,17 @@ struct Source {
     /// As written in the Compose file.
     written: String,
     uses: Vec<SourceUse>,
+    /// The path it names in the repository, wherever the Compose file is.
+    directory: String,
     /// Its canonical path in the checkout, when the checkout has it.
+    in_checkout: Option<PathBuf>,
+}
+
+/// Where a source points in the checkout.
+struct Located {
+    /// Its path as written, normalized. Storage is named after it.
+    key: String,
+    directory: String,
     in_checkout: Option<PathBuf>,
 }
 
@@ -265,9 +275,13 @@ impl ComposeExecutor {
             }
         }
 
+        let names = storage_names(&sources, &volumes)?;
         let mut placed: Vec<(&str, &Source, String, Disposition)> = Vec::new();
         for (key, source) in &sources {
-            let name = Self::stable_bind_name(key);
+            let name = names
+                .get(key.as_str())
+                .cloned()
+                .unwrap_or_else(|| Self::stable_bind_name(key));
             // What exists stays mounted: an application may have written it.
             let storage = !source.is_file_reference()
                 && (volumes.exists(&name)? || !source.read_only() || source.in_checkout.is_none());
@@ -347,6 +361,7 @@ impl ComposeExecutor {
 
         self.create_private_generation_dir(&request.project_name, &generation_dir)
             .await?;
+        self.remember_directories(&volumes, &placed).await?;
         let storage = binds.clone();
         let generation = generation_dir.clone();
         let capture_root = canonical_root.clone();
@@ -513,11 +528,6 @@ impl ComposeExecutor {
             &volumes,
             &StackState::StoppedToLookAgain,
         )?;
-        let in_use = if plan.seeds.is_empty() {
-            Vec::new()
-        } else {
-            self.volumes_in_use(project_name, &plan.seeds).await
-        };
         let staged_root = generation_dir.join(SEEDS_DIR);
         if plan.seeds.is_empty() {
             remove_tree_if_present(&staged_root).await?;
@@ -545,16 +555,17 @@ impl ComposeExecutor {
             .await?;
         let warnings = blocking(&generation_dir, {
             let staged_root = staged_root.clone();
+            let uses = self.volume_uses(project_name);
             move || {
                 let _lock = volumes.lock()?;
                 let mut warnings = warnings;
-                for (seed, in_use) in plan.seeds.iter().zip(in_use) {
+                for seed in &plan.seeds {
                     let staged = seed.staged.then(|| staged_root.join(&seed.storage));
                     warnings.extend(volumes.apply(
                         &seed.storage,
                         &seed.written,
                         staged.as_deref(),
-                        in_use.as_deref(),
+                        &|| uses.of(&seed.storage),
                     )?);
                 }
                 Ok(warnings)
@@ -566,33 +577,67 @@ impl ComposeExecutor {
         Ok(warnings)
     }
 
-    /// Why each volume cannot be replaced now, when it cannot: a container that
-    /// is not stopped has it, or that cannot be told.
-    async fn volumes_in_use(&self, project_name: &str, seeds: &[Seed]) -> Vec<Option<String>> {
+    fn volume_uses(&self, project_name: &str) -> VolumeUses {
+        VolumeUses {
+            executor: self.clone(),
+            project_name: project_name.to_string(),
+            runtime: tokio::runtime::Handle::current(),
+        }
+    }
+
+    /// Why a volume cannot be replaced now, when it cannot: a container that is
+    /// not stopped has it, or that cannot be told.
+    async fn volume_in_use(&self, project_name: &str, storage: &str) -> Option<String> {
         let mounted = match self.paths_in_use().await {
             Ok(mounted) => mounted,
             // Then nothing runs either.
-            Err(ComposeError::DockerUnavailable(_)) => Vec::new(),
+            Err(ComposeError::DockerUnavailable(_)) => return None,
             Err(error) => {
-                let reason = format!("Temps cannot tell whether a container uses it ({error})");
-                return vec![Some(reason); seeds.len()];
+                return Some(format!(
+                    "Temps cannot tell whether a container uses it ({error})"
+                ))
             }
         };
-        seeds
+        // However the daemon reports the directories above it.
+        let volume = Path::new(project_name).join("binds").join(storage);
+        let parts: Vec<_> = volume.components().collect();
+        mounted
             .iter()
-            .map(|seed| {
-                // However the daemon reports the directories above it.
-                let volume = Path::new(project_name).join("binds").join(&seed.storage);
-                let parts: Vec<_> = volume.components().collect();
-                mounted
-                    .iter()
-                    .any(|path| {
-                        let path: Vec<_> = path.components().collect();
-                        path.windows(parts.len()).any(|window| window == parts)
-                    })
-                    .then(|| "a running container uses it".to_string())
+            .any(|path| {
+                let path: Vec<_> = path.components().collect();
+                path.windows(parts.len()).any(|window| window == parts)
             })
-            .collect()
+            .then(|| "a running container uses it".to_string())
+    }
+
+    /// Remember which volume each directory of the repository uses, so that it
+    /// is found again however a later Compose file leads there.
+    async fn remember_directories(
+        &self,
+        volumes: &Volumes,
+        placed: &[(&str, &Source, String, Disposition)],
+    ) -> Result<(), ComposeError> {
+        let used: BTreeMap<String, String> = placed
+            .iter()
+            .filter(|(_, _, _, disposition)| *disposition == Disposition::Storage)
+            .map(|(_, source, name, _)| (source.directory.clone(), name.clone()))
+            .collect();
+        if used.is_empty() {
+            return Ok(());
+        }
+        let volumes = volumes.clone();
+        let records = volumes.path("");
+        blocking(&records, move || {
+            let _lock = volumes.lock()?;
+            let before = volumes.directories()?;
+            let mut directories = before.clone();
+            directories.extend(used);
+            if directories == before {
+                return Ok(());
+            }
+            volumes.write_directories(&directories)
+        })
+        .await
     }
 
     /// Show `warnings` in the deployment's log and the server's.
@@ -642,11 +687,13 @@ impl ComposeExecutor {
     ) -> Result<(), NotUndone> {
         let volumes = self.volumes(project_name);
         let changed = changed.to_vec();
+        let uses = self.volume_uses(project_name);
         let failed = blocking(&self.data_dir.clone(), move || {
             let _lock = volumes.lock()?;
             let mut failed: Option<NotUndone> = None;
             for volume in changed.iter().rev() {
-                let Err(error) = volumes.undo(&volume.storage, volume.was_new) else {
+                let in_use = || uses.of(&volume.storage);
+                let Err(error) = volumes.undo(&volume.storage, volume.was_new, &in_use) else {
                     continue;
                 };
                 // Whatever else can be put back still is.
@@ -711,8 +758,11 @@ impl ComposeExecutor {
                 Reference::File { name, .. } => name.as_str(),
                 Reference::Device { volume } => volume.as_str(),
             };
-            let Some((key, in_checkout)) =
-                self.locate_in_checkout(canonical_root, compose_base, written, service, field)?
+            let Some(Located {
+                key,
+                directory,
+                in_checkout,
+            }) = self.locate_in_checkout(canonical_root, compose_base, written, service, field)?
             else {
                 return Ok::<(), ComposeError>(());
             };
@@ -727,6 +777,7 @@ impl ComposeExecutor {
                 .or_insert_with(|| Source {
                     written: written.to_string(),
                     uses: Vec::new(),
+                    directory,
                     in_checkout,
                 })
                 .uses
@@ -800,8 +851,7 @@ impl ComposeExecutor {
         Ok(sources)
     }
 
-    /// Where `source` points in the checkout: its storage key and, when it
-    /// exists, its canonical path. `None` for a path outside the checkout,
+    /// Where `source` points in the checkout. `None` for a path outside it,
     /// which only an administrator can allow and which Temps leaves alone.
     fn locate_in_checkout(
         &self,
@@ -810,11 +860,22 @@ impl ComposeExecutor {
         source: &str,
         service: &str,
         field: &str,
-    ) -> Result<Option<(String, Option<PathBuf>)>, ComposeError> {
+    ) -> Result<Option<Located>, ComposeError> {
         if source.starts_with('/') || source.starts_with('~') || source.is_empty() {
             return Ok(None);
         }
         let key = Self::lexically_normalize(source);
+        let joined = Self::lexically_normalize(&compose_base.join(&key).to_string_lossy());
+        // By name, so that it stays the same whether the checkout has it or not.
+        let directory = match Path::new(&joined).strip_prefix(canonical_root) {
+            Ok(path) => Self::lexically_normalize(&path.to_string_lossy()),
+            Err(_) => key.clone(),
+        };
+        let located = |in_checkout| Located {
+            key: key.clone(),
+            directory: directory.clone(),
+            in_checkout,
+        };
         if Self::filesystem_check(field, source).is_none_or(|check| self.enforced(check)) {
             // Refuses symbolic links that leave the checkout, and `..`.
             let path = Self::validate_confined_bind_path(
@@ -825,21 +886,17 @@ impl ComposeExecutor {
                 field,
             )?;
             let in_checkout = path.symlink_metadata().is_ok().then_some(path);
-            return Ok(Some((key, in_checkout)));
+            return Ok(Some(located(in_checkout)));
         }
         // The check is off for this project. A path that still resolves inside
         // the checkout would disappear with it; anything else is a host path
         // the administrator allowed.
         match std::fs::canonicalize(compose_base.join(&key)) {
-            Ok(path) if path.starts_with(canonical_root) => Ok(Some((key, Some(path)))),
+            Ok(path) if path.starts_with(canonical_root) => Ok(Some(located(Some(path)))),
             Ok(_) => Ok(None),
-            Err(_) => {
-                let joined = compose_base.join(&key);
-                let lexical = Self::lexically_normalize(&joined.to_string_lossy());
-                Ok(Path::new(&lexical)
-                    .starts_with(canonical_root)
-                    .then_some((key, None)))
-            }
+            Err(_) => Ok(Path::new(&joined)
+                .starts_with(canonical_root)
+                .then(|| located(None))),
         }
     }
 
@@ -879,6 +936,48 @@ impl ComposeExecutor {
             }
         }
     }
+}
+
+/// Whether containers use volumes, for blocking work.
+struct VolumeUses {
+    executor: ComposeExecutor,
+    project_name: String,
+    runtime: tokio::runtime::Handle,
+}
+
+impl VolumeUses {
+    fn of(&self, storage: &str) -> Option<String> {
+        self.runtime
+            .block_on(self.executor.volume_in_use(&self.project_name, storage))
+    }
+}
+
+/// The storage of every source, by key: the one named after the path as it is
+/// written, or, when that does not exist, the one its directory of the
+/// repository has used before, unless another source has that.
+fn storage_names<'a>(
+    sources: &'a BTreeMap<String, Source>,
+    volumes: &Volumes,
+) -> Result<BTreeMap<&'a str, String>, ComposeError> {
+    let directories = volumes.directories()?;
+    let mut names: BTreeMap<&str, String> = sources
+        .keys()
+        .map(|key| (key.as_str(), ComposeExecutor::stable_bind_name(key)))
+        .collect();
+    for (key, source) in sources {
+        let Some(used) = directories.get(&source.directory) else {
+            continue;
+        };
+        if source.is_file_reference()
+            || volumes.exists(&ComposeExecutor::stable_bind_name(key))?
+            || !volumes.exists(used)?
+            || names.values().any(|taken| taken == used)
+        {
+            continue;
+        }
+        names.insert(key.as_str(), used.clone());
+    }
+    Ok(names)
 }
 
 /// One entry of a service's `volumes` that names a path.

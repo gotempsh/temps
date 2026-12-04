@@ -18,7 +18,12 @@
 //! | 3 | `<name>` renamed to `.temps-swap/<name>.old` | `.old` is renamed back |
 //! | 4 | `.new-*` renamed to `<name>` | the rest is completed |
 //! | 5 | record says what is there | nothing is left to do |
-//! | 6 | in the next deployment, `.old` read again and renamed to `<name>.trash-*` | it is removed |
+//! | 6 | in the next deployment, `.old` read again, renamed to `<name>.trash-*`, read once more | it is removed |
+//!
+//! Whether a container uses the volume is asked right before step 3 and again
+//! after step 4: one that was started in between is found by the second look,
+//! which puts the old content back. So a container never goes on with content
+//! that is aside.
 //!
 //! The old content waits for the next deployment so that nothing that had it
 //! open, or was started while it was moved, loses a write: content that is not
@@ -29,6 +34,7 @@
 //! name that marks it (`.trash-*`). [`Volumes::recover`] does what the last
 //! column says, before anything else looks at the storage.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -40,7 +46,7 @@ use tracing::warn;
 use super::super::ComposeError;
 use super::capture::{copy_checkout_content, CaptureBudget};
 use super::fingerprint::{self, Fingerprint, Limit, Sync};
-use super::previous::quoted;
+use super::previous::{quoted, INSTRUCTIONS_FILE};
 use super::storage_error;
 
 /// Holds what is being swapped. Next to the volumes, so that a rename stays on
@@ -98,6 +104,10 @@ pub(super) struct Volumes {
 /// How a volume that is not replaced is described.
 struct Untouched(String);
 
+/// Why a volume cannot be touched now, if it cannot. Asked whenever it matters,
+/// because containers can be started at any time.
+pub(super) type InUse<'a> = &'a dyn Fn() -> Option<String>;
+
 impl Volumes {
     pub fn new(binds: PathBuf, records: PathBuf) -> Self {
         Self { binds, records }
@@ -105,6 +115,14 @@ impl Volumes {
 
     pub fn path(&self, name: &str) -> PathBuf {
         self.binds.join(name)
+    }
+
+    /// Where the commands that copy volumes are written when they are many.
+    pub fn instructions(&self) -> PathBuf {
+        self.binds
+            .parent()
+            .unwrap_or(&self.binds)
+            .join(INSTRUCTIONS_FILE)
     }
 
     /// Whether the volume exists, whatever it is.
@@ -213,14 +231,13 @@ impl Volumes {
     }
 
     /// Put `staged` into a volume, or, without it, only make sure the volume
-    /// exists. `in_use` says why the volume cannot be touched now. Returns
-    /// what to tell the operator.
+    /// exists. Returns what to tell the operator.
     pub fn apply(
         &self,
         name: &str,
         written: &str,
         staged: Option<&Path>,
-        in_use: Option<&str>,
+        in_use: InUse<'_>,
     ) -> Result<Option<String>, ComposeError> {
         let path = self.path(name);
         match (staged, self.exists(name)?) {
@@ -263,7 +280,7 @@ impl Volumes {
         name: &str,
         written: &str,
         staged: &Path,
-        in_use: Option<&str>,
+        in_use: InUse<'_>,
     ) -> Result<Option<String>, ComposeError> {
         let untouched = |reason: &str| {
             Ok(Some(format!(
@@ -301,10 +318,10 @@ impl Volumes {
                  application"
             ));
         }
-        if let Some(reason) = in_use {
-            return untouched(reason);
+        if let Some(reason) = in_use() {
+            return untouched(&reason);
         }
-        match self.swap_in(name, staged, &record.placed)? {
+        match self.swap_in(name, staged, &record.placed, in_use)? {
             Ok(()) => Ok(None),
             Err(Untouched(reason)) => untouched(&reason),
         }
@@ -318,6 +335,7 @@ impl Volumes {
         name: &str,
         staged: &Path,
         current: &Fingerprint,
+        in_use: InUse<'_>,
     ) -> Result<Result<(), Untouched>, ComposeError> {
         let (path, old) = (self.path(name), self.swap(name, "old"));
         let prepared = self.stage(name, staged).and_then(|new| {
@@ -346,6 +364,10 @@ impl Volumes {
             return undone(error.to_string());
         }
         crash_point(&self.binds, Step::Recorded)?;
+        // Staging it may have taken a while.
+        if let Some(reason) = in_use() {
+            return undone(reason);
+        }
         if let Err(error) = rename(&path, &old) {
             return undone(error.to_string());
         }
@@ -360,6 +382,18 @@ impl Volumes {
             return undone(error.to_string());
         }
         crash_point(&self.binds, Step::MovedIn)?;
+        if let Some(reason) = in_use() {
+            // It may have either content mounted, so neither is removed, and
+            // what the application had is where it is looked for.
+            let kept = self.swap(name, &format!("kept-{}", uuid::Uuid::new_v4().simple()));
+            rename(&path, &kept)?;
+            rename(&old, &path)?;
+            return undone(format!(
+                "{reason}, and was started while the volume was replaced. Should it write to the \
+                 repository's version, that is in {}",
+                kept.display()
+            ));
+        }
         let completed = Record {
             replaced: Some(current.clone()),
             ..Record::of(next)
@@ -376,8 +410,8 @@ impl Volumes {
 
     /// Take back what [`Self::apply`] did to a volume that nothing has used
     /// since. `was_new` says that it did not exist before. Nothing is removed
-    /// but what is exactly as Temps put it there.
-    pub fn undo(&self, name: &str, was_new: bool) -> Result<(), ComposeError> {
+    /// but what is exactly as Temps put it there and no container uses.
+    pub fn undo(&self, name: &str, was_new: bool, in_use: InUse<'_>) -> Result<(), ComposeError> {
         let (path, old) = (self.path(name), self.swap(name, "old"));
         if exists(&old).map_err(|error| storage_error(&old, error))? {
             let (current, next) = match self.read_record(name) {
@@ -405,7 +439,7 @@ impl Volumes {
                         },
                     )?;
                 }
-                self.put_away(name, next.as_ref())?;
+                self.put_away(name, next.as_ref(), in_use)?;
             }
             rename(&old, &path)?;
             if let Some(current) = current {
@@ -421,7 +455,8 @@ impl Volumes {
         // An empty directory needs nothing more.
         if self.exists(name)? && fs::remove_dir(&path).is_err() {
             let placed = self.read_record(name).ok().flatten();
-            self.put_away(name, placed.as_ref().map(|record| &record.placed))?;
+            let placed = placed.as_ref().map(|record| &record.placed);
+            self.put_away(name, placed, in_use)?;
         }
         let record = self.record_path(name);
         match fs::remove_file(&record) {
@@ -434,20 +469,49 @@ impl Volumes {
 
     /// Move what is in a volume's place out of the way: for good, or, when it
     /// is exactly `placed`, to be removed.
-    fn put_away(&self, name: &str, placed: Option<&Fingerprint>) -> Result<(), ComposeError> {
+    fn put_away(
+        &self,
+        name: &str,
+        placed: Option<&Fingerprint>,
+        in_use: InUse<'_>,
+    ) -> Result<(), ComposeError> {
         let path = self.path(name);
-        let state = match placed {
-            Some(placed) if same(&path, placed) => "trash",
-            _ => "kept",
+        let kept = match placed {
+            Some(placed) if same(&path, placed) && in_use().is_none() => {
+                self.trash(name, &path, placed)?
+            }
+            _ => Some(self.keep(name, &path)?),
         };
-        let away = self.swap(name, &format!("{state}-{}", uuid::Uuid::new_v4().simple()));
-        rename(&path, &away)?;
-        if state == "trash" {
-            discard(&away);
-        } else {
-            warn!(volume = %name, path = %away.display(), "Kept what was in the place of a volume");
+        if let Some(kept) = kept {
+            warn!(volume = %name, path = %kept.display(), "Kept what was in the place of a volume");
         }
         Ok(())
+    }
+
+    /// Remove what is at `path`, which was read and is `placed`. It is given
+    /// the name that marks it first, so that nothing finds it by the old one,
+    /// and read again: what changed in between is kept, at the path returned.
+    fn trash(
+        &self,
+        name: &str,
+        path: &Path,
+        placed: &Fingerprint,
+    ) -> Result<Option<PathBuf>, ComposeError> {
+        let trash = self.swap(name, &format!("trash-{}", uuid::Uuid::new_v4().simple()));
+        rename(path, &trash)?;
+        crash_point(&self.binds, Step::Discarding)?;
+        if !same(&trash, placed) {
+            return self.keep(name, &trash).map(Some);
+        }
+        discard(&trash);
+        Ok(None)
+    }
+
+    /// Keep what is at `path` for good, under a name nothing else uses.
+    fn keep(&self, name: &str, path: &Path) -> Result<PathBuf, ComposeError> {
+        let kept = self.swap(name, &format!("kept-{}", uuid::Uuid::new_v4().simple()));
+        rename(path, &kept)?;
+        Ok(kept)
     }
 
     /// How to put a volume back by hand, when it is still aside.
@@ -468,22 +532,46 @@ impl Volumes {
         if !same(&old, placed) {
             return self.keep_old(name).map(Some);
         }
-        let trash = self.swap(name, &format!("trash-{}", uuid::Uuid::new_v4().simple()));
-        rename(&old, &trash)?;
-        crash_point(&self.binds, Step::Discarding)?;
-        discard(&trash);
-        Ok(None)
+        let kept = self.trash(name, &old, placed)?;
+        Ok(kept.map(|kept| Self::describe_kept(name, &kept)))
     }
 
-    /// Keep what was moved aside for good, under a name nothing else uses.
+    /// Keep what was moved aside.
     fn keep_old(&self, name: &str) -> Result<String, ComposeError> {
-        let kept = self.swap(name, &format!("kept-{}", uuid::Uuid::new_v4().simple()));
-        rename(&self.swap(name, "old"), &kept)?;
-        Ok(format!(
+        let kept = self.keep(name, &self.swap(name, "old"))?;
+        Ok(Self::describe_kept(name, &kept))
+    }
+
+    fn describe_kept(name: &str, kept: &Path) -> String {
+        format!(
             "the files volume '{name}' held before it was replaced are no longer what Temps put \
              there, and were kept in {}",
             kept.display()
-        ))
+        )
+    }
+
+    /// Which volume each directory of the repository uses.
+    pub fn directories(&self) -> Result<BTreeMap<String, String>, ComposeError> {
+        let path = self.directories_path();
+        match fs::read(&path) {
+            Ok(bytes) => {
+                serde_json::from_slice(&bytes).map_err(|error| storage_error(&path, error))
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+            Err(error) => Err(storage_error(&path, error)),
+        }
+    }
+
+    pub fn write_directories(
+        &self,
+        directories: &BTreeMap<String, String>,
+    ) -> Result<(), ComposeError> {
+        self.write_json(&self.directories_path(), directories)
+    }
+
+    /// No volume's record has this name: theirs end in a hash.
+    fn directories_path(&self) -> PathBuf {
+        self.records.join("directories.json")
     }
 
     /// Bring complete new content next to the volumes.
@@ -530,18 +618,21 @@ impl Volumes {
     }
 
     fn write_record(&self, name: &str, record: &Record) -> Result<(), ComposeError> {
+        self.write_json(&self.record_path(name), record)
+    }
+
+    fn write_json(&self, path: &Path, value: &impl Serialize) -> Result<(), ComposeError> {
         use std::io::Write;
-        let path = self.record_path(name);
-        let temporary = self.records.join(format!("{name}.json.new"));
+        let temporary = path.with_extension("json.new");
         let write = || -> io::Result<()> {
             fs::create_dir_all(&self.records)?;
             let mut file = fs::File::create(&temporary)?;
-            file.write_all(&serde_json::to_vec(record)?)?;
+            file.write_all(&serde_json::to_vec(value)?)?;
             file.sync_all()?;
-            fs::rename(&temporary, &path)?;
+            fs::rename(&temporary, path)?;
             fs::File::open(&self.records)?.sync_all()
         };
-        write().map_err(|error| storage_error(&path, error))
+        write().map_err(|error| storage_error(path, error))
     }
 }
 

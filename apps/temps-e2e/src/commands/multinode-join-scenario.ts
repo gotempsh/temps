@@ -93,8 +93,8 @@
  *      here because the worker hosts no deployment containers any more, so
  *      only sandboxes can block its removal.
  *  14. dedicated nodes (see multinode-dedicated-phases.ts): relabel the
- *      drained worker `temps.sh/role=dedicated` through its agent.json and
- *      restart it, then prove an unpinned 2-replica deployment stays on the
+ *      drained worker `temps.sh/role=dedicated` through its agent.json,
+ *      restart it and approve the label it asks for, then prove an unpinned 2-replica deployment stays on the
  *      control plane, a selector-only deployment fails naming the dedicated
  *      node, a pinned one lands on the worker, and automatic sandbox
  *      placement refuses it; re-drain for removal.
