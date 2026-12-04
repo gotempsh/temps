@@ -551,7 +551,8 @@ impl TempsPlugin for DeployerPlugin {
             let mut docker_runtime =
                 join_overlay_when_local(docker_runtime, local_workloads_enabled)
                     .with_extra_networks(server_config.docker_extra_networks.clone())
-                    .with_docker_socket_grant(docker_socket_grant.clone());
+                    .with_docker_socket_grant(docker_socket_grant.clone())
+                    .with_scratch_dir(config_service.data_dir().join(crate::SCRATCH_DIR_NAME));
             if let Some(limits) = build_limits {
                 docker_runtime = docker_runtime.with_build_limits(
                     limits.max_concurrent,

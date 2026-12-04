@@ -5,6 +5,7 @@
 
 use super::{required_string, FromJobRecord, JobRecord, WorkflowExecutionError};
 use crate::jobs::PrepareSourceBundleJob;
+use crate::scratch::DeploymentScratchRoot;
 use async_trait::async_trait;
 
 #[async_trait]
@@ -39,9 +40,12 @@ impl FromJobRecord for PrepareSourceBundleJob {
             ));
         }
         let absolute_path = service.config_service.data_dir().join(archive_path);
-        Ok(
-            PrepareSourceBundleJob::new(db_job.job_id.clone(), absolute_path, project.slug.clone())
-                .with_log_service(service.log_service.clone(), db_job.log_id.clone()),
+        Ok(PrepareSourceBundleJob::new(
+            db_job.job_id.clone(),
+            absolute_path,
+            project.slug.clone(),
+            DeploymentScratchRoot::new(&service.config_service.data_dir()),
         )
+        .with_log_service(service.log_service.clone(), db_job.log_id.clone()))
     }
 }

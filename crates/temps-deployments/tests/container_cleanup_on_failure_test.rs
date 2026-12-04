@@ -256,6 +256,9 @@ async fn test_container_cleanup_on_deployment_failure() {
         .repo_name("failing-healthcheck".to_string())
         .git_provider_connection_id(1)
         .branch_ref("main".to_string())
+        .scratch_root(temps_deployments::scratch::DeploymentScratchRoot::new(
+            &std::env::temp_dir(),
+        ))
         .build(git_manager.clone())
         .expect("Should create download job");
 
