@@ -426,6 +426,8 @@ EOF
 
 Go on only if it prints `NOT IN USE` and nothing else. With `CANNOT READ`, or if it prints nothing, it is not known whether the directory is in use: leave it. A bind mount can be on the same filesystem, where `--one-file-system` below does not stop at it.
 
+The check does not flag a mount of a directory that this one is in: `/tmp` or `/tmp/temps-deployments` mounted at another path as well, by a bind mount or in another mount namespace. Such a mount only makes the directory reachable under another path. A process that has something in it open, mapped or as its working directory through that path is still found, because the path it shows ends in the directory's name. What may begin to use it that way later is what stopping everything above rules out. Temps' own sweep uses the same rule, and also removes nothing while `/tmp` is a filesystem of its own that is mounted at another path too.
+
 Look inside. If that took a while, or anything was started meanwhile, check again. Then delete that one directory, not all of `/tmp`:
 
 ```bash
