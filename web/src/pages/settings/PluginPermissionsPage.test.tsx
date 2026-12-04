@@ -4,7 +4,13 @@
 import { afterEach, expect, spyOn, test } from 'bun:test'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { cleanup, fireEvent, render, waitFor } from '@testing-library/react'
-import { MemoryRouter, Route, Routes, useLocation } from 'react-router'
+import {
+  MemoryRouter,
+  Route,
+  Routes,
+  useLocation,
+  useNavigate,
+} from 'react-router'
 import { toast } from 'sonner'
 import type {
   PluginGrantsResponse,
@@ -63,7 +69,22 @@ const grants = (
 })
 
 function Where() {
-  return <output data-testid="where">{useLocation().pathname}</output>
+  const navigate = useNavigate()
+  return (
+    <>
+      <output data-testid="where">{useLocation().pathname}</output>
+      {/* Elsewhere in the app, links to two plugins' updates. */}
+      {['reports', 'billing'].map((name) => (
+        <button
+          key={name}
+          type="button"
+          onClick={() => navigate(`/settings/plugins/${name}/update`)}
+        >
+          {`Open ${name}`}
+        </button>
+      ))}
+    </>
+  )
 }
 
 function mount(path: string, role = 'admin') {
@@ -200,9 +221,7 @@ test('a save refused because the grants changed says so, and loads them again', 
   // Said next to the save button, and stays there.
   const alert = await view.findByRole('alert')
   expect(alert.textContent).toContain('were changed since they were read')
-  fireEvent.click(
-    view.getByRole('button', { name: 'Load the current permissions' })
-  )
+  fireEvent.click(view.getByRole('button', { name: 'Reload permissions' }))
   await waitFor(() => expect(reads).toBe(2))
   await waitFor(() => expect(view.queryByRole('alert')).toBeNull())
   const saveButton = view.getByRole('button', {
@@ -358,4 +377,82 @@ test('an approval that ends after the reader left takes them nowhere', async () 
   )
   await new Promise((resolve) => setTimeout(resolve, 50))
   expect(view.getByTestId('where').textContent).toBe('/settings/plugins')
+})
+
+test("an approval that ends on another plugin's update page leaves the reader there", async () => {
+  spyOn(toast, 'success').mockImplementation(() => 'id')
+  const difference = {
+    version_from: '1.0.0',
+    version_to: '1.1.0',
+    added_permissions: [],
+    removed_permissions: [],
+    added_api_permissions: [],
+    removed_api_permissions: [],
+    added_capabilities: [],
+    added_public_paths: [],
+    added_events: [],
+    // Would end on the approved plugin's permissions page.
+    asks_for_more: true,
+  }
+  const waiting = (name: string, deployment: number) =>
+    ({
+      name,
+      state: 'update_waiting',
+      pinned_deployment_id: deployment - 1,
+      pending_update: {
+        deployment_id: deployment,
+        review: `review-${deployment}`,
+        since: '2026-11-28T10:00:00Z',
+        difference,
+      },
+    }) as unknown as ServicePluginResponse
+  let answer: (response: Response) => void = () => {}
+  let approvals = 0
+  mockApi({
+    'GET /x/plugins/services': () =>
+      jsonResponse({
+        configured: true,
+        plugins: [waiting('reports', 42), waiting('billing', 52)],
+        total: 2,
+        page: 1,
+        page_size: 100,
+        retired: [],
+      }),
+    'POST /x/plugins/reports/update/approve': () => {
+      approvals += 1
+      return new Promise<Response>((resolve) => {
+        answer = resolve
+      })
+    },
+  })
+  // The other plugin's update was read before, so it shows at once when
+  // the reader goes back to it.
+  const reader = mount('/settings/plugins/billing/update')
+  await reader.findByRole('button', { name: 'Approve update' })
+  fireEvent.click(reader.getByRole('button', { name: 'Open reports' }))
+  await waitFor(() =>
+    expect(reader.getByTestId('where').textContent).toBe(
+      '/settings/plugins/reports/update'
+    )
+  )
+  fireEvent.click(await reader.findByRole('button', { name: 'Approve update' }))
+  await waitFor(() => expect(approvals).toBe(1))
+  fireEvent.click(reader.getByRole('button', { name: 'Open billing' }))
+  await waitFor(() =>
+    expect(reader.getByTestId('where').textContent).toBe(
+      '/settings/plugins/billing/update'
+    )
+  )
+  answer(
+    jsonResponse({
+      name: 'reports',
+      version: '1.1.0',
+      deployment_id: 42,
+      difference,
+    })
+  )
+  await new Promise((resolve) => setTimeout(resolve, 50))
+  expect(reader.getByTestId('where').textContent).toBe(
+    '/settings/plugins/billing/update'
+  )
 })

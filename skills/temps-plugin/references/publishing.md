@@ -182,13 +182,14 @@ bunx --bun @temps-sdk/cli plugin grants get route-checker
 ```
 
 `plugin grants set --grant` replaces the list of host permissions: it revokes every one it
-does not repeat, `api_read` included, and keeps only the named platform permissions granted
-with `--api`. `--api` replaces those named platform permissions, each for every service or
-for some (`--api vulnerability_scans:read=7`). `--limit` replaces the services a host
-permission such as `api_read` or `deployments_read` reaches (`--limit api_read=7`); it does
-not change a named platform permission. Given alone, `--api` and `--limit` keep the rest,
-and are refused if someone changed the grants in between. Show the administrator what `get`
-prints and the complete list you propose.
+does not repeat, `api_read` included. It does not change the named platform permissions:
+without `--api` they stay granted as they are. `--api` replaces them, each for every service
+or for some (`--api vulnerability_scans:read=7`), and `--api none` revokes them all.
+`--limit` replaces the services a host permission such as `api_read` or `deployments_read`
+reaches (`--limit api_read=7`); it does not change a named platform permission. Given
+alone, `--api` and `--limit` keep the rest. A change that grants a named platform
+permission or a limit is refused if someone changed the grants since the CLI read them.
+Show the administrator what `get` prints and the complete list you propose.
 
 **The person runs:**
 

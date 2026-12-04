@@ -136,6 +136,10 @@ impl ExternalPluginsService {
             .await
     }
 
+    /// An administrator's change of a plugin's grants. One that grants
+    /// platform permissions or limits them to projects must say which
+    /// revision it was decided on; see
+    /// [`crate::grants::PluginGrantConfig::sets_platform_reads`].
     pub async fn update_plugin_grants_for_actor(
         &self,
         name: &str,
@@ -143,6 +147,11 @@ impl ExternalPluginsService {
         config: crate::grants::PluginGrantConfig,
         expected_revision: Option<&str>,
     ) -> Result<crate::grants::PluginGrants, crate::grants::GrantError> {
+        if expected_revision.is_none() && config.sets_platform_reads() {
+            return Err(crate::grants::GrantError::RevisionRequired {
+                plugin_name: name.to_string(),
+            });
+        }
         crate::grants::PluginGrantService::new(self.db.clone())
             .update_for_actor(name, actor_id, config, expected_revision)
             .await

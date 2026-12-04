@@ -464,10 +464,15 @@ impl PluginEventListener {
     ) -> bool {
         // Read again just before starting it: the grant may have changed
         // since the event was matched, and a service is not started for an
-        // event it would not be given.
+        // event it would not be given. Another event of the same burst may
+        // have started it already: it is then delivered to like any running
+        // plugin, whose grant is read again below. Stopped is read first,
+        // because attaching a plugin lists it as running before it stops
+        // listing it as stopped.
         if !manager
             .stopped_service_takes_event(&plugin, event.project_id)
             .await
+            && !manager.is_running(&plugin).await
         {
             debug!(
                 plugin = %plugin,

@@ -61,6 +61,11 @@ fn grant_problem(error: crate::grants::GrantError) -> Problem {
                 .with_title("Plugin Grants Changed")
                 .with_detail(error.to_string())
         }
+        crate::grants::GrantError::RevisionRequired { .. } => {
+            temps_core::problemdetails::new(StatusCode::BAD_REQUEST)
+                .with_title("Plugin Grants Revision Required")
+                .with_detail(error.to_string())
+        }
         crate::grants::GrantError::Database { .. } => {
             tracing::error!(error = %error, "Plugin grant database operation failed");
             temps_core::problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
@@ -110,7 +115,10 @@ pub struct PluginGrantsUpdate {
     pub config: crate::grants::PluginGrantConfig,
     /// The `revision` the change was decided on. When given, the change is
     /// refused with 409 if the grants were changed since, instead of undoing
-    /// that change. Absent: the change replaces whatever is granted.
+    /// that change. Required, or the change is refused with 400, when it
+    /// grants platform permissions or limits them to projects (a non-empty
+    /// `api_permissions` or `permission_projects`); otherwise, when absent,
+    /// the change replaces whatever is granted.
     #[serde(default)]
     pub revision: Option<String>,
 }
@@ -295,7 +303,7 @@ async fn get_plugin_grants(
     request_body = PluginGrantsUpdate,
     responses(
         (status = 200, description = "The permissions now in effect", body = PluginGrantsResponse),
-        (status = 400, description = "A permission the plugin did not ask for, or a scope that is not valid", body = temps_core::ProblemDetails),
+        (status = 400, description = "A permission the plugin did not ask for, a scope that is not valid, or a change granting platform permissions without the revision it was decided on", body = temps_core::ProblemDetails),
         (status = 401, description = "Unauthorized", body = temps_core::ProblemDetails),
         (status = 403, description = "Insufficient permissions", body = temps_core::ProblemDetails),
         (status = 404, description = "The plugin is not running or was never added", body = temps_core::ProblemDetails),
@@ -352,13 +360,18 @@ async fn put_plugin_grants(
         .map_err(grant_problem)?;
     let actor_id = old.actor.id.clone();
     // Refused before it is audited as a change that would happen.
-    if revision
-        .as_deref()
-        .is_some_and(|revision| revision != old.revision)
-    {
-        return Err(grant_problem(crate::grants::GrantError::Stale {
-            plugin_name: name.clone(),
-        }));
+    match revision.as_deref() {
+        Some(revision) if revision != old.revision => {
+            return Err(grant_problem(crate::grants::GrantError::Stale {
+                plugin_name: name.clone(),
+            }));
+        }
+        None if config.sets_platform_reads() => {
+            return Err(grant_problem(crate::grants::GrantError::RevisionRequired {
+                plugin_name: name.clone(),
+            }));
+        }
+        _ => {}
     }
     record_required_audit(
         &state,
@@ -1764,6 +1777,54 @@ mod tests {
         assert!(body["detail"]
             .as_str()
             .is_some_and(|detail| detail.contains("changed since they were read")));
+    }
+
+    #[tokio::test]
+    async fn granting_platform_reads_needs_the_revision_it_was_decided_on() {
+        use crate::grants::{PluginGrantConfig, PluginPermissionScope};
+        let scope = || PluginPermissionScope {
+            permission: "deployments:read".into(),
+            project_ids: Some(vec![7]),
+        };
+        let reads = PluginGrantConfig {
+            api_permissions: Some(vec![scope()]),
+            ..Default::default()
+        };
+        let limits = PluginGrantConfig {
+            permission_projects: Some(vec![scope()]),
+            ..Default::default()
+        };
+        assert!(reads.sets_platform_reads());
+        assert!(limits.sets_platform_reads());
+        // Leaving them as they are, or taking them all away, puts nothing back.
+        assert!(!PluginGrantConfig::default().sets_platform_reads());
+        assert!(!PluginGrantConfig {
+            api_permissions: Some(Vec::new()),
+            permission_projects: Some(Vec::new()),
+            ..Default::default()
+        }
+        .sets_platform_reads());
+
+        // Refused before anything is read or written.
+        let state = test_state();
+        for config in [reads, limits] {
+            let error = state
+                .service
+                .update_plugin_grants_for_actor("reports", "actor", config, None)
+                .await
+                .expect_err("no revision");
+            assert!(
+                matches!(&error, crate::grants::GrantError::RevisionRequired { plugin_name } if plugin_name == "reports"),
+                "{error}"
+            );
+            let problem = grant_problem(error);
+            assert_eq!(problem.status_code, StatusCode::BAD_REQUEST);
+            let body = serde_json::to_value(&problem.body).expect("problem body");
+            assert_eq!(body["title"], "Plugin Grants Revision Required");
+            assert!(body["detail"]
+                .as_str()
+                .is_some_and(|detail| detail.contains("'reports'") && detail.contains("revision")));
+        }
     }
 
     #[tokio::test]

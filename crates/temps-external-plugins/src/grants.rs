@@ -73,6 +73,19 @@ pub struct PluginGrantConfig {
 }
 
 impl PluginGrantConfig {
+    /// Whether this change grants a platform permission or names the projects
+    /// a permission is limited to. An administrator's change that does is
+    /// accepted only with the revision it was decided on: without it, a change
+    /// decided on grants read earlier would put back a read another
+    /// administrator took away since. Leaving both out keeps them as they
+    /// are, and empty lists only take away, so neither needs one.
+    pub fn sets_platform_reads(&self) -> bool {
+        let names_any = |scopes: &Option<Vec<PluginPermissionScope>>| {
+            scopes.as_ref().is_some_and(|scopes| !scopes.is_empty())
+        };
+        names_any(&self.api_permissions) || names_any(&self.permission_projects)
+    }
+
     /// The platform permissions granted, without those no plugin may hold and
     /// those this build does not know.
     pub fn granted_api_permissions(&self) -> Vec<(Permission, GrantedProjects)> {
@@ -180,6 +193,10 @@ pub enum GrantError {
         "The grants of plugin '{plugin_name}' were changed since they were read; read them again and reapply the change"
     )]
     Stale { plugin_name: String },
+    #[error(
+        "A change of plugin '{plugin_name}' that grants platform permissions or limits them to projects must include the revision of the grants it was decided on; read them and send their revision"
+    )]
+    RevisionRequired { plugin_name: String },
     #[error("Database operation '{operation}' failed for plugin '{plugin_name}': {source}")]
     Database {
         plugin_name: String,

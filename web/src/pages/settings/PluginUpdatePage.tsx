@@ -41,7 +41,9 @@ export function PluginUpdatePage() {
     <div className="w-full min-w-0 space-y-6">
       <PageHeader title={`Update for ${name}`} />
       {canManageExternalPlugins(user?.role) ? (
-        <PluginUpdateReviewed name={name} />
+        // Keyed by plugin: an approval still running for one plugin does
+        // not move a reader who opened another plugin's update meanwhile.
+        <PluginUpdateReviewed key={name} name={name} />
       ) : (
         <PluginAdminOnly title="Only an administrator can approve a plugin's update" />
       )}

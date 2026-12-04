@@ -246,14 +246,42 @@ test("grant commands use the shared authenticated client for GET and PUT", async
       { from: "user" },
     );
 
-    expect(requests).toHaveLength(5);
+    // A complete replacement that grants platform permissions is sent with
+    // the revision it replaces, which Temps requires of it.
+    await command.parseAsync(
+      [
+        "grants",
+        "set",
+        "sample",
+        "--grant",
+        "api_write",
+        "--api",
+        "vulnerability_scans:read",
+      ],
+      { from: "user" },
+    );
+
+    expect(requests).toHaveLength(7);
     expect(requests.map(({ url, method }) => [method, url])).toEqual([
       ["GET", "https://temps.invalid/api/x/plugins/sample/grants"],
       ["PUT", "https://temps.invalid/api/x/plugins/sample/grants"],
       ["PUT", "https://temps.invalid/api/x/plugins/sample/grants"],
       ["GET", "https://temps.invalid/api/x/plugins/sample/grants"],
       ["PUT", "https://temps.invalid/api/x/plugins/sample/grants"],
+      ["GET", "https://temps.invalid/api/x/plugins/sample/grants"],
+      ["PUT", "https://temps.invalid/api/x/plugins/sample/grants"],
     ]);
+    expect(requests[6]?.body).toEqual({
+      revision: "3f2a",
+      permissions: ["api_write"],
+      ai_daily_call_limit: 100,
+      ai_max_output_tokens: 1024,
+      write_areas: [],
+      write_project_ids: null,
+      api_permissions: [
+        { permission: "vulnerability_scans:read", project_ids: null },
+      ],
+    });
     // Only what it may read changes; what else it was allowed is sent back,
     // with the revision it was read at, so a change made in between is not
     // undone.

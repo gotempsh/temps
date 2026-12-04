@@ -2063,6 +2063,47 @@ async fn an_event_starts_an_idle_plugin_only_when_it_may_receive_events() {
     .await;
     assert_eq!(platform.waker.wakes.load(AtomicOrdering::SeqCst), 1);
 
+    // A second event of the same burst, whose task runs once the first one
+    // started the plugin, reaches it too, without starting it again.
+    assert!(
+        PluginEventListener::deliver_after_start(
+            manager.clone(),
+            "reports".to_string(),
+            event.clone()
+        )
+        .await
+    );
+    eventually("the second event of the burst is given to it", || async {
+        second.events.load(AtomicOrdering::SeqCst) == 2
+    })
+    .await;
+    assert_eq!(platform.waker.wakes.load(AtomicOrdering::SeqCst), 1);
+    // While it runs, its grant still decides.
+    PluginGrantService::new(platform.db())
+        .update("reports", PluginGrantConfig::default())
+        .await
+        .expect("revoke events");
+    assert!(
+        !PluginEventListener::deliver_after_start(
+            manager.clone(),
+            "reports".to_string(),
+            event.clone()
+        )
+        .await
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(second.events.load(AtomicOrdering::SeqCst), 2);
+    PluginGrantService::new(platform.db())
+        .update(
+            "reports",
+            PluginGrantConfig {
+                permissions: vec![PluginHostPermission::EventsRead],
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("grant events again");
+
     // A start that fails drops the event, and is not repeated for the next
     // one while it has just failed.
     platform.set_sleeping(binding, true).await;

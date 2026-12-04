@@ -246,6 +246,27 @@ export function readScopesOver(
   };
 }
 
+/**
+ * Whether a change grants platform permissions or limits them to services.
+ * Temps accepts such a change only with the revision of the grants it was
+ * decided on, so it cannot put back what another administrator took away.
+ */
+export const setsPlatformReads = (
+  config: Pick<GrantConfig, "api_permissions" | "permission_projects">,
+) =>
+  (config.api_permissions?.length ?? 0) > 0 ||
+  (config.permission_projects?.length ?? 0) > 0;
+
+/** A replacement sent with the revision it replaces. */
+export function withRevision<T extends object>(
+  replacement: T,
+  current: Pick<PluginGrantsResponse, "revision">,
+): T & { revision?: string } {
+  return current.revision
+    ? { ...replacement, revision: current.revision }
+    : replacement;
+}
+
 /** Whether only what a plugin may read, or where, was given. */
 const onlyReadScopes = (options: GrantOptions) =>
   (options.api !== undefined || options.limit !== undefined) &&
@@ -387,13 +408,15 @@ export function registerPluginGrantCommands(plugin: Command) {
       await setupClient();
       try {
         let body: object = replacement;
-        if (partial) {
+        if (partial || setsPlatformReads(replacement)) {
           const current = await client.get<
             { 200: PluginGrantsResponse },
             unknown,
             true
           >({ url: `/x/plugins/${name}/grants`, throwOnError: true });
-          body = readScopesOver(options, current.data);
+          body = partial
+            ? readScopesOver(options, current.data)
+            : withRevision(replacement, current.data);
         }
         const result = await client.put<
           { 200: PluginGrantsResponse },

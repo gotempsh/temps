@@ -268,7 +268,7 @@ function PluginPermissionsForm({
                 size="sm"
                 onClick={onReload}
               >
-                Load the current permissions
+                Reload permissions
               </Button>
             )}
           </div>
