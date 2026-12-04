@@ -99,11 +99,23 @@ fn every_job_of_the_planner_is_known() {
 fn a_deployment_that_has_not_ended_does_not_account_for_anything_yet() {
     let mut running = record(vec![download()]);
     running.ended = false;
-    let mut unfinished = record(vec![download()]);
+    let mut unfinished = running.clone();
     unfinished.finished_at = None;
     for record in [running, unfinished] {
-        assert!(matches!(account(&record), Err(Unaccounted::Yet(_))));
+        match account(&record) {
+            Err(Unaccounted::Yet(why)) => assert!(why.contains("has not ended"), "{why}"),
+            other => panic!("{other:?}"),
+        }
     }
+}
+
+/// Stopping a deployment does not set `finished_at`: it has ended, but
+/// nothing says until when it used the directory.
+#[test]
+fn a_deployment_that_ended_without_an_end_time_never_accounts_for_its_directory() {
+    let mut stopped = record(vec![download()]);
+    stopped.finished_at = None;
+    never(&stopped, "ended without a recorded end time");
 }
 
 /// Another installation sharing `/tmp`, or a database that was set up again,

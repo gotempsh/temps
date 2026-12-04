@@ -116,7 +116,12 @@ impl DeploymentRecord {
         let ever = |why: String| Err(Unaccounted::Ever(why));
         let finished_at = match (self.ended, self.finished_at) {
             (true, Some(finished_at)) => finished_at,
-            _ => return Err(Unaccounted::Yet(format!("deployment {id} has not ended"))),
+            (false, _) => return Err(Unaccounted::Yet(format!("deployment {id} has not ended"))),
+            // Stopping a deployment does not record when it ended, so nothing
+            // tells until when it may have written to the directory.
+            (true, None) => {
+                return ever(format!("deployment {id} ended without a recorded end time"))
+            }
         };
         if self.jobs.is_empty() {
             return ever(format!("no record of what deployment {id} ran"));
