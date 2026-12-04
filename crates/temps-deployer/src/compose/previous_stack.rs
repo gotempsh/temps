@@ -267,32 +267,15 @@ impl ComposeExecutor {
         project_name: &str,
         error: &ComposeError,
     ) -> PreviousStack {
-        let command = match self.project_containers(project_name).await {
-            Ok(containers) => {
-                if containers.is_empty() {
-                    return PreviousStack::Replaced;
-                }
-                if containers.iter().any(runs) {
-                    return PreviousStack::NotRunning;
-                }
-                let names: Vec<String> = stop_order(&containers, |container| {
-                    container.state != Some(State::CREATED)
-                })
-                .into_iter()
-                .rev()
-                .flatten()
-                .map(|container| container.name)
-                .collect();
-                format!("docker start {}", names.join(" "))
-            }
-            Err(_) => format!("docker compose -p {project_name} start"),
-        };
-        PreviousStack::Stopped {
-            reason: format!(
-                "Temps cannot tell whether it was stopped, because its record cannot be read: \
-                 {error}"
-            ),
-            command,
+        match self.project_containers(project_name).await {
+            Ok(containers) => without_a_record(&containers, error),
+            Err(_) => PreviousStack::Stopped {
+                reason: format!(
+                    "Temps cannot tell whether it was stopped, because its record cannot be read: \
+                     {error}"
+                ),
+                command: format!("docker compose -p {project_name} start"),
+            },
         }
     }
 
@@ -664,6 +647,40 @@ fn stop_order(
     levels
 }
 
+/// What became of a stack whose record cannot be read, from its containers:
+/// those that ran and are stopped now are named, also when others still run.
+fn without_a_record(containers: &[ContainerSummary], error: &ComposeError) -> PreviousStack {
+    if containers.is_empty() {
+        return PreviousStack::Replaced;
+    }
+    // Never started, so nothing of the application stopped with them.
+    let stopped =
+        |container: &ContainerSummary| !runs(container) && container.state != Some(State::CREATED);
+    let names: Vec<String> = stop_order(containers, stopped)
+        .into_iter()
+        .rev()
+        .flatten()
+        .map(|container| container.name)
+        .collect();
+    if names.is_empty() {
+        return PreviousStack::NotRunning;
+    }
+    let others = if containers.iter().any(runs) {
+        ", while the others still run"
+    } else {
+        ""
+    };
+    PreviousStack::Stopped {
+        reason: format!(
+            "Temps cannot tell whether it was stopped, because its record cannot be read \
+             ({error}). These containers are stopped{others}: {}. One that only runs once may \
+             have ended by itself",
+            names.join(", ")
+        ),
+        command: format!("docker start {}", names.join(" ")),
+    }
+}
+
 /// A state that is not known may be running.
 fn runs(container: &ContainerSummary) -> bool {
     !matches!(
@@ -839,6 +856,53 @@ mod tests {
             .describe()
             .unwrap()
             .contains("docker start"));
+    }
+
+    /// Without a record, what is stopped is named even when the rest runs.
+    #[test]
+    fn without_a_record_the_stopped_containers_are_named() {
+        let error = ComposeError::Docker("unreadable".to_string());
+        let partly = without_a_record(
+            &[
+                container("db", State::EXITED, ""),
+                container("web", State::RUNNING, "db:service_started:false"),
+                container("new", State::CREATED, ""),
+            ],
+            &error,
+        );
+        let PreviousStack::Stopped { reason, command } = &partly else {
+            panic!("{partly:?}");
+        };
+        assert_eq!(command, "docker start db-1");
+        assert!(
+            reason.contains("db-1") && reason.contains("others still run"),
+            "{reason}"
+        );
+        assert!(partly.kept());
+
+        let all = without_a_record(
+            &[
+                container("db", State::EXITED, ""),
+                container("web", State::EXITED, "db:service_started:false"),
+            ],
+            &error,
+        );
+        let PreviousStack::Stopped { command, .. } = &all else {
+            panic!("{all:?}");
+        };
+        assert_eq!(command, "docker start db-1 web-1");
+
+        let running = [container("web", State::RUNNING, "")];
+        assert_eq!(
+            without_a_record(&running, &error),
+            PreviousStack::NotRunning
+        );
+        let only_new = [container("new", State::CREATED, "")];
+        assert_eq!(
+            without_a_record(&only_new, &error),
+            PreviousStack::NotRunning
+        );
+        assert_eq!(without_a_record(&[], &error), PreviousStack::Replaced);
     }
 
     #[test]
