@@ -53,6 +53,10 @@ describe('a failed cluster', () => {
     ])
     expect(failureHint({ ...failed, topology: 'standalone' })).toEqual([`Error: ${failed.error_message}`])
     expect(failureHint({ ...failed, status: 'creating' })).toEqual([])
+    // Text from a remote failure cannot drive the terminal.
+    const [line] = failureHint({ ...failed, error_message: 'agent said \u001b[2Jbye' })
+    expect(line).not.toContain('\u001b')
+    expect(line).toContain('agent said')
   })
 
   test('services retry reuses the recorded members unless others are given', async () => {

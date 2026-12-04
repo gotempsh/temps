@@ -48,6 +48,7 @@ import type {
 import { requireProjectSlug } from '../../config/resolve-project.js'
 import { withSpinner } from '../../ui/spinner.js'
 import { printTable, statusBadge, type TableColumn } from '../../ui/table.js'
+import { sanitizeTerminalText } from '../../ui/terminal.js'
 import { promptText, promptSelect, promptConfirm } from '../../ui/prompts.js'
 import { newline, header, icons, json, colors, success, info, warning, keyValue } from '../../ui/output.js'
 import { parseIntegerFlag } from '../../lib/command-kit.js'
@@ -1103,7 +1104,7 @@ async function startServiceAction(options: StartStopOptions): Promise<void> {
 export function failureHint(service: Pick<ExternalServiceInfo, 'id' | 'status' | 'error_message' | 'topology'>): string[] {
   if (service.status !== 'failed') return []
   const lines: string[] = []
-  if (service.error_message) lines.push(`Error: ${service.error_message}`)
+  if (service.error_message) lines.push(`Error: ${sanitizeTerminalText(service.error_message)}`)
   if (service.topology === 'cluster') lines.push(`Run: temps services retry --id ${service.id} to create it again`)
   return lines
 }
