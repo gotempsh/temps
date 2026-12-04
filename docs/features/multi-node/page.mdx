@@ -125,6 +125,12 @@ plain `curl -fsSL https://temps.sh/install.sh | bash` installs the newest
 **stable** release, which can be far older than a control plane installed from
 the beta channel.
 
+A control plane built from source between releases reports the last tag
+joined to its commit, with no space between them (`temps v0.1.0-beta.67-abc1234
+built …`). That build is not a published release and the installer cannot
+fetch it: build the worker from the same commit, or copy the control plane's
+`temps` binary to the worker (same OS and CPU architecture), instead.
+
 **3. Join the cluster:**
 
 ```bash
