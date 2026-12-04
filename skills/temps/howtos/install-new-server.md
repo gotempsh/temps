@@ -12,7 +12,7 @@ The user pays for the server, in their own account. These hold everywhere:
 |---|---|
 | Create nothing before the user approved the [offer](#4-the-offer). Then create what it lists and nothing else. | It is billed until it is deleted. |
 | The user creates the provider account, signs in and makes any API token, in a [terminal window of their own](install-temps.md#rules) or the provider's web console. Never ask for a token, and never open a provider CLI's config file or print its token. | It can spend money in their whole account. |
-| Never change or reuse a firewall, network, address, key or server that was there before. | Other things may depend on it. |
+| Never change or reuse a firewall, network, address, key or server that was there before. The one exception: a provider key that already holds the same public key, which some providers refuse to add twice. Use it by its name, unchanged, and say so in the offer. | Other things may depend on it. |
 | Never delete anything. The user does, with the commands in [Remove it](#7-remove-it). | Only they know what else is in the account. |
 | After a timeout or an error from a create command, list by name before trying again. | A second run can create, and bill, a second server. |
 | When a command is rejected, read its `--help`. Correct the syntax only, never what was approved. | CLIs change. |
@@ -80,7 +80,7 @@ in a new temporary directory and extract only the rows you need.
 | DigitalOcean | `doctl compute size list`: `Price Monthly` |
 | AWS EC2 | `aws --profile <profile> --region us-east-1 pricing get-products --service-code AmazonEC2 --max-items 1 --filters Type=TERM_MATCH,Field=instanceType,Value=<plan> Type=TERM_MATCH,Field=regionCode,Value=<region> Type=TERM_MATCH,Field=operatingSystem,Value=Linux Type=TERM_MATCH,Field=tenancy,Value=Shared Type=TERM_MATCH,Field=preInstalledSw,Value=NA Type=TERM_MATCH,Field=capacitystatus,Value=Used`. The instance only: the disk, the public IPv4 address and traffic are extra. |
 | Google Cloud | The Cloud Billing Catalog API, below. |
-| Azure | `https://prices.azure.com/api/retail/prices` with `$filter=armRegionName eq '<region>' and armSkuName eq '<plan>' and priceType eq 'Consumption'`, no sign-in. Take the Linux entry: not Windows, Spot or Low Priority. |
+| Azure | `https://prices.azure.com/api/retail/prices` with `$filter=armRegionName eq '<region>' and armSkuName eq '<plan>' and priceType eq 'Consumption'`, no sign-in. Take the Linux entry, not Windows or Low Priority: the one without Spot in `skuName`, or the Spot one when the user asked for Spot. |
 | OVHcloud Public Cloud | `https://api.ovh.com/1.0/order/catalog/public/cloud?ovhSubsidiary=<country>`, no sign-in: `addons` by `planCode`, `price` divided by 100000000. |
 | Vultr | `https://api.vultr.com/v2/plans`, no sign-in: `monthly_cost`. |
 | Linode (Akamai) | `https://api.linode.com/v4/linode/types`, no sign-in: `price`, or `region_prices` where the region is listed. |
@@ -95,7 +95,7 @@ and is never printed, so do not add `-v` or `--trace` to `curl`. While a page ha
 
 ```sh
 curl -fsS -o <dir>/skus-1.json -H "Authorization: Bearer $(gcloud auth print-access-token --account <account>)" "https://cloudbilling.googleapis.com/v1/services/6F81-5844-456A/skus?currencyCode=USD&pageSize=5000"
-jq -r --arg region <region> '.skus[] | select(.serviceRegions | index($region)) | select(.description | test("^(Spot Preemptible )?E2 Instance (Core|Ram)|^Balanced PD Capacity|^External IP Charge|^Static Ip Charge")) | [.description, .pricingInfo[0].pricingExpression.usageUnit, (.pricingInfo[0].pricingExpression.tieredRates[-1].unitPrice | (.units | tonumber) + .nanos / 1e9)] | @tsv' <dir>/skus-*.json
+jq -r --arg region <region> '.skus[] | select(.serviceRegions | index($region)) | select(.description | test("^(Spot Preemptible )?E2 Instance (Core|Ram)|^Balanced PD Capacity|^External IP Charge|^Static Ip Charge")) | [.description, .pricingInfo[0].pricingExpression.usageUnit, (.pricingInfo[0].pricingExpression.tieredRates[-1].unitPrice | ((.units // "0") | tonumber) + ((.nanos // 0) / 1e9))] | @tsv' <dir>/skus-*.json
 ```
 
 A month is 730 hours. If the API is refused (it may need the Cloud Billing API
@@ -126,7 +126,8 @@ With the provider's CLI, in this order, `<name>` in every name or label:
 
 1. **Check before creating.** Nothing is called `<name>` yet, and the provider notes'
    checks pass (such as OS Login on Google Cloud). Otherwise choose another `<name>`
-   or stop and tell the user.
+   or stop and tell the user. Where the provider keeps everything in a group (an
+   Azure resource group), create that group, named `<name>`, before anything else.
 2. **The key.** Add `<key.pub>` so that it reaches this server only.
 3. **The firewall.** Inbound TCP 22, 80 and 443 from anywhere, IPv4 and IPv6, for
    this server alone. Where the provider attaches it to a server's ID, attach it
@@ -165,7 +166,7 @@ its address changes, and which login user its Ubuntu image has.
 
 | Provider | Signed in | Login user | Traps |
 |---|---|---|---|
-| Hetzner Cloud | `hcloud context list`, then `hcloud server list` | `root` | A key already in the project is refused as a duplicate: use that one. A plan can be sold out in a location: make a new offer. |
+| Hetzner Cloud | `hcloud context list`, then `hcloud server list` | `root` | A key already in the project with the same public key is refused as a duplicate: use that one by its name, as the rules allow, and say so in the offer. [Remove it](#7-remove-it) leaves it, since it was there before. A plan can be sold out in a location: make a new offer. |
 | DigitalOcean | `doctl account get` | `root` | A firewall is its own resource: attach it by the Droplet's ID. |
 | AWS EC2 | `aws configure list-profiles`; ask which, then `aws --profile <profile> sts get-caller-identity` | `ubuntu` | Pass `--profile` and `--region` on every command. The default address changes on stop and start: allocate an Elastic IP. `t2`, `t3`, `t3a` and `t4g` bill extra under sustained load unless created with `CpuCredits=standard`. Needs a default VPC: if there is none, stop and ask. Find the AMI with the SSM parameter `/aws/service/canonical/ubuntu/server/24.04/stable/current/amd64/hvm/ebs-gp3/ami-id`. Require IMDSv2. |
 | Google Cloud | `gcloud auth list`, then `gcloud projects list --account <account>`; ask which account and project | the one in the key's metadata, such as `temps-admin` | Pass `--account` and `--project` on every command. Before creating, read `gcloud compute project-info describe --account <account> --project <project> --format 'value(commonInstanceMetadata.items.filter(key:enable-oslogin).extract(value))'`: with OS Login (`TRUE`, or enforced by the organization) the key in the server's metadata is ignored. Never turn it off. The account then needs `sudo` through the role `roles/compute.osAdminLogin` (or Owner or Compute Admin): before the offer, check with the OS Login request below, and stop if it does not return the permission. The user decides whether to add the key to their own OS Login profile, which lets it into every server they may log in to, and the login user is then `gcloud compute os-login describe-profile --account <account> --format 'value(posixAccounts[0].username)'`. The firewall rule reaches every server with its tag: list servers with that tag first. The address changes on stop: reserve a static one. Create with `--no-service-account --no-scopes`. If it asks to enable the Compute Engine API or billing, the user does that. |
@@ -235,8 +236,8 @@ and a static address are, also when stopped; a key and a firewall are not.
 Give the user one delete command per item, from the provider CLI's help, to run in a
 [terminal window of their own](install-temps.md#rules), or the console page for each.
 In this order: the server with its disk, then the address, the firewall, the key,
-and anything else in the offer (an Azure resource group holds them all). Never run
-them yourself. When they say it is done, list by `<name>` again: what still shows is
+and anything else in the offer (an Azure resource group holds them all). A key that
+was there before stays. Never run them yourself. When they say it is done, list by `<name>` again: what still shows is
 still there, and may still be billed.
 
 Then, also in their own terminal, the CLI's sign-in for that console, which the
